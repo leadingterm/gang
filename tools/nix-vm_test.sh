@@ -15,6 +15,9 @@ else
     if [[ $arg == path:* && -n ${GANG_X86_64_BINARY:-} ]]; then
       cmp "$GANG_X86_64_BINARY" "${arg#path:}/x86_64-linux/gang"
       cmp "$GANG_ACTION_NETWORK_BINARY" "${arg#path:}/x86_64-linux/action_network"
+      test -x "${arg#path:}/x86_64-linux/gang"
+      test -x "${arg#path:}/x86_64-linux/action_network"
+      test -x "${arg#path:}/aarch64-linux/gang"
     fi
   done
 fi
@@ -36,6 +39,7 @@ chmod +x "$scratch/bin/"*
 printf gang > "$scratch/gang"
 printf network > "$scratch/network"
 printf controller > "$scratch/controller"
+chmod 0644 "$scratch/gang" "$scratch/network" "$scratch/controller"
 export PATH="$scratch/bin:$PATH" TEST_OUTPUT="$scratch/output" TEST_BAZEL_LOG="$scratch/bazel-log"
 export TEST_GANG="$scratch/gang" TEST_NETWORK="$scratch/network"
 export GANG_X86_64_BINARY="$scratch/gang" GANG_ACTION_NETWORK_BINARY="$scratch/network" GANG_CONTROLLER_BINARY="$scratch/controller"

@@ -70,6 +70,7 @@ nix_vm() (
   fi
   mkdir -p "$staged/aarch64-linux"
   cp "$GANG_CONTROLLER_BINARY" "$staged/aarch64-linux/gang"
+  chmod +x "$staged/x86_64-linux/gang" "$staged/x86_64-linux/action_network" "$staged/aarch64-linux/gang"
   local -a checks=() link_args=(--no-link)
   names=$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames | jq -er 'sort | .[]')
   if [[ -z $names ]]; then
