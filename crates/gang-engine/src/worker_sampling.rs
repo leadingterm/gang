@@ -1252,7 +1252,10 @@ impl<P: SampleProbe> WorkerSampler<P> {
             entry.usage.record_cpu_time(cpu);
             let (first_at, first_cpu) = *entry.cpu_first.get_or_insert((now, cpu));
             let lifetime = now.saturating_duration_since(first_at).as_micros();
-            if let Some(consumed) = cpu.checked_sub(first_cpu).filter(|_| lifetime > 0) {
+            if let Some(consumed) = cpu
+                .checked_sub(first_cpu)
+                .filter(|_| lifetime >= Duration::from_secs(10).as_micros())
+            {
                 entry.sustained_cpu_millicores =
                     u64::try_from(consumed.as_micros().saturating_mul(1_000) / lifetime)
                         .unwrap_or(u64::MAX);
@@ -1969,7 +1972,7 @@ mod tests {
         let updates = registry.inflight_updates();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].attempt, attempt.as_str());
-        assert_eq!(updates[0].observed_cpu_millicores, 2_000);
+        assert_eq!(updates[0].observed_cpu_millicores, 0);
         assert_eq!(updates[0].working_set_memory_bytes, 1_300);
         assert!(registry.inflight_updates().is_empty());
         Ok(())
@@ -2002,6 +2005,9 @@ mod tests {
                 },
             );
             sampler.sample_cpu(t(ms));
+            if ms == 1_000 {
+                assert!(registry.inflight_updates().is_empty());
+            }
         }
         let updates = registry.inflight_updates();
         assert_eq!(updates.len(), 1);

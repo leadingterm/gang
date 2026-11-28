@@ -1903,6 +1903,41 @@ mod tests {
     }
 
     #[test]
+    fn completed_cpu_survives_rotation_and_snapshot_with_live_bursts() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(100),
+            1,
+        );
+        let key = SketchKey::for_attempt(Some("//pkg:burst"), Some("Rustc"), "");
+        assert!(sketch.observe(
+            key.clone(),
+            &Observation {
+                cpu_millicores: Some(2_500),
+                now_s: 10,
+                ..Observation::default()
+            }
+        ));
+        assert!(sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 55));
+        let entry = sketch.lookup(&key, 55).expect("rotated");
+        assert_eq!(sketch.shape(&entry).cpu_count, 3_000);
+        let bytes = sketch.encode_snapshot(55);
+        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
+        let mut restored = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(100),
+            1,
+        );
+        assert_eq!(restored.load(decoded, 55), Ok(1));
+        assert!(restored.observe_inflight(key.clone(), Some(15_000), Some(4_000), 56));
+        let entry = restored.lookup(&key, 56).expect("restored");
+        assert_eq!(restored.shape(&entry).cpu_count, 3_000);
+        assert_eq!(restored.shape(&entry).memory_kb, 4_800);
+    }
+
+    #[test]
     fn seeded_history_drops_expired_inflight_floor() {
         let mut sketch = ResourceSketch::with_shards(
             policy(0, 50, Vec::new()),

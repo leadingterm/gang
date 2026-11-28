@@ -231,7 +231,12 @@ impl Scheduler {
         }
     }
 
-    fn refresh_live_siblings(&mut self, key: &crate::sketch::SketchKey, now: Now) {
+    fn refresh_live_siblings(
+        &mut self,
+        key: &crate::sketch::SketchKey,
+        now: Now,
+        completed: Option<OperationKey>,
+    ) {
         let Some(entry) = self
             .learned
             .histories_mut()
@@ -249,11 +254,16 @@ impl Scheduler {
             let Some(op) = self.operations.get(operation) else {
                 continue;
             };
-            if op.stage != crate::operations::OperationStage::Queued {
+            if op.stage != crate::operations::OperationStage::Queued || completed == Some(operation)
+            {
                 continue;
             }
             let desired = ActionResources {
-                cpu_millicores: op.reservation.cpu_millicores.max(shaped.cpu_count),
+                cpu_millicores: if completed.is_some() {
+                    shaped.cpu_count
+                } else {
+                    op.reservation.cpu_millicores
+                },
                 memory: op.reservation.memory.max(Bytes::kib(shaped.memory_kb)),
                 disk: op.reservation.disk,
             };
@@ -275,10 +285,13 @@ impl Scheduler {
                 continue;
             };
             if let Some(op) = self.operations.get_mut(operation) {
-                op.reservation.cpu_millicores = op
-                    .reservation
-                    .cpu_millicores
-                    .max(fit.reservation.cpu_millicores);
+                op.reservation.cpu_millicores = if completed.is_some() {
+                    fit.reservation.cpu_millicores
+                } else {
+                    op.reservation
+                        .cpu_millicores
+                        .max(fit.reservation.cpu_millicores)
+                };
                 op.reservation.memory = op.reservation.memory.max(fit.reservation.memory);
                 op.cpu_weight =
                     crate::qos::weight_for_reservation(op.priority, op.reservation.cpu_millicores);
@@ -633,7 +646,7 @@ impl Scheduler {
                             (update.memory.get() > 0).then_some(update.memory.get().div_ceil(1024)),
                             now.wall.as_unix_millis() / 1000,
                         );
-                    self.refresh_live_siblings(&key, now);
+                    self.refresh_live_siblings(&key, now, None);
                 }
                 let cleared_hold = self
                     .workers
@@ -1016,6 +1029,7 @@ impl Scheduler {
         };
         let fallback = fallback_profile();
         let profile = self.profiles.get(&op_key).unwrap_or(&fallback);
+        let history_key = profile.history_key.clone();
         let report = ExecutedReport {
             attempt_id: &executed.attempt_id,
             now,
@@ -1055,6 +1069,11 @@ impl Scheduler {
             ExecutedOutcome::Ignored => return,
         }
 
+        if !executed.usage.wall_time.is_zero()
+            && let Some(key) = history_key
+        {
+            self.refresh_live_siblings(&key, now, Some(op_key));
+        }
         self.timers.disarm(TimerSubject::Ack(attempt_key));
         if let Some(deadline) =
             self.attempts
@@ -1603,6 +1622,108 @@ mod tests {
     }
 
     #[test]
+    fn completed_cpu_replaces_cold_sibling_reservations_and_preserves_floors() {
+        let catalog = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
+        let mut sched = make_scheduler(&catalog, default_policy());
+        let mut out = Effects::new();
+        let mut reg = worker_reg("small", "i-burst", 1, 8_000, 16, 100);
+        reg.ceilings.cpu_millicores = 8_000;
+        reg.max_inflight = NonZeroU32::new(1);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/first", b"first", 100),
+                &mut out,
+            )
+            .expect("first");
+        let (_, attempt_key, attempt_id, _) = extract_assign(&out).expect("assigned");
+        let before = sched
+            .execute(
+                now(3),
+                exec_req("operations/before", b"before", 100),
+                &mut out,
+            )
+            .expect("before");
+        sched.on_worker(
+            now(4),
+            worker,
+            WorkerEvent::KeepAlive {
+                cache: None,
+                memory_capacity: None,
+                load: None,
+                inflight: vec![crate::attempts::AttemptUsageUpdate {
+                    attempt_id: attempt_id.clone(),
+                    cpu_millicores: 15_000,
+                    memory: Bytes::gib(6),
+                }],
+            },
+            &mut out,
+        );
+        assert_eq!(
+            sched
+                .attempts()
+                .get(attempt_key)
+                .expect("attempt")
+                .reservation
+                .cpu_millicores,
+            4_000
+        );
+        assert_eq!(
+            sched
+                .operations()
+                .get(before)
+                .expect("before")
+                .reservation
+                .cpu_millicores,
+            4_000
+        );
+        let after = sched
+            .execute(
+                now(5),
+                exec_req("operations/after", b"after", 100),
+                &mut out,
+            )
+            .expect("after");
+        let mut explicit = exec_req("operations/explicit", b"explicit", 100);
+        explicit
+            .platform_properties
+            .insert(property::CPU_COUNT.to_owned(), "5".to_owned());
+        let explicit = sched.execute(now(6), explicit, &mut out).expect("explicit");
+        sched.workers.set_going_away(worker);
+        sched.on_worker(
+            now(7),
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id,
+                usage: AttemptUsage {
+                    cpu_time: Duration::from_secs(25),
+                    wall_time: Duration::from_secs(10),
+                    peak_window_cpu_millicores: Some(15_000),
+                    peak_memory: Some(Bytes::gib(6)),
+                    ..AttemptUsage::default()
+                },
+                kill: None,
+                side_channel_memory_failure: false,
+                deadline_exceeded: false,
+            }),
+            &mut out,
+        );
+        for key in [before, after] {
+            let reservation = sched.operations().get(key).expect("queued").reservation;
+            assert_eq!(reservation.cpu_millicores, 3_000);
+            assert!(reservation.memory >= Bytes::gib(6));
+        }
+        let reservation = sched
+            .operations()
+            .get(explicit)
+            .expect("explicit")
+            .reservation;
+        assert_eq!(reservation.cpu_millicores, 5_000);
+        assert!(reservation.memory >= Bytes::gib(6));
+    }
+
+    #[test]
     fn inflight_ratchet_updates_queued_sibling_and_releases_exactly() {
         let catalog = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
         let mut sched = make_scheduler(&catalog, default_policy());
@@ -1646,11 +1767,11 @@ mod tests {
             &mut out,
         );
         let attempt = sched.attempts().get(attempt_key).expect("active");
-        assert_eq!(attempt.reservation.cpu_millicores, 6_000);
+        assert_eq!(attempt.reservation.cpu_millicores, 4_000);
         assert_eq!(attempt.reservation.memory, Bytes::gib(6));
         let queued = sched.operations().get(sibling).expect("queued");
         assert_eq!(queued.stage, OperationStage::Queued);
-        assert!(queued.reservation.cpu_millicores >= 6_000);
+        assert_eq!(queued.reservation.cpu_millicores, 4_000);
         assert!(queued.reservation.memory >= Bytes::gib(6));
         let reserved = sched
             .workers()
@@ -1658,7 +1779,7 @@ mod tests {
             .expect("worker")
             .ledger
             .reserved();
-        assert_eq!(reserved.cpu_millicores, 6_000);
+        assert_eq!(reserved.cpu_millicores, 4_000);
         assert_eq!(reserved.memory, Bytes::gib(6));
         sched.workers.set_going_away(worker);
         sched.on_worker(
@@ -2820,11 +2941,11 @@ mod tests {
         let reserved = sched.workers().get(w).expect("worker").ledger.reserved();
         assert_eq!(
             (reserved.cpu_millicores, reserved.memory, reserved.disk),
-            (4_000, Bytes::gib(4), Bytes::gib(20))
+            (1_200, Bytes::gib(4), Bytes::gib(20))
         );
 
         let (_, _, att2, weight2) = extract_assign(&out).expect("op2 dispatched on Executed");
-        assert_eq!(weight2, CpuWeight::for_priority_and_millicores(100, 4_000));
+        assert_eq!(weight2, CpuWeight::for_priority_and_millicores(100, 1_200));
 
         out.clear();
         let completed = WorkerEvent::Completed(WorkerCompleted {
