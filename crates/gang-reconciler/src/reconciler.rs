@@ -787,7 +787,21 @@ impl Reconciler {
                 InstanceGeneration::Current => active_current = active_current.saturating_add(1),
                 InstanceGeneration::Stale => {
                     active_stale = active_stale.saturating_add(1);
-                    victim.get_or_insert(serving.instance);
+                    let replace = victim.is_none_or(|old_serving: &Serving| {
+                        let old = &view.supply.instances[old_serving.instance];
+                        (
+                            serving.running,
+                            std::cmp::Reverse(instance.launched_at),
+                            &instance.id,
+                        ) < (
+                            old_serving.running,
+                            std::cmp::Reverse(old.launched_at),
+                            &old.id,
+                        )
+                    });
+                    if replace {
+                        victim = Some(serving);
+                    }
                 }
                 InstanceGeneration::Unknown => {}
             }
@@ -796,14 +810,14 @@ impl Reconciler {
             return false;
         };
         if census.replacing > 0 {
-            return true;
+            return false;
         }
         let target = view.needed.max(view.ceiling).max(self.planner.work(index));
         let active = active_current.saturating_add(active_stale);
-        if active_current > 0 && active > target {
+        if active > target {
             plan.steps.push(PlanStep {
                 fleet: index,
-                action: Action::ReplaceInstance(view.supply.instances[victim].id.clone()),
+                action: Action::ReplaceInstance(view.supply.instances[victim.instance].id.clone()),
             });
             return true;
         }
@@ -842,9 +856,10 @@ impl Reconciler {
                         summary: self.planner.scale_decision(index),
                     },
                 });
+                return true;
             }
         }
-        true
+        false
     }
 
     fn purchase_target_after_drains(

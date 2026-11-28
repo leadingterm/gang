@@ -17,6 +17,111 @@ use crate::support::{ARM, Harness, X86, policy, policy_named};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
 
 #[test]
+fn mixed_unknown_generation_does_not_prevent_idle_scale_in() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(2).unwrap())?;
+    let idle_timeout = policy.idle_timeout;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-stale", secs(60))?;
+    serve(&mut h, "local-unknown", secs(60))?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    h.run();
+    h.advance(idle_timeout + secs(1));
+    let steps = h.run();
+    assert!(
+        steps.iter().any(|step| matches!(
+            step.action,
+            Action::StartDrain {
+                reason: DrainReason::IdleTimeout,
+                ..
+            }
+        )),
+        "expected idle scale-in: {steps:?}"
+    );
+    h.run();
+    assert!(h.supply(X86)?.instances.len() < 2);
+    Ok(())
+}
+
+#[test]
+fn stale_warm_pool_surge_is_retired_before_replacing_the_fleet() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(12, NonZeroU32::new(12).unwrap())?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    for index in 0..12 {
+        let old = format!("old-{index:02}");
+        serve(&mut h, &old, secs(60))?;
+        h.set_running(&old, 1)?;
+    }
+    for instance in &mut h.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    assert!(
+        h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { to: 13, .. }))
+    );
+    h.launch(X86, "warm-old", InstanceLifecycle::InService, secs(0))?;
+    h.supply_mut(X86)?.instances.last_mut().unwrap().generation = InstanceGeneration::Stale;
+    h.connect(X86, "warm-old")?;
+    let steps = h.run();
+    assert!(
+        steps.iter().any(
+            |step| matches!(&step.action, Action::ReplaceInstance(id) if id.as_str() == "warm-old")
+        ),
+        "expected idle stale surge to drain: {steps:?}"
+    );
+    assert_eq!(
+        h.snapshot
+            .workers
+            .iter()
+            .filter(|worker| !worker.draining)
+            .count(),
+        12
+    );
+    assert_termination_mode(&h.run(), "warm-old", TerminationMode::Replace);
+    for index in 0..12 {
+        assert!(
+            h.run()
+                .iter()
+                .any(|step| matches!(step.action, Action::ScaleOut { to: 13, .. }))
+        );
+        let new = format!("new-{index:02}");
+        h.launch(X86, &new, InstanceLifecycle::InService, secs(0))?;
+        h.supply_mut(X86)?.instances.last_mut().unwrap().generation = InstanceGeneration::Current;
+        h.connect(X86, &new)?;
+        let steps = h.run();
+        let old = steps
+            .iter()
+            .find_map(|step| match &step.action {
+                Action::ReplaceInstance(id) => Some(id.as_str().to_owned()),
+                _ => None,
+            })
+            .ok_or("expected stale replacement")?;
+        assert_eq!(
+            h.snapshot
+                .workers
+                .iter()
+                .filter(|worker| !worker.draining)
+                .count(),
+            12
+        );
+        h.set_running(&old, 0)?;
+        assert_termination_mode(&h.run(), &old, TerminationMode::Replace);
+    }
+    assert_eq!(h.supply(X86)?.instances.len(), 12);
+    assert!(
+        h.supply(X86)?
+            .instances
+            .iter()
+            .all(|instance| instance.generation == InstanceGeneration::Current)
+    );
+    Ok(())
+}
+
+#[test]
 fn config_rollout_waits_for_a_healthy_current_generation() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
