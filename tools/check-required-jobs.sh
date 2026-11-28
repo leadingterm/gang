@@ -46,9 +46,12 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
       | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "critical job must check out the queue SHA")
       | require(all(.steps[]?; .if == null or (.uses == "./.github/actions/save-bazel-cache" and .if == "always() && job.status == '\''success'\''") or (.with.name == "bazel-metrics-x86-bundle" and .if == "always()")); "critical steps must not skip")
       | no_continue)
-  | reduce ($critical - ["nix-vm", "linux-arm64-checks", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-v035-upgrade"])[] as $id (.; $jobs[$id] | require(deps == []; "unexpected dependency for " + $id))
-  | $jobs["nix-vm"] | require(deps == ["linux-arm64-bundle"]; "Nix VM checks must depend only on the ARM bundle")
-  | $jobs["linux-arm64-checks"] | require(deps == ["linux-arm64-bundle"]; "ARM checks must depend on the ARM bundle")
+  | reduce ($critical - ["nix-vm", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-v035-upgrade"])[] as $id (.; $jobs[$id] | require(deps == []; "unexpected dependency for " + $id))
+  | $jobs["nix-vm"] | require(deps == ["linux-arm64-bundle", "linux-x86_64-bundle"]; "Nix VM checks must depend on both bundles")
+  | require(.strategy == {"fail-fast":false,"matrix":{"shard":[1,2,3,4]}}; "Nix VM checks must run all four shards")
+  | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel")] | length == 0; "Nix VM checks must reuse binaries")
+  | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm") | .env] == [{"GANG_X86_64_BINARY":"${{ runner.temp }}/gang-x86_64/gang-x86_64-unknown-linux-musl", "GANG_ACTION_NETWORK_BINARY":"${{ runner.temp }}/action-network/action_network", "GANG_CONTROLLER_BINARY":"${{ runner.temp }}/controller-arm64/gang-aarch64-unknown-linux-musl", "NIX_VM_SHARD":"${{ matrix.shard }}/${{ strategy.job-total }}", "NIX_CHECK_RESULTS":"${{ runner.temp }}/nix-check-results"}]; "Nix VM inputs must use same-run artifacts and all shards")
+  | require([.steps[]? | select(.uses == "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333") | .with] | sort_by(.name) == ([{"name":"gang-x86_64-unknown-linux-musl","path":"${{ runner.temp }}/gang-x86_64"},{"name":"action-network-x86_64","path":"${{ runner.temp }}/action-network"},{"name":"gang-aarch64-unknown-linux-musl","path":"${{ runner.temp }}/controller-arm64"}] | sort_by(.name)); "Nix VM artifacts must be downloaded")
   | reduce ["nix-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-v035-upgrade"][] as $id (.;
       $jobs[$id] | require((."runs-on" | strings | contains("linux-x64") and contains("ubuntu-24.04")); "x86 job must use x86 runners"))
   | $jobs["nix-vm"] | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm")] | length == 1; "Nix VM checks must run")
@@ -90,6 +93,9 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
       | require([.steps[]? | select(.uses == "./.github/actions/upload-gang")] | length == 1; "bundle must upload gang")
       | require([.steps[]? | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == ("e2e-harness-" + $arch) and .with."if-no-files-found" == "error")] | length == 1; "bundle must export its harness"))
   | $jobs["linux-x86_64-bundle"]
+  | require([.steps[]? | select(.name == "Build gang and e2e harness" and (.run | contains("//crates/gang-e2e:action_network")))] | length == 1; "bundle must build action network")
+  | require([.steps[]? | select(.with.name == "action-network-x86_64" and .with.path == "${{ runner.temp }}/action_network" and .with."if-no-files-found" == "error")] | length == 1; "bundle must upload action network")
+  | require([.steps[]? | select(.name == "Collect action network binary" and (.run | contains("//crates/gang-e2e:action_network")))] | length == 1; "bundle must collect action network")
   | require([.steps[]? | select(.with.name == "bazel-metrics-x86-bundle" and .uses == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9" and .if == "always()" and .with."retention-days" == 7 and (.with.path | contains("bazel-build.bep.json") and contains("bazel-build.profile.gz")))] | length == 1; "bundle metrics must always be exported")
   | (.steps | to_entries) as $steps
   | require(([$steps[] | select(.value.name == "Build gang and e2e harness") | .key] | first) < ([$steps[] | select(.value.uses == "./.github/actions/upload-gang") | .key] | first); "bundle must be built before upload")
