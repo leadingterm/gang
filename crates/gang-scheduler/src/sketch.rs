@@ -944,7 +944,9 @@ impl ResourceSketch {
         let map = &mut inner.families[family.index()];
         if let Some(entry) = map.get_mut(&key) {
             entry.settle(now_s, window_s);
-            entry.live_cpu_millicores = entry.live_cpu_millicores.max(cpu_millicores);
+            if entry.current.cpu.total() == 0 && entry.previous.cpu.total() == 0 {
+                entry.live_cpu_millicores = entry.live_cpu_millicores.max(cpu_millicores);
+            }
             entry.live_memory_kb = entry.live_memory_kb.max(memory_kb);
             entry.live_seen_s = entry.live_seen_s.max(now_s);
             entry.last_seen_s = entry.last_seen_s.max(now_s);
@@ -1372,6 +1374,7 @@ impl Entry {
             half.max_memory_kb = half.max_memory_kb.max(observation.peak_memory_kb);
         }
         if let Some(millicores) = observation.cpu_millicores {
+            self.live_cpu_millicores = 0;
             half.cpu.add(millicores);
             half.max_cpu_millicores = half.max_cpu_millicores.max(millicores);
         }
@@ -1485,7 +1488,12 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
         percentile_capped(entry.disk_p95_upper(), entry.max_disk_kb()),
         headroom,
     );
-    cpu = cpu.max(with_headroom(entry.live_cpu_millicores, headroom));
+    let live_cpu = if entry.current.cpu.total() == 0 && entry.previous.cpu.total() == 0 {
+        entry.live_cpu_millicores
+    } else {
+        0
+    };
+    cpu = cpu.max(with_headroom(live_cpu, headroom));
     disk_kb = disk_kb.max(with_headroom(entry.killed_peak_disk_kb, headroom));
     if !policy.reserve_cpu {
         cpu = 0;
@@ -1510,7 +1518,7 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
                     ))
                 && (!policy.reserve_cpu
                     || top.cpu_count == 0
-                    || top.cpu_count >= with_headroom(entry.live_cpu_millicores, headroom))
+                    || top.cpu_count >= with_headroom(live_cpu, headroom))
                 && (!policy.reserve_disk
                     || top.disk_kb >= with_headroom(entry.killed_peak_disk_kb, headroom))
         })
@@ -1848,6 +1856,85 @@ mod tests {
         assert_eq!(decoded, sketch.snapshot(10));
         assert!(decoded.entries.is_empty());
         assert!(sketch.lookup(&key, 111).is_none());
+    }
+
+    #[test]
+    fn completed_cpu_is_not_overridden_by_inflight_bursts() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(100),
+            1,
+        );
+        let key = SketchKey::for_attempt(Some("//pkg:burst"), Some("Rustc"), "");
+        assert!(sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 10));
+        let entry = sketch.lookup(&key, 10).expect("cold entry");
+        let cold = sketch.shape(&entry);
+        assert_eq!(cold.cpu_count, 18_000);
+        assert!(sketch.observe(
+            key.clone(),
+            &Observation {
+                cpu_millicores: Some(2_500),
+                peak_memory_kb: 1_000,
+                killed_peak_memory_kb: Some(5_000),
+                now_s: 11,
+                ..Observation::default()
+            },
+        ));
+        let entry = sketch.lookup(&key, 11).expect("completed entry");
+        let completed = sketch.shape(&entry);
+        assert_eq!(completed.cpu_count, 3_000);
+        assert_eq!(completed.memory_kb, 6_000);
+        assert!(sketch.observe_inflight(key.clone(), Some(15_000), Some(7_000), 12));
+        let entry = sketch.lookup(&key, 12).expect("running entry");
+        let running = sketch.shape(&entry);
+        assert_eq!(running.cpu_count, 3_000);
+        assert_eq!(running.memory_kb, 8_400);
+        assert!(sketch.observe(
+            key.clone(),
+            &Observation {
+                cpu_millicores: Some(2_500),
+                now_s: 13,
+                ..Observation::default()
+            },
+        ));
+        let entry = sketch.lookup(&key, 13).expect("next completion");
+        assert_eq!(sketch.shape(&entry).cpu_count, 3_000);
+    }
+
+    #[test]
+    fn completed_cpu_survives_rotation_and_snapshot_with_live_bursts() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(100),
+            1,
+        );
+        let key = SketchKey::for_attempt(Some("//pkg:burst"), Some("Rustc"), "");
+        assert!(sketch.observe(
+            key.clone(),
+            &Observation {
+                cpu_millicores: Some(2_500),
+                now_s: 10,
+                ..Observation::default()
+            }
+        ));
+        assert!(sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 55));
+        let entry = sketch.lookup(&key, 55).expect("rotated");
+        assert_eq!(sketch.shape(&entry).cpu_count, 3_000);
+        let bytes = sketch.encode_snapshot(55);
+        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
+        let mut restored = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(100),
+            1,
+        );
+        assert_eq!(restored.load(decoded, 55), Ok(1));
+        assert!(restored.observe_inflight(key.clone(), Some(15_000), Some(4_000), 56));
+        let entry = restored.lookup(&key, 56).expect("restored");
+        assert_eq!(restored.shape(&entry).cpu_count, 3_000);
+        assert_eq!(restored.shape(&entry).memory_kb, 4_800);
     }
 
     #[test]

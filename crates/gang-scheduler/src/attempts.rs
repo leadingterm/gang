@@ -530,38 +530,15 @@ impl Attempts {
             return None;
         }
         let worker = workers.get_mut(worker_key)?;
-        let cpu = update
-            .cpu_millicores
-            .min(worker.ceilings.cpu_millicores)
-            .max(attempt.reservation.cpu_millicores);
         let memory = update
             .memory
             .min(worker.ceilings.memory)
             .max(attempt.reservation.memory);
-        let cpu_delta = cpu - attempt.reservation.cpu_millicores;
         let memory_delta = memory.saturating_sub(attempt.reservation.memory);
-        if cpu_delta == 0 && memory_delta.get() == 0 {
-            return None;
+        if memory_delta.get() > 0 {
+            worker.ledger.ratchet_compute(0, memory_delta).ok()?;
+            attempt.reservation.memory = memory;
         }
-        worker
-            .ledger
-            .ratchet_compute(cpu_delta, memory_delta)
-            .ok()?;
-        if attempt.cpu_reservation.guaranteed {
-            worker.guaranteed_cpu_millicores =
-                worker.guaranteed_cpu_millicores.saturating_add(cpu_delta);
-        }
-        if let Some((_, pending)) = worker
-            .pending_cpu
-            .iter_mut()
-            .find(|(seq, _)| *seq == attempt.cpu_reservation.assign_seq)
-        {
-            *pending = pending.saturating_add(cpu_delta);
-            worker.dispatched_since_load_cpu =
-                worker.dispatched_since_load_cpu.saturating_add(cpu_delta);
-        }
-        attempt.reservation.cpu_millicores = cpu;
-        attempt.reservation.memory = memory;
         Some(attempt.operation)
     }
     /// Creates an empty attempt registry.
