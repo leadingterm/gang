@@ -273,11 +273,38 @@ impl Scheduler {
             let Some(profile) = self.profiles.get(&operation) else {
                 continue;
             };
+            let floors = ClientFloors {
+                cpu_millicores: if completed.is_some() {
+                    profile.floors.cpu_millicores
+                } else {
+                    Some(
+                        profile
+                            .floors
+                            .cpu_millicores
+                            .unwrap_or(0)
+                            .max(op.reservation.cpu_millicores),
+                    )
+                },
+                memory_kb: Some(
+                    profile
+                        .floors
+                        .memory_kb
+                        .unwrap_or(0)
+                        .max(op.reservation.memory.get().div_ceil(1024)),
+                ),
+                disk_kb: Some(
+                    profile
+                        .floors
+                        .disk_kb
+                        .unwrap_or(0)
+                        .max(op.reservation.disk.get().div_ceil(1024)),
+                ),
+            };
             let Ok(fit) = crate::fitting::fit_reservation(
                 self.capacity.current(),
                 op.candidates,
                 &BTreeMap::new(),
-                profile.floors,
+                floors,
                 desired,
                 self.policy.actions.memory.min_reservation,
                 self.policy.actions.disk.min_reservation,
@@ -285,14 +312,7 @@ impl Scheduler {
                 continue;
             };
             if let Some(op) = self.operations.get_mut(operation) {
-                op.reservation.cpu_millicores = if completed.is_some() {
-                    fit.reservation.cpu_millicores
-                } else {
-                    op.reservation
-                        .cpu_millicores
-                        .max(fit.reservation.cpu_millicores)
-                };
-                op.reservation.memory = op.reservation.memory.max(fit.reservation.memory);
+                op.reservation = fit.reservation;
                 op.cpu_weight =
                     crate::qos::weight_for_reservation(op.priority, op.reservation.cpu_millicores);
                 op.learned_reservation = fit.learned_reservation;
@@ -1619,6 +1639,90 @@ mod tests {
                 .memory,
             Bytes::gib(4)
         );
+    }
+
+    #[test]
+    fn sibling_refit_keeps_a_jointly_placeable_reservation() {
+        let fleet = |name: &str, vcpus, memory| {
+            FleetProperties::new(
+                &FleetName::try_new(name).expect("fleet"),
+                Isa::X86_64,
+                &"bwrap",
+                &"host:test".parse().expect("env"),
+                Resources {
+                    vcpus,
+                    memory: Bytes::gib(memory),
+                    disk: Bytes::gib(100),
+                },
+                &FleetActionPolicy::default(),
+                std::iter::empty(),
+            )
+        };
+        let catalog = FleetCatalog::try_new(vec![fleet("memory", 4, 16), fleet("cpu", 16, 8)])
+            .expect("catalog");
+        let mut policy = default_policy();
+        policy.actions.cold_start.memory = gang_config::WholeKib::from_units(16 * 1024 * 1024);
+        let mut sched = make_scheduler(&catalog, policy);
+        let mut out = Effects::new();
+        let mut reg = worker_reg("memory", "i-memory", 1, 4_000, 16, 100);
+        reg.ceilings.cpu_millicores = 4_000;
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        let mut reg = worker_reg("cpu", "i-cpu", 2, 16_000, 8, 100);
+        reg.ceilings.cpu_millicores = 16_000;
+        sched.register(now(1), reg, &mut out).expect("cpu worker");
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/first", b"first", 100),
+                &mut out,
+            )
+            .expect("first");
+        let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
+        let sibling = sched
+            .execute(
+                now(3),
+                exec_req("operations/sibling", b"sibling", 100),
+                &mut out,
+            )
+            .expect("sibling");
+        assert_eq!(
+            sched.operations().get(sibling).expect("sibling").stage,
+            OperationStage::Queued
+        );
+        sched.workers.set_going_away(worker);
+        sched.on_worker(
+            now(4),
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id,
+                usage: AttemptUsage {
+                    cpu_time: Duration::from_secs(40),
+                    wall_time: Duration::from_secs(3),
+                    ..AttemptUsage::default()
+                },
+                kill: None,
+                side_channel_memory_failure: false,
+                deadline_exceeded: false,
+            }),
+            &mut out,
+        );
+        let op = sched.operations().get(sibling).expect("sibling");
+        assert_eq!(op.reservation.cpu_millicores, 4_000);
+        assert_eq!(op.reservation.memory, Bytes::gib(16));
+        let learned = op.learned_reservation.expect("larger learned demand");
+        assert_eq!(learned.cpu_millicores, 16_000);
+        assert_eq!(learned.memory, Bytes::gib(16));
+        assert_eq!(
+            sched.profiles.get(&sibling).expect("profile").fitted_fleet,
+            0
+        );
+        out.clear();
+        let mut reg = worker_reg("memory", "i-replacement", 3, 4_000, 16, 100);
+        reg.ceilings.cpu_millicores = 4_000;
+        let replacement = sched.register(now(5), reg, &mut out).expect("replacement");
+        assert!(out.iter().any(
+            |effect| matches!(effect, Effect::AssignWorker { worker, .. } if *worker == replacement)
+        ));
     }
 
     #[test]
