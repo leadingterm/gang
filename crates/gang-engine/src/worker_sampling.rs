@@ -764,6 +764,8 @@ struct TrackedAttempt {
     last_reported_memory_bytes: u64,
     last_working_set_bytes: u64,
     cpu_previous: Option<(Tick, Duration)>,
+    cpu_first: Option<(Tick, Duration)>,
+    sustained_cpu_millicores: u64,
     observed_cpu_millicores: u64,
     reserved_disk_bytes: u64,
     last_memory_bytes: u64,
@@ -823,7 +825,7 @@ impl SamplingRegistry {
         let mut updates = Vec::new();
         for attempt in &mut state.attempts {
             let cpu_delta = attempt
-                .observed_cpu_millicores
+                .sustained_cpu_millicores
                 .saturating_sub(attempt.last_reported_cpu_millicores);
             let memory_delta = attempt
                 .last_working_set_bytes
@@ -841,12 +843,12 @@ impl SamplingRegistry {
             }
             updates.push(proto::AttemptUsageUpdate {
                 attempt: attempt.attempt.as_str().to_owned(),
-                observed_cpu_millicores: attempt.observed_cpu_millicores,
+                observed_cpu_millicores: attempt.sustained_cpu_millicores,
                 working_set_memory_bytes: attempt.last_working_set_bytes,
             });
             attempt.last_reported_cpu_millicores = attempt
                 .last_reported_cpu_millicores
-                .max(attempt.observed_cpu_millicores);
+                .max(attempt.sustained_cpu_millicores);
             attempt.last_reported_memory_bytes = attempt
                 .last_reported_memory_bytes
                 .max(attempt.last_working_set_bytes);
@@ -936,6 +938,8 @@ impl SamplingRegistry {
             last_reported_memory_bytes: registration.reserved_memory_bytes,
             last_working_set_bytes: 0,
             cpu_previous: None,
+            cpu_first: None,
+            sustained_cpu_millicores: 0,
             observed_cpu_millicores: 0,
             reserved_disk_bytes: registration.reserved_disk_bytes,
             last_memory_bytes: 0,
@@ -1246,6 +1250,13 @@ impl<P: SampleProbe> WorkerSampler<P> {
             }
             let Some(cpu) = sample.cpu_time else { continue };
             entry.usage.record_cpu_time(cpu);
+            let (first_at, first_cpu) = *entry.cpu_first.get_or_insert((now, cpu));
+            let lifetime = now.saturating_duration_since(first_at).as_micros();
+            if let Some(consumed) = cpu.checked_sub(first_cpu).filter(|_| lifetime > 0) {
+                entry.sustained_cpu_millicores =
+                    u64::try_from(consumed.as_micros().saturating_mul(1_000) / lifetime)
+                        .unwrap_or(u64::MAX);
+            }
             let Some((previous_at, previous)) = entry.cpu_previous.replace((now, cpu)) else {
                 continue;
             };
@@ -1961,6 +1972,40 @@ mod tests {
         assert_eq!(updates[0].observed_cpu_millicores, 2_000);
         assert_eq!(updates[0].working_set_memory_bytes, 1_300);
         assert!(registry.inflight_updates().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn inflight_cpu_reports_sustained_usage_after_a_burst() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let probe = FakeProbe::default();
+        let mut sampler = WorkerSampler::new(base_config(), probe.clone());
+        let registry = sampler.registry();
+        let (kill, _receiver) = kill_channel();
+        let _guard = registry.register(AttemptRegistration {
+            attempt: AttemptId::try_new("burst")?,
+            attempt_dir: PathBuf::from("/work/burst"),
+            side_channel_dir: PathBuf::from("/side/burst"),
+            reserved_cpu_millicores: 0,
+            guaranteed: false,
+            reserved_memory_bytes: 0,
+            reserved_disk_bytes: 0,
+            kill,
+        });
+        probe.set_cgroup_path(Path::new("/side/burst"), PathBuf::from("/cg/burst"));
+        for (ms, cpu_seconds) in [(0, 0), (1_000, 15), (10_000, 30)] {
+            probe.set_attempt_cgroup(
+                Path::new("/cg/burst"),
+                AttemptCgroupSample {
+                    cpu_time: Some(Duration::from_secs(cpu_seconds)),
+                    ..AttemptCgroupSample::default()
+                },
+            );
+            sampler.sample_cpu(t(ms));
+        }
+        let updates = registry.inflight_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].observed_cpu_millicores, 3_000);
         Ok(())
     }
 
