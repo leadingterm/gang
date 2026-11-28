@@ -52,3 +52,12 @@ sh_test(
         "IMPORT_JQ": "$(rootpath @import_test_tools//:jq)",
     },
 )
+
+sh_test(
+    name = "verify-deployment_test",
+    size = "small",
+    timeout = "short",
+    srcs = ["verify-deployment_test.sh"],
+    data = ["verify-deployment.sh"],
+    env = {"VERIFY_DEPLOYMENT": "$(rootpath verify-deployment.sh)"},
+)

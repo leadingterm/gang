@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ref=${GANG_WORKFLOW_REF:-}
-if [[ $ref != *@refs/tags/v* || ${ref##*@refs/tags/v} == '' ]]; then
-  echo '::error::deploy workflow must be pinned to a version tag' >&2
-  exit 1
+tag=${GANG_RELEASE_TAG:-}
+if [[ -n $tag ]]; then
+  if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo '::error::invalid release tag' >&2
+    exit 1
+  fi
+  expected=${tag#v}
+else
+  ref=${GANG_WORKFLOW_REF:-}
+  if [[ $ref != *@refs/tags/v* || ${ref##*@refs/tags/v} == '' ]]; then
+    echo '::error::deploy workflow must be pinned to a version tag' >&2
+    exit 1
+  fi
+  expected=${ref##*@refs/tags/v}
 fi
-expected=${ref##*@refs/tags/v}
 gang=$(tofu -chdir="${ROOT:-.}" output -json gang)
 endpoint=$(jq -er '.endpoint | select(type == "string" and length > 0)' <<<"$gang")
 region=$(jq -er '.region | select(type == "string" and length > 0)' <<<"$gang")

@@ -280,6 +280,7 @@ jobs:
         timeout-minutes: 360
         env:
           GANG_WORKFLOW_REF: ${{ job.workflow_ref }}
+          GANG_RELEASE_TAG: ${{ inputs.release_tag }}
         run: .gang/infra/scripts/verify-deployment.sh
       - name: Verify a real remote build
         timeout-minutes: 125
