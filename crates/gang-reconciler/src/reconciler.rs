@@ -806,8 +806,13 @@ impl Reconciler {
                 InstanceGeneration::Unknown => {}
             }
         }
+        let pending_current = Self::pending_current(pass, view);
+        let pending_stale = Self::pending_stale(pass, view);
+        let awaiting_replacement = pending_current
+            || pending_stale
+            || (view.supply.desired > census.live && view.supply.launch_failure.is_none());
         let Some(victim) = victim else {
-            return false;
+            return census.replacing > 0 && awaiting_replacement;
         };
         let target = view.needed.max(view.ceiling).max(self.planner.work(index));
         let active = active_current.saturating_add(active_stale);
@@ -818,15 +823,10 @@ impl Reconciler {
             });
             return true;
         }
-        let pending_current = Self::pending_current(pass, view);
-        let pending_stale = Self::pending_stale(pass, view);
         let unknown = view.supply.instances.iter().any(|instance| {
             instance.lifecycle != InstanceLifecycle::Terminating
                 && instance.generation == InstanceGeneration::Unknown
         });
-        let awaiting_replacement = pending_current
-            || pending_stale
-            || (view.supply.desired > census.live && view.supply.launch_failure.is_none());
         if census.replacing > 0 {
             return awaiting_replacement;
         }

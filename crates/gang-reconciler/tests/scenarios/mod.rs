@@ -17,6 +17,39 @@ use crate::support::{ARM, Harness, X86, policy, policy_named};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
 
 #[test]
+fn last_stale_replacement_drain_preserves_healthy_worker_while_current_boots() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(2).unwrap())?;
+    let idle_timeout = policy.idle_timeout;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-draining", secs(60))?;
+    serve(&mut h, "local-current", secs(60))?;
+    h.set_running("local-draining", 1)?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
+    h.set_draining("local-draining", true)?;
+    h.snapshot.cordons[0].replacing = true;
+    h.set_desired_capacity(X86, 3);
+    h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances[2].generation = InstanceGeneration::Current;
+    h.run();
+    h.advance(idle_timeout + secs(1));
+    let steps = h.run();
+    let healthy = h
+        .snapshot
+        .workers
+        .iter()
+        .find(|worker| worker.id.instance_name() == Some("local-current"))
+        .ok_or("missing healthy current worker")?;
+    assert!(
+        !healthy.draining,
+        "last stale replacement drain with pending current surge must not drain the sole healthy worker: {steps:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn pending_stale_warm_surge_preserves_the_only_serving_stale_worker() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
