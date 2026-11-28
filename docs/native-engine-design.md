@@ -716,8 +716,8 @@ tree materialization.
 ### 7.5 Compression
 
 ZSTD and IDENTITY for ByteStream (`compressed-blobs/zstd/<hash>/<size>`) and batch RPCs, through
-the `zstd` crate (already in `Cargo.lock`). Storage is uncompressed; compression is transport
-only. **Decoder bound:** the streaming decoder's output is capped at `digest.size + 1` bytes
+the `zstd` crate (already in `Cargo.lock`). S3 CAS storage can also opt into ZSTD; see the
+configuration reference for rollout requirements. **Decoder bound:** the streaming decoder's output is capped at `digest.size + 1` bytes
 (`saturating_add`); reaching the extra byte fails at once with `Rejection::DigestMismatch`,
 before hashing completes, so a compression bomb cannot exceed the declared size. Capabilities
 advertise ZSTD + IDENTITY; `gang bazelrc` does not render `--remote_cache_compression`.

@@ -102,11 +102,16 @@ variable "network" {
 variable "storage" {
   type = object({
     cache_expiration_days       = optional(number)
+    cache_compression           = optional(string)
     ca_key_deletion_window_days = optional(number)
   })
   description = "Storage tunables. Unset attributes use the storage module's defaults."
   default     = {}
   nullable    = false
+  validation {
+    condition     = var.storage.cache_compression == null ? true : contains(["none", "zstd"], var.storage.cache_compression)
+    error_message = "storage.cache_compression must be null, none, or zstd."
+  }
 }
 variable "database" {
   type = object({

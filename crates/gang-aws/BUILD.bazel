@@ -13,6 +13,7 @@ workspace_rust_library(
     ),
     deps = [
         "//crates/gang-aws-sdk:gang_aws_sdk",
+        "//crates/gang-cas:gang_cas",
         "//crates/gang-clock:gang_clock",
         "//crates/gang-os:gang_os",
         "//crates/gang-spi:gang_spi",

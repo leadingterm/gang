@@ -72,8 +72,8 @@ mod warm_scenarios;
 pub use cache::S3Cache;
 pub use config::{
     AwsConfig, AwsFleetOptions, Capacity, CooldownPolicy, ExpiryAge, KmsSignerConfig,
-    RetrySpotAfter, S3CacheConfig, S3Tuning, SinglePutMax, SinglePutMaxError, SpotFallback,
-    UsageInterval, UsageIntervalError, WorkloadTokenAlgorithm, WorkloadTokenConfig,
+    RetrySpotAfter, S3CacheConfig, S3Compression, S3Tuning, SinglePutMax, SinglePutMaxError,
+    SpotFallback, UsageInterval, UsageIntervalError, WorkloadTokenAlgorithm, WorkloadTokenConfig,
     WorkloadTokenTtl,
 };
 pub use errors::{AwsError, ScratchError};
