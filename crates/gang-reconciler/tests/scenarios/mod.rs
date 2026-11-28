@@ -17,6 +17,91 @@ use crate::support::{ARM, Harness, X86, policy, policy_named};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
 
 #[test]
+fn pending_surge_preserves_serving_capacity_during_an_existing_replacement() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(2, NonZeroU32::new(2).unwrap())?;
+    let idle_timeout = policy.idle_timeout;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-draining", secs(60))?;
+    serve(&mut h, "local-serving", secs(60))?;
+    h.set_running("local-draining", 1)?;
+    for instance in &mut h.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    h.set_draining("local-draining", true)?;
+    h.snapshot.cordons[0].replacing = true;
+    h.set_desired_capacity(X86, 3);
+    h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances.last_mut().unwrap().generation = InstanceGeneration::Current;
+    h.run();
+    h.advance(idle_timeout + secs(1));
+    let steps = h.run();
+    let serving = h
+        .snapshot
+        .workers
+        .iter()
+        .find(|worker| worker.id.instance_name() == Some("local-serving"))
+        .ok_or("missing serving worker")?;
+    assert!(
+        !serving.draining,
+        "pending replacement must not drain remaining capacity: {steps:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_current_surge_preserves_the_only_serving_stale_worker() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let idle_timeout = policy.idle_timeout;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-stale", secs(60))?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    assert!(
+        h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { to: 2, .. }))
+    );
+    h.advance(idle_timeout + secs(1));
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "unfulfilled surge must preserve serving capacity: {steps:?}"
+    );
+    h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "pending surge must preserve serving capacity: {steps:?}"
+    );
+    assert!(!steps.iter().any(|step| matches!(
+        step.action,
+        Action::StartDrain { .. } | Action::ReplaceInstance(_) | Action::Terminate { .. }
+    )));
+    h.supply_mut(X86)?.instances[1].lifecycle = InstanceLifecycle::InService;
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "unconnected surge must preserve serving capacity: {steps:?}"
+    );
+    h.connect(X86, "local-new")?;
+    let steps = h.run();
+    assert!(steps.iter().any(|step| matches!(&step.action, Action::ReplaceInstance(id) if id.as_str() == "local-stale")), "connected surge should permit replacement: {steps:?}");
+    assert_eq!(
+        h.snapshot
+            .workers
+            .iter()
+            .filter(|worker| !worker.draining)
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn mixed_unknown_generation_does_not_prevent_idle_scale_in() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(2).unwrap())?;

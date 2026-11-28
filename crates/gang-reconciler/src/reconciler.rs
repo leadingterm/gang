@@ -809,34 +809,25 @@ impl Reconciler {
         let Some(victim) = victim else {
             return false;
         };
-        if census.replacing > 0 {
-            return false;
-        }
         let target = view.needed.max(view.ceiling).max(self.planner.work(index));
         let active = active_current.saturating_add(active_stale);
-        if active > target {
+        if census.replacing == 0 && active > target {
             plan.steps.push(PlanStep {
                 fleet: index,
                 action: Action::ReplaceInstance(view.supply.instances[victim.instance].id.clone()),
             });
             return true;
         }
-        let pending_current = view.supply.instances.iter().any(|instance| {
-            instance.generation == InstanceGeneration::Current
-                && instance.lifecycle != InstanceLifecycle::Terminating
-                && (instance.lifecycle == InstanceLifecycle::Pending
-                    || !pass
-                        .hosted
-                        .workers_on(&view.policy.name, &instance.id)
-                        .any(|worker| {
-                            let worker = &pass.hosted.snapshot().workers[worker];
-                            worker.current_build && !worker.draining && !worker.paused
-                        }))
-        });
+        let pending_current = Self::pending_current(pass, view);
         let unknown = view.supply.instances.iter().any(|instance| {
             instance.lifecycle != InstanceLifecycle::Terminating
                 && instance.generation == InstanceGeneration::Unknown
         });
+        let awaiting_replacement = pending_current
+            || (view.supply.desired > census.live && view.supply.launch_failure.is_none());
+        if census.replacing > 0 {
+            return awaiting_replacement;
+        }
         if !pending_current
             && !unknown
             && view.supply.desired <= census.live
@@ -859,7 +850,22 @@ impl Reconciler {
                 return true;
             }
         }
-        false
+        awaiting_replacement
+    }
+
+    fn pending_current(pass: &Pass<'_>, view: &FleetView<'_>) -> bool {
+        view.supply.instances.iter().any(|instance| {
+            instance.generation == InstanceGeneration::Current
+                && instance.lifecycle != InstanceLifecycle::Terminating
+                && (instance.lifecycle == InstanceLifecycle::Pending
+                    || !pass
+                        .hosted
+                        .workers_on(&view.policy.name, &instance.id)
+                        .any(|worker| {
+                            let worker = &pass.hosted.snapshot().workers[worker];
+                            worker.current_build && !worker.draining && !worker.paused
+                        }))
+        })
     }
 
     fn purchase_target_after_drains(
