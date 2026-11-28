@@ -21,6 +21,7 @@ aws-smithy-runtime-api = { workspace = true }
 aws-smithy-types = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
+getrandom = { workspace = true }
 gang-aws-sdk = { workspace = true }
 gang-cas = { workspace = true }
 gang-clock = { workspace = true }

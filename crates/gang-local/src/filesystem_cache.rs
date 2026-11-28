@@ -884,6 +884,15 @@ impl ActionLru {
 impl CacheStorePort for FilesystemCache {
     type Content = FilesystemContentStore;
     type Actions = FilesystemActionStore;
+    type Uploads = crate::FilesystemUploadSessionStore;
+
+    fn upload_session_store(&self) -> Result<Self::Uploads, PortError> {
+        self.prepare().map_err(PortError::from)?;
+        Self::Uploads::new(
+            self.path.join("uploads"),
+            Arc::new(gang_clock::SystemClock::new()),
+        )
+    }
 
     fn content_store(&self) -> Result<Self::Content, PortError> {
         self.open_content_store()

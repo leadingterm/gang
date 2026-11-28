@@ -70,6 +70,12 @@ pub const CACHE_CONTENT: &str = "Content";
 /// The associated type that carries a cache's action-result store.
 pub const CACHE_ACTIONS: &str = "Actions";
 
+/// The associated type carrying durable resumable-upload staging.
+pub const CACHE_UPLOADS: &str = "Uploads";
+
+/// The trait a cache's upload-session dispatch enum implements by delegation.
+pub const UPLOAD_SESSION_STORE: &str = "UploadSessionStore";
+
 /// The trait a cache's content store dispatch enum implements by delegation.
 pub const CONTENT_STORE: &str = "ContentStore";
 
@@ -120,6 +126,10 @@ pub const DOMAINS: [Domain; 9] = [
                 Associated {
                     name: CACHE_ACTIONS,
                     delegated: &[ACTION_STORE],
+                },
+                Associated {
+                    name: CACHE_UPLOADS,
+                    delegated: &[UPLOAD_SESSION_STORE],
                 },
             ],
         }],
@@ -247,6 +257,7 @@ mod tests {
                 ("ProvisionerPort", FLEET_OPTIONS),
                 ("CacheStorePort", CACHE_CONTENT),
                 ("CacheStorePort", CACHE_ACTIONS),
+                ("CacheStorePort", CACHE_UPLOADS),
                 ("ActionLimitsPort", LIMITS_SCOPE),
             ]
         );
@@ -265,6 +276,7 @@ mod tests {
                 (FLEET_OPTIONS, &[][..]),
                 (CACHE_CONTENT, &[CONTENT_STORE][..]),
                 (CACHE_ACTIONS, &[ACTION_STORE][..]),
+                (CACHE_UPLOADS, &[UPLOAD_SESSION_STORE][..]),
                 (LIMITS_SCOPE, &[ACTION_SCOPE][..]),
             ]
         );

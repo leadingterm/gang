@@ -85,7 +85,7 @@ impl S3Backend {
         }
     }
 
-    async fn client(&self) -> &aws_sdk_s3::Client {
+    pub(crate) async fn client(&self) -> &aws_sdk_s3::Client {
         self.client
             .get_or_init(|| async {
                 let sdk = gang_aws_sdk::load(&self.config.region, &self.config.client).await;
@@ -99,8 +99,16 @@ impl S3Backend {
             .await
     }
 
-    fn bucket(&self) -> &str {
+    pub(crate) fn bucket(&self) -> &str {
         self.config.bucket.as_str()
+    }
+
+    pub(crate) fn upload_prefix(&self) -> String {
+        format!("{}uploads/", self.config.key_prefix.as_str())
+    }
+
+    pub(crate) fn wall(&self) -> Timestamp {
+        self.clock.wall()
     }
 
     fn expiry_age(&self) -> Option<ExpiryAge> {
@@ -1297,6 +1305,12 @@ mod tests {
         Replace(StoredObject),
     }
 
+    impl StoredObject {
+        fn etag(&self) -> String {
+            format!("\"{}\"", Digest::from_bytes(&self.data).hex())
+        }
+    }
+
     #[derive(Default)]
     struct MultipartUpload {
         key: String,
@@ -1312,6 +1326,7 @@ mod tests {
         next_upload_id: u64,
         head_requests: usize,
         put_requests: usize,
+        fail_upload_head: bool,
         get_requests: usize,
         after_range: Option<RangeReplacement>,
         create_multipart_requests: usize,
@@ -1335,6 +1350,7 @@ mod tests {
                 next_upload_id: 1,
                 head_requests: 0,
                 put_requests: 0,
+                fail_upload_head: false,
                 get_requests: 0,
                 after_range: None,
                 create_multipart_requests: 0,
@@ -1490,7 +1506,10 @@ mod tests {
                 if let Ok(val) = HeaderValue::from_str(&format_http_date(obj.last_modified)) {
                     headers.insert(header::LAST_MODIFIED, val);
                 }
-                headers.insert(header::ETAG, HeaderValue::from_static("\"etag\""));
+                headers.insert(
+                    header::ETAG,
+                    HeaderValue::from_str(&obj.etag()).expect("valid ETag"),
+                );
                 if let Some(value) = obj
                     .encoding
                     .as_ref()
@@ -1538,7 +1557,10 @@ mod tests {
         if let Ok(val) = HeaderValue::from_str(&format_http_date(obj.last_modified)) {
             resp_headers.insert(header::LAST_MODIFIED, val);
         }
-        resp_headers.insert(header::ETAG, HeaderValue::from_static("\"etag\""));
+        resp_headers.insert(
+            header::ETAG,
+            HeaderValue::from_str(&obj.etag()).expect("valid ETag"),
+        );
         if let Some(value) = obj
             .encoding
             .as_ref()
@@ -1625,8 +1647,31 @@ mod tests {
             return (StatusCode::OK, headers).into_response();
         }
 
+        let existing = guard.objects.get(&key);
+        if headers
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|value| value == "*")
+            && existing.is_some()
+        {
+            return StatusCode::PRECONDITION_FAILED.into_response();
+        }
+        if let Some(expected) = headers.get(header::IF_MATCH) {
+            let matches =
+                existing.is_some_and(|object| expected.as_bytes() == object.etag().as_bytes());
+            if !matches {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+        }
+        if guard.fail_upload_head
+            && key.ends_with("/head")
+            && headers.contains_key(header::IF_MATCH)
+        {
+            guard.fail_upload_head = false;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         guard.put_requests += 1;
         let now = guard.clock.wall();
+        let etag = format!("\"{}\"", Digest::from_bytes(&body).hex());
         guard.objects.insert(
             key,
             StoredObject {
@@ -1639,7 +1684,10 @@ mod tests {
             },
         );
         let mut headers = HeaderMap::new();
-        headers.insert(header::ETAG, HeaderValue::from_static("\"etag\""));
+        headers.insert(
+            header::ETAG,
+            HeaderValue::from_str(&etag).expect("valid ETag"),
+        );
         (StatusCode::OK, headers).into_response()
     }
 
@@ -1715,8 +1763,9 @@ mod tests {
     }
 
     async fn handle_delete(
-        Path((bucket, _key)): Path<(String, String)>,
+        Path((bucket, key)): Path<(String, String)>,
         uri: Uri,
+        headers: HeaderMap,
         State(state): State<Arc<Mutex<FakeS3State>>>,
     ) -> Response {
         let query = parse_query(&uri);
@@ -1730,7 +1779,161 @@ mod tests {
             guard.abort_received.notify_one();
             return StatusCode::NO_CONTENT.into_response();
         }
-        StatusCode::BAD_REQUEST.into_response()
+        if let Some(expected) = headers.get(header::IF_MATCH)
+            && guard
+                .objects
+                .get(&key)
+                .is_some_and(|object| expected.as_bytes() != object.etag().as_bytes())
+        {
+            return StatusCode::PRECONDITION_FAILED.into_response();
+        }
+        guard.objects.remove(&key);
+        StatusCode::NO_CONTENT.into_response()
+    }
+
+    #[tokio::test]
+    async fn upload_prefix_starts_reading_without_loading_all_chunk_metadata() -> TestResult {
+        Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                use gang_spi::{CacheStorePort, UploadSessionStore};
+                let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+                    1_700_000_000_000,
+                )));
+                let fake = FakeS3::start("example-bucket", clock.clone()).await?;
+                let store = make_cache(&fake, clock, json!({}))
+                    .await?
+                    .upload_session_store()?;
+                let session = Digest::from_bytes(b"streaming-prefix");
+                let mut offset = 0;
+                for value in 0..129_u8 {
+                    let bytes = Bytes::from(vec![value; 64 * 1024]);
+                    store.append(session, offset, bytes.clone()).await?;
+                    offset += u64::try_from(bytes.len())?;
+                }
+                let before = {
+                    let state = fake.state.lock();
+                    state.get_requests + state.head_requests
+                };
+                let mut prefix = store.load(session).await?.ok_or("missing prefix")?;
+                assert_eq!(prefix.size, offset);
+                assert_eq!(
+                    prefix.chunks.next().await.ok_or("missing first chunk")??,
+                    Bytes::from(vec![0; 64 * 1024])
+                );
+                let after = {
+                    let state = fake.state.lock();
+                    state.get_requests + state.head_requests
+                };
+                assert!(
+                    after - before <= 16,
+                    "first prefix chunk took {} storage reads for 129 chunks",
+                    after - before
+                );
+                for value in 1..129_u8 {
+                    assert_eq!(
+                        prefix.chunks.next().await.ok_or("missing chunk")??,
+                        Bytes::from(vec![value; 64 * 1024])
+                    );
+                }
+                assert!(prefix.chunks.next().await.is_none());
+                store.remove(session).await?;
+                Ok(())
+            },
+        ))
+        .await?
+    }
+
+    #[tokio::test]
+    async fn cancelled_upload_append_accepts_different_retry_chunk_boundaries() -> TestResult {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            use gang_spi::{CacheStorePort, UploadAppend, UploadSessionStore};
+            let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+                1_700_000_000_000,
+            )));
+            let fake = FakeS3::start("example-bucket", clock.clone()).await?;
+            let store = make_cache(&fake, clock, json!({}))
+                .await?
+                .upload_session_store()?;
+            let session = Digest::from_bytes(b"cancelled-before-head");
+            store.append(session, 0, Bytes::new()).await?;
+            fake.state.lock().fail_upload_head = true;
+            assert!(
+                store
+                    .append(session, 0, Bytes::from_static(b"abc"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                store.load(session).await?.ok_or("known upload lost")?.size,
+                0
+            );
+            assert_eq!(
+                store
+                    .append(session, 0, Bytes::from_static(b"abcdef"))
+                    .await?,
+                UploadAppend::Appended
+            );
+            assert_eq!(
+                store
+                    .load(session)
+                    .await?
+                    .ok_or("retried upload lost")?
+                    .collect()
+                    .await?,
+                b"abcdef".as_slice()
+            );
+            store.remove(session).await?;
+            assert!(store.load(session).await?.is_none());
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn upload_sessions_share_atomic_offsets_across_backends_and_expire() -> TestResult {
+        Box::pin(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            async {
+                use gang_spi::{CacheStorePort, UploadSessionStore};
+                let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+                    1_700_000_000_000,
+                )));
+                let fake = FakeS3::start("example-bucket", clock.clone()).await?;
+                let first = make_cache(&fake, clock.clone(), json!({"key_prefix": "test/"}))
+                    .await?
+                    .upload_session_store()?;
+                Box::pin(gang_testkit::upload_session_contract(&first)).await?;
+                let second = make_cache(&fake, clock.clone(), json!({"key_prefix": "test/"}))
+                    .await?
+                    .upload_session_store()?;
+                let session = Digest::from_bytes(b"replacement");
+                first
+                    .append(session, 0, Bytes::from_static(b"persisted"))
+                    .await?;
+                assert_eq!(
+                    second
+                        .load(session)
+                        .await?
+                        .ok_or("successor lost upload")?
+                        .collect()
+                        .await?,
+                    b"persisted".as_slice()
+                );
+                clock.advance(gang_spi::UPLOAD_SESSION_TTL / 2);
+                second
+                    .append(session, 9, Bytes::from_static(b"tail"))
+                    .await?;
+                clock.advance(gang_spi::UPLOAD_SESSION_TTL / 2);
+                assert!(second.load(session).await?.is_none());
+                assert!(
+                    fake.state.lock().objects.is_empty(),
+                    "expiry and commit cleanup must remove staging objects"
+                );
+                Ok(())
+            },
+        ))
+        .await?
     }
 
     fn parse_completed_part_numbers(xml: &[u8]) -> Vec<i32> {

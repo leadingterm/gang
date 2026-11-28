@@ -25,6 +25,8 @@ mod config;
 mod errors;
 mod file_signer;
 mod filesystem_cache;
+mod uploads;
+
 mod fleet;
 mod host_identity;
 mod imds;
@@ -48,3 +50,4 @@ pub use filesystem_cache::{
 };
 pub use plugin::Local;
 pub use processes::{INSTANCE_ENV, INSTANCE_SECRET_ENV, bootstrap_worker};
+pub use uploads::FilesystemUploadSessionStore;

@@ -633,6 +633,11 @@ mod tests {
     impl CacheStorePort for SpyCache {
         type Content = MemoryContentStore;
         type Actions = MemoryActionStore;
+        type Uploads = gang_testkit::MemoryUploadSessionStore;
+
+        fn upload_session_store(&self) -> Result<Self::Uploads, PortError> {
+            Ok(Self::Uploads::default())
+        }
 
         fn content_store(&self) -> Result<Self::Content, PortError> {
             self.content_calls.fetch_add(1, Ordering::SeqCst);

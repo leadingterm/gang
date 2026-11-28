@@ -55,6 +55,7 @@ mod schema;
 mod scratch_port;
 mod signer_port;
 mod stored_scaling;
+mod upload_store;
 
 pub use authentication_port::{
     Authenticated, AuthenticationHost, AuthenticationPort, AuthorityRequest, Capabilities,
@@ -126,3 +127,4 @@ pub use schema::SchemaMismatch;
 pub use scratch_port::{MountedScratchVolume, ScratchVolumePort};
 pub use signer_port::{CertificateSignerPort, SignatureAlgorithm};
 pub use stored_scaling::{StoredScalingKind, StoredScalingKindError};
+pub use upload_store::{UPLOAD_SESSION_TTL, UploadAppend, UploadSessionStore};

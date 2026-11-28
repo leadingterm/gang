@@ -74,6 +74,8 @@ mod signer;
 /// The contract suite that every `CertificateSignerPort` implementation must pass.
 pub mod signer_contract;
 mod stores;
+mod uploads;
+
 mod subscriber;
 mod test_result;
 mod tls_authority;
@@ -116,4 +118,5 @@ pub use test_result::TestResult;
 pub use tls_authority::{
     ExtendedKeyUsagePurpose, TestAuthority, TestLeaf, TlsFixtureError, Window,
 };
+pub use uploads::{MemoryUploadSessionStore, upload_session_contract};
 pub use worker::{worker_id, worker_on};

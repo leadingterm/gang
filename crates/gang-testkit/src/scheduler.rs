@@ -2,6 +2,7 @@
 //! listener's gate applied to its requests, and a worker side that records every spec it is
 //! asked to run and behaves as scripted.
 
+use gang_spi::UploadSessionStore;
 use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
@@ -988,6 +989,7 @@ impl SchedulerPort for FakeScheduler {
     async fn run_controller<
         C: ContentStore,
         Ac: ActionStore,
+        U: UploadSessionStore,
         P: RequestGate,
         W: RequestGate,
         A: ApiService,
@@ -995,7 +997,7 @@ impl SchedulerPort for FakeScheduler {
         &self,
         spec: &ControllerSpec<'_>,
         connections: ControllerConnections<P, W, A>,
-        _stores: ControllerStores<C, Ac>,
+        _stores: ControllerStores<C, Ac, U>,
         ready: ControllerReady,
     ) -> Result<(), PortError> {
         if self.published.borrow().is_some() {
@@ -1341,8 +1343,13 @@ mod tests {
         }
     }
 
-    fn test_stores() -> ControllerStores<crate::MemoryContentStore, crate::MemoryActionStore> {
+    fn test_stores() -> ControllerStores<
+        crate::MemoryContentStore,
+        crate::MemoryActionStore,
+        crate::MemoryUploadSessionStore,
+    > {
         ControllerStores {
+            uploads: Arc::new(crate::MemoryUploadSessionStore::default()),
             content: Arc::new(crate::MemoryContentStore::new()),
             actions: Arc::new(crate::MemoryActionStore::new()),
         }

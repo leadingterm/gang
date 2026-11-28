@@ -111,6 +111,11 @@ impl S3Cache {
 impl CacheStorePort for S3Cache {
     type Content = S3ContentStore;
     type Actions = S3ActionStore;
+    type Uploads = crate::S3UploadSessionStore;
+
+    fn upload_session_store(&self) -> Result<Self::Uploads, PortError> {
+        Ok(Self::Uploads::new(Arc::clone(&self.backend)))
+    }
 
     fn content_store(&self) -> Result<Self::Content, PortError> {
         Ok(self.s3_content_store())

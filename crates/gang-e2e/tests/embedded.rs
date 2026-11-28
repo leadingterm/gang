@@ -182,8 +182,11 @@ impl ActionStore for TrackedActionStore {
 }
 
 /// Fresh in-memory controller stores with live usage reporting.
-fn memory_stores() -> ControllerStores<TrackedContentStore, TrackedActionStore> {
+fn memory_stores()
+-> ControllerStores<TrackedContentStore, TrackedActionStore, gang_testkit::MemoryUploadSessionStore>
+{
     ControllerStores {
+        uploads: Arc::new(gang_testkit::MemoryUploadSessionStore::default()),
         content: Arc::new(TrackedContentStore::default()),
         actions: Arc::new(TrackedActionStore::default()),
     }

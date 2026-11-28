@@ -1,5 +1,6 @@
 //! Scheduler: the embedded remote execution scheduler, its workers, and what it holds.
 
+use crate::UploadSessionStore;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -142,6 +143,7 @@ pub trait SchedulerPort: Send + Sync {
     async fn run_controller<
         C: ContentStore,
         Ac: ActionStore,
+        U: UploadSessionStore,
         P: RequestGate,
         W: RequestGate,
         A: ApiService,
@@ -149,7 +151,7 @@ pub trait SchedulerPort: Send + Sync {
         &self,
         spec: &ControllerSpec<'_>,
         connections: ControllerConnections<P, W, A>,
-        stores: ControllerStores<C, Ac>,
+        stores: ControllerStores<C, Ac, U>,
         ready: ControllerReady,
     ) -> Result<(), PortError>;
 
@@ -647,18 +649,21 @@ pub struct ClientTls<'a> {
 
 /// Typed content and action stores passed to [`SchedulerPort::run_controller`].
 #[derive(Debug)]
-pub struct ControllerStores<C, A> {
+pub struct ControllerStores<C, A, U> {
     /// Content-addressed blob store.
     pub content: Arc<C>,
     /// Action-result cache store.
     pub actions: Arc<A>,
+    /// Shared resumable-upload staging, independent of this controller's lifetime.
+    pub uploads: Arc<U>,
 }
 
-impl<C, A> Clone for ControllerStores<C, A> {
+impl<C, A, U> Clone for ControllerStores<C, A, U> {
     fn clone(&self) -> Self {
         Self {
             content: Arc::clone(&self.content),
             actions: Arc::clone(&self.actions),
+            uploads: Arc::clone(&self.uploads),
         }
     }
 }

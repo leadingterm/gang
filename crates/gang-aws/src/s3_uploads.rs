@@ -1,0 +1,464 @@
+//! Shared upload prefixes backed by immutable, balanced chunk trees and a conditional S3 head.
+
+use std::sync::Arc;
+
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_smithy_runtime_api::client::result::SdkError;
+use aws_smithy_types::byte_stream::ByteStream;
+use bytes::Bytes;
+use futures::stream;
+use gang_aws_sdk::call_error;
+use gang_clock::Timestamp;
+use gang_spi::{
+    BlobStream, PortError, Rejection, UPLOAD_SESSION_TTL, UploadAppend, UploadSessionStore,
+};
+use gang_types::Digest;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::errors::AwsError;
+use crate::s3_store::S3Backend;
+
+// A u64-sized prefix has at most 64 balanced roots and 64 levels. Traversal therefore
+// retains at most 128 references, independently of the number of chunks in the upload.
+const MAX_ROOTS: usize = u64::BITS as usize;
+const MAX_HEAD_BYTES: u64 = 16 * 1024;
+const MAX_BRANCH_BYTES: u64 = 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tree {
+    hash: String,
+    size: u64,
+    height: u32,
+}
+
+impl Tree {
+    fn valid(&self) -> bool {
+        hash_key(&self.hash)
+            && 1_u64
+                .checked_shl(self.height)
+                .is_some_and(|minimum| self.size >= minimum)
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.height == 0 { "chunks" } else { "nodes" }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Branch {
+    left: Tree,
+    right: Tree,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Head {
+    generation: String,
+    size: u64,
+    roots: Vec<Tree>,
+    created: Timestamp,
+}
+
+struct Loaded {
+    head: Head,
+    etag: String,
+}
+struct Object {
+    bytes: Bytes,
+    etag: String,
+}
+
+/// S3-backed resumable uploads, shared by independently started controllers.
+#[derive(Debug, Clone)]
+pub struct S3UploadSessionStore {
+    backend: Arc<S3Backend>,
+    prefix: Arc<str>,
+}
+
+impl S3UploadSessionStore {
+    pub(crate) fn new(backend: Arc<S3Backend>) -> Self {
+        let prefix = Arc::from(backend.upload_prefix());
+        Self { backend, prefix }
+    }
+
+    fn head_key(&self, session: Digest) -> String {
+        format!("{}{}/head", self.prefix, session.hex())
+    }
+
+    fn tree_key(&self, session: Digest, generation: &str, tree: &Tree) -> String {
+        format!(
+            "{}{}/{generation}/{}/{}",
+            self.prefix,
+            session.hex(),
+            tree.kind(),
+            tree.hash
+        )
+    }
+
+    async fn object(&self, key: &str, limit: u64) -> Result<Option<Object>, PortError> {
+        let result = self
+            .backend
+            .client()
+            .await
+            .get_object()
+            .bucket(self.backend.bucket())
+            .key(key)
+            .send()
+            .await;
+        let object = match result {
+            Ok(object) => object,
+            Err(error) if matches!(&error, SdkError::ServiceError(service) if service.raw().status().as_u16() == 404) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(AwsError::from(call_error("GetObject", error)).into()),
+        };
+        if object
+            .content_length()
+            .and_then(|size| u64::try_from(size).ok())
+            .is_none_or(|size| size > limit)
+        {
+            return Err(AwsError::malformed("GetObject", "bounded upload object").into());
+        }
+        let etag = object
+            .e_tag()
+            .ok_or_else(|| AwsError::malformed("GetObject", "upload ETag"))?
+            .to_owned();
+        let bytes = object
+            .body
+            .collect()
+            .await
+            .map_err(PortError::unavailable)?
+            .into_bytes();
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+            return Err(AwsError::malformed("GetObject", "bounded upload body").into());
+        }
+        Ok(Some(Object { bytes, etag }))
+    }
+
+    async fn head(&self, session: Digest) -> Result<Option<Loaded>, PortError> {
+        let Some(object) = self.object(&self.head_key(session), MAX_HEAD_BYTES).await? else {
+            return Ok(None);
+        };
+        let head: Head = serde_json::from_slice(&object.bytes).map_err(PortError::backend)?;
+        let mut size = Some(0_u64);
+        let mut height = u64::BITS;
+        if !hash_key(&head.generation) || head.roots.len() > MAX_ROOTS {
+            return Err(AwsError::malformed("GetObject", "valid upload head").into());
+        }
+        for root in &head.roots {
+            if !root.valid() || root.height >= height {
+                return Err(AwsError::malformed("GetObject", "balanced upload roots").into());
+            }
+            height = root.height;
+            size = size.and_then(|size| size.checked_add(root.size));
+        }
+        if size != Some(head.size) {
+            return Err(AwsError::malformed("GetObject", "contiguous upload prefix").into());
+        }
+        Ok(Some(Loaded {
+            head,
+            etag: object.etag,
+        }))
+    }
+
+    async fn live_head(&self, session: Digest) -> Result<Option<Loaded>, PortError> {
+        loop {
+            let Some(loaded) = self.head(session).await? else {
+                return Ok(None);
+            };
+            if self
+                .backend
+                .wall()
+                .saturating_duration_since(loaded.head.created)
+                < UPLOAD_SESSION_TTL
+            {
+                return Ok(Some(loaded));
+            }
+            if self.remove_head(session, loaded).await? {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn create(&self) -> Result<Head, PortError> {
+        let mut random = [0; 32];
+        getrandom::fill(&mut random).map_err(PortError::unavailable)?;
+        Ok(Head {
+            generation: Digest::from_bytes(&random).hex(),
+            size: 0,
+            roots: Vec::new(),
+            created: self.backend.wall(),
+        })
+    }
+
+    async fn put_immutable(&self, key: String, bytes: Bytes) -> Result<(), PortError> {
+        let result = self
+            .backend
+            .client()
+            .await
+            .put_object()
+            .bucket(self.backend.bucket())
+            .key(key)
+            .if_none_match("*")
+            .body(ByteStream::from(bytes))
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if status(&error) == Some(412) => Ok(()),
+            Err(error) => Err(AwsError::from(call_error("PutObject", error)).into()),
+        }
+    }
+
+    async fn merge(
+        &self,
+        session: Digest,
+        generation: &str,
+        left: Tree,
+        right: Tree,
+    ) -> Result<Tree, PortError> {
+        let size = left
+            .size
+            .checked_add(right.size)
+            .ok_or_else(|| PortError::refused(Rejection::ResourceExhausted))?;
+        let height = left.height + 1;
+        let bytes =
+            Bytes::from(serde_json::to_vec(&Branch { left, right }).map_err(PortError::backend)?);
+        let root = Tree {
+            hash: Digest::from_bytes(&bytes).hex(),
+            size,
+            height,
+        };
+        self.put_immutable(self.tree_key(session, generation, &root), bytes)
+            .await?;
+        Ok(root)
+    }
+
+    async fn branch(
+        &self,
+        session: Digest,
+        generation: &str,
+        root: &Tree,
+    ) -> Result<Branch, PortError> {
+        let object = self
+            .object(&self.tree_key(session, generation, root), MAX_BRANCH_BYTES)
+            .await?
+            .ok_or_else(|| AwsError::malformed("GetObject", "upload branch"))?;
+        let branch: Branch = serde_json::from_slice(&object.bytes).map_err(PortError::backend)?;
+        let height = root.height.checked_sub(1);
+        if !branch.left.valid()
+            || !branch.right.valid()
+            || Some(branch.left.height) != height
+            || Some(branch.right.height) != height
+            || branch.left.size.checked_add(branch.right.size) != Some(root.size)
+        {
+            return Err(AwsError::malformed("GetObject", "balanced upload branch").into());
+        }
+        Ok(branch)
+    }
+
+    async fn chunk(
+        &self,
+        session: Digest,
+        generation: &str,
+        root: &Tree,
+    ) -> Result<Bytes, PortError> {
+        let object = self
+            .object(&self.tree_key(session, generation, root), root.size)
+            .await?
+            .ok_or_else(|| AwsError::malformed("GetObject", "upload chunk"))?;
+        if u64::try_from(object.bytes.len()).unwrap_or(u64::MAX) != root.size {
+            return Err(AwsError::malformed("GetObject", "complete upload chunk").into());
+        }
+        Ok(object.bytes)
+    }
+
+    async fn publish(
+        &self,
+        session: Digest,
+        etag: Option<&str>,
+        head: &Head,
+    ) -> Result<UploadAppend, PortError> {
+        let body = serde_json::to_vec(head).map_err(PortError::backend)?;
+        let request = self
+            .backend
+            .client()
+            .await
+            .put_object()
+            .bucket(self.backend.bucket())
+            .key(self.head_key(session))
+            .body(ByteStream::from(body));
+        let request = if let Some(etag) = etag {
+            request.if_match(etag)
+        } else {
+            request.if_none_match("*")
+        };
+        match request.send().await {
+            Ok(_) => Ok(UploadAppend::Appended),
+            Err(error) if matches!(status(&error), Some(409 | 412)) => Ok(UploadAppend::Conflict),
+            Err(error) => Err(AwsError::from(call_error("PutObject", error)).into()),
+        }
+    }
+
+    async fn remove_head(&self, session: Digest, loaded: Loaded) -> Result<bool, PortError> {
+        let result = self
+            .backend
+            .client()
+            .await
+            .delete_object()
+            .bucket(self.backend.bucket())
+            .key(self.head_key(session))
+            .if_match(loaded.etag)
+            .send()
+            .await;
+        match result {
+            Ok(_) => {}
+            Err(error) if matches!(status(&error), Some(409 | 412)) => return Ok(false),
+            Err(error) => return Err(AwsError::from(call_error("DeleteObject", error)).into()),
+        }
+        let mut stack = loaded.head.roots;
+        while let Some(root) = stack.pop() {
+            if root.height != 0 {
+                let branch = self.branch(session, &loaded.head.generation, &root).await?;
+                stack.push(branch.right);
+                stack.push(branch.left);
+            }
+            self.delete_tree(session, &loaded.head.generation, &root)
+                .await?;
+        }
+        // Bucket lifecycle reclaims unpublished objects left by ambiguous/cancelled appends;
+        // deleting those could race a still-publishing conditional append.
+        Ok(true)
+    }
+
+    async fn delete_tree(
+        &self,
+        session: Digest,
+        generation: &str,
+        root: &Tree,
+    ) -> Result<(), PortError> {
+        self.backend
+            .client()
+            .await
+            .delete_object()
+            .bucket(self.backend.bucket())
+            .key(self.tree_key(session, generation, root))
+            .send()
+            .await
+            .map_err(|error| AwsError::from(call_error("DeleteObject", error)))?;
+        Ok(())
+    }
+}
+
+fn hash_key(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn status<E>(error: &SdkError<E, HttpResponse>) -> Option<u16> {
+    match error {
+        SdkError::ServiceError(service) => Some(service.raw().status().as_u16()),
+        _ => None,
+    }
+}
+
+fn chunk_hash(offset: u64, bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(offset.to_le_bytes());
+    hash.update(bytes);
+    Digest::new(hash.finalize().into(), 0).hex()
+}
+
+impl UploadSessionStore for S3UploadSessionStore {
+    async fn load(&self, session: Digest) -> Result<Option<BlobStream>, PortError> {
+        let Some(loaded) = self.live_head(session).await? else {
+            return Ok(None);
+        };
+        let size = loaded.head.size;
+        let mut roots = loaded.head.roots;
+        roots.reverse();
+        let chunks = stream::try_unfold(
+            (self.clone(), loaded.head.generation, roots),
+            move |(store, generation, mut stack)| async move {
+                while let Some(root) = stack.pop() {
+                    if root.height == 0 {
+                        let bytes = store.chunk(session, &generation, &root).await?;
+                        return Ok(Some((bytes, (store, generation, stack))));
+                    }
+                    let branch = store.branch(session, &generation, &root).await?;
+                    stack.push(branch.right);
+                    stack.push(branch.left);
+                }
+                Ok(None)
+            },
+        );
+        Ok(Some(BlobStream {
+            size,
+            chunks: Box::pin(chunks),
+        }))
+    }
+
+    async fn append(
+        &self,
+        session: Digest,
+        offset: u64,
+        bytes: Bytes,
+    ) -> Result<UploadAppend, PortError> {
+        let (mut head, etag) = if let Some(loaded) = self.live_head(session).await? {
+            (loaded.head, Some(loaded.etag))
+        } else {
+            if offset != 0 {
+                return Ok(UploadAppend::Conflict);
+            }
+            (self.create()?, None)
+        };
+        if head.size != offset {
+            return Ok(UploadAppend::Conflict);
+        }
+        if bytes.is_empty() {
+            return if etag.is_some() {
+                Ok(UploadAppend::Appended)
+            } else {
+                self.publish(session, None, &head).await
+            };
+        }
+        let size = offset
+            .checked_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| PortError::refused(Rejection::ResourceExhausted))?;
+        let mut root = Tree {
+            hash: chunk_hash(offset, &bytes),
+            size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            height: 0,
+        };
+        self.put_immutable(self.tree_key(session, &head.generation, &root), bytes)
+            .await?;
+        while head
+            .roots
+            .last()
+            .is_some_and(|previous| previous.height == root.height)
+        {
+            let previous = head
+                .roots
+                .pop()
+                .ok_or_else(|| AwsError::malformed("PutObject", "upload root"))?;
+            root = self
+                .merge(session, &head.generation, previous, root)
+                .await?;
+        }
+        head.roots.push(root);
+        head.size = size;
+        self.publish(session, etag.as_deref(), &head).await
+    }
+
+    async fn remove(&self, session: Digest) -> Result<(), PortError> {
+        while let Some(loaded) = self.head(session).await? {
+            if self.remove_head(session, loaded).await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}

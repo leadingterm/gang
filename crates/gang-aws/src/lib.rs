@@ -48,6 +48,8 @@ mod names;
 mod plugin;
 mod s3_existence;
 mod s3_store;
+mod s3_uploads;
+
 mod scratch;
 mod signer;
 
@@ -80,4 +82,5 @@ pub use errors::{AwsError, ScratchError};
 pub use names::{AwsNameError, BucketName, FleetTagKey, KeyId, KeyPrefix, MountPoint};
 pub use plugin::Aws;
 pub use s3_store::{S3ActionStore, S3ContentStore};
+pub use s3_uploads::S3UploadSessionStore;
 pub use signer::KmsSigner;

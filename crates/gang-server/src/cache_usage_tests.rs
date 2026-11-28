@@ -42,6 +42,11 @@ impl ScriptedCache {
 impl CacheStorePort for ScriptedCache {
     type Content = MemoryContentStore;
     type Actions = MemoryActionStore;
+    type Uploads = gang_testkit::MemoryUploadSessionStore;
+
+    fn upload_session_store(&self) -> Result<Self::Uploads, PortError> {
+        Ok(Self::Uploads::default())
+    }
 
     fn content_store(&self) -> Result<Self::Content, PortError> {
         Err(PortError::unavailable("not used"))

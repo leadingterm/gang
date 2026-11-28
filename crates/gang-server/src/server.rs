@@ -142,6 +142,7 @@ type ControllerListening<D> = ControllerConnections<
 type DeploymentStores<D> = ControllerStores<
     <<D as Deployment>::Cache as CacheStorePort>::Content,
     <<D as Deployment>::Cache as CacheStorePort>::Actions,
+    <<D as Deployment>::Cache as CacheStorePort>::Uploads,
 >;
 
 /// Treat a sent or dropped stop signal alike.
@@ -856,10 +857,7 @@ async fn drain_original<D: Deployment>(
 async fn drive_original<D: Deployment>(
     context: &LeadContext<'_, D>,
     spec: &ControllerSpec<'_>,
-    stores: ControllerStores<
-        <D::Cache as CacheStorePort>::Content,
-        <D::Cache as CacheStorePort>::Actions,
-    >,
+    stores: DeploymentStores<D>,
     (connections, mut ends, stop_sender): (
         ControllerListening<D>,
         ListenerEnds,
@@ -1098,7 +1096,16 @@ impl<D: Deployment> Server<D> {
                 .action_store(&self.actions.environment)
                 .map_err(ServerError::Cache)?,
         );
-        Ok(ControllerStores { content, actions })
+        let uploads = Arc::new(
+            self.cache
+                .upload_session_store()
+                .map_err(ServerError::Cache)?,
+        );
+        Ok(ControllerStores {
+            content,
+            actions,
+            uploads,
+        })
     }
 
     /// Runs the server until `shutdown` completes or a component fails. On shutdown, each
