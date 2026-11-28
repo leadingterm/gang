@@ -876,11 +876,13 @@ impl Reconciler {
             instance.generation == InstanceGeneration::Stale
                 && instance.lifecycle != InstanceLifecycle::Terminating
                 && (instance.lifecycle == InstanceLifecycle::Pending
-                    || pass
+                    || !pass
                         .hosted
                         .workers_on(&view.policy.name, &instance.id)
-                        .next()
-                        .is_none())
+                        .any(|worker| {
+                            let worker = &pass.hosted.snapshot().workers[worker];
+                            worker.draining || (worker.current_build && !worker.paused)
+                        }))
         })
     }
 

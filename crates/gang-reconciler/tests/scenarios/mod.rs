@@ -50,6 +50,13 @@ fn pending_stale_warm_surge_preserves_the_only_serving_stale_worker() -> TestRes
         !h.snapshot.workers[0].draining,
         "unconnected InService stale warm surge must not drain the sole serving worker: {steps:?}"
     );
+    h.connect(X86, "local-warm-stale")?;
+    h.snapshot.workers[1].paused = true;
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "paused stale warm surge must not drain the sole serving worker: {steps:?}"
+    );
     Ok(())
 }
 
