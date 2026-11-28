@@ -121,38 +121,38 @@ fn noop_namespaces_are_skipped() {
 }
 
 #[test]
-fn bound_tree_read_only_verdicts_cover_bwrap_and_noop() {
+fn bound_tree_isolated_verdicts_cover_bwrap_and_noop() {
     let protected = BoundTreeReport {
-        chmod_erofs: true,
-        write_denied: true,
+        write_succeeded: true,
+        symlink_succeeded: true,
         intact: true,
     };
-    let passed = verdict::bound_tree_read_only(Sandbox::Bwrap, &protected);
-    assert_eq!(passed.name, names::integrity::BOUND_TREE_READ_ONLY);
+    let passed = verdict::bound_tree_isolated(Sandbox::Bwrap, &protected);
+    assert_eq!(passed.name, names::integrity::BOUND_TREE_ISOLATED);
     assert!(passed.is_passed());
 
-    let skipped = verdict::bound_tree_read_only(Sandbox::Noop, &protected);
-    assert_eq!(skipped.name, names::integrity::BOUND_TREE_READ_ONLY);
+    let skipped = verdict::bound_tree_isolated(Sandbox::Noop, &protected);
+    assert_eq!(skipped.name, names::integrity::BOUND_TREE_ISOLATED);
     assert!(skipped.is_skipped());
 
     for bad in [
         BoundTreeReport {
-            chmod_erofs: false,
-            write_denied: true,
+            write_succeeded: false,
+            symlink_succeeded: true,
             intact: true,
         },
         BoundTreeReport {
-            chmod_erofs: true,
-            write_denied: false,
+            write_succeeded: true,
+            symlink_succeeded: false,
             intact: true,
         },
         BoundTreeReport {
-            chmod_erofs: true,
-            write_denied: true,
+            write_succeeded: true,
+            symlink_succeeded: true,
             intact: false,
         },
     ] {
-        assert!(verdict::bound_tree_read_only(Sandbox::Bwrap, &bad).is_failure());
+        assert!(verdict::bound_tree_isolated(Sandbox::Bwrap, &bad).is_failure());
     }
 }
 

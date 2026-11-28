@@ -298,22 +298,18 @@ pub fn poison_attempted(poison: &PoisonReport) -> Check {
     })
 }
 
-/// Whether a read-only bound input subtree rejected `chmod` with `EROFS`, denied writes, and stayed
-/// intact under `bwrap`; skipped under the `noop` sandbox.
-pub fn bound_tree_read_only(sandbox: Sandbox, report: &BoundTreeReport) -> Check {
-    const NAME: &str = names::integrity::BOUND_TREE_READ_ONLY;
+/// Whether writes succeeded in an isolated cached subtree and the next action saw the original.
+pub fn bound_tree_isolated(sandbox: Sandbox, report: &BoundTreeReport) -> Check {
+    const NAME: &str = names::integrity::BOUND_TREE_ISOLATED;
     match sandbox {
-        Sandbox::Noop => Check::skipped(
-            NAME,
-            "the noop sandbox does not mount read-only input trees",
-        ),
+        Sandbox::Noop => Check::skipped(NAME, "the noop sandbox does not mount cached input trees"),
         Sandbox::Bwrap => Check::expect(
             NAME,
-            report.chmod_erofs && report.write_denied && report.intact,
+            report.write_succeeded && report.symlink_succeeded && report.intact,
             || {
                 format!(
-                    "expected chmod_erofs=yes, write_denied=yes, intact=yes; got chmod_erofs={}, write_denied={}, intact={}",
-                    report.chmod_erofs, report.write_denied, report.intact
+                    "expected write_succeeded=yes, symlink_succeeded=yes, intact=yes; got write_succeeded={}, symlink_succeeded={}, intact={}",
+                    report.write_succeeded, report.symlink_succeeded, report.intact
                 )
             },
         ),

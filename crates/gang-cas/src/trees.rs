@@ -1,8 +1,8 @@
 //! Bind-only immutable directory tree cache ([`TreeCache`]) backed by [`DiskCas`] and
 //! [`SingleFlight`].
 //!
-//! Materialized trees live under `<trees_root>/<hex>-<size>` with read-only permissions (`0555`
-//! directories, `0444`/`0555` files hardlinked from [`DiskCas`]) and deterministic timestamps
+//! Materialized trees live under `<trees_root>/<hex>-<size>` with `0755` directories,
+//! `0444`/`0555` files hardlinked from [`DiskCas`], and deterministic timestamps
 //! (`2000-01-01T00:00:00Z`). No manifest file is written and no clone/link-loop fallback exists:
 //! if caps cannot be satisfied without evicting leased trees, [`TreeCache::get_or_materialize`]
 //! returns `Ok(None)` so the caller stages files directly.
@@ -1206,10 +1206,8 @@ fn build_and_publish_tree(
         }
     }
 
-    // Normalize subdirectories bottom-up to deterministic mtime and `0555` BEFORE moving
-    // `tmp_dir` into `final_path`. Keep `tmp_dir` itself owner-writable during `rename` because
-    // macOS requires write permission on a moved directory to update its `..` entry, then
-    // normalize `final_path` to `0555` immediately after `rename` before publication in the index.
+    // Normalize subdirectories bottom-up before publication; macOS requires the root directory
+    // to remain owner-writable while its `..` entry is updated by rename.
     let mut dirs_bottom_up = plan.dirs.clone();
     dirs_bottom_up.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     for rel_dir in &dirs_bottom_up {
@@ -1250,6 +1248,7 @@ fn normalize_dir(path: &Path, times: &Timestamps) -> io::Result<()> {
     )?;
     futimens(&fd, times)?;
     let read_exec_all = Mode::RUSR
+        .union(Mode::WUSR)
         .union(Mode::XUSR)
         .union(Mode::RGRP)
         .union(Mode::XGRP)
@@ -1769,11 +1768,11 @@ mod tests {
         assert_eq!(tool_meta.ino(), cas_tool_meta.ino());
         assert_eq!(tool_meta.permissions().mode() & 0o777, 0o555);
 
-        // Directories carry 0555 + deterministic mtime.
+        // Directories carry 0755 + deterministic mtime.
         let root_meta = fs::metadata(lease.path())?;
         let bin_meta = fs::metadata(lease.path().join("bin"))?;
-        assert_eq!(root_meta.permissions().mode() & 0o777, 0o555);
-        assert_eq!(bin_meta.permissions().mode() & 0o777, 0o555);
+        assert_eq!(root_meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(bin_meta.permissions().mode() & 0o777, 0o755);
         assert_eq!(
             u64::try_from(bin_meta.mtime()).unwrap_or(0),
             DETERMINISTIC_MTIME_SECS

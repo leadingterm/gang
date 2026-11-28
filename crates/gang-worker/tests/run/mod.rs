@@ -127,7 +127,7 @@ async fn wrong_image_is_rejected_before_enrollment_and_registration() {
                 environment: "2222222222222222222222222222222222222222222222222222222222222222"
                     .parse()
                     .expect("valid E2 identity"),
-                binds_read_only: false,
+                supports_tree_cache: false,
             })
         },
         future::pending(),
@@ -182,7 +182,7 @@ async fn selected_root_is_pinned_before_identity_and_serialization() {
                     .expect("pinned identity")
                     .parse()
                     .expect("valid identity"),
-                binds_read_only: false,
+                supports_tree_cache: false,
             })
         },
         future::pending(),
@@ -1728,7 +1728,7 @@ async fn a_restart_with_a_filled_fast_cas_keeps_the_cold_start_budget() {
 
 #[tokio::test]
 async fn trees_directory_requires_read_only_binds_and_input_trees_bind() {
-    for (binds_read_only, input_trees, expect_trees) in [
+    for (supports_tree_cache, input_trees, expect_trees) in [
         (true, gang_config::InputTrees::Bind, true),
         (false, gang_config::InputTrees::Bind, false),
         (true, gang_config::InputTrees::Link, false),
@@ -1741,7 +1741,7 @@ async fn trees_directory_requires_read_only_binds_and_input_trees_bind() {
             harness.parts(false),
             settings,
             harness.build_limits(),
-            harness.build_sandbox_with(binds_read_only),
+            harness.build_sandbox_with(supports_tree_cache),
             future::pending(),
         )
         .await

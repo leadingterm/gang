@@ -20,8 +20,8 @@ use gang_types::ActionEnvironment;
 pub struct SandboxInfo {
     /// Action environment identity reported by the selected sandbox.
     pub environment: ActionEnvironment,
-    /// Whether the selected sandbox bind-mounts read-only input trees.
-    pub binds_read_only: bool,
+    /// Whether the selected sandbox isolates cached trees from action writes.
+    pub supports_tree_cache: bool,
 }
 
 use crate::credentials::Enroller;
@@ -242,7 +242,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         &fleet.policy.action_environment,
         build_sandbox,
     )?;
-    let bind_trees = sandbox_info.binds_read_only && execution.input_trees == InputTrees::Bind;
+    let bind_trees = sandbox_info.supports_tree_cache && execution.input_trees == InputTrees::Bind;
     let network_granted = fleet
         .policy
         .actions
@@ -743,7 +743,7 @@ mod tests {
             |_, _| {
                 Ok(SandboxInfo {
                     environment: "host:test".parse().expect("env"),
-                    binds_read_only: false,
+                    supports_tree_cache: false,
                 })
             },
             std::future::pending(),

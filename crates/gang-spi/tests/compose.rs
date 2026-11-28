@@ -832,8 +832,8 @@ fn sandbox_builds_the_selected_plugin_and_dispatches_by_variant() -> Result<(), 
     assert!(matches!(boxed, Sandbox::Boxed(_)));
     assert_eq!(direct.environment().as_str(), "host:direct");
     assert_eq!(boxed.environment().as_str(), "host:test");
-    assert!(!direct.binds_read_only());
-    assert!(boxed.binds_read_only());
+    assert!(!direct.supports_tree_cache());
+    assert!(boxed.supports_tree_cache());
     assert_eq!(execute(&direct)?, ActionExecutionOutcome::Exited(5));
     assert_eq!(execute(&boxed)?, ActionExecutionOutcome::Exited(6));
     Ok(())

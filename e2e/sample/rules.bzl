@@ -4,6 +4,7 @@ load(":config.bzl", "ACTION_IPC", "ACTION_PATH", "ACTION_SHELL", "ATTEMPTS", "HO
 
 def _report(ctx, script, inputs, env, host = False, controlled = False, mnemonic = "E2eProbe"):
     report = ctx.actions.declare_file(ctx.label.name + ".report")
+
     # The action sees exactly this environment; the harness stages the values per deployment.
     env_all = {
         "E2E_OUT": report.path,
@@ -41,7 +42,8 @@ export E2E_SIGNAL="$ipc/started" E2E_ATTEMPTS="$ipc/attempts"
 
 def _probe_impl(ctx):
     path = HOST_ACTION_PATH if ctx.attr.host else ACTION_PATH
-    return _report(ctx, ctx.attr.script, ctx.files.srcs, {"PATH": ctx.attr.path or path}, host = ctx.attr.host, controlled = ctx.attr.controlled, mnemonic = ctx.attr.mnemonic)
+    script = ctx.expand_location(ctx.attr.script, targets = ctx.attr.srcs)
+    return _report(ctx, script, ctx.files.srcs, {"PATH": ctx.attr.path or path}, host = ctx.attr.host, controlled = ctx.attr.controlled, mnemonic = ctx.attr.mnemonic)
 
 def _input_root_probe_impl(ctx):
     shared = ctx.file.shared

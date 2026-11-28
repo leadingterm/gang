@@ -136,9 +136,7 @@ echo "poisoned=$poisoned"
 """,
 )
 
-# Tries to chmod and write inside a read-only bound input subtree (`input_trees = "bind"`,
-# `tree_cache_min_files = 2`). Under bwrap both operations must fail with `EROFS`
-# for chmod; writes may also fail with EACCES because cached inodes are read-only.
+# Writes inside a cached input subtree; the report is outside the overlay.
 probe(
     name = "bound_tree_poison",
     srcs = [
@@ -146,23 +144,25 @@ probe(
         "bound_tree/b.txt",
     ],
     script = """
-chmod_err=$(chmod u+w bound_tree/a.txt 2>&1)
-chmod_status=$?
-if [ "$chmod_status" -ne 0 ] && printf '%s' "$chmod_err" | grep -qi 'read-only file system'; then
-  chmod_erofs=yes
-else
-  chmod_erofs=no
-fi
-write_err=$( (echo POISONED >> bound_tree/a.txt) 2>&1 )
-write_status=$?
-if [ "$write_status" -ne 0 ] && printf '%s' "$write_err" | grep -Eqi 'read-only file system|permission denied'; then
-  write_denied=yes
-else
-  write_denied=no
-fi
-if grep -q POISONED bound_tree/a.txt; then intact=no; else intact=yes; fi
-echo "chmod_erofs=$chmod_erofs"
-echo "write_denied=$write_denied"
+if echo overlay > bound_tree/created; then write_succeeded=yes; else write_succeeded=no; fi
+if ln -s a.txt bound_tree/link; then symlink_succeeded=yes; else symlink_succeeded=no; fi
+if chmod u+w bound_tree/a.txt && echo POISONED >> bound_tree/a.txt; then :; else write_succeeded=no; fi
+if ! grep -F " $PWD/bound_tree " /proc/self/mountinfo | grep -q ' - overlay '; then write_succeeded=no; fi
+echo "write_succeeded=$write_succeeded"
+echo "symlink_succeeded=$symlink_succeeded"
+""",
+)
+
+probe(
+    name = "bound_tree_victim",
+    srcs = [
+        "bound_tree/a.txt",
+        "bound_tree/b.txt",
+        ":bound_tree_poison",
+    ],
+    script = """
+cat "$(location :bound_tree_poison)"
+if grep -q POISONED bound_tree/a.txt || [ -e bound_tree/created ] || [ -L bound_tree/link ]; then intact=no; else intact=yes; fi
 echo "intact=$intact"
 """,
 )

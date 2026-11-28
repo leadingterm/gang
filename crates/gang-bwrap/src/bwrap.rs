@@ -13,7 +13,7 @@ use rustix::process::Pid;
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 
-use crate::command_line::{validate_ephemeral_dirs, validate_read_only_trees};
+use crate::command_line::{OVERLAYS_DIR, validate_ephemeral_dirs, validate_read_only_trees};
 use crate::errors::BwrapError;
 use crate::relay::Relay;
 use crate::{BwrapConfig, EgressPrograms};
@@ -22,6 +22,21 @@ const RESERVED: [&str; 4] = ["/proc", "/dev", "/tmp", "/gang-reset"];
 
 /// The most bytes read from bwrap's info report; the report is one small JSON object, well under this.
 const INFO_LIMIT: u64 = 4096;
+
+fn prepare_overlays(spec: &ActionExecutionSpec<'_>) -> Result<(), BwrapError> {
+    if spec.read_only_trees.is_empty() {
+        return Ok(());
+    }
+    let overlays = spec.action_directory.join(OVERLAYS_DIR);
+    std::fs::create_dir(&overlays)
+        .map_err(|error| BwrapError::OverlayDirectory(overlays.clone(), error))?;
+    for index in 0..spec.read_only_trees.len() {
+        let directory = overlays.join(index.to_string()).join("upper");
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| BwrapError::OverlayDirectory(directory, error))?;
+    }
+    Ok(())
+}
 
 /// Runs actions under bubblewrap.
 #[derive(Debug)]
@@ -232,7 +247,7 @@ impl ActionIsolationPort for Bwrap {
         &self.environment
     }
 
-    fn binds_read_only(&self) -> bool {
+    fn supports_tree_cache(&self) -> bool {
         true
     }
 
@@ -257,6 +272,7 @@ impl ActionIsolationPort for Bwrap {
         }
         validate_read_only_trees(spec)?;
         validate_ephemeral_dirs(spec)?;
+        prepare_overlays(spec)?;
         let setup = async {
             let resolver: Option<std::fs::File> = match spec.network {
                 NetworkAccess::Offline => None,
@@ -432,7 +448,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     use tokio::time::timeout;
 
-    use super::Bwrap;
+    use super::{Bwrap, prepare_overlays};
     use crate::BwrapConfig;
     #[cfg(target_os = "linux")]
     use crate::errors::BwrapError;
@@ -445,6 +461,47 @@ pub(super) mod tests {
         PluginContext {
             config_path: Path::new("/"),
         }
+    }
+
+    #[test]
+    fn prepares_separate_overlay_directories() -> Result<(), Box<dyn std::error::Error>> {
+        use gang_spi::ReadOnlyTree;
+
+        let root = tempfile::tempdir()?;
+        let argv = [OsString::from("/bin/true")];
+        let target_a = root.path().join("work/a");
+        let target_b = root.path().join("work/b");
+        let trees = [
+            ReadOnlyTree {
+                source: Path::new("/cache/a"),
+                target: &target_a,
+                work_directory: Path::new("/channel/0"),
+            },
+            ReadOnlyTree {
+                source: Path::new("/cache/b"),
+                target: &target_b,
+                work_directory: Path::new("/channel/1"),
+            },
+        ];
+        let spec = ActionExecutionSpec {
+            command: ActionCommand::from_argv(&argv).ok_or("empty command")?,
+            environment: &[],
+            action_directory: root.path(),
+            working_directory: root.path(),
+            read_only_trees: &trees,
+            ephemeral_dirs: &[],
+            network: NetworkAccess::Offline,
+            memory_cgroup: None,
+            launcher: &[],
+        };
+        prepare_overlays(&spec)?;
+        for index in 0..trees.len() {
+            let scratch = root.path().join(format!(".overlays/{index}"));
+            assert!(scratch.join("upper").is_dir());
+            assert!(!scratch.join("work").exists());
+        }
+        assert!(prepare_overlays(&spec).is_err());
+        Ok(())
     }
 
     pub(crate) fn config(directory: &Path) -> BwrapConfig {

@@ -42,9 +42,7 @@ pub fn input_integrity<S: System>(system: &S, variant: &Variant) -> Result<Vec<C
     Ok(checks)
 }
 
-/// Builds the bound-tree poisoning probe under a variant with `input_trees = "bind"` and a low
-/// `tree_cache_min_files` threshold, verifying that `chmod` and writes inside the bound subtree
-/// fail with `EROFS` under `bwrap` (and skips cleanly under `noop`).
+/// Verifies that writes to a cached subtree succeed without changing a subsequent action's input.
 ///
 /// # Errors
 ///
@@ -52,12 +50,12 @@ pub fn input_integrity<S: System>(system: &S, variant: &Variant) -> Result<Vec<C
 pub fn bound_tree_integrity<S: System>(system: &S, variant: &Variant) -> Result<Vec<Check>> {
     if variant.sandbox == Sandbox::Noop {
         return Ok(vec![Check::skipped(
-            names::integrity::BOUND_TREE_READ_ONLY,
-            "the noop sandbox does not mount read-only input trees",
+            names::integrity::BOUND_TREE_ISOLATED,
+            "the noop sandbox does not mount cached input trees",
         )]);
     }
     system.start_server()?;
-    let outcome = system.build(&[Probe::BoundTreePoison])?;
+    let outcome = system.build(&[Probe::BoundTreeVictim])?;
     let mut checks = Vec::new();
     if !crate::check::record_build(
         &mut checks,
@@ -70,7 +68,7 @@ pub fn bound_tree_integrity<S: System>(system: &S, variant: &Variant) -> Result<
     ) {
         return Ok(checks);
     }
-    let report = BoundTreeReport::try_from(&system.report(Probe::BoundTreePoison)?)?;
-    checks.push(verdict::bound_tree_read_only(variant.sandbox, &report));
+    let report = BoundTreeReport::try_from(&system.report(Probe::BoundTreeVictim)?)?;
+    checks.push(verdict::bound_tree_isolated(variant.sandbox, &report));
     Ok(checks)
 }

@@ -790,7 +790,7 @@ fn fhs_tools_checks(ctx: &RunContext<'_>) -> Vec<Check> {
 }
 
 /// The verdicts of the input integrity scenario, on one deployment that breaks input links, one
-/// that keeps them, and one that mounts a read-only bound input subtree under `bwrap`.
+/// that keeps them, and one that overlays a cached input subtree under `bwrap`.
 fn input_integrity_checks(ctx: &RunContext<'_>) -> Vec<Check> {
     let mut checks = Vec::new();
     for (label, links) in [("break", InputLinks::Break), ("keep", InputLinks::Keep)] {
@@ -808,8 +808,8 @@ fn input_integrity_checks(ctx: &RunContext<'_>) -> Vec<Check> {
     }
     if ctx.baseline.sandbox == Sandbox::Noop {
         checks.push(Check::skipped(
-            names::integrity::BOUND_TREE_READ_ONLY,
-            "the noop sandbox does not mount read-only input trees",
+            names::integrity::BOUND_TREE_ISOLATED,
+            "the noop sandbox does not mount cached input trees",
         ));
     } else {
         let variant = Variant {

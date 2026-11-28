@@ -28,7 +28,10 @@ use gang_os::ProcessGroup;
 use gang_os::fs::{PRIVATE_FILE, ensure_private_dir, remove_dir_optional};
 use gang_reapi::google::rpc as rpc_proto;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
-use gang_spi::{CPU_COUNT_ENV, MAX_RO_BINDS, MEMORY_KB_ENV, NETWORK_ENV, SIDE_CHANNEL_FILE_ENV};
+use gang_spi::{
+    CPU_COUNT_ENV, MAX_RO_BINDS, MEMORY_KB_ENV, NETWORK_ENV, OVERLAY_WORK_DIR,
+    SIDE_CHANNEL_FILE_ENV,
+};
 use gang_types::NonZeroDuration;
 use gang_types::{AttemptId, CpuWeight, property};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt as _};
@@ -252,6 +255,11 @@ impl SideChannelDir {
             dir,
             cleaned: false,
         };
+        for index in 0..inputs.read_only_trees.len() {
+            let path = guard.dir.join(OVERLAY_WORK_DIR).join(index.to_string());
+            fs::create_dir_all(&path)
+                .map_err(gang_os::PathIo::at("create overlay work directory", &path))?;
+        }
         if let Some(weight) = inputs.cpu_weight {
             private.write_atomic(
                 CPU_WEIGHT_FILE,
@@ -1854,6 +1862,42 @@ mod tests {
                 Err(RunnerError::InvalidReadOnlyTree { .. })
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inaccessible_overlay_work_does_not_break_attempt_sampling_or_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::worker_sampling::{GraveyardPending, SystemProbe};
+
+        let root = tempfile::tempdir()?;
+        let attempt = AttemptId::try_new("overlay-sampling")?;
+        let attempt_dir = root.path().join(attempt.as_str());
+        let upper = attempt_dir.join(".overlays/0/upper");
+        fs::create_dir_all(&upper)?;
+        fs::write(upper.join("output"), vec![1; 8192])?;
+        let inputs = SideChannelInputs {
+            cpu_weight: None,
+            read_only_trees: vec![ReadOnlyBind {
+                source: PathBuf::from("/cache/tree"),
+                target: PathBuf::from("work/tree"),
+            }],
+        };
+        let channel = SideChannelDir::create(root.path(), &attempt, &inputs)?;
+        let private_work = channel.dir().join("overlay-work/0/work");
+        fs::create_dir(&private_work)?;
+        fs::set_permissions(&private_work, fs::Permissions::from_mode(0o000))?;
+        let probe = SystemProbe::new(Arc::new(GraveyardPending::new()));
+        assert!(
+            probe
+                .read_attempt_disk(&attempt_dir)
+                .is_some_and(|bytes| bytes > 0)
+        );
+        #[cfg(not(target_os = "linux"))]
+        fs::set_permissions(&private_work, fs::Permissions::from_mode(0o700))?;
+        let channel_path = channel.dir().to_path_buf();
+        channel.cleanup()?;
+        assert!(!channel_path.exists());
         Ok(())
     }
 

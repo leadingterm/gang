@@ -843,13 +843,13 @@ impl Simulation {
                 }
                 .to_string(),
             ),
-            Probe::BoundTreePoison => {
-                let protected = self.behaviour.integrity != Integrity::Poisoned;
+            Probe::BoundTreeVictim => {
+                let writable = self.behaviour.integrity != Integrity::Refused;
                 Some(
                     BoundTreeReport {
-                        chmod_erofs: protected,
-                        write_denied: protected,
-                        intact: protected,
+                        write_succeeded: writable,
+                        symlink_succeeded: writable,
+                        intact: self.behaviour.integrity != Integrity::Poisoned,
                     }
                     .to_string(),
                 )

@@ -12,6 +12,7 @@ use crate::errors::BwrapError;
 
 /// The bound multicall executable inside the sandbox.
 const RESET_PATH: &str = "/gang-reset";
+pub(crate) const OVERLAYS_DIR: &str = ".overlays";
 
 fn has_parent_dir(path: &Path) -> bool {
     path.components()
@@ -27,18 +28,34 @@ pub(crate) fn validate_read_only_trees(spec: &ActionExecutionSpec<'_>) -> Result
             max: MAX_RO_BINDS,
         });
     }
-    for tree in spec.read_only_trees {
+    let overlays = spec.action_directory.join(OVERLAYS_DIR);
+    for (index, tree) in spec.read_only_trees.iter().enumerate() {
         let valid_source = tree.source.is_absolute() && !has_parent_dir(tree.source);
         let valid_target = tree.target.is_absolute()
             && !has_parent_dir(tree.target)
             && tree.target != spec.action_directory
-            && tree.target.starts_with(spec.action_directory);
-        if !valid_source || !valid_target {
+            && tree.target.starts_with(spec.action_directory)
+            && !tree.target.starts_with(&overlays)
+            && !overlays.starts_with(tree.target);
+        let valid_work = tree.work_directory.is_absolute()
+            && !has_parent_dir(tree.work_directory)
+            && !tree.work_directory.starts_with(spec.action_directory)
+            && !spec.action_directory.starts_with(tree.work_directory)
+            && !tree.work_directory.starts_with(tree.source)
+            && !tree.source.starts_with(tree.work_directory)
+            && !spec.read_only_trees[..index].iter().any(|other| {
+                tree.work_directory.starts_with(other.work_directory)
+                    || other.work_directory.starts_with(tree.work_directory)
+            });
+        if !valid_source || !valid_target || !valid_work {
             return Err(BwrapError::InvalidReadOnlyTree {
                 host_path: tree.source.to_path_buf(),
                 target: tree.target.to_path_buf(),
             });
         }
+    }
+    if !spec.read_only_trees.is_empty() && spec.working_directory.starts_with(&overlays) {
+        return Err(BwrapError::ActionDirectory(overlays));
     }
     Ok(())
 }
@@ -57,6 +74,9 @@ pub(crate) fn validate_ephemeral_dirs(spec: &ActionExecutionSpec<'_>) -> Result<
             && *dir != spec.action_directory
             && dir.starts_with(spec.action_directory)
             && !spec.working_directory.starts_with(dir)
+            && (spec.read_only_trees.is_empty()
+                || (!dir.starts_with(spec.action_directory.join(OVERLAYS_DIR))
+                    && !spec.action_directory.join(OVERLAYS_DIR).starts_with(dir)))
             && !spec
                 .read_only_trees
                 .iter()
@@ -80,8 +100,8 @@ impl Bwrap {
     /// the content store and other actions' directories are never mapped.
     /// The action directory is bound read-write, so every input resolves,
     /// including those outside the working directory (`../input`, relative symlinks); the working
-    /// directory inside it becomes the current directory. Read-only input trees are bound
-    /// read-only after the work bind. Granted actions share only pasta's
+    /// directory inside it becomes the current directory. Cached input trees are mounted with
+    /// action-private writable overlays after the work bind. Granted actions share only pasta's
     /// network namespace. The outer processes start with an empty environment.
     ///
     /// `info_fd` is the descriptor `bwrap` writes its `--info-fd` report to. It is passed through
@@ -152,8 +172,19 @@ impl Bwrap {
             OsStr::new("--chdir"),
             spec.working_directory.as_os_str(),
         ]);
-        for tree in spec.read_only_trees {
-            command.arg("--ro-bind").arg(tree.source).arg(tree.target);
+        let overlays = spec.action_directory.join(OVERLAYS_DIR);
+        for (index, tree) in spec.read_only_trees.iter().enumerate() {
+            let scratch = overlays.join(index.to_string());
+            command
+                .arg("--overlay-src")
+                .arg(tree.source)
+                .arg("--overlay")
+                .arg(scratch.join("upper"))
+                .arg(tree.work_directory)
+                .arg(tree.target);
+        }
+        if !spec.read_only_trees.is_empty() {
+            command.arg("--tmpfs").arg(overlays);
         }
         if let Some(resolver) = network {
             command
@@ -595,18 +626,19 @@ mod tests {
     }
 
     #[test]
-    fn emits_ro_bind_for_read_only_trees_after_work_bind() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn emits_writable_overlays_after_work_bind() -> Result<(), Box<dyn std::error::Error>> {
         let bwrap = bwrap();
         let argv = [OsString::from("/bin/true")];
         let trees = [
             ReadOnlyTree {
                 source: Path::new("/fast-cas/trees/aaa"),
                 target: Path::new("/work/a/work/external/toolchain"),
+                work_directory: Path::new("/work/.side_channels/a/overlay-work/0"),
             },
             ReadOnlyTree {
                 source: Path::new("/fast-cas/trees/bbb"),
                 target: Path::new("/work/a/work/external/sdk"),
+                work_directory: Path::new("/work/.side_channels/a/overlay-work/1"),
             },
         ];
         let spec = ActionExecutionSpec {
@@ -624,30 +656,41 @@ mod tests {
         let command_args = args(&bwrap.command(&spec, INFO_FD, None)?);
         let work_bind = position(&command_args, "--bind");
         let first_ro = command_args
-            .windows(3)
+            .windows(6)
             .position(|window| {
                 window
                     == [
-                        "--ro-bind",
+                        "--overlay-src",
                         "/fast-cas/trees/aaa",
+                        "--overlay",
+                        "/work/a/.overlays/0/upper",
+                        "/work/.side_channels/a/overlay-work/0",
                         "/work/a/work/external/toolchain",
                     ]
             })
-            .ok_or("missing first --ro-bind")?;
+            .ok_or("missing first overlay")?;
         let second_ro = command_args
-            .windows(3)
+            .windows(6)
             .position(|window| {
                 window
                     == [
-                        "--ro-bind",
+                        "--overlay-src",
                         "/fast-cas/trees/bbb",
+                        "--overlay",
+                        "/work/a/.overlays/1/upper",
+                        "/work/.side_channels/a/overlay-work/1",
                         "/work/a/work/external/sdk",
                     ]
             })
-            .ok_or("missing second --ro-bind")?;
+            .ok_or("missing second overlay")?;
         let remount = position(&command_args, "--remount-ro");
 
         assert!(work_bind < first_ro && first_ro < second_ro && second_ro < remount);
+        let mask = command_args
+            .windows(2)
+            .position(|window| window == ["--tmpfs", "/work/a/.overlays"])
+            .ok_or("missing overlay scratch mask")?;
+        assert!(second_ro < mask && mask < remount);
         Ok(())
     }
 
@@ -663,9 +706,17 @@ mod tests {
                 )
             })
             .collect();
+        let work_dirs: Vec<_> = (0..=MAX_RO_BINDS)
+            .map(|index| PathBuf::from(format!("/work/.side_channels/a/overlay-work/{index}")))
+            .collect();
         let refs: Vec<_> = pairs
             .iter()
-            .map(|(source, target)| ReadOnlyTree { source, target })
+            .zip(&work_dirs)
+            .map(|((source, target), work_directory)| ReadOnlyTree {
+                source,
+                target,
+                work_directory,
+            })
             .collect();
 
         let at_limit = ActionExecutionSpec {
@@ -715,6 +766,7 @@ mod tests {
             let trees = [ReadOnlyTree {
                 source: Path::new(source),
                 target: Path::new(target),
+                work_directory: Path::new("/work/.side_channels/a/overlay-work/0"),
             }];
             let spec = ActionExecutionSpec {
                 ephemeral_dirs: &[],
@@ -753,13 +805,14 @@ mod tests {
     }
 
     #[test]
-    fn scratch_mounts_follow_all_read_only_binds_before_root_remount() {
+    fn scratch_mounts_follow_overlays_before_root_remount() {
         let sandbox = bwrap();
-        assert!(ActionIsolationPort::binds_read_only(&sandbox));
+        assert!(ActionIsolationPort::supports_tree_cache(&sandbox));
         let argv = [OsString::from("/bin/true")];
         let trees = [ReadOnlyTree {
             source: Path::new("/cas/toolchain"),
             target: Path::new("/work/a/inputs"),
+            work_directory: Path::new("/work/.side_channels/a/overlay-work/0"),
         }];
         let scratch = [Path::new("/work/a/scratch"), Path::new("/work/a/work/tmp")];
         let spec = ActionExecutionSpec {
@@ -773,22 +826,24 @@ mod tests {
         let scratch_positions: Vec<_> = rendered
             .windows(2)
             .enumerate()
-            .filter(|(_, window)| window[0] == "--tmpfs" && window[1] != "/tmp")
+            .filter(|(_, window)| {
+                window[0] == "--tmpfs"
+                    && scratch
+                        .iter()
+                        .any(|path| window[1] == path.to_string_lossy())
+            })
             .map(|(index, _)| index)
             .collect();
         assert_eq!(scratch_positions.len(), scratch.len());
         for (index, dir) in scratch_positions.iter().zip(scratch) {
             assert_eq!(rendered[*index + 1], dir.to_string_lossy());
             assert!(bind < *index && *index < remount, "{rendered:?}");
-            let read_only_mounts = rendered
+            let overlay_mounts = rendered
                 .iter()
                 .enumerate()
-                .filter(|(_, arg)| *arg == "--ro-bind");
-            for (read_only, _) in read_only_mounts {
-                assert!(
-                    read_only < *index,
-                    "read-only mount follows scratch: {rendered:?}"
-                );
+                .filter(|(_, arg)| *arg == "--overlay");
+            for (overlay, _) in overlay_mounts {
+                assert!(overlay < *index, "overlay follows scratch: {rendered:?}");
             }
         }
     }
@@ -857,6 +912,7 @@ mod tests {
         let trees = [ReadOnlyTree {
             source: Path::new("/cas/tree"),
             target: Path::new("/work/a/inputs/sdk"),
+            work_directory: Path::new("/work/.side_channels/a/overlay-work/0"),
         }];
         for path in [
             "/work/a/inputs",
