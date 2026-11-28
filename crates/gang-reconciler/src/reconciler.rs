@@ -819,16 +819,19 @@ impl Reconciler {
             return true;
         }
         let pending_current = Self::pending_current(pass, view);
+        let pending_stale = Self::pending_stale(pass, view);
         let unknown = view.supply.instances.iter().any(|instance| {
             instance.lifecycle != InstanceLifecycle::Terminating
                 && instance.generation == InstanceGeneration::Unknown
         });
         let awaiting_replacement = pending_current
+            || pending_stale
             || (view.supply.desired > census.live && view.supply.launch_failure.is_none());
         if census.replacing > 0 {
             return awaiting_replacement;
         }
         if !pending_current
+            && !pending_stale
             && !unknown
             && view.supply.desired <= census.live
             && census.transient == 0
@@ -865,6 +868,19 @@ impl Reconciler {
                             let worker = &pass.hosted.snapshot().workers[worker];
                             worker.current_build && !worker.draining && !worker.paused
                         }))
+        })
+    }
+
+    fn pending_stale(pass: &Pass<'_>, view: &FleetView<'_>) -> bool {
+        view.supply.instances.iter().any(|instance| {
+            instance.generation == InstanceGeneration::Stale
+                && instance.lifecycle != InstanceLifecycle::Terminating
+                && (instance.lifecycle == InstanceLifecycle::Pending
+                    || pass
+                        .hosted
+                        .workers_on(&view.policy.name, &instance.id)
+                        .next()
+                        .is_none())
         })
     }
 

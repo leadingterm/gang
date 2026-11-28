@@ -17,6 +17,43 @@ use crate::support::{ARM, Harness, X86, policy, policy_named};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
 
 #[test]
+fn pending_stale_warm_surge_preserves_the_only_serving_stale_worker() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let idle_timeout = policy.idle_timeout;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-stale", secs(60))?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    assert!(
+        h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { to: 2, .. }))
+    );
+    h.set_desired_capacity(X86, 2);
+    h.launch(X86, "local-warm-stale", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Stale;
+    h.advance(idle_timeout + secs(1));
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "booting stale warm surge must not drain the sole serving worker: {steps:?}"
+    );
+    h.set_lifecycle(
+        X86,
+        "local-warm-stale",
+        InstanceLifecycle::InService,
+        secs(0),
+    )?;
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "unconnected InService stale warm surge must not drain the sole serving worker: {steps:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn pending_surge_preserves_serving_capacity_during_an_existing_replacement() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(2).unwrap())?;
