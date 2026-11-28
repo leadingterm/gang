@@ -19,7 +19,7 @@ use work_aware::{Workload, fleet, purchases, secs, settings, source};
 #[test]
 fn pending_surge_preserves_serving_capacity_during_an_existing_replacement() -> TestResult {
     let mut policy = policy()?;
-    policy.instances = InstanceBounds::try_new(2, NonZeroU32::new(2).unwrap())?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(2).unwrap())?;
     let idle_timeout = policy.idle_timeout;
     let mut h = Harness::with_policy(policy);
     h.settle_term()?;
