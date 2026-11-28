@@ -431,7 +431,9 @@ resource "aws_ecs_task_definition" "controller" {
       }
     }
   }])
-  tags = var.tags
+  tags = merge(var.tags, {
+    GangControllerImageDigest = var.controller_image_digest
+  })
 }
 
 resource "aws_ecs_service" "controller" {

@@ -66,6 +66,10 @@ run "rolling_service_and_network" {
     error_message = "The task must pull the pinned digest from the private repository."
   }
   assert {
+    condition     = aws_ecs_task_definition.controller[0].tags["GangControllerImageDigest"] == var.controller_image_digest
+    error_message = "The task definition must tag its reviewed controller image digest so image import works across config-generation changes."
+  }
+  assert {
     condition     = aws_autoscaling_group.capacity[0].min_size == 1 && aws_autoscaling_group.capacity[0].max_size == 2 && aws_autoscaling_group.capacity[0].desired_capacity == 1 && aws_autoscaling_group.capacity[0].protect_from_scale_in && aws_ecs_service.controller[0].desired_count == 1
     error_message = "Capacity must allow one protected replacement host for the single controller."
   }

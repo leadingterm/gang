@@ -70,6 +70,32 @@ skopeo() {
   esac
 }
 export -f gh aws skopeo
+verify_config_generation_tag_cases() {
+  local case_name
+  for case_name in config_generation_change tag_mismatch unknown_definitions_no_tag; do
+    CASE=$case_name
+    export CASE
+    : >"$CALLS"
+    rm -f "$RUNNER_TEMP/pushed"
+    case "$case_name" in
+      config_generation_change)
+        jq --arg digest "$DIGEST" '.planned_values.root_module.child_modules[0].resources[1].values |= (.container_definitions = null | .tags = {GangControllerImageDigest: $digest})' "$scratch/plan.json" >"$RUNNER_TEMP/infra-plan.json" ;;
+      tag_mismatch)
+        jq '.planned_values.root_module.child_modules[0].resources[1].values.tags = {GangControllerImageDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}' "$scratch/plan.json" >"$RUNNER_TEMP/infra-plan.json" ;;
+      unknown_definitions_no_tag)
+        jq '.planned_values.root_module.child_modules[0].resources[1].values.container_definitions = null' "$scratch/plan.json" >"$RUNNER_TEMP/infra-plan.json" ;;
+    esac
+    if bash "$root/infra/scripts/publish-controller-image.sh" >"$scratch/output" 2>&1; then
+      [[ $case_name == config_generation_change ]] || { echo "$case_name unexpectedly succeeded" >&2; exit 1; }
+      grep -q '^skopeo --policy .* copy --authfile .* --preserve-digests ' "$CALLS"
+      [[ $(grep -c 'ecr describe-images' "$CALLS") == 2 ]]
+    else
+      [[ $case_name != config_generation_change ]] || { cat "$scratch/output" >&2; exit 1; }
+      if grep -q '^skopeo ' "$CALLS"; then echo "$case_name unexpectedly invoked skopeo" >&2; exit 1; fi
+    fi
+  done
+}
+verify_config_generation_tag_cases
 run_case() {
   CASE=$1
   export CASE

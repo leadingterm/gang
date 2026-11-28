@@ -22,12 +22,16 @@ selection=$(jq -ce '
   else
     ($repos[0].values.repository_url) as $repo |
     ($tasks[0].values.container_definitions) as $definitions |
+    ($tasks[0].values.tags.GangControllerImageDigest?) as $tag_digest |
     if ($repo | type) != "string" then error("controller repository URL is unknown; first review and apply a targeted bootstrap of aws_ecr_repository.controller")
-    elif ($definitions | type) != "string" then error("controller task container definitions are unknown; create a new reviewed plan after bootstrapping aws_ecr_repository.controller")
-    else
+    elif ($definitions | type) == "string" then
       ($definitions | fromjson | map(select(.name == "controller"))) as $containers |
       if ($containers | length) != 1 then error("unknown controller repository or image")
+      elif ($tag_digest | type) == "string" and $containers[0].image != ($repo + "@" + $tag_digest) then error("controller image tag does not match container definition")
       else {repository:$repo, image:$containers[0].image} end
+    elif ($tag_digest | type) == "string" then
+      {repository:$repo, image:($repo + "@" + $tag_digest)}
+    else error("controller task container definitions are unknown; create a new reviewed plan after bootstrapping aws_ecr_repository.controller")
     end
   end
 ' "$plan")
