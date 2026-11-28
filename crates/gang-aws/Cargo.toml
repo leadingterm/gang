@@ -22,6 +22,7 @@ aws-smithy-types = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 gang-aws-sdk = { workspace = true }
+gang-cas = { workspace = true }
 gang-clock = { workspace = true }
 gang-os = { workspace = true }
 gang-spi = { workspace = true }

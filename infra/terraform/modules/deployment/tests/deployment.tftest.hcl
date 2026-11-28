@@ -221,6 +221,38 @@ variables {
   ]
 }
 
+run "cache_compression_zstd" {
+  command = plan
+  variables { storage = { cache_compression = "zstd" } }
+  assert {
+    condition     = strcontains(output.gang_toml, "compression = \"zstd\"")
+    error_message = "The configured compression must appear in gang.toml."
+  }
+}
+
+run "cache_compression_none" {
+  command = plan
+  variables { storage = { cache_compression = "none" } }
+  assert {
+    condition     = strcontains(output.gang_toml, "compression = \"none\"")
+    error_message = "The explicit none setting must appear in gang.toml."
+  }
+}
+
+run "cache_compression_default" {
+  command = plan
+  assert {
+    condition     = !strcontains(output.gang_toml, "compression =")
+    error_message = "The unset setting must not change gang.toml."
+  }
+}
+
+run "cache_compression_invalid" {
+  command = plan
+  variables { storage = { cache_compression = "gzip" } }
+  expect_failures = [var.storage]
+}
+
 run "single_zone_custom_minimum_is_forwarded" {
   command = plan
 

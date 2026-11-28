@@ -95,6 +95,9 @@ audience = ${jsonencode(workload_token_audience)}
 [cache.s3]
 region = ${jsonencode(region)}
 bucket = ${jsonencode(cache_bucket_name)}
+%{ if cache_compression != null ~}
+compression = ${jsonencode(cache_compression)}
+%{ endif ~}
 
 [signer.kms]
 region = ${jsonencode(region)}

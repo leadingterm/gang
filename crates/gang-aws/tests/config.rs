@@ -393,7 +393,15 @@ fn s3_defaults_apply_when_optional_keys_are_absent() -> TestResult {
     assert!(config.tuning.consider_expired_after.is_none());
     assert_eq!(config.usage_interval.get(), Duration::from_hours(1));
     assert_eq!(config.client, ClientSettings::default());
+    assert_eq!(serde_json::to_value(&config)?["compression"], "none");
     Ok(())
+}
+
+#[test]
+fn s3_compression_accepts_only_supported_formats() {
+    assert!(s3(json!({"compression": "none"})).is_ok());
+    assert!(s3(json!({"compression": "zstd"})).is_ok());
+    assert!(s3(json!({"compression": "gzip"})).is_err());
 }
 
 #[test]

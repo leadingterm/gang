@@ -150,6 +150,7 @@ locals {
     client_token_providers            = var.client_token_providers
     fleet_tag_key                     = var.fleet_tag_key
     cache_bucket_name                 = module.storage.cache_bucket_name
+    cache_compression                 = var.storage.cache_compression
     ca_key_alias                      = module.storage.ca_key_alias
     trust_domain                      = var.trust_domain
     issuer_url                        = module.worker_fleet.issuer_url

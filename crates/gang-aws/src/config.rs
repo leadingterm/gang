@@ -351,6 +351,17 @@ impl Default for SpotFallback {
     }
 }
 
+/// Encoding used for newly written S3 CAS objects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum S3Compression {
+    /// Store uncompressed bytes.
+    #[default]
+    None,
+    /// Compress suitable objects with Zstandard.
+    Zstd,
+}
+
 /// Settings for the `S3Cache` plugin, read from the `[cache.s3]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -369,6 +380,9 @@ pub struct S3CacheConfig {
     /// Prefix prepended to every object key. Defaults to an empty string. Must not start with `/`.
     #[serde(default)]
     pub key_prefix: KeyPrefix,
+    /// Encoding for new CAS objects. Defaults to `none`; both encodings remain readable.
+    #[serde(default)]
+    pub compression: S3Compression,
     /// Retry, multipart upload and expiry tuning. Defaults to 6 retries, a 300 millisecond
     /// retry delay, 50% jitter, 10 concurrent uploads, a 5 MiB retry buffer and no expiry.
     /// See [`S3Tuning`] for each field.
