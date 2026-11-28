@@ -648,6 +648,19 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_sweeps_inaccessible_overlay_work() -> TestResult {
+        let tmp = TempDir::new()?;
+        let locked = tmp.path().join(".side_channels/stale/overlay-work/0/work");
+        fs::create_dir_all(&locked)?;
+        fs::write(locked.join("residue"), b"stale")?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+        sweep_work_root(tmp.path())?;
+        assert!(!tmp.path().join(".side_channels").exists());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn evicted_tree_releases_cas_pins_only_after_unlink() -> TestResult {
         let tmp = TempDir::new()?;

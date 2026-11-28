@@ -223,6 +223,7 @@ where
         .map(|tree| ReadOnlyTree {
             source: &tree.source,
             target: &tree.target,
+            work_directory: &tree.work_directory,
         })
         .collect();
     let ephemeral_dirs: Vec<&Path> = side_channel_inputs

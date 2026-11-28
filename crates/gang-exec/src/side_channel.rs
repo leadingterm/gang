@@ -7,7 +7,9 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use gang_spi::{ActionUsage, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS, SIDE_CHANNEL_FILE_ENV};
+use gang_spi::{
+    ActionUsage, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS, OVERLAY_WORK_DIR, SIDE_CHANNEL_FILE_ENV,
+};
 use gang_types::CpuWeight;
 use rustix::fs;
 use rustix::fs::{Mode, OFlags};
@@ -35,6 +37,8 @@ pub(crate) struct ReadOnlyTreeOwned {
     pub source: PathBuf,
     /// Validated target path strictly inside the action directory.
     pub target: PathBuf,
+    /// Work directory under the protected side channel.
+    pub work_directory: PathBuf,
 }
 
 /// Optional worker-provided inputs read from `.side_channels/<attempt_id>/`.
@@ -59,7 +63,8 @@ pub(crate) fn read_inputs(
     };
     let dir = open_channel_dir(action, path).map_err(|_| SideChannelError::InvalidPath)?;
     let cpu_weight = read_cpu_weight(&dir)?;
-    let read_only_trees = read_and_validate_trees(&dir, action)?;
+    let parent = path.parent().ok_or(SideChannelError::InvalidPath)?;
+    let read_only_trees = read_and_validate_trees(&dir, action, parent)?;
     let ephemeral_dirs = read_ephemeral_dirs(&dir, action)?;
     Ok(SideChannelInputs {
         read_only_trees,
@@ -128,6 +133,7 @@ fn read_cpu_weight(dir: &OwnedFd) -> Result<Option<CpuWeight>, SideChannelError>
 fn read_and_validate_trees(
     dir: &OwnedFd,
     action: &Path,
+    channel: &Path,
 ) -> Result<Vec<ReadOnlyTreeOwned>, SideChannelError> {
     let Some(bytes) = read_optional_file(dir, READ_ONLY_TREES_FILE, MAX_READ_ONLY_TREES_BYTES)?
     else {
@@ -153,7 +159,7 @@ fn read_and_validate_trees(
         source: source.into(),
     })?;
     let mut resolved = Vec::with_capacity(pairs.len());
-    for (source, rel_target) in pairs {
+    for (index, (source, rel_target)) in pairs.into_iter().enumerate() {
         if !valid_source(&source) || !valid_relative_target(&rel_target) {
             return Err(SideChannelError::InvalidReadOnlyTree {
                 host_path: source,
@@ -164,6 +170,7 @@ fn read_and_validate_trees(
         resolved.push(ReadOnlyTreeOwned {
             source,
             target: action.join(&rel_target),
+            work_directory: channel.join(OVERLAY_WORK_DIR).join(index.to_string()),
         });
     }
     Ok(resolved)
@@ -536,10 +543,12 @@ mod tests {
                 ReadOnlyTreeOwned {
                     source: PathBuf::from("/fast-cas/trees/a"),
                     target: action.join("work/external/toolchain"),
+                    work_directory: dir.join("overlay-work/0"),
                 },
                 ReadOnlyTreeOwned {
                     source: PathBuf::from("/fast-cas/trees/b"),
                     target: action.join("work/external/sdk"),
+                    work_directory: dir.join("overlay-work/1"),
                 },
             ]
         );

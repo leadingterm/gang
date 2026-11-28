@@ -29,7 +29,7 @@ pub(crate) fn validate_read_only_trees(spec: &ActionExecutionSpec<'_>) -> Result
         });
     }
     let overlays = spec.action_directory.join(OVERLAYS_DIR);
-    for tree in spec.read_only_trees {
+    for (index, tree) in spec.read_only_trees.iter().enumerate() {
         let valid_source = tree.source.is_absolute() && !has_parent_dir(tree.source);
         let valid_target = tree.target.is_absolute()
             && !has_parent_dir(tree.target)
@@ -37,7 +37,17 @@ pub(crate) fn validate_read_only_trees(spec: &ActionExecutionSpec<'_>) -> Result
             && tree.target.starts_with(spec.action_directory)
             && !tree.target.starts_with(&overlays)
             && !overlays.starts_with(tree.target);
-        if !valid_source || !valid_target {
+        let valid_work = tree.work_directory.is_absolute()
+            && !has_parent_dir(tree.work_directory)
+            && !tree.work_directory.starts_with(spec.action_directory)
+            && !spec.action_directory.starts_with(tree.work_directory)
+            && !tree.work_directory.starts_with(tree.source)
+            && !tree.source.starts_with(tree.work_directory)
+            && !spec.read_only_trees[..index].iter().any(|other| {
+                tree.work_directory.starts_with(other.work_directory)
+                    || other.work_directory.starts_with(tree.work_directory)
+            });
+        if !valid_source || !valid_target || !valid_work {
             return Err(BwrapError::InvalidReadOnlyTree {
                 host_path: tree.source.to_path_buf(),
                 target: tree.target.to_path_buf(),
@@ -170,7 +180,7 @@ impl Bwrap {
                 .arg(tree.source)
                 .arg("--overlay")
                 .arg(scratch.join("upper"))
-                .arg(scratch.join("work"))
+                .arg(tree.work_directory)
                 .arg(tree.target);
         }
         if !spec.read_only_trees.is_empty() {
@@ -623,10 +633,12 @@ mod tests {
             ReadOnlyTree {
                 source: Path::new("/fast-cas/trees/aaa"),
                 target: Path::new("/work/a/work/external/toolchain"),
+                work_directory: Path::new("/work/.side_channels/a/overlay-work/0"),
             },
             ReadOnlyTree {
                 source: Path::new("/fast-cas/trees/bbb"),
                 target: Path::new("/work/a/work/external/sdk"),
+                work_directory: Path::new("/work/.side_channels/a/overlay-work/1"),
             },
         ];
         let spec = ActionExecutionSpec {
@@ -652,7 +664,7 @@ mod tests {
                         "/fast-cas/trees/aaa",
                         "--overlay",
                         "/work/a/.overlays/0/upper",
-                        "/work/a/.overlays/0/work",
+                        "/work/.side_channels/a/overlay-work/0",
                         "/work/a/work/external/toolchain",
                     ]
             })
@@ -666,7 +678,7 @@ mod tests {
                         "/fast-cas/trees/bbb",
                         "--overlay",
                         "/work/a/.overlays/1/upper",
-                        "/work/a/.overlays/1/work",
+                        "/work/.side_channels/a/overlay-work/1",
                         "/work/a/work/external/sdk",
                     ]
             })
@@ -694,9 +706,17 @@ mod tests {
                 )
             })
             .collect();
+        let work_dirs: Vec<_> = (0..=MAX_RO_BINDS)
+            .map(|index| PathBuf::from(format!("/work/.side_channels/a/overlay-work/{index}")))
+            .collect();
         let refs: Vec<_> = pairs
             .iter()
-            .map(|(source, target)| ReadOnlyTree { source, target })
+            .zip(&work_dirs)
+            .map(|((source, target), work_directory)| ReadOnlyTree {
+                source,
+                target,
+                work_directory,
+            })
             .collect();
 
         let at_limit = ActionExecutionSpec {
@@ -746,6 +766,7 @@ mod tests {
             let trees = [ReadOnlyTree {
                 source: Path::new(source),
                 target: Path::new(target),
+                work_directory: Path::new("/work/.side_channels/a/overlay-work/0"),
             }];
             let spec = ActionExecutionSpec {
                 ephemeral_dirs: &[],
@@ -791,6 +812,7 @@ mod tests {
         let trees = [ReadOnlyTree {
             source: Path::new("/cas/toolchain"),
             target: Path::new("/work/a/inputs"),
+            work_directory: Path::new("/work/.side_channels/a/overlay-work/0"),
         }];
         let scratch = [Path::new("/work/a/scratch"), Path::new("/work/a/work/tmp")];
         let spec = ActionExecutionSpec {
@@ -890,6 +912,7 @@ mod tests {
         let trees = [ReadOnlyTree {
             source: Path::new("/cas/tree"),
             target: Path::new("/work/a/inputs/sdk"),
+            work_directory: Path::new("/work/.side_channels/a/overlay-work/0"),
         }];
         for path in [
             "/work/a/inputs",

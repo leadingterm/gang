@@ -21,6 +21,9 @@ pub const RESET_LINK_NAME: &str = "gang-reset";
 /// Maximum number of read-only input trees mounted for a single action.
 pub const MAX_RO_BINDS: usize = 64;
 
+/// Per-attempt side-channel directory containing overlayfs work directories.
+pub const OVERLAY_WORK_DIR: &str = "overlay-work";
+
 /// Maximum number of action-local scratch directories mounted as ephemeral memory.
 pub const MAX_EPHEMERAL_DIRS: usize = 16;
 
@@ -197,6 +200,8 @@ pub struct ReadOnlyTree<'a> {
     pub source: &'a Path,
     /// Target path strictly inside [`ActionExecutionSpec::action_directory`].
     pub target: &'a Path,
+    /// Empty overlayfs work directory outside the sampled action directory.
+    pub work_directory: &'a Path,
 }
 
 /// An action to run.

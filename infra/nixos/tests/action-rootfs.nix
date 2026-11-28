@@ -63,6 +63,53 @@
   '';
   resolver = pkgs.writeText "gang-rootfs-resolv.conf" "nameserver 192.0.2.53\n";
   sandbox = extra: command: "${pkgs.bubblewrap}/bin/bwrap --unshare-all --unshare-user --uid 1000 --gid 1000 --die-with-parent --tmpfs / --ro-bind ${rootfs}/root/usr /usr --ro-bind ${rootfs}/root/etc /etc --symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isx86_64 "--symlink usr/lib64 /lib64"} --proc /proc --dev /dev --tmpfs /tmp --ro-bind ${probe} /probe --ro-bind ${roots} /roots --ro-bind ${script} /script --clearenv ${extra} --remount-ro / -- ${command}";
+  overlayProbe = pkgs.writeShellScript "gang-overlay-vm-probe" ''
+    set -euo pipefail
+    export PATH=${pkgs.lib.makeBinPath [pkgs.coreutils pkgs.findutils]}
+    base=$(mktemp -d)
+    work="$base/work/.side_channels/attempt/overlay-work/0"
+    attempt="$base/work/attempt"
+    lower="$base/lower"
+    upper="$attempt/.overlays/0/upper"
+    trap 'chmod u+rwx "$work/work" "$base/work/.side_channels/attempt/overlay-work/1/work" 2>/dev/null || :; chmod -R u+rwx "$base"; rm -rf "$base"' EXIT
+    mkdir -p "$work" "$upper" "$attempt/work/cache" "$lower"
+    printf 'original\n' > "$base/cas"
+    chmod 444 "$base/cas"
+    ln "$base/cas" "$lower/a"
+    printf 'second\n' > "$lower/b"
+    chmod 444 "$lower/b"
+    chmod 755 "$lower"
+    before=$(find "$lower" -printf '%p %i %m %s %T@\n' | sort; sha256sum "$lower/a" "$lower/b")
+    mkfifo "$attempt/ready" "$attempt/continue"
+    # The inner shell expands its own positional parameters inside the sandbox.
+    # shellcheck disable=SC2016
+    ${sandbox ''--bind "$attempt" "$attempt" --overlay-src "$lower" --overlay "$upper" "$work" "$attempt/work/cache" --tmpfs "$attempt/.overlays"'' ''/bin/sh -c 'test ! -e "$1/.overlays/0/upper" && test ! -e "$2" && echo created > "$1/work/cache/created" && ln -s a "$1/work/cache/link" && chmod u+w "$1/work/cache/a" && echo changed >> "$1/work/cache/a" && echo ready > "$1/ready" && read -r done < "$1/continue" && test "$done" = done' sh "$attempt" "$work"''} &
+    child=$!
+    read -r ready < "$attempt/ready"
+    test "$ready" = ready
+    test "$(stat -c %a "$work/work")" = 0
+    find "$attempt" -print >/dev/null
+    test "$(du -sk "$attempt" | cut -f1)" -gt 0
+    test -s "$upper/created"
+    echo 'done' > "$attempt/continue"
+    wait "$child"
+    test "$base/cas" -ef "$lower/a"
+    test "$(cat "$base/cas")" = original
+    test "$(stat -c %a "$base/cas")" = 444
+    work2="$base/work/.side_channels/attempt/overlay-work/1"
+    upper2="$attempt/.overlays/1/upper"
+    mkdir -p "$work2" "$upper2"
+    # The inner shell expands its own positional parameters inside the sandbox.
+    # shellcheck disable=SC2016
+    ${sandbox ''--bind "$attempt" "$attempt" --overlay-src "$lower" --overlay "$upper2" "$work2" "$attempt/work/cache" --tmpfs "$attempt/.overlays"'' ''/bin/sh -c 'test ! -e "$1/work/cache/created" && test ! -L "$1/work/cache/link" && test "$(cat "$1/work/cache/a")" = original' sh "$attempt"''}
+    after=$(find "$lower" -printf '%p %i %m %s %T@\n' | sort; sha256sum "$lower/a" "$lower/b")
+    test "$before" = "$after"
+    chmod u+rwx "$work/work" "$work2/work"
+    rm -rf "$base/work/.side_channels"
+    test ! -e "$base/work/.side_channels"
+    rm -rf "$attempt"
+    test ! -e "$attempt"
+  '';
 in
   pkgs.testers.runNixOSTest {
     name = "action-rootfs";
@@ -74,7 +121,10 @@ in
       mountHostNixStore = false;
       sharedDirectories = pkgs.lib.mkForce {};
     };
-    nodes.machine = {};
+    nodes.machine = {pkgs, ...}: {
+      users.users.gang-overlay.isNormalUser = true;
+      environment.systemPackages = [pkgs.util-linux];
+    };
     testScript = ''
       machine.wait_for_unit("multi-user.target")
       with subtest("FHS script and gawk work with strict and absent PATH"):
@@ -92,14 +142,7 @@ in
           assert machine.succeed("${sandbox "--ro-bind ${resolver} /etc/resolv.conf" "/bin/cat /etc/resolv.conf"}") == "nameserver 192.0.2.53\n"
           machine.fail("${sandbox "--ro-bind ${resolver} /etc/resolv.conf" "/bin/sh -c 'echo changed > /etc/resolv.conf'"}")
       with subtest("cached input overlays are writable and isolated"):
-          machine.succeed("mkdir -p /var/tmp/tree/{lower,upper,work,upper2,work2,action/cache}; echo original > /var/tmp/tree/cas; chmod 444 /var/tmp/tree/cas; ln /var/tmp/tree/cas /var/tmp/tree/lower/a; echo second > /var/tmp/tree/lower/b; chmod 444 /var/tmp/tree/lower/b; chmod 755 /var/tmp/tree/lower")
-          before = machine.succeed("find /var/tmp/tree/lower -printf '%p %i %m %s %T@\\n' | sort; sha256sum /var/tmp/tree/lower/a /var/tmp/tree/lower/b")
-          machine.succeed("${sandbox "--bind /var/tmp/tree/action /action --overlay-src /var/tmp/tree/lower --overlay /var/tmp/tree/upper /var/tmp/tree/work /action/cache" "/bin/sh -c 'echo created > /action/cache/created && ln -s a /action/cache/link && chmod u+w /action/cache/a && echo changed >> /action/cache/a && echo ok > /action/result'"}")
-          assert machine.succeed("cat /var/tmp/tree/action/result /var/tmp/tree/cas").splitlines() == ["ok", "original"]
-          assert machine.succeed("stat -c %a /var/tmp/tree/cas").strip() == "444"
-          machine.succeed("test /var/tmp/tree/cas -ef /var/tmp/tree/lower/a && test ! -e /var/tmp/tree/lower/created && test ! -L /var/tmp/tree/lower/link")
-          machine.succeed("${sandbox "--bind /var/tmp/tree/action /action --overlay-src /var/tmp/tree/lower --overlay /var/tmp/tree/upper2 /var/tmp/tree/work2 /action/cache" "/bin/sh -c 'test ! -e /action/cache/created && test ! -L /action/cache/link && test $(cat /action/cache/a) = original'"}")
-          assert machine.succeed("find /var/tmp/tree/lower -printf '%p %i %m %s %T@\\n' | sort; sha256sum /var/tmp/tree/lower/a /var/tmp/tree/lower/b") == before
+          machine.succeed("timeout 30 runuser -u gang-overlay -- ${overlayProbe}")
       with subtest("native trust roots are present and read-only"):
           machine.succeed("${sandbox "" "/roots"}")
           machine.fail("${sandbox "--tmpfs /etc/ssl --tmpfs /etc/pki" "/roots"}")

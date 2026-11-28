@@ -31,12 +31,9 @@ fn prepare_overlays(spec: &ActionExecutionSpec<'_>) -> Result<(), BwrapError> {
     std::fs::create_dir(&overlays)
         .map_err(|error| BwrapError::OverlayDirectory(overlays.clone(), error))?;
     for index in 0..spec.read_only_trees.len() {
-        let base = overlays.join(index.to_string());
-        for name in ["upper", "work"] {
-            let directory = base.join(name);
-            std::fs::create_dir_all(&directory)
-                .map_err(|error| BwrapError::OverlayDirectory(directory, error))?;
-        }
+        let directory = overlays.join(index.to_string()).join("upper");
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| BwrapError::OverlayDirectory(directory, error))?;
     }
     Ok(())
 }
@@ -478,10 +475,12 @@ pub(super) mod tests {
             ReadOnlyTree {
                 source: Path::new("/cache/a"),
                 target: &target_a,
+                work_directory: Path::new("/channel/0"),
             },
             ReadOnlyTree {
                 source: Path::new("/cache/b"),
                 target: &target_b,
+                work_directory: Path::new("/channel/1"),
             },
         ];
         let spec = ActionExecutionSpec {
@@ -499,7 +498,7 @@ pub(super) mod tests {
         for index in 0..trees.len() {
             let scratch = root.path().join(format!(".overlays/{index}"));
             assert!(scratch.join("upper").is_dir());
-            assert!(scratch.join("work").is_dir());
+            assert!(!scratch.join("work").exists());
         }
         assert!(prepare_overlays(&spec).is_err());
         Ok(())
