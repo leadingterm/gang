@@ -262,51 +262,69 @@ impl S3ContentStore {
         }
 
         let (mut output, mut full_response) = match request.send().await {
-            Ok(output) => (output, is_full_read),
             Err(SdkError::ServiceError(ref error))
                 if !is_full_read && error.raw().status().as_u16() == 416 =>
             {
-                let output = self
-                    .backend
-                    .client()
-                    .await
-                    .get_object()
-                    .bucket(self.backend.bucket())
-                    .key(key)
-                    .send()
-                    .await
-                    .map_err(|error| {
-                        PortError::from(AwsError::from(call_error("GetObject", error)))
-                    })?;
+                let Some(output) = self.get_full_blob(digest, key).await? else {
+                    return Ok(None);
+                };
                 (output, true)
             }
-            Err(sdk_err) if is_get_not_found(&sdk_err) => {
-                self.backend.existence.invalidate(&digest);
-                return Ok(None);
-            }
-            Err(sdk_err) => {
-                return Err(PortError::from(AwsError::from(call_error(
-                    "GetObject",
-                    sdk_err,
-                ))));
+            result => {
+                let Some(output) = self.get_result(digest, result)? else {
+                    return Ok(None);
+                };
+                (output, is_full_read)
             }
         };
 
         if output.content_encoding() == Some("zstd") && !full_response {
-            output = self
-                .backend
-                .client()
-                .await
-                .get_object()
-                .bucket(self.backend.bucket())
-                .key(key)
-                .send()
-                .await
-                .map_err(|error| PortError::from(AwsError::from(call_error("GetObject", error))))?;
+            let Some(full) = self.get_full_blob(digest, key).await? else {
+                return Ok(None);
+            };
+            output = full;
             full_response = true;
         }
 
         Ok(Some((output, full_response)))
+    }
+
+    async fn get_full_blob(
+        &self,
+        digest: Digest,
+        key: &str,
+    ) -> Result<Option<aws_sdk_s3::operation::get_object::GetObjectOutput>, PortError> {
+        let result = self
+            .backend
+            .client()
+            .await
+            .get_object()
+            .bucket(self.backend.bucket())
+            .key(key)
+            .send()
+            .await;
+        self.get_result(digest, result)
+    }
+
+    fn get_result(
+        &self,
+        digest: Digest,
+        result: Result<
+            aws_sdk_s3::operation::get_object::GetObjectOutput,
+            SdkError<GetObjectError, HttpResponse>,
+        >,
+    ) -> Result<Option<aws_sdk_s3::operation::get_object::GetObjectOutput>, PortError> {
+        match result {
+            Ok(output) => Ok(Some(output)),
+            Err(error) if is_get_not_found(&error) => {
+                self.backend.existence.invalidate(&digest);
+                Ok(None)
+            }
+            Err(error) => Err(PortError::from(AwsError::from(call_error(
+                "GetObject",
+                error,
+            )))),
+        }
     }
 
     async fn head_blob(&self, digest: Digest, now: Timestamp) -> Result<Option<u64>, PortError> {
@@ -426,10 +444,40 @@ impl S3ContentStore {
     }
 
     async fn upload_compressed(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
-        let verified = verify_identity_stream(digest, body.chunks);
-        let mut encoded = compress_zstd_stream(verified.chunks, DEFAULT_ZSTD_LEVEL);
         let threshold = usize::try_from(self.backend.config.tuning.single_put_max.as_u64())
             .unwrap_or(usize::MAX);
+        let mut input = body.chunks;
+        let mut sample = BytesMut::with_capacity(threshold);
+        let mut remainder = Bytes::new();
+        while sample.len() < threshold {
+            let Some(chunk) = input.next().await else {
+                break;
+            };
+            let chunk = chunk?;
+            let take = (threshold - sample.len()).min(chunk.len());
+            sample.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                remainder = chunk.slice(take..);
+                break;
+            }
+        }
+        let encoded_sample = compress_zstd(&sample, DEFAULT_ZSTD_LEVEL)?;
+        let compress = encoded_sample.len() < sample.len();
+        let chunks = stream::iter([Ok(sample.freeze()), Ok(remainder)]).chain(input);
+        if !compress {
+            return self
+                .upload_multipart(
+                    digest,
+                    BlobStream {
+                        size: digest.size(),
+                        chunks: Box::pin(chunks),
+                    },
+                    false,
+                )
+                .await;
+        }
+        let verified = verify_identity_stream(digest, Box::pin(chunks));
+        let mut encoded = compress_zstd_stream(verified.chunks, DEFAULT_ZSTD_LEVEL);
         let mut prefix = BytesMut::new();
         while let Some(chunk) = encoded.next().await {
             prefix.extend_from_slice(&chunk?);
@@ -775,10 +823,11 @@ impl ContentStore for S3ContentStore {
             .and_then(|length| u64::try_from(length).ok());
 
         if output.content_encoding() == Some("zstd") {
-            return Ok(Some(compressed_read_stream(
+            let decoded = decompress_zstd_stream(digest, raw_read_stream(output.body));
+            return Ok(Some(verified_range_stream(
                 digest,
                 range,
-                output.body,
+                decoded.chunks,
                 Arc::clone(&self.backend.existence),
                 last_modified,
                 ReadObservation { now, generation },
@@ -789,8 +838,23 @@ impl ContentStore for S3ContentStore {
             return Err(PortError::refused(Rejection::DigestMismatch));
         }
         if full_response && !is_full_read {
-            self.backend.existence.invalidate(&digest);
-            return Err(PortError::refused(Rejection::DigestMismatch));
+            let observation = ReadObservation { now, generation };
+            let verified = self.full_read_stream(
+                digest,
+                key,
+                output.body,
+                content_length,
+                last_modified,
+                observation,
+            )?;
+            return Ok(Some(verified_range_stream(
+                digest,
+                range,
+                verified.chunks,
+                Arc::clone(&self.backend.existence),
+                last_modified,
+                observation,
+            )));
         }
         if is_full_read {
             let observation = ReadObservation { now, generation };
@@ -857,10 +921,10 @@ struct ReadObservation {
     generation: u64,
 }
 
-fn compressed_read_stream(
+fn verified_range_stream(
     digest: Digest,
     range: ByteRange,
-    body: ByteStream,
+    input: BoxStream<'static, Result<Bytes, PortError>>,
     existence: Arc<S3ExistenceCache>,
     last_modified: Option<Timestamp>,
     observation: ReadObservation,
@@ -869,8 +933,7 @@ fn compressed_read_stream(
     let size = range
         .limit
         .map_or(available, |limit| available.min(limit.get()));
-    let decoded = decompress_zstd_stream(digest, raw_read_stream(body));
-    let state = (decoded.chunks, range.offset, size, existence, false);
+    let state = (input, range.offset, size, existence, false);
     let chunks = Box::pin(stream::unfold(
         state,
         move |(mut input, mut skip, mut remaining, existence, done)| async move {
@@ -1229,6 +1292,11 @@ mod tests {
         encoding: Option<String>,
     }
 
+    enum RangeReplacement {
+        Remove,
+        Replace(StoredObject),
+    }
+
     #[derive(Default)]
     struct MultipartUpload {
         key: String,
@@ -1245,6 +1313,7 @@ mod tests {
         head_requests: usize,
         put_requests: usize,
         get_requests: usize,
+        after_range: Option<RangeReplacement>,
         create_multipart_requests: usize,
         upload_part_requests: usize,
         complete_multipart_requests: usize,
@@ -1267,6 +1336,7 @@ mod tests {
                 head_requests: 0,
                 put_requests: 0,
                 get_requests: 0,
+                after_range: None,
                 create_multipart_requests: 0,
                 upload_part_requests: 0,
                 complete_multipart_requests: 0,
@@ -1445,7 +1515,20 @@ mod tests {
             if bucket != guard.bucket {
                 return not_found_response("NoSuchBucket");
             }
-            guard.objects.get(&key).cloned()
+            let object = guard.objects.get(&key).cloned();
+            if headers.contains_key(header::RANGE)
+                && let Some(replacement) = guard.after_range.take()
+            {
+                match replacement {
+                    RangeReplacement::Replace(replacement) => {
+                        guard.objects.insert(key.clone(), replacement);
+                    }
+                    RangeReplacement::Remove => {
+                        guard.objects.remove(&key);
+                    }
+                }
+            }
+            object
         };
         let Some(obj) = object else {
             return not_found_response("NoSuchKey");
@@ -1868,6 +1951,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ranged_retry_handles_deleted_or_replaced_object() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let content = make_cache(&fake, Arc::clone(&clock), json!({"compression": "zstd"}))
+            .await?
+            .s3_content_store();
+        let payload = Bytes::from(vec![42; 4096]);
+        let digest = Digest::from_bytes(&payload);
+        let range = ByteRange {
+            offset: 1,
+            limit: NonZeroU64::new(5),
+        };
+        for offset in [1, 3000] {
+            content
+                .write(digest, BlobStream::from_bytes(payload.clone()))
+                .await?;
+            fake.state.lock().after_range = Some(RangeReplacement::Remove);
+            assert!(
+                content
+                    .read(digest, ByteRange { offset, ..range })
+                    .await?
+                    .is_none()
+            );
+            assert!(
+                !content
+                    .backend
+                    .existence
+                    .contains_fresh(&digest, clock.wall())
+            );
+        }
+        content
+            .write(digest, BlobStream::from_bytes(payload.clone()))
+            .await?;
+        fake.state.lock().after_range = Some(RangeReplacement::Replace(StoredObject {
+            data: payload.to_vec(),
+            last_modified: clock.wall(),
+            encoding: None,
+        }));
+        let blob = content.read(digest, range).await?.ok_or("missing")?;
+        assert_eq!(blob.size, 5);
+        assert_eq!(blob.collect().await?.as_ref(), &payload[1..6]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn compressed_cas_rejects_corrupt_frames_and_bombs() -> TestResult {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
             1_794_960_000_000,
@@ -1916,6 +2046,69 @@ mod tests {
                     .contains_fresh(&digest, clock.wall())
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compressed_cas_checks_trailing_and_concatenated_frames() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let content = make_cache(&fake, Arc::clone(&clock), json!({"compression": "zstd"}))
+            .await?
+            .s3_content_store();
+        let payload = Bytes::from(vec![7; 1024]);
+        let digest = Digest::from_bytes(&payload);
+        content
+            .write(digest, BlobStream::from_bytes(payload.clone()))
+            .await?;
+        let mut encoded = compress_zstd(&payload, DEFAULT_ZSTD_LEVEL)?.to_vec();
+        encoded.extend_from_slice(b"garbage");
+        fake.state
+            .lock()
+            .objects
+            .get_mut(&content.key(digest))
+            .ok_or("missing")?
+            .data = encoded;
+        let error = content
+            .read(digest, ByteRange::FULL)
+            .await?
+            .ok_or("missing")?
+            .collect()
+            .await
+            .err()
+            .ok_or("expected mismatch")?;
+        assert!(matches!(
+            error,
+            PortError::Rejected {
+                reason: Rejection::DigestMismatch,
+                ..
+            }
+        ));
+        assert!(
+            !content
+                .backend
+                .existence
+                .contains_fresh(&digest, clock.wall())
+        );
+        let mut encoded = compress_zstd(&payload[..512], DEFAULT_ZSTD_LEVEL)?.to_vec();
+        encoded.extend_from_slice(&compress_zstd(&payload[512..], DEFAULT_ZSTD_LEVEL)?);
+        fake.state
+            .lock()
+            .objects
+            .get_mut(&content.key(digest))
+            .ok_or("missing")?
+            .data = encoded;
+        assert_eq!(
+            content
+                .read(digest, ByteRange::FULL)
+                .await?
+                .ok_or("missing")?
+                .collect()
+                .await?,
+            payload
+        );
         Ok(())
     }
 
@@ -1998,6 +2191,15 @@ mod tests {
             .write(digest, BlobStream::from_bytes(Bytes::from(bytes.clone())))
             .await?;
         assert_eq!(fake.state.lock().create_multipart_requests, 1);
+        assert!(
+            fake.state
+                .lock()
+                .objects
+                .get(&content.key(digest))
+                .ok_or("missing")?
+                .encoding
+                .is_none()
+        );
         assert_eq!(
             content
                 .read(digest, ByteRange::FULL)
@@ -2117,15 +2319,99 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_multipart_upload_aborts_uploaded_parts() -> TestResult {
-        cancel_multipart_upload(false).await
+        cancel_multipart_upload(false, false).await
     }
 
     #[tokio::test]
     async fn cancelling_multipart_upload_then_dropping_store_still_aborts() -> TestResult {
-        cancel_multipart_upload(true).await
+        cancel_multipart_upload(true, false).await
     }
 
-    async fn cancel_multipart_upload(drop_stores: bool) -> TestResult {
+    #[tokio::test]
+    async fn cancelling_compressed_multipart_aborts_uploaded_parts() -> TestResult {
+        cancel_multipart_upload(false, true).await
+    }
+
+    fn compressible_then_random() -> Bytes {
+        let mut bytes = vec![0x5a; 5 * 1024 * 1024];
+        let mut state = 1_u32;
+        for _ in 0..(11 * 1024 * 1024) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            bytes.push(state.to_le_bytes()[0]);
+        }
+        Bytes::from(bytes)
+    }
+
+    #[tokio::test]
+    async fn compressible_sample_allows_compressed_multipart() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let content = make_cache(&fake, clock, json!({"compression": "zstd"}))
+            .await?
+            .s3_content_store();
+        let bytes = compressible_then_random();
+        let digest = Digest::from_bytes(&bytes);
+        content
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        {
+            let guard = fake.state.lock();
+            assert_eq!(guard.create_multipart_requests, 1);
+            assert_eq!(
+                guard
+                    .objects
+                    .get(&content.key(digest))
+                    .ok_or("missing")?
+                    .encoding
+                    .as_deref(),
+                Some("zstd")
+            );
+        }
+        assert_eq!(
+            content
+                .read(digest, ByteRange::FULL)
+                .await?
+                .ok_or("missing")?
+                .collect()
+                .await?,
+            bytes
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compressed_multipart_digest_mismatch_aborts() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let content = make_cache(&fake, clock, json!({"compression": "zstd"}))
+            .await?
+            .s3_content_store();
+        let bytes = compressible_then_random();
+        let mut wrong = bytes.to_vec();
+        wrong[0] ^= 1;
+        let digest = Digest::from_bytes(&wrong);
+        let result = content.write(digest, BlobStream::from_bytes(bytes)).await;
+        assert!(matches!(
+            result,
+            Err(PortError::Rejected {
+                reason: Rejection::DigestMismatch,
+                ..
+            })
+        ));
+        let guard = fake.state.lock();
+        assert_eq!(guard.create_multipart_requests, 1);
+        assert_eq!(guard.abort_multipart_requests, 1);
+        assert!(guard.objects.is_empty());
+        Ok(())
+    }
+
+    async fn cancel_multipart_upload(drop_stores: bool, compressed: bool) -> TestResult {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
             1_794_960_000_000,
         )));
@@ -2133,13 +2419,17 @@ mod tests {
         let cache = make_cache(
             &fake,
             clock,
-            json!({"tuning": {
+            json!({"compression": if compressed { "zstd" } else { "none" }, "tuning": {
                 "single_put_max": "5MiB", "multipart_max_concurrent_uploads": 1
             }}),
         )
         .await?;
         let content = cache.s3_content_store();
-        let payload = Bytes::from(vec![0x5a; 10 * 1024 * 1024 + 1]);
+        let payload = if compressed {
+            compressible_then_random()
+        } else {
+            Bytes::from(vec![0x5a; 10 * 1024 * 1024 + 1])
+        };
         let digest = Digest::from_bytes(&payload);
         let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
         let body = BlobStream {
