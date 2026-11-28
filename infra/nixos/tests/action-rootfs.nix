@@ -91,6 +91,15 @@ in
           machine.succeed("${sandbox "" "/bin/sh -c 'test -f /etc/resolv.conf && test ! -s /etc/resolv.conf'"}")
           assert machine.succeed("${sandbox "--ro-bind ${resolver} /etc/resolv.conf" "/bin/cat /etc/resolv.conf"}") == "nameserver 192.0.2.53\n"
           machine.fail("${sandbox "--ro-bind ${resolver} /etc/resolv.conf" "/bin/sh -c 'echo changed > /etc/resolv.conf'"}")
+      with subtest("cached input overlays are writable and isolated"):
+          machine.succeed("mkdir -p /var/tmp/tree/{lower,upper,work,upper2,work2,action/cache}; echo original > /var/tmp/tree/cas; chmod 444 /var/tmp/tree/cas; ln /var/tmp/tree/cas /var/tmp/tree/lower/a; echo second > /var/tmp/tree/lower/b; chmod 444 /var/tmp/tree/lower/b; chmod 755 /var/tmp/tree/lower")
+          before = machine.succeed("find /var/tmp/tree/lower -printf '%p %i %m %s %T@\\n' | sort; sha256sum /var/tmp/tree/lower/a /var/tmp/tree/lower/b")
+          machine.succeed("${sandbox "--bind /var/tmp/tree/action /action --overlay-src /var/tmp/tree/lower --overlay /var/tmp/tree/upper /var/tmp/tree/work /action/cache" "/bin/sh -c 'echo created > /action/cache/created && ln -s a /action/cache/link && chmod u+w /action/cache/a && echo changed >> /action/cache/a && echo ok > /action/result'"}")
+          assert machine.succeed("cat /var/tmp/tree/action/result /var/tmp/tree/cas").splitlines() == ["ok", "original"]
+          assert machine.succeed("stat -c %a /var/tmp/tree/cas").strip() == "444"
+          machine.succeed("test /var/tmp/tree/cas -ef /var/tmp/tree/lower/a && test ! -e /var/tmp/tree/lower/created && test ! -L /var/tmp/tree/lower/link")
+          machine.succeed("${sandbox "--bind /var/tmp/tree/action /action --overlay-src /var/tmp/tree/lower --overlay /var/tmp/tree/upper2 /var/tmp/tree/work2 /action/cache" "/bin/sh -c 'test ! -e /action/cache/created && test ! -L /action/cache/link && test $(cat /action/cache/a) = original'"}")
+          assert machine.succeed("find /var/tmp/tree/lower -printf '%p %i %m %s %T@\\n' | sort; sha256sum /var/tmp/tree/lower/a /var/tmp/tree/lower/b") == before
       with subtest("native trust roots are present and read-only"):
           machine.succeed("${sandbox "" "/roots"}")
           machine.fail("${sandbox "--tmpfs /etc/ssl --tmpfs /etc/pki" "/roots"}")

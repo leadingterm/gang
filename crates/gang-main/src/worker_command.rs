@@ -118,7 +118,7 @@ async fn serve(
                 Sandbox::build(key, config.clone(), &context).map_err(|error| error.source)?;
             Ok(SandboxInfo {
                 environment: sandbox.environment().clone(),
-                binds_read_only: sandbox.binds_read_only(),
+                supports_tree_cache: sandbox.supports_tree_cache(),
             })
         },
         shutdown,

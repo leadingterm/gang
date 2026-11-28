@@ -62,6 +62,10 @@ pub(crate) enum BwrapError {
     #[error("action directory {} overlaps a protected sandbox path", .0.display())]
     #[failure(config)]
     ActionDirectory(PathBuf),
+    /// The per-action overlay directories could not be created.
+    #[error("cannot create overlay directory {}", .0.display())]
+    #[failure(backend)]
+    OverlayDirectory(PathBuf, #[source] io::Error),
     /// Too many read-only input trees were requested for a single action.
     #[error("too many read-only input trees ({count}); at most {max} are supported")]
     #[failure(config)]

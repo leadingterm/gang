@@ -558,13 +558,13 @@ impl Harness {
     /// Builds the test sandbox's declared local environment with an explicit read-only bind flag.
     pub fn build_sandbox_with(
         &self,
-        binds_read_only: bool,
+        supports_tree_cache: bool,
     ) -> impl FnOnce(SandboxKey, &mut SandboxConfig) -> Result<SandboxInfo, PortError> + use<> {
         let environment = self.sandbox_environment.clone();
         move |_, _| {
             Ok(SandboxInfo {
                 environment: environment.map_err(PortError::config)?,
-                binds_read_only,
+                supports_tree_cache,
             })
         }
     }

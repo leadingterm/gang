@@ -30,8 +30,8 @@ pub trait ActionIsolationPort: Send + Sync {
     /// The environment actually provided by this sandbox.
     fn environment(&self) -> &gang_types::ActionEnvironment;
 
-    /// Whether this sandbox mounts [`ActionExecutionSpec::read_only_trees`] read-only.
-    fn binds_read_only(&self) -> bool {
+    /// Whether this sandbox isolates cached input trees from action writes.
+    fn supports_tree_cache(&self) -> bool {
         false
     }
 
@@ -190,7 +190,7 @@ impl<'a> ActionCommand<'a> {
     }
 }
 
-/// A read-only directory tree bound inside an action's directory.
+/// An immutable cached directory tree mounted inside an action's directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadOnlyTree<'a> {
     /// Absolute host path to the immutable directory tree.
@@ -212,8 +212,8 @@ pub struct ActionExecutionSpec<'a> {
     pub action_directory: &'a Path,
     /// The directory the command runs in, inside `action_directory`.
     pub working_directory: &'a Path,
-    /// Immutable input subtrees bound read-only inside `action_directory` when
-    /// [`ActionIsolationPort::binds_read_only`] is `true`; at most [`MAX_RO_BINDS`].
+    /// Immutable input subtrees mounted inside `action_directory` when
+    /// [`ActionIsolationPort::supports_tree_cache`] is `true`; at most [`MAX_RO_BINDS`].
     pub read_only_trees: &'a [ReadOnlyTree<'a>],
     /// Action-local scratch directories strictly inside `action_directory`, such as
     /// `TEST_TMPDIR`, that a sandbox may mount as ephemeral in-memory tmpfs.

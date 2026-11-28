@@ -1253,7 +1253,7 @@ macro_rules! sandbox_port {
                 &self.environment
             }
 
-            fn binds_read_only(&self) -> bool {
+            fn supports_tree_cache(&self) -> bool {
                 $binds_ro
             }
 

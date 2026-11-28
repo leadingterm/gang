@@ -191,8 +191,10 @@ gang_types::string_enum! {
         Poison = "poison",
         /// Runs after [`Probe::Poison`] and records whether the shared input was modified.
         Victim = "victim",
-        /// Tries to chmod and write inside a read-only bound input subtree and reports `EROFS`.
+        /// Writes inside a cached subtree.
         BoundTreePoison = "bound_tree_poison",
+        /// Checks the cached subtree after the preceding action.
+        BoundTreeVictim = "bound_tree_victim",
         /// Reads an input of an external repository from beside its working directory, directly
         /// and through a relative symlink, and records the input's link count.
         InputRoot = "input_root",

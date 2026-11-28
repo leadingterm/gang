@@ -492,7 +492,7 @@ fn integrity_is_compliant_under_break_and_keep() {
 }
 
 #[test]
-fn bound_tree_integrity_passes_under_bwrap_skips_under_noop_and_fails_when_writable() {
+fn bound_tree_integrity_passes_under_bwrap_skips_under_noop_and_detects_failures() {
     let bwrap = Variant {
         input_trees: gang_e2e::InputTrees::Bind,
         tree_cache_min_files: std::num::NonZeroUsize::new(2),
@@ -510,7 +510,19 @@ fn bound_tree_integrity_passes_under_bwrap_skips_under_noop_and_fails_when_writa
     );
     assert_fails(
         &bound_tree_integrity(&poisoned, &bwrap).expect("bound tree runs"),
-        names::integrity::BOUND_TREE_READ_ONLY,
+        names::integrity::BOUND_TREE_ISOLATED,
+    );
+
+    let refused = Simulation::new(
+        &bwrap,
+        Behaviour {
+            integrity: Integrity::Refused,
+            ..Behaviour::COMPLIANT
+        },
+    );
+    assert_fails(
+        &bound_tree_integrity(&refused, &bwrap).expect("bound tree runs"),
+        names::integrity::BOUND_TREE_ISOLATED,
     );
 
     let noop = baseline(Sandbox::Noop);
@@ -518,7 +530,7 @@ fn bound_tree_integrity_passes_under_bwrap_skips_under_noop_and_fails_when_writa
     let checks = bound_tree_integrity(&noop_sim, &noop).expect("noop skips cleanly");
     assert_eq!(checks.len(), 1);
     assert!(checks[0].is_skipped());
-    assert_eq!(checks[0].name, names::integrity::BOUND_TREE_READ_ONLY);
+    assert_eq!(checks[0].name, names::integrity::BOUND_TREE_ISOLATED);
 }
 
 flaw! {

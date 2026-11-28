@@ -183,9 +183,8 @@ pub mod integrity {
     /// With input links kept, a later action does see the modification.
     pub const KEEP_CONTROL: &str =
         "control: with input_links = keep a modified input reaches the later action";
-    /// A read-only bound input subtree rejects chmod and writes with `EROFS`.
-    pub const BOUND_TREE_READ_ONLY: &str =
-        "a read-only bound input tree rejects chmod and writes with EROFS";
+    /// A cached input subtree is writable without changing the next action's input.
+    pub const BOUND_TREE_ISOLATED: &str = "a cached input tree is writable and stays isolated";
 }
 
 /// Names of the checks of the input root scenario.
