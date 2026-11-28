@@ -219,6 +219,8 @@ pub enum Action {
     },
     /// Silently applies or repairs physical drain intent for a hosted connection.
     ReinforceDrain(WorkerId),
+    /// Permanently cordons an instance whose launch generation is obsolete.
+    ReplaceInstance(InstanceId),
     /// Resumes an owned physical drain before buying capacity.
     CancelDrain(WorkerId, NeedCause),
     /// Terminates an instance; the provisioner lowers desired capacity itself.
@@ -250,7 +252,7 @@ impl Action {
                 worker: worker.clone(),
                 detail: None,
             },
-            Self::ReinforceDrain(_) => return None,
+            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) => return None,
             Self::CancelDrain(worker, _) => ScalingEventKind::DrainCancelled {
                 worker: worker.clone(),
             },
@@ -267,7 +269,7 @@ impl Action {
             Self::ScaleOut { need, .. } | Self::CancelDrain(_, need) => (*need).into(),
             Self::Withdraw { .. } => ScalingCause::Demand,
             Self::StartDrain { reason, .. } => (*reason).into(),
-            Self::ReinforceDrain(_) => return None,
+            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) => return None,
             Self::Terminate { cause, .. } => (*cause).into(),
         })
     }

@@ -217,6 +217,7 @@ macro_rules! provisioner_plugin {
                 into.abandoned = 0;
                 into.launch_failure = None;
                 into.instances.push(FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
                     id: instance(self.number)?,
                     lifecycle: InstanceLifecycle::InService,
                     launched_at: Timestamp::from_unix_millis(u64::from(self.number)),
@@ -612,6 +613,14 @@ impl SchedulerPort for Stub {
         _fleet: &FleetName,
         _instance: &InstanceId,
         _draining: bool,
+    ) -> Result<(), PortError> {
+        Err(PortError::unavailable("scheduler stub is not serving"))
+    }
+
+    async fn replace_instance(
+        &self,
+        _fleet: &FleetName,
+        _instance: &InstanceId,
     ) -> Result<(), PortError> {
         Err(PortError::unavailable("scheduler stub is not serving"))
     }

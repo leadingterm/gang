@@ -345,6 +345,9 @@ struct SchedulerState {
     specs: Vec<RecordedSpec>,
     /// The `set_draining` calls that succeeded, in order, with their flags.
     draining_calls: Vec<(FleetName, InstanceId, bool)>,
+    /// Configured fleet order and noncancelable replacement intents.
+    fleets: Vec<FleetName>,
+    replacements: Vec<(usize, FleetName, InstanceId, Option<Tick>)>,
     /// Complete provider census requests, in call order.
     retention_calls: Vec<DrainRetention>,
     /// Scripted response hold, shared between handoff observation and controller shutdown.
@@ -582,6 +585,8 @@ impl FakeScheduler {
                 behaviour: Behaviour::Pending,
                 specs: Vec::new(),
                 draining_calls: Vec::new(),
+                fleets: Vec::new(),
+                replacements: Vec::new(),
                 retention_calls: Vec::new(),
                 drain_hold: None,
                 ready_hold: None,
@@ -642,6 +647,11 @@ impl FakeScheduler {
             }
         }
         self.state.lock().snapshot = snapshot;
+    }
+
+    /// Sets the fleet order used to project replacement intents in snapshots.
+    pub fn set_fleets(&self, fleets: Vec<FleetName>) {
+        self.state.lock().fleets = fleets;
     }
 
     /// Replaces the authoritative dispatch-stamped maximum deadline of each physical worker.
@@ -858,6 +868,28 @@ impl SchedulerPort for FakeScheduler {
         into.workers.clone_from(&state.snapshot.workers);
         into.queued.clone_from(&state.snapshot.queued);
         into.executing.clone_from(&state.snapshot.executing);
+        for (index, fleet, instance, _) in &state.replacements {
+            for worker in &mut into.workers {
+                if worker.fleet == *fleet && instance.hosts(&worker.id) {
+                    worker.draining = true;
+                }
+            }
+            if let Some(cordon) = into
+                .cordons
+                .iter_mut()
+                .find(|cordon| cordon.fleet == *index && cordon.instance.as_ref() == instance)
+            {
+                cordon.replacing = true;
+            } else {
+                into.cordons.push(gang_spi::InstanceCordon {
+                    fleet: *index,
+                    instance: Arc::new(instance.clone()),
+                    replacing: true,
+                });
+            }
+        }
+        into.cordons
+            .sort_unstable_by(|a, b| (a.fleet, &a.instance).cmp(&(b.fleet, &b.instance)));
         Ok(())
     }
 
@@ -889,6 +921,30 @@ impl SchedulerPort for FakeScheduler {
         Ok(())
     }
 
+    async fn replace_instance(
+        &self,
+        fleet: &FleetName,
+        instance: &InstanceId,
+    ) -> Result<(), PortError> {
+        let _acquisition = self.acquire_control().await?;
+        let mut state = self.state.lock();
+        let index = state
+            .fleets
+            .iter()
+            .position(|name| name == fleet)
+            .ok_or_else(|| PortError::config(io::Error::other("unknown fleet")))?;
+        if !state
+            .replacements
+            .iter()
+            .any(|(_, name, id, _)| name == fleet && id == instance)
+        {
+            state
+                .replacements
+                .push((index, fleet.clone(), instance.clone(), None));
+        }
+        Ok(())
+    }
+
     async fn retain_drains(
         &self,
         now: Tick,
@@ -896,7 +952,7 @@ impl SchedulerPort for FakeScheduler {
         live: &[(&FleetName, &FleetSupply)],
     ) -> Result<(), PortError> {
         let _acquisition = self.acquire_control().await?;
-        let census = live
+        let census: Vec<_> = live
             .iter()
             .flat_map(|(fleet, supply)| {
                 supply
@@ -905,7 +961,21 @@ impl SchedulerPort for FakeScheduler {
                     .map(move |instance| ((*fleet).clone(), instance.id.clone()))
             })
             .collect();
-        self.state.lock().retention_calls.push((now, grace, census));
+        let mut state = self.state.lock();
+        state
+            .replacements
+            .retain_mut(|(_, fleet, instance, absent)| {
+                if census
+                    .iter()
+                    .any(|(name, id)| name == fleet && id == instance)
+                {
+                    *absent = None;
+                    return true;
+                }
+                let since = *absent.get_or_insert(now);
+                now < since || now.saturating_duration_since(since) < grace
+            });
+        state.retention_calls.push((now, grace, census));
         Ok(())
     }
 
@@ -937,6 +1007,13 @@ impl SchedulerPort for FakeScheduler {
             let mut state = self.state.lock();
             self.draining.store(false, Ordering::Release);
             state.clock = Some(Arc::clone(&spec.clock));
+            state.fleets = spec
+                .fleets
+                .fleets()
+                .iter()
+                .map(|fleet| FleetName::try_new(fleet.name()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(PortError::config)?;
             (
                 state.failing.controller,
                 state.finish_controller,
@@ -1631,6 +1708,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacement_survives_uncordon_and_later_connection() -> TestResult {
+        let scheduler = FakeScheduler::new()?;
+        let fleet = FleetName::try_new("example-fleet")?;
+        let instance = InstanceId::try_new("worker-1")?;
+        scheduler.set_fleets(vec![fleet.clone()]);
+        scheduler.replace_instance(&fleet, &instance).await?;
+        scheduler.replace_instance(&fleet, &instance).await?;
+        scheduler.set_draining(&fleet, &instance, false).await?;
+        scheduler.set_snapshot(SchedulerSnapshot {
+            workers: vec![snapshot_worker("worker-1")?, snapshot_worker("other")?],
+            ..SchedulerSnapshot::default()
+        });
+        let mut snapshot = SchedulerSnapshot::default();
+        scheduler.snapshot(&mut snapshot).await?;
+        assert_eq!(snapshot.cordons.len(), 1);
+        assert!(snapshot.cordons[0].replacing);
+        assert!(
+            snapshot
+                .workers
+                .iter()
+                .find(|worker| instance.hosts(&worker.id))
+                .unwrap()
+                .draining
+        );
+        assert!(
+            !snapshot
+                .workers
+                .iter()
+                .find(|worker| !instance.hosts(&worker.id))
+                .unwrap()
+                .draining
+        );
+        scheduler
+            .retain_drains(Tick::ORIGIN, Duration::from_secs(5), &[])
+            .await?;
+        scheduler.snapshot(&mut snapshot).await?;
+        assert_eq!(snapshot.cordons.len(), 1);
+        scheduler
+            .retain_drains(
+                Tick::ORIGIN + Duration::from_secs(5),
+                Duration::from_secs(5),
+                &[],
+            )
+            .await?;
+        scheduler.snapshot(&mut snapshot).await?;
+        assert!(snapshot.cordons.is_empty());
+        assert!(snapshot.workers.iter().all(|worker| !worker.draining));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn physical_drain_requests_succeed_without_connected_workers() -> TestResult {
         let scheduler = FakeScheduler::new()?;
         let fleet = FleetName::try_new("example")?;
@@ -1686,6 +1814,7 @@ mod tests {
             ]
             .into_iter()
             .map(|(id, lifecycle)| gang_spi::FleetInstance {
+                generation: gang_spi::InstanceGeneration::Unknown,
                 id,
                 lifecycle,
                 launched_at: clock.wall(),

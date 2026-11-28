@@ -8,13 +8,187 @@ use std::time::Duration;
 use gang_clock::{Clock, Timestamp};
 use gang_config::{InstanceBounds, Weekday};
 use gang_reconciler::{Action, DrainReason, NeedCause, PlanStep, TerminationCause};
-use gang_spi::{ScalingEventKind, TerminationMode, WorkerState};
+use gang_spi::{InstanceGeneration, ScalingEventKind, TerminationMode, WorkerState};
 use gang_testkit::{TestResult, scheduled_minimum, worker_id};
 use gang_types::health::CLIENT_REROUTE_BOUND;
 use gang_types::{FleetSet, InstanceId, InstanceLifecycle, Isa, ScalingCause, WorkerId};
 
 use crate::support::{ARM, Harness, X86, policy, policy_named};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
+
+#[test]
+fn config_rollout_waits_for_a_healthy_current_generation() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let max_wait = policy.max_drain_wait;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-old", secs(60))?;
+    h.set_running("local-old", 1)?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    let first = h.run();
+    assert!(
+        first
+            .iter()
+            .any(|s| matches!(s.action, Action::ScaleOut { to: 2, .. }))
+    );
+    assert!(!h.snapshot.workers[0].draining);
+    assert!(
+        !h.run()
+            .iter()
+            .any(|s| matches!(s.action, Action::ReplaceInstance(_)))
+    );
+    h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
+    assert!(
+        !h.run()
+            .iter()
+            .any(|s| matches!(s.action, Action::ReplaceInstance(_)))
+    );
+    h.connect(X86, "local-new")?;
+    assert!(
+        !h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ReplaceInstance(_)))
+    );
+    h.supply_mut(X86)?.instances[1].lifecycle = InstanceLifecycle::InService;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Unknown;
+    assert!(
+        !h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ReplaceInstance(_)))
+    );
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
+    let steps = h.run();
+    assert!(
+        steps.iter().any(
+            |s| matches!(&s.action, Action::ReplaceInstance(id) if id.as_str() == "local-old")
+        )
+    );
+    assert!(
+        h.snapshot
+            .workers
+            .iter()
+            .any(|w| w.id.instance_name() == Some("local-new") && !w.draining)
+    );
+    h.advance(max_wait + secs(1));
+    assert!(
+        !h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::Terminate { .. }))
+    );
+    h.set_running("local-old", 0)?;
+    assert_termination_mode(&h.run(), "local-old", TerminationMode::Replace);
+    Ok(())
+}
+
+#[test]
+fn configuration_rollout_replaces_two_instances_one_at_a_time() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(2, NonZeroU32::new(2).unwrap())?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    for name in ["local-old-1", "local-old-2"] {
+        serve(&mut h, name, secs(60))?;
+        h.set_running(name, 1)?;
+    }
+    for instance in &mut h.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    for (old, new) in [
+        ("local-old-1", "local-new-1"),
+        ("local-old-2", "local-new-2"),
+    ] {
+        let purchase = h.run();
+        assert!(
+            purchase
+                .iter()
+                .any(|s| matches!(s.action, Action::ScaleOut { to: 3, .. }))
+        );
+        h.launch(X86, new, InstanceLifecycle::InService, secs(0))?;
+        let instance = h
+            .supply_mut(X86)?
+            .instances
+            .iter_mut()
+            .find(|i| i.id.as_str() == new)
+            .unwrap();
+        instance.generation = InstanceGeneration::Current;
+        h.connect(X86, new)?;
+        let drain = h.run();
+        assert!(
+            drain
+                .iter()
+                .any(|s| matches!(&s.action, Action::ReplaceInstance(id) if id.as_str() == old))
+        );
+        assert_eq!(
+            h.snapshot
+                .workers
+                .iter()
+                .filter(|worker| !worker.draining)
+                .count(),
+            2
+        );
+        h.set_running(old, 0)?;
+        assert_termination_mode(&h.run(), old, TerminationMode::Replace);
+    }
+    assert!(
+        h.supply(X86)?
+            .instances
+            .iter()
+            .all(|instance| instance.generation == InstanceGeneration::Current)
+    );
+    Ok(())
+}
+
+#[test]
+fn rollout_restart_does_not_buy_a_second_surge() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(3).unwrap())?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-old", secs(60))?;
+    h.set_running("local-old", 1)?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    h.run();
+    h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
+    h.restart();
+    h.settle_term()?;
+    assert!(!h.run().iter().any(|step| matches!(
+        step.action,
+        Action::ScaleOut { .. } | Action::ReplaceInstance(_)
+    )));
+    h.supply_mut(X86)?.instances[1].lifecycle = InstanceLifecycle::InService;
+    h.connect(X86, "local-new")?;
+    h.restart();
+    h.settle_term()?;
+    let steps = h.run();
+    assert!(
+        !steps
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_generation_does_not_trigger_replacement() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-unknown", secs(60))?;
+    h.set_running("local-unknown", 1)?;
+    for _ in 0..3 {
+        let steps = h.run();
+        assert!(!steps.iter().any(|step| matches!(
+            step.action,
+            Action::ReplaceInstance(_) | Action::ScaleOut { .. }
+        )));
+        assert!(!h.snapshot.workers[0].draining);
+    }
+    Ok(())
+}
 
 #[test]
 fn mismatched_and_unknown_workers_supply_capacity_without_early_draining() -> TestResult {
@@ -318,6 +492,7 @@ enum Change {
     Cancel(usize, String, NeedCause),
     Terminate(usize, String, TerminationCause),
     Reinforce(usize, String),
+    Replace(usize, String),
 }
 
 fn changes(steps: &[PlanStep]) -> Vec<Change> {
@@ -343,6 +518,9 @@ fn changes(steps: &[PlanStep]) -> Vec<Change> {
                 step.fleet,
                 worker.instance_name().unwrap_or(worker.as_str()).to_owned(),
             ),
+            Action::ReplaceInstance(instance) => {
+                Change::Replace(step.fleet, instance.as_str().to_owned())
+            }
         })
         .collect()
 }

@@ -281,6 +281,7 @@ fn every_provisioner_port_reaches_the_selected_plugin() -> Result<(), Box<dyn Er
     assert_eq!(
         supply.instances,
         vec![FleetInstance {
+            generation: gang_spi::InstanceGeneration::Unknown,
             id: instance(2)?,
             lifecycle: InstanceLifecycle::InService,
             launched_at: Timestamp::from_unix_millis(2),

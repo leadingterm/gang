@@ -813,6 +813,7 @@ where
                         &step.action,
                         Action::StartDrain { .. }
                             | Action::ReinforceDrain(_)
+                            | Action::ReplaceInstance(_)
                             | Action::CancelDrain(_, _)
                     ) =>
                 {
@@ -865,7 +866,10 @@ where
     ) -> Result<(), PortError> {
         if matches!(
             &step.action,
-            Action::StartDrain { .. } | Action::ReinforceDrain(_) | Action::CancelDrain(_, _)
+            Action::StartDrain { .. }
+                | Action::ReinforceDrain(_)
+                | Action::ReplaceInstance(_)
+                | Action::CancelDrain(_, _)
         ) && !fence.holds()
         {
             return Err(PortError::from(LeaseLapsed));
@@ -880,6 +884,11 @@ where
             }
             Action::StartDrain { worker, .. } | Action::ReinforceDrain(worker) => {
                 Self::set_draining(scheduler, configs, step.fleet, worker, true).await
+            }
+            Action::ReplaceInstance(instance) => {
+                scheduler
+                    .replace_instance(&configs[step.fleet].policy.name, instance)
+                    .await
             }
             Action::CancelDrain(worker, _) => {
                 Self::set_draining(scheduler, configs, step.fleet, worker, false).await
@@ -1156,6 +1165,7 @@ mod tests {
             FleetSupply {
                 desired: 1,
                 instances: vec![FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
                     id: instance.clone(),
                     lifecycle: InstanceLifecycle::InService,
                     launched_at: clock.wall(),
@@ -1400,6 +1410,7 @@ mod tests {
         .into_iter()
         .zip(&ids)
         .map(|(lifecycle, id)| gang_spi::FleetInstance {
+            generation: gang_spi::InstanceGeneration::Unknown,
             id: id.clone(),
             lifecycle,
             launched_at: clock.wall(),
@@ -1418,6 +1429,7 @@ mod tests {
             &second,
             gang_spi::FleetSupply {
                 instances: vec![gang_spi::FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
                     id: ids[0].clone(),
                     lifecycle: InstanceLifecycle::Pending,
                     launched_at: clock.wall(),
@@ -1499,6 +1511,7 @@ mod tests {
             &fleet,
             gang_spi::FleetSupply {
                 instances: vec![gang_spi::FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
                     id: instance.clone(),
                     lifecycle: InstanceLifecycle::InService,
                     launched_at: clock.wall(),

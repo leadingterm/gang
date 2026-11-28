@@ -530,6 +530,28 @@ impl ControllerHandle {
             .map_err(PortError::backend)
     }
 
+    /// Installs permanent physical replacement intent.
+    ///
+    /// # Errors
+    /// Returns a port error if the controller cannot apply the intent.
+    pub async fn replace_instance(
+        &self,
+        fleet: &FleetName,
+        instance: &InstanceId,
+    ) -> Result<(), PortError> {
+        let permit = self.reserve_control().await?;
+        let (reply, result) = oneshot::channel();
+        permit.send(ControlMsg::ReplaceInstance {
+            fleet: fleet.clone(),
+            instance: instance.clone(),
+            reply,
+        });
+        result
+            .await
+            .map_err(|_| PortError::unavailable(ControllerClosed))?
+            .map_err(PortError::backend)
+    }
+
     /// Retains physical cordons present in `census`, pruning entries absent longer than `grace`.
     ///
     /// # Errors

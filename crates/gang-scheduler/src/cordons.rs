@@ -461,6 +461,24 @@ impl CordonRegistry {
         workers.set_instance_draining(fleet, &instance_arc, true)
     }
 
+    /// Permanently cordons a physical instance for replacement.
+    ///
+    /// # Errors
+    /// Returns [`CordonError::UnknownFleet`] when the fleet is not configured.
+    pub fn replace(
+        &mut self,
+        fleet: &FleetName,
+        instance: &InstanceId,
+        workers: &mut WorkerRegistry,
+    ) -> Result<Vec<WorkerKey>, CordonError> {
+        let Some(&index) = self.fleet_lookup.get(fleet.as_str()) else {
+            return Err(CordonError::UnknownFleet {
+                fleet: fleet.clone(),
+            });
+        };
+        Ok(self.mark_replacing(index, &Arc::new(instance.clone()), workers))
+    }
+
     fn has_stale_generation(workers: &WorkerRegistry, fleet: usize, instance: &InstanceId) -> bool {
         workers
             .instance_state(fleet, instance)
@@ -571,6 +589,7 @@ mod tests {
             instances: instances
                 .iter()
                 .map(|(id, lifecycle)| FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
                     id: InstanceId::try_new(*id).expect("instance"),
                     lifecycle: *lifecycle,
                     launched_at: Timestamp::UNIX_EPOCH,
@@ -683,6 +702,29 @@ mod tests {
             cordons.set_draining(&missing, &host, true, &mut workers),
             Err(CordonError::UnknownFleet { fleet: missing })
         );
+    }
+
+    #[test]
+    fn replacement_intent_drains_current_build_and_survives_reconnect() {
+        let cat = catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
+        let mut cordons = CordonRegistry::from_catalog(&cat).expect("cordons");
+        let fleet = FleetName::try_new("alpha").expect("fleet");
+        let host = InstanceId::try_new("i-host").expect("host");
+        let worker = register_worker(&mut workers, "alpha", "i-host", 1, CURRENT_VERSION);
+        cordons
+            .replace(&fleet, &host, &mut workers)
+            .expect("replace");
+        assert!(workers.get(worker).expect("worker").drain.is_cordoned());
+        cordons
+            .set_draining(&fleet, &host, false, &mut workers)
+            .expect("uncordon");
+        assert!(workers.get(worker).expect("worker").drain.is_draining());
+        workers.disconnect(worker);
+        let next = register_worker(&mut workers, "alpha", "i-host", 2, CURRENT_VERSION);
+        cordons.on_worker_registered(next, &mut workers);
+        assert!(workers.get(next).expect("reconnected").drain.is_cordoned());
+        assert!(cordons.is_replacing(0, &host));
     }
 
     #[test]

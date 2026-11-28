@@ -6,6 +6,7 @@ use aws_sdk_autoscaling::types::{
     AutoScalingGroup, Instance as AutoScalingInstance, InstanceReusePolicy,
     LaunchTemplateOverrides, LifecycleState,
 };
+use gang_spi::InstanceGeneration;
 use gang_types::{FleetName, InstanceId, InstanceLifecycle};
 
 use crate::errors::AwsError;
@@ -23,8 +24,8 @@ pub(crate) struct Member {
     pub lifecycle: InstanceLifecycle,
     /// Whether the group protects the instance from scale-in.
     pub protected: bool,
-    /// The instance is proven to use the group's current immutable launch template version.
-    pub current_generation: bool,
+    /// The instance's relation to the group's immutable launch template version.
+    pub generation: InstanceGeneration,
 }
 
 /// Borrowed explicit overrides and zones for a completely known set of launch candidates.
@@ -259,21 +260,35 @@ fn member(
         id,
         lifecycle: lifecycle_of(state),
         protected: instance.protected_from_scale_in().unwrap_or_default(),
-        current_generation: template.zip(instance.launch_template()).is_some_and(
+        generation: template.zip(instance.launch_template()).map_or(
+            InstanceGeneration::Unknown,
             |(current, launched)| match (
                 current.launch_template_id(),
                 current.version(),
                 launched.launch_template_id(),
                 launched.version(),
             ) {
-                (Some(id), Some(version), Some(actual_id), Some(actual_version)) => {
-                    !id.is_empty()
-                        && !version.is_empty()
-                        && version.bytes().all(|byte| byte.is_ascii_digit())
+                (Some(id), Some(version), Some(actual_id), Some(actual_version))
+                    if !id.is_empty()
                         && id == actual_id
-                        && version == actual_version
+                        && !version.is_empty()
+                        && !actual_version.is_empty()
+                        && version.bytes().all(|byte| byte.is_ascii_digit())
+                        && actual_version.bytes().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    match (version.parse::<u64>(), actual_version.parse::<u64>()) {
+                        (Ok(target), Ok(actual))
+                            if target > 0 && actual > 0 && target == actual =>
+                        {
+                            InstanceGeneration::Current
+                        }
+                        (Ok(target), Ok(actual)) if actual > 0 && actual < target => {
+                            InstanceGeneration::Stale
+                        }
+                        _ => InstanceGeneration::Unknown,
+                    }
                 }
-                _ => false,
+                _ => InstanceGeneration::Unknown,
             },
         ),
     })
@@ -334,7 +349,7 @@ mod tests {
     };
     use gang_types::InstanceId;
 
-    use super::{AwsError, Group, InstanceLifecycle, lifecycle_of};
+    use super::{AwsError, Group, InstanceGeneration, InstanceLifecycle, lifecycle_of, member};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -457,7 +472,72 @@ mod tests {
     }
 
     #[test]
-    fn borrowing_candidates_preserves_template_and_current_generation() -> TestResult {
+    fn older_template_is_distinguishable_from_unknown_template() -> TestResult {
+        let target = LaunchTemplateSpecification::builder()
+            .launch_template_id("lt-123")
+            .version("2")
+            .build();
+        let old = Instance::builder()
+            .instance_id("i-old")
+            .lifecycle_state(LifecycleState::InService)
+            .launch_template(
+                LaunchTemplateSpecification::builder()
+                    .launch_template_id("lt-123")
+                    .version("1")
+                    .build(),
+            )
+            .build();
+        let unknown = Instance::builder()
+            .instance_id("i-unknown")
+            .lifecycle_state(LifecycleState::InService)
+            .build();
+        assert_eq!(
+            member(&old, Some(&target))?.generation,
+            InstanceGeneration::Stale
+        );
+        assert_eq!(
+            member(&unknown, Some(&target))?.generation,
+            InstanceGeneration::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generation_requires_matching_template_ids_and_resolved_positive_versions() -> TestResult {
+        let target = LaunchTemplateSpecification::builder()
+            .launch_template_id("lt-123")
+            .version("2")
+            .build();
+        for (id, version, expected) in [
+            ("lt-123", "1", InstanceGeneration::Stale),
+            ("lt-123", "2", InstanceGeneration::Current),
+            ("lt-123", "3", InstanceGeneration::Unknown),
+            ("lt-123", "$Latest", InstanceGeneration::Unknown),
+            ("lt-123", "0", InstanceGeneration::Unknown),
+            ("lt-123", "+1", InstanceGeneration::Unknown),
+            ("lt-other", "1", InstanceGeneration::Unknown),
+        ] {
+            let instance = Instance::builder()
+                .instance_id("i-test")
+                .lifecycle_state(LifecycleState::InService)
+                .launch_template(
+                    LaunchTemplateSpecification::builder()
+                        .launch_template_id(id)
+                        .version(version)
+                        .build(),
+                )
+                .build();
+            assert_eq!(member(&instance, Some(&target))?.generation, expected);
+            assert_eq!(
+                member(&instance, None)?.generation,
+                InstanceGeneration::Unknown
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn borrowing_candidates_preserves_template_and_generation() -> TestResult {
         let template = LaunchTemplateSpecification::builder()
             .launch_template_id("lt-123")
             .version("2")
@@ -486,7 +566,7 @@ mod tests {
             .build();
         let output = snapshot(raw);
         let group = Group::read(&output, GROUP)?;
-        assert!(group.members[0].current_generation);
+        assert_eq!(group.members[0].generation, InstanceGeneration::Current);
         assert!(group.launch_candidates.is_some());
         let raw = &output.auto_scaling_groups()[0];
         let launch = raw

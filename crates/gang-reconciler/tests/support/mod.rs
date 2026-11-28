@@ -212,6 +212,7 @@ impl Harness {
         let launched_at = self.clock.wall() - launched_ago;
         let id = InstanceId::try_new(instance)?;
         self.supply_mut(fleet)?.instances.push(FleetInstance {
+            generation: gang_spi::InstanceGeneration::Unknown,
             id,
             lifecycle,
             launched_at,
@@ -498,6 +499,16 @@ impl Harness {
                     if let Some(instance) = worker.instance_name() {
                         self.set_draining(instance, true)
                             .expect("planned worker is connected");
+                    }
+                }
+                Action::ReplaceInstance(instance) => {
+                    let name = instance.as_str();
+                    self.set_draining(name, true)
+                        .expect("planned worker is connected");
+                    if let Some(cordon) = self.snapshot.cordons.iter_mut().find(|cordon| {
+                        cordon.fleet == step.fleet && cordon.instance.as_ref() == &instance
+                    }) {
+                        cordon.replacing = true;
                     }
                 }
                 Action::CancelDrain(worker, _) => {

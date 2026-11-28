@@ -590,6 +590,7 @@ mod tests {
             FleetSupply {
                 desired: 1,
                 instances: vec![FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
                     id: instance.clone(),
                     lifecycle: InstanceLifecycle::InService,
                     launched_at: Timestamp::UNIX_EPOCH,
@@ -645,18 +646,21 @@ mod tests {
         };
         let instances = vec![
             FleetInstance {
+                generation: gang_spi::InstanceGeneration::Unknown,
                 id: InstanceId::try_new("pending")?,
                 lifecycle: InstanceLifecycle::Pending,
                 launched_at: Timestamp::from_unix_millis(0),
                 release_first: false,
             },
             FleetInstance {
+                generation: gang_spi::InstanceGeneration::Unknown,
                 id: InstanceId::try_new("serving")?,
                 lifecycle: InstanceLifecycle::InService,
                 launched_at: Timestamp::from_unix_millis(0),
                 release_first: false,
             },
             FleetInstance {
+                generation: gang_spi::InstanceGeneration::Unknown,
                 id: InstanceId::try_new("terminating")?,
                 lifecycle: InstanceLifecycle::Terminating,
                 launched_at: Timestamp::from_unix_millis(0),
@@ -727,12 +731,14 @@ mod tests {
                 desired: 2,
                 instances: vec![
                     FleetInstance {
+                        generation: gang_spi::InstanceGeneration::Unknown,
                         id: first.clone(),
                         lifecycle: InstanceLifecycle::InService,
                         launched_at: Timestamp::UNIX_EPOCH,
                         release_first: false,
                     },
                     FleetInstance {
+                        generation: gang_spi::InstanceGeneration::Unknown,
                         id: second.clone(),
                         lifecycle: InstanceLifecycle::InService,
                         launched_at: Timestamp::UNIX_EPOCH,
@@ -867,6 +873,7 @@ mod tests {
             requested: Some(1),
             warm: 0,
             instances: vec![FleetInstance {
+                generation: gang_spi::InstanceGeneration::Unknown,
                 id: instance.clone(),
                 lifecycle: InstanceLifecycle::Pending,
                 launched_at: Timestamp::from_unix_millis(0),

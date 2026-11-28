@@ -263,7 +263,7 @@ impl Fleets {
         if mode == TerminationMode::ScaleIn
             && member.lifecycle == InstanceLifecycle::InService
             && group.reuse_on_scale_in
-            && member.current_generation
+            && member.generation == gang_spi::InstanceGeneration::Current
         {
             return self.release(held, group, member, instance).await;
         }
@@ -645,6 +645,7 @@ fn fleet_instance(
     now: Timestamp,
 ) -> FleetInstance {
     FleetInstance {
+        generation: member.generation,
         id: member.id.clone(),
         lifecycle: member.lifecycle,
         launched_at: launched.get(member.id.as_str()).copied().unwrap_or(now),
@@ -1672,18 +1673,21 @@ mod tests {
                 events: Vec::new(),
                 instances: vec![
                     FleetInstance {
+                        generation: gang_spi::InstanceGeneration::Current,
                         id: InstanceId::try_new("i-pending")?,
                         lifecycle: InstanceLifecycle::Pending,
                         launched_at: Timestamp::from_unix_millis(LAUNCHED_MILLIS),
                         release_first: false,
                     },
                     FleetInstance {
+                        generation: gang_spi::InstanceGeneration::Current,
                         id: InstanceId::try_new("i-service")?,
                         lifecycle: InstanceLifecycle::InService,
                         launched_at: Timestamp::from_unix_millis(LAUNCHED_MILLIS + 30_000),
                         release_first: false,
                     },
                     FleetInstance {
+                        generation: gang_spi::InstanceGeneration::Current,
                         id: InstanceId::try_new("i-ending")?,
                         lifecycle: InstanceLifecycle::Terminating,
                         launched_at: Timestamp::from_unix_millis(LAUNCHED_MILLIS),
@@ -1712,6 +1716,7 @@ mod tests {
         assert_eq!(
             into.instances,
             vec![FleetInstance {
+                generation: gang_spi::InstanceGeneration::Current,
                 id: InstanceId::try_new("i-unknown")?,
                 lifecycle: InstanceLifecycle::InService,
                 launched_at: Timestamp::from_unix_millis(NOW_MILLIS),
@@ -1763,6 +1768,7 @@ mod tests {
             requested: None,
             events: Vec::new(),
             instances: vec![FleetInstance {
+                generation: gang_spi::InstanceGeneration::Unknown,
                 id: InstanceId::try_new("i-stale")?,
                 lifecycle: InstanceLifecycle::Terminating,
                 launched_at: Timestamp::UNIX_EPOCH,
@@ -1791,6 +1797,7 @@ mod tests {
                 requested: Some(1),
                 events: Vec::new(),
                 instances: vec![FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Current,
                     id: InstanceId::try_new("i-new")?,
                     lifecycle: InstanceLifecycle::InService,
                     launched_at: Timestamp::from_unix_millis(NOW_MILLIS),
@@ -2475,6 +2482,7 @@ mod tests {
         assert_eq!(
             into.instances,
             vec![FleetInstance {
+                generation: gang_spi::InstanceGeneration::Current,
                 id: InstanceId::try_new("i-a")?,
                 lifecycle: InstanceLifecycle::InService,
                 launched_at: Timestamp::from_unix_millis(LAUNCHED_MILLIS),

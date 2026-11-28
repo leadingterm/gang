@@ -395,6 +395,7 @@ async fn mid_pass_lapse_forgets_unapplied_termination() -> TestResult {
     let second = instance_id("local-2");
     let mut supply = supply_with("local-1", clock.wall(), 2);
     supply.instances.push(FleetInstance {
+        generation: gang_spi::InstanceGeneration::Unknown,
         id: second.clone(),
         lifecycle: InstanceLifecycle::InService,
         launched_at: clock.wall(),
@@ -513,6 +514,7 @@ fn supply_with(name: &str, launched_at: Timestamp, desired: u32) -> FleetSupply 
         abandoned: 0,
         desired,
         instances: vec![FleetInstance {
+            generation: gang_spi::InstanceGeneration::Unknown,
             id: instance_id(name),
             lifecycle: InstanceLifecycle::InService,
             launched_at,
@@ -1079,6 +1081,7 @@ async fn launch_failures_are_recorded_once_per_reason_until_request_is_met() -> 
     );
     let mut supply = supply_with("local-1", clock.wall(), 3);
     supply.instances.push(FleetInstance {
+        generation: gang_spi::InstanceGeneration::Unknown,
         id: instance_id("local-terminating"),
         lifecycle: InstanceLifecycle::Terminating,
         launched_at: clock.wall(),
@@ -1241,6 +1244,7 @@ async fn terminations_and_withdrawal_in_one_pass_never_raise_desired() -> TestRe
     let second = instance_id("local-2");
     let mut supply = supply_with("local-1", clock.wall(), 3);
     supply.instances.push(FleetInstance {
+        generation: gang_spi::InstanceGeneration::Unknown,
         id: second.clone(),
         lifecycle: InstanceLifecycle::InService,
         launched_at: clock.wall(),
@@ -2612,6 +2616,7 @@ fn snapshot_with(workers: Vec<WorkerState>) -> SchedulerSnapshot {
 /// An in-service instance `name` launched at the epoch, matching a worker on that instance.
 fn in_service(name: &str) -> FleetInstance {
     FleetInstance {
+        generation: gang_spi::InstanceGeneration::Unknown,
         id: instance_id(name),
         lifecycle: InstanceLifecycle::InService,
         release_first: false,

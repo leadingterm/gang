@@ -2391,6 +2391,132 @@ mod harness {
     }
 
     #[test]
+    fn configuration_rollout_uses_real_scheduler_replacement_cordon() {
+        use gang_config::{FleetPolicy, HistoryWindow, InstanceBounds};
+        use gang_reconciler::{
+            Action, FleetPass, HostedSnapshot, Plan, Reconciler, SourceProfiles,
+        };
+        use gang_spi::{FleetInstance, InstanceGeneration};
+        use gang_types::InstanceLifecycle;
+
+        let mut sim = Sim::new(42, multi_fleet_catalog(), sim_policy(42));
+        let name = sim.fleet_name(0);
+        let old = Arc::new(InstanceId::try_new("i-old").expect("id"));
+        sim.register_new_worker(0, Arc::clone(&old), false, false, None)
+            .expect("old worker");
+        let policy = FleetPolicy {
+            name: name.clone(),
+            isa: Isa::X86_64,
+            action_environment: "host:sim".parse().expect("environment"),
+            instances: InstanceBounds::try_new(1, NonZeroU32::MIN).expect("bounds"),
+            vcpus_per_instance: NonZeroU32::new(4).expect("vcpus"),
+            memory_per_instance: NonZeroBytes::gib(8),
+            disk_per_instance: NonZeroBytes::gib(40),
+            idle_timeout: Duration::from_mins(1),
+            max_drain_wait: Duration::from_mins(1),
+            boot_grace: Duration::from_secs(30),
+            actions: FleetActionPolicy::default(),
+        };
+        let scaling = Arc::new(ScalingConfig::default());
+        let profiles = SourceProfiles::new(&scaling, HistoryWindow::from_units(1));
+        let mut reconciler = Reconciler::new(std::slice::from_ref(&policy), scaling, profiles);
+        let mut fleets = [FleetPass::new(policy)];
+        fleets[0].supply.desired = 1;
+        fleets[0].supply.instances.push(FleetInstance {
+            id: old.as_ref().clone(),
+            lifecycle: InstanceLifecycle::InService,
+            generation: InstanceGeneration::Stale,
+            launched_at: sim.now().wall,
+            release_first: false,
+        });
+        let mut hosted = HostedSnapshot::default();
+        let mut plan = Plan::new();
+        let mut snapshot = SchedulerSnapshot::default();
+        reconcile_snapshot(
+            &mut sim,
+            &mut hosted,
+            &mut snapshot,
+            &mut reconciler,
+            &mut fleets,
+            &mut plan,
+        );
+        sim.advance_clock(60_000, false);
+        reconcile_snapshot(
+            &mut sim,
+            &mut hosted,
+            &mut snapshot,
+            &mut reconciler,
+            &mut fleets,
+            &mut plan,
+        );
+        assert!(
+            plan.steps
+                .iter()
+                .any(|step| matches!(step.action, Action::ScaleOut { to: 2, .. }))
+        );
+        assert!(!sim.scheduler.cordons().is_replacing(0, &old));
+        fleets[0].supply.desired = 2;
+        let new = Arc::new(InstanceId::try_new("i-new").expect("id"));
+        sim.register_new_worker(0, Arc::clone(&new), false, false, None)
+            .expect("new worker");
+        fleets[0].supply.instances.push(FleetInstance {
+            id: new.as_ref().clone(),
+            lifecycle: InstanceLifecycle::InService,
+            generation: InstanceGeneration::Current,
+            launched_at: sim.now().wall,
+            release_first: false,
+        });
+        reconcile_snapshot(
+            &mut sim,
+            &mut hosted,
+            &mut snapshot,
+            &mut reconciler,
+            &mut fleets,
+            &mut plan,
+        );
+        assert!(
+            plan.steps.iter().any(
+                |step| matches!(&step.action, Action::ReplaceInstance(id) if id == old.as_ref())
+            )
+        );
+        sim.scheduler
+            .replace_instance(&name, &old, &mut sim.effects)
+            .expect("replace");
+        assert!(sim.scheduler.cordons().is_replacing(0, &old));
+        reconcile_snapshot(
+            &mut sim,
+            &mut hosted,
+            &mut snapshot,
+            &mut reconciler,
+            &mut fleets,
+            &mut plan,
+        );
+        assert!(plan.steps.iter().any(|step| matches!(&step.action, Action::Terminate { instance, mode: gang_spi::TerminationMode::Replace, .. } if instance == old.as_ref())));
+    }
+
+    fn reconcile_snapshot(
+        sim: &mut Sim,
+        hosted: &mut gang_reconciler::HostedSnapshot,
+        snapshot: &mut SchedulerSnapshot,
+        reconciler: &mut gang_reconciler::Reconciler,
+        fleets: &mut [gang_reconciler::FleetPass],
+        plan: &mut gang_reconciler::Plan,
+    ) {
+        sim.scheduler.snapshot(sim.now(), snapshot);
+        hosted.replace(snapshot);
+        let now = sim.now();
+        reconciler.reconcile(
+            fleets,
+            hosted,
+            gang_reconciler::PassTime {
+                now: now.tick,
+                wall: now.wall,
+            },
+            plan,
+        );
+    }
+
+    #[test]
     fn adversarial_cordons_overlapping_generations_and_backward_wall_clock() {
         let mut sim = Sim::new(99, multi_fleet_catalog(), sim_policy(99));
         let inst = Arc::new(InstanceId::try_new("i-overlap").expect("id"));

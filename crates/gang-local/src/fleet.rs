@@ -112,6 +112,7 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
                 && gang_os::FileLock::is_held(&self.layout.lock_path(&record.id))?
             {
                 into.instances.push(FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
                     lifecycle: if record.is_terminating() {
                         InstanceLifecycle::Terminating
                     } else {
@@ -804,6 +805,7 @@ mod tests {
 
     fn in_service(name: &str, launched_at: Timestamp) -> FleetInstance {
         FleetInstance {
+            generation: gang_spi::InstanceGeneration::Unknown,
             id: id(name),
             lifecycle: InstanceLifecycle::InService,
             launched_at,
@@ -2225,6 +2227,7 @@ mod tests {
                 events: Vec::new(),
                 instances: vec![
                     FleetInstance {
+                        generation: gang_spi::InstanceGeneration::Unknown,
                         id: target.clone(),
                         lifecycle: InstanceLifecycle::Terminating,
                         launched_at,
@@ -2449,6 +2452,7 @@ mod tests {
                 requested: None,
                 events: Vec::new(),
                 instances: vec![FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
                     id: id("local-1"),
                     lifecycle: InstanceLifecycle::Terminating,
                     launched_at,
@@ -2698,6 +2702,7 @@ mod tests {
                 events: Vec::new(),
                 instances: vec![
                     FleetInstance {
+                        generation: gang_spi::InstanceGeneration::Unknown,
                         id: target.clone(),
                         lifecycle: InstanceLifecycle::Terminating,
                         launched_at,
