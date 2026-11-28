@@ -11,6 +11,7 @@ portable() {
   export PYTHONDONTWRITEBYTECODE=1
   "${BAZEL:-bazel}" run --config=local -c opt --remote_executor= --remote_cache= //:gazelle.check
   tools/check-required-jobs_test.sh
+  tools/nix-vm_test.sh
   tools/check-opentofu-tests.sh
   tools/ci-pr_test.sh
   python3 tools/changelog.py check
@@ -51,21 +52,56 @@ nix_vm() (
   local names name staged
   staged=$(mktemp -d)
   trap 'rm -rf "$staged"' EXIT
-  "${BAZEL:-bazel}" build --config=local -c opt //:gang //crates/gang-e2e:action_network
   mkdir -p "$staged/x86_64-linux"
-  cp "$("${BAZEL:-bazel}" cquery --config=local -c opt --output=files //:gang)" "$staged/x86_64-linux/gang"
-  cp "$("${BAZEL:-bazel}" cquery --config=local -c opt --output=files //crates/gang-e2e:action_network)" "$staged/x86_64-linux/action_network"
+  if [[ -n ${GANG_X86_64_BINARY:-} && -n ${GANG_ACTION_NETWORK_BINARY:-} ]]; then
+    if [[ ! -f $GANG_X86_64_BINARY || ! -r $GANG_X86_64_BINARY || ! -f $GANG_ACTION_NETWORK_BINARY || ! -r $GANG_ACTION_NETWORK_BINARY ]]; then
+      echo 'Both x86 binaries must be readable regular files.' >&2
+      return 1
+    fi
+    cp "$GANG_X86_64_BINARY" "$staged/x86_64-linux/gang"
+    cp "$GANG_ACTION_NETWORK_BINARY" "$staged/x86_64-linux/action_network"
+  elif [[ -n ${GANG_X86_64_BINARY:-} || -n ${GANG_ACTION_NETWORK_BINARY:-} ]]; then
+    echo 'Set both GANG_X86_64_BINARY and GANG_ACTION_NETWORK_BINARY, or neither.' >&2
+    return 1
+  else
+    "${BAZEL:-bazel}" build --config=local -c opt //:gang //crates/gang-e2e:action_network
+    cp "$("${BAZEL:-bazel}" cquery --config=local -c opt --output=files //:gang)" "$staged/x86_64-linux/gang"
+    cp "$("${BAZEL:-bazel}" cquery --config=local -c opt --output=files //crates/gang-e2e:action_network)" "$staged/x86_64-linux/action_network"
+  fi
   mkdir -p "$staged/aarch64-linux"
   cp "$GANG_CONTROLLER_BINARY" "$staged/aarch64-linux/gang"
   local -a checks=() link_args=(--no-link)
-  names=$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames | jq -er '.[]')
+  names=$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames | jq -er 'sort | .[]')
   if [[ -z $names ]]; then
     echo 'No x86_64-linux Nix checks found.' >&2
     return 1
   fi
-  while IFS= read -r name; do
-    checks+=(".#checks.x86_64-linux.$name")
-  done <<< "$names"
+  local -a all_names=()
+  mapfile -t all_names <<< "$names"
+  local index=1 total=1 position=0 count=${#all_names[@]}
+  if [[ ${NIX_VM_SHARD+x} ]]; then
+    if [[ ! $NIX_VM_SHARD =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] ||
+      (( ${#BASH_REMATCH[1]} > ${#count} || ${#BASH_REMATCH[2]} > ${#count} )); then
+      echo 'NIX_VM_SHARD must be index/total with 1 <= index <= total <= number of checks.' >&2
+      return 1
+    fi
+    index=${BASH_REMATCH[1]}
+    total=${BASH_REMATCH[2]}
+    if (( index > total || total > ${#all_names[@]} )); then
+      echo 'NIX_VM_SHARD must be index/total with 1 <= index <= total <= number of checks.' >&2
+      return 1
+    fi
+  fi
+  for name in "${all_names[@]}"; do
+    if (( position % total + 1 == index )); then
+      checks+=(".#checks.x86_64-linux.$name")
+    fi
+    ((position += 1))
+  done
+  if (( ${#checks[@]} == 0 )); then
+    echo 'NIX_VM_SHARD selected no checks.' >&2
+    return 1
+  fi
   if [[ -n ${NIX_CHECK_RESULTS:-} ]]; then
     link_args=(--out-link "$NIX_CHECK_RESULTS")
   fi
