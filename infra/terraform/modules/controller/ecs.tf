@@ -1,3 +1,11 @@
+locals {
+  ecs_reserved_memory_mib = 512
+  ecs_kernel_headroom_mib = local.service_shape ? max(256, ceil(data.aws_ec2_instance_type.this.memory_size * 0.10)) : 0
+  # Host-mode ECS places one controller task per host, so size the task from the host's full capacity minus host/kernel overhead.
+  controller_task_cpu        = local.service_shape ? data.aws_ec2_instance_type.this.default_vcpus * 1024 : 0
+  controller_task_memory_mib = local.service_shape ? floor((data.aws_ec2_instance_type.this.memory_size - local.ecs_reserved_memory_mib - local.ecs_kernel_headroom_mib) / 64) * 64 : 0
+}
+
 resource "aws_ecr_repository" "controller" {
   count                = local.service_shape ? 1 : 0
   name                 = var.name
@@ -278,7 +286,7 @@ resource "aws_launch_template" "capacity" {
     systemctl is-active --quiet gang-host-network.service
     cat >> /etc/ecs/ecs.config <<'CONFIG'
     ECS_CLUSTER=${aws_ecs_cluster.controller[0].name}
-    ECS_RESERVED_MEMORY=512
+    ECS_RESERVED_MEMORY=${local.ecs_reserved_memory_mib}
     ECS_CONTAINER_STOP_TIMEOUT=${var.stop_timeout_seconds}s
     ECS_ENABLE_TASK_IAM_ROLE_NETWORK_HOST=true
     ECS_ENABLE_AWSLOGS_EXECUTIONROLE_OVERRIDE=true
@@ -391,8 +399,8 @@ resource "aws_ecs_task_definition" "controller" {
   family                   = var.name
   network_mode             = "host"
   requires_compatibilities = ["EC2"]
-  cpu                      = "512"
-  memory                   = "1536"
+  cpu                      = tostring(local.controller_task_cpu)
+  memory                   = tostring(local.controller_task_memory_mib)
   task_role_arn            = module.instance_role.role_arn
   execution_role_arn       = aws_iam_role.execution[0].arn
   runtime_platform {
@@ -403,8 +411,8 @@ resource "aws_ecs_task_definition" "controller" {
     name      = "controller"
     image     = "${aws_ecr_repository.controller[0].repository_url}@${var.controller_image_digest}"
     essential = true
-    cpu       = 512
-    memory    = 1536
+    cpu       = local.controller_task_cpu
+    memory    = local.controller_task_memory_mib
     # EC2 uses ECS_CONTAINER_STOP_TIMEOUT, which supports drain budgets above 120 seconds.
     dnsServers = ["127.0.0.1"]
     portMappings = [for port in distinct(concat([8080], [for group in values(var.target_groups) : group.port])) : {
@@ -431,6 +439,12 @@ resource "aws_ecs_task_definition" "controller" {
       }
     }
   }])
+  lifecycle {
+    precondition {
+      condition     = local.controller_task_cpu >= 1024 && local.controller_task_memory_mib >= 1024
+      error_message = "Controller ECS instance type ${var.instance_type} must provide at least 1 vCPU and 1024 MiB of usable task memory after host overhead."
+    }
+  }
   tags = merge(var.tags, {
     GangControllerImageDigest = var.controller_image_digest
   })

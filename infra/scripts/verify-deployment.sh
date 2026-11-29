@@ -156,6 +156,48 @@ if [[ -n $service ]]; then
       echo '::error::controller ECS tasks did not reach current-revision readiness' >&2; exit 1
     fi
   done
+  min_reservation_percent=80
+  if ! capacity_failures=$(jq -rn --slurpfile task_pages "$dir/controller-tasks" --slurpfile instance_pages "$dir/controller-instances" --argjson count "$controller_count" --argjson min_pct "$min_reservation_percent" '
+    ([$task_pages[].tasks[]]) as $tasks
+    | ([$instance_pages[].containerInstances[]] | map({(.containerInstanceArn): .}) | add // {}) as $instances
+    | if ($tasks | length) != $count then
+        error("unexpected controller task count")
+      else
+        [
+          $tasks[]
+          | ($instances[.containerInstanceArn] // null) as $host
+          # In ECS on Linux, task-level cpu sets the cgroup quota (omitted = uncapped); container cpu is only shares.
+          | (.cpu | tonumber? // null) as $task_cpu
+          # Task and container memory are hard cgroup limits; omitting one inherits the other.
+          | (.memory | tonumber? // null) as $task_mem
+          | ([.containers[]? | select(.name == "controller") | (.memory | tonumber? // null)][0] // null) as $container_mem
+          | ([$task_mem, $container_mem] | map(select(. != null and . > 0)) | min // null) as $effective_mem
+          | ([$host.registeredResources[]? | select(.name == "CPU") | (.integerValue | tonumber? // 0)][0] // 0) as $host_cpu
+          | ([$host.registeredResources[]? | select(.name == "MEMORY") | (.integerValue | tonumber? // 0)][0] // 0) as $host_mem
+          | select(
+              $host == null or
+              $host_cpu <= 0 or $host_mem <= 0 or
+              ($task_cpu != null and $task_cpu > 0 and ($task_cpu * 100) < ($host_cpu * $min_pct)) or
+              ($effective_mem != null and ($effective_mem * 100) < ($host_mem * $min_pct))
+            )
+          | {
+              taskArn,
+              containerInstanceArn,
+              taskCpuQuota: $task_cpu,
+              hostCpu: $host_cpu,
+              effectiveMemoryLimit: $effective_mem,
+              hostMemory: $host_mem
+            }
+        ]
+        | if length == 0 then empty else .[] | @json end
+      end
+  '); then
+    echo '::error::failed to verify controller ECS task resource limits against host capacity' >&2; exit 1
+  fi
+  if [[ -n $capacity_failures ]]; then
+    printf '%s\n' "$capacity_failures" >&2
+    echo "::error::controller ECS task CPU quota or memory limit is below ${min_reservation_percent}% of host capacity" >&2; exit 1
+  fi
   while :; do
     if ! capacity=$(aws_read "$deadline" --region "$region" autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$capacity_asg" --output json); then
       echo '::error::failed to describe controller capacity Auto Scaling group' >&2; exit 1

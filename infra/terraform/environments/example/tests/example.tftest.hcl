@@ -5,7 +5,7 @@ override_data {
 
 override_data {
   target = module.gang.module.controller.data.aws_ec2_instance_type.this
-  values = { supported_architectures = ["arm64"], boot_modes = ["uefi"], burstable_performance_supported = true }
+  values = { supported_architectures = ["arm64"], boot_modes = ["uefi"], burstable_performance_supported = true, default_vcpus = 2, memory_size = 8192 }
 }
 
 mock_provider "aws" {
