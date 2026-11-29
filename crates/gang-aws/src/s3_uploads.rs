@@ -15,6 +15,7 @@ use gang_spi::{
 use gang_types::Digest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::errors::AwsError;
 use crate::s3_store::S3Backend;
@@ -24,6 +25,7 @@ use crate::s3_store::S3Backend;
 const MAX_ROOTS: usize = u64::BITS as usize;
 const MAX_HEAD_BYTES: u64 = 16 * 1024;
 const MAX_BRANCH_BYTES: u64 = 1024;
+const MAX_BACKGROUND_CLEANUPS: usize = 16;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,12 +78,17 @@ struct Object {
 pub struct S3UploadSessionStore {
     backend: Arc<S3Backend>,
     prefix: Arc<str>,
+    cleanup_permits: Arc<Semaphore>,
 }
 
 impl S3UploadSessionStore {
     pub(crate) fn new(backend: Arc<S3Backend>) -> Self {
         let prefix = Arc::from(backend.upload_prefix());
-        Self { backend, prefix }
+        Self {
+            backend,
+            prefix,
+            cleanup_permits: Arc::new(Semaphore::new(MAX_BACKGROUND_CLEANUPS)),
+        }
     }
 
     fn head_key(&self, session: Digest) -> String {
@@ -320,19 +327,52 @@ impl S3UploadSessionStore {
             Err(error) if matches!(status(&error), Some(409 | 412)) => return Ok(false),
             Err(error) => return Err(AwsError::from(call_error("DeleteObject", error)).into()),
         }
-        let mut stack = loaded.head.roots;
+        // Delete the head synchronously so the session is immediately unreachable, then reclaim
+        // the immutable tree off the RPC response path. Bucket lifecycle remains the backstop for
+        // unpublished objects and any background cleanup skipped under pressure or shutdown.
+        self.spawn_tree_cleanup(session, loaded.head.generation, loaded.head.roots);
+        Ok(true)
+    }
+
+    fn spawn_tree_cleanup(&self, session: Digest, generation: String, roots: Vec<Tree>) {
+        if roots.is_empty() {
+            return;
+        }
+        let Ok(permit) = self.cleanup_permits.clone().try_acquire_owned() else {
+            tracing::debug!(
+                %session,
+                "skipping background S3 upload tree cleanup while pool is full; bucket lifecycle will reclaim"
+            );
+            return;
+        };
+        let store = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = store.reclaim_tree(session, &generation, roots).await {
+                tracing::debug!(
+                    %session,
+                    %error,
+                    "background S3 upload tree cleanup ended early; bucket lifecycle will reclaim"
+                );
+            }
+        });
+    }
+
+    async fn reclaim_tree(
+        &self,
+        session: Digest,
+        generation: &str,
+        mut stack: Vec<Tree>,
+    ) -> Result<(), PortError> {
         while let Some(root) = stack.pop() {
             if root.height != 0 {
-                let branch = self.branch(session, &loaded.head.generation, &root).await?;
+                let branch = self.branch(session, generation, &root).await?;
                 stack.push(branch.right);
                 stack.push(branch.left);
             }
-            self.delete_tree(session, &loaded.head.generation, &root)
-                .await?;
+            self.delete_tree(session, generation, &root).await?;
         }
-        // Bucket lifecycle reclaims unpublished objects left by ambiguous/cancelled appends;
-        // deleting those could race a still-publishing conditional append.
-        Ok(true)
+        Ok(())
     }
 
     async fn delete_tree(

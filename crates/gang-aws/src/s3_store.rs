@@ -1837,7 +1837,14 @@ mod tests {
                     );
                 }
                 assert!(prefix.chunks.next().await.is_none());
+                let before_remove = fake.state.lock().get_requests;
                 store.remove(session).await?;
+                let remove_gets = fake.state.lock().get_requests - before_remove;
+                assert!(
+                    remove_gets <= 16,
+                    "remove() should not traverse the 129-chunk tree synchronously ({remove_gets} GETs)"
+                );
+                wait_for_empty_objects(&fake).await?;
                 Ok(())
             },
         ))
@@ -1926,14 +1933,25 @@ mod tests {
                     .await?;
                 clock.advance(gang_spi::UPLOAD_SESSION_TTL / 2);
                 assert!(second.load(session).await?.is_none());
-                assert!(
-                    fake.state.lock().objects.is_empty(),
-                    "expiry and commit cleanup must remove staging objects"
-                );
+                wait_for_empty_objects(&fake).await?;
                 Ok(())
             },
         ))
         .await?
+    }
+
+    async fn wait_for_empty_objects(fake: &FakeS3) -> TestResult {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if fake.state.lock().objects.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| "expiry and commit cleanup must remove staging objects")?;
+        Ok(())
     }
 
     fn parse_completed_part_numbers(xml: &[u8]) -> Vec<i32> {
