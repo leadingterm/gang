@@ -927,3 +927,103 @@ async fn stale_rejection_preserves_another_writers_progress() {
     .await
     .expect("stale rejection deadline");
 }
+
+#[tokio::test]
+async fn zstd_frame_survives_empty_final_request_in_same_rpc() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let store = Arc::new(MemoryContentStore::new());
+        let (channel, handoff, stop, task) =
+            handoff_service(store, Arc::new(MemoryUploadSessionStore::default())).await;
+        let mut client = ByteStreamClient::new(channel);
+        // More than one decoder output buffer also proves empty-input draining still works.
+        let payload = Bytes::from(vec![0x42; 3 * gang_cas::STREAM_CHUNK_BYTES + 17]);
+        let digest = Digest::from_bytes(&payload);
+        let wire = compress_zstd(&payload, DEFAULT_ZSTD_LEVEL).expect("compress");
+        let wire_size = i64::try_from(wire.len()).expect("wire size");
+        let name = ResourceName::upload("", "empty-final-frame", Compression::Zstd, digest)
+            .expect("name")
+            .to_string();
+        client
+            .write(futures::stream::iter([
+                WriteRequest {
+                    resource_name: name,
+                    write_offset: 0,
+                    finish_write: false,
+                    data: wire.slice(..5),
+                },
+                WriteRequest {
+                    resource_name: String::new(),
+                    write_offset: 5,
+                    finish_write: false,
+                    data: Bytes::new(),
+                },
+                WriteRequest {
+                    resource_name: String::new(),
+                    write_offset: 5,
+                    finish_write: false,
+                    data: wire.slice(5..),
+                },
+                WriteRequest {
+                    resource_name: String::new(),
+                    write_offset: wire_size,
+                    finish_write: true,
+                    data: Bytes::new(),
+                },
+            ]))
+            .await
+            .expect("empty final request must preserve the completed frame");
+        assert_readable(&mut client, digest, &payload).await;
+        handoff.begin();
+        stop.send(()).expect("stop");
+        task.await.expect("join").expect("drain");
+    })
+    .await
+    .expect("same-RPC finalization deadline");
+}
+
+#[tokio::test]
+async fn zstd_empty_blob_accepts_empty_finalization() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let store = Arc::new(MemoryContentStore::new());
+        let (channel, handoff, stop, task) =
+            handoff_service(store, Arc::new(MemoryUploadSessionStore::default())).await;
+        let mut client = ByteStreamClient::new(channel);
+        for data in [
+            Bytes::new(),
+            compress_zstd(&[], DEFAULT_ZSTD_LEVEL).expect("empty frame"),
+        ] {
+            let wire_size = i64::try_from(data.len()).expect("wire size");
+            let name =
+                ResourceName::upload("", "empty-blob-final", Compression::Zstd, Digest::EMPTY)
+                    .expect("name")
+                    .to_string();
+            let mut requests = Vec::new();
+            if !data.is_empty() {
+                requests.push(WriteRequest {
+                    resource_name: name.clone(),
+                    write_offset: 0,
+                    finish_write: false,
+                    data,
+                });
+            }
+            requests.push(WriteRequest {
+                resource_name: name,
+                write_offset: wire_size,
+                finish_write: true,
+                data: Bytes::new(),
+            });
+            let response = client
+                .write(futures::stream::iter(requests))
+                .await
+                .expect("empty compressed blob finalization")
+                .into_inner();
+            assert_eq!(response.committed_size, wire_size);
+            assert_readable(&mut client, Digest::EMPTY, &[]).await;
+        }
+        handoff.begin();
+        stop.send(()).expect("stop");
+        task.await.expect("join").expect("drain");
+    })
+    .await
+    .expect("empty-blob finalization deadline");
+}

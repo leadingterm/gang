@@ -186,6 +186,11 @@ impl ZstdDecoder {
     /// # Errors
     /// Rejects malformed data and output exceeding the configured limit.
     pub fn decode<'a>(&'a mut self, input: &[u8]) -> Result<(usize, &'a [u8]), PortError> {
+        // Empty input can drain pending output, but at a boundary it must not start
+        // waiting for another frame header and invalidate the completed frame.
+        if input.is_empty() && (!self.started || self.frame_complete()) {
+            return Ok((0, &[]));
+        }
         self.started |= !input.is_empty();
         let mut in_buf = InBuffer::around(input);
         let allow = allowed_write_len(

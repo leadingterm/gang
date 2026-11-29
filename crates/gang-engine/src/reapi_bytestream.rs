@@ -749,7 +749,7 @@ async fn handle_empty_digest_write(
                     "received WriteRequest after finish_write",
                 ));
             }
-            if compression == Compression::Zstd {
+            if compression == Compression::Zstd && !zstd_buf.is_empty() {
                 decompress_zstd_bounded(Digest::EMPTY, &zstd_buf)
                     .map_err(|err| map_port_error(&err))?;
             }
