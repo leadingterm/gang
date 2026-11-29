@@ -112,6 +112,17 @@ impl UploadSessionStore for MemoryUploadSessionStore {
         Ok(UploadAppend::Appended)
     }
 
+    async fn remove_if_unchanged(&self, session: Digest, offset: u64) -> Result<(), PortError> {
+        let mut prefixes = self.prefixes.lock();
+        if prefixes
+            .get(&session)
+            .is_some_and(|prefix| prefix.size == offset)
+        {
+            prefixes.remove(&session);
+        }
+        Ok(())
+    }
+
     async fn remove(&self, session: Digest) -> Result<(), PortError> {
         self.prefixes.lock().remove(&session);
         Ok(())
@@ -159,7 +170,16 @@ pub async fn upload_session_contract<S: UploadSessionStore>(store: &S) -> crate:
     let current = store.load(key).await?.ok_or("updated prefix missing")?;
     assert_eq!(current.size, 6);
     assert_eq!(current.collect().await?, b"abcdef".as_slice());
-    store.remove(key).await?;
+    store.remove_if_unchanged(key, 3).await?;
+    assert_eq!(
+        store
+            .load(key)
+            .await?
+            .ok_or("stale cleanup removed progress")?
+            .size,
+        6
+    );
+    store.remove_if_unchanged(key, 6).await?;
     assert!(store.load(key).await?.is_none());
     store.remove(key).await?;
     Ok(())

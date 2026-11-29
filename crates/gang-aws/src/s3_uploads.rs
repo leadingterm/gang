@@ -453,6 +453,17 @@ impl UploadSessionStore for S3UploadSessionStore {
         self.publish(session, etag.as_deref(), &head).await
     }
 
+    async fn remove_if_unchanged(&self, session: Digest, offset: u64) -> Result<(), PortError> {
+        if let Some(loaded) = self.live_head(session).await?
+            && loaded.head.size == offset
+        {
+            // The ETag fences an append between this observation and deletion. A failed
+            // comparison must never be retried against a newer head.
+            self.remove_head(session, loaded).await?;
+        }
+        Ok(())
+    }
+
     async fn remove(&self, session: Digest) -> Result<(), PortError> {
         while let Some(loaded) = self.head(session).await? {
             if self.remove_head(session, loaded).await? {

@@ -54,4 +54,12 @@ pub trait UploadSessionStore: fmt::Debug + Send + Sync + 'static {
     /// # Errors
     /// Returns a backend error if cleanup fails.
     async fn remove(&self, session: Digest) -> Result<(), PortError>;
+
+    /// Removes a rejected prefix only if its committed offset still equals `offset`.
+    /// The comparison and deletion are atomic; a stale writer cannot remove later progress.
+    /// Missing or advanced sessions are left alone.
+    ///
+    /// # Errors
+    /// Returns a backend error if the conditional cleanup cannot be completed.
+    async fn remove_if_unchanged(&self, session: Digest, offset: u64) -> Result<(), PortError>;
 }

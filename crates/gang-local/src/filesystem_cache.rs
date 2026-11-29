@@ -887,10 +887,11 @@ impl CacheStorePort for FilesystemCache {
     type Uploads = crate::FilesystemUploadSessionStore;
 
     fn upload_session_store(&self) -> Result<Self::Uploads, PortError> {
-        self.prepare().map_err(PortError::from)?;
+        let (budget, _) = self.prepare().map_err(PortError::from)?;
         Self::Uploads::new(
             self.path.join("uploads"),
             Arc::new(gang_clock::SystemClock::new()),
+            budget.get(),
         )
     }
 

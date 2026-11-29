@@ -77,6 +77,7 @@ impl UploadKey {
 struct UploadProgress {
     session: Digest,
     decoded_offset: u64,
+    initial_offset: u64,
     wire_offset: i64,
     decoder: Option<ZstdDecoder>,
 }
@@ -381,6 +382,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         let mut progress = UploadProgress {
             session,
             decoded_offset: offset,
+            initial_offset: offset,
             wire_offset: first_offset,
             decoder,
         };
@@ -390,11 +392,14 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
     }
 
     async fn finish_upload(&self, progress: &UploadProgress, digest: Digest) -> Result<(), Status> {
+        let empty_finalization = progress.initial_offset == digest.size()
+            && u64::try_from(progress.wire_offset).ok() == Some(progress.initial_offset);
         if progress.decoded_offset != digest.size()
-            || progress
-                .decoder
-                .as_ref()
-                .is_some_and(|decoder| !decoder.frame_complete())
+            || (!empty_finalization
+                && progress
+                    .decoder
+                    .as_ref()
+                    .is_some_and(|decoder| !decoder.frame_complete()))
         {
             return Err(Status::invalid_argument(
                 "upload ended before the complete blob or ZSTD frame",
@@ -468,7 +473,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             let staged = self
                 .stage_request(&mut progress, msg.data, key.digest)
                 .await;
-            self.discard_invalid(session, staged).await?;
+            self.discard_invalid(&progress, staged).await?;
             if msg.finish_write {
                 if stream.message().await?.is_some() {
                     return Err(Status::invalid_argument(
@@ -476,7 +481,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
                     ));
                 }
                 let finished = self.finish_upload(&progress, key.digest).await;
-                self.discard_invalid(session, finished).await?;
+                self.discard_invalid(&progress, finished).await?;
                 return Ok(WriteResponse {
                     committed_size: progress.wire_offset,
                 });
@@ -486,13 +491,13 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
 
     async fn discard_invalid(
         &self,
-        session: Digest,
+        progress: &UploadProgress,
         result: Result<(), Status>,
     ) -> Result<(), Status> {
         if matches!(&result, Err(error) if matches!(error.code(), tonic::Code::InvalidArgument | tonic::Code::DataLoss))
         {
             self.sessions
-                .remove(session)
+                .remove_if_unchanged(progress.session, progress.decoded_offset)
                 .await
                 .map_err(|error| map_port_error(&error))?;
         }

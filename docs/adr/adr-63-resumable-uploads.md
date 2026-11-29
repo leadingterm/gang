@@ -19,9 +19,11 @@ cannot preserve that resource or its acknowledged offset across replacement.
   at its decoded offset, following REAPI's mixed subsequent wire offsets. Verify the
   complete staged prefix against the target digest before publishing CAS content.
 - S3 uses immutable bounded chunk trees and an ETag-conditional head;
-  filesystem staging uses cross-process shard locks, fsync and an atomic offset head.
+  filesystem staging uses a shared capacity lock, durable reservations and atomic offset heads.
   Sessions expire one day after creation. Connection loss and controller shutdown
-  retain staging.
+  retain staging. Local staging is capped by the configured content-store byte budget,
+  including per-session allocation overhead; expiry and interrupted reservations are
+  reclaimed before capacity rejection. Rejection cleanup compares the writer's offset.
 - Publish verified CAS content before deleting staging. QueryWriteStatus rechecks
   CAS after missing staging so a concurrent commit cannot make both appear absent.
   Unknown resources continue to return NOT_FOUND.

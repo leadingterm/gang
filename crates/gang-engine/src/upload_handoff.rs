@@ -115,6 +115,7 @@ async fn handoff_service<S: UploadSessionStore>(
 enum PauseAt {
     Load,
     Append,
+    Touch,
 }
 
 #[derive(Debug)]
@@ -185,14 +186,23 @@ impl UploadSessionStore for PausedSessions {
     ) -> Result<UploadAppend, PortError> {
         let has_data = !bytes.is_empty();
         let result = self.inner.append(session, offset, bytes).await?;
-        if has_data && result == UploadAppend::Appended {
-            self.pause(PauseAt::Append).await;
+        if result == UploadAppend::Appended {
+            self.pause(if has_data {
+                PauseAt::Append
+            } else {
+                PauseAt::Touch
+            })
+            .await;
         }
         Ok(result)
     }
 
     async fn remove(&self, session: Digest) -> Result<(), PortError> {
         self.inner.remove(session).await
+    }
+
+    async fn remove_if_unchanged(&self, session: Digest, offset: u64) -> Result<(), PortError> {
+        self.inner.remove_if_unchanged(session, offset).await
     }
 }
 
@@ -785,4 +795,135 @@ async fn concurrent_commit_completes_an_open_partial_upload() {
     })
     .await
     .expect("concurrent completion deadline");
+}
+
+#[tokio::test]
+async fn fully_staged_upload_accepts_empty_finalization() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for compression in [Compression::Identity, Compression::Zstd] {
+            let store = Arc::new(MemoryContentStore::new());
+            let sessions = Arc::new(MemoryUploadSessionStore::default());
+            let (channel, handoff, stop, task) =
+                handoff_service(Arc::clone(&store), sessions).await;
+            let mut client = ByteStreamClient::new(channel);
+            let payload = Bytes::from_static(b"fully-staged-finalization");
+            let digest = Digest::from_bytes(&payload);
+            let name = ResourceName::upload("", "fully-staged", compression, digest)
+                .expect("name")
+                .to_string();
+            let data = match compression {
+                Compression::Identity => payload.clone(),
+                Compression::Zstd => compress_zstd(&payload, DEFAULT_ZSTD_LEVEL).expect("compress"),
+            };
+            client
+                .write(futures::stream::iter([WriteRequest {
+                    resource_name: name.clone(),
+                    write_offset: 0,
+                    finish_write: false,
+                    data,
+                }]))
+                .await
+                .expect("stage complete prefix");
+            let status = query_status(&mut client, &name)
+                .await
+                .expect("staged status");
+            assert_eq!(
+                status.committed_size,
+                i64::try_from(digest.size()).expect("size")
+            );
+            assert!(!status.complete);
+            client
+                .write(futures::stream::iter([WriteRequest {
+                    resource_name: name,
+                    write_offset: i64::try_from(digest.size()).expect("size"),
+                    finish_write: true,
+                    data: Bytes::new(),
+                }]))
+                .await
+                .expect("empty finalization must succeed");
+            assert_readable(&mut client, digest, &payload).await;
+            handoff.begin();
+            stop.send(()).expect("stop");
+            task.await.expect("join").expect("drain");
+        }
+    })
+    .await
+    .expect("finalization deadline");
+}
+
+#[tokio::test]
+async fn stale_rejection_preserves_another_writers_progress() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let store = Arc::new(MemoryContentStore::new());
+        let sessions = Arc::new(MemoryUploadSessionStore::default());
+        let (paused, mut entered, _) = PausedSessions::new(Arc::clone(&sessions), PauseAt::Touch);
+        let (old, old_handoff, old_stop, old_task) =
+            handoff_service(Arc::clone(&store), Arc::clone(&paused)).await;
+        let (next, handoff, stop, task) = handoff_service(store, sessions).await;
+        let mut next = ByteStreamClient::new(next);
+        let payload = Bytes::from_static(b"prefix-progress-owned-by-writer-b");
+        let digest = Digest::from_bytes(&payload);
+        let name = ResourceName::upload("", "stale-rejection", Compression::Identity, digest)
+            .expect("name")
+            .to_string();
+        next.write(futures::stream::iter([WriteRequest {
+            resource_name: name.clone(),
+            write_offset: 0,
+            finish_write: false,
+            data: payload.slice(..5),
+        }]))
+        .await
+        .expect("seed K=5");
+        // Both A and B resume at K=5. Hold A after it observes and touches K, before validation.
+        let request = WriteRequest {
+            resource_name: name.clone(),
+            write_offset: 5,
+            finish_write: true,
+            data: Bytes::new(),
+        };
+        let rejected = tokio::spawn(async move {
+            ByteStreamClient::new(old)
+                .write(futures::stream::iter([request]))
+                .await
+        });
+        entered.recv().await.expect("A did not reach K");
+        next.write(futures::stream::iter([WriteRequest {
+            resource_name: name.clone(),
+            write_offset: 5,
+            finish_write: false,
+            data: payload.slice(5..10),
+        }]))
+        .await
+        .expect("B must advance to L=10");
+        paused.release.send_replace(true);
+        assert_eq!(
+            rejected
+                .await
+                .expect("join A")
+                .expect_err("A finished short")
+                .code(),
+            Code::InvalidArgument
+        );
+        let status = query_status(&mut next, &name)
+            .await
+            .expect("A must not delete B's prefix");
+        assert_eq!(status.committed_size, 10);
+        next.write(futures::stream::iter([WriteRequest {
+            resource_name: name,
+            write_offset: 10,
+            finish_write: true,
+            data: payload.slice(10..),
+        }]))
+        .await
+        .expect("resume B's prefix");
+        assert_readable(&mut next, digest, &payload).await;
+        old_handoff.begin();
+        old_stop.send(()).expect("stop old");
+        old_task.await.expect("join old").expect("drain old");
+        handoff.begin();
+        stop.send(()).expect("stop");
+        task.await.expect("join").expect("drain");
+    })
+    .await
+    .expect("stale rejection deadline");
 }
