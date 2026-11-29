@@ -67,9 +67,10 @@ if [[ $LAST_RC -ne 1 || -s "$TEST_TMPDIR/invalid_override/tofu-calls" ]]; then
   fail "invalid_override: expected rejection of malformed tag (rc=$LAST_RC): $(cat "$TEST_TMPDIR/invalid_override/out")"
 fi
 
-# 6-9. Controller ECS task reservation must claim at least 80% of host registered CPU and memory.
+# 6-12. Controller ECS task CPU quota and memory hard limits must be at least 80% of host registered capacity.
 ecs_fixtures="$TEST_TMPDIR/ecs-fixtures"
 mkdir -p "$ecs_fixtures"
+ln -s "$PWD/$VERIFY_JQ" "$ecs_fixtures/jq"
 
 cat >"$ecs_fixtures/tofu" <<'TOFU'
 #!/usr/bin/env bash
