@@ -95,26 +95,26 @@ aws() {
       if [[ $CASE == missing_task_host ]]; then
         printf '{"failures":[],"tasks":[{"taskArn":"task-one","lastStatus":"%s","taskDefinitionArn":"%s"}]}\n' "$state" "$definition"
       elif [[ $CASE == task_health_missing ]]; then
-        printf '{"failures":[],"tasks":[{"taskArn":"task-one","lastStatus":"%s","taskDefinitionArn":"%s","containerInstanceArn":"container-one"}]}\n' "$state" "$definition"
+        printf '{"failures":[],"tasks":[{"taskArn":"task-one","lastStatus":"%s","taskDefinitionArn":"%s","containerInstanceArn":"container-one","cpu":"2048","memory":"6848","containers":[{"name":"controller","cpu":"2048","memory":"6848"}]}]}\n' "$state" "$definition"
       else
-        printf '{"failures":[],"tasks":[{"taskArn":"task-one","lastStatus":"%s","healthStatus":"%s","taskDefinitionArn":"%s","containerInstanceArn":"container-one"}]}\n' "$state" "$health" "$definition"
+        printf '{"failures":[],"tasks":[{"taskArn":"task-one","lastStatus":"%s","healthStatus":"%s","taskDefinitionArn":"%s","containerInstanceArn":"container-one","cpu":"2048","memory":"6848","containers":[{"name":"controller","cpu":"2048","memory":"6848"}]}]}\n' "$state" "$health" "$definition"
       fi ;;
     '--region region-1 ecs describe-tasks --cluster cluster --tasks task-one task-two --output json')
       local second=container-two
       if [[ $CASE == duplicate_task_host ]]; then second=container-one; fi
-      printf '{"failures":[],"tasks":[{"taskArn":"task-one","lastStatus":"RUNNING","taskDefinitionArn":"arn:task:7","containerInstanceArn":"container-one"},{"taskArn":"task-two","lastStatus":"RUNNING","taskDefinitionArn":"arn:task:7","containerInstanceArn":"%s"}]}\n' "$second" ;;
+      printf '{"failures":[],"tasks":[{"taskArn":"task-one","lastStatus":"RUNNING","taskDefinitionArn":"arn:task:7","containerInstanceArn":"container-one","cpu":"2048","memory":"6848","containers":[{"name":"controller","cpu":"2048","memory":"6848"}]},{"taskArn":"task-two","lastStatus":"RUNNING","taskDefinitionArn":"arn:task:7","containerInstanceArn":"%s","cpu":"2048","memory":"6848","containers":[{"name":"controller","cpu":"2048","memory":"6848"}]}]}\n' "$second" ;;
     '--region region-1 ecs describe-container-instances --cluster cluster --container-instances container-one --output json')
       case $CASE in
         instance_read_failure) return 1 ;;
         missing_instance) echo '{"failures":[],"containerInstances":[]}' ;;
         failed_instance) echo '{"failures":[{"arn":"container-one","reason":"MISSING"}],"containerInstances":[]}' ;;
-        missing_ec2_id) echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-one"}]}' ;;
-        wrong_instance_arn) echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-other","ec2InstanceId":"i-one"}]}' ;;
-        duplicate_instance) echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-one","ec2InstanceId":"i-one"},{"containerInstanceArn":"container-one","ec2InstanceId":"i-one"}]}' ;;
-        *) echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-one","ec2InstanceId":"i-one"}]}' ;;
+        missing_ec2_id) echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-one","registeredResources":[{"name":"CPU","integerValue":2048},{"name":"MEMORY","integerValue":7301}]}]}' ;;
+        wrong_instance_arn) echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-other","ec2InstanceId":"i-one","registeredResources":[{"name":"CPU","integerValue":2048},{"name":"MEMORY","integerValue":7301}]}]}' ;;
+        duplicate_instance) echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-one","ec2InstanceId":"i-one","registeredResources":[{"name":"CPU","integerValue":2048},{"name":"MEMORY","integerValue":7301}]},{"containerInstanceArn":"container-one","ec2InstanceId":"i-one","registeredResources":[{"name":"CPU","integerValue":2048},{"name":"MEMORY","integerValue":7301}]}]}' ;;
+        *) echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-one","ec2InstanceId":"i-one","registeredResources":[{"name":"CPU","integerValue":2048},{"name":"MEMORY","integerValue":7301}]}]}' ;;
       esac ;;
     '--region region-1 ecs describe-container-instances --cluster cluster --container-instances container-one container-two --output json')
-      echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-one","ec2InstanceId":"i-one"},{"containerInstanceArn":"container-two","ec2InstanceId":"i-one"}]}' ;;
+      echo '{"failures":[],"containerInstances":[{"containerInstanceArn":"container-one","ec2InstanceId":"i-one","registeredResources":[{"name":"CPU","integerValue":2048},{"name":"MEMORY","integerValue":7301}]},{"containerInstanceArn":"container-two","ec2InstanceId":"i-one","registeredResources":[{"name":"CPU","integerValue":2048},{"name":"MEMORY","integerValue":7301}]}]}' ;;
     '--region region-1 autoscaling describe-auto-scaling-groups --auto-scaling-group-names worker-one --output json'|'--region region-1 autoscaling describe-auto-scaling-groups --auto-scaling-group-names worker-two --output json')
       if [[ $CASE == worker_missing ]]; then echo '{"AutoScalingGroups":[]}'; return; fi
       local name=${6} state=Healthy desired=1 lifecycle=InService instance="i-${6}"

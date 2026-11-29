@@ -58,6 +58,12 @@ sh_test(
     size = "small",
     timeout = "short",
     srcs = ["verify-deployment_test.sh"],
-    data = ["verify-deployment.sh"],
-    env = {"VERIFY_DEPLOYMENT": "$(rootpath verify-deployment.sh)"},
+    data = [
+        "verify-deployment.sh",
+        "@import_test_tools//:jq",
+    ],
+    env = {
+        "VERIFY_DEPLOYMENT": "$(rootpath verify-deployment.sh)",
+        "VERIFY_JQ": "$(rootpath @import_test_tools//:jq)",
+    },
 )

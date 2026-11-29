@@ -12,7 +12,7 @@ mock_provider "aws" {
   mock_data "aws_region" { defaults = { region = "eu-north-1" } }
   mock_data "aws_caller_identity" { defaults = { account_id = "000000000000" } }
   mock_data "aws_iam_policy_document" { defaults = { json = "{\"Version\":\"2012-10-17\",\"Statement\":[]}" } }
-  mock_data "aws_ec2_instance_type" { defaults = { supported_architectures = ["arm64"], boot_modes = ["uefi"], burstable_performance_supported = true } }
+  mock_data "aws_ec2_instance_type" { defaults = { supported_architectures = ["arm64"], boot_modes = ["uefi"], burstable_performance_supported = true, default_vcpus = 2, memory_size = 8192 } }
   mock_data "aws_ami" { defaults = { id = "ami-0123456789abcdef0", root_device_name = "/dev/xvda" } }
   mock_data "aws_ssm_parameter" { defaults = { value = "ami-0123456789abcdef0" } }
 }
@@ -64,6 +64,10 @@ run "rolling_service_and_network" {
   assert {
     condition     = jsondecode(aws_ecs_task_definition.controller[0].container_definitions)[0].image == "${aws_ecr_repository.controller[0].repository_url}@${var.controller_image_digest}"
     error_message = "The task must pull the pinned digest from the private repository."
+  }
+  assert {
+    condition     = aws_ecs_task_definition.controller[0].cpu == "2048" && aws_ecs_task_definition.controller[0].memory == "6848" && jsondecode(aws_ecs_task_definition.controller[0].container_definitions)[0].cpu == 2048 && jsondecode(aws_ecs_task_definition.controller[0].container_definitions)[0].memory == 6848
+    error_message = "Host-mode controller tasks must derive full host CPU and memory minus host/kernel overhead from the instance type."
   }
   assert {
     condition     = aws_ecs_task_definition.controller[0].tags["GangControllerImageDigest"] == var.controller_image_digest
@@ -174,4 +178,25 @@ run "default_arm64_ecs_ami" {
     condition     = data.aws_ssm_parameter.ecs_ami[0].name == "/aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id"
     error_message = "The default capacity AMI must be the ECS-optimized AL2023 ARM64 image."
   }
+}
+
+run "scales_task_sizing_with_instance_type" {
+  command = plan
+  override_data {
+    target = data.aws_ec2_instance_type.this
+    values = { supported_architectures = ["arm64"], boot_modes = ["uefi"], burstable_performance_supported = true, default_vcpus = 4, memory_size = 16384 }
+  }
+  assert {
+    condition     = aws_ecs_task_definition.controller[0].cpu == "4096" && aws_ecs_task_definition.controller[0].memory == "14208" && jsondecode(aws_ecs_task_definition.controller[0].container_definitions)[0].cpu == 4096 && jsondecode(aws_ecs_task_definition.controller[0].container_definitions)[0].memory == 14208
+    error_message = "Controller task CPU and memory must scale dynamically with the chosen host instance type."
+  }
+}
+
+run "reject_undersized_instance_type" {
+  command = plan
+  override_data {
+    target = data.aws_ec2_instance_type.this
+    values = { supported_architectures = ["arm64"], boot_modes = ["uefi"], burstable_performance_supported = true, default_vcpus = 2, memory_size = 1024 }
+  }
+  expect_failures = [aws_ecs_task_definition.controller]
 }
