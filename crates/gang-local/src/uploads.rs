@@ -111,6 +111,12 @@ impl FilesystemUploadSessionStore {
         for entry in entries {
             let entry = entry.map_err(|error| io_error("scan upload entry", &self.root, error))?;
             let name = entry.file_name();
+            // All atomic publishers in this directory hold the staging lock. Any temporary
+            // remaining here therefore belongs to an interrupted publication.
+            if name.to_str().is_some_and(|name| name.starts_with(".gang-")) {
+                gang_os::fs::remove_optional(&entry.path()).map_err(PortError::unavailable)?;
+                continue;
+            }
             let Some(hash) = name.to_str().and_then(|name| name.strip_suffix(".upload")) else {
                 continue;
             };
@@ -123,8 +129,18 @@ impl FilesystemUploadSessionStore {
                     .metadata()
                     .map_err(|error| io_error("stat upload allocation", &entry.path(), error))?
                     .len();
+                let committed = HEADER_BYTES + opened.size;
+                if size != committed {
+                    opened.file.set_len(committed).map_err(|error| {
+                        io_error("truncate unpublished upload", &entry.path(), error)
+                    })?;
+                    opened
+                        .file
+                        .sync_all()
+                        .map_err(|error| io_error("sync recovered upload", &entry.path(), error))?;
+                }
                 total = total
-                    .checked_add(self.charge(size)?)
+                    .checked_add(self.charge(committed)?)
                     .ok_or_else(|| PortError::refused(Rejection::ResourceExhausted))?;
             }
         }
@@ -340,13 +356,19 @@ impl UploadSessionStore for FilesystemUploadSessionStore {
                 return Ok(UploadAppend::Conflict);
             }
             let old_charge = if let Some(opened) = &existing {
-                store.charge(
-                    opened
-                        .file
-                        .metadata()
-                        .map_err(|error| io_error("stat upload", &path, error))?
-                        .len(),
-                )?
+                let committed = HEADER_BYTES + opened.size;
+                if opened
+                    .file
+                    .metadata()
+                    .map_err(|error| io_error("stat upload", &path, error))?
+                    .len()
+                    != committed
+                {
+                    // Normalize before calculating growth: a pressure rebuild may truncate
+                    // this same file, so its pre-recovery allocation cannot be the baseline.
+                    store.rebuild_usage(now)?;
+                }
+                store.charge(committed)?
             } else {
                 0
             };
@@ -364,12 +386,6 @@ impl UploadSessionStore for FilesystemUploadSessionStore {
             } else {
                 store.create(&path, now)?
             };
-            let end = HEADER_BYTES.checked_add(offset).ok_or_else(|| {
-                io_error("append upload", &path, io::ErrorKind::InvalidInput.into())
-            })?;
-            // Discard a tail left by a process that stopped before publishing its offset.
-            file.set_len(end)
-                .map_err(|error| io_error("truncate unpublished upload", &path, error))?;
             file.seek(SeekFrom::End(0))
                 .map_err(|error| io_error("seek upload", &path, error))?;
             file.write_all(&bytes)
@@ -377,9 +393,6 @@ impl UploadSessionStore for FilesystemUploadSessionStore {
             file.sync_all()
                 .map_err(|error| io_error("sync upload", &path, error))?;
             Self::publish_size(&path, size)?;
-            if old_charge > target {
-                store.release(old_charge - target, now)?;
-            }
             Ok(UploadAppend::Appended)
         })
         .await
@@ -405,6 +418,171 @@ impl UploadSessionStore for FilesystemUploadSessionStore {
 mod tests {
     use super::*;
     use gang_clock::TestClock;
+
+    fn interrupt_append(
+        store: &FilesystemUploadSessionStore,
+        key: Digest,
+        bytes: &[u8],
+    ) -> gang_testkit::TestResult {
+        let _lock = store.lock()?;
+        let path = store.path(key);
+        let mut file = OpenOptions::new().append(true).open(&path)?;
+        let old_size = file.metadata()?.len();
+        let new_size = old_size + u64::try_from(bytes.len())?;
+        store.reserve(
+            store.charge(new_size)? - store.charge(old_size)?,
+            store.clock.wall(),
+        )?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        // Simulate process death before publish_size: bytes and reservation are durable.
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn filesystem_recovery_reclaims_unpublished_tails_before_admission()
+    -> gang_testkit::TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::TempDir::new()?;
+            let clock = Arc::new(TestClock::new(Timestamp::UNIX_EPOCH));
+            let mut store =
+                FilesystemUploadSessionStore::new(root.path().to_owned(), clock, u64::MAX)?;
+            store.budget_bytes = store.charge(HEADER_BYTES + 6)? * 2;
+            let key = Digest::from_bytes(b"interrupted-tail");
+            store.append(key, 0, Bytes::from_static(b"prefix")).await?;
+            interrupt_append(
+                &store,
+                key,
+                &vec![0x44; usize::try_from(store.allocation_unit * 2)?],
+            )?;
+            store
+                .append(
+                    Digest::from_bytes(b"new-session"),
+                    0,
+                    Bytes::from_static(b"next"),
+                )
+                .await
+                .expect("unpublished data must be reclaimed before quota rejection");
+            assert_eq!(fs::metadata(store.path(key))?.len(), HEADER_BYTES + 6);
+            assert_eq!(
+                store
+                    .load(key)
+                    .await?
+                    .ok_or("durable prefix lost")?
+                    .collect()
+                    .await?,
+                b"prefix".as_slice()
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn filesystem_recovery_preserves_resuming_session_accounting() -> gang_testkit::TestResult
+    {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::TempDir::new()?;
+            let clock = Arc::new(TestClock::new(Timestamp::UNIX_EPOCH));
+            let mut store =
+                FilesystemUploadSessionStore::new(root.path().to_owned(), clock, u64::MAX)?;
+            store.budget_bytes = store.allocation_unit * 8;
+            let key = Digest::from_bytes(b"resuming-tail");
+            store.append(key, 0, Bytes::from_static(b"prefix")).await?;
+            store
+                .append(
+                    Digest::from_bytes(b"other-session"),
+                    0,
+                    Bytes::from_static(b"other"),
+                )
+                .await?;
+            interrupt_append(
+                &store,
+                key,
+                &vec![0x44; usize::try_from(store.allocation_unit * 2)?],
+            )?;
+            let growth = Bytes::from(vec![0x45; usize::try_from(store.allocation_unit * 3)?]);
+            assert!(
+                matches!(
+                    store.append(key, 6, growth).await,
+                    Err(PortError::Rejected {
+                        reason: Rejection::ResourceExhausted,
+                        ..
+                    })
+                ),
+                "reconciliation must not subtract a stale pre-truncation charge"
+            );
+            assert_eq!(
+                fs::metadata(store.path(key))?.len(),
+                HEADER_BYTES + 6,
+                "even a refused append must discard its unpublished tail"
+            );
+            assert_eq!(
+                store
+                    .load(key)
+                    .await?
+                    .ok_or("durable prefix lost")?
+                    .collect()
+                    .await?,
+                b"prefix".as_slice()
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn filesystem_recovery_removes_atomic_temps_and_orphan_uploads()
+    -> gang_testkit::TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::TempDir::new()?;
+            let clock = Arc::new(TestClock::new(Timestamp::UNIX_EPOCH));
+            let store = FilesystemUploadSessionStore::new(
+                root.path().to_owned(),
+                clock.clone(),
+                1024 * 1024,
+            )?;
+            let key = Digest::from_bytes(b"valid-prefix");
+            store.append(key, 0, Bytes::from_static(b"prefix")).await?;
+            let temporary = root.path().join(".gang-123-456");
+            let orphan = store.path(Digest::from_bytes(b"orphan"));
+            let unrelated = root.path().join("keep");
+            {
+                let _lock = store.lock()?;
+                fs::write(&temporary, [0; 8])?;
+                fs::write(
+                    &orphan,
+                    Timestamp::UNIX_EPOCH.as_unix_millis().to_le_bytes(),
+                )?;
+                fs::write(&unrelated, b"keep")?;
+                store.rebuild_usage(clock.wall())?;
+                assert!(
+                    !temporary.exists(),
+                    "crashed atomic-write temp must be removed"
+                );
+                assert!(
+                    !orphan.exists(),
+                    "upload without a durable head must be removed"
+                );
+                assert!(
+                    FileLock::try_exclusive(&root.path().join("budget.lock"))?.is_none(),
+                    "recovery must preserve the locked inode"
+                );
+            }
+            assert_eq!(fs::read(&unrelated)?, b"keep");
+            assert_eq!(
+                store
+                    .load(key)
+                    .await?
+                    .ok_or("durable prefix lost")?
+                    .collect()
+                    .await?,
+                b"prefix".as_slice()
+            );
+            Ok(())
+        })
+        .await?
+    }
 
     #[tokio::test]
     async fn filesystem_upload_budget_is_shared_and_recovers_reservations()
