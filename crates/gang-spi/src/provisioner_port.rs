@@ -230,9 +230,22 @@ pub struct InstanceExit {
     pub failure: String,
 }
 
+/// The provider's evidence about an instance's launch generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceGeneration {
+    /// The instance uses the current generation.
+    Current,
+    /// The instance is proven to predate the current generation.
+    Stale,
+    /// The provider cannot determine the instance's generation.
+    Unknown,
+}
+
 /// One instance of a fleet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FleetInstance {
+    /// The provider's observation of the instance's launch generation.
+    pub generation: InstanceGeneration,
     /// The provisioner's id; the worker on it is named after it.
     pub id: InstanceId,
     /// Where the instance is in its life.

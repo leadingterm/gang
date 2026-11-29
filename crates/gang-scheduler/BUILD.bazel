@@ -2,6 +2,7 @@ load("//bazel/rust:defs.bzl", "workspace_rust_library")
 
 workspace_rust_library(
     name = "gang_scheduler",
+    dev_deps = ["//crates/gang-reconciler:gang_reconciler"],
     deps = [
         "//crates/gang-clock:gang_clock",
         "//crates/gang-config:gang_config",

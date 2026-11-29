@@ -92,6 +92,16 @@ pub trait SchedulerPort: Send + Sync {
         draining: bool,
     ) -> Result<(), PortError>;
 
+    /// Permanently drains an instance for replacement, including future connections.
+    ///
+    /// # Errors
+    /// Returns a port error if the intent cannot be applied.
+    async fn replace_instance(
+        &self,
+        fleet: &FleetName,
+        instance: &InstanceId,
+    ) -> Result<(), PortError>;
+
     /// Retains physical intents seen in a complete provider census, allowing `grace` of absence.
     ///
     /// `now` uses the injected server clock. Reappearance resets the absence interval. Each

@@ -438,6 +438,7 @@ mod tests {
         let instance = InstanceId::try_new("old-worker")?;
         pass.supply.desired = 1;
         pass.supply.instances.push(FleetInstance {
+            generation: gang_spi::InstanceGeneration::Unknown,
             id: instance.clone(),
             lifecycle: InstanceLifecycle::InService,
             launched_at: Timestamp::UNIX_EPOCH,

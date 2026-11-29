@@ -812,6 +812,21 @@ impl Scheduler {
         affected
     }
 
+    /// Permanently drains a physical instance for replacement.
+    ///
+    /// # Errors
+    /// Returns [`CordonError::UnknownFleet`] if the fleet is not configured.
+    pub fn replace_instance(
+        &mut self,
+        fleet: &FleetName,
+        instance: &InstanceId,
+        out: &mut Effects,
+    ) -> Result<(), CordonError> {
+        let affected = self.cordons.replace(fleet, instance, &mut self.workers)?;
+        self.emit_draining_updates(&affected, out);
+        Ok(())
+    }
+
     /// Begins or refreshes cooperative leadership handoff (`ADR-59`), freezing dispatch and
     /// registration, draining all connected workers, filling `into`, and emitting `RehomeWorker`
     /// for idle or deadline-expired workers.

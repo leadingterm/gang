@@ -384,6 +384,15 @@ pub enum ControlMsg {
         /// Reply channel reporting success or [`CordonError`].
         reply: oneshot::Sender<Result<(), CordonError>>,
     },
+    /// Permanently drain one instance for replacement.
+    ReplaceInstance {
+        /// Fleet of the instance.
+        fleet: gang_types::FleetName,
+        /// Physical instance identifier.
+        instance: InstanceId,
+        /// Result of installing the replacement intent.
+        reply: oneshot::Sender<Result<(), CordonError>>,
+    },
     /// Retain physical cordons present in `census`, pruning entries absent longer than `grace`.
     RetainDrains {
         /// Current monotonic tick.
@@ -838,6 +847,13 @@ impl<C: Clock> ControllerActor<C> {
                 self.drain_effects(now);
                 let _ = reply.send(res);
             }
+            ControlMsg::ReplaceInstance {
+                fleet,
+                instance,
+                reply,
+            } => {
+                self.replace_instance(now, &fleet, &instance, reply);
+            }
             ControlMsg::RetainDrains {
                 now: tick,
                 grace,
@@ -899,6 +915,20 @@ impl<C: Clock> ControllerActor<C> {
             }
         }
         false
+    }
+
+    fn replace_instance(
+        &mut self,
+        now: Now,
+        fleet: &gang_types::FleetName,
+        instance: &InstanceId,
+        reply: oneshot::Sender<Result<(), CordonError>>,
+    ) {
+        let result = self
+            .scheduler
+            .replace_instance(fleet, instance, &mut self.effects);
+        self.drain_effects(now);
+        let _ = reply.send(result);
     }
 
     fn handle_hand_off(

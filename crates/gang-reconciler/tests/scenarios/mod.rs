@@ -8,13 +8,454 @@ use std::time::Duration;
 use gang_clock::{Clock, Timestamp};
 use gang_config::{InstanceBounds, Weekday};
 use gang_reconciler::{Action, DrainReason, NeedCause, PlanStep, TerminationCause};
-use gang_spi::{ScalingEventKind, TerminationMode, WorkerState};
+use gang_spi::{InstanceGeneration, ScalingEventKind, TerminationMode, WorkerState};
 use gang_testkit::{TestResult, scheduled_minimum, worker_id};
 use gang_types::health::CLIENT_REROUTE_BOUND;
 use gang_types::{FleetSet, InstanceId, InstanceLifecycle, Isa, ScalingCause, WorkerId};
 
 use crate::support::{ARM, Harness, X86, policy, policy_named};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
+
+#[test]
+fn last_stale_replacement_drain_preserves_healthy_worker_while_current_boots() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(2).unwrap())?;
+    let idle_timeout = policy.idle_timeout;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-draining", secs(60))?;
+    serve(&mut h, "local-current", secs(60))?;
+    h.set_running("local-draining", 1)?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
+    h.set_draining("local-draining", true)?;
+    h.snapshot.cordons[0].replacing = true;
+    h.set_desired_capacity(X86, 3);
+    h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances[2].generation = InstanceGeneration::Current;
+    h.run();
+    h.advance(idle_timeout + secs(1));
+    let steps = h.run();
+    let healthy = h
+        .snapshot
+        .workers
+        .iter()
+        .find(|worker| worker.id.instance_name() == Some("local-current"))
+        .ok_or("missing healthy current worker")?;
+    assert!(
+        !healthy.draining,
+        "last stale replacement drain with pending current surge must not drain the sole healthy worker: {steps:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_stale_warm_surge_preserves_the_only_serving_stale_worker() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let idle_timeout = policy.idle_timeout;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-stale", secs(60))?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    assert!(
+        h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { to: 2, .. }))
+    );
+    h.set_desired_capacity(X86, 2);
+    h.launch(X86, "local-warm-stale", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Stale;
+    h.advance(idle_timeout + secs(1));
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "booting stale warm surge must not drain the sole serving worker: {steps:?}"
+    );
+    h.set_lifecycle(
+        X86,
+        "local-warm-stale",
+        InstanceLifecycle::InService,
+        secs(0),
+    )?;
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "unconnected InService stale warm surge must not drain the sole serving worker: {steps:?}"
+    );
+    h.connect(X86, "local-warm-stale")?;
+    h.snapshot.workers[1].paused = true;
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "paused stale warm surge must not drain the sole serving worker: {steps:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_surge_preserves_serving_capacity_during_an_existing_replacement() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(2).unwrap())?;
+    let idle_timeout = policy.idle_timeout;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-draining", secs(60))?;
+    serve(&mut h, "local-serving", secs(60))?;
+    h.set_running("local-draining", 1)?;
+    for instance in &mut h.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    h.set_draining("local-draining", true)?;
+    h.snapshot.cordons[0].replacing = true;
+    h.set_desired_capacity(X86, 3);
+    h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances.last_mut().unwrap().generation = InstanceGeneration::Current;
+    h.run();
+    h.advance(idle_timeout + secs(1));
+    let steps = h.run();
+    let serving = h
+        .snapshot
+        .workers
+        .iter()
+        .find(|worker| worker.id.instance_name() == Some("local-serving"))
+        .ok_or("missing serving worker")?;
+    assert!(
+        !serving.draining,
+        "pending replacement must not drain remaining capacity: {steps:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pending_current_surge_preserves_the_only_serving_stale_worker() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let idle_timeout = policy.idle_timeout;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-stale", secs(60))?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    assert!(
+        h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { to: 2, .. }))
+    );
+    h.advance(idle_timeout + secs(1));
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "unfulfilled surge must preserve serving capacity: {steps:?}"
+    );
+    h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "pending surge must preserve serving capacity: {steps:?}"
+    );
+    assert!(!steps.iter().any(|step| matches!(
+        step.action,
+        Action::StartDrain { .. } | Action::ReplaceInstance(_) | Action::Terminate { .. }
+    )));
+    h.supply_mut(X86)?.instances[1].lifecycle = InstanceLifecycle::InService;
+    let steps = h.run();
+    assert!(
+        !h.snapshot.workers[0].draining,
+        "unconnected surge must preserve serving capacity: {steps:?}"
+    );
+    h.connect(X86, "local-new")?;
+    let steps = h.run();
+    assert!(steps.iter().any(|step| matches!(&step.action, Action::ReplaceInstance(id) if id.as_str() == "local-stale")), "connected surge should permit replacement: {steps:?}");
+    assert_eq!(
+        h.snapshot
+            .workers
+            .iter()
+            .filter(|worker| !worker.draining)
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn mixed_unknown_generation_does_not_prevent_idle_scale_in() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(2).unwrap())?;
+    let idle_timeout = policy.idle_timeout;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-stale", secs(60))?;
+    serve(&mut h, "local-unknown", secs(60))?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    h.run();
+    h.advance(idle_timeout + secs(1));
+    let steps = h.run();
+    assert!(
+        steps.iter().any(|step| matches!(
+            step.action,
+            Action::StartDrain {
+                reason: DrainReason::IdleTimeout,
+                ..
+            }
+        )),
+        "expected idle scale-in: {steps:?}"
+    );
+    h.run();
+    assert!(h.supply(X86)?.instances.len() < 2);
+    Ok(())
+}
+
+#[test]
+fn stale_warm_pool_surge_is_retired_before_replacing_the_fleet() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(12, NonZeroU32::new(12).unwrap())?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    for index in 0..12 {
+        let old = format!("old-{index:02}");
+        serve(&mut h, &old, secs(60))?;
+        h.set_running(&old, 1)?;
+    }
+    for instance in &mut h.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    assert!(
+        h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { to: 13, .. }))
+    );
+    h.launch(X86, "warm-old", InstanceLifecycle::InService, secs(0))?;
+    h.supply_mut(X86)?.instances.last_mut().unwrap().generation = InstanceGeneration::Stale;
+    h.connect(X86, "warm-old")?;
+    let steps = h.run();
+    assert!(
+        steps.iter().any(
+            |step| matches!(&step.action, Action::ReplaceInstance(id) if id.as_str() == "warm-old")
+        ),
+        "expected idle stale surge to drain: {steps:?}"
+    );
+    assert_eq!(
+        h.snapshot
+            .workers
+            .iter()
+            .filter(|worker| !worker.draining)
+            .count(),
+        12
+    );
+    assert_termination_mode(&h.run(), "warm-old", TerminationMode::Replace);
+    for index in 0..12 {
+        assert!(
+            h.run()
+                .iter()
+                .any(|step| matches!(step.action, Action::ScaleOut { to: 13, .. }))
+        );
+        let new = format!("new-{index:02}");
+        h.launch(X86, &new, InstanceLifecycle::InService, secs(0))?;
+        h.supply_mut(X86)?.instances.last_mut().unwrap().generation = InstanceGeneration::Current;
+        h.connect(X86, &new)?;
+        let steps = h.run();
+        let old = steps
+            .iter()
+            .find_map(|step| match &step.action {
+                Action::ReplaceInstance(id) => Some(id.as_str().to_owned()),
+                _ => None,
+            })
+            .ok_or("expected stale replacement")?;
+        assert_eq!(
+            h.snapshot
+                .workers
+                .iter()
+                .filter(|worker| !worker.draining)
+                .count(),
+            12
+        );
+        h.set_running(&old, 0)?;
+        assert_termination_mode(&h.run(), &old, TerminationMode::Replace);
+    }
+    assert_eq!(h.supply(X86)?.instances.len(), 12);
+    assert!(
+        h.supply(X86)?
+            .instances
+            .iter()
+            .all(|instance| instance.generation == InstanceGeneration::Current)
+    );
+    Ok(())
+}
+
+#[test]
+fn config_rollout_waits_for_a_healthy_current_generation() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let max_wait = policy.max_drain_wait;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-old", secs(60))?;
+    h.set_running("local-old", 1)?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    let first = h.run();
+    assert!(
+        first
+            .iter()
+            .any(|s| matches!(s.action, Action::ScaleOut { to: 2, .. }))
+    );
+    assert!(!h.snapshot.workers[0].draining);
+    assert!(
+        !h.run()
+            .iter()
+            .any(|s| matches!(s.action, Action::ReplaceInstance(_)))
+    );
+    h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
+    assert!(
+        !h.run()
+            .iter()
+            .any(|s| matches!(s.action, Action::ReplaceInstance(_)))
+    );
+    h.connect(X86, "local-new")?;
+    assert!(
+        !h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ReplaceInstance(_)))
+    );
+    h.supply_mut(X86)?.instances[1].lifecycle = InstanceLifecycle::InService;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Unknown;
+    assert!(
+        !h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ReplaceInstance(_)))
+    );
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
+    let steps = h.run();
+    assert!(
+        steps.iter().any(
+            |s| matches!(&s.action, Action::ReplaceInstance(id) if id.as_str() == "local-old")
+        )
+    );
+    assert!(
+        h.snapshot
+            .workers
+            .iter()
+            .any(|w| w.id.instance_name() == Some("local-new") && !w.draining)
+    );
+    h.advance(max_wait + secs(1));
+    assert!(
+        !h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::Terminate { .. }))
+    );
+    h.set_running("local-old", 0)?;
+    assert_termination_mode(&h.run(), "local-old", TerminationMode::Replace);
+    Ok(())
+}
+
+#[test]
+fn configuration_rollout_replaces_two_instances_one_at_a_time() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(2, NonZeroU32::new(2).unwrap())?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    for name in ["local-old-1", "local-old-2"] {
+        serve(&mut h, name, secs(60))?;
+        h.set_running(name, 1)?;
+    }
+    for instance in &mut h.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    for (old, new) in [
+        ("local-old-1", "local-new-1"),
+        ("local-old-2", "local-new-2"),
+    ] {
+        let purchase = h.run();
+        assert!(
+            purchase
+                .iter()
+                .any(|s| matches!(s.action, Action::ScaleOut { to: 3, .. }))
+        );
+        h.launch(X86, new, InstanceLifecycle::InService, secs(0))?;
+        let instance = h
+            .supply_mut(X86)?
+            .instances
+            .iter_mut()
+            .find(|i| i.id.as_str() == new)
+            .unwrap();
+        instance.generation = InstanceGeneration::Current;
+        h.connect(X86, new)?;
+        let drain = h.run();
+        assert!(
+            drain
+                .iter()
+                .any(|s| matches!(&s.action, Action::ReplaceInstance(id) if id.as_str() == old))
+        );
+        assert_eq!(
+            h.snapshot
+                .workers
+                .iter()
+                .filter(|worker| !worker.draining)
+                .count(),
+            2
+        );
+        h.set_running(old, 0)?;
+        assert_termination_mode(&h.run(), old, TerminationMode::Replace);
+    }
+    assert!(
+        h.supply(X86)?
+            .instances
+            .iter()
+            .all(|instance| instance.generation == InstanceGeneration::Current)
+    );
+    Ok(())
+}
+
+#[test]
+fn rollout_restart_does_not_buy_a_second_surge() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(3).unwrap())?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-old", secs(60))?;
+    h.set_running("local-old", 1)?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    h.run();
+    h.launch(X86, "local-new", InstanceLifecycle::Pending, secs(0))?;
+    h.supply_mut(X86)?.instances[1].generation = InstanceGeneration::Current;
+    h.restart();
+    h.settle_term()?;
+    assert!(!h.run().iter().any(|step| matches!(
+        step.action,
+        Action::ScaleOut { .. } | Action::ReplaceInstance(_)
+    )));
+    h.supply_mut(X86)?.instances[1].lifecycle = InstanceLifecycle::InService;
+    h.connect(X86, "local-new")?;
+    h.restart();
+    h.settle_term()?;
+    let steps = h.run();
+    assert!(
+        !steps
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_generation_does_not_trigger_replacement() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-unknown", secs(60))?;
+    h.set_running("local-unknown", 1)?;
+    for _ in 0..3 {
+        let steps = h.run();
+        assert!(!steps.iter().any(|step| matches!(
+            step.action,
+            Action::ReplaceInstance(_) | Action::ScaleOut { .. }
+        )));
+        assert!(!h.snapshot.workers[0].draining);
+    }
+    Ok(())
+}
 
 #[test]
 fn mismatched_and_unknown_workers_supply_capacity_without_early_draining() -> TestResult {
@@ -318,6 +759,7 @@ enum Change {
     Cancel(usize, String, NeedCause),
     Terminate(usize, String, TerminationCause),
     Reinforce(usize, String),
+    Replace(usize, String),
 }
 
 fn changes(steps: &[PlanStep]) -> Vec<Change> {
@@ -343,6 +785,9 @@ fn changes(steps: &[PlanStep]) -> Vec<Change> {
                 step.fleet,
                 worker.instance_name().unwrap_or(worker.as_str()).to_owned(),
             ),
+            Action::ReplaceInstance(instance) => {
+                Change::Replace(step.fleet, instance.as_str().to_owned())
+            }
         })
         .collect()
 }

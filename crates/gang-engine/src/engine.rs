@@ -680,6 +680,17 @@ impl SchedulerPort for Engine {
         Self::set_draining(self, fleet, instance, draining).await
     }
 
+    async fn replace_instance(
+        &self,
+        fleet: &FleetName,
+        instance: &InstanceId,
+    ) -> Result<(), PortError> {
+        self.live_controller()?
+            .handle
+            .replace_instance(fleet, instance)
+            .await
+    }
+
     async fn retain_drains(
         &self,
         now: Tick,

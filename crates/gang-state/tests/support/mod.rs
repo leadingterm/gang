@@ -86,6 +86,7 @@ pub fn fleet_instance(
     launched: u64,
 ) -> FleetInstance {
     FleetInstance {
+        generation: gang_spi::InstanceGeneration::Unknown,
         id: id.clone(),
         lifecycle,
         launched_at: ts(launched),

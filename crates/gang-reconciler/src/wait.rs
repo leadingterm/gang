@@ -986,6 +986,7 @@ mod tests {
         fn member(&mut self, fleet: usize, id: &str, lifecycle: InstanceLifecycle, usable: bool) {
             let position = self.fleets[fleet].supply.instances.len();
             self.fleets[fleet].supply.instances.push(FleetInstance {
+                generation: gang_spi::InstanceGeneration::Unknown,
                 id: InstanceId::try_new(id).expect("valid instance"),
                 lifecycle,
                 launched_at: Timestamp::from_unix_millis(1_000_000),

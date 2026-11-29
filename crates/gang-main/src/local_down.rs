@@ -375,6 +375,7 @@ mod tests {
                 .instances_of(fleet.name.as_str())
                 .iter()
                 .map(|id| FleetInstance {
+                    generation: gang_spi::InstanceGeneration::Unknown,
                     id: id.clone(),
                     lifecycle: InstanceLifecycle::InService,
                     launched_at: Timestamp::UNIX_EPOCH,
@@ -480,6 +481,7 @@ mod tests {
                     .iter()
                     .filter(|(_, live, _)| *live)
                     .map(|(id, _, _)| FleetInstance {
+                        generation: gang_spi::InstanceGeneration::Unknown,
                         id: id.clone(),
                         lifecycle: InstanceLifecycle::InService,
                         launched_at: Timestamp::UNIX_EPOCH,
