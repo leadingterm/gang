@@ -18,6 +18,9 @@ struct FleetQueue {
     tiers: [BTreeSet<QueueKey>; PriorityTier::DISPATCH_ORDER.len()],
     next_tier: usize,
     remaining: [u32; PriorityTier::DISPATCH_ORDER.len()],
+    // Ephemeral inspection offset into `ordered_tiers()`, advanced only on scan-budget
+    // exhaustion so blocked credited tiers cannot starve runnable exhausted tiers.
+    scan_offset: usize,
 }
 
 impl Default for FleetQueue {
@@ -26,6 +29,7 @@ impl Default for FleetQueue {
             tiers: std::array::from_fn(|_| BTreeSet::new()),
             next_tier: 0,
             remaining: PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight),
+            scan_offset: 0,
         }
     }
 }
@@ -48,6 +52,7 @@ impl FleetQueue {
         if self.tiers.iter().all(BTreeSet::is_empty) {
             self.next_tier = 0;
             self.remaining = PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight);
+            self.scan_offset = 0;
         } else if tier == self.next_tier && self.tiers[tier].is_empty() {
             self.advance();
         }
@@ -68,7 +73,14 @@ impl FleetQueue {
         order
     }
 
+    fn scan_tiers(&self) -> [usize; PriorityTier::DISPATCH_ORDER.len()] {
+        let mut order = self.ordered_tiers();
+        order.rotate_left(self.scan_offset % order.len());
+        order
+    }
+
     fn record_dispatch(&mut self, priority: i32) {
+        self.scan_offset = 0;
         let tier = PriorityTier::from_priority(priority).dispatch_index();
         self.remaining[tier] = self.remaining[tier].saturating_sub(1);
         if !self.tiers[self.next_tier].is_empty()
@@ -136,7 +148,7 @@ impl FleetQueue {
                     .copied(),
                 None => self.tiers[tier].first().copied(),
             });
-        for tier in self.ordered_tiers() {
+        for tier in self.scan_tiers() {
             if let Some(entry) = entries[tier] {
                 return Some(entry);
             }
@@ -149,9 +161,12 @@ impl FleetQueue {
     }
 
     fn yield_scan(&mut self, priority: i32) {
-        // Inspection must progress even when no assignment can consume dispatch credit.
-        self.next_tier = PriorityTier::from_priority(priority).dispatch_index();
-        self.advance();
+        // Inspection must progress even when no assignment can consume dispatch credit
+        // and even when runnable fallback tiers have already spent their current quantum.
+        let tier = PriorityTier::from_priority(priority).dispatch_index();
+        let order = self.ordered_tiers();
+        let position = order.iter().position(|&entry| entry == tier).unwrap_or(0);
+        self.scan_offset = (position + 1) % order.len();
     }
 }
 

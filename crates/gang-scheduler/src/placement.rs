@@ -1102,16 +1102,20 @@ mod tests {
                 );
             }
         }
-        for round in 0..4 {
-            let background = admit_op(
-                &mut operations,
-                &mut queue,
-                &format!("operations/background-{round}"),
-                &[0],
-                10,
-                1_000,
-                1,
-            );
+        let backgrounds: Vec<_> = (0..4)
+            .map(|round| {
+                admit_op(
+                    &mut operations,
+                    &mut queue,
+                    &format!("operations/background-{round}"),
+                    &[0],
+                    10,
+                    1_000,
+                    1,
+                )
+            })
+            .collect();
+        for (round, background) in backgrounds.into_iter().enumerate() {
             let mut out = Vec::new();
             for scan in 0..3 {
                 if fleet_scan {
@@ -1142,8 +1146,8 @@ mod tests {
             assert_eq!(out[0].worker, worker);
             assert_eq!(
                 queue.len(),
-                8,
-                "blocked prefixes must persist across rounds"
+                8 + (3 - round),
+                "blocked prefixes and remaining Background ops must persist across rounds"
             );
             workers
                 .on_attempt_aborted(
