@@ -6,7 +6,8 @@ use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_types::byte_stream::ByteStream;
 use bytes::Bytes;
-use futures::stream;
+use futures::StreamExt as _;
+use futures::stream::{self, FuturesUnordered};
 use gang_aws_sdk::call_error;
 use gang_clock::Timestamp;
 use gang_spi::{
@@ -26,6 +27,7 @@ const MAX_ROOTS: usize = u64::BITS as usize;
 const MAX_HEAD_BYTES: u64 = 16 * 1024;
 const MAX_BRANCH_BYTES: u64 = 1024;
 const MAX_BACKGROUND_CLEANUPS: usize = 16;
+const MAX_CLEANUP_REQUESTS: usize = 16;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -364,15 +366,37 @@ impl S3UploadSessionStore {
         generation: &str,
         mut stack: Vec<Tree>,
     ) -> Result<(), PortError> {
-        while let Some(root) = stack.pop() {
-            if root.height != 0 {
-                let branch = self.branch(session, generation, &root).await?;
+        let mut pending = FuturesUnordered::new();
+        loop {
+            while pending.len() < MAX_CLEANUP_REQUESTS {
+                let Some(root) = stack.pop() else {
+                    break;
+                };
+                pending.push(self.reclaim_node(session, generation, root));
+            }
+            let Some(branch) = pending.next().await else {
+                return Ok(());
+            };
+            if let Some(branch) = branch? {
                 stack.push(branch.right);
                 stack.push(branch.left);
             }
-            self.delete_tree(session, generation, &root).await?;
         }
-        Ok(())
+    }
+
+    async fn reclaim_node(
+        &self,
+        session: Digest,
+        generation: &str,
+        root: Tree,
+    ) -> Result<Option<Branch>, PortError> {
+        let branch = if root.height == 0 {
+            None
+        } else {
+            Some(self.branch(session, generation, &root).await?)
+        };
+        self.delete_tree(session, generation, &root).await?;
+        Ok(branch)
     }
 
     async fn delete_tree(

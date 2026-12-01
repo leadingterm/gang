@@ -361,9 +361,17 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             .await
             .map_err(|error| map_port_error(&error))?;
         let offset = prefix.map_or(0, |prefix| prefix.size);
-        if u64::try_from(first_offset).ok() != Some(offset) || offset > key.digest.size() {
+        let resume_offset = u64::try_from(first_offset)
+            .map_err(|_| Status::invalid_argument("resume offset cannot be negative"))?;
+        if offset > key.digest.size() || resume_offset > offset {
             return Err(Status::invalid_argument(
-                "resume offset differs from committed decoded prefix",
+                "resume offset exceeds committed decoded prefix or prefix exceeds digest size",
+            ));
+        }
+        if resume_offset < offset {
+            // A cancelled writer can drain buffered frames after QueryWriteStatus returns.
+            return Err(Status::aborted(
+                "upload prefix advanced; query status and retry",
             ));
         }
         let capacity = usize::try_from(self.budget.capacity())
@@ -1263,11 +1271,11 @@ mod tests {
         assert_eq!(status.committed_size, 12);
         assert!(!status.complete);
 
-        // Bad resume offset -> INVALID_ARGUMENT.
+        // Resume ahead of the committed prefix -> INVALID_ARGUMENT.
         let bad_resume = client
             .write(futures::stream::iter(vec![WriteRequest {
                 resource_name: upload_name.clone(),
-                write_offset: 5,
+                write_offset: 13,
                 finish_write: true,
                 data: part2.clone(),
             }]))
@@ -1314,6 +1322,127 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    fn upload_bytes(compression: Compression, bytes: Bytes) -> Bytes {
+        match compression {
+            Compression::Identity => bytes,
+            Compression::Zstd => compress_zstd(&bytes, DEFAULT_ZSTD_LEVEL).expect("compress"),
+        }
+    }
+
+    async fn check_resume_offsets(compression: Compression) {
+        let store = Arc::new(MemoryContentStore::new());
+        let (channel, _budget, handle) = spawn_service(Arc::clone(&store), 4096, 64).await;
+        let mut client = ByteStreamClient::new(channel);
+        let payload = Bytes::from_static(b"hello-resumable-bytestream-payload");
+        let digest = Digest::from_bytes(&payload);
+        let name = ResourceName::upload("team", "offset-retry", compression, digest)
+            .expect("name")
+            .to_string();
+        client
+            .write(futures::stream::iter([WriteRequest {
+                resource_name: name.clone(),
+                write_offset: 0,
+                finish_write: false,
+                data: upload_bytes(compression, payload.slice(..5)),
+            }]))
+            .await
+            .expect("seed prefix");
+        let stale = client
+            .query_write_status(QueryWriteStatusRequest {
+                resource_name: name.clone(),
+            })
+            .await
+            .expect("query before draining writer advances")
+            .into_inner();
+        assert_eq!(stale.committed_size, 5);
+        client
+            .write(futures::stream::iter([WriteRequest {
+                resource_name: name.clone(),
+                write_offset: stale.committed_size,
+                finish_write: false,
+                data: upload_bytes(compression, payload.slice(5..12)),
+            }]))
+            .await
+            .expect("draining writer advances prefix");
+        for (offset, expected) in [
+            (-1, Code::InvalidArgument),
+            (13, Code::InvalidArgument),
+            (0, Code::Aborted),
+            (stale.committed_size, Code::Aborted),
+        ] {
+            let error = client
+                .write(futures::stream::iter([WriteRequest {
+                    resource_name: name.clone(),
+                    write_offset: offset,
+                    finish_write: true,
+                    data: upload_bytes(compression, payload.slice(12..)),
+                }]))
+                .await
+                .expect_err("mismatched resume offset");
+            assert_eq!(error.code(), expected, "{compression:?}, offset {offset}");
+            let settled = client
+                .query_write_status(QueryWriteStatusRequest {
+                    resource_name: name.clone(),
+                })
+                .await
+                .expect("rejected resume must preserve staging")
+                .into_inner();
+            assert_eq!(settled.committed_size, 12);
+            assert!(!settled.complete);
+            assert!(!store.contains(digest));
+        }
+        let settled = client
+            .query_write_status(QueryWriteStatusRequest {
+                resource_name: name.clone(),
+            })
+            .await
+            .expect("re-query settled prefix")
+            .into_inner();
+        client
+            .write(futures::stream::iter([WriteRequest {
+                resource_name: name.clone(),
+                write_offset: settled.committed_size,
+                finish_write: true,
+                data: upload_bytes(compression, payload.slice(12..)),
+            }]))
+            .await
+            .expect("retry at settled offset");
+        assert_eq!(store.get_bytes(digest), Some(payload));
+        let complete = client
+            .query_write_status(QueryWriteStatusRequest {
+                resource_name: name,
+            })
+            .await
+            .expect("committed blob")
+            .into_inner();
+        assert!(complete.complete);
+        assert_eq!(
+            complete.committed_size,
+            i64::try_from(digest.size()).expect("size")
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_identity_resume_retries_without_losing_prefix() {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            check_resume_offsets(Compression::Identity),
+        )
+        .await
+        .expect("resume deadline");
+    }
+
+    #[tokio::test]
+    async fn stale_zstd_resume_retries_without_losing_prefix() {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            check_resume_offsets(Compression::Zstd),
+        )
+        .await
+        .expect("resume deadline");
     }
 
     #[tokio::test]

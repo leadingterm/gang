@@ -1338,6 +1338,9 @@ mod tests {
         max_concurrent_heads: Arc<AtomicUsize>,
         head_delay: Duration,
         head_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        branch_reads: Option<Arc<CleanupGate>>,
+        tree_deletes: Option<Arc<CleanupGate>>,
+        object_removed: Arc<tokio::sync::Notify>,
     }
 
     impl FakeS3State {
@@ -1362,6 +1365,48 @@ mod tests {
                 max_concurrent_heads: Arc::new(AtomicUsize::new(0)),
                 head_delay: Duration::ZERO,
                 head_gate: None,
+                branch_reads: None,
+                tree_deletes: None,
+                object_removed: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+    }
+
+    struct CleanupGate {
+        in_flight: AtomicUsize,
+        max_inflight: AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl CleanupGate {
+        fn new() -> Self {
+            Self {
+                in_flight: AtomicUsize::new(0),
+                max_inflight: AtomicUsize::new(0),
+                entered: tokio::sync::Notify::new(),
+                // Let the single root complete so its children can run concurrently.
+                release: tokio::sync::Semaphore::new(1),
+            }
+        }
+
+        async fn enter(&self) {
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_inflight.fetch_max(active, Ordering::SeqCst);
+            self.entered.notify_one();
+            if let Ok(permit) = self.release.acquire().await {
+                permit.forget();
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        async fn wait_for_concurrency(&self) {
+            loop {
+                let entered = self.entered.notified();
+                if self.max_inflight.load(Ordering::SeqCst) > 1 {
+                    return;
+                }
+                entered.await;
             }
         }
     }
@@ -1528,6 +1573,17 @@ mod tests {
         headers: HeaderMap,
         State(state): State<Arc<Mutex<FakeS3State>>>,
     ) -> Response {
+        let gate = {
+            let guard = state.lock();
+            if key.contains("/nodes/") {
+                guard.branch_reads.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            gate.enter().await;
+        }
         let object = {
             let mut guard = state.lock();
             guard.get_requests += 1;
@@ -1768,6 +1824,17 @@ mod tests {
         headers: HeaderMap,
         State(state): State<Arc<Mutex<FakeS3State>>>,
     ) -> Response {
+        let gate = {
+            let guard = state.lock();
+            if key.contains("/nodes/") || key.contains("/chunks/") {
+                guard.tree_deletes.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            gate.enter().await;
+        }
         let query = parse_query(&uri);
         let mut guard = state.lock();
         if bucket != guard.bucket {
@@ -1788,6 +1855,7 @@ mod tests {
             return StatusCode::PRECONDITION_FAILED.into_response();
         }
         guard.objects.remove(&key);
+        guard.object_removed.notify_one();
         StatusCode::NO_CONTENT.into_response()
     }
 
@@ -1848,6 +1916,56 @@ mod tests {
                 Ok(())
             },
         ))
+        .await?
+    }
+
+    #[tokio::test]
+    async fn upload_tree_cleanup_pipelines_branch_reads_and_deletes() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use gang_spi::{UploadAppend, UploadSessionStore};
+
+            let clock = Arc::new(TestClock::new(Timestamp::UNIX_EPOCH));
+            let fake = FakeS3::start("example-bucket", clock.clone()).await?;
+            let store = make_cache(&fake, clock, json!({}))
+                .await?
+                .upload_session_store()?;
+            let session = Digest::from_bytes(b"pipelined-cleanup");
+            for value in 0..8_u8 {
+                assert_eq!(
+                    store
+                        .append(session, u64::from(value), Bytes::from(vec![value]))
+                        .await?,
+                    UploadAppend::Appended
+                );
+            }
+            let reads = Arc::new(CleanupGate::new());
+            let deletes = Arc::new(CleanupGate::new());
+            {
+                let mut state = fake.state.lock();
+                assert_eq!(
+                    state.objects.len(),
+                    16,
+                    "head, seven branches, eight leaves"
+                );
+                state.branch_reads = Some(Arc::clone(&reads));
+                state.tree_deletes = Some(Arc::clone(&deletes));
+            }
+            // Both gates hold sibling requests. remove() must return before reclamation finishes.
+            store.remove(session).await?;
+            assert!(store.load(session).await?.is_none());
+            reads.wait_for_concurrency().await;
+            reads.release.close();
+            deletes.wait_for_concurrency().await;
+            deletes.release.close();
+            wait_for_empty_objects(&fake).await?;
+            assert!(reads.max_inflight.load(Ordering::SeqCst) > 1);
+            assert!(deletes.max_inflight.load(Ordering::SeqCst) > 1);
+            assert!(
+                fake.state.lock().objects.is_empty(),
+                "all branches and leaves reclaimed"
+            );
+            Ok(())
+        })
         .await?
     }
 
@@ -1941,12 +2059,14 @@ mod tests {
     }
 
     async fn wait_for_empty_objects(fake: &FakeS3) -> TestResult {
+        let removed = Arc::clone(&fake.state.lock().object_removed);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
+                let notified = removed.notified();
                 if fake.state.lock().objects.is_empty() {
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                notified.await;
             }
         })
         .await
