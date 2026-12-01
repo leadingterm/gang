@@ -2614,7 +2614,17 @@ mod tests {
                 }),
                 &mut out,
             );
-            let (_, operation, next_attempt, _) = extract_assign(&out).expect("reused slot");
+            let (operation, next_attempt) = out
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::AssignWorker {
+                        operation,
+                        attempt_id,
+                        ..
+                    } => Some((*operation, attempt_id.clone())),
+                    _ => None,
+                })
+                .expect("reused slot");
             attempt_id = next_attempt;
             let priority = sched.operations().get(operation).expect("op").priority;
             if priority == 10 {
@@ -2694,7 +2704,17 @@ mod tests {
                 }),
                 &mut out,
             );
-            let (_, operation, next_attempt, _) = extract_assign(&out).expect("reused slot");
+            let (operation, next_attempt) = out
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::AssignWorker {
+                        operation,
+                        attempt_id,
+                        ..
+                    } => Some((*operation, attempt_id.clone())),
+                    _ => None,
+                })
+                .expect("reused slot");
             attempt_id = next_attempt;
             let priority = sched.operations().get(operation).expect("op").priority;
             if priority == 10 {
