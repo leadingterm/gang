@@ -66,6 +66,43 @@ fn snapshot_version(
     Ok(SnapshotVersion::Present(etag.to_owned()))
 }
 
+struct CorruptChunks {
+    generation: u64,
+    entries: LruCache<Digest, u64>,
+}
+
+impl CorruptChunks {
+    fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            generation: 0,
+            entries: LruCache::new(capacity),
+        }
+    }
+
+    fn contains(&self, digest: &Digest) -> bool {
+        self.entries.contains(digest)
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn peek(&self, digest: &Digest) -> Option<u64> {
+        self.entries.peek(digest).copied()
+    }
+
+    fn mark(&mut self, digest: Digest) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.put(digest, self.generation);
+    }
+
+    fn clear_if(&mut self, digest: &Digest, observed: u64) {
+        if self.entries.peek(digest).copied() == Some(observed) {
+            let _ = self.entries.pop(digest);
+        }
+    }
+}
+
 /// Shared state for [`S3ContentStore`] and [`S3ActionStore`].
 pub(crate) struct S3Backend {
     config: S3CacheConfig,
@@ -76,7 +113,7 @@ pub(crate) struct S3Backend {
     multipart_aborts: Mutex<JoinSet<()>>,
     snapshot_etag: AsyncMutex<SnapshotVersion>,
     head_permits: Semaphore,
-    corrupt_chunks: Mutex<LruCache<Digest, Arc<()>>>,
+    corrupt_chunks: Mutex<CorruptChunks>,
 }
 
 impl std::fmt::Debug for S3Backend {
@@ -109,7 +146,7 @@ impl S3Backend {
             multipart_aborts: Mutex::new(JoinSet::new()),
             snapshot_etag: AsyncMutex::new(SnapshotVersion::Unknown),
             head_permits,
-            corrupt_chunks: Mutex::new(LruCache::new(
+            corrupt_chunks: Mutex::new(CorruptChunks::new(
                 NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN),
             )),
         }
@@ -1365,30 +1402,30 @@ impl S3ContentStore {
         let now = self.backend.wall();
         let started = Timestamp::from_unix_millis(now.as_unix_millis() / 1000 * 1000);
         let digest = Digest::from_bytes(&bytes);
-        let flagged = self.backend.corrupt_chunks.lock().peek(&digest).cloned();
+        let (corrupt_gen, flagged) = {
+            let corrupt = self.backend.corrupt_chunks.lock();
+            (corrupt.generation(), corrupt.peek(&digest))
+        };
         if !force
             && flagged.is_none()
             && let Some(head) = Box::pin(self.head_chunk(digest)).await?
         {
             let modified = parse_last_modified(head.last_modified());
             if !self.chunk_needs_refresh(modified, self.backend.wall())
-                && !self.backend.corrupt_chunks.lock().contains(&digest)
+                && self.backend.corrupt_chunks.lock().generation() == corrupt_gen
             {
                 return Ok((digest, modified.unwrap_or(started)));
             }
         }
-        let flagged = self.backend.corrupt_chunks.lock().peek(&digest).cloned();
+        let flagged = self.backend.corrupt_chunks.lock().peek(&digest);
         let result = Box::pin(self.upload_chunk_bytes(digest, bytes)).await;
         if result.is_ok()
             && let Some(observed) = flagged
         {
-            let mut corrupt = self.backend.corrupt_chunks.lock();
-            if corrupt
-                .peek(&digest)
-                .is_some_and(|current| Arc::ptr_eq(current, &observed))
-            {
-                let _ = corrupt.pop(&digest);
-            }
+            self.backend
+                .corrupt_chunks
+                .lock()
+                .clear_if(&digest, observed);
         }
         result.map(|()| (digest, started))
     }
@@ -1417,7 +1454,7 @@ impl S3ContentStore {
 
     fn mark_corrupt_chunk(&self, blob: Digest, chunk: Digest) {
         self.invalidate_blob(&blob);
-        self.backend.corrupt_chunks.lock().put(chunk, Arc::new(()));
+        self.backend.corrupt_chunks.lock().mark(chunk);
     }
 
     async fn upload_chunked(
@@ -3687,6 +3724,13 @@ mod tests {
             .data[0] ^= 1;
         assert!(store.read(digest, ByteRange::FULL).await?.is_none());
         assert!(store.backend.corrupt_chunks.lock().contains(&chunk));
+        for index in 0_u32..4096 {
+            store.mark_corrupt_chunk(digest, Digest::from_bytes(&index.to_le_bytes()));
+        }
+        assert!(
+            !store.backend.corrupt_chunks.lock().contains(&chunk),
+            "evicting the LRU marker while HEAD is in flight must not lose the generation fence"
+        );
         fake.state.lock().chunk_head_gate = None;
         release.add_permits(1);
         tokio::time::timeout(Duration::from_secs(5), Box::pin(async { task.await })).await???;
