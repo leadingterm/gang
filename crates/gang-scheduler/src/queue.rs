@@ -59,11 +59,9 @@ impl FleetQueue {
             return;
         }
         let tier = PriorityTier::from_priority(priority).dispatch_index();
-        if self.tiers[self.next_tier].is_empty() {
-            self.next_tier = tier;
-        }
+        self.next_tier = tier;
         self.remaining[tier] = self.remaining[tier].saturating_sub(1);
-        if tier == self.next_tier && self.remaining[tier] == 0 {
+        if self.remaining[tier] == 0 {
             self.advance();
         }
     }
@@ -82,22 +80,12 @@ impl FleetQueue {
                     .copied(),
                 None => self.tiers[tier].first().copied(),
             });
-        let has_credit = entries
-            .iter()
-            .enumerate()
-            .any(|(tier, entry)| entry.is_some() && self.remaining[tier] > 0);
-        if !has_credit {
-            // Refill only tiers still scannable on this worker, so a blocked tier cannot
-            // prevent the others from sharing backfill or accumulate extra credit.
-            for (tier, entry) in entries.iter().enumerate() {
-                if entry.is_some() {
-                    self.remaining[tier] = PriorityTier::DISPATCH_ORDER[tier].dispatch_weight();
-                }
-            }
-        }
         for offset in 0..self.tiers.len() {
             let tier = (self.next_tier + offset) % self.tiers.len();
-            if self.remaining[tier] > 0 && entries[tier].is_some() {
+            if entries[tier].is_some() {
+                if self.remaining[tier] == 0 {
+                    self.remaining[tier] = PriorityTier::DISPATCH_ORDER[tier].dispatch_weight();
+                }
                 return entries[tier];
             }
         }
@@ -108,15 +96,10 @@ impl FleetQueue {
         self.tiers.iter().flatten().copied()
     }
 
-    fn precedes_for_dispatch(&self, entry: QueueKey, head: QueueKey) -> bool {
-        let rank = |entry: QueueKey| {
-            let tier = PriorityTier::from_priority(entry.priority.0).dispatch_index();
-            (
-                self.remaining[tier] == 0,
-                (tier + self.tiers.len() - self.next_tier) % self.tiers.len(),
-            )
-        };
-        (rank(entry), entry) <= (rank(head), head)
+    fn yield_scan(&mut self, priority: i32) {
+        // Inspection must progress even when no assignment can consume dispatch credit.
+        self.next_tier = PriorityTier::from_priority(priority).dispatch_index();
+        self.advance();
     }
 }
 
@@ -319,25 +302,19 @@ impl OperationQueue {
         }
     }
 
-    pub(crate) fn precedes_for_dispatch(
-        &self,
-        fleet: usize,
-        entry: QueueKey,
-        head: QueueKey,
-    ) -> bool {
-        self.by_fleet
-            .get(fleet)
-            .is_some_and(|index| index.precedes_for_dispatch(entry, head))
-    }
-
-    /// Retains a hold until dispatch/removal, or until an earlier dispatch entry needs it.
+    /// Retains a hold until dispatch/removal, or until an earlier priority/FIFO entry needs it.
     pub(crate) fn hold_headroom(&mut self, fleet: usize, entry: QueueKey, worker: WorkerKey) {
-        if self
-            .headroom(fleet)
-            .is_none_or(|(head, _)| self.precedes_for_dispatch(fleet, entry, head))
-            && let Some(slot) = self.headroom.get_mut(fleet)
+        if let Some(slot) = self.headroom.get_mut(fleet)
+            && slot.is_none_or(|(head, _)| entry <= head)
         {
             *slot = Some((entry, worker));
+        }
+    }
+
+    /// Starts the next scan after the tier that exhausted the inspection budget.
+    pub(crate) fn yield_scan(&mut self, fleet: usize, priority: i32) {
+        if let Some(index) = self.by_fleet.get_mut(fleet) {
+            index.yield_scan(priority);
         }
     }
 
