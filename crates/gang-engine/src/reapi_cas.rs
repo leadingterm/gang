@@ -12,6 +12,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use bytes::Bytes;
+use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
 use gang_cas::{Compression, DEFAULT_ZSTD_LEVEL, compress_zstd, decompress_zstd_bounded};
 use gang_reapi::build::bazel::remote::execution::v2::content_addressable_storage_server::{
@@ -37,6 +38,10 @@ use tonic::{Request, Response, Status, Streaming};
 const DEFAULT_MAX_BATCH_BYTES: NonZeroBytes = NonZeroBytes::mib(4);
 const DEFAULT_MAX_TREE_PAGE_SIZE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1023);
 const DEFAULT_MAX_TREE_DIRECTORIES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(99_999);
+
+/// Maximum number of CAS store operations polled concurrently per request.
+const BATCH_IO_CONCURRENCY: usize = 16;
+const TREE_MISSING_WINDOW: usize = 64;
 
 const TREE_TOKEN_PREFIX: &str = "v1:";
 const TREE_TOKEN_BYTES: usize = 48;
@@ -438,6 +443,8 @@ fn directory_entry_bytes(size: u64) -> u64 {
     size.saturating_add(1 + prost::length_delimiter_len(size_usize) as u64)
 }
 
+type DirectoryReads = BoxStream<'static, (BlobPermit, Result<Option<Directory>, Status>)>;
+
 struct TreeTraversalState<C> {
     store: Arc<C>,
     budget: InflightBlobBudget,
@@ -475,92 +482,95 @@ impl<C: ContentStore> TreeTraversalState<C> {
     }
 
     async fn prune_missing_directories(&mut self) -> Result<(), Status> {
-        let mut missing = Vec::new();
-        while let Some(&digest) = self.queue.front() {
+        while !self.queue.is_empty() {
+            let window: Vec<_> = self
+                .queue
+                .iter()
+                .take(TREE_MISSING_WINDOW)
+                .copied()
+                .collect();
+            let mut missing = Vec::new();
             self.store
-                .find_missing(&[digest], &mut missing)
+                .find_missing(&window, &mut missing)
                 .await
                 .map_err(|err| map_port_error(&err))?;
-            if missing.is_empty() {
+            let missing: HashSet<_> = missing.into_iter().collect();
+            let count = window
+                .iter()
+                .take_while(|digest| missing.contains(*digest))
+                .count();
+            drop(self.queue.drain(..count));
+            if count < window.len() {
                 break;
             }
-            self.queue.pop_front();
         }
         Ok(())
     }
 
-    async fn next_page(&mut self) -> Result<Option<GetTreeResponse>, Status> {
-        // A poll for the next page acknowledges consumption of the previous page.
-        self.page_permits.clear();
-        if self.done {
-            return Ok(None);
-        }
-
-        let token_bytes = GetTreeResponse {
-            directories: Vec::new(),
-            next_page_token: encode_tree_token(self.root_digest, 0),
-        }
-        .encoded_len() as u64;
-        let mut directories = Vec::new();
-        let mut page_bytes = 0_u64;
-        while directories.len() < self.page_size {
-            let (dir, permit) = if let Some(first) = self.lookahead.take() {
-                first
-            } else {
-                let Some(&digest) = self.queue.front() else {
-                    break;
-                };
-                let entry_bytes = directory_entry_bytes(digest.size());
-                if !directories.is_empty()
-                    && page_bytes
-                        .saturating_add(entry_bytes)
-                        .saturating_add(token_bytes)
-                        > self.page_byte_limit
-                {
-                    break;
-                }
-                if entry_bytes > self.page_byte_limit {
-                    return Err(Status::resource_exhausted(
-                        "Directory exceeds GetTree page byte limit",
-                    ));
-                }
-                let permit = if directories.is_empty() {
-                    self.budget.acquire(digest.size()).await?
-                } else {
-                    // Never wait while holding a partial page, including when another
-                    // traversal owns the rest of the shared budget.
-                    let Some(permit) = self.budget.try_acquire(digest.size())? else {
-                        break;
-                    };
-                    permit
-                };
-                self.queue.pop_front();
-                let Some(dir) = read_directory(self.store.as_ref(), digest).await? else {
-                    continue;
-                };
-                self.enqueue_children(&dir)?;
-                (dir, permit)
+    async fn prefetch_frontier(
+        &self,
+        digest: Digest,
+        page_len: usize,
+        page_bytes: u64,
+        token_bytes: u64,
+    ) -> Result<Option<(DirectoryReads, usize)>, Status> {
+        let permit = if page_len == 0 {
+            self.budget.acquire(digest.size()).await?
+        } else {
+            let Some(permit) = self.budget.try_acquire(digest.size())? else {
+                return Ok(None);
             };
-            if self.emitted_count < self.skip {
-                self.emitted_count = self.emitted_count.saturating_add(1);
-                continue;
-            }
-            page_bytes = page_bytes.saturating_add(directory_entry_bytes(dir.encoded_len() as u64));
-            let response_bytes = page_bytes.saturating_add(if self.queue.is_empty() {
-                0
-            } else {
-                token_bytes
-            });
-            if response_bytes > self.page_byte_limit {
-                return Err(Status::resource_exhausted(
-                    "Directory exceeds GetTree page byte limit",
-                ));
-            }
-            self.emitted_count = self.emitted_count.saturating_add(1);
-            directories.push(dir);
-            self.page_permits.push(permit);
+            permit
+        };
+        let skip =
+            usize::try_from(self.skip.saturating_sub(self.emitted_count)).unwrap_or(usize::MAX);
+        let slots = self.page_size.saturating_sub(page_len).saturating_add(skip);
+        let mut projected = page_bytes;
+        if skip == 0 {
+            projected = projected.saturating_add(directory_entry_bytes(digest.size()));
         }
+        let mut reads = vec![(digest, permit)];
+        for (index, &next) in self
+            .queue
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(slots.min(BATCH_IO_CONCURRENCY).saturating_sub(1))
+        {
+            let entry_bytes = directory_entry_bytes(next.size());
+            if entry_bytes > self.page_byte_limit {
+                break;
+            }
+            if index >= skip {
+                let next_bytes = projected.saturating_add(entry_bytes);
+                if next_bytes.saturating_add(token_bytes) > self.page_byte_limit {
+                    break;
+                }
+                projected = next_bytes;
+            }
+            let Ok(Some(permit)) = self.budget.try_acquire(next.size()) else {
+                break;
+            };
+            reads.push((next, permit));
+        }
+        let count = reads.len();
+        let store = Arc::clone(&self.store);
+        let pending = stream::iter(reads)
+            .map(move |(digest, permit)| {
+                let store = Arc::clone(&store);
+                async move {
+                    let result = read_directory(store.as_ref(), digest).await;
+                    (permit, result)
+                }
+            })
+            .buffered(BATCH_IO_CONCURRENCY);
+        Ok(Some((Box::pin(pending), count)))
+    }
 
+    async fn finish_page(
+        &mut self,
+        directories: Vec<Directory>,
+    ) -> Result<Option<GetTreeResponse>, Status> {
         self.prune_missing_directories().await?;
         if directories.is_empty() {
             self.done = true;
@@ -586,6 +596,88 @@ impl<C: ContentStore> TreeTraversalState<C> {
             directories,
             next_page_token,
         }))
+    }
+
+    async fn next_page(&mut self) -> Result<Option<GetTreeResponse>, Status> {
+        // A poll for the next page acknowledges consumption of the previous page.
+        self.page_permits.clear();
+        if self.done {
+            return Ok(None);
+        }
+
+        let token_bytes = GetTreeResponse {
+            directories: Vec::new(),
+            next_page_token: encode_tree_token(self.root_digest, 0),
+        }
+        .encoded_len() as u64;
+        let mut directories = Vec::new();
+        let mut page_bytes = 0_u64;
+        let mut pending: DirectoryReads = Box::pin(stream::empty());
+        let mut pending_count = 0_usize;
+        while directories.len() < self.page_size {
+            let (dir, permit) = if let Some(first) = self.lookahead.take() {
+                first
+            } else {
+                let Some(&digest) = self.queue.front() else {
+                    break;
+                };
+                let entry_bytes = directory_entry_bytes(digest.size());
+                if !directories.is_empty()
+                    && page_bytes
+                        .saturating_add(entry_bytes)
+                        .saturating_add(token_bytes)
+                        > self.page_byte_limit
+                {
+                    break;
+                }
+                if entry_bytes > self.page_byte_limit {
+                    return Err(Status::resource_exhausted(
+                        "Directory exceeds GetTree page byte limit",
+                    ));
+                }
+                if pending_count == 0 {
+                    let Some((reads, count)) = self
+                        .prefetch_frontier(digest, directories.len(), page_bytes, token_bytes)
+                        .await?
+                    else {
+                        break;
+                    };
+                    pending = reads;
+                    pending_count = count;
+                }
+                let Some((permit, result)) = pending.next().await else {
+                    break;
+                };
+                pending_count -= 1;
+                self.queue.pop_front();
+                let Some(dir) = result? else {
+                    continue;
+                };
+                self.enqueue_children(&dir)?;
+                (dir, permit)
+            };
+            if self.emitted_count < self.skip {
+                self.emitted_count = self.emitted_count.saturating_add(1);
+                continue;
+            }
+            page_bytes = page_bytes.saturating_add(directory_entry_bytes(dir.encoded_len() as u64));
+            let response_bytes = page_bytes.saturating_add(if self.queue.is_empty() {
+                0
+            } else {
+                token_bytes
+            });
+            if response_bytes > self.page_byte_limit {
+                return Err(Status::resource_exhausted(
+                    "Directory exceeds GetTree page byte limit",
+                ));
+            }
+            self.emitted_count = self.emitted_count.saturating_add(1);
+            directories.push(dir);
+            self.page_permits.push(permit);
+        }
+
+        drop(pending);
+        self.finish_page(directories).await
     }
 }
 
@@ -671,51 +763,33 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
 
         let _permit = self.budget.acquire(total_inflight_bytes).await?;
 
-        let mut responses = Vec::with_capacity(parsed_items.len());
-        for (proto, digest, compressor_id, data) in parsed_items {
-            let compression = match parse_batch_compressor(compressor_id) {
-                Ok(comp) => comp,
-                Err(message) => {
-                    responses.push(batch_update_blobs_response::Response {
-                        digest: Some(proto),
-                        status: Some(invalid_arg_rpc_status(message)),
-                    });
-                    continue;
-                }
-            };
-
-            let decoded = match decode_batch_payload(digest, compression, data) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    responses.push(batch_update_blobs_response::Response {
-                        digest: Some(proto),
-                        status: Some(port_error_to_rpc_status(&err)),
-                    });
-                    continue;
-                }
-            };
-
-            if digest.is_empty() {
-                responses.push(batch_update_blobs_response::Response {
+        let responses = stream::iter(parsed_items)
+            .map(|(proto, digest, compressor_id, data)| async move {
+                let status = match parse_batch_compressor(compressor_id) {
+                    Err(message) => invalid_arg_rpc_status(message),
+                    Ok(compression) => match decode_batch_payload(digest, compression, data) {
+                        Err(err) => port_error_to_rpc_status(&err),
+                        Ok(_) if digest.is_empty() => ok_rpc_status(),
+                        Ok(decoded) => {
+                            match self
+                                .store
+                                .write(digest, BlobStream::from_bytes(decoded))
+                                .await
+                            {
+                                Ok(()) => ok_rpc_status(),
+                                Err(err) => port_error_to_rpc_status(&err),
+                            }
+                        }
+                    },
+                };
+                batch_update_blobs_response::Response {
                     digest: Some(proto),
-                    status: Some(ok_rpc_status()),
-                });
-                continue;
-            }
-
-            let status = match self
-                .store
-                .write(digest, BlobStream::from_bytes(decoded))
-                .await
-            {
-                Ok(()) => ok_rpc_status(),
-                Err(err) => port_error_to_rpc_status(&err),
-            };
-            responses.push(batch_update_blobs_response::Response {
-                digest: Some(proto),
-                status: Some(status),
-            });
-        }
+                    status: Some(status),
+                }
+            })
+            .buffered(BATCH_IO_CONCURRENCY)
+            .collect()
+            .await;
 
         Ok(Response::new(BatchUpdateBlobsResponse { responses }))
     }
@@ -749,72 +823,37 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
         }
 
         let _permit = self.budget.acquire(total_bytes).await?;
-        let mut responses = Vec::with_capacity(digests.len());
-
-        for (proto, digest) in digests {
-            if digest.is_empty() {
-                responses.push(batch_read_blobs_response::Response {
+        let responses = stream::iter(digests)
+            .map(|(proto, digest)| async move {
+                let result = if digest.is_empty() {
+                    Ok((Bytes::new(), compressor::Value::Identity as i32))
+                } else {
+                    match self.store.read(digest, ByteRange::FULL).await {
+                        Ok(None) => Err(not_found_rpc_status(format!("blob {digest} not found"))),
+                        Ok(Some(stream)) => match stream.collect().await {
+                            Ok(raw) if use_zstd => compress_zstd(&raw, DEFAULT_ZSTD_LEVEL)
+                                .map(|data| (data, compressor::Value::Zstd as i32))
+                                .map_err(|err| port_error_to_rpc_status(&err)),
+                            Ok(raw) => Ok((raw, compressor::Value::Identity as i32)),
+                            Err(err) => Err(port_error_to_rpc_status(&err)),
+                        },
+                        Err(err) => Err(port_error_to_rpc_status(&err)),
+                    }
+                };
+                let (data, compressor, status) = match result {
+                    Ok((data, compressor)) => (data, compressor, ok_rpc_status()),
+                    Err(status) => (Bytes::new(), compressor::Value::Identity as i32, status),
+                };
+                batch_read_blobs_response::Response {
                     digest: Some(proto),
-                    data: Bytes::new(),
-                    compressor: compressor::Value::Identity as i32,
-                    status: Some(ok_rpc_status()),
-                });
-                continue;
-            }
-
-            match self.store.read(digest, ByteRange::FULL).await {
-                Ok(None) => {
-                    responses.push(batch_read_blobs_response::Response {
-                        digest: Some(proto),
-                        data: Bytes::new(),
-                        compressor: compressor::Value::Identity as i32,
-                        status: Some(not_found_rpc_status(format!("blob {digest} not found"))),
-                    });
+                    data,
+                    compressor,
+                    status: Some(status),
                 }
-                Ok(Some(stream)) => match stream.collect().await {
-                    Ok(raw) => {
-                        let (wire_data, comp_id) = if use_zstd {
-                            match compress_zstd(&raw, DEFAULT_ZSTD_LEVEL) {
-                                Ok(compressed) => (compressed, compressor::Value::Zstd as i32),
-                                Err(err) => {
-                                    responses.push(batch_read_blobs_response::Response {
-                                        digest: Some(proto),
-                                        data: Bytes::new(),
-                                        compressor: compressor::Value::Identity as i32,
-                                        status: Some(port_error_to_rpc_status(&err)),
-                                    });
-                                    continue;
-                                }
-                            }
-                        } else {
-                            (raw, compressor::Value::Identity as i32)
-                        };
-                        responses.push(batch_read_blobs_response::Response {
-                            digest: Some(proto),
-                            data: wire_data,
-                            compressor: comp_id,
-                            status: Some(ok_rpc_status()),
-                        });
-                    }
-                    Err(err) => {
-                        responses.push(batch_read_blobs_response::Response {
-                            digest: Some(proto),
-                            data: Bytes::new(),
-                            compressor: compressor::Value::Identity as i32,
-                            status: Some(port_error_to_rpc_status(&err)),
-                        });
-                    }
-                },
-                Err(err) => {
-                    responses.push(batch_read_blobs_response::Response {
-                        digest: Some(proto),
-                        data: Bytes::new(),
-                        compressor: compressor::Value::Identity as i32,
-                        status: Some(port_error_to_rpc_status(&err)),
-                    });
-                }
-            }
-        }
+            })
+            .buffered(BATCH_IO_CONCURRENCY)
+            .collect()
+            .await;
 
         Ok(Response::new(BatchReadBlobsResponse { responses }))
     }
@@ -934,6 +973,8 @@ mod tests {
     use std::collections::HashMap;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
     use std::time::Duration;
 
     use bytes::Bytes;
@@ -942,7 +983,7 @@ mod tests {
     use gang_reapi::build::bazel::remote::execution::v2::content_addressable_storage_server::ContentAddressableStorage;
     use gang_reapi::build::bazel::remote::execution::v2::{
         BatchReadBlobsRequest, BatchUpdateBlobsRequest, Digest as ProtoDigest, Directory,
-        DirectoryNode, FileNode, FindMissingBlobsRequest, GetTreeRequest,
+        DirectoryNode, FileNode, FindMissingBlobsRequest, GetTreeRequest, GetTreeResponse,
         batch_update_blobs_request, compressor, digest_function,
     };
     use gang_reapi::google::rpc::Code as RpcCode;
@@ -954,7 +995,536 @@ mod tests {
     use prost::Message as _;
     use tonic::{Code, Request};
 
-    use super::{CasConfig, CasService, InflightBlobBudget};
+    use super::{CasConfig, CasService, InflightBlobBudget, encode_tree_token};
+
+    #[derive(Debug, Default)]
+    struct Inflight {
+        current: AtomicUsize,
+        maximum: AtomicUsize,
+    }
+
+    struct InflightGuard<'a>(&'a Inflight);
+
+    impl Drop for InflightGuard<'_> {
+        fn drop(&mut self) {
+            self.0.current.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Inflight {
+        async fn enter(&self) -> InflightGuard<'_> {
+            let current = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+            self.maximum.fetch_max(current, Ordering::SeqCst);
+            let guard = InflightGuard(self);
+            let mut first_poll = true;
+            futures::future::poll_fn(|cx| {
+                if first_poll {
+                    first_poll = false;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            guard
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct ConcurrentStore {
+        inner: MemoryContentStore,
+        reads: Inflight,
+        read_counts: Mutex<HashMap<Digest, usize>>,
+        writes: Inflight,
+        missing_window: AtomicUsize,
+    }
+
+    impl ContentStore for ConcurrentStore {
+        async fn find_missing(
+            &self,
+            digests: &[Digest],
+            missing: &mut Vec<Digest>,
+        ) -> Result<(), PortError> {
+            self.missing_window
+                .fetch_max(digests.len(), Ordering::SeqCst);
+            self.inner.find_missing(digests, missing).await
+        }
+
+        async fn read(
+            &self,
+            digest: Digest,
+            range: ByteRange,
+        ) -> Result<Option<BlobStream>, PortError> {
+            *self.read_counts.lock().entry(digest).or_default() += 1;
+            let _guard = self.reads.enter().await;
+            self.inner.read(digest, range).await
+        }
+
+        async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
+            let _guard = self.writes.enter().await;
+            self.inner.write(digest, body).await
+        }
+
+        fn usage(&self) -> Option<EngineStore> {
+            self.inner.usage()
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_update_pipelines_ordered_writes_and_errors() {
+        let store = Arc::new(ConcurrentStore::default());
+        let budget = InflightBlobBudget::new(NonZeroBytes::mib(1));
+        let svc = CasService::with_defaults(Arc::clone(&store), budget.clone());
+        let first = Bytes::from_static(b"first payload");
+        let second = Bytes::from_static(b"second payload");
+        let digests = [Digest::from_bytes(&first), Digest::from_bytes(&second)];
+        let items = [
+            (
+                digests[0],
+                first.clone(),
+                compressor::Value::Identity as i32,
+            ),
+            (digests[1], second, -1),
+            (
+                digests[1],
+                Bytes::from_static(b"second payload"),
+                compressor::Value::Identity as i32,
+            ),
+            (digests[0], first, compressor::Value::Identity as i32),
+        ];
+        let requests = items
+            .iter()
+            .map(
+                |(digest, data, compressor)| batch_update_blobs_request::Request {
+                    digest: Some(to_proto(digest).expect("digest")),
+                    data: data.clone(),
+                    compressor: *compressor,
+                },
+            )
+            .collect();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            svc.batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
+                requests,
+                digest_function: digest_function::Value::Sha256 as i32,
+                ..Default::default()
+            })),
+        )
+        .await
+        .expect("deadline")
+        .expect("update")
+        .into_inner();
+        assert_eq!(response.responses.len(), items.len());
+        assert!(store.writes.maximum.load(Ordering::SeqCst) > 1);
+        for (response, (digest, _, _)) in response.responses.iter().zip(&items) {
+            assert_eq!(response.digest, Some(to_proto(digest).expect("digest")));
+        }
+        let codes: Vec<_> = response
+            .responses
+            .iter()
+            .map(|item| item.status.as_ref().expect("status").code)
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                RpcCode::Ok as i32,
+                RpcCode::InvalidArgument as i32,
+                RpcCode::Ok as i32,
+                RpcCode::Ok as i32,
+            ]
+        );
+        assert_eq!(budget.available(), budget.capacity());
+    }
+
+    #[tokio::test]
+    async fn batch_read_pipelines_ordered_zstd_and_missing() {
+        let store = Arc::new(ConcurrentStore::default());
+        let first = Bytes::from_static(b"first payload");
+        let second = Bytes::from_static(b"second payload");
+        let a = store.inner.insert(first.to_vec());
+        let b = store.inner.insert(second.to_vec());
+        let missing = Digest::from_bytes(b"missing payload");
+        let digests = [a, missing, b, Digest::EMPTY];
+        let budget = InflightBlobBudget::new(NonZeroBytes::mib(1));
+        let svc = CasService::with_defaults(Arc::clone(&store), budget.clone());
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            svc.batch_read_blobs(Request::new(BatchReadBlobsRequest {
+                digests: digests
+                    .iter()
+                    .map(|digest| to_proto(digest).expect("digest"))
+                    .collect(),
+                acceptable_compressors: vec![compressor::Value::Zstd as i32],
+                digest_function: digest_function::Value::Sha256 as i32,
+                ..Default::default()
+            })),
+        )
+        .await
+        .expect("deadline")
+        .expect("read")
+        .into_inner();
+        assert_eq!(response.responses.len(), digests.len());
+        assert!(store.reads.maximum.load(Ordering::SeqCst) > 1);
+        for (response, digest) in response.responses.iter().zip(digests) {
+            assert_eq!(response.digest, Some(to_proto(&digest).expect("digest")));
+        }
+        assert_eq!(
+            response.responses[1].status.as_ref().expect("status").code,
+            RpcCode::NotFound as i32
+        );
+        for (index, digest, data) in [(0, a, first), (2, b, second)] {
+            let item = &response.responses[index];
+            assert_eq!(
+                item.status.as_ref().expect("status").code,
+                RpcCode::Ok as i32
+            );
+            assert_eq!(item.compressor, compressor::Value::Zstd as i32);
+            assert_eq!(
+                gang_cas::decompress_zstd_bounded(digest, &item.data).expect("decompress"),
+                data
+            );
+        }
+        assert_eq!(
+            response.responses[3].compressor,
+            compressor::Value::Identity as i32
+        );
+        assert_eq!(budget.available(), budget.capacity());
+    }
+
+    #[tokio::test]
+    async fn get_tree_pipelines_frontier_and_batches_pruning() {
+        let store = Arc::new(ConcurrentStore::default());
+        let leaf = |name: &str| Directory {
+            files: vec![FileNode {
+                name: name.to_owned(),
+                digest: Some(to_proto(&Digest::EMPTY).expect("empty")),
+                is_executable: false,
+                node_properties: None,
+            }],
+            ..Default::default()
+        };
+        let left = leaf("left");
+        let right = leaf("right");
+        let left_digest = store.inner.insert(left.encode_to_vec());
+        let right_digest = store.inner.insert(right.encode_to_vec());
+        let missing_a = Digest::from_bytes(b"missing-a");
+        let missing_b = Digest::from_bytes(b"missing-b");
+        let children = [missing_a, missing_b, left_digest, right_digest, left_digest];
+        let root = Directory {
+            directories: children
+                .iter()
+                .enumerate()
+                .map(|(index, digest)| DirectoryNode {
+                    name: format!("child-{index}"),
+                    digest: Some(to_proto(digest).expect("digest")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let root_digest = store.inner.insert(root.encode_to_vec());
+        let limit = GetTreeResponse {
+            directories: vec![root.clone()],
+            next_page_token: encode_tree_token(root_digest, 0),
+        }
+        .encoded_len() as u64;
+        assert!(limit >= left_digest.size() + right_digest.size());
+        let capacity = NonZeroBytes::new(gang_types::Bytes::new(limit)).expect("nonzero");
+        let budget = InflightBlobBudget::new(capacity);
+        let svc = CasService::with_defaults(Arc::clone(&store), budget.clone());
+        let request = |token| {
+            Request::new(GetTreeRequest {
+                root_digest: Some(to_proto(&root_digest).expect("root")),
+                page_size: 4,
+                page_token: token,
+                digest_function: digest_function::Value::Sha256 as i32,
+                ..Default::default()
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = svc
+                .get_tree(request(String::new()))
+                .await
+                .expect("tree")
+                .into_inner();
+            let first = stream.next().await.expect("root page").expect("root");
+            assert_eq!(first.directories, vec![root.clone()]);
+            assert_eq!(first.next_page_token, encode_tree_token(root_digest, 1));
+            assert!(first.encoded_len() as u64 <= limit);
+            assert!(store.missing_window.load(Ordering::SeqCst) >= 4);
+            let second = stream.next().await.expect("leaves page").expect("leaves");
+            assert_eq!(second.directories, vec![left.clone(), right.clone()]);
+            assert!(second.next_page_token.is_empty());
+            assert!(second.encoded_len() as u64 <= limit);
+            assert!(store.reads.maximum.load(Ordering::SeqCst) > 1);
+            assert_eq!(store.reads.current.load(Ordering::SeqCst), 0);
+            assert!(stream.next().await.is_none());
+            assert_eq!(store.read_counts.lock().values().sum::<usize>(), 3);
+            drop(stream);
+            let mut resumed = svc
+                .get_tree(request(first.next_page_token))
+                .await
+                .expect("resume")
+                .into_inner();
+            assert_eq!(
+                resumed
+                    .next()
+                    .await
+                    .expect("leaves page")
+                    .expect("leaves")
+                    .directories,
+                vec![left, right]
+            );
+            assert!(resumed.next().await.is_none());
+            drop(resumed);
+        })
+        .await
+        .expect("tree deadline");
+        assert_eq!(store.reads.current.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.available(), budget.capacity());
+
+        let too_small =
+            NonZeroBytes::new(gang_types::Bytes::new(root_digest.size())).expect("nonzero");
+        let limited = CasService::with_defaults(store, InflightBlobBudget::new(too_small));
+        let result = limited.get_tree(request(String::new())).await;
+        assert!(matches!(result, Err(status) if status.code() == Code::ResourceExhausted));
+    }
+
+    #[tokio::test]
+    async fn get_tree_does_not_prefetch_beyond_page_size() {
+        let store = Arc::new(ConcurrentStore::default());
+        let leaf = |name: &str| Directory {
+            files: vec![FileNode {
+                name: name.to_owned(),
+                digest: Some(to_proto(&Digest::EMPTY).expect("empty")),
+                is_executable: false,
+                node_properties: None,
+            }],
+            ..Default::default()
+        };
+        let left = leaf("left");
+        let right = leaf("right");
+        let children = [
+            store.inner.insert(left.encode_to_vec()),
+            store.inner.insert(right.encode_to_vec()),
+        ];
+        let root = Directory {
+            directories: children
+                .iter()
+                .enumerate()
+                .map(|(index, digest)| DirectoryNode {
+                    name: format!("child-{index}"),
+                    digest: Some(to_proto(digest).expect("digest")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let root_digest = store.inner.insert(root.encode_to_vec());
+        let svc = CasService::with_defaults(
+            Arc::clone(&store),
+            InflightBlobBudget::new(NonZeroBytes::mib(1)),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = svc
+                .get_tree(Request::new(GetTreeRequest {
+                    root_digest: Some(to_proto(&root_digest).expect("root")),
+                    page_size: 1,
+                    digest_function: digest_function::Value::Sha256 as i32,
+                    ..Default::default()
+                }))
+                .await
+                .expect("tree")
+                .into_inner();
+            for (expected, count) in [(root, 1), (left, 2), (right, 3)] {
+                let page = stream.next().await.expect("page").expect("ok");
+                assert_eq!(page.directories, vec![expected]);
+                assert_eq!(store.read_counts.lock().values().sum::<usize>(), count);
+            }
+            assert!(stream.next().await.is_none());
+        })
+        .await
+        .expect("deadline");
+    }
+
+    #[tokio::test]
+    async fn get_tree_does_not_prefetch_oversized_directory() {
+        let store = Arc::new(ConcurrentStore::default());
+        let directory = |name: String| Directory {
+            files: vec![FileNode {
+                name,
+                digest: Some(to_proto(&Digest::EMPTY).expect("empty")),
+                is_executable: false,
+                node_properties: None,
+            }],
+            ..Default::default()
+        };
+        let small = directory("small".to_owned());
+        let oversized = directory("x".repeat(2048));
+        let small_digest = store.inner.insert(small.encode_to_vec());
+        let oversized_digest = store.inner.insert(oversized.encode_to_vec());
+        let root = Directory {
+            directories: [small_digest, oversized_digest]
+                .iter()
+                .enumerate()
+                .map(|(index, digest)| DirectoryNode {
+                    name: format!("child-{index}"),
+                    digest: Some(to_proto(digest).expect("digest")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let root_digest = store.inner.insert(root.encode_to_vec());
+        let limit = GetTreeResponse {
+            directories: vec![root.clone(), small.clone()],
+            next_page_token: encode_tree_token(root_digest, 0),
+        }
+        .encoded_len() as u64;
+        assert!(oversized_digest.size() > limit);
+        let budget = InflightBlobBudget::new(NonZeroBytes::kib(64));
+        assert!(
+            root_digest.size() + small_digest.size() + oversized_digest.size() < budget.capacity()
+        );
+        let svc = CasService::new(
+            Arc::clone(&store),
+            budget.clone(),
+            CasConfig {
+                max_batch_total_size_bytes: NonZeroBytes::new(gang_types::Bytes::new(limit))
+                    .expect("nonzero"),
+                ..CasConfig::default()
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = svc
+                .get_tree(Request::new(GetTreeRequest {
+                    root_digest: Some(to_proto(&root_digest).expect("root")),
+                    page_size: 4,
+                    digest_function: digest_function::Value::Sha256 as i32,
+                    ..Default::default()
+                }))
+                .await
+                .expect("tree")
+                .into_inner();
+            let page = stream.next().await.expect("page").expect("ok");
+            assert_eq!(page.directories, vec![root, small]);
+            assert!(!page.next_page_token.is_empty());
+            assert_eq!(store.read_counts.lock().get(&oversized_digest), None);
+            let error = stream.next().await.expect("error").expect_err("oversized");
+            assert_eq!(error.code(), Code::ResourceExhausted);
+            assert_eq!(store.read_counts.lock().get(&oversized_digest), None);
+            drop(stream);
+
+            let mut skipped = svc
+                .get_tree(Request::new(GetTreeRequest {
+                    root_digest: Some(to_proto(&root_digest).expect("root")),
+                    page_size: 4,
+                    page_token: encode_tree_token(root_digest, 3),
+                    digest_function: digest_function::Value::Sha256 as i32,
+                    ..Default::default()
+                }))
+                .await
+                .expect("tree with skip")
+                .into_inner();
+            let error = skipped.next().await.expect("error").expect_err("oversized");
+            assert_eq!(error.code(), Code::ResourceExhausted);
+            let counts = store.read_counts.lock();
+            assert_eq!(counts.get(&root_digest), Some(&2));
+            assert_eq!(counts.get(&small_digest), Some(&2));
+            assert_eq!(counts.get(&oversized_digest), None);
+        })
+        .await
+        .expect("deadline");
+        assert_eq!(budget.available(), budget.capacity());
+    }
+
+    #[tokio::test]
+    async fn get_tree_does_not_prefetch_past_page_byte_limit() {
+        let store = Arc::new(ConcurrentStore::default());
+        let leaf = |name: &str| Directory {
+            files: vec![FileNode {
+                name: name.to_owned(),
+                digest: Some(to_proto(&Digest::EMPTY).expect("empty")),
+                is_executable: false,
+                node_properties: None,
+            }],
+            ..Default::default()
+        };
+        let left = leaf("left");
+        let right = leaf("rght");
+        let left_digest = store.inner.insert(left.encode_to_vec());
+        let right_digest = store.inner.insert(right.encode_to_vec());
+        let root = Directory {
+            directories: [left_digest, right_digest]
+                .iter()
+                .enumerate()
+                .map(|(index, digest)| DirectoryNode {
+                    name: format!("child-{index}"),
+                    digest: Some(to_proto(digest).expect("digest")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let root_digest = store.inner.insert(root.encode_to_vec());
+        let limit = GetTreeResponse {
+            directories: vec![root.clone(), left.clone()],
+            next_page_token: encode_tree_token(root_digest, 0),
+        }
+        .encoded_len() as u64;
+        assert!(super::directory_entry_bytes(left_digest.size()) <= limit);
+        assert!(super::directory_entry_bytes(right_digest.size()) <= limit);
+        assert!(
+            GetTreeResponse {
+                directories: vec![root.clone(), left.clone(), right.clone()],
+                next_page_token: encode_tree_token(root_digest, 0),
+            }
+            .encoded_len() as u64
+                > limit
+        );
+        let budget = InflightBlobBudget::new(NonZeroBytes::kib(64));
+        assert!(root_digest.size() + left_digest.size() + right_digest.size() < budget.capacity());
+        let svc = CasService::new(
+            Arc::clone(&store),
+            budget.clone(),
+            CasConfig {
+                max_batch_total_size_bytes: NonZeroBytes::new(gang_types::Bytes::new(limit))
+                    .expect("nonzero"),
+                ..CasConfig::default()
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = svc
+                .get_tree(Request::new(GetTreeRequest {
+                    root_digest: Some(to_proto(&root_digest).expect("root")),
+                    page_size: 4,
+                    digest_function: digest_function::Value::Sha256 as i32,
+                    ..Default::default()
+                }))
+                .await
+                .expect("tree")
+                .into_inner();
+            let first = stream.next().await.expect("page").expect("first");
+            assert_eq!(first.directories, vec![root, left]);
+            assert!(!first.next_page_token.is_empty());
+            {
+                let counts = store.read_counts.lock();
+                assert_eq!(counts.get(&root_digest), Some(&1));
+                assert_eq!(counts.get(&left_digest), Some(&1));
+                assert_eq!(counts.get(&right_digest), None);
+            }
+            let second = stream.next().await.expect("page").expect("second");
+            assert_eq!(second.directories, vec![right]);
+            assert!(second.next_page_token.is_empty());
+            assert!(stream.next().await.is_none());
+            {
+                let counts = store.read_counts.lock();
+                assert_eq!(counts.get(&root_digest), Some(&1));
+                assert_eq!(counts.get(&left_digest), Some(&1));
+                assert_eq!(counts.get(&right_digest), Some(&1));
+            }
+        })
+        .await
+        .expect("deadline");
+        assert_eq!(budget.available(), budget.capacity());
+    }
 
     fn service_with(
         store: Arc<MemoryContentStore>,
