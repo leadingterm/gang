@@ -27,6 +27,9 @@ pub enum AwsError {
         /// The response content that is missing or unexpected.
         what: &'static str,
     },
+    /// Publication requires a successful load or reconciliation of the snapshot version.
+    #[error("existence snapshot version is unknown")]
+    SnapshotVersionUnknown,
     /// A configuration value cannot be used.
     #[error("invalid {field}: {reason}")]
     #[failure(config)]

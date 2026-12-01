@@ -13,7 +13,9 @@
 use std::sync::Arc;
 
 use gang_clock::{Clock, SystemClock};
-use gang_spi::{CacheStorePort, MeasuredUsage, Plugin, PluginContext, PortError, StoreAccess};
+use gang_spi::{
+    CacheFlush, CacheStorePort, MeasuredUsage, Plugin, PluginContext, PortError, StoreAccess,
+};
 use tokio::sync::OnceCell;
 
 use crate::cloudwatch::BucketMetrics;
@@ -121,6 +123,22 @@ impl CacheStorePort for S3Cache {
         Ok(self.s3_content_store())
     }
 
+    fn controller_content_store(&self) -> Result<Self::Content, PortError> {
+        Ok(S3ContentStore::controller(Arc::clone(&self.backend)))
+    }
+
+    async fn warm_cache(&self) -> Result<(), PortError> {
+        self.backend.warm_cache().await
+    }
+
+    async fn reconcile_cache(&self) -> Result<(), PortError> {
+        self.backend.reconcile_cache().await
+    }
+
+    async fn flush_cache(&self) -> Result<CacheFlush, PortError> {
+        self.backend.flush_cache().await
+    }
+
     fn action_store(
         &self,
         environment: &gang_types::EnvironmentName,
@@ -177,6 +195,24 @@ mod tests {
         assert_eq!(cache.worker_access(), StoreAccess::Direct);
         let _content: S3ContentStore = cache.content_store()?;
         let _actions: S3ActionStore = cache.action_store(&gang_types::EnvironmentName::default())?;
+        Ok(())
+    }
+
+    #[test]
+    fn controller_cache_tuning_has_backward_compatible_defaults() -> TestResult {
+        let config: S3CacheConfig = serde_json::from_value(base_config())?;
+        assert_eq!(
+            config.tuning.small_blob_cache_bytes.get(),
+            256 * 1024 * 1024
+        );
+        assert_eq!(config.tuning.small_blob_max_bytes.get(), 256 * 1024);
+        assert!(config.tuning.existence_snapshot);
+        let config: S3CacheConfig = serde_json::from_value(json!({
+            "region": "us-east-1", "bucket": "example-bucket",
+            "tuning": {"small_blob_cache_bytes": "0B", "existence_snapshot": false}
+        }))?;
+        assert_eq!(config.tuning.small_blob_cache_bytes.get(), 0);
+        assert!(!config.tuning.existence_snapshot);
         Ok(())
     }
 

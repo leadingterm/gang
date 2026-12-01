@@ -1767,6 +1767,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "zstd",
 ]
 
 [[package]]
@@ -1831,6 +1832,7 @@ dependencies = [
  "gang-types",
  "getrandom 0.4.3",
  "hex",
+ "lru",
  "parking_lot",
  "prost",
  "rustix",

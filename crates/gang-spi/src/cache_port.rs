@@ -2,7 +2,44 @@
 
 use gang_clock::Timestamp;
 
-use crate::{ActionStore, ContentStore, PortError, StoreAccess, UploadSessionStore, port};
+use crate::{
+    ActionStore, ContentStore, Fence, PortError, RunError, StoreAccess, UploadSessionStore, port,
+};
+
+/// The outcome of publishing optional controller cache state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum CacheFlush {
+    /// The current state is persisted, or persistence is disabled.
+    Complete,
+    /// The publication precondition changed; reconcile before trying again under authority.
+    Conflict,
+}
+
+/// Reconciles and publishes controller cache state under one fenced call budget.
+///
+/// Publication conflicts retry within that budget, rechecking authority before reconciliation
+/// and publication. Other backend errors return immediately. Callers may apply a shorter timeout.
+///
+/// # Errors
+/// Returns the backend's error, or the fence's error when authority or its call budget expires.
+pub async fn checkpoint_cache<C: CacheStorePort>(
+    fence: &Fence,
+    cache: &C,
+) -> Result<(), RunError<PortError>> {
+    fence
+        .run(async |held| {
+            loop {
+                held.check().map_err(PortError::backend)?;
+                cache.reconcile_cache().await?;
+                held.check().map_err(PortError::backend)?;
+                if cache.flush_cache().await? == CacheFlush::Complete {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+}
 
 /// The cache stores: content-addressed blobs and action results.
 #[port]
@@ -26,6 +63,40 @@ pub trait CacheStorePort: Send + Sync {
     ///
     /// The cache's own error when the store cannot be opened.
     fn content_store(&self) -> Result<Self::Content, PortError>;
+
+    /// Opens the controller's content store.
+    ///
+    /// # Errors
+    /// Returns the cache's error when the store cannot be opened.
+    fn controller_content_store(&self) -> Result<Self::Content, PortError> {
+        self.content_store()
+    }
+
+    /// Loads optional controller cache state.
+    ///
+    /// # Errors
+    /// Returns the cache's error when loading fails.
+    async fn warm_cache(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    /// Refreshes publication preconditions while the controller holds leadership.
+    ///
+    /// # Errors
+    /// Returns the cache's error if the preconditions cannot be refreshed.
+    async fn reconcile_cache(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    /// Persists optional controller cache state.
+    /// Returns [`CacheFlush::Conflict`] when publication raced with another write. Only a
+    /// controller retaining authority may reconcile and retry; [`checkpoint_cache`] owns that loop.
+    ///
+    /// # Errors
+    /// Returns the cache's error when persistence fails.
+    async fn flush_cache(&self) -> Result<CacheFlush, PortError> {
+        Ok(CacheFlush::Complete)
+    }
 
     /// Opens the action-result store for the server-owned environment version.
     ///

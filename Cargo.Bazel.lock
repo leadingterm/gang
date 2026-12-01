@@ -1,5 +1,5 @@
 {
-  "checksum": "b076e07a1d452b934140bdc8b460385542eddbfc465f16834b765f11df53c506",
+  "checksum": "88e5db50af6527c7104d697c40ab6b8cd9a76cd20387f994ae7768949ed5a974",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -9996,6 +9996,10 @@
             {
               "id": "tracing 0.1.44",
               "target": "tracing"
+            },
+            {
+              "id": "zstd 0.14.3",
+              "target": "zstd"
             }
           ],
           "selects": {}
@@ -10278,6 +10282,10 @@
             {
               "id": "hex 0.4.3",
               "target": "hex"
+            },
+            {
+              "id": "lru 0.18.5",
+              "target": "lru"
             },
             {
               "id": "parking_lot 0.12.5",
