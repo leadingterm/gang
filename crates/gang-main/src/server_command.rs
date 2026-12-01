@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use gang_clock::SystemClock;
 use gang_config::{
-    AuthenticationConfig, DashboardConfig, GangConfig, IdentityConfig, PluginSet, ServerConfig,
+    AuthenticationConfig, DashboardConfig, IdentityConfig, PluginSet, ServerConfig, ServerRole,
     Transport,
 };
 use gang_engine::{Engine, EngineConfig};
@@ -73,18 +73,44 @@ fn controller_id() -> Result<ControllerId> {
 pub(crate) fn run(config: &Path, out: &Output) -> Result<ExitCode> {
     logging::init(out.stderr_ansi())?;
     let loaded = LoadedConfig::load(config)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let timeout = loaded.config.server.stop_timeout.get();
+    let (control, data) = build_runtimes(cpus, loaded.config.server.control_plane_threads)?;
+    let result = control.block_on(serve(loaded, out, data.handle().clone()));
+    data.shutdown_timeout(timeout);
+    control.shutdown_timeout(timeout);
+    result
+}
+
+fn build_runtimes(
+    cpus: usize,
+    control_threads: Option<std::num::NonZeroUsize>,
+) -> Result<(tokio::runtime::Runtime, tokio::runtime::Runtime)> {
+    let control_threads =
+        control_threads.map_or(if cpus >= 4 { 2 } else { 1 }, std::num::NonZeroUsize::get);
+    let data_threads = cpus.saturating_sub(control_threads).max(1);
+    let control = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(control_threads)
+        .thread_name("gang-control")
         .enable_all()
         .build()
         .map_err(MainError::Runtime)?;
-    let result = runtime.block_on(serve(loaded, out));
-    runtime.shutdown_timeout(std::time::Duration::ZERO);
-    result
+    let data = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(data_threads)
+        .thread_name("gang-data")
+        .enable_all()
+        .build()
+        .map_err(MainError::Runtime)?;
+    Ok((control, data))
 }
 
 /// Builds the server from `loaded`, announces how it is reached once ready, and runs it until
 /// shutdown.
-async fn serve(loaded: LoadedConfig, out: &Output) -> Result<ExitCode> {
+async fn serve(
+    loaded: LoadedConfig,
+    out: &Output,
+    data_plane: tokio::runtime::Handle,
+) -> Result<ExitCode> {
     let shutdown = gang_os::shutdown_signal().map_err(MainError::Signals)?;
     let (stop, stopped) = oneshot::channel();
     let (prepared, preparation) = oneshot::channel();
@@ -95,6 +121,7 @@ async fn serve(loaded: LoadedConfig, out: &Output) -> Result<ExitCode> {
             let _ = stopped.await;
         },
         prepared,
+        data_plane,
     ));
     stop_during_preparation(shutdown, preparation, stop, work)
         .await
@@ -127,67 +154,62 @@ async fn serve_prepared(
     out: &Output,
     shutdown: impl Future<Output = ()> + Send + 'static,
     prepared: oneshot::Sender<()>,
+    data_plane: tokio::runtime::Handle,
 ) -> Result<ExitCode> {
+    if loaded.config.server.role == ServerRole::CacheProxy {
+        return serve_proxy(loaded, out, shutdown, prepared, data_plane).await;
+    }
     let controller = controller_id()?;
     let LoadedConfig { path, config, .. } = loaded;
-    let GangConfig {
-        actions,
-        scaling,
-        poll_interval,
-        client_action_timeout,
-        default_isa,
-        listen,
-        worker_listen,
-        health_listen,
-        endpoint,
-        worker_endpoint,
-        fleets,
-        identity,
-        authentication,
-        server,
-        provisioner,
-        cache,
-        signer,
-        database,
-        dashboard,
-        builds,
-        worker,
-        ..
-    } = config;
+    let server = config.server;
     let context = PluginContext { config_path: &path };
-    let login = dashboard_login(&dashboard).await?;
+    let login = dashboard_login(&config.dashboard).await?;
 
-    let (health, health_address) = bind_health(health_listen).await?;
+    let (health, health_address) = bind_health(config.health_listen).await?;
 
-    let (listeners, public_address, worker_address) = bind_listeners(listen, worker_listen).await?;
-    let endpoint = resolve_public_endpoint(endpoint, server.transport.kind(), public_address)?;
+    let (listeners, public_address, worker_address) =
+        bind_listeners(config.listen, config.worker_listen).await?;
+    let endpoint =
+        resolve_public_endpoint(config.endpoint, server.transport.kind(), public_address)?;
     let derived_worker_endpoint = server.transport.kind().worker_url(worker_address)?;
-    let worker_endpoint = resolve_worker_endpoint(worker_endpoint, derived_worker_endpoint);
+    let worker_endpoint = resolve_worker_endpoint(config.worker_endpoint, derived_worker_endpoint);
 
-    let provisioner_name = provisioner.key();
-    let fleet = Arc::new(Provisioner::build(provisioner, &context)?);
-    let cache = Cache::build(cache, &context)?;
-    let signer = Signer::build(signer, &context)?;
+    let provisioner_name = config.provisioner.key();
+    let fleet = Arc::new(Provisioner::build(config.provisioner, &context)?);
+    let cache = crate::plugins::server_cache(
+        config.cache,
+        &context,
+        tokio::runtime::Handle::current(),
+        data_plane.clone(),
+    )?;
+    let signer = Signer::build(config.signer, &context)?;
     let scheduler = Engine::try_new(EngineConfig::for_controller(worker_endpoint, &server))
-        .map_err(MainError::Scheduler)?;
-    let repository = Database::build(database, &context)?;
-    let (clients, workers) = build_authentication(authentication, &context)?;
-    let providers = identity_providers(identity, &context)?;
-    let attempt_budget = worker.attempt_budget(actions.timeout);
+        .map_err(MainError::Scheduler)?
+        .with_data_plane(data_plane.clone());
+    let repository = crate::plugins::server_database(
+        config.database.ok_or_else(|| {
+            MainError::Scheduler(gang_spi::PortError::config("controller database missing"))
+        })?,
+        &context,
+        tokio::runtime::Handle::current(),
+    )?;
+    let (clients, workers) = build_authentication(config.authentication, &context)?;
+    let providers = identity_providers(config.identity, &context)?;
+    let attempt_budget = config.worker.attempt_budget(config.actions.timeout);
     let clock = Arc::new(SystemClock::new());
 
     let settings = server_settings(
         SettingsSource {
-            actions: Arc::new(actions),
-            scaling: Arc::new(scaling),
-            poll_interval,
+            actions: Arc::new(config.actions),
+            scaling: Arc::new(config.scaling),
+            poll_interval: config.poll_interval,
             attempt_budget,
-            client_action_timeout,
-            default_isa,
+            client_action_timeout: config.client_action_timeout,
+            default_isa: config.default_isa,
             endpoint: endpoint.clone(),
             transport: transport_settings(&server),
-            dashboard,
-            builds,
+            dashboard: config.dashboard,
+            builds: config.builds,
             login,
             provisioner: provisioner_name,
         },
@@ -197,7 +219,7 @@ async fn serve_prepared(
     let server = Box::pin(Server::<GangDeployment>::prepare(
         Parts {
             provisioner: Arc::clone(&fleet),
-            fleets,
+            fleets: config.fleets,
             cache,
             signer,
             scheduler,
@@ -212,7 +234,8 @@ async fn serve_prepared(
         settings,
     ))
     .await?
-    .with_health(health);
+    .with_health(health)
+    .with_data_plane(data_plane);
 
     let notes = server_announcements(
         &server,
@@ -222,6 +245,90 @@ async fn serve_prepared(
     let _ = prepared.send(());
     Box::pin(run_announced(server, shutdown, out, &notes)).await?;
 
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn serve_proxy(
+    loaded: LoadedConfig,
+    out: &Output,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    prepared: oneshot::Sender<()>,
+    data_plane: tokio::runtime::Handle,
+) -> Result<ExitCode> {
+    use gang_spi::CacheStorePort as _;
+    let config = loaded.config;
+    let context = PluginContext {
+        config_path: &loaded.path,
+    };
+    let listener = bind(ListenerRole::Public, config.listen).await?;
+    let address = listener.local_addr().map_err(MainError::LocalAddress)?;
+    let endpoint =
+        resolve_public_endpoint(config.endpoint, config.server.transport.kind(), address)?;
+    let (health, health_address) = bind_health(config.health_listen).await?;
+    let cache = crate::plugins::server_cache(
+        config.cache,
+        &context,
+        tokio::runtime::Handle::current(),
+        data_plane.clone(),
+    )?;
+    let stores =
+        gang_spi::ControllerStores {
+            content: Arc::new(cache.content_store().map_err(|source| MainError::Plugin {
+                domain: "cache",
+                source,
+            })?),
+            actions: Arc::new(cache.action_store(&config.actions.environment).map_err(
+                |source| MainError::Plugin {
+                    domain: "cache",
+                    source,
+                },
+            )?),
+            uploads: Arc::new(cache.upload_session_store().map_err(|source| {
+                MainError::Plugin {
+                    domain: "cache",
+                    source,
+                }
+            })?),
+        };
+    let engine_config = EngineConfig::for_server(&config.server);
+    let proxy = gang_server::CacheProxy::prepare(
+        listener,
+        endpoint.clone(),
+        Signer::build(config.signer, &context)?,
+        Arc::new(SystemClock::new()),
+        ClientAuthentication::build(config.authentication.clients, &context)?,
+        config.server,
+        data_plane.clone(),
+    )
+    .await?
+    .with_health(health);
+    let api = proxy.api();
+    let (ready, readiness) = ControllerReady::channel();
+    let startup = proxy
+        .ca_pin()
+        .map_or_else(|| Announcement::Plaintext(endpoint), Announcement::CaPin);
+    let notes = announcements(address, None, health_address, startup);
+    let _ = prepared.send(());
+    let work = proxy.run(
+        move |listening| async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn_on(
+                gang_engine::serve_cache(engine_config, stores, listening, api, ready),
+                &data_plane,
+            );
+            tasks
+                .join_next()
+                .await
+                .ok_or_else(|| gang_spi::PortError::unavailable("cache listener task disappeared"))?
+                .map_err(gang_spi::PortError::backend)?
+        },
+        shutdown,
+    );
+    let announce = async {
+        announce_when_ready(readiness, out, &notes).await?;
+        std::future::pending::<Result<()>>().await
+    };
+    tokio::select! { result = work => result?, result = announce => result? }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -496,6 +603,37 @@ mod tests {
     use gang_testkit::TestResult;
 
     use super::*;
+
+    #[test]
+    fn saturated_data_runtime_does_not_block_control_tasks() -> TestResult {
+        use std::time::Duration;
+        let (control, data) = build_runtimes(2, None)?;
+        assert_eq!(control.metrics().num_workers(), 1);
+        assert_eq!(data.metrics().num_workers(), 1);
+        let (entered, entry) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let blocking = data.spawn(async move {
+            entered.send(()).expect("entry observer");
+            released
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release data thread");
+        });
+        entry.recv_timeout(Duration::from_secs(5))?;
+        let (observed, observation) = std::sync::mpsc::sync_channel(1);
+        control.spawn(async move {
+            let _ = observed.send(std::thread::current().name().map(str::to_owned));
+        });
+        let result = observation.recv_timeout(Duration::from_millis(250));
+        release.send(())?;
+        data.block_on(blocking)?;
+        assert_eq!(
+            result?.ok_or("missing thread name")?.as_str(),
+            "gang-control"
+        );
+        control.shutdown_timeout(Duration::from_secs(1));
+        data.shutdown_timeout(Duration::from_secs(1));
+        Ok(())
+    }
 
     #[test]
     fn transport_settings_preserve_ca_pin() -> TestResult {

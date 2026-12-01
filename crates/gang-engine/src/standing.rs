@@ -173,19 +173,19 @@ impl Drop for Busy {
 
 /// Keeps `busy` until the body of `response` has been sent or dropped, so a streamed response
 /// counts as in flight.
-pub(crate) fn hold(response: Response, busy: Busy) -> Response {
+pub(crate) fn hold<T: Send + Unpin + 'static>(response: Response, busy: T) -> Response {
     response.map(|body| Body::new(Held { body, _busy: busy }))
 }
 
-/// A response body that holds its request's [`Busy`].
-struct Held {
+/// A response body that holds its request guard through trailers.
+struct Held<T> {
     /// The response body.
     body: Body,
-    /// Ends the request when the body is dropped.
-    _busy: Busy,
+    /// Releases the request guard when the body is dropped.
+    _busy: T,
 }
 
-impl HttpBody for Held {
+impl<T: Send + Unpin> HttpBody for Held<T> {
     type Data = Bytes;
     type Error = axum::Error;
 

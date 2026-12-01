@@ -21,6 +21,8 @@ mod items;
 mod lease;
 mod plugin;
 mod repository;
+#[cfg(test)]
+mod runtime;
 mod schema;
 
 pub use config::{DynamoDbConfig, TableName, TableNameError};

@@ -182,11 +182,34 @@ impl Default for LeadershipConfig {
     }
 }
 
+/// Maximum concurrent public cache RPCs by default.
+pub const DEFAULT_MAX_CONCURRENT_CACHE_RPCS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1023);
+
+/// Services provided by one server process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerRole {
+    /// Scheduler, worker transport, and public cache services.
+    #[default]
+    Combined,
+    /// Scheduler and worker transport, without public cache services.
+    Scheduler,
+    /// Stateless public cache services, without a scheduler or database.
+    CacheProxy,
+}
+
 /// Settings of `gang server`. The section is required. Every field except the TLS trust
 /// domain has a default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawServer", into = "RawServer")]
 pub struct ServerConfig {
+    /// Services mounted by this process. Defaults to `combined`.
+    pub role: ServerRole,
+    /// Dedicated control-plane threads; omitted selects one below four CPUs, two otherwise.
+    pub control_plane_threads: Option<NonZeroUsize>,
+    /// Concurrent public CAS, `ActionCache` and `ByteStream` RPCs, including response streams.
+    /// Defaults to 1,024; excess requests receive `RESOURCE_EXHAUSTED`.
+    pub max_concurrent_cache_rpcs: NonZeroUsize,
     /// Whether Gang terminates TLS, and under which trust domain. Defaults to `tls`, which
     /// requires `trust_domain`. `mtls` workers require `tls`.
     pub transport: Transport,
@@ -276,6 +299,10 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct RawServer {
+    role: ServerRole,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_plane_threads: Option<NonZeroUsize>,
+    max_concurrent_cache_rpcs: NonZeroUsize,
     transport: ServerTransport,
     #[serde(skip_serializing_if = "Option::is_none")]
     trust_domain: Option<TrustDomain>,
@@ -318,6 +345,9 @@ struct RawServer {
 impl Default for RawServer {
     fn default() -> Self {
         Self {
+            role: ServerRole::default(),
+            control_plane_threads: None,
+            max_concurrent_cache_rpcs: DEFAULT_MAX_CONCURRENT_CACHE_RPCS,
             transport: ServerTransport::default(),
             trust_domain: None,
             certificate_ttl: DEFAULT_CERTIFICATE_TTL,
@@ -405,6 +435,9 @@ impl TryFrom<RawServer> for ServerConfig {
             });
         }
         Ok(Self {
+            role: raw.role,
+            control_plane_threads: raw.control_plane_threads,
+            max_concurrent_cache_rpcs: raw.max_concurrent_cache_rpcs,
             transport,
             certificate_ttl: raw.certificate_ttl,
             reissue_at_percent: raw.reissue_at_percent,
@@ -449,6 +482,9 @@ impl From<ServerConfig> for RawServer {
             Transport::Plaintext => (ServerTransport::Plaintext, None),
         };
         Self {
+            role: config.role,
+            control_plane_threads: config.control_plane_threads,
+            max_concurrent_cache_rpcs: config.max_concurrent_cache_rpcs,
             transport,
             trust_domain,
             certificate_ttl: config.certificate_ttl,
@@ -492,6 +528,47 @@ mod tests {
     use gang_types::{Bytes, NonZeroBytes};
 
     use super::{ASSIGN_FRAME_OVERHEAD, EndpointTrust, ServerConfig};
+
+    #[test]
+    fn node_roles_and_runtime_limits_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        use super::ServerRole;
+        let defaults: ServerConfig = toml::from_str("transport = 'plaintext'")?;
+        assert_eq!(defaults.role, ServerRole::Combined);
+        assert_eq!(defaults.control_plane_threads, None);
+        assert_eq!(defaults.max_concurrent_cache_rpcs.get(), 1024);
+        for (name, role) in [
+            ("combined", ServerRole::Combined),
+            ("scheduler", ServerRole::Scheduler),
+            ("cache_proxy", ServerRole::CacheProxy),
+        ] {
+            let config: ServerConfig = toml::from_str(&format!(
+                "transport = 'plaintext'\nrole = '{name}'\ncontrol_plane_threads = 1\nmax_concurrent_cache_rpcs = 3"
+            ))?;
+            assert_eq!(config.role, role);
+            assert_eq!(
+                config
+                    .control_plane_threads
+                    .map(std::num::NonZeroUsize::get),
+                Some(1)
+            );
+            assert_eq!(config.max_concurrent_cache_rpcs.get(), 3);
+            assert_eq!(
+                toml::from_str::<ServerConfig>(&toml::to_string(&config)?)?,
+                config
+            );
+        }
+        for value in [
+            "role = 'worker'",
+            "control_plane_threads = 0",
+            "max_concurrent_cache_rpcs = 0",
+        ] {
+            assert!(
+                toml::from_str::<ServerConfig>(&format!("transport = 'plaintext'\n{value}"))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn stop_timeout_defaults_and_round_trips() -> Result<(), Box<dyn std::error::Error>> {

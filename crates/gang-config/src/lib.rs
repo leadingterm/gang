@@ -166,7 +166,7 @@ pub use scheduled_minimum::{
     WeekdaysError, WindowError,
 };
 pub use server_config::{
-    DEFAULT_WORKER_TIMEOUT, EndpointTrust, LeadershipConfig, ServerConfig, ServerTransport,
-    Transport,
+    DEFAULT_MAX_CONCURRENT_CACHE_RPCS, DEFAULT_WORKER_TIMEOUT, EndpointTrust, LeadershipConfig,
+    ServerConfig, ServerRole, ServerTransport, Transport,
 };
 pub use worker_config::WorkerConfig;

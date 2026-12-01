@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use aws_smithy_runtime_api::client::http::SharedHttpClient;
 use gang_clock::{Clock, SystemClock};
 use gang_spi::{
     CacheFlush, CacheStorePort, MeasuredUsage, Plugin, PluginContext, PortError, StoreAccess,
@@ -40,6 +41,7 @@ impl Plugin for S3Cache {
             Arc::new(SystemClock::new()),
             OnceCell::new(),
             OnceCell::new(),
+            None,
         ))
     }
 }
@@ -52,13 +54,31 @@ impl S3Cache {
         clock: Arc<dyn Clock>,
         metrics_client: OnceCell<aws_sdk_cloudwatch::Client>,
         s3_client: OnceCell<aws_sdk_s3::Client>,
+        transport: Option<SharedHttpClient>,
     ) -> Self {
         let metrics = config
             .endpoint
             .is_none()
             .then(|| BucketMetrics::new(&config, Arc::clone(&clock), metrics_client));
-        let backend = Arc::new(S3Backend::new(config, clock, s3_client));
+        let backend = Arc::new(S3Backend::new(config, clock, s3_client, transport));
         Self { metrics, backend }
+    }
+
+    /// Builds stores with distinct HTTP pools owned by the two supplied runtimes.
+    /// Public traffic and worker traffic share cache facts, never connection drivers.
+    #[must_use]
+    pub fn on_runtimes(
+        config: S3CacheConfig,
+        first: tokio::runtime::Handle,
+        second: tokio::runtime::Handle,
+    ) -> Self {
+        Self::new(
+            config,
+            Arc::new(SystemClock::new()),
+            OnceCell::new(),
+            OnceCell::new(),
+            Some(gang_aws_sdk::http_client_for_runtimes(first, second)),
+        )
     }
 
     /// Opens a [`S3ContentStore`] backed by this cache's S3 bucket and positive existence cache.
@@ -85,6 +105,7 @@ impl S3Cache {
             clock,
             OnceCell::new_with(Some(client)),
             OnceCell::new(),
+            None,
         )
     }
 
@@ -100,6 +121,7 @@ impl S3Cache {
             clock,
             OnceCell::new(),
             OnceCell::new_with(Some(client)),
+            None,
         )
     }
 

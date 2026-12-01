@@ -58,9 +58,9 @@ mod stored_scaling;
 mod upload_store;
 
 pub use authentication_port::{
-    Authenticated, AuthenticationHost, AuthenticationPort, AuthorityRequest, Capabilities,
-    CertificateIssue, CertificateTarget, ClientCertificates, CredentialLifecyclePort, Evidence,
-    IssuedCertificate, IssuedToken, Peer, Scheme, TokenIssue,
+    Authenticated, AuthenticationHost, AuthenticationPort, AuthenticationVerifier,
+    AuthorityRequest, Capabilities, CertificateIssue, CertificateTarget, ClientCertificates,
+    CredentialLifecyclePort, Evidence, IssuedCertificate, IssuedToken, Peer, Scheme, TokenIssue,
 };
 pub use blob_store::{ActionStore, BlobStream, ByteRange, ContentStore};
 pub use cache_port::{CacheFlush, CacheStorePort, MeasuredUsage, checkpoint_cache};

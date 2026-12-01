@@ -10,10 +10,10 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use gang_spi::{
-    Authenticated, AuthenticationHost, AuthenticationPort, AuthorityRequest, Capabilities,
-    CertStatus, CertificateIssue, CertificateTarget, ClientCertificates, CredentialLifecyclePort,
-    Evidence, IssuedCertRecord, IssuedCertificate, Plugin, PluginContext, PortError, Rejection,
-    Scheme, StateRepositoryPort, Subject,
+    Authenticated, AuthenticationHost, AuthenticationPort, AuthenticationVerifier,
+    AuthorityRequest, Capabilities, CertStatus, CertificateIssue, CertificateTarget,
+    ClientCertificates, CredentialLifecyclePort, Evidence, IssuedCertRecord, IssuedCertificate,
+    Plugin, PluginContext, PortError, Rejection, Scheme, StateRepositoryPort, Subject,
 };
 use gang_types::{AuthenticationSettings, CertSerial, Identity, NonZeroDuration, ProviderName};
 use serde::{Deserialize, Serialize};
@@ -112,7 +112,7 @@ impl AuthenticationPort for Mtls {
         self.memo.remove(serial);
     }
 
-    async fn authenticate<H: AuthenticationHost>(
+    async fn authenticate<H: AuthenticationVerifier>(
         &self,
         host: &H,
         evidence: &Evidence<'_>,
@@ -127,7 +127,7 @@ impl AuthenticationPort for Mtls {
         // Read the generation before the ledger: a revocation that removes the entry after this
         // point makes the insert below decline, so a lookup that raced it is never cached.
         let generation = self.memo.generation();
-        let Some(record) = host.repository().certificate(serial).await? else {
+        let Some(record) = host.certificate(serial).await? else {
             return Err(PortError::refused(Rejection::InvalidProof));
         };
         // An expired certificate is not a proof.
@@ -537,13 +537,8 @@ mod tests {
         }
     }
 
-    impl AuthenticationHost for ParkingHost {
-        type Repository = ParkingRepository;
+    impl gang_spi::AuthenticationVerifier for ParkingHost {
         type Signer = TestSigner;
-
-        fn repository(&self) -> &ParkingRepository {
-            &self.repository
-        }
 
         fn signer(&self) -> &TestSigner {
             &self.signer
@@ -555,6 +550,21 @@ mod tests {
 
         fn endpoint(&self) -> &Url {
             &self.endpoint
+        }
+
+        async fn certificate(
+            &self,
+            serial: &gang_types::CertSerial,
+        ) -> Result<Option<gang_spi::IssuedCertRecord>, PortError> {
+            self.repository.certificate(serial).await
+        }
+    }
+
+    impl AuthenticationHost for ParkingHost {
+        type Repository = ParkingRepository;
+
+        fn repository(&self) -> &ParkingRepository {
+            &self.repository
         }
 
         async fn verify(

@@ -253,6 +253,7 @@ struct LiveController {
 /// Native execution engine coordinating controller terms, gRPC/HTTP serving, and worker sessions
 /// (`§6.1`, `§6.2`).
 pub struct Engine {
+    data_plane: Option<tokio::runtime::Handle>,
     config: EngineConfig,
     worker_endpoint: Url,
     learned: LearnedSlot,
@@ -326,10 +327,19 @@ impl Engine {
         Ok(Self {
             config,
             worker_endpoint,
+            data_plane: None,
             learned: LearnedSlot::empty(),
             live: Arc::new(Mutex::new(None)),
             active: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Chooses the runtime owning public accept, TLS, HTTP/2 and cache I/O tasks.
+    /// Omitted, controller entrypoints use the current runtime.
+    #[must_use]
+    pub fn with_data_plane(mut self, data_plane: tokio::runtime::Handle) -> Self {
+        self.data_plane = Some(data_plane);
+        self
     }
 
     /// Returns the dialable worker listener endpoint configured for this engine.
@@ -550,6 +560,9 @@ impl Engine {
 
         let serve_result = serve_controller(
             &self.config,
+            self.data_plane
+                .clone()
+                .unwrap_or_else(tokio::runtime::Handle::current),
             connections.public,
             connections.worker,
             public_routes,
@@ -844,6 +857,92 @@ fn shared_cache_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
     (routes, bytestream_shutdown)
 }
 
+fn limit_cache_routes(routes: Routes, limit: NonZeroUsize) -> Router {
+    routes
+        .into_axum_router()
+        .reset_fallback()
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(tokio::sync::Semaphore::new(limit.get())),
+            crate::cache_limit::admit,
+        ))
+}
+
+/// Serves stateless cache RPCs until intake ends, then drains all admitted streams.
+/// The caller supplies authenticated connections and polls this future on its data-plane runtime.
+///
+/// # Errors
+/// Returns store or transport errors after joining admitted connections and upload cleanup.
+pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore, G: RequestGate>(
+    config: EngineConfig,
+    stores: ControllerStores<C, A, U>,
+    listening: gang_spi::Listening<G>,
+    api: impl ApiService,
+    ready: ControllerReady,
+) -> Result<(), PortError> {
+    config.validate().map_err(PortError::from)?;
+    raise_open_file_limit(config.max_open_files);
+    let budget = InflightBlobBudget::new(config.max_inflight_blob_bytes);
+    let limit = config.http2.max_message_size.get().as_usize();
+    let (routes, uploads) = shared_cache_routes(
+        &stores,
+        &budget,
+        CasConfig {
+            max_batch_total_size_bytes: config.http2.max_message_size,
+            ..CasConfig::default()
+        },
+        ByteStreamConfig {
+            read_chunk: config.read_chunk,
+            ..ByteStreamConfig::default()
+        },
+        limit,
+    );
+    let capabilities = CapabilitiesService::new(CapabilitiesConfig {
+        max_batch_total_size_bytes: config.http2.max_message_size,
+        exec_enabled: false,
+    })
+    .into_server()
+    .max_decoding_message_size(limit)
+    .max_encoding_message_size(limit);
+    let routes = ScopedRoutes {
+        shared: limit_cache_routes(routes, config.max_concurrent_cache_rpcs)
+            .merge(
+                Routes::builder()
+                    .routes()
+                    .add_service(capabilities)
+                    .into_axum_router(),
+            )
+            .fallback_service(api_service(api)),
+        leader: Router::new(),
+    };
+    let handoff = HandOff::new();
+    let (ended, mut endings) = mpsc::unbounded_channel();
+    let serving = serve(
+        listening,
+        routes,
+        &config.http2,
+        Listener::Public,
+        config.http2.max_connections,
+        SystemClock::new(),
+        ServeShutdown {
+            ended,
+            handoff: handoff.clone(),
+            observations: None,
+        },
+    );
+    tokio::pin!(serving);
+    ready.signal();
+    let result = tokio::select! {
+        result = &mut serving => result,
+        _ = endings.recv() => {
+            handoff.begin();
+            serving.await
+        }
+    };
+    uploads.shutdown().await;
+    stores.content.shutdown().await;
+    result
+}
+
 fn build_controller_routes<
     C: ContentStore,
     A: ActionStore,
@@ -879,11 +978,22 @@ fn build_controller_routes<
         .into_server()
         .max_decoding_message_size(limit)
         .max_encoding_message_size(limit);
-    let (public_cache_routes, public_bs_shutdown) =
-        shared_cache_routes(&spec.stores, &budget, cas_config, bytestream_config, limit);
-    let public_shared = public_cache_routes
-        .add_service(capabilities)
-        .into_axum_router()
+    let mut bytestream_shutdowns = Vec::with_capacity(2);
+    let public_cache = if config.role == gang_config::ServerRole::Scheduler {
+        Router::new()
+    } else {
+        let (routes, shutdown) =
+            shared_cache_routes(&spec.stores, &budget, cas_config, bytestream_config, limit);
+        bytestream_shutdowns.push(shutdown);
+        limit_cache_routes(routes, config.max_concurrent_cache_rpcs)
+    };
+    let public_shared = public_cache
+        .merge(
+            Routes::builder()
+                .routes()
+                .add_service(capabilities)
+                .into_axum_router(),
+        )
         .layer(BuildObserverLayer::new(spec.observations.clone()))
         .fallback_service(api_service(api));
 
@@ -914,6 +1024,7 @@ fn build_controller_routes<
 
     let (worker_cache_routes, worker_bs_shutdown) =
         shared_cache_routes(&spec.stores, &budget, cas_config, bytestream_config, limit);
+    bytestream_shutdowns.push(worker_bs_shutdown);
     let worker_shared = worker_cache_routes.into_axum_router();
     let worker_svc = WorkerGrpcService::with_clock(
         handle.clone(),
@@ -943,13 +1054,14 @@ fn build_controller_routes<
             shared: worker_shared,
             leader: worker_leader,
         },
-        vec![public_bs_shutdown, worker_bs_shutdown],
+        bytestream_shutdowns,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_controller<P: RequestGate, W: RequestGate>(
     config: &EngineConfig,
+    data_plane: tokio::runtime::Handle,
     public: gang_spi::Listening<P>,
     worker: gang_spi::Listening<W>,
     public_routes: ScopedRoutes,
@@ -966,17 +1078,34 @@ async fn serve_controller<P: RequestGate, W: RequestGate>(
         handoff: handoff.clone(),
         observations: Some(observations),
     };
-    let serving = async {
-        tokio::try_join!(
+    let mut public_task = tokio::task::JoinSet::new();
+    let tuning = config.http2.clone();
+    let public_clock = Arc::clone(&clock);
+    let public_shutdown = shutdown.clone();
+    public_task.spawn_on(
+        async move {
             serve(
                 public,
                 public_routes,
-                &config.http2,
+                &tuning,
                 Listener::Public,
                 limits.public,
-                Arc::clone(&clock),
-                shutdown.clone(),
-            ),
+                public_clock,
+                public_shutdown,
+            )
+            .await
+        },
+        &data_plane,
+    );
+    let serving = async {
+        tokio::try_join!(
+            async {
+                public_task
+                    .join_next()
+                    .await
+                    .ok_or_else(|| PortError::unavailable("public listener task disappeared"))?
+                    .map_err(PortError::backend)?
+            },
             serve(
                 worker,
                 worker_routes,
@@ -984,7 +1113,7 @@ async fn serve_controller<P: RequestGate, W: RequestGate>(
                 Listener::Worker,
                 limits.worker,
                 clock,
-                shutdown,
+                shutdown
             ),
         )?;
         Ok::<(), PortError>(())
@@ -1027,6 +1156,15 @@ fn api_service<A: ApiService>(
     service_fn(move |request: Request<Body>| {
         let api = api.clone();
         async move {
+            if request
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"))
+            {
+                return Ok::<_, Infallible>(
+                    tonic::Status::unimplemented("service is not mounted on this node").into_http(),
+                );
+            }
             let (parts, body) = request.into_parts();
             let body: ApiRequestBody = body
                 .map_err(|error| -> BoxedError { Box::new(error) })
@@ -1210,6 +1348,7 @@ mod tests {
     {
         let _spawn = gang_testkit::fork_gate::spawner();
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()?;
         runtime.block_on(future)
@@ -1289,6 +1428,7 @@ mod tests {
         used: AtomicU64,
         budget: u64,
         shutdown_count: AtomicU64,
+        missing_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
     }
 
     impl UsageContentStore {
@@ -1298,6 +1438,7 @@ mod tests {
                 used: AtomicU64::new(0),
                 budget,
                 shutdown_count: AtomicU64::new(0),
+                missing_barrier: None,
             }
         }
     }
@@ -1308,6 +1449,14 @@ mod tests {
             digests: &[Digest],
             missing: &mut Vec<Digest>,
         ) -> Result<(), PortError> {
+            if let Some((entered, release)) = &self.missing_barrier {
+                entered.notify_one();
+                release
+                    .acquire()
+                    .await
+                    .map_err(PortError::backend)?
+                    .forget();
+            }
             self.inner.find_missing(digests, missing).await
         }
 
@@ -1809,6 +1958,7 @@ mod tests {
 
     async fn execute_and_verify_action(
         channel: tonic::transport::Channel,
+        cache_channel: tonic::transport::Channel,
         action_digest: Digest,
     ) -> TestResult {
         let mut exec_client = ExecutionClient::new(channel.clone());
@@ -1854,7 +2004,7 @@ mod tests {
                 .as_ref()
                 .ok_or("missing stdout_digest")?,
         )?;
-        let mut bs_client = ByteStreamClient::new(channel.clone());
+        let mut bs_client = ByteStreamClient::new(cache_channel.clone());
         let stdout_bytes = read_via_bytestream(&mut bs_client, stdout_digest).await?;
         let stdout_text = String::from_utf8(stdout_bytes)?;
         assert!(stdout_text.contains("engine-child-ok"), "{stdout_text}");
@@ -1869,7 +2019,7 @@ mod tests {
         let out_bytes = read_via_bytestream(&mut bs_client, out_digest).await?;
         assert_eq!(out_bytes.as_slice(), b"processed:hello-engine");
 
-        let mut ac_client = ActionCacheClient::new(channel);
+        let mut ac_client = ActionCacheClient::new(cache_channel);
         let cached = ac_client
             .get_action_result(GetActionResultRequest {
                 instance_name: String::new(),
@@ -2004,118 +2154,440 @@ mod tests {
 
     #[test]
     fn full_controller_worker_reapi_roundtrip_and_post_drain_learned_history() -> TestResult {
-        run_gated(async {
-            let tmp = TempDir::new()?;
-            let root = tmp.path().canonicalize()?;
-            let (catalog, props) = test_catalog()?;
+        controller_roundtrip(gang_config::ServerRole::Combined)
+    }
 
-            let public_listener = TcpListener::bind("127.0.0.1:0").await?;
-            let public_addr = public_listener.local_addr()?;
-            let worker_listener = TcpListener::bind("127.0.0.1:0").await?;
-            let worker_addr = worker_listener.local_addr()?;
+    #[test]
+    fn scheduler_executes_with_workers_but_rejects_public_cache() -> TestResult {
+        controller_roundtrip(gang_config::ServerRole::Scheduler)
+    }
 
-            let worker_endpoint: Url = format!("grpc://{worker_addr}").parse()?;
-            let mut server_cfg = gang_testkit::STANDARD_GANG_TOML
-                .parse::<gang_config::GangConfig<gang_testkit::OpaquePlugins>>()?
-                .server;
-            server_cfg.transport = gang_config::Transport::Plaintext;
-            server_cfg.worker_timeout = WholeSeconds::from_units(10);
-            server_cfg.http2.max_message_size = NonZeroBytes::mib(8);
+    fn controller_roundtrip(role: gang_config::ServerRole) -> TestResult {
+        let data_plane = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let result = run_gated(run_controller_roundtrip(role, data_plane.handle().clone()));
+        data_plane.shutdown_timeout(Duration::from_secs(1));
+        result
+    }
 
-            let controller_engine = Arc::new(Engine::try_new(EngineConfig::for_controller(
+    async fn run_controller_roundtrip(
+        role: gang_config::ServerRole,
+        data_plane: tokio::runtime::Handle,
+    ) -> TestResult {
+        let tmp = TempDir::new()?;
+        let root = tmp.path().canonicalize()?;
+        let (catalog, props) = test_catalog()?;
+
+        let public_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let public_addr = public_listener.local_addr()?;
+        let worker_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let worker_addr = worker_listener.local_addr()?;
+        let worker_endpoint: Url = format!("grpc://{worker_addr}").parse()?;
+
+        let mut server_cfg = gang_testkit::STANDARD_GANG_TOML
+            .parse::<gang_config::GangConfig<gang_testkit::OpaquePlugins>>()?
+            .server;
+        server_cfg.role = role;
+        server_cfg.transport = gang_config::Transport::Plaintext;
+        server_cfg.worker_timeout = WholeSeconds::from_units(10);
+        server_cfg.http2.max_message_size = NonZeroBytes::mib(8);
+
+        let controller_engine = Arc::new(
+            Engine::try_new(EngineConfig::for_controller(
                 worker_endpoint.clone(),
                 &server_cfg,
-            ))?);
+            ))?
+            .with_data_plane(data_plane),
+        );
+        let content = Arc::new(UsageContentStore::new(64 * 1024 * 1024));
+        let content_observer = Arc::clone(&content);
+        let actions = Arc::new(UsageActionStore::new(16 * 1024 * 1024));
+        let (public_stop_tx, public_stop_rx) = oneshot::channel::<()>();
+        let (worker_stop_tx, worker_stop_rx) = oneshot::channel::<()>();
+        let (ready, ready_rx) = ControllerReady::channel();
+        let controller_task = spawn_roundtrip_controller(
+            Arc::clone(&controller_engine),
+            catalog,
+            test_stores(content, actions),
+            ControllerConnections {
+                public: tcp_listening(public_listener, public_stop_rx),
+                worker: tcp_listening(worker_listener, worker_stop_rx),
+                api: FallbackApi,
+            },
+            ready,
+        )?;
 
-            let content = Arc::new(UsageContentStore::new(64 * 1024 * 1024));
-            let content_observer = Arc::clone(&content);
-            let actions = Arc::new(UsageActionStore::new(16 * 1024 * 1024));
-            let (sink, _observations) = ObservationSink::channel(
-                NonZeroUsize::new(32).ok_or("nonzero")?,
-                NonZeroUsize::MIN,
-            );
+        ready_rx.await?;
+        assert_legacy_route(worker_addr).await?;
+        let byte_limit_during_serve = controller_engine.learned_history_byte_limit()?;
+        assert_fallback_api(public_addr).await?;
 
-            let (public_stop_tx, public_stop_rx) = oneshot::channel::<()>();
-            let (worker_stop_tx, worker_stop_rx) = oneshot::channel::<()>();
-            let (ready, ready_rx) = ControllerReady::channel();
-
-            let ctrl_engine = Arc::clone(&controller_engine);
-            let ctrl_catalog = catalog.clone();
-            let controller_task = tokio::spawn(async move {
-                let spec = EngineControllerSpec {
-                    actions: Arc::new(ActionsConfig::default()),
-                    scaling: Arc::new(ScalingConfig::default()),
-                    clock: Arc::new(SystemClock::new()),
-                    control_acquire_timeout: NonZeroDuration::from_secs(2),
-                    stores: test_stores(content, actions),
-                    fleets: &ctrl_catalog,
-                    max_workers: 4,
-                    client_action_timeout: Duration::from_secs(30),
-                    attempt_budget: Duration::from_mins(2),
-                    observations: &sink,
-                };
-                let connections = ControllerConnections {
-                    public: tcp_listening(public_listener, public_stop_rx),
-                    worker: tcp_listening(worker_listener, worker_stop_rx),
-                    api: FallbackApi,
-                };
-                Engine::run_controller(&ctrl_engine, &spec, connections, ready).await
-            });
-
-            ready_rx.await?;
-            assert_legacy_route(worker_addr).await?;
-            let byte_limit_during_serve = controller_engine.learned_history_byte_limit()?;
-            assert_fallback_api(public_addr).await?;
-
-            let public_channel = Endpoint::from_shared(format!("http://{public_addr}"))?
-                .connect()
-                .await?;
-            assert_capabilities(public_channel.clone()).await?;
-            let action_digest = seed_action_via_bytestream(public_channel.clone()).await?;
-
-            let worker_engine = Engine::try_new(EngineConfig::for_worker(
-                Some(worker_endpoint),
-                &WorkerConfig::default(),
-            ))?;
-            let worker_spec = build_roundtrip_worker_spec(&root, props)?;
-            let (stop_worker_tx, stop_worker_rx) = oneshot::channel::<()>();
-            let worker_task = tokio::spawn(async move {
-                worker_engine
-                    .run_worker(
-                        &worker_spec,
-                        WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
-                        WorkerTls::Plain,
-                        async move {
-                            let _ = stop_worker_rx.await;
-                        },
-                    )
-                    .await
-            });
-
-            execute_and_verify_action(public_channel.clone(), action_digest).await?;
-            drop(public_channel);
-
-            let mut snapshot = SchedulerSnapshot::default();
-            controller_engine.snapshot(&mut snapshot).await?;
-            assert_eq!(snapshot.completed, 1);
-            assert_eq!(snapshot.workers.len(), 1);
-            assert_eq!(snapshot.stores.len(), 2);
-            assert!(snapshot.stores[0].used > 0);
-            assert!(snapshot.stores[1].used > 0);
-
-            handoff_and_verify_retained(
+        let public_channel = Endpoint::from_shared(format!("http://{public_addr}"))?
+            .connect()
+            .await?;
+        assert_capabilities(public_channel.clone()).await?;
+        if role == gang_config::ServerRole::Combined {
+            assert_control_responsive(
                 &controller_engine,
-                byte_limit_during_serve,
-                stop_worker_tx,
-                worker_task,
-                public_stop_tx,
-                worker_stop_tx,
-                controller_task,
+                &content_observer.inner,
+                public_channel.clone(),
             )
             .await?;
-            assert_eq!(content_observer.shutdown_count.load(Ordering::Acquire), 1);
-            Ok(())
+        }
+        let cache_channel = if role == gang_config::ServerRole::Scheduler {
+            assert_cache_unimplemented(public_channel.clone()).await?;
+            Endpoint::from_shared(format!("http://{worker_addr}"))?
+                .connect()
+                .await?
+        } else {
+            public_channel.clone()
+        };
+        let action_digest = seed_action_via_bytestream(cache_channel.clone()).await?;
+
+        let (stop_worker_tx, worker_task) = spawn_roundtrip_worker(worker_endpoint, &root, props)?;
+        execute_and_verify_action(public_channel.clone(), cache_channel.clone(), action_digest)
+            .await?;
+        drop(public_channel);
+        drop(cache_channel);
+
+        let mut snapshot = SchedulerSnapshot::default();
+        controller_engine.snapshot(&mut snapshot).await?;
+        assert_eq!(snapshot.completed, 1);
+        assert_eq!(snapshot.workers.len(), 1);
+        assert_eq!(snapshot.stores.len(), 2);
+        assert!(snapshot.stores[0].used > 0);
+        assert!(snapshot.stores[1].used > 0);
+
+        handoff_and_verify_retained(
+            &controller_engine,
+            byte_limit_during_serve,
+            stop_worker_tx,
+            worker_task,
+            public_stop_tx,
+            worker_stop_tx,
+            controller_task,
+        )
+        .await?;
+        assert_eq!(content_observer.shutdown_count.load(Ordering::Acquire), 1);
+        Ok(())
+    }
+
+    type TaskHandle = JoinHandle<Result<(), PortError>>;
+
+    fn spawn_roundtrip_controller(
+        controller_engine: Arc<Engine>,
+        catalog: FleetCatalog,
+        stores: ControllerStores<
+            UsageContentStore,
+            UsageActionStore,
+            gang_testkit::MemoryUploadSessionStore,
+        >,
+        connections: ControllerConnections<AllowAllGate, AllowAllGate, FallbackApi>,
+        ready: ControllerReady,
+    ) -> TestResult<TaskHandle> {
+        let (sink, observations) =
+            ObservationSink::channel(NonZeroUsize::new(32).ok_or("nonzero")?, NonZeroUsize::MIN);
+        Ok(tokio::spawn(async move {
+            let spec = EngineControllerSpec {
+                actions: Arc::new(ActionsConfig::default()),
+                scaling: Arc::new(ScalingConfig::default()),
+                clock: Arc::new(SystemClock::new()),
+                control_acquire_timeout: NonZeroDuration::from_secs(2),
+                stores,
+                fleets: &catalog,
+                max_workers: 4,
+                client_action_timeout: Duration::from_secs(30),
+                attempt_budget: Duration::from_mins(2),
+                observations: &sink,
+            };
+            let result =
+                Engine::run_controller(&controller_engine, &spec, connections, ready).await;
+            drop(observations);
+            result
+        }))
+    }
+
+    fn spawn_roundtrip_worker(
+        worker_endpoint: Url,
+        root: &Path,
+        props: FleetProperties,
+    ) -> TestResult<(oneshot::Sender<()>, TaskHandle)> {
+        let worker_engine = Engine::try_new(EngineConfig::for_worker(
+            Some(worker_endpoint),
+            &WorkerConfig::default(),
+        ))?;
+        let worker_spec = build_roundtrip_worker_spec(root, props)?;
+        let (stop_worker_tx, stop_worker_rx) = oneshot::channel::<()>();
+        let worker_task = tokio::spawn(async move {
+            worker_engine
+                .run_worker(
+                    &worker_spec,
+                    WorkerStores::<MemoryContentStore, MemoryActionStore>::ViaController,
+                    WorkerTls::Plain,
+                    async move {
+                        let _ = stop_worker_rx.await;
+                    },
+                )
+                .await
+        });
+        Ok((stop_worker_tx, worker_task))
+    }
+
+    async fn assert_control_responsive(
+        engine: &Arc<Engine>,
+        store: &MemoryContentStore,
+        channel: tonic::transport::Channel,
+    ) -> TestResult {
+        use gang_reapi::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
+        let (entered, entry) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let released = parking_lot::Mutex::new(released);
+        store.fail_find_missing_with(move || {
+            entered.send(()).expect("data-plane request observed");
+            released
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release blocked store");
+            PortError::unavailable("injected data-plane stall")
+        });
+        let request = tokio::spawn(async move {
+            ContentAddressableStorageClient::new(channel)
+                .find_missing_blobs(FindMissingBlobsRequest {
+                    blob_digests: vec![to_proto(&Digest::from_bytes(b"probe")).expect("digest")],
+                    ..Default::default()
+                })
+                .await
+        });
+        entry.recv_timeout(Duration::from_secs(5))?;
+        let (observed, observation) = std::sync::mpsc::sync_channel(1);
+        let engine = Arc::clone(engine);
+        let snapshot = tokio::spawn(async move {
+            let result = engine.snapshot(&mut SchedulerSnapshot::default()).await;
+            let _ = observed.send(result);
+        });
+        let responsive = observation.recv_timeout(Duration::from_millis(250));
+        release.send(())?;
+        snapshot.await?;
+        assert_eq!(
+            request.await?.expect_err("injected stall").code(),
+            tonic::Code::Unavailable
+        );
+        store.clear_faults();
+        responsive??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_rpc_limit_rejects_metadata_fanout_and_recovers_permits() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use gang_reapi::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            let mut content = UsageContentStore::new(1024);
+            content.missing_barrier = Some((Arc::clone(&entered), Arc::clone(&release)));
+            let content = Arc::new(content);
+            let stores = ControllerStores {
+                content: Arc::clone(&content),
+                actions: Arc::new(MemoryActionStore::new()),
+                uploads: Arc::new(gang_testkit::MemoryUploadSessionStore::default()),
+            };
+            let (stop, stopped) = oneshot::channel();
+            let (ready, readiness) = ControllerReady::channel();
+            let serving = tokio::spawn(serve_cache(
+                EngineConfig {
+                    max_concurrent_cache_rpcs: NonZeroUsize::MIN,
+                    ..EngineConfig::default()
+                },
+                stores,
+                tcp_listening(listener, stopped),
+                FallbackApi,
+                ready,
+            ));
+            readiness.await?;
+            let channel = Endpoint::from_shared(format!("http://{address}"))?
+                .connect()
+                .await?;
+            let request = FindMissingBlobsRequest {
+                blob_digests: vec![to_proto(&Digest::from_bytes(b"absent"))?],
+                ..Default::default()
+            };
+            let mut first = ContentAddressableStorageClient::new(channel.clone());
+            let first_request = request.clone();
+            let running =
+                tokio::spawn(async move { first.find_missing_blobs(first_request).await });
+            entered.notified().await;
+            let mut next = ContentAddressableStorageClient::new(channel.clone());
+            assert_eq!(
+                next.find_missing_blobs(request.clone())
+                    .await
+                    .expect_err("saturated RPC budget")
+                    .code(),
+                tonic::Code::ResourceExhausted
+            );
+            release.add_permits(1);
+            assert_eq!(running.await??.into_inner().missing_blob_digests.len(), 1);
+            release.add_permits(1);
+            assert_eq!(
+                next.find_missing_blobs(request)
+                    .await?
+                    .into_inner()
+                    .missing_blob_digests
+                    .len(),
+                1
+            );
+            let _ = stop.send(());
+            serving.await??;
+            assert_eq!(content.shutdown_count.load(Ordering::Acquire), 1);
+            Ok::<(), Box<dyn std::error::Error>>(())
         })
+        .await?
+    }
+
+    async fn assert_cache_unimplemented(channel: tonic::transport::Channel) -> TestResult {
+        use gang_reapi::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
+        use gang_reapi::google::bytestream::ReadRequest;
+        assert_eq!(
+            ContentAddressableStorageClient::new(channel.clone())
+                .find_missing_blobs(FindMissingBlobsRequest::default())
+                .await
+                .expect_err("scheduler CAS")
+                .code(),
+            tonic::Code::Unimplemented
+        );
+        assert_eq!(
+            ActionCacheClient::new(channel.clone())
+                .get_action_result(GetActionResultRequest::default())
+                .await
+                .expect_err("scheduler AC")
+                .code(),
+            tonic::Code::Unimplemented
+        );
+        assert_eq!(
+            ByteStreamClient::new(channel)
+                .read(ReadRequest::default())
+                .await
+                .expect_err("scheduler ByteStream")
+                .code(),
+            tonic::Code::Unimplemented
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stateless_cache_serves_all_cache_protocols_and_no_execution() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let stores = ControllerStores {
+                content: Arc::new(MemoryContentStore::new()),
+                actions: Arc::new(MemoryActionStore::new()),
+                uploads: Arc::new(gang_testkit::MemoryUploadSessionStore::default()),
+            };
+            let (stop, stopped) = oneshot::channel();
+            let (ready, readiness) = ControllerReady::channel();
+            let serving = tokio::spawn(serve_cache(
+                EngineConfig::default(),
+                stores,
+                tcp_listening(listener, stopped),
+                FallbackApi,
+                ready,
+            ));
+            readiness.await?;
+            let channel = Endpoint::from_shared(format!("http://{address}"))?
+                .connect()
+                .await?;
+            let capabilities = CapabilitiesClient::new(channel.clone())
+                .get_capabilities(GetCapabilitiesRequest::default())
+                .await?
+                .into_inner();
+            assert!(capabilities.cache_capabilities.is_some());
+            assert!(capabilities.execution_capabilities.is_none());
+            let action = seed_action_via_bytestream(channel.clone()).await?;
+            assert_cache_batch_and_ac_roundtrip(channel.clone(), action).await?;
+            let error = ExecutionClient::new(channel.clone())
+                .execute(ExecuteRequest::default())
+                .await
+                .expect_err("cache proxy execution");
+            assert_eq!(error.code(), tonic::Code::Unimplemented);
+            drop(channel);
+            let _ = stop.send(());
+            serving.await??;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?
+    }
+
+    async fn assert_cache_batch_and_ac_roundtrip(
+        channel: tonic::transport::Channel,
+        action: Digest,
+    ) -> TestResult {
+        use gang_reapi::build::bazel::remote::execution::v2::{
+            BatchReadBlobsRequest, BatchUpdateBlobsRequest, UpdateActionResultRequest,
+            batch_update_blobs_request,
+        };
+        let bytes = Bytes::from_static(b"cache batch roundtrip");
+        let digest = to_proto(&Digest::from_bytes(&bytes))?;
+        let mut cas = ContentAddressableStorageClient::new(channel.clone());
+        let written = cas
+            .batch_update_blobs(BatchUpdateBlobsRequest {
+                requests: vec![batch_update_blobs_request::Request {
+                    digest: Some(digest.clone()),
+                    data: bytes.clone(),
+                    compressor: 0,
+                }],
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(
+            written.responses[0]
+                .status
+                .as_ref()
+                .ok_or("write status")?
+                .code,
+            0
+        );
+        let read = cas
+            .batch_read_blobs(BatchReadBlobsRequest {
+                digests: vec![digest],
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(read.responses[0].data, bytes);
+        assert_eq!(
+            read_via_bytestream(
+                &mut ByteStreamClient::new(channel.clone()),
+                Digest::from_bytes(&bytes)
+            )
+            .await?,
+            bytes
+        );
+        let mut ac = ActionCacheClient::new(channel);
+        ac.update_action_result(UpdateActionResultRequest {
+            action_digest: Some(to_proto(&action)?),
+            action_result: Some(ActionResult {
+                exit_code: 17,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?;
+        assert_eq!(
+            ac.get_action_result(GetActionResultRequest {
+                action_digest: Some(to_proto(&action)?),
+                ..Default::default()
+            })
+            .await?
+            .into_inner()
+            .exit_code,
+            17
+        );
+        Ok(())
     }
 
     async fn upload_via_bytestream(

@@ -35,3 +35,34 @@ pub(crate) fn anonymous_authentication()
         workers: WorkerAuthenticationConfig::None(NoneConfig::default()),
     }
 }
+
+/// Builds the controller's database with explicit ownership of shared backend transports.
+pub(crate) fn server_database(
+    config: DatabaseConfig,
+    context: &gang_spi::PluginContext<'_>,
+    control: tokio::runtime::Handle,
+) -> Result<Database, gang_spi::BuildError> {
+    match config {
+        DatabaseConfig::Dynamodb(config) => {
+            gang_dynamodb::DynamoDb::build_on(config, context, control)
+                .map(Database::Dynamodb)
+                .map_err(|source| gang_spi::BuildError::new("database", source))
+        }
+        config => Database::build(config, context),
+    }
+}
+
+/// Builds shared cache stores with separate public and worker transport pools.
+pub(crate) fn server_cache(
+    config: CacheConfig,
+    context: &gang_spi::PluginContext<'_>,
+    control: tokio::runtime::Handle,
+    data: tokio::runtime::Handle,
+) -> Result<Cache, gang_spi::BuildError> {
+    match config {
+        CacheConfig::S3(config) => Ok(Cache::S3(gang_aws::S3Cache::on_runtimes(
+            config, control, data,
+        ))),
+        config @ CacheConfig::Filesystem(_) => Cache::build(config, context),
+    }
+}

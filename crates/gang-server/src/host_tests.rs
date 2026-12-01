@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use gang_clock::{Clock, TestClock};
 use gang_spi::{
-    AuthenticationHost, AuthorityRequest, PortError, Rejection, StateRepositoryPort, Subject,
+    AuthenticationHost, AuthenticationVerifier, AuthorityRequest, PortError, Rejection,
+    StateRepositoryPort, Subject,
 };
 use gang_testkit::{FakeRepository, TestSigner};
 use gang_types::{Identity, NonZeroDuration, Principal, Proof, ProviderName, Url};

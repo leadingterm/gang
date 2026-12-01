@@ -6,8 +6,8 @@ use std::sync::Arc;
 use gang_clock::{Clock, Timestamp};
 use gang_mtls::{ClientCertificateRequest, MtlsError};
 use gang_spi::{
-    AuthenticationHost, AuthorityRequest, CertStatus, IssuedCertRecord, IssuedCertificate,
-    PortError, ProofVerifierPort, Rejection, StateRepositoryPort, Subject,
+    AuthenticationHost, AuthenticationVerifier, AuthorityRequest, CertStatus, IssuedCertRecord,
+    IssuedCertificate, PortError, ProofVerifierPort, Rejection, StateRepositoryPort, Subject,
 };
 use gang_types::{Identity, Principal, Proof, ProviderName, Url};
 use tracing::warn;
@@ -71,13 +71,8 @@ impl<K: Stack> Host<K> {
     }
 }
 
-impl<K: Stack> AuthenticationHost for Host<K> {
-    type Repository = K::Repository;
+impl<K: Stack> gang_spi::AuthenticationVerifier for Host<K> {
     type Signer = K::Signer;
-
-    fn repository(&self) -> &Self::Repository {
-        &self.repository
-    }
 
     fn signer(&self) -> &Self::Signer {
         &self.signer
@@ -89,6 +84,21 @@ impl<K: Stack> AuthenticationHost for Host<K> {
 
     fn endpoint(&self) -> &Url {
         self.endpoint.url()
+    }
+
+    async fn certificate(
+        &self,
+        serial: &gang_types::CertSerial,
+    ) -> Result<Option<gang_spi::IssuedCertRecord>, PortError> {
+        self.repository.certificate(serial).await
+    }
+}
+
+impl<K: Stack> AuthenticationHost for Host<K> {
+    type Repository = K::Repository;
+
+    fn repository(&self) -> &Self::Repository {
+        &self.repository
     }
 
     async fn verify(&self, provider: &ProviderName, proof: &Proof) -> Result<Principal, PortError> {

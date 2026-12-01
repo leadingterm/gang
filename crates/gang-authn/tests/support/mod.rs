@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use gang_clock::{Clock, TestClock, Timestamp};
 use gang_spi::{
-    AuthenticationHost, AuthorityRequest, CertStatus, Evidence, IssuedCertRecord,
-    IssuedCertificate, Peer, PortError, Rejection, StateRepositoryPort, Subject,
+    AuthenticationHost, AuthenticationVerifier, AuthorityRequest, CertStatus, Evidence,
+    IssuedCertRecord, IssuedCertificate, Peer, PortError, Rejection, StateRepositoryPort, Subject,
 };
 use gang_testkit::{FakeRepository, TestSigner};
 use gang_types::{CertSerial, CertificatePem, Identity, Principal, Proof, ProviderName, Url};
@@ -124,13 +124,8 @@ impl TestHost {
     }
 }
 
-impl AuthenticationHost for TestHost {
-    type Repository = FakeRepository;
+impl gang_spi::AuthenticationVerifier for TestHost {
     type Signer = TestSigner;
-
-    fn repository(&self) -> &FakeRepository {
-        &self.repository
-    }
 
     fn signer(&self) -> &TestSigner {
         &self.signer
@@ -142,6 +137,21 @@ impl AuthenticationHost for TestHost {
 
     fn endpoint(&self) -> &Url {
         &self.endpoint
+    }
+
+    async fn certificate(
+        &self,
+        serial: &gang_types::CertSerial,
+    ) -> Result<Option<gang_spi::IssuedCertRecord>, PortError> {
+        self.repository.certificate(serial).await
+    }
+}
+
+impl AuthenticationHost for TestHost {
+    type Repository = FakeRepository;
+
+    fn repository(&self) -> &FakeRepository {
+        &self.repository
     }
 
     async fn verify(&self, provider: &ProviderName, proof: &Proof) -> Result<Principal, PortError> {

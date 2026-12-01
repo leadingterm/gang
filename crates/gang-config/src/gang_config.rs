@@ -21,7 +21,7 @@ use crate::identity_config::IdentityConfig;
 use crate::plugin_set::PluginSet;
 use crate::role_config::RoleConfig;
 use crate::scaling::ScalingConfig;
-use crate::server_config::{EndpointTrust, ServerConfig, Transport};
+use crate::server_config::{EndpointTrust, ServerConfig, ServerRole, Transport};
 use crate::worker_config::WorkerConfig;
 
 /// The most samples retained in the dashboard history window.
@@ -101,8 +101,9 @@ pub struct GangConfig<P: PluginSet, F = Fleets<P>> {
     pub cache: P::Cache,
     /// The signer plugin: the certificate signing key.
     pub signer: P::Signer,
-    /// The database plugin.
-    pub database: P::Database,
+    /// The database plugin, required for controller roles and optional for `cache_proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<P::Database>,
     /// The sandbox plugins.
     pub sandbox: P::Sandbox,
     /// The limits plugin, when one is configured.
@@ -159,38 +160,37 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
             sandbox,
             limits,
         } = self;
-        Self::check_listener_collisions(listen, worker_listen, health_listen)?;
-        Self::check_leadership(&server)?;
+        let controller = server.role != ServerRole::CacheProxy;
+        Self::check_listener_collisions(
+            listen,
+            controller.then_some(worker_listen),
+            health_listen,
+        )?;
+        if controller {
+            Self::check_leadership(&server)?;
+        }
         Self::check_cpu(&actions.cpu)?;
         let fleets = Fleets::resolve(fleets, &provisioner, &sandbox, actions.memory.reserve.get())?;
-        Self::check_fleet_settings(&fleets, default_isa)?;
-        if let Some(policy) = &execution.egress {
-            policy.validate().map_err(ConfigError::InvalidEgress)?;
+        if server.role != ServerRole::CacheProxy {
+            if database.is_none() {
+                return Err(ConfigError::DatabaseRequired);
+            }
+            Self::check_fleet_settings(&fleets, default_isa)?;
         }
-        if execution.egress.is_none()
-            && fleets.policies().iter().any(|fleet| {
-                fleet
-                    .actions
-                    .grants
-                    .contains(&gang_types::Capability::Network)
-            })
-        {
-            return Err(ConfigError::MissingEgress);
+        Self::check_execution(&fleets, &execution)?;
+        if controller {
+            Self::check_actions(&fleets, &actions)?;
         }
-        Self::check_actions(&fleets, &actions)?;
-        if scaling.scale_in_dwell.get() < scaling.load_half_life.get() {
-            return Err(ConfigError::ScaleInDwellTooShort {
-                scale_in_dwell: scaling.scale_in_dwell.get(),
-                load_half_life: scaling.load_half_life.get(),
-            });
-        }
-        if worker.connect_timeout.get() / 2 >= server.worker_timeout.get() {
+        Self::check_scale_in(&scaling)?;
+        if controller && worker.connect_timeout.get() / 2 >= server.worker_timeout.get() {
             return Err(ConfigError::WorkerConnectTimeoutTooLong {
                 connect_timeout: worker.connect_timeout.get(),
                 worker_timeout: server.worker_timeout.get(),
             });
         }
-        Self::check_stop_timeout(&worker, &actions, &server)?;
+        if controller {
+            Self::check_stop_timeout(&worker, &actions, &server)?;
+        }
         if let Some(name) = identity.providers.keys().find(|name| name.is_anonymous()) {
             return Err(ConfigError::ReservedProviderName(name.clone()));
         }
@@ -198,11 +198,13 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
             return Err(ConfigError::EndpointRequired { listen });
         }
         Self::check_transport(&server, endpoint.as_ref(), &authentication)?;
-        Self::check_worker_endpoint(&server, worker_listen, worker_endpoint.as_ref())?;
-        Self::check_authentication_providers(&identity.providers, &authentication.clients)?;
-        Self::check_authentication_providers(&identity.providers, &authentication.workers)?;
-        Self::check_roles(&server.roles, &identity.providers)?;
-        Self::check_dashboard(&dashboard, &identity.providers)?;
+        if controller {
+            Self::check_worker_endpoint(&server, worker_listen, worker_endpoint.as_ref())?;
+            Self::check_authentication_providers(&identity.providers, &authentication.clients)?;
+            Self::check_authentication_providers(&identity.providers, &authentication.workers)?;
+            Self::check_roles(&server.roles, &identity.providers)?;
+            Self::check_dashboard(&dashboard, &identity.providers)?;
+        }
         Ok(GangConfig {
             poll_interval,
             client_action_timeout,
@@ -229,6 +231,33 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
             sandbox,
             limits,
         })
+    }
+
+    fn check_scale_in(scaling: &ScalingConfig) -> Result<(), ConfigError> {
+        if scaling.scale_in_dwell.get() < scaling.load_half_life.get() {
+            return Err(ConfigError::ScaleInDwellTooShort {
+                scale_in_dwell: scaling.scale_in_dwell.get(),
+                load_half_life: scaling.load_half_life.get(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_execution(fleets: &Fleets<P>, execution: &ExecutionConfig) -> Result<(), ConfigError> {
+        if let Some(policy) = &execution.egress {
+            policy.validate().map_err(ConfigError::InvalidEgress)?;
+        }
+        if execution.egress.is_none()
+            && fleets.policies().iter().any(|fleet| {
+                fleet
+                    .actions
+                    .grants
+                    .contains(&gang_types::Capability::Network)
+            })
+        {
+            return Err(ConfigError::MissingEgress);
+        }
+        Ok(())
     }
 
     fn check_stop_timeout(
@@ -324,12 +353,12 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
     /// Rejects non-ephemeral listeners whose bind addresses overlap.
     fn check_listener_collisions(
         listen: SocketAddr,
-        worker_listen: SocketAddr,
+        worker_listen: Option<SocketAddr>,
         health_listen: Option<SocketAddr>,
     ) -> Result<(), ConfigError> {
         let listeners = [
             ("listen", Some(listen)),
-            ("worker_listen", Some(worker_listen)),
+            ("worker_listen", worker_listen),
             ("health_listen", health_listen),
         ];
         for (index, (first, address)) in listeners.iter().enumerate() {
@@ -561,7 +590,8 @@ impl<P: PluginSet, F> GangConfig<P, F> {
                 {
                     return Err(ConfigError::EndpointNotHttps(endpoint.clone()));
                 }
-                if server.endpoint_trust == EndpointTrust::System
+                if server.role != ServerRole::CacheProxy
+                    && server.endpoint_trust == EndpointTrust::System
                     && server.ca_pin.is_some()
                     && authentication.workers.enrollment_provider().is_none()
                 {
@@ -569,7 +599,10 @@ impl<P: PluginSet, F> GangConfig<P, F> {
                 }
             }
             Transport::Plaintext => {
-                if authentication.clients.requires_tls() || authentication.workers.requires_tls() {
+                if authentication.clients.requires_tls()
+                    || (server.role != ServerRole::CacheProxy
+                        && authentication.workers.requires_tls())
+                {
                     return Err(ConfigError::AuthenticationRequiresTls);
                 }
                 if let Some(endpoint) = endpoint {

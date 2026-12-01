@@ -1248,7 +1248,7 @@ fn parses_a_complete_file_into_typed_values() -> Result<(), Box<dyn Error>> {
     );
     assert!(config.worker_endpoint.is_none());
     assert!(
-        matches!(&config.database, DatabaseConfig::Sqlite(section) if section.path.ends_with("gang.db"))
+        matches!(&config.database, Some(DatabaseConfig::Sqlite(section)) if section.path.ends_with("gang.db"))
     );
     let noop = config.sandbox.noop.ok_or("noop sandbox")?;
     assert_eq!(noop.kill_grace, Duration::from_secs(2));
@@ -5102,4 +5102,37 @@ assign_inline_max = "4MiB"
         invalid_input_trees.parse(),
         Err(ConfigError::Gang(_))
     ));
+}
+
+#[test]
+fn cache_proxy_does_not_require_a_database() -> Result<(), Box<dyn Error>> {
+    let text = Sections {
+        identity: "",
+        fleet: "fleets = []\n",
+        server: "[server]\ntransport = 'plaintext'\nrole = 'cache_proxy'\n",
+        database: "",
+        ..Sections::VALID
+    }
+    .text();
+    let config = text.parse::<GangConfig<Plugins>>()?;
+    assert!(config.database.is_none());
+    Ok(())
+}
+
+#[test]
+fn controller_roles_require_a_database() {
+    for server in [
+        "[server]\ntrust_domain = 'gang.internal'\n",
+        "[server]\ntrust_domain = 'gang.internal'\nrole = 'scheduler'\n",
+    ] {
+        assert!(matches!(
+            Sections {
+                server,
+                database: "",
+                ..Sections::VALID
+            }
+            .parse(),
+            Err(ConfigError::DatabaseRequired)
+        ));
+    }
 }

@@ -46,6 +46,10 @@ impl fmt::Display for ExpectedSchemes<'_> {
 /// Why the server could not be prepared or stopped while running.
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
+    /// The stateless cache listener could not prepare, serve, or drain.
+    #[error("cache proxy failed")]
+    CacheProxy(#[source] PortError),
+
     /// Another controller acquired the lease while this controller was leading.
     #[error("another controller took the leader lease; this controller handed off")]
     LeadershipLost,

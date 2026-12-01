@@ -10,8 +10,8 @@ use std::time::Duration;
 use gang_authn::{Mtls, MtlsConfig};
 use gang_clock::Timestamp;
 use gang_spi::{
-    Authenticated, AuthenticationHost, AuthenticationPort, Capabilities, CertStatus,
-    CertificateIssue, CertificateTarget, ClientCertificates, CredentialLifecyclePort,
+    Authenticated, AuthenticationHost, AuthenticationPort, AuthenticationVerifier, Capabilities,
+    CertStatus, CertificateIssue, CertificateTarget, ClientCertificates, CredentialLifecyclePort,
     IssuedCertRecord, IssuedCertificate, Peer, Plugin, PluginContext, PortError, Rejection, Scheme,
     StateRepositoryPort, Subject, TokenIssue,
 };

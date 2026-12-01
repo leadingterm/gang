@@ -8,7 +8,7 @@ use std::time::Duration;
 use gang_authn::{Token, TokenConfig};
 use gang_clock::Timestamp;
 use gang_spi::{
-    Authenticated, AuthenticationHost, AuthenticationPort, Capabilities, CertificateIssue,
+    Authenticated, AuthenticationPort, AuthenticationVerifier, Capabilities, CertificateIssue,
     CertificateTarget, ClientCertificates, CredentialLifecyclePort, IssuedToken, Peer, Plugin,
     PluginContext, PortError, Rejection, Scheme, Subject, TokenIssue,
 };

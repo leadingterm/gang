@@ -183,10 +183,20 @@ async fn open_listeners<D: Deployment>(
     core: &Core<D>,
     revoked: &RevocationSet,
     backoff: NonZeroDuration,
+    data_plane: Option<tokio::runtime::Handle>,
 ) -> Result<OpenListeners<D>, ServerError> {
     let Listeners { public, worker } = listeners;
-    let public = open_listener::<D>(public, EndpointRole::Public, core, revoked, backoff).await?;
-    let worker = open_listener::<D>(worker, EndpointRole::Worker, core, revoked, backoff).await?;
+    let public = open_listener::<D>(
+        public,
+        EndpointRole::Public,
+        core,
+        revoked,
+        backoff,
+        data_plane,
+    )
+    .await?;
+    let worker =
+        open_listener::<D>(worker, EndpointRole::Worker, core, revoked, backoff, None).await?;
     Ok(OpenListeners { public, worker })
 }
 
@@ -970,6 +980,7 @@ async fn drive_original<D: Deployment>(
 /// The composed server: the controller's scheduler and provisioner, the control loop, the gates that
 /// admit requests on each listener, and the Gang API they hand requests to.
 pub struct Server<D: Deployment> {
+    data_plane: Option<tokio::runtime::Handle>,
     core: Arc<Core<D>>,
     provisioner: D::Provisioner,
     fleets: Fleets<D::Plugins>,
@@ -1075,6 +1086,7 @@ impl<D: Deployment> Server<D> {
             &builds,
         );
         Ok(Self {
+            data_plane: None,
             provisioner: parts.provisioner,
             fleets: parts.fleets,
             cache: parts.cache,
@@ -1105,6 +1117,13 @@ impl<D: Deployment> Server<D> {
             observation_sink,
             observations,
         })
+    }
+
+    /// Selects the runtime owning public TLS accept loops and handshakes.
+    #[must_use]
+    pub fn with_data_plane(mut self, runtime: tokio::runtime::Handle) -> Self {
+        self.data_plane = Some(runtime);
+        self
     }
 
     /// Adds an optional plaintext listener for load-balancer health checks.
@@ -1247,6 +1266,7 @@ impl<D: Deployment> Server<D> {
             core,
             &self.revoked_certificates,
             self.accept_error_backoff,
+            self.data_plane,
         )
         .await?;
         let leadership = controller_leadership(core, &self.controller, self.leadership.clone());
@@ -1523,6 +1543,7 @@ async fn open_listener<D: Deployment>(
     core: &Core<D>,
     revoked_certificates: &RevocationSet,
     accept_error_backoff: NonZeroDuration,
+    runtime: Option<tokio::runtime::Handle>,
 ) -> Result<Accepting<D::Listener, Arc<D::Signer>, D::Clock>, ServerError> {
     let config = &core.host.proxy_protocol;
     let Security::Tls(tls) = &core.host.security else {
@@ -1545,7 +1566,7 @@ async fn open_listener<D: Deployment>(
             Alpn::H2,
         ),
     };
-    let policy = policy(
+    let mut policy = policy(
         tls,
         name,
         certificates,
@@ -1554,6 +1575,7 @@ async fn open_listener<D: Deployment>(
         accept_error_backoff,
         config.clone(),
     );
+    policy.runtime = runtime;
     Accepting::secured(
         listener,
         Arc::clone(&tls.authority),
@@ -1575,6 +1597,7 @@ fn policy<K: Stack>(
     proxy_protocol: Option<Arc<gang_config::ProxyProtocolConfig>>,
 ) -> TlsPolicy {
     TlsPolicy {
+        runtime: None,
         names: vec![name.clone()],
         client_auth: client_auth(certificates),
         revoked_certificates: revoked_certificates.clone(),

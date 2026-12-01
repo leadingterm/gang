@@ -82,24 +82,32 @@ pub enum Scheme {
     None,
 }
 
-/// The collaborators the server lends to a plugin for the duration of one call.
-pub trait AuthenticationHost: Send + Sync {
-    /// The ledger of certificates and principals.
-    type Repository: StateRepositoryPort;
-    /// The signer that holds the authority's key.
+/// Collaborators needed to verify a request, without credential issuance or database ownership.
+pub trait AuthenticationVerifier: Send + Sync {
+    /// Signing authority whose public key verifies client tokens.
     type Signer: CertificateSignerPort;
-
-    /// The ledger.
-    fn repository(&self) -> &Self::Repository;
-
     /// The authority's signer.
     fn signer(&self) -> &Self::Signer;
-
-    /// The current wall-clock time.
+    /// Current wall-clock time.
     fn now(&self) -> Timestamp;
-
-    /// The public URL clients reach the server on; tokens name its origin as their issuer.
+    /// Token issuer endpoint.
     fn endpoint(&self) -> &Url;
+    /// Looks up a worker certificate. Stateless token verifiers do not support this operation.
+    ///
+    /// # Errors
+    /// Returns the ledger failure, or unsupported when no ledger is available.
+    fn certificate(
+        &self,
+        serial: &CertSerial,
+    ) -> impl Future<Output = Result<Option<IssuedCertRecord>, PortError>> + Send;
+}
+
+/// The collaborators needed to issue credentials and maintain their durable lifecycle.
+pub trait AuthenticationHost: AuthenticationVerifier {
+    /// The ledger of certificates and principals.
+    type Repository: StateRepositoryPort;
+    /// The ledger.
+    fn repository(&self) -> &Self::Repository;
 
     /// Verifies `proof` with the identity provider named `provider` and returns who it identifies.
     ///
@@ -214,7 +222,7 @@ pub trait AuthenticationPort: Send + Sync {
     ///
     /// [`PortError::Rejected`] when a credential is present but not valid;
     /// [`PortError::Unavailable`] when a dependency cannot be reached.
-    async fn authenticate<H: AuthenticationHost>(
+    async fn authenticate<H: AuthenticationVerifier>(
         &self,
         host: &H,
         evidence: &Evidence<'_>,

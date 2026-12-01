@@ -94,7 +94,7 @@ impl CapabilitiesService {
                 fast_cdc_2020_params: None,
                 rep_max_cdc_params: None,
             }),
-            execution_capabilities: Some(ExecutionCapabilities {
+            execution_capabilities: self.config.exec_enabled.then_some(ExecutionCapabilities {
                 digest_function: sha256,
                 exec_enabled: self.config.exec_enabled,
                 execution_priority_capabilities: Some(PriorityCapabilities {
@@ -237,11 +237,6 @@ mod tests {
             .await
             .expect("get_capabilities")
             .into_inner();
-        assert!(
-            !caps
-                .execution_capabilities
-                .expect("execution caps")
-                .exec_enabled
-        );
+        assert!(caps.execution_capabilities.is_none());
     }
 }

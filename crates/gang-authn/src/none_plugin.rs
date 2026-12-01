@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gang_spi::{
-    Authenticated, AuthenticationHost, AuthenticationPort, Capabilities, ClientCertificates,
+    Authenticated, AuthenticationPort, AuthenticationVerifier, Capabilities, ClientCertificates,
     CredentialLifecyclePort, Evidence, Plugin, PluginContext, PortError, Scheme,
 };
 use gang_types::{AuthenticationSettings, Identity, Principal, ProviderName};
@@ -60,7 +60,7 @@ impl AuthenticationPort for Anonymous {
         ClientCertificates::Never
     }
 
-    async fn authenticate<H: AuthenticationHost>(
+    async fn authenticate<H: AuthenticationVerifier>(
         &self,
         _host: &H,
         _evidence: &Evidence<'_>,

@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use gang_spi::{
-    AuthenticationHost, AuthenticationPort, CertificateTarget, CredentialLifecyclePort,
-    IssuedCertRecord, PortError, StateRepositoryPort, Subject,
+    AuthenticationHost, AuthenticationPort, AuthenticationVerifier, CertificateTarget,
+    CredentialLifecyclePort, IssuedCertRecord, PortError, StateRepositoryPort, Subject,
 };
 use gang_tls::RevocationSet;
 use gang_types::{CertSerial, Identity};

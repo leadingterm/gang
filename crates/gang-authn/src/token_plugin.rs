@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_spi::{
-    Authenticated, AuthenticationHost, AuthenticationPort, Capabilities, CertificateSignerPort,
-    ClientCertificates, CredentialLifecyclePort, Evidence, IssuedToken, Plugin, PluginContext,
-    PortError, Scheme, Subject, TokenIssue,
+    Authenticated, AuthenticationHost, AuthenticationPort, AuthenticationVerifier, Capabilities,
+    CertificateSignerPort, ClientCertificates, CredentialLifecyclePort, Evidence, IssuedToken,
+    Plugin, PluginContext, PortError, Scheme, Subject, TokenIssue,
 };
 use gang_types::{AuthenticationSettings, Identity, ProviderName, TokenTtl, parse_bearer};
 use http::header::AUTHORIZATION;
@@ -145,7 +145,7 @@ impl Token {
     }
 
     /// The authority's public key, read from the signer on first use.
-    async fn key<H: AuthenticationHost>(&self, host: &H) -> Result<&TokenKey, PortError> {
+    async fn key<H: AuthenticationVerifier>(&self, host: &H) -> Result<&TokenKey, PortError> {
         self.key.get_or_try_init(|| fetch_key(host)).await
     }
 
@@ -192,7 +192,7 @@ impl Token {
     }
 }
 
-async fn fetch_key<H: AuthenticationHost>(host: &H) -> Result<TokenKey, PortError> {
+async fn fetch_key<H: AuthenticationVerifier>(host: &H) -> Result<TokenKey, PortError> {
     let der = host.signer().public_key().await?;
     Ok(TokenKey::from_spki(&der)?)
 }
@@ -227,7 +227,7 @@ impl AuthenticationPort for Token {
         ClientCertificates::Never
     }
 
-    async fn authenticate<H: AuthenticationHost>(
+    async fn authenticate<H: AuthenticationVerifier>(
         &self,
         host: &H,
         evidence: &Evidence<'_>,

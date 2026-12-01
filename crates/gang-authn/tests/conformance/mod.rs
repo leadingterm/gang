@@ -7,7 +7,7 @@ use std::time::Duration;
 use gang_authn::{Anonymous, Mtls, MtlsConfig, NoneConfig, Token, TokenConfig};
 use gang_clock::Timestamp;
 use gang_spi::{
-    AuthenticationHost, AuthenticationPort, CertificateIssue, CertificateTarget,
+    AuthenticationPort, AuthenticationVerifier, CertificateIssue, CertificateTarget,
     CredentialLifecyclePort, Plugin, PluginContext, PortError, TokenIssue,
 };
 use gang_types::{CertificateRequestPem, Proof, ProviderName};
