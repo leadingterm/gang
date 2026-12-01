@@ -1,5 +1,5 @@
 {
-  "checksum": "760f7612f13cffe69998bbfd65862becea9232c2880df4e49d9916438cfcc3b6",
+  "checksum": "b076e07a1d452b934140bdc8b460385542eddbfc465f16834b765f11df53c506",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -9954,6 +9954,10 @@
               "target": "futures"
             },
             {
+              "id": "getrandom 0.4.3",
+              "target": "getrandom"
+            },
+            {
               "id": "lru 0.18.5",
               "target": "lru"
             },
@@ -11348,6 +11352,10 @@
               "target": "bytes"
             },
             {
+              "id": "futures 0.3.34",
+              "target": "futures"
+            },
+            {
               "id": "getrandom 0.4.3",
               "target": "getrandom"
             },
@@ -11362,6 +11370,10 @@
             {
               "id": "parking_lot 0.12.5",
               "target": "parking_lot"
+            },
+            {
+              "id": "rustix 1.1.6",
+              "target": "rustix"
             },
             {
               "id": "serde 1.0.229",
@@ -11392,10 +11404,6 @@
         },
         "deps_dev": {
           "common": [
-            {
-              "id": "rustix 1.1.6",
-              "target": "rustix"
-            },
             {
               "id": "tempfile 3.27.0",
               "target": "tempfile"
