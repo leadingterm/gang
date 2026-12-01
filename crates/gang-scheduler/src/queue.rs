@@ -53,13 +53,52 @@ impl FleetQueue {
         }
     }
 
+    fn ordered_tiers(&self) -> [usize; PriorityTier::DISPATCH_ORDER.len()] {
+        let mut order = [0; PriorityTier::DISPATCH_ORDER.len()];
+        let mut len = 0;
+        for credited in [true, false] {
+            for offset in 0..self.tiers.len() {
+                let tier = (self.next_tier + offset) % self.tiers.len();
+                if (self.remaining[tier] > 0) == credited {
+                    order[len] = tier;
+                    len += 1;
+                }
+            }
+        }
+        order
+    }
+
     fn record_dispatch(&mut self, priority: i32) {
         let tier = PriorityTier::from_priority(priority).dispatch_index();
         self.remaining[tier] = self.remaining[tier].saturating_sub(1);
-        // Exceptional backfill cannot steal the turn of an active, credited tier.
         if !self.tiers[self.next_tier].is_empty()
-            && (tier != self.next_tier || self.remaining[tier] > 0)
+            && self.remaining[self.next_tier] > 0
+            && tier != self.next_tier
         {
+            // Preserve the blocked cursor tier's entitlement while rotating multiple
+            // runnable backfill tiers fairly across repeated rounds.
+            let mut other_active = 0_usize;
+            let mut other_all_exhausted = true;
+            for (index, entries) in self.tiers.iter().enumerate() {
+                if index != self.next_tier && !entries.is_empty() {
+                    other_active += 1;
+                    if self.remaining[index] > 0 {
+                        other_all_exhausted = false;
+                    }
+                }
+            }
+            if other_active >= 2 && other_all_exhausted {
+                for (index, entries) in self.tiers.iter().enumerate() {
+                    if index != self.next_tier && !entries.is_empty() {
+                        self.remaining[index] =
+                            PriorityTier::DISPATCH_ORDER[index].dispatch_weight();
+                    }
+                }
+            }
+            return;
+        }
+        if !self.tiers[tier].is_empty() && self.remaining[tier] > 0 {
+            self.next_tier = tier;
             return;
         }
         if self
@@ -75,7 +114,7 @@ impl FleetQueue {
             }
         }
         for offset in 1..=self.tiers.len() {
-            let next = (self.next_tier + offset) % self.tiers.len();
+            let next = (tier + offset) % self.tiers.len();
             if !self.tiers[next].is_empty() && self.remaining[next] > 0 {
                 self.next_tier = next;
                 return;
@@ -97,8 +136,7 @@ impl FleetQueue {
                     .copied(),
                 None => self.tiers[tier].first().copied(),
             });
-        for offset in 0..self.tiers.len() {
-            let tier = (self.next_tier + offset) % self.tiers.len();
+        for tier in self.ordered_tiers() {
             if let Some(entry) = entries[tier] {
                 return Some(entry);
             }
@@ -330,11 +368,10 @@ impl OperationQueue {
         let Some(index) = self.by_fleet.get(fleet) else {
             return false;
         };
-        let head = (0..index.tiers.len())
-            .flat_map(|offset| {
-                let tier = (index.next_tier + offset) % index.tiers.len();
-                index.tiers[tier].iter().copied()
-            })
+        let head = index
+            .ordered_tiers()
+            .into_iter()
+            .flat_map(|tier| index.tiers[tier].iter().copied())
             .find(|&candidate| feasible(candidate));
         if head != Some(entry) {
             return false;
@@ -509,7 +546,7 @@ mod tests {
         let mut queue = OperationQueue::new(1).expect("queue");
         let candidates = FleetSet::try_from_indices([0]).expect("fleet");
         let mut skipped = [None; PriorityTier::DISPATCH_ORDER.len()];
-        for (seq, priority) in [200, 200, 100, 10].into_iter().enumerate() {
+        for (seq, priority) in [200, 200, 100, 100, 10, 10].into_iter().enumerate() {
             let key = test_key(&mut slab, 0);
             let entry = QueueKey::new(priority, u64::try_from(seq).expect("sequence"), key);
             queue.enqueue(key, candidates, priority, entry.seq);
@@ -539,6 +576,38 @@ mod tests {
         assert_eq!(dispatch_next(&mut queue, 0).priority.0, 100);
         assert_eq!(dispatch_next(&mut queue, 0).priority.0, 100);
         assert_eq!(dispatch_next(&mut queue, 0).priority.0, 10);
+        for _ in 0..10 {
+            assert_eq!(dispatch_next(&mut queue, 0).priority.0, 200);
+        }
+        assert_eq!(dispatch_next(&mut queue, 0).priority.0, 100);
+    }
+
+    #[test]
+    fn blocked_cursor_rotates_runnable_backfill_tiers_across_rounds() {
+        let mut slab = Slab::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        let candidates = FleetSet::try_from_indices([0]).expect("fleet");
+        let mut gate_skipped = [None; PriorityTier::DISPATCH_ORDER.len()];
+        for (seq, priority) in [200, 200, 100, 100, 10, 10].into_iter().enumerate() {
+            let key = test_key(&mut slab, 0);
+            let entry = QueueKey::new(priority, u64::try_from(seq).expect("sequence"), key);
+            queue.enqueue(key, candidates, priority, entry.seq);
+            if priority == 200 {
+                gate_skipped[PriorityTier::Gate.dispatch_index()] = Some(entry);
+            }
+        }
+        let mut backfill = Vec::new();
+        for _ in 0..12 {
+            let entry = queue
+                .fleet_next_for_dispatch(0, &gate_skipped)
+                .expect("backfill");
+            queue.record_dispatch(0, entry.priority.0);
+            backfill.push(entry.priority.0);
+        }
+        assert_eq!(
+            backfill,
+            vec![100, 100, 100, 10, 100, 100, 100, 10, 100, 100, 100, 10]
+        );
         for _ in 0..10 {
             assert_eq!(dispatch_next(&mut queue, 0).priority.0, 200);
         }
