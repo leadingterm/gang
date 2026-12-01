@@ -1828,6 +1828,7 @@ mod tests {
                 assert_eq!(cache.warm.load(Ordering::SeqCst), 1);
                 for _ in 0..600 {
                     handles.clock.advance(Duration::from_secs(1));
+                    tokio::task::yield_now().await;
                     assert!(futures::poll!(&mut run).is_pending());
                 }
                 assert_eq!(cache.reconciles.load(Ordering::SeqCst), 2,
