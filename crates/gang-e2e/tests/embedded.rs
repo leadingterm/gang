@@ -3058,11 +3058,11 @@ async fn scheduler_role_promotes_dispatches_and_omits_public_cache() -> TestResu
         wire_complete(&mut worker, &id, &assigned)?;
         let result = await_response(operation).await?;
         assert_eq!(result.result.ok_or("execution result")?.exit_code, 0);
-        worker.disconnect().await?;
-        drop(connection);
         drop(channel);
         drop(cache);
         server.stop();
+        worker.disconnect().await?;
+        drop(connection);
         // Runtime drain refreshes use the injected owner clock, not Tokio's wall clock.
         let finish = async {
             loop {
