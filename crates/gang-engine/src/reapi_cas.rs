@@ -443,6 +443,8 @@ fn directory_entry_bytes(size: u64) -> u64 {
     size.saturating_add(1 + prost::length_delimiter_len(size_usize) as u64)
 }
 
+type DirectoryReads = BoxStream<'static, (BlobPermit, Result<Option<Directory>, Status>)>;
+
 struct TreeTraversalState<C> {
     store: Arc<C>,
     budget: InflightBlobBudget,
@@ -505,6 +507,97 @@ impl<C: ContentStore> TreeTraversalState<C> {
         Ok(())
     }
 
+    async fn prefetch_frontier(
+        &self,
+        digest: Digest,
+        page_len: usize,
+        page_bytes: u64,
+        token_bytes: u64,
+    ) -> Result<Option<(DirectoryReads, usize)>, Status> {
+        let permit = if page_len == 0 {
+            self.budget.acquire(digest.size()).await?
+        } else {
+            let Some(permit) = self.budget.try_acquire(digest.size())? else {
+                return Ok(None);
+            };
+            permit
+        };
+        let skip =
+            usize::try_from(self.skip.saturating_sub(self.emitted_count)).unwrap_or(usize::MAX);
+        let slots = self.page_size.saturating_sub(page_len).saturating_add(skip);
+        let mut projected = page_bytes;
+        if skip == 0 {
+            projected = projected.saturating_add(directory_entry_bytes(digest.size()));
+        }
+        let mut reads = vec![(digest, permit)];
+        for (index, &next) in self
+            .queue
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(slots.min(BATCH_IO_CONCURRENCY).saturating_sub(1))
+        {
+            let entry_bytes = directory_entry_bytes(next.size());
+            if entry_bytes > self.page_byte_limit {
+                break;
+            }
+            if index >= skip {
+                let next_bytes = projected.saturating_add(entry_bytes);
+                if next_bytes.saturating_add(token_bytes) > self.page_byte_limit {
+                    break;
+                }
+                projected = next_bytes;
+            }
+            let Ok(Some(permit)) = self.budget.try_acquire(next.size()) else {
+                break;
+            };
+            reads.push((next, permit));
+        }
+        let count = reads.len();
+        let store = Arc::clone(&self.store);
+        let pending = stream::iter(reads)
+            .map(move |(digest, permit)| {
+                let store = Arc::clone(&store);
+                async move {
+                    let result = read_directory(store.as_ref(), digest).await;
+                    (permit, result)
+                }
+            })
+            .buffered(BATCH_IO_CONCURRENCY);
+        Ok(Some((Box::pin(pending), count)))
+    }
+
+    async fn finish_page(
+        &mut self,
+        directories: Vec<Directory>,
+    ) -> Result<Option<GetTreeResponse>, Status> {
+        self.prune_missing_directories().await?;
+        if directories.is_empty() {
+            self.done = true;
+            if !self.yielded_any {
+                self.yielded_any = true;
+                return Ok(Some(GetTreeResponse {
+                    directories: Vec::new(),
+                    next_page_token: String::new(),
+                }));
+            }
+            return Ok(None);
+        }
+
+        let next_page_token = if self.queue.is_empty() {
+            self.done = true;
+            String::new()
+        } else {
+            encode_tree_token(self.root_digest, self.emitted_count)
+        };
+
+        self.yielded_any = true;
+        Ok(Some(GetTreeResponse {
+            directories,
+            next_page_token,
+        }))
+    }
+
     async fn next_page(&mut self) -> Result<Option<GetTreeResponse>, Status> {
         // A poll for the next page acknowledges consumption of the previous page.
         self.page_permits.clear();
@@ -519,8 +612,7 @@ impl<C: ContentStore> TreeTraversalState<C> {
         .encoded_len() as u64;
         let mut directories = Vec::new();
         let mut page_bytes = 0_u64;
-        let mut pending: BoxStream<'static, (BlobPermit, Result<Option<Directory>, Status>)> =
-            Box::pin(stream::empty());
+        let mut pending: DirectoryReads = Box::pin(stream::empty());
         let mut pending_count = 0_usize;
         while directories.len() < self.page_size {
             let (dir, permit) = if let Some(first) = self.lookahead.take() {
@@ -544,36 +636,14 @@ impl<C: ContentStore> TreeTraversalState<C> {
                     ));
                 }
                 if pending_count == 0 {
-                    let permit = if directories.is_empty() {
-                        self.budget.acquire(digest.size()).await?
-                    } else {
-                        // Never wait while holding a partial page.
-                        let Some(permit) = self.budget.try_acquire(digest.size())? else {
-                            break;
-                        };
-                        permit
+                    let Some((reads, count)) = self
+                        .prefetch_frontier(digest, directories.len(), page_bytes, token_bytes)
+                        .await?
+                    else {
+                        break;
                     };
-                    // Later reads never wait for budget while earlier results are held.
-                    let mut reads = vec![(digest, permit)];
-                    for &next in self.queue.iter().skip(1).take(BATCH_IO_CONCURRENCY - 1) {
-                        let Ok(Some(permit)) = self.budget.try_acquire(next.size()) else {
-                            break;
-                        };
-                        reads.push((next, permit));
-                    }
-                    pending_count = reads.len();
-                    let store = Arc::clone(&self.store);
-                    pending = Box::pin(
-                        stream::iter(reads)
-                            .map(move |(digest, permit)| {
-                                let store = Arc::clone(&store);
-                                async move {
-                                    let result = read_directory(store.as_ref(), digest).await;
-                                    (permit, result)
-                                }
-                            })
-                            .buffered(BATCH_IO_CONCURRENCY),
-                    );
+                    pending = reads;
+                    pending_count = count;
                 }
                 let Some((permit, result)) = pending.next().await else {
                     break;
@@ -607,31 +677,7 @@ impl<C: ContentStore> TreeTraversalState<C> {
         }
 
         drop(pending);
-        self.prune_missing_directories().await?;
-        if directories.is_empty() {
-            self.done = true;
-            if !self.yielded_any {
-                self.yielded_any = true;
-                return Ok(Some(GetTreeResponse {
-                    directories: Vec::new(),
-                    next_page_token: String::new(),
-                }));
-            }
-            return Ok(None);
-        }
-
-        let next_page_token = if self.queue.is_empty() {
-            self.done = true;
-            String::new()
-        } else {
-            encode_tree_token(self.root_digest, self.emitted_count)
-        };
-
-        self.yielded_any = true;
-        Ok(Some(GetTreeResponse {
-            directories,
-            next_page_token,
-        }))
+        self.finish_page(directories).await
     }
 }
 
@@ -725,7 +771,11 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
                         Err(err) => port_error_to_rpc_status(&err),
                         Ok(_) if digest.is_empty() => ok_rpc_status(),
                         Ok(decoded) => {
-                            match self.store.write(digest, BlobStream::from_bytes(decoded)).await {
+                            match self
+                                .store
+                                .write(digest, BlobStream::from_bytes(decoded))
+                                .await
+                            {
                                 Ok(()) => ok_rpc_status(),
                                 Err(err) => port_error_to_rpc_status(&err),
                             }
@@ -985,6 +1035,7 @@ mod tests {
     struct ConcurrentStore {
         inner: MemoryContentStore,
         reads: Inflight,
+        read_counts: Mutex<HashMap<Digest, usize>>,
         writes: Inflight,
         missing_window: AtomicUsize,
     }
@@ -1005,6 +1056,7 @@ mod tests {
             digest: Digest,
             range: ByteRange,
         ) -> Result<Option<BlobStream>, PortError> {
+            *self.read_counts.lock().entry(digest).or_default() += 1;
             let _guard = self.reads.enter().await;
             self.inner.read(digest, range).await
         }
@@ -1043,11 +1095,13 @@ mod tests {
         ];
         let requests = items
             .iter()
-            .map(|(digest, data, compressor)| batch_update_blobs_request::Request {
-                digest: Some(to_proto(digest).expect("digest")),
-                data: data.clone(),
-                compressor: *compressor,
-            })
+            .map(
+                |(digest, data, compressor)| batch_update_blobs_request::Request {
+                    digest: Some(to_proto(digest).expect("digest")),
+                    data: data.clone(),
+                    compressor: *compressor,
+                },
+            )
             .collect();
         let response = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1181,7 +1235,7 @@ mod tests {
         let request = |token| {
             Request::new(GetTreeRequest {
                 root_digest: Some(to_proto(&root_digest).expect("root")),
-                page_size: 1,
+                page_size: 4,
                 page_token: token,
                 digest_function: digest_function::Value::Sha256 as i32,
                 ..Default::default()
@@ -1198,17 +1252,14 @@ mod tests {
             assert_eq!(first.next_page_token, encode_tree_token(root_digest, 1));
             assert!(first.encoded_len() as u64 <= limit);
             assert!(store.missing_window.load(Ordering::SeqCst) >= 4);
-            let second = stream.next().await.expect("left page").expect("left");
-            assert_eq!(second.directories, vec![left.clone()]);
-            assert_eq!(second.next_page_token, encode_tree_token(root_digest, 2));
+            let second = stream.next().await.expect("leaves page").expect("leaves");
+            assert_eq!(second.directories, vec![left.clone(), right.clone()]);
+            assert!(second.next_page_token.is_empty());
             assert!(second.encoded_len() as u64 <= limit);
             assert!(store.reads.maximum.load(Ordering::SeqCst) > 1);
             assert_eq!(store.reads.current.load(Ordering::SeqCst), 0);
-            let third = stream.next().await.expect("right page").expect("right");
-            assert_eq!(third.directories, vec![right.clone()]);
-            assert!(third.next_page_token.is_empty());
-            assert!(third.encoded_len() as u64 <= limit);
             assert!(stream.next().await.is_none());
+            assert_eq!(store.read_counts.lock().values().sum::<usize>(), 3);
             drop(stream);
             let mut resumed = svc
                 .get_tree(request(first.next_page_token))
@@ -1216,12 +1267,13 @@ mod tests {
                 .expect("resume")
                 .into_inner();
             assert_eq!(
-                resumed.next().await.expect("left page").expect("left").directories,
-                vec![left]
-            );
-            assert_eq!(
-                resumed.next().await.expect("right page").expect("right").directories,
-                vec![right]
+                resumed
+                    .next()
+                    .await
+                    .expect("leaves page")
+                    .expect("leaves")
+                    .directories,
+                vec![left, right]
             );
             assert!(resumed.next().await.is_none());
             drop(resumed);
@@ -1236,6 +1288,123 @@ mod tests {
         let limited = CasService::with_defaults(store, InflightBlobBudget::new(too_small));
         let result = limited.get_tree(request(String::new())).await;
         assert!(matches!(result, Err(status) if status.code() == Code::ResourceExhausted));
+    }
+
+    #[tokio::test]
+    async fn get_tree_does_not_prefetch_beyond_page_size() {
+        let store = Arc::new(ConcurrentStore::default());
+        let leaf = |name: &str| Directory {
+            files: vec![FileNode {
+                name: name.to_owned(),
+                digest: Some(to_proto(&Digest::EMPTY).expect("empty")),
+                is_executable: false,
+                node_properties: None,
+            }],
+            ..Default::default()
+        };
+        let left = leaf("left");
+        let right = leaf("right");
+        let children = [
+            store.inner.insert(left.encode_to_vec()),
+            store.inner.insert(right.encode_to_vec()),
+        ];
+        let root = Directory {
+            directories: children
+                .iter()
+                .enumerate()
+                .map(|(index, digest)| DirectoryNode {
+                    name: format!("child-{index}"),
+                    digest: Some(to_proto(digest).expect("digest")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let root_digest = store.inner.insert(root.encode_to_vec());
+        let svc = CasService::with_defaults(
+            Arc::clone(&store),
+            InflightBlobBudget::new(NonZeroBytes::mib(1)),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = svc
+                .get_tree(Request::new(GetTreeRequest {
+                    root_digest: Some(to_proto(&root_digest).expect("root")),
+                    page_size: 1,
+                    digest_function: digest_function::Value::Sha256 as i32,
+                    ..Default::default()
+                }))
+                .await
+                .expect("tree")
+                .into_inner();
+            for (expected, count) in [(root, 1), (left, 2), (right, 3)] {
+                let page = stream.next().await.expect("page").expect("ok");
+                assert_eq!(page.directories, vec![expected]);
+                assert_eq!(store.read_counts.lock().values().sum::<usize>(), count);
+            }
+            assert!(stream.next().await.is_none());
+        })
+        .await
+        .expect("deadline");
+    }
+
+    #[tokio::test]
+    async fn get_tree_does_not_prefetch_oversized_directory() {
+        let store = Arc::new(ConcurrentStore::default());
+        let directory = |name: String| Directory {
+            files: vec![FileNode {
+                name,
+                digest: Some(to_proto(&Digest::EMPTY).expect("empty")),
+                is_executable: false,
+                node_properties: None,
+            }],
+            ..Default::default()
+        };
+        let small = directory("small".to_owned());
+        let oversized = directory("x".repeat(2048));
+        let small_digest = store.inner.insert(small.encode_to_vec());
+        let oversized_digest = store.inner.insert(oversized.encode_to_vec());
+        let root = Directory {
+            directories: [small_digest, oversized_digest]
+                .iter()
+                .enumerate()
+                .map(|(index, digest)| DirectoryNode {
+                    name: format!("child-{index}"),
+                    digest: Some(to_proto(digest).expect("digest")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let root_digest = store.inner.insert(root.encode_to_vec());
+        let limit = GetTreeResponse {
+            directories: vec![root.clone(), small.clone()],
+            next_page_token: encode_tree_token(root_digest, 0),
+        }
+        .encoded_len() as u64;
+        assert!(oversized_digest.size() > limit);
+        let capacity = NonZeroBytes::new(gang_types::Bytes::new(limit)).expect("nonzero");
+        let budget = InflightBlobBudget::new(capacity);
+        let svc = CasService::with_defaults(Arc::clone(&store), budget.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = svc
+                .get_tree(Request::new(GetTreeRequest {
+                    root_digest: Some(to_proto(&root_digest).expect("root")),
+                    page_size: 4,
+                    digest_function: digest_function::Value::Sha256 as i32,
+                    ..Default::default()
+                }))
+                .await
+                .expect("tree")
+                .into_inner();
+            let page = stream.next().await.expect("page").expect("ok");
+            assert_eq!(page.directories, vec![root, small]);
+            assert!(!page.next_page_token.is_empty());
+            assert_eq!(store.read_counts.lock().get(&oversized_digest), None);
+            let error = stream.next().await.expect("error").expect_err("oversized");
+            assert_eq!(error.code(), Code::ResourceExhausted);
+            assert_eq!(store.read_counts.lock().get(&oversized_digest), None);
+        })
+        .await
+        .expect("deadline");
+        assert_eq!(budget.available(), budget.capacity());
     }
 
     fn service_with(
