@@ -18,7 +18,7 @@ use gang_spi::{
 };
 use gang_types::{
     ActionResources, AttemptId, Bytes, FleetCatalog, FleetCountError, FleetName, InstanceId,
-    MAX_FLEETS, OperationName,
+    OperationName,
 };
 use thiserror::Error;
 
@@ -37,7 +37,9 @@ use crate::handoff::{ControllerHandOff, HandOffEffects, HandOffError};
 use crate::learned::Learned;
 use crate::listing::fill_actions;
 use crate::operations::{DEFAULT_MAX_RETAINED_TERMINAL_OPERATIONS, Now, OperationKey, Operations};
-use crate::placement::{PlacedAssignment, place_operation, scan_queue_for_worker};
+use crate::placement::{
+    PlacedAssignment, place_operation, scan_queue_for_fleet, scan_queue_for_worker,
+};
 use crate::queue::OperationQueue;
 use crate::sketch::SketchError;
 use crate::snapshot::fill_snapshot;
@@ -1227,28 +1229,21 @@ impl Scheduler {
         if !self.handoff.allows_dispatch() {
             return;
         }
-        let mut previous = None;
-        let mut skipped = [0_usize; MAX_FLEETS];
-        loop {
-            // Merge the fleet queues in priority order, charging blocked entries only to
-            // their own fleets so an unrelated fleet always gets its full scan budget.
-            let next = (0..self.queue.fleet_count())
-                .filter(|&fleet| skipped[fleet] < self.policy.dispatch_scan_limit)
-                .filter_map(|fleet| self.queue.fleet_next_after(fleet, previous))
-                .min();
-            let Some(entry) = next else {
-                break;
-            };
-            previous = Some(entry);
-            let Some(candidates) = self.operations.get(entry.key).map(|op| op.candidates) else {
-                continue;
-            };
-            if !self.try_place_operation(entry.key, now, out) {
-                for fleet in candidates {
-                    skipped[fleet] = skipped[fleet].saturating_add(1);
-                }
+        let mut batch = std::mem::take(&mut self.placement_scratch);
+        for fleet in 0..self.queue.fleet_count() {
+            scan_queue_for_fleet(
+                fleet,
+                self.policy.dispatch_scan_limit,
+                &mut self.operations,
+                &mut self.queue,
+                &mut self.workers,
+                &mut batch,
+            );
+            for assignment in batch.drain(..) {
+                let _ = self.commit_placed_assignment(assignment, now, out);
             }
         }
+        self.placement_scratch = batch;
     }
 
     fn try_place_operation(&mut self, op_key: OperationKey, now: Now, out: &mut Effects) -> bool {
@@ -2484,6 +2479,340 @@ mod tests {
     }
 
     #[test]
+    fn completion_dispatch_cannot_starve_background_under_continuous_arrivals() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let mut reg = worker_reg("small", "i-fair", 1, 8_000, 8, 100);
+        reg.max_inflight = Some(NonZeroU32::MIN);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/initial", b"initial", 200),
+                &mut out,
+            )
+            .expect("initial");
+        let (_, _, mut attempt_id, _) = extract_assign(&out).expect("initial assignment");
+        for priority in [200, 100, 10] {
+            for index in 0..2 {
+                let name = format!("operations/queued-{priority}-{index}");
+                sched
+                    .execute(now(2), exec_req(&name, name.as_bytes(), priority), &mut out)
+                    .expect("queued");
+            }
+        }
+        let mut counts = [0; 3];
+        let mut background_wait = 0;
+        for dispatch in 0..140 {
+            out.clear();
+            sched.on_worker(
+                now(3),
+                worker,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+                &mut out,
+            );
+            let assignments: Vec<_> = out
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::AssignWorker {
+                        operation,
+                        attempt_id,
+                        ..
+                    } => Some((*operation, attempt_id.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                assignments.len(),
+                1,
+                "completion must immediately reuse the slot"
+            );
+            let (operation, next_attempt) = &assignments[0];
+            attempt_id = next_attempt.clone();
+            let priority = sched
+                .operations()
+                .get(*operation)
+                .expect("operation")
+                .priority;
+            let index = [200, 100, 10]
+                .iter()
+                .position(|&value| value == priority)
+                .expect("tier");
+            counts[index] += 1;
+            if dispatch == 0 {
+                assert_eq!(priority, 200);
+            }
+            if priority == 10 {
+                background_wait = 0;
+            } else {
+                background_wait += 1;
+                assert!(
+                    background_wait <= 13,
+                    "Background starved at dispatch {dispatch}"
+                );
+            }
+            let name = format!("operations/incoming-{dispatch}");
+            sched
+                .execute(now(3), exec_req(&name, name.as_bytes(), priority), &mut out)
+                .expect("continuous refill");
+        }
+        assert_eq!(counts, [100, 30, 10]);
+    }
+
+    #[test]
+    fn empty_preferred_fleet_cannot_starve_fallback_background_via_completion_dispatch() {
+        let cat = FleetCatalog::try_new(vec![
+            fleet_props("preferred", 8, None),
+            fleet_props("fallback", 8, None),
+        ])
+        .expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let mut reg = worker_reg("fallback", "i-fallback", 1, 8_000, 8, 100);
+        reg.max_inflight = Some(NonZeroU32::MIN);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        let fallback_req = |name: &str, priority: i32| {
+            let mut req = exec_req(name, name.as_bytes(), priority);
+            req.platform_properties
+                .insert(property::FLEET.to_owned(), "fallback".to_owned());
+            req
+        };
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/initial", b"init", 200),
+                &mut out,
+            )
+            .expect("initial");
+        let (_, _, mut attempt_id, _) = extract_assign(&out).expect("initial assignment");
+        for index in 0..2 {
+            let gate = format!("operations/gate-{index}");
+            sched
+                .execute(now(2), exec_req(&gate, gate.as_bytes(), 200), &mut out)
+                .expect("gate");
+            let bg = format!("operations/bg-{index}");
+            sched
+                .execute(now(2), fallback_req(&bg, 10), &mut out)
+                .expect("background");
+        }
+        let mut counts = [0; 2];
+        let mut background_wait = 0;
+        for dispatch in 0..22 {
+            out.clear();
+            sched.on_worker(
+                now(3),
+                worker,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+                &mut out,
+            );
+            let (operation, next_attempt) = out
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::AssignWorker {
+                        operation,
+                        attempt_id,
+                        ..
+                    } => Some((*operation, attempt_id.clone())),
+                    _ => None,
+                })
+                .expect("reused slot");
+            attempt_id = next_attempt;
+            let priority = sched.operations().get(operation).expect("op").priority;
+            if priority == 10 {
+                counts[1] += 1;
+                background_wait = 0;
+                sched
+                    .execute(
+                        now(3),
+                        fallback_req(&format!("operations/bg-refill-{dispatch}"), 10),
+                        &mut out,
+                    )
+                    .expect("bg refill");
+            } else {
+                counts[0] += 1;
+                background_wait += 1;
+                assert!(
+                    background_wait <= 10,
+                    "empty preferred fleet starved fallback Background at dispatch {dispatch}"
+                );
+                let name = format!("operations/gate-refill-{dispatch}");
+                sched
+                    .execute(now(3), exec_req(&name, name.as_bytes(), 200), &mut out)
+                    .expect("gate refill");
+            }
+        }
+        assert_eq!(counts, [20, 2]);
+    }
+
+    #[test]
+    fn blocked_gate_with_single_entry_interactive_refills_cannot_starve_background() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let mut blocked_gate = exec_req("operations/blocked-gate", b"blocked-gate", 200);
+        blocked_gate.platform_properties.insert(
+            property::MEMORY_KB.to_owned(),
+            (16 * 1024 * 1024).to_string(),
+        );
+        sched
+            .execute(now(1), blocked_gate, &mut out)
+            .expect("blocked gate");
+        let mut reg = worker_reg("small", "i-single-refill", 1, 8_000, 8, 100);
+        reg.max_inflight = Some(NonZeroU32::MIN);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        out.clear();
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/initial", b"init", 200),
+                &mut out,
+            )
+            .expect("initial");
+        let (_, _, mut attempt_id, _) = extract_assign(&out).expect("initial assignment");
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/int-0", b"int-0", 100),
+                &mut out,
+            )
+            .expect("single interactive");
+        for index in 0..2 {
+            let name = format!("operations/bg-{index}");
+            sched
+                .execute(now(2), exec_req(&name, name.as_bytes(), 10), &mut out)
+                .expect("background");
+        }
+        let mut counts = [0; 2];
+        let mut background_wait = 0;
+        for dispatch in 0..8 {
+            out.clear();
+            sched.on_worker(
+                now(3),
+                worker,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+                &mut out,
+            );
+            let (operation, next_attempt) = out
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::AssignWorker {
+                        operation,
+                        attempt_id,
+                        ..
+                    } => Some((*operation, attempt_id.clone())),
+                    _ => None,
+                })
+                .expect("reused slot");
+            attempt_id = next_attempt;
+            let priority = sched.operations().get(operation).expect("op").priority;
+            if priority == 10 {
+                counts[1] += 1;
+                background_wait = 0;
+            } else {
+                assert_eq!(priority, 100);
+                counts[0] += 1;
+                background_wait += 1;
+                assert!(
+                    background_wait <= 3,
+                    "single-entry Interactive refills starved Background at dispatch {dispatch}"
+                );
+            }
+            let name = format!("operations/refill-{priority}-{dispatch}");
+            sched
+                .execute(now(3), exec_req(&name, name.as_bytes(), priority), &mut out)
+                .expect("refill");
+        }
+        assert_eq!(counts, [6, 2]);
+    }
+
+    #[test]
+    fn execute_refills_cannot_renew_headroom_ahead_of_fair_tiers() {
+        for slots in [1, 2] {
+            let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+            let mut policy = default_policy();
+            policy.actions.cold_start.cpu_millicores = NonZeroU32::new(1_000).expect("cpu");
+            policy.actions.cold_start.memory = gang_config::WholeKib::from_units(1024 * 1024);
+            let mut sched = make_scheduler(&cat, policy);
+            let mut out = Effects::new();
+            let mut reg = worker_reg("small", "i-refill", 1, 8_000, 8, 100);
+            reg.max_inflight = NonZeroU32::new(slots);
+            let worker = sched.register(now(1), reg, &mut out).expect("worker");
+            let mut running = Vec::new();
+            for slot in 0..slots {
+                out.clear();
+                let name = format!("operations/initial-{slot}");
+                sched
+                    .execute(now(2), exec_req(&name, name.as_bytes(), 200), &mut out)
+                    .expect("initial");
+                running.push(extract_assign(&out).expect("initial assignment").2);
+            }
+            for priority in [200, 100, 10] {
+                for index in 0..2 {
+                    let name = format!("operations/queued-{priority}-{index}");
+                    sched
+                        .execute(now(2), exec_req(&name, name.as_bytes(), priority), &mut out)
+                        .expect("queued");
+                }
+            }
+            let mut priorities = Vec::new();
+            for dispatch in 0..28 {
+                let slot = dispatch % running.len();
+                out.clear();
+                sched.on_worker(
+                    now(3),
+                    worker,
+                    WorkerEvent::Completed(WorkerCompleted {
+                        attempt_id: running[slot].clone(),
+                        status: CompletionStatus::Ok,
+                        execution_timestamps: None,
+                    }),
+                    &mut out,
+                );
+                running[slot] = extract_assign(&out).expect("completion reuses slot").2;
+                let priority = out
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::AssignWorker { operation, .. } => Some(
+                            sched
+                                .operations()
+                                .get(*operation)
+                                .expect("operation")
+                                .priority,
+                        ),
+                        _ => None,
+                    })
+                    .expect("assigned priority");
+                priorities.push(priority);
+                let name = format!("operations/refill-{dispatch}");
+                sched
+                    .execute(now(3), exec_req(&name, name.as_bytes(), priority), &mut out)
+                    .expect("continuous execute refill");
+            }
+            let round = [
+                200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 100, 100, 100, 10,
+            ];
+            assert_eq!(
+                priorities,
+                round.repeat(2),
+                "execute refills must preserve fair turns with {slots} inflight slots"
+            );
+        }
+    }
+
+    #[test]
     fn generic_retry_yields_to_queued_gate() {
         assert_gate_precedes_retry(None);
     }
@@ -3107,7 +3436,7 @@ mod tests {
 
         // Admit background opA and interactive opB while no workers exist.
         let op_a = sched
-            .execute(now(1), exec_req("operations/a", b"same", 0), &mut out)
+            .execute(now(1), exec_req("operations/a", b"same", 10), &mut out)
             .expect("op_a");
         let op_b = sched
             .execute(now(2), exec_req("operations/b", b"other", 100), &mut out)
@@ -3141,7 +3470,7 @@ mod tests {
         out.clear();
         let mut reg = worker_reg("small", "i-1", 1, 16_000, 8, 100);
         reg.max_inflight = Some(NonZeroU32::new(1).expect("1"));
-        let _w = sched.register(now(4), reg, &mut out).expect("register");
+        let worker = sched.register(now(4), reg, &mut out).expect("register");
         let (_, _, _, weight) = extract_assign(&out).expect("assigned");
         assert_eq!(weight, CpuWeight::for_priority_and_millicores(250, 4_000));
         assert_eq!(
@@ -3152,6 +3481,21 @@ mod tests {
             sched.operations().get(op_b).expect("op_b").stage,
             OperationStage::Queued
         );
+        assert_eq!(sched.queue().len(), 1);
+        assert_eq!(
+            sched.queue().fleet_len(0),
+            1,
+            "promotion must remove the Background entry"
+        );
+        finish_attempt_ok(
+            &mut sched,
+            worker,
+            extract_assign(&out).expect("assigned").2,
+            5,
+            6,
+        );
+        assert!(sched.queue().is_empty());
+        assert_eq!(sched.queue().fleet_len(0), 0);
     }
 
     #[test]

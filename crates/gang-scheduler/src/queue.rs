@@ -9,7 +9,152 @@ use std::collections::BTreeSet;
 use gang_types::{FleetCountError, FleetSet, MAX_FLEETS};
 
 use crate::operations::OperationKey;
+use crate::qos::PriorityTier;
 use crate::workers::WorkerKey;
+
+// Unit-cost deficit round robin: each tier retains at most one bounded quantum.
+#[derive(Debug, Clone)]
+struct FleetQueue {
+    tiers: [BTreeSet<QueueKey>; PriorityTier::DISPATCH_ORDER.len()],
+    next_tier: usize,
+    remaining: [u32; PriorityTier::DISPATCH_ORDER.len()],
+    // Ephemeral inspection offset into `ordered_tiers()`, advanced only on scan-budget
+    // exhaustion so blocked credited tiers cannot starve runnable exhausted tiers.
+    scan_offset: usize,
+}
+
+impl Default for FleetQueue {
+    fn default() -> Self {
+        Self {
+            tiers: std::array::from_fn(|_| BTreeSet::new()),
+            next_tier: 0,
+            remaining: PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight),
+            scan_offset: 0,
+        }
+    }
+}
+
+impl FleetQueue {
+    fn advance(&mut self) {
+        self.next_tier = (self.next_tier + 1) % self.tiers.len();
+    }
+
+    fn insert(&mut self, entry: QueueKey) {
+        self.tiers[PriorityTier::from_priority(entry.priority.0).dispatch_index()].insert(entry);
+    }
+
+    fn remove(&mut self, entry: &QueueKey) {
+        let tier = PriorityTier::from_priority(entry.priority.0).dispatch_index();
+        self.tiers[tier].remove(entry);
+        if self.tiers.iter().all(BTreeSet::is_empty) {
+            self.next_tier = 0;
+            self.remaining = PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight);
+            self.scan_offset = 0;
+        } else if tier == self.next_tier && self.tiers[tier].is_empty() {
+            self.advance();
+        }
+    }
+
+    fn ordered_tiers(&self) -> [usize; PriorityTier::DISPATCH_ORDER.len()] {
+        let mut order = [0; PriorityTier::DISPATCH_ORDER.len()];
+        let mut len = 0;
+        for credited in [true, false] {
+            for offset in 0..self.tiers.len() {
+                let tier = (self.next_tier + offset) % self.tiers.len();
+                if (self.remaining[tier] > 0) == credited {
+                    order[len] = tier;
+                    len += 1;
+                }
+            }
+        }
+        order
+    }
+
+    fn scan_tiers(&self) -> [usize; PriorityTier::DISPATCH_ORDER.len()] {
+        let mut order = self.ordered_tiers();
+        let shift = self.scan_offset % order.len();
+        order.rotate_left(shift);
+        order
+    }
+
+    fn record_dispatch(&mut self, priority: i32) {
+        self.scan_offset = 0;
+        let tier = PriorityTier::from_priority(priority).dispatch_index();
+        self.remaining[tier] = self.remaining[tier].saturating_sub(1);
+        if !self.tiers[self.next_tier].is_empty()
+            && self.remaining[self.next_tier] > 0
+            && tier != self.next_tier
+        {
+            // Preserve the blocked cursor tier's entitlement while rotating backfill tiers
+            // fairly once every non-cursor tier has spent its current quantum.
+            if (0..self.tiers.len())
+                .all(|index| index == self.next_tier || self.remaining[index] == 0)
+            {
+                for index in 0..self.tiers.len() {
+                    if index != self.next_tier {
+                        self.remaining[index] =
+                            PriorityTier::DISPATCH_ORDER[index].dispatch_weight();
+                    }
+                }
+            }
+            return;
+        }
+        if !self.tiers[tier].is_empty() && self.remaining[tier] > 0 {
+            self.next_tier = tier;
+            return;
+        }
+        if self
+            .tiers
+            .iter()
+            .enumerate()
+            .all(|(index, entries)| entries.is_empty() || self.remaining[index] == 0)
+        {
+            self.remaining = PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight);
+        }
+        for offset in 1..=self.tiers.len() {
+            let next = (tier + offset) % self.tiers.len();
+            if !self.tiers[next].is_empty() && self.remaining[next] > 0 {
+                self.next_tier = next;
+                return;
+            }
+        }
+    }
+
+    fn next_entry(
+        &self,
+        previous: &[Option<QueueKey>; PriorityTier::DISPATCH_ORDER.len()],
+    ) -> Option<QueueKey> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let entries: [Option<QueueKey>; PriorityTier::DISPATCH_ORDER.len()] =
+            std::array::from_fn(|tier| match previous[tier] {
+                Some(key) => self.tiers[tier]
+                    .range((Excluded(key), Unbounded))
+                    .next()
+                    .copied(),
+                None => self.tiers[tier].first().copied(),
+            });
+        for tier in self.scan_tiers() {
+            if let Some(entry) = entries[tier] {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    fn iter(&self) -> impl Iterator<Item = QueueKey> + '_ {
+        self.tiers.iter().flatten().copied()
+    }
+
+    fn yield_scan(&mut self, priority: i32) {
+        // Inspection must progress even when no assignment can consume dispatch credit
+        // and even when runnable fallback tiers have already spent their current quantum.
+        let tier = PriorityTier::from_priority(priority).dispatch_index();
+        let order = self.ordered_tiers();
+        let position = order.iter().position(|&entry| entry == tier).unwrap_or(0);
+        self.scan_offset = (position + 1) % order.len();
+    }
+}
 
 /// Total order key for queued operations: highest priority first, then oldest `seq`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,13 +181,14 @@ impl QueueKey {
 
 /// Global and per-fleet priority queue indices for queued operations.
 ///
-/// An operation sits in `global` and in every candidate fleet's `BTreeSet`, giving
+/// An operation sits in `global` and in its tier's index in every candidate fleet, giving
 /// `O((|candidates| + 1) * log n)` enqueue/dequeue and `O(limit)` ordered iteration for both
-/// snapshots and worker-driven placement scans.
+/// snapshots and placement scans. Tier selection and dispatch accounting are constant-time;
+/// each fleet owns an independent weighted round-robin cursor, with no accumulated idle credit.
 #[derive(Debug, Clone)]
 pub struct OperationQueue {
     global: BTreeSet<QueueKey>,
-    by_fleet: Vec<BTreeSet<QueueKey>>,
+    by_fleet: Vec<FleetQueue>,
     headroom: Vec<Option<(QueueKey, WorkerKey)>>,
 }
 
@@ -50,7 +196,7 @@ impl Default for OperationQueue {
     fn default() -> Self {
         Self {
             global: BTreeSet::new(),
-            by_fleet: vec![BTreeSet::new(); MAX_FLEETS],
+            by_fleet: vec![FleetQueue::default(); MAX_FLEETS],
             headroom: vec![None; MAX_FLEETS],
         }
     }
@@ -68,7 +214,7 @@ impl OperationQueue {
         }
         Ok(Self {
             global: BTreeSet::new(),
-            by_fleet: vec![BTreeSet::new(); fleet_count],
+            by_fleet: vec![FleetQueue::default(); fleet_count],
             headroom: vec![None; fleet_count],
         })
     }
@@ -94,7 +240,9 @@ impl OperationQueue {
     /// Returns the number of queued operations eligible for `fleet`.
     #[must_use]
     pub fn fleet_len(&self, fleet: usize) -> usize {
-        self.by_fleet.get(fleet).map_or(0, BTreeSet::len)
+        self.by_fleet
+            .get(fleet)
+            .map_or(0, |index| index.tiers.iter().map(BTreeSet::len).sum())
     }
 
     /// Inserts an operation into the global index and every candidate fleet index.
@@ -207,34 +355,78 @@ impl OperationQueue {
         }
     }
 
-    /// Retains a hold until dispatch/removal, or until an earlier queue entry needs it.
-    pub(crate) fn hold_headroom(&mut self, fleet: usize, entry: QueueKey, worker: WorkerKey) {
-        if let Some(slot) = self.headroom.get_mut(fleet)
-            && slot.is_none_or(|(head, _)| entry <= head)
-        {
-            *slot = Some((entry, worker));
+    /// Returns whether `fleet` can accept cross-fleet work of `priority` without bypassing
+    /// its own credited fair-share tiers.
+    pub(crate) fn allows_dispatch_on_fleet(&self, fleet: usize, priority: i32) -> bool {
+        let Some(index) = self.by_fleet.get(fleet) else {
+            return false;
+        };
+        let tier = PriorityTier::from_priority(priority).dispatch_index();
+        index.remaining[tier] > 0
+            || index
+                .tiers
+                .iter()
+                .enumerate()
+                .all(|(i, entries)| entries.is_empty() || index.remaining[i] == 0)
+    }
+
+    /// Returns whether `entry` is at the front of this fleet's current fair dispatch order.
+    pub(crate) fn is_fair_head(&self, fleet: usize, entry: QueueKey) -> bool {
+        let Some(index) = self.by_fleet.get(fleet) else {
+            return false;
+        };
+        index
+            .ordered_tiers()
+            .into_iter()
+            .find_map(|tier| index.tiers[tier].first().copied())
+            == Some(entry)
+    }
+
+    /// Installs or upgrades a headroom hold in O(1) without scanning unbounded queue prefixes.
+    pub(crate) fn hold_headroom(
+        &mut self,
+        fleet: usize,
+        entry: QueueKey,
+        worker: WorkerKey,
+        require_fair_head: bool,
+    ) -> bool {
+        if self.headroom(fleet).is_some_and(|(head, _)| entry > head) {
+            return false;
+        }
+        if require_fair_head && !self.is_fair_head(fleet, entry) {
+            return false;
+        }
+        self.headroom[fleet] = Some((entry, worker));
+        true
+    }
+
+    /// Starts the next scan after the tier that exhausted the inspection budget.
+    pub(crate) fn yield_scan(&mut self, fleet: usize, priority: i32) {
+        if let Some(index) = self.by_fleet.get_mut(fleet) {
+            index.yield_scan(priority);
         }
     }
 
-    /// Resumes a fleet scan after a key that may already have been dequeued.
-    pub(crate) fn fleet_next_after(
+    /// Resumes each tier independently, visiting tiers in this fleet's dispatch order.
+    pub(crate) fn fleet_next_for_dispatch(
         &self,
         fleet: usize,
-        previous: Option<QueueKey>,
+        previous: &[Option<QueueKey>; PriorityTier::DISPATCH_ORDER.len()],
     ) -> Option<QueueKey> {
-        use std::ops::Bound::{Excluded, Unbounded};
+        self.by_fleet.get(fleet)?.next_entry(previous)
+    }
 
-        let index = self.by_fleet.get(fleet)?;
-        match previous {
-            Some(key) => index.range((Excluded(key), Unbounded)).next().copied(),
-            None => index.first().copied(),
+    /// Charges only committed assignments, to the fleet that actually runs them.
+    pub(crate) fn record_dispatch(&mut self, fleet: usize, priority: i32) {
+        if let Some(index) = self.by_fleet.get_mut(fleet) {
+            index.record_dispatch(priority);
         }
     }
 
     /// Iterates over queued operations eligible for `fleet` in priority/sequence order.
     #[must_use]
     pub fn fleet_iter(&self, fleet: usize) -> Option<impl Iterator<Item = QueueKey> + '_> {
-        self.by_fleet.get(fleet).map(|index| index.iter().copied())
+        self.by_fleet.get(fleet).map(FleetQueue::iter)
     }
 }
 
@@ -317,6 +509,188 @@ mod tests {
         assert_eq!(queue.fleet_len(0), 0);
         assert_eq!(queue.fleet_len(1), 1);
         assert_eq!(queue.fleet_len(2), 1);
+        assert!(
+            queue
+                .fleet_next_for_dispatch(0, &[None; PriorityTier::DISPATCH_ORDER.len()])
+                .is_none()
+        );
+        assert_eq!(
+            queue
+                .fleet_next_for_dispatch(2, &[None; PriorityTier::DISPATCH_ORDER.len()])
+                .expect("new candidate")
+                .key,
+            op
+        );
+    }
+
+    fn dispatch_next(queue: &mut OperationQueue, fleet: usize) -> QueueKey {
+        let entry = queue
+            .fleet_next_for_dispatch(fleet, &[None; PriorityTier::DISPATCH_ORDER.len()])
+            .expect("queued operation");
+        let candidates = FleetSet::try_from_indices([fleet]).expect("fleet");
+        queue.record_dispatch(fleet, entry.priority.0);
+        assert!(queue.dequeue(entry.key, candidates, entry.priority.0, entry.seq));
+        queue.enqueue(entry.key, candidates, entry.priority.0, entry.seq);
+        entry
+    }
+
+    #[test]
+    fn dispatch_share_is_independent_for_each_fleet() {
+        let mut slab = Slab::new();
+        let mut queue = OperationQueue::new(2).expect("queue");
+        for fleet in 0..2 {
+            let candidates = FleetSet::try_from_indices([fleet]).expect("fleet");
+            for (seq, priority) in [200, 200, 10, 10].into_iter().enumerate() {
+                let key = test_key(&mut slab, 0);
+                queue.enqueue(
+                    key,
+                    candidates,
+                    priority,
+                    u64::try_from(seq).expect("sequence"),
+                );
+            }
+        }
+        for _ in 0..10 {
+            assert_eq!(dispatch_next(&mut queue, 0).priority.0, 200);
+        }
+        for _ in 0..10 {
+            assert_eq!(dispatch_next(&mut queue, 1).priority.0, 200);
+        }
+        assert_eq!(dispatch_next(&mut queue, 0).priority.0, 10);
+        assert_eq!(dispatch_next(&mut queue, 1).priority.0, 10);
+    }
+
+    #[test]
+    fn blocked_tier_inspection_and_exceptional_dispatch_preserve_fair_turn() {
+        let mut slab = Slab::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        let candidates = FleetSet::try_from_indices([0]).expect("fleet");
+        let mut skipped = [None; PriorityTier::DISPATCH_ORDER.len()];
+        for (seq, priority) in [200, 200, 100, 100, 10, 10].into_iter().enumerate() {
+            let key = test_key(&mut slab, 0);
+            let entry = QueueKey::new(priority, u64::try_from(seq).expect("sequence"), key);
+            queue.enqueue(key, candidates, priority, entry.seq);
+            if priority != 200 {
+                skipped[PriorityTier::from_priority(priority).dispatch_index()] = Some(entry);
+            }
+        }
+        for _ in 0..10 {
+            assert_eq!(dispatch_next(&mut queue, 0).priority.0, 200);
+        }
+        for _ in 0..21 {
+            let gate = queue
+                .fleet_next_for_dispatch(0, &skipped)
+                .expect("work-conserving Gate");
+            assert_eq!(gate.priority.0, 200);
+            assert_eq!(
+                queue
+                    .fleet_next_for_dispatch(0, &[None; PriorityTier::DISPATCH_ORDER.len()])
+                    .expect("fair turn")
+                    .priority
+                    .0,
+                100
+            );
+            queue.record_dispatch(0, 200);
+        }
+        assert_eq!(dispatch_next(&mut queue, 0).priority.0, 100);
+        assert_eq!(dispatch_next(&mut queue, 0).priority.0, 100);
+        assert_eq!(dispatch_next(&mut queue, 0).priority.0, 100);
+        assert_eq!(dispatch_next(&mut queue, 0).priority.0, 10);
+        for _ in 0..10 {
+            assert_eq!(dispatch_next(&mut queue, 0).priority.0, 200);
+        }
+        assert_eq!(dispatch_next(&mut queue, 0).priority.0, 100);
+    }
+
+    #[test]
+    fn blocked_cursor_rotates_runnable_backfill_tiers_across_rounds() {
+        let mut slab = Slab::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        let candidates = FleetSet::try_from_indices([0]).expect("fleet");
+        let mut gate_skipped = [None; PriorityTier::DISPATCH_ORDER.len()];
+        for (seq, priority) in [200, 200, 100, 100, 10, 10].into_iter().enumerate() {
+            let key = test_key(&mut slab, 0);
+            let entry = QueueKey::new(priority, u64::try_from(seq).expect("sequence"), key);
+            queue.enqueue(key, candidates, priority, entry.seq);
+            if priority == 200 {
+                gate_skipped[PriorityTier::Gate.dispatch_index()] = Some(entry);
+            }
+        }
+        let mut backfill = Vec::new();
+        for _ in 0..12 {
+            let entry = queue
+                .fleet_next_for_dispatch(0, &gate_skipped)
+                .expect("backfill");
+            queue.record_dispatch(0, entry.priority.0);
+            backfill.push(entry.priority.0);
+        }
+        assert_eq!(
+            backfill,
+            vec![100, 100, 100, 10, 100, 100, 100, 10, 100, 100, 100, 10]
+        );
+        for _ in 0..10 {
+            assert_eq!(dispatch_next(&mut queue, 0).priority.0, 200);
+        }
+        assert_eq!(dispatch_next(&mut queue, 0).priority.0, 100);
+    }
+
+    #[test]
+    fn cross_tier_promotion_leaves_no_stale_entries_in_candidate_fleets() {
+        let mut slab = Slab::new();
+        let promoted = test_key(&mut slab, 1);
+        let gate = test_key(&mut slab, 2);
+        let candidates = FleetSet::try_from_indices([0, 1]).expect("fleets");
+        let mut queue = OperationQueue::new(2).expect("queue");
+        queue.enqueue(promoted, candidates, 10, 1);
+        queue.enqueue(gate, candidates, 200, 2);
+        assert!(queue.promote(promoted, candidates, 10, 250, 1));
+        for fleet in 0..2 {
+            assert_eq!(queue.fleet_len(fleet), 2);
+            assert_eq!(
+                queue.fleet_iter(fleet).expect("fleet").collect::<Vec<_>>(),
+                queue.global_iter().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                queue
+                    .fleet_next_for_dispatch(fleet, &[None; PriorityTier::DISPATCH_ORDER.len()])
+                    .expect("promoted")
+                    .key,
+                promoted
+            );
+        }
+        assert!(queue.dequeue(promoted, candidates, 250, 1));
+        assert!(queue.dequeue(gate, candidates, 200, 2));
+        for fleet in 0..2 {
+            assert_eq!(queue.fleet_len(fleet), 0);
+            assert!(
+                queue
+                    .fleet_next_for_dispatch(fleet, &[None; PriorityTier::DISPATCH_ORDER.len()])
+                    .is_none()
+            );
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn emptied_fleet_restarts_at_highest_tier() {
+        let mut slab = Slab::new();
+        let candidates = FleetSet::try_from_indices([0]).expect("fleet");
+        let mut queue = OperationQueue::new(1).expect("queue");
+        let keys: Vec<_> = (0..4).map(|tag| test_key(&mut slab, tag)).collect();
+        for (&key, priority) in keys.iter().zip([200, 200, 100, 10]) {
+            queue.enqueue(key, candidates, priority, key.index().into());
+        }
+        for _ in 0..11 {
+            dispatch_next(&mut queue, 0);
+        }
+        let entries: Vec<_> = queue.global_iter().collect();
+        for entry in entries {
+            assert!(queue.dequeue(entry.key, candidates, entry.priority.0, entry.seq));
+        }
+        for (&key, priority) in keys.iter().zip([10, 100, 200, 250]) {
+            queue.enqueue(key, candidates, priority, key.index().into());
+        }
+        assert_eq!(dispatch_next(&mut queue, 0).priority.0, 250);
     }
 
     #[test]

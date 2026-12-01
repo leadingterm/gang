@@ -1,8 +1,8 @@
 //! Quality-of-service (`QoS`) priority classification and `cgroup` v2 `cpu.weight` mapping.
 //!
-//! Priority stays higher-runs-first across the scheduler. This module owns the single mapping from
-//! `REAPI` `ExecutionPolicy.priority` onto [`PriorityTier`] and [`CpuWeight`], plus the gate-tier
-//! audit marker emitted when a caller submits gate-priority work (`priority >= 200`).
+//! Priority stays higher-runs-first within each dispatch tier. This module owns the mapping from
+//! `REAPI` `ExecutionPolicy.priority` onto [`PriorityTier`], dispatch share and [`CpuWeight`],
+//! plus the gate-tier audit marker emitted for gate-priority work (`priority >= 200`).
 
 use std::fmt;
 
@@ -28,6 +28,26 @@ pub enum PriorityTier {
 }
 
 impl PriorityTier {
+    pub(crate) const DISPATCH_ORDER: [Self; 3] = [Self::Gate, Self::Interactive, Self::Background];
+
+    pub(crate) const fn dispatch_index(self) -> usize {
+        match self {
+            Self::Gate => 0,
+            Self::Interactive => 1,
+            Self::Background => 2,
+        }
+    }
+
+    /// Number of assignments per round while this tier has dispatchable work.
+    #[must_use]
+    pub const fn dispatch_weight(self) -> u32 {
+        match self {
+            Self::Gate => 10,
+            Self::Interactive => 3,
+            Self::Background => 1,
+        }
+    }
+
     /// Classifies an `REAPI` `ExecutionPolicy.priority` into its [`PriorityTier`].
     #[must_use]
     pub const fn from_priority(priority: i32) -> Self {
