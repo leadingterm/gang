@@ -1380,9 +1380,19 @@ mod tests {
         }
         .encoded_len() as u64;
         assert!(oversized_digest.size() > limit);
-        let capacity = NonZeroBytes::new(gang_types::Bytes::new(limit)).expect("nonzero");
-        let budget = InflightBlobBudget::new(capacity);
-        let svc = CasService::with_defaults(Arc::clone(&store), budget.clone());
+        let budget = InflightBlobBudget::new(NonZeroBytes::kib(64));
+        assert!(
+            root_digest.size() + small_digest.size() + oversized_digest.size() < budget.capacity()
+        );
+        let svc = CasService::new(
+            Arc::clone(&store),
+            budget.clone(),
+            CasConfig {
+                max_batch_total_size_bytes: NonZeroBytes::new(gang_types::Bytes::new(limit))
+                    .expect("nonzero"),
+                ..CasConfig::default()
+            },
+        );
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut stream = svc
                 .get_tree(Request::new(GetTreeRequest {
@@ -1401,6 +1411,115 @@ mod tests {
             let error = stream.next().await.expect("error").expect_err("oversized");
             assert_eq!(error.code(), Code::ResourceExhausted);
             assert_eq!(store.read_counts.lock().get(&oversized_digest), None);
+            drop(stream);
+
+            let mut skipped = svc
+                .get_tree(Request::new(GetTreeRequest {
+                    root_digest: Some(to_proto(&root_digest).expect("root")),
+                    page_size: 4,
+                    page_token: encode_tree_token(root_digest, 3),
+                    digest_function: digest_function::Value::Sha256 as i32,
+                    ..Default::default()
+                }))
+                .await
+                .expect("tree with skip")
+                .into_inner();
+            let error = skipped.next().await.expect("error").expect_err("oversized");
+            assert_eq!(error.code(), Code::ResourceExhausted);
+            let counts = store.read_counts.lock();
+            assert_eq!(counts.get(&root_digest), Some(&2));
+            assert_eq!(counts.get(&small_digest), Some(&2));
+            assert_eq!(counts.get(&oversized_digest), None);
+        })
+        .await
+        .expect("deadline");
+        assert_eq!(budget.available(), budget.capacity());
+    }
+
+    #[tokio::test]
+    async fn get_tree_does_not_prefetch_past_page_byte_limit() {
+        let store = Arc::new(ConcurrentStore::default());
+        let leaf = |name: &str| Directory {
+            files: vec![FileNode {
+                name: name.to_owned(),
+                digest: Some(to_proto(&Digest::EMPTY).expect("empty")),
+                is_executable: false,
+                node_properties: None,
+            }],
+            ..Default::default()
+        };
+        let left = leaf("left");
+        let right = leaf("rght");
+        let left_digest = store.inner.insert(left.encode_to_vec());
+        let right_digest = store.inner.insert(right.encode_to_vec());
+        let root = Directory {
+            directories: [left_digest, right_digest]
+                .iter()
+                .enumerate()
+                .map(|(index, digest)| DirectoryNode {
+                    name: format!("child-{index}"),
+                    digest: Some(to_proto(digest).expect("digest")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let root_digest = store.inner.insert(root.encode_to_vec());
+        let limit = GetTreeResponse {
+            directories: vec![root.clone(), left.clone()],
+            next_page_token: encode_tree_token(root_digest, 0),
+        }
+        .encoded_len() as u64;
+        assert!(super::directory_entry_bytes(left_digest.size()) <= limit);
+        assert!(super::directory_entry_bytes(right_digest.size()) <= limit);
+        assert!(
+            GetTreeResponse {
+                directories: vec![root.clone(), left.clone(), right.clone()],
+                next_page_token: encode_tree_token(root_digest, 0),
+            }
+            .encoded_len() as u64
+                > limit
+        );
+        let budget = InflightBlobBudget::new(NonZeroBytes::kib(64));
+        assert!(root_digest.size() + left_digest.size() + right_digest.size() < budget.capacity());
+        let svc = CasService::new(
+            Arc::clone(&store),
+            budget.clone(),
+            CasConfig {
+                max_batch_total_size_bytes: NonZeroBytes::new(gang_types::Bytes::new(limit))
+                    .expect("nonzero"),
+                ..CasConfig::default()
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = svc
+                .get_tree(Request::new(GetTreeRequest {
+                    root_digest: Some(to_proto(&root_digest).expect("root")),
+                    page_size: 4,
+                    digest_function: digest_function::Value::Sha256 as i32,
+                    ..Default::default()
+                }))
+                .await
+                .expect("tree")
+                .into_inner();
+            let first = stream.next().await.expect("page").expect("first");
+            assert_eq!(first.directories, vec![root, left]);
+            assert!(!first.next_page_token.is_empty());
+            {
+                let counts = store.read_counts.lock();
+                assert_eq!(counts.get(&root_digest), Some(&1));
+                assert_eq!(counts.get(&left_digest), Some(&1));
+                assert_eq!(counts.get(&right_digest), None);
+            }
+            let second = stream.next().await.expect("page").expect("second");
+            assert_eq!(second.directories, vec![right]);
+            assert!(second.next_page_token.is_empty());
+            assert!(stream.next().await.is_none());
+            {
+                let counts = store.read_counts.lock();
+                assert_eq!(counts.get(&root_digest), Some(&1));
+                assert_eq!(counts.get(&left_digest), Some(&1));
+                assert_eq!(counts.get(&right_digest), Some(&1));
+            }
         })
         .await
         .expect("deadline");
