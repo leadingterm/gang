@@ -1543,7 +1543,7 @@ impl AuthenticationPort for AuthTls {
         ClientCertificates::Required
     }
 
-    async fn authenticate<H: AuthenticationHost>(
+    async fn authenticate<H: gang_spi::AuthenticationVerifier>(
         &self,
         _host: &H,
         _evidence: &Evidence<'_>,
@@ -1592,7 +1592,7 @@ impl AuthenticationPort for AuthOpen {
         ClientCertificates::Never
     }
 
-    async fn authenticate<H: AuthenticationHost>(
+    async fn authenticate<H: gang_spi::AuthenticationVerifier>(
         &self,
         _host: &H,
         _evidence: &Evidence<'_>,

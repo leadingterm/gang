@@ -157,8 +157,8 @@ pub(crate) fn place(
         signer.key_file = absolute(placement.ca_key(), "the placement's CA key")?;
     }
     match &mut document.database {
-        DatabaseConfig::Sqlite(sqlite) => sqlite.path = placement.database(),
-        DatabaseConfig::Postgres(_) | DatabaseConfig::Dynamodb(_) => {}
+        Some(DatabaseConfig::Sqlite(sqlite)) => sqlite.path = placement.database(),
+        Some(DatabaseConfig::Postgres(_) | DatabaseConfig::Dynamodb(_)) | None => {}
     }
     if let Some(noop) = &mut document.sandbox.noop {
         noop.scratch_dir = Some(absolute(

@@ -2527,7 +2527,7 @@ impl gang_spi::AuthenticationPort for WorkerAnonymous {
         gang_spi::ClientCertificates::Never
     }
 
-    async fn authenticate<H: gang_spi::AuthenticationHost>(
+    async fn authenticate<H: gang_spi::AuthenticationVerifier>(
         &self,
         _: &H,
         _: &gang_spi::Evidence<'_>,
@@ -2661,11 +2661,16 @@ fn worker_fleets() -> Result<gang_config::Fleets<gang_testkit::TestPlugins>, Box
 
 impl WorkerServer {
     async fn start() -> Result<Self, Box<dyn Error>> {
+        Self::start_with_role(gang_config::ServerRole::Combined).await
+    }
+
+    async fn start_with_role(role: gang_config::ServerRole) -> Result<Self, Box<dyn Error>> {
         let (public_listener, public) = worker_memory_listener();
         let (worker_listener, worker) = worker_memory_listener();
         let fleets = worker_fleets()?;
         let properties = fleets.catalog().fleets()[0].clone();
         let mut native_config = config(9001)?;
+        native_config.role = role;
         native_config.worker.connect_timeout = gang_config::WholeSeconds::from_units(2);
         let worker_config = native_config.worker.clone();
         let plugin = Arc::new(build_plugin(native_config)?);
@@ -2987,6 +2992,91 @@ async fn register_worker(
         return Err("first worker response was not Registered".into());
     };
     Ok((stream, registered.worker_id))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_role_promotes_dispatches_and_omits_public_cache() -> TestResult {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut server = WorkerServer::start_with_role(gang_config::ServerRole::Scheduler).await?;
+        let channel = server.channel().await?;
+        let caps = CapabilitiesClient::new(channel.clone())
+            .get_capabilities(GetCapabilitiesRequest::default())
+            .await?
+            .into_inner();
+        assert!(advertises_execution(&caps));
+        assert_eq!(
+            ContentAddressableStorageClient::new(channel.clone())
+                .find_missing_blobs(FindMissingBlobsRequest::default())
+                .await
+                .expect_err("scheduler CAS")
+                .code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            ActionCacheClient::new(channel.clone())
+                .get_action_result(GetActionResultRequest::default())
+                .await
+                .expect_err("scheduler AC")
+                .code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            gang_reapi::google::bytestream::byte_stream_client::ByteStreamClient::new(
+                channel.clone()
+            )
+            .read(gang_reapi::google::bytestream::ReadRequest::default())
+            .await
+            .expect_err("scheduler ByteStream")
+            .code(),
+            Code::Unimplemented
+        );
+        let dialer = server.worker.clone();
+        let cache = Endpoint::from_static("http://127.0.0.1:9001")
+            .connect_with_connector(tower::service_fn(move |_: http::Uri| {
+                let io = dialer.dial();
+                async move { Ok::<_, std::io::Error>(TokioIo::new(io)) }
+            }))
+            .await?;
+        let mut connection = WorkerConnection::connect(&server.worker).await?;
+        let (mut worker, id) = register_worker(
+            &mut connection,
+            worker_registration(&server.properties, "scheduler-role-worker", 1)?,
+        )
+        .await?;
+        let action = build_action(&[("ISA", "x86-64")])?;
+        upload_blobs(&cache, action.blobs).await?;
+        let operation = ExecutionClient::new(channel.clone())
+            .execute(ExecuteRequest {
+                action_digest: Some(action.digest.clone()),
+                skip_cache_lookup: true,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let assigned = wire_dispatch(&mut worker, &action.digest).await?;
+        wire_accept(&mut worker, &assigned.attempt)?;
+        wire_complete(&mut worker, &id, &assigned)?;
+        let result = await_response(operation).await?;
+        assert_eq!(result.result.ok_or("execution result")?.exit_code, 0);
+        drop(channel);
+        drop(cache);
+        server.stop();
+        worker.disconnect().await?;
+        drop(connection);
+        // Runtime drain refreshes use the injected owner clock, not Tokio's wall clock.
+        let finish = async {
+            loop {
+                server.clock.advance(server.renew_interval);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            stopped = &mut server.task => stopped??,
+            () = finish => unreachable!("the owner clock driver runs until server shutdown"),
+        }
+        Ok::<(), Box<dyn Error>>(())
+    })
+    .await?
 }
 
 async fn submit_wire_action(

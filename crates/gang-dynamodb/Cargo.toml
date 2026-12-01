@@ -24,6 +24,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 aws-credential-types.workspace = true
 gang-testkit.workspace = true
 tokio.workspace = true

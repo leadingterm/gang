@@ -11,6 +11,9 @@ use gang_types::{FleetName, Isa, MAX_FLEETS, ProviderName, RoleName, Url};
 /// helps is [`gang_types::Fix::fix`].
 #[derive(Debug, thiserror::Error, gang_types::Fix)]
 pub enum ConfigError {
+    /// Controllers require durable state; stateless cache proxies do not.
+    #[error("database is required for combined and scheduler server roles")]
+    DatabaseRequired,
     /// CPU reclamation watermarks are inconsistent.
     #[error("invalid actions.cpu watermarks: {0}")]
     #[fix("adjust the CPU headroom and saturation watermarks")]

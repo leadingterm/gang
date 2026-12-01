@@ -5,6 +5,7 @@
 
 mod acquisition;
 mod actor;
+mod cache_limit;
 mod config;
 mod controller;
 mod engine;
@@ -43,7 +44,7 @@ pub use controller::{
     ControllerClosed, ControllerExecuteError, ControllerHandle, ControllerRegisterError,
     LearnedSlot, spawn_controller,
 };
-pub use engine::{Engine, EngineControllerSpec, EngineError, TlsSessionConnector};
+pub use engine::{Engine, EngineControllerSpec, EngineError, TlsSessionConnector, serve_cache};
 pub use gang_spi::{ControllerStores, WorkerStores};
 pub use reapi_ac::ActionCacheService;
 pub use reapi_bytestream::{ByteStreamConfig, ByteStreamService};

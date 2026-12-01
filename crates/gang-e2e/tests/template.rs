@@ -158,7 +158,7 @@ fn placement_preserves_dynamodb_configuration() -> gang_e2e::Result<()> {
     let placement = Placement::create(None)?;
     let placed = ConfigTemplate::parse(&text)?.place(&placement, Transport::Tls)?;
     let rendered = typed_rendered(&placed)?;
-    let (DatabaseConfig::Dynamodb(rendered), DatabaseConfig::Dynamodb(expected)) =
+    let (Some(DatabaseConfig::Dynamodb(rendered)), Some(DatabaseConfig::Dynamodb(expected))) =
         (&rendered.database, &original.database)
     else {
         panic!("placement must keep the dynamodb database section");
@@ -208,7 +208,7 @@ fn place_points_listeners_paths_and_endpoints_at_the_placement() -> gang_e2e::Re
         panic!("file signer expected");
     };
     assert_eq!(signer.key_file.as_path(), placement.ca_key());
-    let DatabaseConfig::Sqlite(database) = &doc.database else {
+    let Some(DatabaseConfig::Sqlite(database)) = &doc.database else {
         return Err(E2eError::Template("sqlite database expected".to_owned()));
     };
     assert_eq!(database.path, placement.database());

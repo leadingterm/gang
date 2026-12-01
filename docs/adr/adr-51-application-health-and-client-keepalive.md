@@ -1,6 +1,6 @@
 # ADR-51: Load balancers check controller health over HTTP; clients keep connections alive
 
-Status: Accepted. Partly supersedes ADR-45 (its TCP health checks).
+Status: Accepted. Partly supersedes ADR-45 (its TCP health checks). ADR-64 replaces the single-runtime health clause with separate control and public-data runtimes.
 
 ## Context
 - A frozen controller still completes TCP handshakes, so TCP health checks keep it in rotation.

@@ -68,6 +68,7 @@ pub(crate) struct S3Backend {
     config: S3CacheConfig,
     clock: Arc<dyn Clock>,
     client: OnceCell<aws_sdk_s3::Client>,
+    transport: Option<aws_smithy_runtime_api::client::http::SharedHttpClient>,
     existence: Arc<S3ExistenceCache>,
     multipart_aborts: Mutex<JoinSet<()>>,
     snapshot_etag: AsyncMutex<SnapshotVersion>,
@@ -90,12 +91,14 @@ impl S3Backend {
         config: S3CacheConfig,
         clock: Arc<dyn Clock>,
         client: OnceCell<aws_sdk_s3::Client>,
+        transport: Option<aws_smithy_runtime_api::client::http::SharedHttpClient>,
     ) -> Self {
         let existence = Arc::new(S3ExistenceCache::new(&config.tuning));
         Self {
             config,
             clock,
             client,
+            transport,
             existence,
             multipart_aborts: Mutex::new(JoinSet::new()),
             snapshot_etag: AsyncMutex::new(SnapshotVersion::Unknown),
@@ -105,7 +108,11 @@ impl S3Backend {
     pub(crate) async fn client(&self) -> &aws_sdk_s3::Client {
         self.client
             .get_or_init(|| async {
-                let sdk = gang_aws_sdk::load(&self.config.region, &self.config.client).await;
+                let mut loader = gang_aws_sdk::loader(&self.config.region, &self.config.client);
+                if let Some(transport) = &self.transport {
+                    loader = loader.http_client(transport.clone());
+                }
+                let sdk = loader.load().await;
                 let mut builder = aws_sdk_s3::config::Builder::from(&sdk)
                     .force_path_style(self.config.force_path_style);
                 if let Some(endpoint) = &self.config.endpoint {
@@ -1757,6 +1764,7 @@ mod tests {
     struct FakeS3 {
         endpoint: String,
         state: Arc<Mutex<FakeS3State>>,
+        connections: Arc<AtomicUsize>,
         server: JoinHandle<()>,
     }
 
@@ -1769,6 +1777,8 @@ mod tests {
 
     impl FakeS3 {
         async fn start(bucket: &str, clock: Arc<TestClock>) -> Result<Self, std::io::Error> {
+            use axum::serve::ListenerExt as _;
+
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
             let state = Arc::new(Mutex::new(FakeS3State::new(bucket.to_owned(), clock)));
@@ -1780,17 +1790,30 @@ mod tests {
                 .route("/{bucket}/{*key}", delete(handle_delete))
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
                 .with_state(Arc::clone(&state));
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = Arc::clone(&connections);
+            let listener = listener.tap_io(move |_| {
+                accepted.fetch_add(1, Ordering::Relaxed);
+            });
             let server = tokio::spawn(async move {
                 let _ = axum::serve(listener, router).await;
             });
             Ok(Self {
                 endpoint: format!("http://{address}"),
                 state,
+                connections,
                 server,
             })
         }
 
         async fn s3_client(&self) -> aws_sdk_s3::Client {
+            self.s3_client_with_http(gang_aws_sdk::http_client()).await
+        }
+
+        async fn s3_client_with_http(
+            &self,
+            transport: aws_smithy_runtime_api::client::http::SharedHttpClient,
+        ) -> aws_sdk_s3::Client {
             let region = Region::try_new("us-east-1").expect("valid test region");
             let settings = ClientSettings {
                 request_timeout: NonZeroDuration::from_hours(1),
@@ -1800,6 +1823,7 @@ mod tests {
                 retry_max_backoff: NonZeroDuration::from_millis(1),
             };
             let sdk = loader(&region, &settings)
+                .http_client(transport)
                 .endpoint_url(&self.endpoint)
                 .credentials_provider(Credentials::new(
                     "AKIDEXAMPLE",
@@ -1816,6 +1840,92 @@ mod tests {
                 .build();
             aws_sdk_s3::Client::from_conf(conf)
         }
+    }
+
+    #[test]
+    fn public_and_worker_s3_requests_use_distinct_runtime_pools() -> TestResult {
+        let control = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let data = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let owner = control.handle().clone();
+        let result = control.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                split_pools(owner, data.handle().clone()),
+            )
+            .await?
+        });
+        data.shutdown_timeout(Duration::from_secs(1));
+        control.shutdown_timeout(Duration::from_secs(1));
+        result
+    }
+
+    async fn split_pools(
+        control: tokio::runtime::Handle,
+        data: tokio::runtime::Handle,
+    ) -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_800_000_000_000,
+        )));
+        let fake = FakeS3::start("runtime-test", clock.clone()).await?;
+        let transport = gang_aws_sdk::http_client_for_runtimes(control, data.clone());
+        let client = fake.s3_client_with_http(transport).await;
+        let config: S3CacheConfig = serde_json::from_value(json!({
+            "region": "us-east-1", "bucket": "runtime-test", "endpoint": &fake.endpoint,
+            "force_path_style": true,
+        }))?;
+        let cache = S3Cache::with_s3_client(config, clock, client);
+        let store = Arc::new(cache.s3_content_store());
+        let public = Arc::clone(&store);
+        let public_digest = Digest::from_bytes(b"public");
+        let missing = data
+            .spawn(async move {
+                let mut missing = Vec::new();
+                public.find_missing(&[public_digest], &mut missing).await?;
+                Ok::<_, PortError>(missing)
+            })
+            .await??;
+        assert_eq!(missing, vec![public_digest]);
+        assert_eq!(fake.connections.load(Ordering::Relaxed), 1);
+        worker_store_while_stalled(&store, &data).await?;
+        assert_eq!(
+            fake.connections.load(Ordering::Relaxed),
+            2,
+            "worker traffic reused the public runtime's S3 connection pool"
+        );
+        Ok(())
+    }
+
+    async fn worker_store_while_stalled(
+        store: &S3ContentStore,
+        data: &tokio::runtime::Handle,
+    ) -> TestResult {
+        let (entered, entry) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let stalled = data.spawn(async move {
+            entered.send(()).expect("stall observer");
+            released
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release data runtime");
+        });
+        entry.recv_timeout(Duration::from_secs(5))?;
+        let worker_digest = Digest::from_bytes(b"worker");
+        let mut missing = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            store.find_missing(&[worker_digest], &mut missing),
+        )
+        .await;
+        let _ = release.send(());
+        stalled.await?;
+        result??;
+        assert_eq!(missing, vec![worker_digest]);
+        Ok(())
     }
 
     fn format_http_date(timestamp: Timestamp) -> String {

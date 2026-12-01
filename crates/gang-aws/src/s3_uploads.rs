@@ -630,6 +630,7 @@ mod tests {
             config,
             Arc::new(TestClock::default()),
             OnceCell::new_with(Some(client)),
+            None,
         )))
     }
 

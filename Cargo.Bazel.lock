@@ -1,5 +1,5 @@
 {
-  "checksum": "88e5db50af6527c7104d697c40ab6b8cd9a76cd20387f994ae7768949ed5a974",
+  "checksum": "e9672f16f1ba9d40e1a7031d2957167fb2dd9300f9f98bb0ec3fc51f2f185524",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -10103,6 +10103,10 @@
             {
               "id": "thiserror 2.0.21",
               "target": "thiserror"
+            },
+            {
+              "id": "tokio 1.54.1",
+              "target": "tokio"
             }
           ],
           "selects": {}
@@ -10794,6 +10798,10 @@
             {
               "id": "aws-credential-types 1.3.1",
               "target": "aws_credential_types"
+            },
+            {
+              "id": "axum 0.8.9",
+              "target": "axum"
             }
           ],
           "selects": {}

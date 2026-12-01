@@ -27,6 +27,11 @@ const DEFAULT_READ_CHUNK: NonZeroBytes = NonZeroBytes::kib(64);
 /// Errors validating or resolving [`EngineConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, gang_spi::PortFailure)]
 pub enum EngineConfigError {
+    /// The configured RPC budget exceeds Tokio's supported semaphore capacity.
+    #[error("max_concurrent_cache_rpcs exceeds the runtime semaphore capacity")]
+    #[failure(config)]
+    CacheRpcLimit,
+
     /// Only `grpc` and `grpcs` schemes can be dialed by workers.
     #[error("{endpoint} must use grpc or grpcs, not `{scheme}`")]
     #[failure(config)]
@@ -58,6 +63,10 @@ pub enum EngineConfigError {
 /// Role-specific settings needed to run the native execution [`Engine`](crate::Engine) (`§9`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
+    /// Services exposed on the public listener.
+    pub role: gang_config::ServerRole,
+    /// Maximum concurrent public cache RPCs, including streamed responses.
+    pub max_concurrent_cache_rpcs: NonZeroUsize,
     /// The URL workers dial to reach the controller, resolved before construction.
     pub worker_endpoint: Option<Url>,
     /// The process open-file limit.
@@ -91,6 +100,8 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            role: gang_config::ServerRole::Combined,
+            max_concurrent_cache_rpcs: gang_config::DEFAULT_MAX_CONCURRENT_CACHE_RPCS,
             worker_endpoint: None,
             max_open_files: OpenFileLimit::default(),
             worker_timeout: DEFAULT_WORKER_TIMEOUT,
@@ -115,6 +126,17 @@ impl EngineConfig {
     pub fn for_controller(worker_endpoint: Url, server: &ServerConfig) -> Self {
         Self {
             worker_endpoint: Some(worker_endpoint),
+            ..Self::for_server(server)
+        }
+    }
+
+    /// Constructs listener and cache settings from `[server]`, without a worker endpoint.
+    #[must_use]
+    pub fn for_server(server: &ServerConfig) -> Self {
+        Self {
+            role: server.role,
+            max_concurrent_cache_rpcs: server.max_concurrent_cache_rpcs,
+            worker_endpoint: None,
             max_open_files: server.max_open_files,
             worker_timeout: server.worker_timeout,
             scheduler_queue_depth: server.scheduler_queue_depth,
@@ -149,6 +171,9 @@ impl EngineConfig {
     /// Returns [`EngineConfigError::EndpointScheme`] or [`EngineConfigError::EndpointHost`] if
     /// `worker_endpoint` is set to an invalid dial target.
     pub fn validate(&self) -> Result<(), EngineConfigError> {
+        if self.max_concurrent_cache_rpcs.get() > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(EngineConfigError::CacheRpcLimit);
+        }
         if let Some(url) = &self.worker_endpoint {
             if !matches!(url.scheme(), "grpc" | "grpcs") {
                 return Err(EngineConfigError::EndpointScheme {

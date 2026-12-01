@@ -1,6 +1,6 @@
 # ADR-09: One public listener serves REAPI, the API and the dashboard
 
-Status: Accepted. Replaces the HTTP/2-only public listener. Its consequence on public-certificate proxies is amended by ADR-36.
+Status: Accepted. Replaces the HTTP/2-only public listener. Its consequence on public-certificate proxies is amended by ADR-36; ADR-64 adds role-specific service composition.
 
 ## Context
 - Operators want one public name and port, and the worker port private.

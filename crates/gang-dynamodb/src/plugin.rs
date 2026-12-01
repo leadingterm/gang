@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::TransactWriteItem;
-use gang_aws_sdk::{CallError, Retryability, call_error, load};
+use gang_aws_sdk::{CallError, Retryability, call_error};
 use gang_clock::{Clock, SystemClock};
 use gang_spi::{Plugin, PluginContext, PortError};
+use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
 use crate::items::{Item, key, s};
@@ -14,6 +15,7 @@ use crate::{DynamoDbConfig, DynamoError};
 /// DynamoDB-backed state repository, leader lease and expiring records.
 pub struct DynamoDb {
     config: DynamoDbConfig,
+    runtime: Option<Handle>,
     client: OnceCell<aws_sdk_dynamodb::Client>,
     pub(crate) schema: OnceCell<()>,
     clock: Arc<dyn Clock>,
@@ -47,6 +49,7 @@ impl Plugin for DynamoDb {
         }
         Ok(Self {
             config,
+            runtime: None,
             client: OnceCell::new(),
             schema: OnceCell::new(),
             clock: Arc::new(SystemClock::new()),
@@ -55,6 +58,20 @@ impl Plugin for DynamoDb {
 }
 
 impl DynamoDb {
+    /// Builds a database whose pooled HTTP transport always runs on `runtime`.
+    ///
+    /// # Errors
+    /// Returns the same configuration errors as [`Plugin::build`].
+    pub fn build_on(
+        config: DynamoDbConfig,
+        context: &PluginContext<'_>,
+        runtime: Handle,
+    ) -> Result<Self, PortError> {
+        let mut database = Self::build(config, context)?;
+        database.runtime = Some(runtime);
+        Ok(database)
+    }
+
     /// Constructs a test database using an explicit SDK client and clock.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_client(
@@ -64,6 +81,7 @@ impl DynamoDb {
     ) -> Self {
         Self {
             config,
+            runtime: None,
             client: OnceCell::new_with(Some(client)),
             schema: OnceCell::new(),
             clock,
@@ -73,7 +91,11 @@ impl DynamoDb {
     pub(crate) async fn client(&self) -> &aws_sdk_dynamodb::Client {
         self.client
             .get_or_init(|| async {
-                let sdk = load(&self.config.region, &self.config.client).await;
+                let runtime = self.runtime.clone().unwrap_or_else(Handle::current);
+                let sdk = gang_aws_sdk::loader(&self.config.region, &self.config.client)
+                    .http_client(gang_aws_sdk::http_client_on(runtime))
+                    .load()
+                    .await;
                 let mut builder = aws_sdk_dynamodb::config::Builder::from(&sdk);
                 if let Some(endpoint) = &self.config.endpoint {
                     builder = builder.endpoint_url(endpoint.as_str());

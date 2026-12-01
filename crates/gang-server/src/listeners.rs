@@ -29,6 +29,7 @@ use crate::settings::HandshakeSettings;
 
 /// How a TLS endpoint names its certificate and authenticates its clients.
 pub(crate) struct TlsPolicy {
+    pub(crate) runtime: Option<tokio::runtime::Handle>,
     /// Names the server certificate is issued for; the first is its common name.
     pub(crate) names: Vec<SubjectName>,
     /// Whether clients must present a certificate.
@@ -345,6 +346,7 @@ where
         clock: Arc::<C>::clone(clock),
     })?;
     let (retire, retired) = watch::channel(());
+    let _runtime = policy.runtime.as_ref().map(tokio::runtime::Handle::enter);
     let incoming = acceptor.incoming(
         SharedListener {
             listener: Arc::clone(listener),
@@ -433,6 +435,7 @@ mod tests {
         let authority = Arc::new(authority(&clock).await);
         let (listener, _dialer) = memory_listener();
         let policy = TlsPolicy {
+            runtime: None,
             names: vec![SubjectName::Dns("api.example.test".to_owned())],
             alpn: Alpn::H2,
             client_auth: ClientAuth::Optional,
@@ -498,6 +501,7 @@ mod tests {
         let authority = Arc::new(authority(&clock).await);
         let (listener, dialer) = memory_listener();
         let policy = TlsPolicy {
+            runtime: None,
             names: vec![SubjectName::Dns("api.example.test".to_owned())],
             alpn: Alpn::H2,
             client_auth: ClientAuth::Optional,

@@ -4,20 +4,22 @@
 //! default client would link a second TLS crypto provider (aws-lc) next to the rest of the binary,
 //! so the TLS provider is pinned here instead.
 
-use crate::{ClientSettings, Region};
 use aws_config::{BehaviorVersion, SdkConfig};
 use aws_smithy_runtime_api::client::http::SharedHttpClient;
 use aws_smithy_types::retry::RetryConfig;
 use aws_smithy_types::timeout::TimeoutConfig;
 
-/// HTTP client using rustls with the ring provider and the platform trust store.
+use crate::transport;
+use crate::{ClientSettings, Region};
+
+/// HTTP client using ring and the platform trust store, owned by the current runtime.
+///
+/// # Panics
+/// Panics when called outside a Tokio runtime; use [`crate::http_client_on`] with an explicit
+/// handle when constructing clients outside their owner runtime.
 #[must_use]
 pub fn http_client() -> SharedHttpClient {
-    aws_smithy_http_client::Builder::new()
-        .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
-            aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
-        ))
-        .build_https()
+    transport::http_client_on(tokio::runtime::Handle::current())
 }
 
 /// SDK config loader with `region`, the timeouts and retries from `client`, and the shared HTTP

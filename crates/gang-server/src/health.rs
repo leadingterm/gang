@@ -22,6 +22,7 @@ use tokio::task::JoinSet;
 
 #[derive(Default)]
 struct Flags {
+    stateless: bool,
     serving: AtomicBool,
     leading: AtomicBool,
     promoted: AtomicBool,
@@ -32,6 +33,13 @@ struct Flags {
 pub(crate) struct Readiness(Arc<Flags>);
 
 impl Readiness {
+    pub(crate) fn cache_proxy() -> Self {
+        Self(Arc::new(Flags {
+            stateless: true,
+            ..Flags::default()
+        }))
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         let clock = crate::test_support_clock::start();
@@ -76,7 +84,11 @@ impl Readiness {
     }
 
     pub(crate) fn ready(&self) -> bool {
-        self.is_leading()
+        if self.0.stateless {
+            self.0.serving.load(Ordering::Acquire)
+        } else {
+            self.is_leading()
+        }
     }
 
     /// A promoted engine keeps fail-static admission through lease lapse until actual handoff.
@@ -89,7 +101,7 @@ impl Readiness {
     }
 
     pub(crate) fn status(&self, path: &str) -> StatusCode {
-        let available = if path == health_check().ready_path() {
+        let available = if path == health_check().ready_path() || path == "/health" {
             self.ready()
         } else if path == "/prepared" {
             self.0.serving.load(Ordering::Acquire)

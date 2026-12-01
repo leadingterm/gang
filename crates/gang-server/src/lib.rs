@@ -27,6 +27,7 @@ mod api_error;
 mod attempts;
 mod authorizer;
 mod builds;
+mod cache_proxy;
 mod cache_usage;
 mod client_address;
 mod composite;
@@ -167,3 +168,5 @@ pub use settings::{
     DeviceSettings, HandshakeSettings, LoginSettings, RequestLimits, ServerSettings, TlsSettings,
     TransportSettings,
 };
+
+pub use cache_proxy::{CacheProxy, CacheProxyGate, CacheProxyHealth};

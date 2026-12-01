@@ -746,7 +746,7 @@ fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
 fn database_ports_reach_their_plugin() -> Result<(), Box<dyn Error>> {
     let config = parse(CONFIG)?;
     let plugin_context = context();
-    let database = Database::build(config.database, &plugin_context)?;
+    let database = Database::build(config.database.ok_or("missing database")?, &plugin_context)?;
 
     let serial = CertSerial::try_new("ff")?;
     assert!(matches!(
@@ -765,7 +765,7 @@ fn database_ports_reach_their_plugin() -> Result<(), Box<dyn Error>> {
 #[test]
 fn composed_database_forwards_expiring_record_pages() -> Result<(), Box<dyn Error>> {
     let config = parse(CONFIG)?;
-    let database = Database::build(config.database, &context())?;
+    let database = Database::build(config.database.ok_or("missing database")?, &context())?;
     let kind = RecordKind::InfrastructureEvent;
     let first = RecordId::new([1; 32]);
     let second = RecordId::new([2; 32]);

@@ -1,6 +1,6 @@
 # ADR-05: Authentication is per surface, pluggable, and enforced by one per-request gate
 
-Status: Accepted
+Status: Accepted. ADR-63 separates the verification host from the credential-lifecycle host for stateless cache frontends.
 
 ## Context
 - One mechanism for every caller does not fit: operators need Gang behind a tunnel or proxy that authenticates users, and a trusted network with none.

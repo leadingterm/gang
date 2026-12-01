@@ -19,7 +19,7 @@ Every bound in the plugin tables is enforced when `gang.toml` is parsed, includi
 | Provisioner | `[provisioner.<plugin>]` | exactly one | `aws` (`gang-aws`), `local` (`gang-local`) | `ProvisionerPort`, `NodeLifecyclePort`, `ControllerIdentityPort`, `ScratchVolumePort`, `WorkloadCredentialPort` |
 | Cache | `[cache.<plugin>]` | exactly one | `s3` (`gang-aws`), `filesystem` (`gang-local`) | `CacheStorePort` |
 | Signer | `[signer.<plugin>]` | exactly one | `kms` (`gang-aws`), `file` (`gang-local`) | `CertificateSignerPort` |
-| Database | `[database.<plugin>]` | exactly one | `sqlite` (`gang-sqlite`), `postgres` (`gang-postgres`), `dynamodb` (`gang-dynamodb`) | `StateRepositoryPort`, `LeaderLeasePort`, `ExpiringRecordPort` |
+| Database | `[database.<plugin>]` | exactly one for controller roles; optional for `cache_proxy` | `sqlite` (`gang-sqlite`), `postgres` (`gang-postgres`), `dynamodb` (`gang-dynamodb`) | `StateRepositoryPort`, `LeaderLeasePort`, `ExpiringRecordPort` |
 | Sandbox | `[sandbox.<plugin>]` | one or more; each fleet's `sandbox` key picks one (typed: an unknown key is rejected with the accepted keys) | `noop` (`gang-noop`), `bwrap` (`gang-bwrap`) | `ActionIsolationPort` |
 | Identity provider | `[identity.providers.<name>.<plugin>]` | one plugin per entry; any number of entries, operator-named (`none` is reserved) | `oidc` (`gang-oidc`) | `ProofVerifierPort`, `LoginPort` |
 | Client authentication | `[authentication.clients.<plugin>]` | exactly one | `token` (`gang-authn`), `none` (`gang-authn`) | `AuthenticationPort`, `CredentialLifecyclePort` |
@@ -1015,6 +1015,35 @@ When `health_listen` is configured, every controller binds the plaintext health 
 
 ### 6.3 `gang server` Runtime
 
+- **Node role.** `[server] role` accepts `"combined"` (default), `"scheduler"` and `"cache_proxy"`.
+  `combined` serves all existing services. `scheduler` retains leadership, reconciliation,
+  execution, operations and worker cache access, but public CAS, ActionCache and ByteStream
+  calls return `UNIMPLEMENTED`. Its internal cache still supplies Action/Command reads and
+  action-result lookups during execution.
+  `cache_proxy` starts a separate stateless lifecycle: no database is required or opened, no
+  lease or reconciler runs, and no scheduler actor or worker listener is created. It serves
+  cache capabilities (execution capabilities absent), CAS, ActionCache and ByteStream;
+  execution and operations return `UNIMPLEMENTED`. It authenticates client tokens using the
+  configured signer and endpoint issuer, or admits `none` clients. Credential issuance,
+  dashboard and controller APIs belong to controller nodes. Tokens must use the proxy's
+  configured endpoint issuer and signer; proxy admission does not consult a revocation ledger.
+  `GET /health` on its public listener and `/ready` on optional `health_listen` return 200
+  while ready and 503 during drain. Shutdown stops intake and waits for admitted RPCs,
+  response streams and upload cleanup, bounded by `stop_timeout`.
+- **Runtime isolation.** Controller nodes run leadership, reconciliation, scheduling, worker
+  transport and the health socket on a dedicated control runtime. Public accept, TLS handshakes,
+  HTTP/2 and cache I/O run on a separate data runtime. `[server] control_plane_threads` is an
+  optional positive integer; omitted it selects one thread below four host CPUs and two
+  otherwise. The data runtime uses the remaining CPUs, with at least one thread even on
+  single-core hosts. Shared DynamoDB connection pools and drivers belong to control even
+  when a public request observes a principal. S3 uses distinct pools for public/data and
+  worker/control traffic; both socket registration and driver spawning use each pool's owner.
+  Both runtimes shut down after graceful drain.
+- **Cache RPC admission.** `[server] max_concurrent_cache_rpcs` is a positive integer,
+  default 1024. One process-wide public cache semaphore covers CAS, ActionCache and ByteStream,
+  holding permits through response trailers and releasing them on completion or cancellation.
+  Saturation returns `RESOURCE_EXHAUSTED` immediately. Worker cache traffic and execution
+  use their existing bounds independently; the byte budget remains separate.
 - **`Server::prepare`** (`crates/gang-server/src/server.rs`) prepares the server without listening:
   - checks the transport against the endpoint (§1.2): under `tls`, that `endpoint` is an https URL and that no `mtls` plugin is configured without it; under `plaintext`, that `endpoint` is an http or https URL;
   - establishes the certificate authority over the signer (`CertificateAuthority::establish`);

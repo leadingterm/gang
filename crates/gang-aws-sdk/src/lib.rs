@@ -14,8 +14,10 @@ mod client_settings;
 mod errors;
 mod region;
 mod sdk;
+mod transport;
 
 pub use client_settings::{ClientSettings, ClientSettingsError};
 pub use errors::{CallError, Retryability, call_error, classify};
 pub use region::{Region, RegionError};
 pub use sdk::{http_client, load, loader};
+pub use transport::{http_client_for_runtimes, http_client_on};
