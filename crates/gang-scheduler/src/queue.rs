@@ -70,6 +70,17 @@ impl FleetQueue {
         &mut self,
         previous: &[Option<QueueKey>; PriorityTier::DISPATCH_ORDER.len()],
     ) -> Option<QueueKey> {
+        let (tier, entry) = self.next_entry(previous)?;
+        if self.remaining[tier] == 0 {
+            self.remaining[tier] = PriorityTier::DISPATCH_ORDER[tier].dispatch_weight();
+        }
+        Some(entry)
+    }
+
+    fn next_entry(
+        &self,
+        previous: &[Option<QueueKey>; PriorityTier::DISPATCH_ORDER.len()],
+    ) -> Option<(usize, QueueKey)> {
         use std::ops::Bound::{Excluded, Unbounded};
 
         let entries: [Option<QueueKey>; PriorityTier::DISPATCH_ORDER.len()] =
@@ -82,11 +93,8 @@ impl FleetQueue {
             });
         for offset in 0..self.tiers.len() {
             let tier = (self.next_tier + offset) % self.tiers.len();
-            if entries[tier].is_some() {
-                if self.remaining[tier] == 0 {
-                    self.remaining[tier] = PriorityTier::DISPATCH_ORDER[tier].dispatch_weight();
-                }
-                return entries[tier];
+            if let Some(entry) = entries[tier] {
+                return Some((tier, entry));
             }
         }
         None
@@ -302,11 +310,21 @@ impl OperationQueue {
         }
     }
 
-    /// Retains a hold until dispatch/removal, or until an earlier priority/FIFO entry needs it.
+    /// Only the fleet's fair-order head may acquire or replace a hold.
+    pub(crate) fn can_hold_headroom(&self, fleet: usize, entry: QueueKey) -> bool {
+        self.by_fleet.get(fleet).is_some_and(|index| {
+            index
+                .next_entry(&[None; PriorityTier::DISPATCH_ORDER.len()])
+                .is_some_and(|(_, head)| head == entry)
+        }) && self.headroom(fleet).is_none_or(|(head, _)| entry <= head)
+    }
+
+    /// Established holds retain priority/FIFO protection across unrelated dispatch rounds.
     pub(crate) fn hold_headroom(&mut self, fleet: usize, entry: QueueKey, worker: WorkerKey) {
-        if let Some(slot) = self.headroom.get_mut(fleet)
-            && slot.is_none_or(|(head, _)| entry <= head)
-        {
+        if !self.can_hold_headroom(fleet, entry) {
+            return;
+        }
+        if let Some(slot) = self.headroom.get_mut(fleet) {
             *slot = Some((entry, worker));
         }
     }

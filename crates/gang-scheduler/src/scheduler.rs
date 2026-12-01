@@ -2565,6 +2565,80 @@ mod tests {
     }
 
     #[test]
+    fn execute_refills_cannot_renew_headroom_ahead_of_fair_tiers() {
+        for slots in [1, 2] {
+            let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+            let mut policy = default_policy();
+            policy.actions.cold_start.cpu_millicores = NonZeroU32::new(1_000).expect("cpu");
+            policy.actions.cold_start.memory = gang_config::WholeKib::from_units(1024 * 1024);
+            let mut sched = make_scheduler(&cat, policy);
+            let mut out = Effects::new();
+            let mut reg = worker_reg("small", "i-refill", 1, 8_000, 8, 100);
+            reg.max_inflight = NonZeroU32::new(slots);
+            let worker = sched.register(now(1), reg, &mut out).expect("worker");
+            let mut running = Vec::new();
+            for slot in 0..slots {
+                out.clear();
+                let name = format!("operations/initial-{slot}");
+                sched
+                    .execute(now(2), exec_req(&name, name.as_bytes(), 200), &mut out)
+                    .expect("initial");
+                running.push(extract_assign(&out).expect("initial assignment").2);
+            }
+            for priority in [200, 100, 10] {
+                for index in 0..2 {
+                    let name = format!("operations/queued-{priority}-{index}");
+                    sched
+                        .execute(now(2), exec_req(&name, name.as_bytes(), priority), &mut out)
+                        .expect("queued");
+                }
+            }
+            let mut priorities = Vec::new();
+            for dispatch in 0..28 {
+                let slot = dispatch % running.len();
+                out.clear();
+                sched.on_worker(
+                    now(3),
+                    worker,
+                    WorkerEvent::Completed(WorkerCompleted {
+                        attempt_id: running[slot].clone(),
+                        status: CompletionStatus::Ok,
+                        execution_timestamps: None,
+                    }),
+                    &mut out,
+                );
+                running[slot] = extract_assign(&out).expect("completion reuses slot").2;
+                let priority = out
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::AssignWorker { operation, .. } => Some(
+                            sched
+                                .operations()
+                                .get(*operation)
+                                .expect("operation")
+                                .priority,
+                        ),
+                        _ => None,
+                    })
+                    .expect("assigned priority");
+                priorities.push(priority);
+                let name = format!("operations/refill-{dispatch}");
+                sched
+                    .execute(now(3), exec_req(&name, name.as_bytes(), priority), &mut out)
+                    .expect("continuous execute refill");
+            }
+            let round = [
+                200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 100, 100, 100, 10,
+            ];
+            assert_eq!(
+                priorities,
+                round.repeat(2),
+                "execute refills must preserve fair turns with {slots} inflight slots"
+            );
+        }
+    }
+
+    #[test]
     fn generic_retry_yields_to_queued_gate() {
         assert_gate_precedes_retry(None);
     }

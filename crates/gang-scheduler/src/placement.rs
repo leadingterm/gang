@@ -8,7 +8,8 @@
 //! - **Queued dispatch:** shares each fleet across priority tiers with weighted round robin,
 //!   preserving `(Reverse(priority), seq, OperationKey)` within each tier. Worker-driven scans
 //!   use the same order and skip budget as fleet-wide scans.
-//! - **Headroom:** a runnable queue head blocked by occupancy holds one worker until it fits;
+//! - **Headroom:** the fleet's fair-order queue head may acquire a worker hold when blocked by
+//!   occupancy. Established holds retain priority/FIFO protection until dispatch or removal;
 //!   lower-ranked backfill continues on the other workers.
 
 use std::cmp::Ordering;
@@ -182,9 +183,7 @@ fn hold_headroom(
         return;
     }
     for fleet in op.candidates {
-        if let Some((head, _)) = queue.headroom(fleet)
-            && head < entry
-        {
+        if !queue.can_hold_headroom(fleet, entry) {
             continue;
         }
         let mut best: Option<(WorkerKey, &Worker)> = None;
@@ -947,6 +946,154 @@ mod tests {
         assert_eq!(out.len(), 1, "draining must leave room for the held Gate");
         assert_eq!(out[0].operation, gate);
         assert_eq!(out[0].worker, held);
+    }
+
+    #[test]
+    fn successive_whole_worker_holds_follow_fair_tier_order() {
+        for queued_successor in [false, true] {
+            let cat = two_fleet_catalog();
+            let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
+            let held = register_worker(&mut workers, "preferred", "held", 1, 8_000, 8);
+            let backfill = register_worker(&mut workers, "preferred", "backfill", 2, 8_000, 8);
+            let occupied = ActionResources {
+                cpu_millicores: 4_000,
+                memory: Bytes::gib(4),
+                disk: Bytes::gib(1),
+            };
+            for worker in [held, backfill] {
+                workers
+                    .commit_assignment(worker, occupied, false, false)
+                    .expect("busy");
+            }
+            let mut operations = Operations::new();
+            let mut queue = OperationQueue::new(cat.len()).expect("queue");
+            let gate = admit_op(
+                &mut operations,
+                &mut queue,
+                "operations/whole",
+                &[0],
+                200,
+                8_000,
+                8,
+            );
+            assert!(place_operation(gate, &mut operations, &mut queue, &mut workers).is_none());
+            for priority in [100, 10] {
+                admit_op(
+                    &mut operations,
+                    &mut queue,
+                    &format!("operations/lower-{priority}"),
+                    &[0],
+                    priority,
+                    4_000,
+                    4,
+                );
+            }
+            let mut out = Vec::new();
+            for round in 0..10 {
+                let small = admit_op(
+                    &mut operations,
+                    &mut queue,
+                    &format!("operations/backfill-{round}"),
+                    &[0],
+                    200,
+                    4_000,
+                    4,
+                );
+                let assignment = place_operation(small, &mut operations, &mut queue, &mut workers)
+                    .expect("Gate backfill");
+                assert_eq!(assignment.worker, backfill);
+                scan_queue_for_worker(
+                    held,
+                    20,
+                    &mut operations,
+                    &mut queue,
+                    &mut workers,
+                    &mut out,
+                );
+                assert!(
+                    out.is_empty(),
+                    "established hold must survive round {round}"
+                );
+                workers
+                    .on_attempt_aborted(
+                        backfill,
+                        assignment.reservation,
+                        true,
+                        assignment.guaranteed,
+                        assignment.assign_seq,
+                    )
+                    .expect("complete backfill");
+                assert!(operations.complete(small, &mut queue));
+            }
+            if queued_successor {
+                let next = admit_op(
+                    &mut operations,
+                    &mut queue,
+                    "operations/next",
+                    &[0],
+                    200,
+                    8_000,
+                    8,
+                );
+                assert!(place_operation(next, &mut operations, &mut queue, &mut workers).is_none());
+            }
+            workers
+                .on_attempt_aborted(held, occupied, false, false, 0)
+                .expect("drained");
+            scan_queue_for_worker(
+                held,
+                20,
+                &mut operations,
+                &mut queue,
+                &mut workers,
+                &mut out,
+            );
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].operation, gate, "established holder must dispatch");
+            let assignment = out[0];
+            let next = if queued_successor {
+                queue
+                    .global_iter()
+                    .find(|entry| entry.priority.0 == 200)
+                    .expect("successor")
+                    .key
+            } else {
+                admit_op(
+                    &mut operations,
+                    &mut queue,
+                    "operations/next",
+                    &[0],
+                    200,
+                    8_000,
+                    8,
+                )
+            };
+            assert!(place_operation(next, &mut operations, &mut queue, &mut workers).is_none());
+            workers
+                .on_attempt_aborted(
+                    held,
+                    assignment.reservation,
+                    true,
+                    assignment.guaranteed,
+                    assignment.assign_seq,
+                )
+                .expect("complete whole-worker Gate");
+            assert!(operations.complete(gate, &mut queue));
+            scan_queue_for_worker(
+                held,
+                20,
+                &mut operations,
+                &mut queue,
+                &mut workers,
+                &mut out,
+            );
+            let priorities: Vec<_> = out.iter().map(|assignment| assignment.priority).collect();
+            assert_eq!(
+                priorities,
+                [100, 10],
+                "a successor hold must yield after Gate exhausts its credit (queued={queued_successor})"
+            );
+        }
     }
 
     fn assert_blocked_tiers_yield_across_scans(fleet_scan: bool) {
