@@ -27,6 +27,38 @@ pub trait CacheStorePort: Send + Sync {
     /// The cache's own error when the store cannot be opened.
     fn content_store(&self) -> Result<Self::Content, PortError>;
 
+    /// Opens the controller's content store.
+    ///
+    /// # Errors
+    /// Returns the cache's error when the store cannot be opened.
+    fn controller_content_store(&self) -> Result<Self::Content, PortError> {
+        self.content_store()
+    }
+
+    /// Loads optional controller cache state.
+    ///
+    /// # Errors
+    /// Returns the cache's error when loading fails.
+    async fn warm_cache(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    /// Refreshes publication preconditions while the controller holds leadership.
+    ///
+    /// # Errors
+    /// Returns the cache's error if the preconditions cannot be refreshed.
+    async fn reconcile_cache(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    /// Persists optional controller cache state.
+    ///
+    /// # Errors
+    /// Returns the cache's error when persistence fails.
+    async fn flush_cache(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+
     /// Opens the action-result store for the server-owned environment version.
     ///
     /// # Errors

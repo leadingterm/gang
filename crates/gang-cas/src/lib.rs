@@ -12,6 +12,7 @@ mod lru;
 mod pins;
 mod remote;
 mod resource;
+mod small_blobs;
 mod stats;
 mod tiered;
 mod trees;
@@ -31,6 +32,7 @@ pub use lru::{BlobMode, CacheKey, EvictedEntry, InsertOutcome, PinKind, SHARD_CO
 pub use pins::CasPin;
 pub use remote::{RemoteCas, RemoteCasConfig};
 pub use resource::{ResourceName, ResourceNameError};
+pub use small_blobs::{SmallBlobCache, SmallBlobStats};
 pub use stats::CasStats;
 pub use tiered::{FetchOutcome, Tiered};
 pub use trees::{EvictedTree, TreeCache, TreeCacheConfig, TreeLease};

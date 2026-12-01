@@ -17,8 +17,8 @@ use futures::stream::{self, BoxStream, FuturesUnordered};
 use futures::{StreamExt as _, TryStreamExt as _};
 use gang_aws_sdk::call_error;
 use gang_cas::{
-    DEFAULT_ZSTD_LEVEL, compress_zstd, compress_zstd_stream, decompress_zstd_stream,
-    verify_identity_stream,
+    DEFAULT_ZSTD_LEVEL, SmallBlobCache, compress_zstd, compress_zstd_stream,
+    decompress_zstd_stream, verify_identity_stream,
 };
 use gang_clock::{Clock, Timestamp};
 use gang_spi::{
@@ -27,7 +27,7 @@ use gang_spi::{
 use gang_types::{Digest, EnvironmentName};
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tokio::task::JoinSet;
 
 use crate::config::{ExpiryAge, S3CacheConfig, S3Compression};
@@ -48,6 +48,13 @@ const MAX_MULTIPART_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 const HTTP_NOT_FOUND: u16 = 404;
 
+#[derive(Debug)]
+enum SnapshotVersion {
+    Unknown,
+    Missing,
+    Present(String),
+}
+
 /// Shared state for [`S3ContentStore`] and [`S3ActionStore`].
 pub(crate) struct S3Backend {
     config: S3CacheConfig,
@@ -55,6 +62,7 @@ pub(crate) struct S3Backend {
     client: OnceCell<aws_sdk_s3::Client>,
     existence: Arc<S3ExistenceCache>,
     multipart_aborts: Mutex<JoinSet<()>>,
+    snapshot_etag: AsyncMutex<SnapshotVersion>,
 }
 
 impl std::fmt::Debug for S3Backend {
@@ -82,6 +90,7 @@ impl S3Backend {
             client,
             existence,
             multipart_aborts: Mutex::new(JoinSet::new()),
+            snapshot_etag: AsyncMutex::new(SnapshotVersion::Unknown),
         }
     }
 
@@ -97,6 +106,155 @@ impl S3Backend {
                 aws_sdk_s3::Client::from_conf(builder.build())
             })
             .await
+    }
+
+    pub(crate) async fn warm_cache(&self) {
+        if !self.config.tuning.existence_snapshot {
+            return;
+        }
+        let epoch = self.existence.restore_epoch();
+        let key = format!(
+            "{}meta/existence-cache-v1.zst",
+            self.config.key_prefix.as_str()
+        );
+        let result = self
+            .client()
+            .await
+            .get_object()
+            .bucket(self.bucket())
+            .key(key)
+            .send()
+            .await;
+        let mut version = self.snapshot_etag.lock().await;
+        let mut body = match result {
+            Ok(output) => {
+                *version = output.e_tag().map_or(SnapshotVersion::Unknown, |etag| {
+                    SnapshotVersion::Present(etag.to_owned())
+                });
+                output.body
+            }
+            Err(error) if is_get_not_found(&error) => {
+                *version = SnapshotVersion::Missing;
+                tracing::warn!("existence snapshot is missing");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not load existence snapshot");
+                return;
+            }
+        };
+        let max = self
+            .config
+            .tuning
+            .existence_cache_entries
+            .get()
+            .saturating_mul(48)
+            .saturating_add(1024);
+        let mut data = Vec::new();
+        loop {
+            match body.try_next().await {
+                Ok(Some(chunk)) if chunk.len() <= max.saturating_sub(data.len()) => {
+                    data.extend_from_slice(&chunk);
+                }
+                Ok(Some(_)) => {
+                    tracing::warn!("existence snapshot is too large");
+                    return;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read existence snapshot");
+                    return;
+                }
+            }
+        }
+        let existence = Arc::clone(&self.existence);
+        let now = self.clock.wall();
+        match tokio::task::spawn_blocking(move || existence.restore(&data, now, epoch)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "invalid existence snapshot"),
+            Err(error) => tracing::warn!(%error, "existence snapshot task failed"),
+        }
+    }
+
+    pub(crate) async fn reconcile_cache(&self) {
+        if !self.config.tuning.existence_snapshot {
+            return;
+        }
+        let mut version = self.snapshot_etag.lock().await;
+        let key = format!(
+            "{}meta/existence-cache-v1.zst",
+            self.config.key_prefix.as_str()
+        );
+        match self
+            .client()
+            .await
+            .head_object()
+            .bucket(self.bucket())
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(output) => {
+                *version = output.e_tag().map_or(SnapshotVersion::Unknown, |etag| {
+                    SnapshotVersion::Present(etag.to_owned())
+                });
+            }
+            Err(error) if is_head_not_found(&error) => *version = SnapshotVersion::Missing,
+            Err(error) => {
+                *version = SnapshotVersion::Unknown;
+                tracing::warn!(%error, "could not refresh existence snapshot version");
+            }
+        }
+    }
+
+    pub(crate) async fn flush_cache(&self) {
+        if !self.config.tuning.existence_snapshot {
+            return;
+        }
+        let existence = Arc::clone(&self.existence);
+        let now = self.clock.wall();
+        let (data, revision) =
+            match tokio::task::spawn_blocking(move || existence.snapshot(now)).await {
+                Ok(Ok(Some(snapshot))) => snapshot,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "could not encode existence snapshot");
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "existence snapshot task failed");
+                    return;
+                }
+            };
+        let key = format!(
+            "{}meta/existence-cache-v1.zst",
+            self.config.key_prefix.as_str()
+        );
+        let mut version = self.snapshot_etag.lock().await;
+        let request = self
+            .client()
+            .await
+            .put_object()
+            .bucket(self.bucket())
+            .key(key)
+            .body(ByteStream::from(data));
+        let request = match &*version {
+            SnapshotVersion::Unknown => return,
+            SnapshotVersion::Missing => request.if_none_match("*"),
+            SnapshotVersion::Present(etag) => request.if_match(etag),
+        };
+        match request.send().await {
+            Ok(output) => {
+                *version = output.e_tag().map_or(SnapshotVersion::Unknown, |etag| {
+                    SnapshotVersion::Present(etag.to_owned())
+                });
+                self.existence.saved(revision);
+            }
+            Err(error) => {
+                *version = SnapshotVersion::Unknown;
+                tracing::warn!(%error, "could not save existence snapshot");
+            }
+        }
     }
 
     pub(crate) fn bucket(&self) -> &str {
@@ -221,12 +379,27 @@ pub(crate) fn object_key(prefix: &str, digest: Digest) -> String {
 pub struct S3ContentStore {
     backend: Arc<S3Backend>,
     prefix: String,
+    small: Option<Arc<SmallBlobCache>>,
 }
 
 impl S3ContentStore {
     pub(crate) fn new(backend: Arc<S3Backend>) -> Self {
         let prefix = cas_key_prefix(&backend.config);
-        Self { backend, prefix }
+        Self {
+            backend,
+            prefix,
+            small: None,
+        }
+    }
+
+    pub(crate) fn controller(backend: Arc<S3Backend>) -> Self {
+        let capacity = backend.config.tuning.small_blob_cache_bytes.get();
+        let max = backend.config.tuning.small_blob_max_bytes.get();
+        let mut store = Self::new(backend);
+        if capacity > 0 && max > 0 {
+            store.small = Some(store.backend.existence.small_cache(capacity, max));
+        }
+        store
     }
 
     /// Waits for cancellation-triggered multipart aborts to finish.
@@ -242,6 +415,92 @@ impl S3ContentStore {
 
     fn key(&self, digest: Digest) -> String {
         object_key(&self.prefix, digest)
+    }
+
+    fn invalidate_blob(&self, digest: &Digest) {
+        self.backend.existence.invalidate(digest);
+    }
+
+    async fn read_small(
+        &self,
+        digest: Digest,
+        range: ByteRange,
+        cache: &SmallBlobCache,
+        now: Timestamp,
+    ) -> Result<Option<BlobStream>, PortError> {
+        if let Some(bytes) = cache.get(&digest, now) {
+            return slice_small(&bytes, range).map(Some);
+        }
+        let key = self.key(digest);
+        let generation = self.backend.existence.generation();
+        let Some(output) = self.get_full_blob(digest, &key).await? else {
+            return Ok(None);
+        };
+        let modified = parse_last_modified(output.last_modified());
+        if is_expired(modified, self.backend.expiry_age(), now) {
+            self.invalidate_blob(&digest);
+            return Ok(None);
+        }
+        let length = output.content_length().and_then(|v| u64::try_from(v).ok());
+        let observation = ReadObservation { now, generation };
+        let stream = match output.content_encoding() {
+            Some("zstd") => {
+                let decoded = decompress_zstd_stream(digest, raw_read_stream(output.body));
+                verified_range_stream(
+                    digest,
+                    ByteRange::FULL,
+                    decoded.chunks,
+                    Arc::clone(&self.backend.existence),
+                    modified,
+                    observation,
+                )
+            }
+            None | Some("identity") => {
+                match self.full_read_stream(digest, key, output.body, length, modified, observation)
+                {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        self.invalidate_blob(&digest);
+                        return Err(error);
+                    }
+                }
+            }
+            _ => {
+                self.invalidate_blob(&digest);
+                return Err(PortError::refused(Rejection::DigestMismatch));
+            }
+        };
+        let mut chunks = stream.chunks;
+        let mut collected = BytesMut::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    self.invalidate_blob(&digest);
+                    return Err(error);
+                }
+            };
+            if u64::try_from(collected.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX))
+                > digest.size()
+            {
+                self.invalidate_blob(&digest);
+                return Err(PortError::refused(Rejection::DigestMismatch));
+            }
+            collected.extend_from_slice(&chunk);
+        }
+        let bytes = collected.freeze();
+        let expires_at = self.backend.existence.compute_expiry(modified, now);
+        let finished = self.backend.clock.wall();
+        if is_expired(modified, self.backend.expiry_age(), finished) {
+            self.invalidate_blob(&digest);
+            return Ok(None);
+        }
+        self.backend.existence.if_generation(generation, || {
+            cache.insert(digest, &bytes, expires_at, finished);
+        });
+        slice_small(&bytes, range).map(Some)
     }
 
     async fn get_blob(
@@ -325,7 +584,7 @@ impl S3ContentStore {
         match result {
             Ok(output) => Ok(Some(output)),
             Err(error) if is_get_not_found(&error) => {
-                self.backend.existence.invalidate(&digest);
+                self.invalidate_blob(&digest);
                 Ok(None)
             }
             Err(error) => Err(PortError::from(AwsError::from(call_error(
@@ -351,7 +610,7 @@ impl S3ContentStore {
         let head = match output {
             Ok(head) => head,
             Err(sdk_err) if is_head_not_found(&sdk_err) => {
-                self.backend.existence.invalidate(&digest);
+                self.invalidate_blob(&digest);
                 return Ok(None);
             }
             Err(sdk_err) => {
@@ -364,7 +623,7 @@ impl S3ContentStore {
 
         let last_modified = parse_last_modified(head.last_modified());
         if is_expired(last_modified, self.backend.expiry_age(), now) {
-            self.backend.existence.invalidate(&digest);
+            self.invalidate_blob(&digest);
             return Ok(None);
         }
 
@@ -372,7 +631,7 @@ impl S3ContentStore {
             .content_length()
             .and_then(|length| u64::try_from(length).ok())
         else {
-            self.backend.existence.invalidate(&digest);
+            self.invalidate_blob(&digest);
             return Err(PortError::from(AwsError::malformed(
                 "HeadObject",
                 "content_length",
@@ -385,7 +644,7 @@ impl S3ContentStore {
             Some(_) => false,
         };
         if !valid {
-            self.backend.existence.invalidate(&digest);
+            self.invalidate_blob(&digest);
             return Ok(None);
         }
 
@@ -733,7 +992,7 @@ async fn upload_one_part(
 impl ContentStore for S3ContentStore {
     fn invalidate_existence(&self, digests: &[Digest]) {
         for digest in digests {
-            self.backend.existence.invalidate(digest);
+            self.invalidate_blob(digest);
         }
     }
 
@@ -753,7 +1012,13 @@ impl ContentStore for S3ContentStore {
         let mut seen_checks = HashSet::new();
 
         for &digest in digests {
-            if digest.is_empty() || self.backend.existence.contains_fresh(&digest, now) {
+            if digest.is_empty()
+                || self
+                    .small
+                    .as_ref()
+                    .is_some_and(|cache| cache.get(&digest, now).is_some())
+                || self.backend.existence.contains_fresh(&digest, now)
+            {
                 present.insert(digest);
             } else if seen_checks.insert(digest) {
                 to_check.push(digest);
@@ -799,6 +1064,11 @@ impl ContentStore for S3ContentStore {
         }
 
         let now = self.backend.clock.wall();
+        if let Some(cache) = &self.small
+            && cache.admits(digest.size())
+        {
+            return self.read_small(digest, range, cache, now).await;
+        }
         if range.offset >= digest.size() {
             let Some(total) = self.head_blob(digest, now).await? else {
                 return Ok(None);
@@ -822,7 +1092,7 @@ impl ContentStore for S3ContentStore {
 
         let last_modified = parse_last_modified(output.last_modified());
         if is_expired(last_modified, self.backend.expiry_age(), now) {
-            self.backend.existence.invalidate(&digest);
+            self.invalidate_blob(&digest);
             return Ok(None);
         }
 
@@ -842,7 +1112,7 @@ impl ContentStore for S3ContentStore {
             )));
         }
         if !matches!(output.content_encoding(), None | Some("identity")) {
-            self.backend.existence.invalidate(&digest);
+            self.invalidate_blob(&digest);
             return Err(PortError::refused(Rejection::DigestMismatch));
         }
         if full_response && !is_full_read {
@@ -905,13 +1175,46 @@ impl ContentStore for S3ContentStore {
             return Ok(());
         }
 
-        if digest.size() <= self.backend.config.tuning.single_put_max.as_u64() {
-            self.upload_single(digest, body).await
-        } else if self.backend.config.compression == S3Compression::Zstd {
-            self.upload_compressed(digest, body).await
+        let (body, small) = if self
+            .small
+            .as_ref()
+            .is_some_and(|cache| cache.admits(digest.size()))
+        {
+            let mut chunks = body.chunks;
+            let mut buffer = BytesMut::new();
+            while let Some(chunk) = chunks.next().await {
+                let chunk = chunk?;
+                if u64::try_from(buffer.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX))
+                    > digest.size()
+                {
+                    return Err(PortError::refused(Rejection::DigestMismatch));
+                }
+                buffer.extend_from_slice(&chunk);
+            }
+            let bytes = buffer.freeze();
+            (BlobStream::from_bytes(bytes.clone()), Some(bytes))
         } else {
-            self.upload_multipart(digest, body, false).await
+            (body, None)
+        };
+        if digest.size() <= self.backend.config.tuning.single_put_max.as_u64() {
+            self.upload_single(digest, body).await?;
+        } else if self.backend.config.compression == S3Compression::Zstd {
+            self.upload_compressed(digest, body).await?;
+        } else {
+            self.upload_multipart(digest, body, false).await?;
         }
+        if let (Some(cache), Some(bytes)) = (&self.small, small) {
+            let now = self.backend.clock.wall();
+            cache.insert(
+                digest,
+                &bytes,
+                self.backend.existence.compute_expiry(Some(now), now),
+                now,
+            );
+        }
+        Ok(())
     }
 
     fn usage(&self) -> Option<EngineStore> {
@@ -921,6 +1224,19 @@ impl ContentStore for S3ContentStore {
     async fn shutdown(&self) {
         self.drain_multipart_aborts().await;
     }
+}
+
+fn slice_small(bytes: &Bytes, range: ByteRange) -> Result<BlobStream, PortError> {
+    let offset =
+        usize::try_from(range.offset).map_err(|_| PortError::refused(Rejection::OutOfRange))?;
+    if offset > bytes.len() {
+        return Err(PortError::refused(Rejection::OutOfRange));
+    }
+    let available = bytes.len() - offset;
+    let len = range.limit.map_or(available, |limit| {
+        available.min(usize::try_from(limit.get()).unwrap_or(usize::MAX))
+    });
+    Ok(BlobStream::from_bytes(bytes.slice(offset..offset + len)))
 }
 
 #[derive(Clone, Copy)]
@@ -1003,7 +1319,7 @@ impl S3ContentStore {
                 actual_bytes = len,
                 "S3 blob content length mismatch on full read"
             );
-            self.backend.existence.invalidate(&digest);
+            self.invalidate_blob(&digest);
             return Err(PortError::rejected(
                 Rejection::DigestMismatch,
                 std::io::Error::new(
@@ -1327,6 +1643,7 @@ mod tests {
         head_requests: usize,
         put_requests: usize,
         fail_upload_head: bool,
+        fail_next_snapshot_put: bool,
         get_requests: usize,
         after_range: Option<RangeReplacement>,
         create_multipart_requests: usize,
@@ -1342,6 +1659,7 @@ mod tests {
         tree_deletes: Option<Arc<CleanupGate>>,
         cleanup_unblocked: HashSet<String>,
         object_removed: Arc<tokio::sync::Notify>,
+        get_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     }
 
     impl FakeS3State {
@@ -1355,6 +1673,7 @@ mod tests {
                 head_requests: 0,
                 put_requests: 0,
                 fail_upload_head: false,
+                fail_next_snapshot_put: false,
                 get_requests: 0,
                 after_range: None,
                 create_multipart_requests: 0,
@@ -1370,6 +1689,7 @@ mod tests {
                 tree_deletes: None,
                 cleanup_unblocked: HashSet::new(),
                 object_removed: Arc::new(tokio::sync::Notify::new()),
+                get_gate: None,
             }
         }
     }
@@ -1599,7 +1919,7 @@ mod tests {
         if let Some(gate) = gate {
             gate.enter(block).await;
         }
-        let object = {
+        let (object, gate) = {
             let mut guard = state.lock();
             guard.get_requests += 1;
             if bucket != guard.bucket {
@@ -1618,8 +1938,12 @@ mod tests {
                     }
                 }
             }
-            object
+            (object, guard.get_gate.clone())
         };
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
+        }
         let Some(obj) = object else {
             return not_found_response("NoSuchKey");
         };
@@ -1741,6 +2065,10 @@ mod tests {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         guard.put_requests += 1;
+        if key.ends_with("meta/existence-cache-v1.zst") && guard.fail_next_snapshot_put {
+            guard.fail_next_snapshot_put = false;
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         let now = guard.clock.wall();
         let etag = format!("\"{}\"", Digest::from_bytes(&body).hex());
         guard.objects.insert(
@@ -2932,6 +3260,297 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn existence_snapshot_warms_a_new_controller() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let first = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+        first.warm_cache().await?;
+        let bytes = Bytes::from_static(b"snapshot entry");
+        let digest = Digest::from_bytes(&bytes);
+        first
+            .content_store()?
+            .write(digest, BlobStream::from_bytes(bytes))
+            .await?;
+        first.flush_cache().await?;
+        let writes = fake.state.lock().put_requests;
+        first.flush_cache().await?;
+        assert_eq!(fake.state.lock().put_requests, writes);
+        let second = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+        second.warm_cache().await?;
+        let mut missing = Vec::new();
+        second
+            .controller_content_store()?
+            .find_missing(&[digest], &mut missing)
+            .await?;
+        assert!(missing.is_empty());
+        assert_eq!(fake.state.lock().head_requests, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_writer_cannot_replace_newer_checkpoint() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let first = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+        first.warm_cache().await?;
+        let initial = Bytes::from_static(b"initial");
+        first
+            .content_store()?
+            .write(
+                Digest::from_bytes(&initial),
+                BlobStream::from_bytes(initial),
+            )
+            .await?;
+        first.flush_cache().await?;
+        let stale = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+        stale.warm_cache().await?;
+        let fresh = Bytes::from_static(b"new checkpoint");
+        let fresh_digest = Digest::from_bytes(&fresh);
+        first
+            .content_store()?
+            .write(fresh_digest, BlobStream::from_bytes(fresh))
+            .await?;
+        first.flush_cache().await?;
+        let old = Bytes::from_static(b"old controller");
+        stale
+            .content_store()?
+            .write(Digest::from_bytes(&old), BlobStream::from_bytes(old))
+            .await?;
+        stale.flush_cache().await?;
+        let reader = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+        reader.warm_cache().await?;
+        let mut missing = Vec::new();
+        reader
+            .content_store()?
+            .find_missing(&[fresh_digest], &mut missing)
+            .await?;
+        assert!(missing.is_empty());
+        assert_eq!(fake.state.lock().head_requests, 0);
+
+        // The successor refreshes the precondition only while it owns leadership.
+        stale.reconcile_cache().await?;
+        stale.flush_cache().await?;
+        let successor = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+        successor.warm_cache().await?;
+        let old_digest = Digest::from_bytes(b"old controller");
+        let heads = fake.state.lock().head_requests;
+        successor
+            .content_store()?
+            .find_missing(&[old_digest], &mut missing)
+            .await?;
+        assert!(missing.is_empty());
+        assert_eq!(fake.state.lock().head_requests, heads);
+
+        let after_failure = Bytes::from_static(b"after failure");
+        let after_digest = Digest::from_bytes(&after_failure);
+        stale
+            .content_store()?
+            .write(after_digest, BlobStream::from_bytes(after_failure))
+            .await?;
+        fake.state.lock().fail_next_snapshot_put = true;
+        stale.flush_cache().await?;
+        stale.reconcile_cache().await?;
+        stale.flush_cache().await?;
+        let recovered = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+        recovered.warm_cache().await?;
+        let heads = fake.state.lock().head_requests;
+        recovered
+            .content_store()?
+            .find_missing(&[after_digest], &mut missing)
+            .await?;
+        assert!(missing.is_empty());
+        assert_eq!(fake.state.lock().head_requests, heads);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_small_blobs_are_written_through_and_expire() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, Arc::clone(&clock), json!({"tuning": {
+            "small_blob_cache_bytes": "1024B", "small_blob_max_bytes": "16B", "existence_ttl": "10s"
+        }})).await?;
+        let controller = cache.controller_content_store()?;
+        let worker = cache.content_store()?;
+        assert!(controller.small.is_some());
+        assert!(worker.small.is_none());
+        let bytes = Bytes::from_static(b"small-blob");
+        let digest = Digest::from_bytes(&bytes);
+        controller
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        let range = ByteRange {
+            offset: 2,
+            limit: std::num::NonZeroU64::new(3),
+        };
+        assert_eq!(
+            controller
+                .read(digest, range)
+                .await?
+                .ok_or("missing")?
+                .collect()
+                .await?,
+            bytes.slice(2..5)
+        );
+        let mut missing = Vec::new();
+        controller.find_missing(&[digest], &mut missing).await?;
+        assert!(missing.is_empty());
+        assert_eq!(fake.state.lock().get_requests, 0);
+        assert_eq!(fake.state.lock().head_requests, 0);
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(
+            controller
+                .read(digest, ByteRange::FULL)
+                .await?
+                .ok_or("missing")?
+                .collect()
+                .await?,
+            bytes
+        );
+        assert_eq!(fake.state.lock().get_requests, 1);
+        controller.invalidate_existence(&[digest]);
+        fake.state.lock().objects.remove(&controller.key(digest));
+        assert!(controller.read(digest, ByteRange::FULL).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_read_uses_object_age_for_its_deadline() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({"tuning": {
+                "consider_expired_after": "60s", "existence_ttl": "1h"
+            }}),
+        )
+        .await?;
+        let content = cache.controller_content_store()?;
+        let bytes = Bytes::from_static(b"old blob");
+        let digest = Digest::from_bytes(&bytes);
+        fake.state.lock().objects.insert(
+            content.key(digest),
+            StoredObject {
+                data: bytes.to_vec(),
+                last_modified: clock.wall() - Duration::from_secs(50),
+                encoding: None,
+            },
+        );
+        assert_eq!(
+            content
+                .read(digest, ByteRange::FULL)
+                .await?
+                .ok_or("missing")?
+                .collect()
+                .await?,
+            bytes
+        );
+        clock.advance(Duration::from_secs(9));
+        assert!(content.read(digest, ByteRange::FULL).await?.is_some());
+        assert_eq!(fake.state.lock().get_requests, 1);
+        clock.advance(Duration::from_secs(1));
+        assert!(content.read(digest, ByteRange::FULL).await?.is_none());
+        assert_eq!(fake.state.lock().get_requests, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_put_never_populates_the_small_cache() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("different-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+        let content = cache.controller_content_store()?;
+        let bytes = Bytes::from_static(b"not persisted");
+        let digest = Digest::from_bytes(&bytes);
+        assert!(
+            content
+                .write(digest, BlobStream::from_bytes(bytes))
+                .await
+                .is_err()
+        );
+        assert!(content.read(digest, ByteRange::FULL).await?.is_none());
+        assert_eq!(fake.state.lock().get_requests, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_blobs_bypass_controller_cache() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({"tuning": {
+                "small_blob_cache_bytes": "1024B", "small_blob_max_bytes": "4B"
+            }}),
+        )
+        .await?;
+        let content = cache.controller_content_store()?;
+        let bytes = Bytes::from_static(b"too large");
+        let digest = Digest::from_bytes(&bytes);
+        content
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        for _ in 0..2 {
+            assert_eq!(
+                content
+                    .read(digest, ByteRange::FULL)
+                    .await?
+                    .ok_or("missing")?
+                    .collect()
+                    .await?,
+                bytes
+            );
+        }
+        assert_eq!(fake.state.lock().get_requests, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_and_corrupt_snapshots_leave_the_cache_cold() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let digest = Digest::from_bytes(b"absent");
+        for bytes in [None, Some(b"corrupt".as_slice())] {
+            if let Some(bytes) = bytes {
+                fake.state.lock().objects.insert(
+                    "meta/existence-cache-v1.zst".to_owned(),
+                    StoredObject {
+                        data: bytes.to_vec(),
+                        last_modified: clock.wall(),
+                        encoding: None,
+                    },
+                );
+            }
+            let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+            cache.warm_cache().await?;
+            let mut missing = Vec::new();
+            cache
+                .controller_content_store()?
+                .find_missing(&[digest], &mut missing)
+                .await?;
+            assert_eq!(missing, vec![digest]);
+        }
+        assert_eq!(fake.state.lock().head_requests, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn consider_expired_after_applies_to_cas_and_ac() -> TestResult {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
             1_794_960_000_000,
@@ -2978,6 +3597,60 @@ mod tests {
         assert_eq!(fake.state.lock().head_requests, 1);
         assert!(content.read(blob_digest, ByteRange::FULL).await?.is_none());
         assert!(actions.get(action_digest).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_negative_read_invalidates_controller_bytes() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+        let controller = cache.controller_content_store()?;
+        let worker = cache.content_store()?;
+        let bytes = Bytes::from_static(b"removed remotely");
+        let digest = Digest::from_bytes(&bytes);
+        controller
+            .write(digest, BlobStream::from_bytes(bytes))
+            .await?;
+        fake.state.lock().objects.remove(&controller.key(digest));
+        assert!(worker.read(digest, ByteRange::FULL).await?.is_none());
+        assert!(controller.read(digest, ByteRange::FULL).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_head_invalidates_an_overlapping_small_get() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+        let content = cache.controller_content_store()?;
+        let bytes = Bytes::from_static(b"overlapping get");
+        let digest = Digest::from_bytes(&bytes);
+        content.write(digest, BlobStream::from_bytes(bytes)).await?;
+        content.invalidate_existence(&[digest]);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        fake.state.lock().get_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let reader = content.clone();
+        let task = tokio::spawn(async move {
+            reader
+                .read(digest, ByteRange::FULL)
+                .await?
+                .ok_or_else(|| PortError::unavailable("missing"))?
+                .collect()
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
+        fake.state.lock().objects.remove(&content.key(digest));
+        assert!(content.head_blob(digest, clock.wall()).await?.is_none());
+        fake.state.lock().get_gate = None;
+        release.notify_one();
+        let _: Bytes = tokio::time::timeout(Duration::from_secs(5), task).await???;
+        assert!(content.read(digest, ByteRange::FULL).await?.is_none());
         Ok(())
     }
 

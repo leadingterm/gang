@@ -324,6 +324,7 @@ async fn run_leader<D: Deployment>(
         &profiles,
         Some(&mut history),
         outgoing,
+        !matches!(&result, Err(ServerError::LeadershipLost)),
     )
     .await?;
     result
@@ -366,18 +367,59 @@ async fn activate_and_serve<D: Deployment>(
                 baseline,
             );
             let periodic = flush_history_periodically(context, lease, profiles, store, records);
-            tokio::pin!(work, periodic);
+            let cache_checkpoint = cache_checkpoint_periodically(context);
+            tokio::pin!(work, periodic, cache_checkpoint);
             tokio::select! {
                 biased;
                 end = &mut hold => match end { LeaseEnd::Lost => Err(ServerError::LeadershipLost), LeaseEnd::YieldRequested => Ok(()) },
                 () = shutdown.clone() => Ok(()),
                 never = &mut periodic => match never {},
+                never = &mut cache_checkpoint => match never {},
                 result = &mut work => result,
             }
         }
         Ok(false) => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+async fn cache_checkpoint_periodically<D: Deployment>(context: &LeadContext<'_, D>) -> Infallible {
+    loop {
+        context
+            .core
+            .host
+            .clock
+            .sleep(std::time::Duration::from_mins(5))
+            .await;
+        let result = context
+            .core
+            .host
+            .clock
+            .timeout(
+                std::time::Duration::from_secs(5),
+                checkpoint_cache(context.leadership.fence(), context.cache, true),
+            )
+            .await;
+        if !matches!(result, Ok(Ok(()))) {
+            tracing::warn!("cache checkpoint failed or timed out");
+        }
+    }
+}
+
+async fn checkpoint_cache<C: CacheStorePort>(
+    fence: &gang_spi::Fence,
+    cache: &C,
+    reconcile: bool,
+) -> Result<(), gang_spi::RunError<PortError>> {
+    fence
+        .run(async |held| {
+            if reconcile {
+                cache.reconcile_cache().await?;
+                held.check().map_err(PortError::backend)?;
+            }
+            cache.flush_cache().await
+        })
+        .await
 }
 
 /// Stops mutation producers before publishing the frozen worker set and freeing authority.
@@ -388,6 +430,7 @@ async fn freeze_and_release<D: Deployment>(
     profiles: &SourceProfiles,
     history: Option<&mut (LearnedHistoryStore, Vec<gang_spi::LearnedHistory>)>,
     outgoing: &mut Option<crate::protection::Outgoing>,
+    publish_checkpoint: bool,
 ) -> Result<(), ServerError> {
     let keep_authority = async {
         loop {
@@ -458,10 +501,28 @@ async fn freeze_and_release<D: Deployment>(
             }
         }
     };
-    tokio::pin!(keep_authority, preparation);
+    let checkpoint = async {
+        if publish_checkpoint {
+            let result = context
+                .core
+                .host
+                .clock
+                .timeout(
+                    std::time::Duration::from_secs(1),
+                    checkpoint_cache(context.leadership.fence(), context.cache, false),
+                )
+                .await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::warn!("final cache checkpoint failed or timed out");
+            }
+        }
+    };
+    tokio::pin!(keep_authority, preparation, checkpoint);
     tokio::select! {
         () = &mut keep_authority => return Err(ServerError::LeadershipLost),
-        () = &mut preparation => {}
+        () = async {
+            tokio::join!(&mut checkpoint, &mut preparation);
+        } => {}
     }
     context.leadership.release(lease).await;
     Ok(())
@@ -1090,7 +1151,11 @@ impl<D: Deployment> Server<D> {
     }
 
     fn cache_stores(&self) -> Result<DeploymentStores<D>, ServerError> {
-        let content = Arc::new(self.cache.content_store().map_err(ServerError::Cache)?);
+        let content = Arc::new(
+            self.cache
+                .controller_content_store()
+                .map_err(ServerError::Cache)?,
+        );
         let actions = Arc::new(
             self.cache
                 .action_store(&self.actions.environment)
@@ -1159,6 +1224,14 @@ impl<D: Deployment> Server<D> {
     ) -> Result<(), ServerError> {
         let core = &*self.core;
         self.warn_startup();
+        let warm = core
+            .host
+            .clock
+            .timeout(std::time::Duration::from_secs(5), self.cache.warm_cache())
+            .await;
+        if !matches!(warm, Ok(Ok(()))) {
+            tracing::warn!("cache warmup failed or timed out");
+        }
         let stores = self.cache_stores()?;
         let spec = ControllerSpec {
             fleets: self.fleets.catalog(),
@@ -1548,6 +1621,242 @@ mod tests {
 
     use super::{UnauthenticatedListeners, unauthenticated_listeners};
     use crate::endpoint::EndpointRole;
+
+    #[derive(Clone, Default)]
+    struct ObservedCache {
+        warm: Arc<std::sync::atomic::AtomicUsize>,
+        flush: Arc<std::sync::atomic::AtomicUsize>,
+        controller: Arc<std::sync::atomic::AtomicUsize>,
+        worker: Arc<std::sync::atomic::AtomicUsize>,
+        reconciles: Arc<std::sync::atomic::AtomicUsize>,
+        published: Arc<std::sync::atomic::AtomicUsize>,
+        publication_value: usize,
+        hold_flush: Arc<std::sync::atomic::AtomicBool>,
+        release_flush: Arc<tokio::sync::Notify>,
+    }
+
+    impl gang_spi::CacheStorePort for ObservedCache {
+        type Content = gang_testkit::MemoryContentStore;
+        type Actions = gang_testkit::MemoryActionStore;
+        type Uploads = gang_testkit::MemoryUploadSessionStore;
+
+        fn upload_session_store(&self) -> Result<Self::Uploads, gang_spi::PortError> {
+            Ok(Self::Uploads::default())
+        }
+
+        fn content_store(&self) -> Result<Self::Content, gang_spi::PortError> {
+            self.worker
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(gang_testkit::MemoryContentStore::new())
+        }
+
+        fn controller_content_store(&self) -> Result<Self::Content, gang_spi::PortError> {
+            self.controller
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(gang_testkit::MemoryContentStore::new())
+        }
+
+        fn action_store(
+            &self,
+            _: &gang_types::EnvironmentName,
+        ) -> Result<Self::Actions, gang_spi::PortError> {
+            Ok(gang_testkit::MemoryActionStore::new())
+        }
+
+        fn worker_access(&self) -> gang_spi::StoreAccess {
+            gang_spi::StoreAccess::Direct
+        }
+
+        async fn measured_usage(
+            &self,
+        ) -> Result<Option<gang_spi::MeasuredUsage>, gang_spi::PortError> {
+            Ok(None)
+        }
+
+        async fn warm_cache(&self) -> Result<(), gang_spi::PortError> {
+            self.warm.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn reconcile_cache(&self) -> Result<(), gang_spi::PortError> {
+            self.reconciles
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn flush_cache(&self) -> Result<(), gang_spi::PortError> {
+            self.published.store(
+                self.publication_value + 1,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            self.flush.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.hold_flush.load(std::sync::atomic::Ordering::SeqCst) {
+                self.release_flush.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    struct CacheDeployment;
+
+    impl crate::Stack for CacheDeployment {
+        type Signer = gang_testkit::TestSigner;
+        type Clock = gang_clock::TestClock;
+        type Repository = gang_testkit::FakeRepository;
+        type Identity = crate::test_support::FakeVerifier;
+        type Clients = gang_authn::Anonymous;
+        type Workers = gang_authn::Anonymous;
+    }
+
+    impl crate::Deployment for CacheDeployment {
+        type Provisioner = gang_testkit::FakeProvisioner;
+        type Cache = ObservedCache;
+        type Scheduler = gang_testkit::FakeScheduler;
+        type Listener = crate::test_support::MemoryListener;
+        type Plugins = gang_testkit::TestPlugins;
+    }
+
+    #[tokio::test]
+    async fn controller_warms_checkpoints_and_flushes_its_cache() -> gang_testkit::TestResult {
+        use std::sync::atomic::Ordering;
+        let (parts, _, handles) = crate::test_support::plain_parts();
+        let cache = ObservedCache::default();
+        let parts = crate::Parts::<CacheDeployment> {
+            provisioner: parts.provisioner,
+            fleets: parts.fleets,
+            cache: cache.clone(),
+            signer: parts.signer,
+            scheduler: parts.scheduler,
+            repository: parts.repository,
+            providers: parts.providers,
+            clock: parts.clock,
+            listeners: parts.listeners,
+            controller: parts.controller,
+            clients: parts.clients,
+            workers: parts.workers,
+        };
+        let server = super::Server::prepare(parts, crate::test_support::plain_settings()).await?;
+        let (stop, stopped) = super::stop_channel();
+        let mut run = Box::pin(server.run(stopped, gang_spi::ControllerReady::channel().0));
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        assert_eq!(cache.warm.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.controller.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.worker.load(Ordering::SeqCst), 0);
+        for _ in 0..300 {
+            handles.clock.advance(std::time::Duration::from_secs(1));
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(run.as_mut()).is_pending());
+        }
+        assert_eq!(cache.flush.load(Ordering::SeqCst), 1);
+        stop.send(()).map_err(|()| "server stopped early")?;
+        run.await?;
+        assert_eq!(cache.flush.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn leadership_waits_for_final_cache_checkpoint() -> gang_testkit::TestResult {
+        use gang_clock::Clock;
+        use gang_spi::{Acquisition, ControllerId, LeaderLeasePort, Takeover};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let (parts, _, handles) = crate::test_support::plain_parts();
+        let cache = ObservedCache::default();
+        cache.hold_flush.store(true, Ordering::SeqCst);
+        let parts = crate::Parts::<CacheDeployment> {
+            provisioner: parts.provisioner,
+            fleets: parts.fleets,
+            cache: cache.clone(),
+            signer: parts.signer,
+            scheduler: parts.scheduler,
+            repository: parts.repository,
+            providers: parts.providers,
+            clock: parts.clock,
+            listeners: parts.listeners,
+            controller: parts.controller,
+            clients: parts.clients,
+            workers: parts.workers,
+        };
+        let server = super::Server::prepare(parts, crate::test_support::plain_settings()).await?;
+        let (stop, stopped) = super::stop_channel();
+        let mut run = Box::pin(server.run(stopped, gang_spi::ControllerReady::channel().0));
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        stop.send(()).map_err(|()| "server stopped early")?;
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        assert_eq!(cache.flush.load(Ordering::SeqCst), 1);
+        let now = handles.clock.wall();
+        let candidate = passive_candidate(&ControllerId::new("successor"));
+        let attempt = handles
+            .repository
+            .acquire(
+                &candidate,
+                now,
+                now,
+                now + Duration::from_mins(1),
+                Takeover::Observe,
+            )
+            .await?;
+        assert!(matches!(attempt, Acquisition::Held(_)));
+        cache.release_flush.notify_one();
+        run.await?;
+        let attempt = handles
+            .repository
+            .acquire(
+                &candidate,
+                now,
+                now,
+                now + Duration::from_mins(1),
+                Takeover::Observe,
+            )
+            .await?;
+        assert!(matches!(attempt, Acquisition::Acquired(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_leader_cannot_reconcile_or_overwrite_successor_checkpoint()
+    -> gang_testkit::TestResult {
+        use gang_clock::Clock;
+        use gang_spi::{Acquisition, ControllerId, LeaderLeasePort, Takeover};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let clock = crate::test_support::start_clock();
+        let repository = gang_testkit::FakeRepository::default();
+        let controller = ControllerId::new("old-controller");
+        let settings = gang_config::LeadershipConfig::default();
+        let ttl = settings.ttl.get();
+        let leadership =
+            crate::leadership::Leadership::new(&repository, &clock, &controller, settings);
+        let mut lease = leadership.acquire(&passive_candidate(&controller)).await?;
+        repository.fail_lease(true);
+        let mut renewal = Box::pin(leadership.hold(&mut lease));
+        assert!(futures::poll!(renewal.as_mut()).is_pending());
+        clock.advance(ttl + Duration::from_secs(1));
+        assert!(futures::poll!(renewal.as_mut()).is_pending());
+        repository.fail_lease(false);
+        let now = clock.wall();
+        let successor = passive_candidate(&ControllerId::new("successor"));
+        let acquired = repository
+            .acquire(&successor, now, now, now + ttl, Takeover::Observe)
+            .await?;
+        assert!(matches!(acquired, Acquisition::Acquired(_)));
+
+        let cache = ObservedCache::default();
+        let successor_cache = ObservedCache {
+            published: Arc::clone(&cache.published),
+            publication_value: 1,
+            ..ObservedCache::default()
+        };
+        gang_spi::CacheStorePort::flush_cache(&successor_cache).await?;
+        let result = super::checkpoint_cache(leadership.fence(), &cache, true).await;
+        assert!(result.is_err(), "expired leader must not checkpoint");
+        assert_eq!(cache.reconciles.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.flush.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.published.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
 
     fn passive_candidate(holder: &gang_spi::ControllerId) -> gang_spi::LeaseCandidate {
         gang_spi::LeaseCandidate {

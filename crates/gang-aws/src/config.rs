@@ -444,6 +444,30 @@ pub struct S3Tuning {
     pub existence_cache_entries: NonZeroUsize,
     /// Maximum duration a positive existence entry remains fresh in memory. Defaults to `1h`.
     pub existence_ttl: NonZeroDuration,
+    /// Controller small-blob payload capacity; zero disables it.
+    #[serde(skip_serializing_if = "is_default_small_blob_cache_bytes")]
+    pub small_blob_cache_bytes: Bytes,
+    /// Largest blob admitted to the controller cache.
+    #[serde(skip_serializing_if = "is_default_small_blob_max_bytes")]
+    pub small_blob_max_bytes: Bytes,
+    /// Persist the controller existence cache across restarts.
+    #[serde(skip_serializing_if = "is_default_existence_snapshot")]
+    pub existence_snapshot: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_small_blob_cache_bytes(value: &Bytes) -> bool {
+    *value == Bytes::mib(256)
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_small_blob_max_bytes(value: &Bytes) -> bool {
+    *value == Bytes::kib(256)
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_existence_snapshot(value: &bool) -> bool {
+    *value
 }
 
 impl Default for S3Tuning {
@@ -459,6 +483,9 @@ impl Default for S3Tuning {
             single_put_max: SinglePutMax::MIN,
             existence_cache_entries: NonZeroUsize::MIN.saturating_add(1_048_575),
             existence_ttl: NonZeroDuration::from_hours(1),
+            small_blob_cache_bytes: Bytes::mib(256),
+            small_blob_max_bytes: Bytes::kib(256),
+            existence_snapshot: true,
         }
     }
 }
