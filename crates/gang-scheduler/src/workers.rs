@@ -806,7 +806,7 @@ impl WorkerRegistry {
 
     /// Commits a placement assignment onto `key`: reserves ledger capacity, increments inflight
     /// and optional gate counters, and stamps `last_assigned_seq`.
-    /// `is_gate` controls QoS accounting; `guaranteed` protects an explicit client CPU floor.
+    /// `is_gate` controls `QoS` accounting; `guaranteed` protects an explicit client CPU floor.
     ///
     /// # Errors
     ///
