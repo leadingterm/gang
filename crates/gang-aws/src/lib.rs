@@ -46,6 +46,7 @@ mod launch_failure;
 mod lifecycle;
 mod names;
 mod plugin;
+mod s3_chunks;
 mod s3_existence;
 mod s3_store;
 mod s3_uploads;
@@ -74,9 +75,9 @@ mod warm_scenarios;
 pub use cache::S3Cache;
 pub use config::{
     AwsConfig, AwsFleetOptions, Capacity, CooldownPolicy, ExpiryAge, KmsSignerConfig,
-    RetrySpotAfter, S3CacheConfig, S3Compression, S3Tuning, SinglePutMax, SinglePutMaxError,
-    SpotFallback, UsageInterval, UsageIntervalError, WorkloadTokenAlgorithm, WorkloadTokenConfig,
-    WorkloadTokenTtl,
+    RetrySpotAfter, S3CacheConfig, S3Chunking, S3Compression, S3Tuning, SinglePutMax,
+    SinglePutMaxError, SpotFallback, UsageInterval, UsageIntervalError, WorkloadTokenAlgorithm,
+    WorkloadTokenConfig, WorkloadTokenTtl,
 };
 pub use errors::{AwsError, ScratchError};
 pub use names::{AwsNameError, BucketName, FleetTagKey, KeyId, KeyPrefix, MountPoint};

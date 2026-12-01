@@ -362,6 +362,21 @@ pub enum S3Compression {
     Zstd,
 }
 
+/// Chunking used for newly written S3 CAS objects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum S3Chunking {
+    /// Store each blob as one object.
+    #[default]
+    None,
+    /// Store large blobs as content-defined chunks.
+    Fastcdc,
+}
+
+fn is_default_chunking(value: &S3Chunking) -> bool {
+    *value == S3Chunking::None
+}
+
 /// Settings for the `S3Cache` plugin, read from the `[cache.s3]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -383,6 +398,9 @@ pub struct S3CacheConfig {
     /// Encoding for new CAS objects. Defaults to `none`; both encodings remain readable.
     #[serde(default)]
     pub compression: S3Compression,
+    /// Chunking for new large CAS objects. Defaults to `none`.
+    #[serde(default, skip_serializing_if = "is_default_chunking")]
+    pub chunking: S3Chunking,
     /// Retry, multipart upload and expiry tuning. Defaults to 6 retries, a 300 millisecond
     /// retry delay, 50% jitter, 10 concurrent uploads, a 5 MiB retry buffer and no expiry.
     /// See [`S3Tuning`] for each field.
@@ -737,9 +755,28 @@ mod tests {
     use gang_types::FleetName;
     use serde_json::json;
 
-    use super::{AwsConfig, AwsFleetOptions, RetrySpotAfter};
+    use super::{AwsConfig, AwsFleetOptions, RetrySpotAfter, S3CacheConfig, S3Chunking};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn s3_chunking_config_is_opt_in() -> TestResult {
+        let base = json!({"region": "us-east-1", "bucket": "example-bucket"});
+        let default: S3CacheConfig = serde_json::from_value(base.clone())?;
+        assert_eq!(default.chunking, S3Chunking::None);
+        assert!(serde_json::to_value(&default)?.get("chunking").is_none());
+        let mut configured = base;
+        configured["chunking"] = json!("none");
+        let explicit: S3CacheConfig = serde_json::from_value(configured.clone())?;
+        assert_eq!(explicit, default);
+        configured["chunking"] = json!("fastcdc");
+        let parsed: S3CacheConfig = serde_json::from_value(configured.clone())?;
+        assert_eq!(parsed.chunking, S3Chunking::Fastcdc);
+        assert_eq!(serde_json::to_value(parsed)?["chunking"], "fastcdc");
+        configured["chunking"] = json!("invalid");
+        assert!(serde_json::from_value::<S3CacheConfig>(configured).is_err());
+        Ok(())
+    }
 
     #[test]
     fn observation_intervals_default_and_reject_zero() -> TestResult {
