@@ -2658,25 +2658,26 @@ mod tests {
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
         let mut sched = make_scheduler(&cat, default_policy());
         let mut out = Effects::new();
-        let mut reg = worker_reg("small", "i-single-refill", 1, 8_000, 8, 100);
-        reg.max_inflight = Some(NonZeroU32::MIN);
-        let worker = sched.register(now(1), reg, &mut out).expect("worker");
-        sched
-            .execute(
-                now(2),
-                exec_req("operations/initial", b"init", 100),
-                &mut out,
-            )
-            .expect("initial");
-        let (_, _, mut attempt_id, _) = extract_assign(&out).expect("initial assignment");
         let mut blocked_gate = exec_req("operations/blocked-gate", b"blocked-gate", 200);
         blocked_gate.platform_properties.insert(
             property::MEMORY_KB.to_owned(),
             (16 * 1024 * 1024).to_string(),
         );
         sched
-            .execute(now(2), blocked_gate, &mut out)
+            .execute(now(1), blocked_gate, &mut out)
             .expect("blocked gate");
+        let mut reg = worker_reg("small", "i-single-refill", 1, 8_000, 8, 100);
+        reg.max_inflight = Some(NonZeroU32::MIN);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        out.clear();
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/initial", b"init", 200),
+                &mut out,
+            )
+            .expect("initial");
+        let (_, _, mut attempt_id, _) = extract_assign(&out).expect("initial assignment");
         sched
             .execute(
                 now(2),

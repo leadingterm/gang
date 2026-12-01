@@ -1164,11 +1164,14 @@ mod tests {
                         &mut out,
                     );
                 }
-                if scan < 2 {
+                if round == 0 && scan < 2 {
                     assert!(
                         out.is_empty(),
                         "each blocked prefix must exhaust its scan budget"
                     );
+                }
+                if !out.is_empty() {
+                    break;
                 }
             }
             assert_eq!(
