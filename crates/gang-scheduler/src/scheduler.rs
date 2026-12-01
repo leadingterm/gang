@@ -2565,6 +2565,85 @@ mod tests {
     }
 
     #[test]
+    fn empty_preferred_fleet_cannot_starve_fallback_background_via_completion_dispatch() {
+        let cat = FleetCatalog::try_new(vec![
+            fleet_props("preferred", 8, None),
+            fleet_props("fallback", 8, None),
+        ])
+        .expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let mut reg = worker_reg("fallback", "i-fallback", 1, 8_000, 8, 100);
+        reg.max_inflight = Some(NonZeroU32::MIN);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        let fallback_req = |name: &str, priority: i32| {
+            let mut req = exec_req(name, name.as_bytes(), priority);
+            req.platform_properties
+                .insert(property::FLEET.to_owned(), "fallback".to_owned());
+            req
+        };
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/initial", b"init", 200),
+                &mut out,
+            )
+            .expect("initial");
+        let (_, _, mut attempt_id, _) = extract_assign(&out).expect("initial assignment");
+        for index in 0..2 {
+            let gate = format!("operations/gate-{index}");
+            sched
+                .execute(now(2), exec_req(&gate, gate.as_bytes(), 200), &mut out)
+                .expect("gate");
+            let bg = format!("operations/bg-{index}");
+            sched
+                .execute(now(2), fallback_req(&bg, 10), &mut out)
+                .expect("background");
+        }
+        let mut counts = [0; 2];
+        let mut background_wait = 0;
+        for dispatch in 0..22 {
+            out.clear();
+            sched.on_worker(
+                now(3),
+                worker,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+                &mut out,
+            );
+            let (operation, _, next_attempt, _) = extract_assign(&out).expect("reused slot");
+            attempt_id = next_attempt;
+            let priority = sched.operations().get(operation).expect("op").priority;
+            if priority == 10 {
+                counts[1] += 1;
+                background_wait = 0;
+                sched
+                    .execute(
+                        now(3),
+                        fallback_req(&format!("operations/bg-refill-{dispatch}"), 10),
+                        &mut out,
+                    )
+                    .expect("bg refill");
+            } else {
+                counts[0] += 1;
+                background_wait += 1;
+                assert!(
+                    background_wait <= 10,
+                    "empty preferred fleet starved fallback Background at dispatch {dispatch}"
+                );
+                let name = format!("operations/gate-refill-{dispatch}");
+                sched
+                    .execute(now(3), exec_req(&name, name.as_bytes(), 200), &mut out)
+                    .expect("gate refill");
+            }
+        }
+        assert_eq!(counts, [20, 2]);
+    }
+
+    #[test]
     fn execute_refills_cannot_renew_headroom_ahead_of_fair_tiers() {
         for slots in [1, 2] {
             let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");

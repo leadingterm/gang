@@ -113,6 +113,30 @@ fn select_worker(
     None
 }
 
+fn select_worker_up_to_fleet(
+    op: &Operation,
+    scanned_fleet: usize,
+    workers: &WorkerRegistry,
+    queue: &OperationQueue,
+    entry: QueueKey,
+) -> Option<WorkerKey> {
+    if !matches!(op.stage, OperationStage::Queued) {
+        return None;
+    }
+    for fleet in op.candidates {
+        if fleet > scanned_fleet {
+            break;
+        }
+        if fleet != scanned_fleet && !queue.allows_dispatch_on_fleet(fleet, entry.priority.0) {
+            continue;
+        }
+        if let Some(worker) = select_fleet_worker(op, fleet, workers, Some((queue, entry))) {
+            return Some(worker);
+        }
+    }
+    None
+}
+
 fn select_fleet_worker(
     op: &Operation,
     fleet: usize,
@@ -362,7 +386,7 @@ impl ScanTarget {
                     is_eligible(worker, op) && allows_backfill(queue, entry, key, workers)
                 })
                 .map(|_| key),
-            Self::Fleet(_) => select_worker(op, workers, Some((queue, entry))),
+            Self::Fleet(fleet) => select_worker_up_to_fleet(op, fleet, workers, queue, entry),
         }
     }
 

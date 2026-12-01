@@ -370,6 +370,21 @@ impl OperationQueue {
         }
     }
 
+    /// Returns whether `fleet` can accept cross-fleet work of `priority` without bypassing
+    /// its own credited fair-share tiers.
+    pub(crate) fn allows_dispatch_on_fleet(&self, fleet: usize, priority: i32) -> bool {
+        let Some(index) = self.by_fleet.get(fleet) else {
+            return false;
+        };
+        let tier = PriorityTier::from_priority(priority).dispatch_index();
+        index.remaining[tier] > 0
+            || index
+                .tiers
+                .iter()
+                .enumerate()
+                .all(|(i, entries)| entries.is_empty() || index.remaining[i] == 0)
+    }
+
     /// Returns whether `entry` is at the front of this fleet's current fair dispatch order.
     pub(crate) fn is_fair_head(&self, fleet: usize, entry: QueueKey) -> bool {
         let Some(index) = self.by_fleet.get(fleet) else {
