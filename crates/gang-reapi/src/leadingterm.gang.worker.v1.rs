@@ -173,7 +173,7 @@ pub struct WorkerLoad {
     /// Highest assignment admitted before the sampling interval began.
     #[prost(uint64, tag = "6")]
     pub observed_assign_seq: u64,
-    /// Smoothed CPU use by non-guaranteed active attempts.
+    /// Smoothed CPU use by active attempts without explicit client CPU floors, including gate work.
     #[prost(uint64, tag = "7")]
     pub non_guaranteed_observed_cpu_millicores: u64,
 }
@@ -283,7 +283,7 @@ pub struct Assign {
     /// Scheduler assignment sequence within this worker session.
     #[prost(uint64, tag = "15")]
     pub assign_seq: u64,
-    /// Whether this reservation is protected from reclamation.
+    /// Whether an explicit client CPU floor protects this reservation from reclamation.
     #[prost(bool, tag = "16")]
     pub guaranteed: bool,
 }

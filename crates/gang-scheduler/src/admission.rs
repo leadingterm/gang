@@ -393,6 +393,68 @@ mod tests {
     }
 
     #[test]
+    fn explicit_cpu_properties_control_protection_independently_of_qos() {
+        let cap = CapacityCatalog::new(catalog());
+        let actions = ActionsConfig::default();
+        for priority in [0, 100, 200] {
+            for floor in [
+                None,
+                Some((property::CPU_COUNT, "1")),
+                Some((property::CPU_MILLICORES, "1000")),
+            ] {
+                let mut properties =
+                    BTreeMap::from([(property::ISA.to_owned(), "x86-64".to_owned())]);
+                if let Some((key, value)) = floor {
+                    properties.insert(key.to_owned(), value.to_owned());
+                }
+                let request = AdmissionRequest {
+                    name: OperationName::try_new("operations/floor").expect("name"),
+                    action_digest: Digest::from_bytes(b"floor"),
+                    command_digest: "floor".to_owned(),
+                    platform_properties: properties,
+                    skip_cache_lookup: false,
+                    do_not_cache: false,
+                    source: None,
+                    build: None,
+                    target: None,
+                    mnemonic: None,
+                    priority,
+                    initial_watchers: 1,
+                };
+                let mut ops = Operations::new();
+                let mut queue = OperationQueue::new(1).expect("queue");
+                let outcome = admit_action(
+                    request,
+                    now(1),
+                    &actions,
+                    &cap,
+                    &mut sketch(),
+                    &mut ops,
+                    &mut queue,
+                )
+                .expect("admitted");
+                let AdmissionOutcome::Inserted {
+                    key,
+                    gate_audit,
+                    cpu_weight,
+                    ..
+                } = outcome
+                else {
+                    panic!("expected insert");
+                };
+                let op = ops.get(key).expect("operation");
+                assert_eq!(op.has_explicit_cpu_floor, floor.is_some());
+                assert_eq!(
+                    op.reservation.cpu_millicores,
+                    if floor.is_some() { 1_000 } else { 250 }
+                );
+                assert_eq!(cpu_weight, qos::weight(priority));
+                assert_eq!(gate_audit.is_some(), priority == 200);
+            }
+        }
+    }
+
+    #[test]
     fn admit_action_refuses_unknown_property() {
         let cap = CapacityCatalog::new(catalog());
         let mut sk = sketch();
