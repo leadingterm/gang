@@ -92,13 +92,12 @@ pub struct FastCdcChunker {
 }
 
 impl FastCdcChunker {
-    /// Appends input and returns the complete chunks.
+    /// Consumes input up to the next boundary, returning at most one chunk.
     #[must_use]
-    pub fn push(&mut self, input: &[u8]) -> Vec<Bytes> {
-        let mut chunks = Vec::new();
-        let mut start = 0;
-        for (index, &byte) in input.iter().enumerate() {
-            let len = self.buffer.len() + index - start;
+    pub fn next_chunk(&mut self, input: &mut &[u8]) -> Option<Bytes> {
+        let data = *input;
+        for (index, &byte) in data.iter().enumerate() {
+            let len = self.buffer.len() + index;
             if len < MIN_CHUNK_SIZE {
                 continue;
             }
@@ -112,14 +111,15 @@ impl FastCdcChunker {
                 MASK_LARGE
             };
             if len == MAX_CHUNK_SIZE || self.hash & mask == 0 {
-                self.buffer.extend_from_slice(&input[start..index]);
-                chunks.push(self.buffer.split().freeze());
+                self.buffer.extend_from_slice(&data[..index]);
+                *input = &data[index..];
                 self.hash = 0;
-                start = index;
+                return Some(self.buffer.split().freeze());
             }
         }
-        self.buffer.extend_from_slice(&input[start..]);
-        chunks
+        self.buffer.extend_from_slice(data);
+        *input = &[];
+        None
     }
 
     /// Returns the final, possibly short, chunk.
@@ -151,8 +151,10 @@ mod tests {
     fn chunks(input: &[u8], step: usize) -> Vec<Bytes> {
         let mut chunker = FastCdcChunker::default();
         let mut output = Vec::new();
-        for slice in input.chunks(step) {
-            output.extend(chunker.push(slice));
+        for mut slice in input.chunks(step) {
+            while let Some(chunk) = chunker.next_chunk(&mut slice) {
+                output.push(chunk);
+            }
         }
         output.extend(chunker.finish());
         output
@@ -173,6 +175,27 @@ mod tests {
             assert_eq!(actual, expected);
             assert_eq!(actual.concat(), data);
         }
+    }
+
+    #[test]
+    fn next_chunk_emits_one_chunk_at_a_time() {
+        let data = input();
+        let mut remaining = data.as_slice();
+        let mut chunker = FastCdcChunker::default();
+        let mut output = Vec::new();
+        let first = chunker
+            .next_chunk(&mut remaining)
+            .expect("multi-chunk input");
+        assert!(!remaining.is_empty());
+        output.push(first);
+        while let Some(chunk) = chunker.next_chunk(&mut remaining) {
+            assert!(chunk.len() <= MAX_CHUNK_SIZE);
+            output.push(chunk);
+        }
+        output.extend(chunker.finish());
+        assert!(output.len() > 1);
+        assert!(remaining.is_empty());
+        assert_eq!(output.concat(), data);
     }
 
     #[test]

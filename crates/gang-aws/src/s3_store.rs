@@ -1,7 +1,8 @@
 //! S3-backed [`ContentStore`] and [`ActionStore`] implementations via `aws-sdk-s3` and
 //! `gang-aws-sdk`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,9 +26,10 @@ use gang_spi::{
     ActionStore, BlobStream, ByteRange, CacheFlush, ContentStore, EngineStore, PortError, Rejection,
 };
 use gang_types::{Digest, EnvironmentName};
+use lru::LruCache;
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::config::{ExpiryAge, S3CacheConfig, S3Chunking, S3Compression};
@@ -73,6 +75,8 @@ pub(crate) struct S3Backend {
     existence: Arc<S3ExistenceCache>,
     multipart_aborts: Mutex<JoinSet<()>>,
     snapshot_etag: AsyncMutex<SnapshotVersion>,
+    head_permits: Semaphore,
+    corrupt_chunks: Mutex<LruCache<Digest, Arc<()>>>,
 }
 
 impl std::fmt::Debug for S3Backend {
@@ -95,6 +99,7 @@ impl S3Backend {
         transport: Option<aws_smithy_runtime_api::client::http::SharedHttpClient>,
     ) -> Self {
         let existence = Arc::new(S3ExistenceCache::new(&config.tuning));
+        let head_permits = Semaphore::new(config.tuning.head_concurrency.get());
         Self {
             config,
             clock,
@@ -103,6 +108,10 @@ impl S3Backend {
             existence,
             multipart_aborts: Mutex::new(JoinSet::new()),
             snapshot_etag: AsyncMutex::new(SnapshotVersion::Unknown),
+            head_permits,
+            corrupt_chunks: Mutex::new(LruCache::new(
+                NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN),
+            )),
         }
     }
 
@@ -450,6 +459,12 @@ impl S3ContentStore {
             self.invalidate_blob(&digest);
             return Ok(None);
         }
+        if range.offset > digest.size() {
+            return Err(PortError::refused(Rejection::OutOfRange));
+        }
+        if is_chunked(&output) {
+            return Box::pin(self.read_chunked(digest, range, output)).await;
+        }
         let length = output.content_length().and_then(|v| u64::try_from(v).ok());
         let observation = ReadObservation { now, generation };
         let stream = match output.content_encoding() {
@@ -606,15 +621,22 @@ impl S3ContentStore {
     async fn head_blob(&self, digest: Digest, now: Timestamp) -> Result<Option<u64>, PortError> {
         let generation = self.backend.existence.generation();
         let key = self.key(digest);
-        let output = self
-            .backend
-            .client()
-            .await
-            .head_object()
-            .bucket(self.backend.bucket())
-            .key(&key)
-            .send()
-            .await;
+        let output = {
+            let _permit = self
+                .backend
+                .head_permits
+                .acquire()
+                .await
+                .map_err(PortError::backend)?;
+            self.backend
+                .client()
+                .await
+                .head_object()
+                .bucket(self.backend.bucket())
+                .key(&key)
+                .send()
+                .await
+        };
 
         let head = match output {
             Ok(head) => head,
@@ -668,6 +690,81 @@ impl S3ContentStore {
             .existence
             .record_head(digest, last_modified, now, generation);
         Ok(Some(digest.size()))
+    }
+
+    fn read_whole(
+        &self,
+        digest: Digest,
+        range: ByteRange,
+        output: aws_sdk_s3::operation::get_object::GetObjectOutput,
+        full_response: bool,
+        observation: ReadObservation,
+    ) -> Result<Option<BlobStream>, PortError> {
+        let is_full_read =
+            range.offset == 0 && range.limit.is_none_or(|limit| limit.get() >= digest.size());
+        let key = self.key(digest);
+        let last_modified = parse_last_modified(output.last_modified());
+        let content_length = output
+            .content_length()
+            .and_then(|length| u64::try_from(length).ok());
+
+        if output.content_encoding() == Some("zstd") {
+            let decoded = decompress_zstd_stream(digest, raw_read_stream(output.body));
+            return Ok(Some(verified_range_stream(
+                digest,
+                range,
+                decoded.chunks,
+                Arc::clone(&self.backend.existence),
+                last_modified,
+                observation,
+            )));
+        }
+        if !matches!(output.content_encoding(), None | Some("identity")) {
+            self.invalidate_blob(&digest);
+            return Err(PortError::refused(Rejection::DigestMismatch));
+        }
+        if full_response && !is_full_read {
+            let verified = self.full_read_stream(
+                digest,
+                key,
+                output.body,
+                content_length,
+                last_modified,
+                observation,
+            )?;
+            return Ok(Some(verified_range_stream(
+                digest,
+                range,
+                verified.chunks,
+                Arc::clone(&self.backend.existence),
+                last_modified,
+                observation,
+            )));
+        }
+        if is_full_read {
+            return self
+                .full_read_stream(
+                    digest,
+                    key,
+                    output.body,
+                    content_length,
+                    last_modified,
+                    observation,
+                )
+                .map(Some);
+        }
+
+        let stream_size = content_length.unwrap_or_else(|| {
+            let available = digest.size().saturating_sub(range.offset);
+            range
+                .limit
+                .map_or(available, |limit| available.min(limit.get()))
+        });
+        let chunks = raw_read_stream(output.body);
+        Ok(Some(BlobStream {
+            size: stream_size,
+            chunks,
+        }))
     }
 
     async fn upload_single(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
@@ -1036,7 +1133,7 @@ impl ContentStore for S3ContentStore {
             let concurrency = self.backend.config.tuning.head_concurrency.get();
             let results: Vec<(Digest, bool)> = stream::iter(to_check)
                 .map(|digest| async move {
-                    let exists = self.head_blob(digest, now).await?.is_some();
+                    let exists = Box::pin(self.head_blob(digest, now)).await?.is_some();
                     Ok::<_, PortError>((digest, exists))
                 })
                 .buffer_unordered(concurrency)
@@ -1072,7 +1169,6 @@ impl ContentStore for S3ContentStore {
 
         let now = self.backend.clock.wall();
         if let Some(cache) = &self.small
-            && digest.size() < CHUNK_THRESHOLD
             && cache.admits(digest.size())
         {
             return self.read_small(digest, range, cache, now).await;
@@ -1108,69 +1204,13 @@ impl ContentStore for S3ContentStore {
             return Box::pin(self.read_chunked(digest, range, output)).await;
         }
 
-        let content_length = output
-            .content_length()
-            .and_then(|length| u64::try_from(length).ok());
-
-        if output.content_encoding() == Some("zstd") {
-            let decoded = decompress_zstd_stream(digest, raw_read_stream(output.body));
-            return Ok(Some(verified_range_stream(
-                digest,
-                range,
-                decoded.chunks,
-                Arc::clone(&self.backend.existence),
-                last_modified,
-                ReadObservation { now, generation },
-            )));
-        }
-        if !matches!(output.content_encoding(), None | Some("identity")) {
-            self.invalidate_blob(&digest);
-            return Err(PortError::refused(Rejection::DigestMismatch));
-        }
-        if full_response && !is_full_read {
-            let observation = ReadObservation { now, generation };
-            let verified = self.full_read_stream(
-                digest,
-                key,
-                output.body,
-                content_length,
-                last_modified,
-                observation,
-            )?;
-            return Ok(Some(verified_range_stream(
-                digest,
-                range,
-                verified.chunks,
-                Arc::clone(&self.backend.existence),
-                last_modified,
-                observation,
-            )));
-        }
-        if is_full_read {
-            let observation = ReadObservation { now, generation };
-            return self
-                .full_read_stream(
-                    digest,
-                    key,
-                    output.body,
-                    content_length,
-                    last_modified,
-                    observation,
-                )
-                .map(Some);
-        }
-
-        let stream_size = content_length.unwrap_or_else(|| {
-            let available = digest.size().saturating_sub(range.offset);
-            range
-                .limit
-                .map_or(available, |limit| available.min(limit.get()))
-        });
-        let chunks = raw_read_stream(output.body);
-        Ok(Some(BlobStream {
-            size: stream_size,
-            chunks,
-        }))
+        self.read_whole(
+            digest,
+            range,
+            output,
+            full_response,
+            ReadObservation { now, generation },
+        )
     }
 
     async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
@@ -1242,6 +1282,30 @@ impl ContentStore for S3ContentStore {
     }
 }
 
+fn valid_chunk_head(
+    head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
+    digest: Digest,
+) -> bool {
+    let length = head
+        .content_length()
+        .and_then(|length| u64::try_from(length).ok());
+    let encoding = head.content_encoding();
+    let metadata = head
+        .metadata()
+        .and_then(|metadata| metadata.get("gang-encoding"))
+        .map(String::as_str);
+    if metadata.is_some_and(|value| {
+        !matches!(value, "identity" | "zstd") || Some(value) != encoding.or(Some("identity"))
+    }) {
+        return false;
+    }
+    match encoding {
+        None | Some("identity") => length == Some(digest.size()),
+        Some("zstd") => length.is_some_and(|length| length > 0),
+        _ => false,
+    }
+}
+
 fn is_chunked(output: &aws_sdk_s3::operation::get_object::GetObjectOutput) -> bool {
     output
         .metadata()
@@ -1254,29 +1318,79 @@ impl S3ContentStore {
         object_key(&format!("{}chunks/sha256/", self.prefix), digest)
     }
 
-    async fn put_chunk(&self, bytes: Bytes) -> Result<Timestamp, PortError> {
-        let started = self.backend.wall();
-        let digest = Digest::from_bytes(&bytes);
-        let key = self.chunk_key(digest);
-        let client = self.backend.client().await;
-        match client
-            .head_object()
-            .bucket(self.backend.bucket())
-            .key(&key)
-            .send()
-            .await
-        {
-            Ok(head) => {
-                let modified = parse_last_modified(head.last_modified());
-                if !is_expired(modified, self.backend.expiry_age(), self.backend.wall())
-                    && (modified.is_some() || self.backend.expiry_age().is_none())
-                {
-                    return Ok(modified.unwrap_or(started));
-                }
-            }
-            Err(error) if is_head_not_found(&error) => {}
-            Err(error) => return Err(AwsError::from(call_error("HeadObject", error)).into()),
+    async fn head_chunk(
+        &self,
+        digest: Digest,
+    ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>, PortError> {
+        if self.backend.corrupt_chunks.lock().contains(&digest) {
+            return Ok(None);
         }
+        let output = {
+            let _permit = self
+                .backend
+                .head_permits
+                .acquire()
+                .await
+                .map_err(PortError::backend)?;
+            self.backend
+                .client()
+                .await
+                .head_object()
+                .bucket(self.backend.bucket())
+                .key(self.chunk_key(digest))
+                .send()
+                .await
+        };
+        match output {
+            Ok(head) if valid_chunk_head(&head, digest) => Ok(Some(head)),
+            Ok(_) => Ok(None),
+            Err(error) if is_head_not_found(&error) => Ok(None),
+            Err(error) => Err(AwsError::from(call_error("HeadObject", error)).into()),
+        }
+    }
+
+    fn chunk_refresh_age(&self) -> Duration {
+        self.backend
+            .expiry_age()
+            .map_or(Duration::from_hours(12), |age| {
+                Duration::from_secs(u64::from(age.as_secs()) / 2)
+            })
+    }
+
+    fn chunk_needs_refresh(&self, modified: Option<Timestamp>, now: Timestamp) -> bool {
+        modified.is_none_or(|modified| modified + self.chunk_refresh_age() <= now)
+    }
+
+    async fn put_chunk(&self, bytes: Bytes, force: bool) -> Result<(Digest, Timestamp), PortError> {
+        let now = self.backend.wall();
+        let started = Timestamp::from_unix_millis(now.as_unix_millis() / 1000 * 1000);
+        let digest = Digest::from_bytes(&bytes);
+        let flagged = self.backend.corrupt_chunks.lock().peek(&digest).cloned();
+        if !force
+            && flagged.is_none()
+            && let Some(head) = Box::pin(self.head_chunk(digest)).await?
+        {
+            let modified = parse_last_modified(head.last_modified());
+            if !self.chunk_needs_refresh(modified, self.backend.wall()) {
+                return Ok((digest, modified.unwrap_or(started)));
+            }
+        }
+        let result = Box::pin(self.upload_chunk_bytes(digest, bytes)).await;
+        if result.is_ok()
+            && let Some(observed) = flagged
+        {
+            let mut corrupt = self.backend.corrupt_chunks.lock();
+            if corrupt
+                .peek(&digest)
+                .is_some_and(|current| Arc::ptr_eq(current, &observed))
+            {
+                let _ = corrupt.pop(&digest);
+            }
+        }
+        result.map(|()| (digest, started))
+    }
+
+    async fn upload_chunk_bytes(&self, digest: Digest, bytes: Bytes) -> Result<(), PortError> {
         let compressed = if self.backend.config.compression == S3Compression::Zstd {
             let data = compress_zstd(&bytes, DEFAULT_ZSTD_LEVEL)?;
             (data.len() < bytes.len()).then_some(data)
@@ -1284,16 +1398,38 @@ impl S3ContentStore {
             None
         };
         let encoding = compressed.as_ref().map(|_| "zstd".to_owned());
-        client
+        self.backend
+            .client()
+            .await
             .put_object()
             .bucket(self.backend.bucket())
-            .key(key)
+            .key(self.chunk_key(digest))
             .set_content_encoding(encoding)
             .body(ByteStream::from(compressed.unwrap_or(bytes)))
             .send()
             .await
             .map_err(|error| PortError::from(AwsError::from(call_error("PutObject", error))))?;
-        Ok(started)
+        Ok(())
+    }
+
+    async fn mark_corrupt_chunk(&self, blob: Digest, chunk: Digest, etag: Option<String>) {
+        self.invalidate_blob(&blob);
+        self.backend.corrupt_chunks.lock().put(chunk, Arc::new(()));
+        if let Some(etag) = etag {
+            let result = self
+                .backend
+                .client()
+                .await
+                .delete_object()
+                .bucket(self.backend.bucket())
+                .key(self.chunk_key(chunk))
+                .if_match(etag)
+                .send()
+                .await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "failed to delete corrupt S3 chunk");
+            }
+        }
     }
 
     async fn upload_chunked(
@@ -1301,7 +1437,8 @@ impl S3ContentStore {
         digest: Digest,
         body: BlobStream,
     ) -> Result<Timestamp, PortError> {
-        let mut earliest = self.backend.wall();
+        let upload_started = self.backend.wall();
+        let mut timestamps = HashMap::new();
         let mut chunker = FastCdcChunker::default();
         let mut input = body.chunks;
         let mut hasher = Sha256::new();
@@ -1326,15 +1463,19 @@ impl S3ContentStore {
                 return Err(PortError::refused(Rejection::DigestMismatch));
             }
             hasher.update(&bytes);
-            for chunk in chunker.push(&bytes) {
+            let mut slice = bytes.as_ref();
+            while let Some(chunk) = chunker.next_chunk(&mut slice) {
+                if manifest.len() >= (s3_chunks::MAX_MANIFEST - 20) / 36 {
+                    return Err(PortError::refused(Rejection::DigestMismatch));
+                }
                 let chunk_digest = Digest::from_bytes(&chunk);
                 manifest.push(chunk_digest);
                 if unique.insert(chunk_digest) {
-                    pending.push(Box::pin(self.put_chunk(chunk)));
+                    pending.push(Box::pin(self.put_chunk(chunk, false)));
                     if pending.len() >= concurrency
-                        && let Some(modified) = pending.next().await.transpose()?
+                        && let Some((completed, modified)) = pending.next().await.transpose()?
                     {
-                        earliest = earliest.min(modified);
+                        timestamps.insert(completed, modified);
                     }
                 }
             }
@@ -1343,19 +1484,24 @@ impl S3ContentStore {
             }
         }
         if let Some(chunk) = chunker.finish() {
+            if manifest.len() >= (s3_chunks::MAX_MANIFEST - 20) / 36 {
+                return Err(PortError::refused(Rejection::DigestMismatch));
+            }
             let chunk_digest = Digest::from_bytes(&chunk);
             manifest.push(chunk_digest);
             if unique.insert(chunk_digest) {
-                pending.push(Box::pin(self.put_chunk(chunk)));
+                pending.push(Box::pin(self.put_chunk(chunk, false)));
             }
         }
-        while let Some(modified) = pending.next().await.transpose()? {
-            earliest = earliest.min(modified);
+        while let Some((chunk, modified)) = pending.next().await.transpose()? {
+            timestamps.insert(chunk, modified);
         }
         let hash: [u8; 32] = hasher.finalize().into();
         if size != digest.size() || hash != *digest.hash() {
             return Err(PortError::refused(Rejection::DigestMismatch));
         }
+        let earliest =
+            Box::pin(self.refresh_dependencies(digest, &mut timestamps, upload_started)).await?;
         let encoded = s3_chunks::encode(size, &manifest)
             .ok_or_else(|| PortError::refused(Rejection::DigestMismatch))?;
         self.backend
@@ -1369,6 +1515,44 @@ impl S3ContentStore {
             .send()
             .await
             .map_err(|error| PortError::from(AwsError::from(call_error("PutObject", error))))?;
+        Ok(earliest)
+    }
+
+    async fn refresh_dependencies(
+        &self,
+        blob: Digest,
+        timestamps: &mut HashMap<Digest, Timestamp>,
+        started: Timestamp,
+    ) -> Result<Timestamp, PortError> {
+        let now = self.backend.wall();
+        let refresh: Vec<_> = timestamps
+            .iter()
+            .filter_map(|(&chunk, &modified)| {
+                (self.chunk_refresh_age() != Duration::ZERO
+                    && self.chunk_needs_refresh(Some(modified), now))
+                .then_some(chunk)
+            })
+            .collect();
+        for chunk in refresh {
+            let bytes = Box::pin(self.load_chunk(blob, chunk, true))
+                .await?
+                .ok_or_else(|| PortError::refused(Rejection::DigestMismatch))?;
+            let (_, modified) = Box::pin(self.put_chunk(bytes, true)).await?;
+            timestamps.insert(chunk, modified);
+        }
+        let now = self.backend.wall();
+        let mut earliest = started;
+        for &modified in timestamps.values() {
+            if (self.chunk_refresh_age() != Duration::ZERO
+                && self.chunk_needs_refresh(Some(modified), now))
+                || is_expired(Some(modified), self.backend.expiry_age(), now)
+            {
+                return Err(PortError::unavailable(std::io::Error::other(
+                    "chunk freshness elapsed before manifest publication",
+                )));
+            }
+            earliest = earliest.min(modified);
+        }
         Ok(earliest)
     }
 
@@ -1408,32 +1592,19 @@ impl S3ContentStore {
             self.invalidate_blob(&digest);
             return Ok(None);
         }
-        let Some(chunks) = self.read_manifest(digest, output).await? else {
+        let Some(chunks) = Box::pin(self.read_manifest(digest, output)).await? else {
             return Ok(None);
         };
         let checks = stream::iter(chunks)
             .map(|chunk| async move {
-                let result = self
-                    .backend
-                    .client()
-                    .await
-                    .head_object()
-                    .bucket(self.backend.bucket())
-                    .key(self.chunk_key(chunk))
-                    .send()
-                    .await;
-                match result {
-                    Ok(head) => {
+                match Box::pin(self.head_chunk(chunk)).await? {
+                    Some(head) => {
                         let modified = parse_last_modified(head.last_modified());
                         let fresh = !is_expired(modified, self.backend.expiry_age(), now)
                             && (modified.is_some() || self.backend.expiry_age().is_none());
-                        Ok((fresh, modified))
+                        Ok::<_, PortError>((fresh, modified))
                     }
-                    Err(error) if is_head_not_found(&error) => Ok((false, None)),
-                    Err(error) => Err(PortError::from(AwsError::from(call_error(
-                        "HeadObject",
-                        error,
-                    )))),
+                    None => Ok((false, None)),
                 }
             })
             .buffer_unordered(self.backend.config.tuning.head_concurrency.get());
@@ -1454,7 +1625,12 @@ impl S3ContentStore {
         Ok(Some(digest.size()))
     }
 
-    async fn load_chunk(&self, blob: Digest, digest: Digest) -> Result<Option<Bytes>, PortError> {
+    async fn load_chunk(
+        &self,
+        blob: Digest,
+        digest: Digest,
+        allow_expired: bool,
+    ) -> Result<Option<Bytes>, PortError> {
         let result = self
             .backend
             .client()
@@ -1467,19 +1643,22 @@ impl S3ContentStore {
         let Some(output) = self.get_result(blob, result)? else {
             return Ok(None);
         };
-        if is_expired(
-            parse_last_modified(output.last_modified()),
-            self.backend.expiry_age(),
-            self.backend.wall(),
-        ) {
+        if !allow_expired
+            && is_expired(
+                parse_last_modified(output.last_modified()),
+                self.backend.expiry_age(),
+                self.backend.wall(),
+            )
+        {
             self.invalidate_blob(&blob);
             return Ok(None);
         }
+        let etag = output.e_tag().map(str::to_owned);
         let chunks = match output.content_encoding() {
             Some("zstd") => decompress_zstd_stream(digest, raw_read_stream(output.body)).chunks,
             None | Some("identity") => raw_read_stream(output.body),
             _ => {
-                self.invalidate_blob(&blob);
+                Box::pin(self.mark_corrupt_chunk(blob, digest, etag)).await;
                 return Ok(None);
             }
         };
@@ -1492,7 +1671,7 @@ impl S3ContentStore {
                     reason: Rejection::DigestMismatch,
                     ..
                 }) => {
-                    self.invalidate_blob(&blob);
+                    Box::pin(self.mark_corrupt_chunk(blob, digest, etag)).await;
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
@@ -1502,14 +1681,14 @@ impl S3ContentStore {
                 .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
                 > digest.size()
             {
-                self.invalidate_blob(&blob);
+                Box::pin(self.mark_corrupt_chunk(blob, digest, etag)).await;
                 return Ok(None);
             }
             data.extend_from_slice(&bytes);
         }
         let data = data.freeze();
         if Digest::from_bytes(&data) != digest {
-            self.invalidate_blob(&blob);
+            Box::pin(self.mark_corrupt_chunk(blob, digest, etag)).await;
             return Ok(None);
         }
         Ok(Some(data))
@@ -1521,7 +1700,7 @@ impl S3ContentStore {
         range: ByteRange,
         output: aws_sdk_s3::operation::get_object::GetObjectOutput,
     ) -> Result<Option<BlobStream>, PortError> {
-        let Some(manifest) = self.read_manifest(digest, output).await? else {
+        let Some(manifest) = Box::pin(self.read_manifest(digest, output)).await? else {
             return Ok(None);
         };
         let size = range.limit.map_or(digest.size() - range.offset, |limit| {
@@ -1543,7 +1722,7 @@ impl S3ContentStore {
         let Some((first, start, stop)) = selected.first().copied() else {
             return Ok(Some(BlobStream::empty()));
         };
-        let Some(first) = Box::pin(self.load_chunk(digest, first)).await? else {
+        let Some(first) = Box::pin(self.load_chunk(digest, first, false)).await? else {
             return Ok(None);
         };
         let rest = selected.into_iter().skip(1);
@@ -1552,7 +1731,7 @@ impl S3ContentStore {
             .map(move |(chunk, start, stop)| {
                 let store = store.clone();
                 async move {
-                    match Box::pin(store.load_chunk(digest, chunk)).await? {
+                    match Box::pin(store.load_chunk(digest, chunk, false)).await? {
                         Some(bytes) => Ok(bytes.slice(start..stop)),
                         None => Err(PortError::refused(Rejection::DigestMismatch)),
                     }
@@ -1995,6 +2174,7 @@ mod tests {
         head_requests: usize,
         put_requests: usize,
         fail_upload_head: bool,
+        fail_chunk_delete: bool,
         fail_next_snapshot_put: bool,
         snapshot_status: Option<StatusCode>,
         get_requests: usize,
@@ -2009,6 +2189,7 @@ mod tests {
         max_concurrent_heads: Arc<AtomicUsize>,
         head_delay: Duration,
         head_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        chunk_head_gate: Option<(Arc<tokio::sync::Notify>, Arc<Semaphore>)>,
         branch_reads: Option<Arc<CleanupGate>>,
         tree_deletes: Option<Arc<CleanupGate>>,
         cleanup_unblocked: HashSet<String>,
@@ -2031,6 +2212,7 @@ mod tests {
                 head_requests: 0,
                 put_requests: 0,
                 fail_upload_head: false,
+                fail_chunk_delete: false,
                 fail_next_snapshot_put: false,
                 snapshot_status: None,
                 get_requests: 0,
@@ -2045,6 +2227,7 @@ mod tests {
                 max_concurrent_heads: Arc::new(AtomicUsize::new(0)),
                 head_delay: Duration::ZERO,
                 head_gate: None,
+                chunk_head_gate: None,
                 branch_reads: None,
                 tree_deletes: None,
                 cleanup_unblocked: HashSet::new(),
@@ -2325,7 +2508,7 @@ mod tests {
         Path((bucket, key)): Path<(String, String)>,
         State(state): State<Arc<Mutex<FakeS3State>>>,
     ) -> Response {
-        let (delay, in_flight, max_concurrent, expected_bucket, gate, object) = {
+        let (delay, in_flight, max_concurrent, expected_bucket, gate, chunk_gate, object) = {
             let mut guard = state.lock();
             guard.head_requests += 1;
             if key.ends_with("meta/existence-cache-v1.zst")
@@ -2339,11 +2522,22 @@ mod tests {
                 Arc::clone(&guard.max_concurrent_heads),
                 guard.bucket.clone(),
                 guard.head_gate.clone(),
+                if key.contains("cas/chunks/") {
+                    guard.chunk_head_gate.clone()
+                } else {
+                    None
+                },
                 guard.objects.get(&key).cloned(),
             )
         };
         let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         max_concurrent.fetch_max(active, Ordering::SeqCst);
+        if let Some((started, release)) = chunk_gate {
+            started.notify_one();
+            if let Ok(permit) = release.acquire().await {
+                permit.forget();
+            }
+        }
         if let Some((started, release)) = gate {
             started.notify_one();
             release.notified().await;
@@ -2733,6 +2927,9 @@ mod tests {
             guard.uploads.remove(upload_id);
             guard.abort_received.notify_one();
             return StatusCode::NO_CONTENT.into_response();
+        }
+        if guard.fail_chunk_delete && key.contains("cas/chunks/") {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         if let Some(expected) = headers.get(header::IF_MATCH)
             && guard
@@ -3348,7 +3545,7 @@ mod tests {
         store
             .write(digest, BlobStream::from_bytes(bytes.clone()))
             .await?;
-        clock.advance(Duration::from_secs(50));
+        clock.advance(Duration::from_secs(20));
         store.write(digest, BlobStream::from_bytes(bytes)).await?;
         assert!(
             store
@@ -3356,7 +3553,7 @@ mod tests {
                 .existence
                 .contains_fresh(&digest, clock.wall())
         );
-        clock.advance(Duration::from_secs(10));
+        clock.advance(Duration::from_secs(40));
         assert!(
             !store
                 .backend
@@ -3385,6 +3582,308 @@ mod tests {
                 .is_err()
         );
         assert!(!fake.state.lock().objects.contains_key(&store.key(digest)));
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_heads_reject_invalid_encoding_and_length() {
+        use aws_sdk_s3::operation::head_object::HeadObjectOutput;
+        let digest = Digest::from_bytes(b"chunk");
+        let valid = HeadObjectOutput::builder().content_length(5).build();
+        assert!(valid_chunk_head(&valid, digest));
+        let wrong_length = HeadObjectOutput::builder().content_length(4).build();
+        assert!(!valid_chunk_head(&wrong_length, digest));
+        let bad_metadata = HeadObjectOutput::builder()
+            .content_length(5)
+            .metadata("gang-encoding", "bad")
+            .build();
+        assert!(!valid_chunk_head(&bad_metadata, digest));
+        let mismatched = HeadObjectOutput::builder()
+            .content_length(5)
+            .content_encoding("zstd")
+            .metadata("gang-encoding", "identity")
+            .build();
+        assert!(!valid_chunk_head(&mismatched, digest));
+    }
+
+    #[tokio::test]
+    async fn corrupt_chunks_are_overwritten_even_when_delete_fails() -> TestResult {
+        for wrong_length in [true, false] {
+            let clock = test_clock();
+            let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+            let store = make_cache(&fake, clock, json!({"chunking": "fastcdc"}))
+                .await?
+                .s3_content_store();
+            let bytes = chunk_payload();
+            let digest = Digest::from_bytes(&bytes);
+            store
+                .write(digest, BlobStream::from_bytes(bytes.clone()))
+                .await?;
+            let chunk = manifest_chunks(&fake, &store, digest)?[0];
+            {
+                let mut state = fake.state.lock();
+                let object = state
+                    .objects
+                    .get_mut(&store.chunk_key(chunk))
+                    .ok_or("missing chunk")?;
+                if wrong_length {
+                    let _ = object.data.pop();
+                } else {
+                    object.data[0] ^= 1;
+                }
+                state.fail_chunk_delete = !wrong_length;
+            }
+            store.invalidate_existence(&[digest]);
+            if wrong_length {
+                let mut missing = Vec::new();
+                store.find_missing(&[digest], &mut missing).await?;
+                assert_eq!(missing, vec![digest]);
+            } else {
+                assert!(store.read(digest, ByteRange::FULL).await?.is_none());
+                assert!(store.backend.corrupt_chunks.lock().contains(&chunk));
+            }
+            store
+                .write(digest, BlobStream::from_bytes(bytes.clone()))
+                .await?;
+            assert!(!store.backend.corrupt_chunks.lock().contains(&chunk));
+            assert_eq!(
+                store
+                    .read(digest, ByteRange::FULL)
+                    .await?
+                    .ok_or("missing")?
+                    .collect()
+                    .await?,
+                bytes
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chunks_at_half_expiry_are_refreshed() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let store = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({"chunking": "fastcdc", "tuning": {"consider_expired_after": "60s"}}),
+        )
+        .await?
+        .s3_content_store();
+        let bytes = chunk_payload();
+        let digest = Digest::from_bytes(&bytes);
+        store
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        let chunks = manifest_chunks(&fake, &store, digest)?;
+        clock.advance(Duration::from_secs(30));
+        store.write(digest, BlobStream::from_bytes(bytes)).await?;
+        for chunk in chunks {
+            assert_eq!(
+                fake.state
+                    .lock()
+                    .objects
+                    .get(&store.chunk_key(chunk))
+                    .ok_or("missing chunk")?
+                    .last_modified,
+                clock.wall()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_second_expiry_always_refreshes_chunks() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let store = make_cache(
+            &fake,
+            clock,
+            json!({"chunking": "fastcdc", "tuning": {"consider_expired_after": "1s"}}),
+        )
+        .await?
+        .s3_content_store();
+        let bytes = chunk_payload();
+        let digest = Digest::from_bytes(&bytes);
+        store
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        let before = fake.state.lock().put_requests;
+        store.write(digest, BlobStream::from_bytes(bytes)).await?;
+        assert!(fake.state.lock().put_requests - before > 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_upload_refreshes_chunks_before_publishing_manifest() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let store = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({"chunking": "fastcdc", "tuning": {"consider_expired_after": "60s"}}),
+        )
+        .await?
+        .s3_content_store();
+        let bytes = chunk_payload();
+        let original = Digest::from_bytes(&bytes);
+        store
+            .write(original, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        clock.advance(Duration::from_secs(20));
+        let mut altered = bytes.to_vec();
+        altered.extend_from_slice(&[123; 4096]);
+        let altered = Bytes::from(altered);
+        let digest = Digest::from_bytes(&altered);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        fake.state.lock().put_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let worker = store.clone();
+        let task = tokio::spawn(async move {
+            Box::pin(worker.write(digest, BlobStream::from_bytes(altered))).await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Box::pin(async { started.notified().await }),
+        )
+        .await?;
+        clock.advance(Duration::from_secs(11));
+        fake.state.lock().put_gate = None;
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), Box::pin(async { task.await })).await???;
+        let chunks = manifest_chunks(&fake, &store, digest)?;
+        for chunk in chunks {
+            let modified = fake
+                .state
+                .lock()
+                .objects
+                .get(&store.chunk_key(chunk))
+                .ok_or("missing chunk")?
+                .last_modified;
+            assert!(modified + Duration::from_secs(30) > clock.wall());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn old_chunks_refresh_without_configured_expiry() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let store = make_cache(&fake, Arc::clone(&clock), json!({"chunking": "fastcdc"}))
+            .await?
+            .s3_content_store();
+        let bytes = chunk_payload();
+        let digest = Digest::from_bytes(&bytes);
+        store
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        let chunks = manifest_chunks(&fake, &store, digest)?;
+        clock.advance(Duration::from_hours(12));
+        store.write(digest, BlobStream::from_bytes(bytes)).await?;
+        for chunk in chunks {
+            assert_eq!(
+                fake.state
+                    .lock()
+                    .objects
+                    .get(&store.chunk_key(chunk))
+                    .ok_or("missing chunk")?
+                    .last_modified,
+                clock.wall()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_whole_blob_uses_configured_small_cache() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, clock, json!({"chunking": "none", "tuning": {"small_blob_cache_bytes": "4MiB", "small_blob_max_bytes": "2MiB"}})).await?;
+        let store = cache.controller_content_store()?;
+        let bytes = Bytes::from(vec![42; 1536 * 1024]);
+        let digest = Digest::from_bytes(&bytes);
+        store
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        store.invalidate_existence(&[digest]);
+        assert_eq!(
+            store
+                .read(digest, ByteRange::FULL)
+                .await?
+                .ok_or("missing")?
+                .collect()
+                .await?,
+            bytes
+        );
+        let before = fake.state.lock().get_requests;
+        assert_eq!(
+            store
+                .read(digest, ByteRange::FULL)
+                .await?
+                .ok_or("missing")?
+                .collect()
+                .await?,
+            bytes
+        );
+        assert_eq!(fake.state.lock().get_requests, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_chunked_heads_share_one_limit() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let store = make_cache(
+            &fake,
+            clock,
+            json!({"chunking": "fastcdc", "tuning": {"head_concurrency": 3}}),
+        )
+        .await?
+        .s3_content_store();
+        let payload = chunk_payload();
+        let mut digests = Vec::new();
+        for byte in 0..4_u8 {
+            let mut bytes = vec![byte; 4096];
+            bytes.extend_from_slice(&payload);
+            let bytes = Bytes::from(bytes);
+            let digest = Digest::from_bytes(&bytes);
+            store.write(digest, BlobStream::from_bytes(bytes)).await?;
+            digests.push(digest);
+        }
+        store.invalidate_existence(&digests);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(Semaphore::new(0));
+        let in_flight = Arc::clone(&fake.state.lock().in_flight_heads);
+        let maximum = Arc::clone(&fake.state.lock().max_concurrent_heads);
+        maximum.store(0, Ordering::SeqCst);
+        fake.state.lock().chunk_head_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let worker = store.clone();
+        let task = tokio::spawn(async move {
+            let mut missing = Vec::new();
+            Box::pin(worker.find_missing(&digests, &mut missing)).await?;
+            Ok::<_, PortError>(missing)
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Box::pin(async {
+                loop {
+                    let notified = started.notified();
+                    if in_flight.load(Ordering::SeqCst) >= 3 {
+                        break;
+                    }
+                    notified.await;
+                }
+            }),
+        )
+        .await?;
+        fake.state.lock().chunk_head_gate = None;
+        release.add_permits(3);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), Box::pin(async { task.await }))
+                .await???
+                .is_empty()
+        );
+        assert!(maximum.load(Ordering::SeqCst) <= 3);
         Ok(())
     }
 

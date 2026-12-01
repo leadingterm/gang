@@ -373,6 +373,7 @@ pub enum S3Chunking {
     Fastcdc,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_default_chunking(value: &S3Chunking) -> bool {
     *value == S3Chunking::None
 }
