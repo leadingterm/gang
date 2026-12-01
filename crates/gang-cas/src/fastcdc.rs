@@ -204,7 +204,7 @@ mod tests {
         let original = chunks(&data, 64 * 1024);
         let mut shifted = vec![42; 4096];
         shifted.extend_from_slice(&data);
-        let hashes: HashSet<_> = original.iter().map(|c| Sha256::digest(c)).collect();
+        let hashes: HashSet<_> = original.iter().map(Sha256::digest).collect();
         for changed in [&shifted[..], &data[4096..]] {
             let shifted = chunks(changed, 64 * 1024);
             let reused = shifted
