@@ -1,0 +1,4 @@
+### Fixed
+
+- Prevent Background postsubmit starvation under sustained Gate and Interactive arrivals. Each fleet now dispatches queued actions with deterministic, work-conserving 10:3:1 Gate/Interactive/Background shares, preserving strict priority and FIFO within each tier. Empty tiers surrender their turns and never accumulate burst credit; fresh fleets dispatch Gate first.
+- Apply the same fair order to worker scans and completion/retry dispatch, retaining independent fleet scan budgets, distributed worker selection, headroom holds, deduplication promotion, and priority-ordered snapshots. With continuously fitting work, Background receives a turn after at most 13 competing assignments, or 10 when only Gate competes. Shares count assignments, not execution time; scan limits and resource eligibility still apply.

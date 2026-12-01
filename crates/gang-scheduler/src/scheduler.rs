@@ -18,7 +18,7 @@ use gang_spi::{
 };
 use gang_types::{
     ActionResources, AttemptId, Bytes, FleetCatalog, FleetCountError, FleetName, InstanceId,
-    MAX_FLEETS, OperationName,
+    OperationName,
 };
 use thiserror::Error;
 
@@ -37,7 +37,9 @@ use crate::handoff::{ControllerHandOff, HandOffEffects, HandOffError};
 use crate::learned::Learned;
 use crate::listing::fill_actions;
 use crate::operations::{DEFAULT_MAX_RETAINED_TERMINAL_OPERATIONS, Now, OperationKey, Operations};
-use crate::placement::{PlacedAssignment, place_operation, scan_queue_for_worker};
+use crate::placement::{
+    PlacedAssignment, place_operation, scan_queue_for_fleet, scan_queue_for_worker,
+};
 use crate::queue::OperationQueue;
 use crate::sketch::SketchError;
 use crate::snapshot::fill_snapshot;
@@ -1227,28 +1229,21 @@ impl Scheduler {
         if !self.handoff.allows_dispatch() {
             return;
         }
-        let mut previous = None;
-        let mut skipped = [0_usize; MAX_FLEETS];
-        loop {
-            // Merge the fleet queues in priority order, charging blocked entries only to
-            // their own fleets so an unrelated fleet always gets its full scan budget.
-            let next = (0..self.queue.fleet_count())
-                .filter(|&fleet| skipped[fleet] < self.policy.dispatch_scan_limit)
-                .filter_map(|fleet| self.queue.fleet_next_after(fleet, previous))
-                .min();
-            let Some(entry) = next else {
-                break;
-            };
-            previous = Some(entry);
-            let Some(candidates) = self.operations.get(entry.key).map(|op| op.candidates) else {
-                continue;
-            };
-            if !self.try_place_operation(entry.key, now, out) {
-                for fleet in candidates {
-                    skipped[fleet] = skipped[fleet].saturating_add(1);
-                }
+        let mut batch = std::mem::take(&mut self.placement_scratch);
+        for fleet in 0..self.queue.fleet_count() {
+            scan_queue_for_fleet(
+                fleet,
+                self.policy.dispatch_scan_limit,
+                &mut self.operations,
+                &mut self.queue,
+                &mut self.workers,
+                &mut batch,
+            );
+            for assignment in batch.drain(..) {
+                let _ = self.commit_placed_assignment(assignment, now, out);
             }
         }
+        self.placement_scratch = batch;
     }
 
     fn try_place_operation(&mut self, op_key: OperationKey, now: Now, out: &mut Effects) -> bool {
@@ -2484,6 +2479,92 @@ mod tests {
     }
 
     #[test]
+    fn completion_dispatch_cannot_starve_background_under_continuous_arrivals() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let mut reg = worker_reg("small", "i-fair", 1, 8_000, 8, 100);
+        reg.max_inflight = Some(NonZeroU32::MIN);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/initial", b"initial", 200),
+                &mut out,
+            )
+            .expect("initial");
+        let (_, _, mut attempt_id, _) = extract_assign(&out).expect("initial assignment");
+        for priority in [200, 100, 10] {
+            for index in 0..2 {
+                let name = format!("operations/queued-{priority}-{index}");
+                sched
+                    .execute(now(2), exec_req(&name, name.as_bytes(), priority), &mut out)
+                    .expect("queued");
+            }
+        }
+        let mut counts = [0; 3];
+        let mut background_wait = 0;
+        for dispatch in 0..140 {
+            out.clear();
+            sched.on_worker(
+                now(3),
+                worker,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+                &mut out,
+            );
+            let assignments: Vec<_> = out
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::AssignWorker {
+                        operation,
+                        attempt_id,
+                        ..
+                    } => Some((*operation, attempt_id.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                assignments.len(),
+                1,
+                "completion must immediately reuse the slot"
+            );
+            let (operation, next_attempt) = &assignments[0];
+            attempt_id = next_attempt.clone();
+            let priority = sched
+                .operations()
+                .get(*operation)
+                .expect("operation")
+                .priority;
+            let index = [200, 100, 10]
+                .iter()
+                .position(|&value| value == priority)
+                .expect("tier");
+            counts[index] += 1;
+            if dispatch == 0 {
+                assert_eq!(priority, 200);
+            }
+            if priority == 10 {
+                background_wait = 0;
+            } else {
+                background_wait += 1;
+                assert!(
+                    background_wait <= 13,
+                    "Background starved at dispatch {dispatch}"
+                );
+            }
+            let name = format!("operations/incoming-{dispatch}");
+            sched
+                .execute(now(3), exec_req(&name, name.as_bytes(), priority), &mut out)
+                .expect("continuous refill");
+        }
+        assert_eq!(counts, [100, 30, 10]);
+    }
+
+    #[test]
     fn generic_retry_yields_to_queued_gate() {
         assert_gate_precedes_retry(None);
     }
@@ -3107,7 +3188,7 @@ mod tests {
 
         // Admit background opA and interactive opB while no workers exist.
         let op_a = sched
-            .execute(now(1), exec_req("operations/a", b"same", 0), &mut out)
+            .execute(now(1), exec_req("operations/a", b"same", 10), &mut out)
             .expect("op_a");
         let op_b = sched
             .execute(now(2), exec_req("operations/b", b"other", 100), &mut out)
@@ -3141,7 +3222,7 @@ mod tests {
         out.clear();
         let mut reg = worker_reg("small", "i-1", 1, 16_000, 8, 100);
         reg.max_inflight = Some(NonZeroU32::new(1).expect("1"));
-        let _w = sched.register(now(4), reg, &mut out).expect("register");
+        let worker = sched.register(now(4), reg, &mut out).expect("register");
         let (_, _, _, weight) = extract_assign(&out).expect("assigned");
         assert_eq!(weight, CpuWeight::for_priority_and_millicores(250, 4_000));
         assert_eq!(
@@ -3152,6 +3233,21 @@ mod tests {
             sched.operations().get(op_b).expect("op_b").stage,
             OperationStage::Queued
         );
+        assert_eq!(sched.queue().len(), 1);
+        assert_eq!(
+            sched.queue().fleet_len(0),
+            1,
+            "promotion must remove the Background entry"
+        );
+        finish_attempt_ok(
+            &mut sched,
+            worker,
+            extract_assign(&out).expect("assigned").2,
+            5,
+            6,
+        );
+        assert!(sched.queue().is_empty());
+        assert_eq!(sched.queue().fleet_len(0), 0);
     }
 
     #[test]

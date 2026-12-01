@@ -5,9 +5,9 @@
 //!   within that fleet picks the worker with the lowest reserved CPU fraction (exact integer
 //!   cross-product), then fewest running gate-tier attempts, then least recently assigned, then
 //!   ascending `WorkerId`.
-//! - **Worker-driven:** walks `queue[fleet]` in `(Reverse(priority), seq, OperationKey)` order and
-//!   assigns fitting operations until the worker is full or `dispatch_scan_limit` non-fitting
-//!   entries have been skipped.
+//! - **Queued dispatch:** shares each fleet across priority tiers with weighted round robin,
+//!   preserving `(Reverse(priority), seq, OperationKey)` within each tier. Worker-driven scans
+//!   use the same order and skip budget as fleet-wide scans.
 //! - **Headroom:** a runnable queue head blocked by occupancy holds one worker until it fits;
 //!   lower-ranked backfill continues on the other workers.
 
@@ -105,32 +105,35 @@ fn select_worker(
         return None;
     }
     for fleet in op.candidates {
-        let mut best: Option<(WorkerKey, &Worker)> = None;
-        for &worker_key in workers.fleet_workers(fleet) {
-            let Some(worker) = workers.get(worker_key) else {
-                continue;
-            };
-            if !is_eligible(worker, op)
-                || queued.is_some_and(|(queue, entry)| {
-                    !allows_backfill(queue, entry, worker_key, workers)
-                })
-            {
-                continue;
-            }
-            match best {
-                None => best = Some((worker_key, worker)),
-                Some((_, current_best)) => {
-                    if compare_workers(worker, current_best) == Ordering::Less {
-                        best = Some((worker_key, worker));
-                    }
-                }
-            }
-        }
-        if let Some((winner, _)) = best {
-            return Some(winner);
+        if let Some(worker) = select_fleet_worker(op, fleet, workers, queued) {
+            return Some(worker);
         }
     }
     None
+}
+
+fn select_fleet_worker(
+    op: &Operation,
+    fleet: usize,
+    workers: &WorkerRegistry,
+    queued: Option<(&OperationQueue, QueueKey)>,
+) -> Option<WorkerKey> {
+    let mut best: Option<(WorkerKey, &Worker)> = None;
+    for &worker_key in workers.fleet_workers(fleet) {
+        let Some(worker) = workers.get(worker_key) else {
+            continue;
+        };
+        if !is_eligible(worker, op)
+            || queued
+                .is_some_and(|(queue, entry)| !allows_backfill(queue, entry, worker_key, workers))
+        {
+            continue;
+        }
+        if best.is_none_or(|(_, current)| compare_workers(worker, current).is_lt()) {
+            best = Some((worker_key, worker));
+        }
+    }
+    best.map(|(key, _)| key)
 }
 
 fn fits_total(worker: &Worker, op: &Operation) -> bool {
@@ -155,9 +158,9 @@ fn allows_backfill(
     let Some(worker) = workers.get(worker_key) else {
         return false;
     };
-    queue
-        .headroom(worker.fleet)
-        .is_none_or(|(head, held)| entry <= head || held != worker_key)
+    queue.headroom(worker.fleet).is_none_or(|(head, held)| {
+        held != worker_key || queue.precedes_for_dispatch(worker.fleet, entry, head)
+    })
 }
 
 /// Hold one worker for a blocked runnable action. Reuse the same worker until it drains;
@@ -180,7 +183,7 @@ fn hold_headroom(
     }
     for fleet in op.candidates {
         if let Some((head, _)) = queue.headroom(fleet)
-            && head < entry
+            && !queue.precedes_for_dispatch(fleet, entry, head)
         {
             continue;
         }
@@ -260,6 +263,7 @@ fn commit_operation(
     {
         return None;
     }
+    queue.record_dispatch(workers.get(worker_key)?.fleet, priority);
     operations.mark_running(op_key, queue);
     let assign_seq = workers.get(worker_key)?.last_assigned_seq;
 
@@ -274,8 +278,8 @@ fn commit_operation(
     })
 }
 
-/// Scans `queue[worker.fleet]` in priority/sequence order and assigns fitting operations to
-/// `worker_key` until `worker_key` is full or `scan_limit` non-fitting entries are skipped.
+/// Scans this worker's fleet in tier-fair order, assigning fitting operations until the worker
+/// is full or `scan_limit` non-fitting entries are skipped across all tiers.
 ///
 /// Reuses `out` (clearing it first) to avoid heap allocations in steady state.
 pub fn scan_queue_for_worker(
@@ -286,43 +290,119 @@ pub fn scan_queue_for_worker(
     workers: &mut WorkerRegistry,
     out: &mut Vec<PlacedAssignment>,
 ) {
-    out.clear();
-    refresh_headroom(queue, operations, workers);
-    let Some(worker) = workers.get(worker_key) else {
-        return;
-    };
-    if !worker.is_available_for_dispatch() {
-        return;
+    scan_queue(
+        ScanTarget::Worker(worker_key),
+        scan_limit,
+        operations,
+        queue,
+        workers,
+        out,
+    );
+}
+
+pub(crate) fn scan_queue_for_fleet(
+    fleet: usize,
+    scan_limit: usize,
+    operations: &mut Operations,
+    queue: &mut OperationQueue,
+    workers: &mut WorkerRegistry,
+    out: &mut Vec<PlacedAssignment>,
+) {
+    scan_queue(
+        ScanTarget::Fleet(fleet),
+        scan_limit,
+        operations,
+        queue,
+        workers,
+        out,
+    );
+}
+
+#[derive(Clone, Copy)]
+enum ScanTarget {
+    Worker(WorkerKey),
+    Fleet(usize),
+}
+
+impl ScanTarget {
+    fn fleet(self, workers: &WorkerRegistry) -> Option<usize> {
+        match self {
+            Self::Worker(key) => workers
+                .get(key)
+                .filter(|worker| worker.is_available_for_dispatch())
+                .map(|worker| worker.fleet),
+            Self::Fleet(fleet) => Some(fleet),
+        }
     }
 
-    let fleet = worker.fleet;
+    fn select_worker(
+        self,
+        op: &Operation,
+        workers: &WorkerRegistry,
+        queue: &OperationQueue,
+        entry: QueueKey,
+    ) -> Option<WorkerKey> {
+        match self {
+            Self::Worker(key) => workers
+                .get(key)
+                .filter(|worker| {
+                    is_eligible(worker, op) && allows_backfill(queue, entry, key, workers)
+                })
+                .map(|_| key),
+            Self::Fleet(fleet) => select_fleet_worker(op, fleet, workers, Some((queue, entry))),
+        }
+    }
+
+    fn is_full(self, workers: &WorkerRegistry) -> bool {
+        match self {
+            Self::Worker(key) => workers.get(key).is_none_or(|worker| {
+                !worker.has_inflight_slot() || worker.ledger.is_completely_full()
+            }),
+            Self::Fleet(fleet) => workers.fleet_workers(fleet).iter().all(|&key| {
+                workers.get(key).is_none_or(|worker| {
+                    !worker.is_available_for_dispatch()
+                        || !worker.has_inflight_slot()
+                        || worker.ledger.is_completely_full()
+                })
+            }),
+        }
+    }
+}
+
+fn scan_queue(
+    target: ScanTarget,
+    scan_limit: usize,
+    operations: &mut Operations,
+    queue: &mut OperationQueue,
+    workers: &mut WorkerRegistry,
+    out: &mut Vec<PlacedAssignment>,
+) {
+    out.clear();
+    refresh_headroom(queue, operations, workers);
+    let Some(fleet) = target.fleet(workers) else {
+        return;
+    };
     let mut skipped = 0_usize;
-    let mut previous = None;
-    while let Some(queue_entry) = queue.fleet_next_after(fleet, previous) {
-        previous = Some(queue_entry);
-        let Some(op) = operations.get(queue_entry.key) else {
+    let mut previous = [None; qos::PriorityTier::DISPATCH_ORDER.len()];
+    while let Some(entry) = queue.fleet_next_for_dispatch(fleet, &previous) {
+        previous[qos::PriorityTier::from_priority(entry.priority.0).dispatch_index()] = Some(entry);
+        let Some(op) = operations.get(entry.key) else {
             continue;
         };
-        let Some(worker) = workers.get(worker_key) else {
-            break;
-        };
-        if !is_eligible(worker, op) || !allows_backfill(queue, queue_entry, worker_key, workers) {
-            hold_headroom(queue_entry, op, queue, workers);
+        let Some(worker_key) = target.select_worker(op, workers, queue, entry) else {
+            hold_headroom(entry, op, queue, workers);
             skipped = skipped.saturating_add(1);
             if skipped >= scan_limit {
                 break;
             }
             continue;
-        }
+        };
         if let Some(assignment) =
-            commit_operation(queue_entry.key, worker_key, operations, queue, workers)
+            commit_operation(entry.key, worker_key, operations, queue, workers)
         {
             out.push(assignment);
         }
-        if workers
-            .get(worker_key)
-            .is_none_or(|worker| !worker.has_inflight_slot() || worker.ledger.is_completely_full())
-        {
+        if target.is_full(workers) {
             break;
         }
     }
@@ -447,6 +527,374 @@ mod tests {
             panic!("expected insert");
         };
         key
+    }
+
+    struct TierStream {
+        operations: Operations,
+        queue: OperationQueue,
+        workers: WorkerRegistry,
+        running: Vec<PlacedAssignment>,
+        serial: usize,
+    }
+
+    impl TierStream {
+        fn new(priorities: &[i32]) -> Self {
+            let catalog = two_fleet_catalog();
+            let mut stream = Self {
+                operations: Operations::new(),
+                queue: OperationQueue::new(catalog.len()).expect("queue"),
+                workers: WorkerRegistry::from_catalog(&catalog).expect("workers"),
+                running: Vec::new(),
+                serial: 0,
+            };
+            for seed in 1..=12 {
+                let worker = register_worker(
+                    &mut stream.workers,
+                    "preferred",
+                    &format!("worker-{seed}"),
+                    seed,
+                    1_000,
+                    1,
+                );
+                let operation = stream.enqueue(200);
+                let assignment = place_operation(
+                    operation,
+                    &mut stream.operations,
+                    &mut stream.queue,
+                    &mut stream.workers,
+                )
+                .expect("initial saturated slot");
+                assert_eq!(assignment.worker, worker);
+                stream.running.push(assignment);
+            }
+            for &priority in priorities {
+                stream.enqueue(priority);
+                stream.enqueue(priority);
+            }
+            let mut out = Vec::new();
+            scan_queue_for_worker(
+                stream.running[0].worker,
+                256,
+                &mut stream.operations,
+                &mut stream.queue,
+                &mut stream.workers,
+                &mut out,
+            );
+            assert!(out.is_empty(), "fleet must start saturated");
+            stream
+        }
+
+        fn enqueue(&mut self, priority: i32) -> OperationKey {
+            self.serial += 1;
+            admit_op(
+                &mut self.operations,
+                &mut self.queue,
+                &format!("operations/stream-{}", self.serial),
+                &[0],
+                priority,
+                1_000,
+                1,
+            )
+        }
+
+        fn dispatch(&mut self, slot: usize) -> i32 {
+            let previous = self.running[slot];
+            self.workers
+                .on_attempt_aborted(
+                    previous.worker,
+                    previous.reservation,
+                    qos::is_gate(previous.priority),
+                    previous.guaranteed,
+                    previous.assign_seq,
+                )
+                .expect("complete occupied slot");
+            assert!(
+                self.operations
+                    .complete(previous.operation, &mut self.queue)
+            );
+            let mut out = Vec::new();
+            scan_queue_for_worker(
+                previous.worker,
+                256,
+                &mut self.operations,
+                &mut self.queue,
+                &mut self.workers,
+                &mut out,
+            );
+            assert_eq!(out.len(), 1, "every released slot must be reused");
+            let assignment = out[0];
+            self.running[slot] = assignment;
+            self.enqueue(assignment.priority);
+            assignment.priority
+        }
+    }
+
+    fn assert_tier_shares(priorities: &[i32], expected: &[usize]) {
+        let mut stream = TierStream::new(priorities);
+        let period: usize = expected.iter().sum();
+        let mut counts = vec![0; priorities.len()];
+        let background_active = priorities.contains(&10);
+        let mut background_wait = 0;
+        for dispatch in 0..period * 100 {
+            let priority = stream.dispatch(dispatch % 12);
+            if dispatch == 0 {
+                assert_eq!(priority, 200, "fresh fleet must dispatch Gate first");
+            }
+            let index = priorities
+                .iter()
+                .position(|&value| value == priority)
+                .expect("tier");
+            counts[index] += 1;
+            if priority == 10 {
+                background_wait = 0;
+            } else if background_active {
+                background_wait += 1;
+                assert!(
+                    background_wait < period,
+                    "Background starved after {dispatch} dispatches"
+                );
+            }
+        }
+        let expected: Vec<_> = expected.iter().map(|count| count * 100).collect();
+        assert_eq!(counts, expected, "steady saturated dispatch shares");
+    }
+
+    #[test]
+    fn continuous_gate_stream_cannot_starve_queued_background() {
+        assert_tier_shares(&[200, 10], &[10, 1]);
+    }
+
+    #[test]
+    fn saturated_fleet_dispatches_gate_interactive_background_ten_three_one() {
+        assert_tier_shares(&[200, 100, 10], &[10, 3, 1]);
+    }
+
+    #[test]
+    fn absent_tiers_never_waste_dispatch_capacity() {
+        assert_tier_shares(&[200, 100], &[10, 3]);
+        assert_tier_shares(&[200], &[1]);
+    }
+
+    #[test]
+    fn idle_background_never_accumulates_a_dispatch_burst() {
+        let mut stream = TierStream::new(&[200]);
+        for dispatch in 0..1_000 {
+            assert_eq!(stream.dispatch(dispatch % 12), 200);
+        }
+        for _ in 0..100 {
+            stream.enqueue(10);
+        }
+        let mut counts = [0, 0];
+        for dispatch in 0..110 {
+            let priority = stream.dispatch(dispatch % 12);
+            counts[usize::from(priority == 10)] += 1;
+        }
+        assert_eq!(
+            counts,
+            [100, 10],
+            "idle Background must resume its ordinary share"
+        );
+    }
+
+    #[test]
+    fn tier_fair_dispatch_preserves_priority_and_fifo_within_tiers() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
+        let worker = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 16);
+        let mut operations = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        let mut keys = Vec::new();
+        for (index, priority) in [10, 200, 10, 250, 50, 100].into_iter().enumerate() {
+            keys.push(admit_op(
+                &mut operations,
+                &mut queue,
+                &format!("operations/order-{index}"),
+                &[0],
+                priority,
+                1_000,
+                1,
+            ));
+        }
+        let mut out = Vec::new();
+        scan_queue_for_worker(
+            worker,
+            10,
+            &mut operations,
+            &mut queue,
+            &mut workers,
+            &mut out,
+        );
+        let actual: Vec<_> = out.iter().map(|assignment| assignment.operation).collect();
+        assert_eq!(
+            actual,
+            [keys[3], keys[1], keys[5], keys[4], keys[0], keys[2]]
+        );
+        assert!(queue.is_empty());
+        assert_eq!(queue.fleet_len(0), 0);
+    }
+
+    #[test]
+    fn fleet_fair_scan_preserves_distributed_worker_selection() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
+        let first = register_worker(&mut workers, "preferred", "first", 1, 2_000, 2);
+        let second = register_worker(&mut workers, "preferred", "second", 2, 2_000, 2);
+        let fallback = register_worker(&mut workers, "fallback", "fallback", 3, 2_000, 2);
+        let mut operations = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        for index in 0..6 {
+            admit_op(
+                &mut operations,
+                &mut queue,
+                &format!("operations/spread-{index}"),
+                &[0, 1],
+                200,
+                1_000,
+                1,
+            );
+        }
+        let mut out = Vec::new();
+        scan_queue_for_fleet(0, 10, &mut operations, &mut queue, &mut workers, &mut out);
+        let actual: Vec<_> = out.iter().map(|assignment| assignment.worker).collect();
+        assert_eq!(actual, [first, second, first, second]);
+        assert_eq!(
+            workers.get(fallback).expect("fallback").inflight_attempts,
+            0
+        );
+        assert_eq!(queue.len(), 2);
+        scan_queue_for_fleet(1, 10, &mut operations, &mut queue, &mut workers, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|assignment| assignment.worker == fallback));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn blocked_gate_retains_headroom_while_other_tiers_share_backfill() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
+        let held = register_worker(&mut workers, "preferred", "held", 1, 8_000, 8);
+        let backfill = register_worker(&mut workers, "preferred", "backfill", 2, 8_000, 8);
+        let occupied = ActionResources {
+            cpu_millicores: 4_000,
+            memory: Bytes::gib(4),
+            disk: Bytes::gib(1),
+        };
+        for worker in [held, backfill] {
+            workers
+                .commit_assignment(worker, occupied, false, false)
+                .expect("busy");
+        }
+        let mut operations = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        let gate = admit_op(
+            &mut operations,
+            &mut queue,
+            "operations/whole",
+            &[0],
+            200,
+            8_000,
+            8,
+        );
+        assert!(place_operation(gate, &mut operations, &mut queue, &mut workers).is_none());
+        for priority in [100, 10] {
+            for index in 0..4 {
+                admit_op(
+                    &mut operations,
+                    &mut queue,
+                    &format!("operations/fill-{priority}-{index}"),
+                    &[0],
+                    priority,
+                    1_000,
+                    1,
+                );
+            }
+        }
+        let mut out = Vec::new();
+        scan_queue_for_worker(
+            backfill,
+            20,
+            &mut operations,
+            &mut queue,
+            &mut workers,
+            &mut out,
+        );
+        let priorities: Vec<_> = out.iter().map(|assignment| assignment.priority).collect();
+        assert_eq!(priorities, [100, 100, 100, 10]);
+        assert_eq!(workers.get(held).expect("held").ledger.reserved(), occupied);
+        assert_eq!(queue.headroom(0).expect("hold").1, held);
+        workers
+            .on_attempt_aborted(held, occupied, false, false, 0)
+            .expect("drained");
+        scan_queue_for_worker(
+            held,
+            20,
+            &mut operations,
+            &mut queue,
+            &mut workers,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].operation, gate,
+            "backfill must preserve the whole-worker hold"
+        );
+    }
+
+    #[test]
+    fn dispatch_scan_limit_counts_blocked_entries_across_tiers() {
+        let mut stream = TierStream::new(&[200]);
+        for index in 0..2 {
+            admit_op(
+                &mut stream.operations,
+                &mut stream.queue,
+                &format!("operations/oversized-{index}"),
+                &[0],
+                100,
+                2_000,
+                1,
+            );
+        }
+        for dispatch in 0..10 {
+            assert_eq!(stream.dispatch(dispatch % 12), 200);
+        }
+        let background = stream.enqueue(10);
+        let previous = stream.running[0];
+        stream
+            .workers
+            .on_attempt_aborted(
+                previous.worker,
+                previous.reservation,
+                qos::is_gate(previous.priority),
+                previous.guaranteed,
+                previous.assign_seq,
+            )
+            .expect("release");
+        let mut out = Vec::new();
+        scan_queue_for_worker(
+            previous.worker,
+            2,
+            &mut stream.operations,
+            &mut stream.queue,
+            &mut stream.workers,
+            &mut out,
+        );
+        assert!(
+            out.is_empty(),
+            "two blocked Interactive entries exhaust the scan budget"
+        );
+        scan_queue_for_worker(
+            previous.worker,
+            3,
+            &mut stream.operations,
+            &mut stream.queue,
+            &mut stream.workers,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].operation, background,
+            "blocked tiers must not prevent backfill"
+        );
     }
 
     #[test]
