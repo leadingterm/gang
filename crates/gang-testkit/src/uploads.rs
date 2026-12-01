@@ -10,6 +10,8 @@ use gang_spi::{BlobStream, PortError, UPLOAD_SESSION_TTL, UploadAppend, UploadSe
 use gang_types::Digest;
 use parking_lot::Mutex;
 
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+
 #[derive(Debug)]
 struct Prefix {
     chunks: Arc<Mutex<Vec<Bytes>>>,
@@ -66,13 +68,20 @@ impl UploadSessionStore for MemoryUploadSessionStore {
         Ok(Some(BlobStream {
             size,
             chunks: Box::pin(stream::unfold(
-                (chunks, 0),
-                move |(chunks, index)| async move {
+                (chunks, 0_usize, 0_usize),
+                move |(chunks, index, offset)| async move {
                     if index == count {
                         return None;
                     }
                     let bytes = chunks.lock().get(index).cloned()?;
-                    Some((Ok(bytes), (chunks, index + 1)))
+                    let end = offset.saturating_add(READ_CHUNK_BYTES).min(bytes.len());
+                    let frame = bytes.slice(offset..end);
+                    let (index, offset) = if end == bytes.len() {
+                        (index + 1, 0)
+                    } else {
+                        (index, end)
+                    };
+                    Some((Ok(frame), (chunks, index, offset)))
                 },
             )),
         }))
@@ -189,6 +198,30 @@ pub async fn upload_session_contract<S: UploadSessionStore>(store: &S) -> crate:
 mod tests {
     use super::*;
     use gang_clock::TestClock;
+
+    #[tokio::test]
+    async fn memory_upload_reads_bounded_frames_from_large_staged_chunks() -> crate::TestResult {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let store = MemoryUploadSessionStore::default();
+            let payload = Bytes::from(vec![23; READ_CHUNK_BYTES * 2 + 1]);
+            let key = Digest::from_bytes(&payload);
+            store.append(key, 0, payload.clone()).await?;
+            let mut loaded = store.load(key).await?.ok_or("prefix missing")?;
+            let mut actual = Vec::new();
+            let mut count = 0;
+            use futures::StreamExt as _;
+            while let Some(chunk) = loaded.chunks.next().await {
+                let chunk = chunk?;
+                assert!(chunk.len() <= READ_CHUNK_BYTES);
+                actual.extend_from_slice(&chunk);
+                count += 1;
+            }
+            assert_eq!(count, 3);
+            assert_eq!(actual.as_slice(), payload.as_ref());
+            Ok(())
+        })
+        .await?
+    }
 
     #[tokio::test]
     async fn memory_upload_contract_and_expiry() -> crate::TestResult {

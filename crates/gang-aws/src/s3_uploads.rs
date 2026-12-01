@@ -7,6 +7,7 @@ use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_types::byte_stream::ByteStream;
 use bytes::Bytes;
 use futures::StreamExt as _;
+use futures::TryStreamExt as _;
 use futures::stream::{self, FuturesUnordered};
 use gang_aws_sdk::call_error;
 use gang_clock::Timestamp;
@@ -280,15 +281,25 @@ impl S3UploadSessionStore {
         session: Digest,
         generation: &str,
         root: &Tree,
-    ) -> Result<Bytes, PortError> {
+    ) -> Result<BlobStream, PortError> {
         let object = self
-            .object(&self.tree_key(session, generation, root), root.size)
-            .await?
-            .ok_or_else(|| AwsError::malformed("GetObject", "upload chunk"))?;
-        if u64::try_from(object.bytes.len()).unwrap_or(u64::MAX) != root.size {
-            return Err(AwsError::malformed("GetObject", "complete upload chunk").into());
+            .backend
+            .client()
+            .await
+            .get_object()
+            .bucket(self.backend.bucket())
+            .key(self.tree_key(session, generation, root))
+            .send()
+            .await
+            .map_err(|error| AwsError::from(call_error("GetObject", error)))?;
+        if object
+            .content_length()
+            .and_then(|size| u64::try_from(size).ok())
+            != Some(root.size)
+        {
+            return Err(AwsError::malformed("GetObject", "upload chunk length").into());
         }
-        Ok(object.bytes)
+        Ok(chunk_stream(object.body, root.size))
     }
 
     async fn publish(
@@ -446,6 +457,37 @@ fn chunk_hash(offset: u64, bytes: &[u8]) -> String {
     Digest::new(hash.finalize().into(), 0).hex()
 }
 
+fn chunk_stream(body: ByteStream, size: u64) -> BlobStream {
+    let chunks = stream::try_unfold(
+        (body, Bytes::new(), size),
+        |(mut body, mut pending, mut remaining)| async move {
+            while pending.is_empty() {
+                let Some(bytes) = body.try_next().await.map_err(PortError::unavailable)? else {
+                    return if remaining == 0 {
+                        Ok(None)
+                    } else {
+                        Err(AwsError::malformed("GetObject", "complete upload chunk").into())
+                    };
+                };
+                let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                remaining = remaining
+                    .checked_sub(length)
+                    .ok_or_else(|| AwsError::malformed("GetObject", "bounded upload chunk"))?;
+                pending = bytes;
+            }
+            let bytes = pending.split_to(pending.len().min(gang_cas::STREAM_CHUNK_BYTES));
+            if pending.is_empty() {
+                pending = Bytes::new();
+            }
+            Ok(Some((bytes, (body, pending, remaining))))
+        },
+    );
+    BlobStream {
+        size,
+        chunks: Box::pin(chunks),
+    }
+}
+
 impl UploadSessionStore for S3UploadSessionStore {
     async fn load(&self, session: Digest) -> Result<Option<BlobStream>, PortError> {
         let Some(loaded) = self.live_head(session).await? else {
@@ -459,8 +501,8 @@ impl UploadSessionStore for S3UploadSessionStore {
             move |(store, generation, mut stack)| async move {
                 while let Some(root) = stack.pop() {
                     if root.height == 0 {
-                        let bytes = store.chunk(session, &generation, &root).await?;
-                        return Ok(Some((bytes, (store, generation, stack))));
+                        let chunk = store.chunk(session, &generation, &root).await?;
+                        return Ok(Some((chunk.chunks, (store, generation, stack))));
                     }
                     let branch = store.branch(session, &generation, &root).await?;
                     stack.push(branch.right);
@@ -471,7 +513,7 @@ impl UploadSessionStore for S3UploadSessionStore {
         );
         Ok(Some(BlobStream {
             size,
-            chunks: Box::pin(chunks),
+            chunks: Box::pin(chunks.try_flatten()),
         }))
     }
 
@@ -566,6 +608,7 @@ mod tests {
     #[derive(Default)]
     struct CleanupObjects {
         objects: HashMap<String, Bytes>,
+        lengths: HashMap<String, u64>,
         failure: Option<(Method, String)>,
         failures: usize,
     }
@@ -591,7 +634,14 @@ mod tests {
                     let bytes = state.objects.get(key).expect("existing branch").clone();
                     response.headers_mut().insert(
                         "content-length",
-                        bytes.len().to_string().parse().expect("content length"),
+                        state
+                            .lengths
+                            .get(key)
+                            .copied()
+                            .unwrap_or_else(|| u64::try_from(bytes.len()).expect("body length"))
+                            .to_string()
+                            .parse()
+                            .expect("content length"),
                     );
                     response
                         .headers_mut()
@@ -707,6 +757,115 @@ mod tests {
             actual, remaining,
             "reclaim every independently reachable object"
         );
+    }
+
+    #[tokio::test]
+    async fn chunk_read_yields_before_the_object_is_complete() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let file = tempfile::NamedTempFile::new().expect("body file");
+            let frame_size = u64::try_from(gang_cas::STREAM_CHUNK_BYTES).expect("frame size");
+            file.as_file().set_len(frame_size * 2).expect("body size");
+            let body = ByteStream::read_from()
+                .path(file.path())
+                .buffer_size(gang_cas::STREAM_CHUNK_BYTES)
+                .build()
+                .await
+                .expect("SDK streaming body");
+            // Make the rest available only after the first frame; eager collect() fails.
+            file.as_file().set_len(frame_size).expect("initial body");
+            let mut chunks = chunk_stream(body, frame_size * 2).chunks;
+            let first = chunks.next().await.expect("first frame").expect("read");
+            assert_eq!(first.len(), gang_cas::STREAM_CHUNK_BYTES);
+            assert!(first.iter().all(|byte| *byte == 0));
+            drop(first);
+            file.as_file()
+                .set_len(frame_size * 2)
+                .expect("remaining body");
+            let last = chunks.next().await.expect("last frame").expect("read");
+            assert_eq!(last.len(), gang_cas::STREAM_CHUNK_BYTES);
+            assert!(last.iter().all(|byte| *byte == 0));
+            drop(last);
+            assert!(chunks.next().await.is_none());
+        })
+        .await
+        .expect("incremental chunk deadline");
+    }
+
+    #[tokio::test]
+    async fn load_streams_bounded_frames_and_rejects_inconsistent_chunk_lengths() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let objects = Arc::new(Mutex::new(CleanupObjects::default()));
+            let store = cleanup_store(Arc::clone(&objects));
+            let session = Digest::from_bytes(b"streamed-session");
+            let payload = Bytes::from(vec![17; 3 * gang_cas::STREAM_CHUNK_BYTES + 7]);
+            let mut head = store.create().expect("head");
+            let root = Tree {
+                hash: chunk_hash(0, &payload),
+                size: u64::try_from(payload.len()).expect("size"),
+                height: 0,
+            };
+            let key = store.tree_key(session, &head.generation, &root);
+            head.size = root.size;
+            head.roots.push(root);
+            {
+                let mut state = objects.lock();
+                state.objects.insert(
+                    store.head_key(session),
+                    Bytes::from(serde_json::to_vec(&head).expect("head bytes")),
+                );
+                state.objects.insert(key.clone(), payload.clone());
+            }
+            let loaded = store.load(session).await.expect("load").expect("session");
+            assert_eq!(loaded.size, head.size);
+            let mut chunks = loaded.chunks;
+            let first = chunks.next().await.expect("first frame").expect("read");
+            assert_eq!(first, payload.slice(..gang_cas::STREAM_CHUNK_BYTES));
+            drop(first);
+            let mut actual = payload[..gang_cas::STREAM_CHUNK_BYTES].to_vec();
+            let mut frames = 1;
+            while let Some(frame) = chunks.next().await {
+                let frame = frame.expect("read frame");
+                assert!(frame.len() <= gang_cas::STREAM_CHUNK_BYTES);
+                actual.extend_from_slice(&frame);
+                frames += 1;
+            }
+            assert_eq!(frames, 4);
+            assert_eq!(actual.as_slice(), payload.as_ref());
+            for length in [payload.len() - 1, payload.len() + 1] {
+                {
+                    let mut state = objects.lock();
+                    state
+                        .objects
+                        .insert(key.clone(), Bytes::from(vec![17; length]));
+                    state.lengths.insert(key.clone(), head.size);
+                }
+                let loaded = store
+                    .load(session)
+                    .await
+                    .expect("load malformed body")
+                    .expect("session");
+                let error = loaded
+                    .collect()
+                    .await
+                    .expect_err("reject truncated or oversized stream");
+                assert!(
+                    matches!(error, PortError::Backend(_)),
+                    "unexpected error: {error}"
+                );
+            }
+            objects.lock().lengths.insert(key, head.size + 1);
+            let loaded = store
+                .load(session)
+                .await
+                .expect("load malformed metadata")
+                .expect("session");
+            assert!(
+                loaded.collect().await.is_err(),
+                "content-length must match the root size"
+            );
+        })
+        .await
+        .expect("streaming load deadline");
     }
 
     #[tokio::test]
