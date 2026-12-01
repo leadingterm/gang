@@ -166,23 +166,32 @@ fn allows_backfill(
 
 /// Hold one worker for a blocked runnable action. Reuse the same worker until it drains;
 /// choosing the currently emptiest worker on every pass would let the hold move forever.
+///
+/// Returns `true` if `op` is feasible on `scanned_fleet` (either already holding it or fitting an
+/// empty worker there), so bounded queue scans stop attempting holds for later candidates.
 fn hold_headroom(
     entry: QueueKey,
     op: &Operation,
-    operations: &Operations,
     queue: &mut OperationQueue,
     workers: &WorkerRegistry,
-) {
+    scanned_fleet: Option<usize>,
+) -> bool {
     if select_worker_for_operation(op, workers).is_some() {
-        return;
+        return false;
+    }
+    if let Some(fleet) = scanned_fleet
+        && queue.headroom(fleet).is_some_and(|(head, _)| head == entry)
+    {
+        return true;
     }
     if op
         .candidates
         .iter()
         .any(|fleet| queue.headroom(fleet).is_some_and(|(head, _)| head == entry))
     {
-        return;
+        return false;
     }
+    let mut feasible_on_scanned = false;
     for fleet in op.candidates {
         let mut best: Option<(WorkerKey, &Worker)> = None;
         for &key in workers.fleet_workers(fleet) {
@@ -196,20 +205,18 @@ fn hold_headroom(
                 best = Some((key, worker));
             }
         }
-        if let Some((key, _)) = best
-            && queue.hold_headroom(fleet, entry, key, |candidate| {
-                operations.get(candidate.key).is_some_and(|op| {
-                    workers.fleet_workers(fleet).iter().any(|&key| {
-                        workers
-                            .get(key)
-                            .is_some_and(|worker| fits_total(worker, op))
-                    })
-                })
-            })
-        {
-            return;
+        let Some((key, _)) = best else {
+            continue;
+        };
+        let is_scanned = scanned_fleet == Some(fleet);
+        if is_scanned {
+            feasible_on_scanned = true;
+        }
+        if queue.hold_headroom(fleet, entry, key, !is_scanned) {
+            return feasible_on_scanned;
         }
     }
+    feasible_on_scanned
 }
 
 fn refresh_headroom(queue: &mut OperationQueue, operations: &Operations, workers: &WorkerRegistry) {
@@ -243,7 +250,7 @@ pub fn place_operation(
     let op = operations.get(op_key)?;
     let entry = QueueKey::new(op.priority, op.seq, op_key);
     let Some(worker_key) = select_worker(op, workers, Some((queue, entry))) else {
-        hold_headroom(entry, op, operations, queue, workers);
+        let _ = hold_headroom(entry, op, queue, workers, None);
         return None;
     };
     commit_operation(op_key, worker_key, operations, queue, workers)
@@ -355,7 +362,7 @@ impl ScanTarget {
                     is_eligible(worker, op) && allows_backfill(queue, entry, key, workers)
                 })
                 .map(|_| key),
-            Self::Fleet(fleet) => select_fleet_worker(op, fleet, workers, Some((queue, entry))),
+            Self::Fleet(_) => select_worker(op, workers, Some((queue, entry))),
         }
     }
 
@@ -389,6 +396,7 @@ fn scan_queue(
         return;
     };
     let mut skipped = 0_usize;
+    let mut saw_feasible_blocked = false;
     let mut previous = [None; qos::PriorityTier::DISPATCH_ORDER.len()];
     while let Some(entry) = queue.fleet_next_for_dispatch(fleet, &previous) {
         previous[qos::PriorityTier::from_priority(entry.priority.0).dispatch_index()] = Some(entry);
@@ -396,7 +404,9 @@ fn scan_queue(
             continue;
         };
         let Some(worker_key) = target.select_worker(op, workers, queue, entry) else {
-            hold_headroom(entry, op, operations, queue, workers);
+            if !saw_feasible_blocked && hold_headroom(entry, op, queue, workers, Some(fleet)) {
+                saw_feasible_blocked = true;
+            }
             skipped = skipped.saturating_add(1);
             if skipped >= scan_limit {
                 queue.yield_scan(fleet, entry.priority.0);
@@ -1170,6 +1180,131 @@ mod tests {
     #[test]
     fn fleet_scan_yields_persistent_blocked_tiers_with_unchanged_budget() {
         assert_blocked_tiers_yield_across_scans(true);
+    }
+
+    #[test]
+    fn fleet_scan_preserves_preferred_fleet_after_earlier_fleet_yields() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
+        let preferred = register_worker(&mut workers, "preferred", "w-pref", 1, 1_000, 1);
+        let _fallback = register_worker(&mut workers, "fallback", "w-fall", 1, 1_000, 1);
+        let mut operations = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        for index in 0..2 {
+            admit_op(
+                &mut operations,
+                &mut queue,
+                &format!("operations/oversized-{index}"),
+                &[0],
+                200,
+                2_000,
+                1,
+            );
+        }
+        let background = admit_op(
+            &mut operations,
+            &mut queue,
+            "operations/background",
+            &[0, 1],
+            10,
+            1_000,
+            1,
+        );
+        let mut out = Vec::new();
+        scan_queue_for_fleet(0, 2, &mut operations, &mut queue, &mut workers, &mut out);
+        assert!(
+            out.is_empty(),
+            "fleet 0 exhausts its budget on oversized Gate ops"
+        );
+        scan_queue_for_fleet(1, 2, &mut operations, &mut queue, &mut workers, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].operation, background);
+        assert_eq!(
+            out[0].worker, preferred,
+            "fleet 1 scan must still honor preferred fleet 0 idle capacity"
+        );
+    }
+
+    #[test]
+    fn headroom_discovery_is_bounded_by_scan_limit() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
+        let worker = register_worker(&mut workers, "preferred", "w0", 2, 8, 8);
+        let mut operations = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        let occupier = admit_op(
+            &mut operations,
+            &mut queue,
+            "operations/occupier",
+            &[0],
+            200,
+            4,
+            4,
+        );
+        assert!(place_operation(occupier, &mut operations, &mut queue, &mut workers).is_some());
+        for index in 0..20 {
+            admit_op(
+                &mut operations,
+                &mut queue,
+                &format!("operations/oversized-{index}"),
+                &[0],
+                200,
+                16,
+                16,
+            );
+        }
+        let interactive = admit_op(
+            &mut operations,
+            &mut queue,
+            "operations/interactive-whole",
+            &[0],
+            100,
+            8,
+            8,
+        );
+        let mut out = Vec::new();
+        scan_queue_for_worker(
+            worker,
+            2,
+            &mut operations,
+            &mut queue,
+            &mut workers,
+            &mut out,
+        );
+        assert!(out.is_empty());
+        assert!(
+            queue.headroom(0).is_none(),
+            "scan 1 stops after two oversized Gate entries without walking the full prefix"
+        );
+        scan_queue_for_worker(
+            worker,
+            2,
+            &mut operations,
+            &mut queue,
+            &mut workers,
+            &mut out,
+        );
+        assert!(out.is_empty());
+        let (head, held) = queue
+            .headroom(0)
+            .expect("scan 2 yields into Interactive and installs its drain hold");
+        assert_eq!(head.key, interactive);
+        assert_eq!(held, worker);
+        let late_gate = admit_op(
+            &mut operations,
+            &mut queue,
+            "operations/late-gate",
+            &[0],
+            200,
+            8,
+            8,
+        );
+        assert!(place_operation(late_gate, &mut operations, &mut queue, &mut workers).is_none());
+        assert_eq!(
+            queue.headroom(0).expect("hold preserved").0.key,
+            interactive,
+            "direct admission behind oversized prefix must stay O(1) and not steal the hold"
+        );
     }
 
     #[test]

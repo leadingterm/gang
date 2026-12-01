@@ -75,7 +75,8 @@ impl FleetQueue {
 
     fn scan_tiers(&self) -> [usize; PriorityTier::DISPATCH_ORDER.len()] {
         let mut order = self.ordered_tiers();
-        order.rotate_left(self.scan_offset % order.len());
+        let shift = self.scan_offset % order.len();
+        order.rotate_left(shift);
         order
     }
 
@@ -369,26 +370,30 @@ impl OperationQueue {
         }
     }
 
-    /// Only the first feasible action in fair order may acquire or replace a hold.
+    /// Returns whether `entry` is at the front of this fleet's current fair dispatch order.
+    pub(crate) fn is_fair_head(&self, fleet: usize, entry: QueueKey) -> bool {
+        let Some(index) = self.by_fleet.get(fleet) else {
+            return false;
+        };
+        index
+            .ordered_tiers()
+            .into_iter()
+            .find_map(|tier| index.tiers[tier].first().copied())
+            == Some(entry)
+    }
+
+    /// Installs or upgrades a headroom hold in O(1) without scanning unbounded queue prefixes.
     pub(crate) fn hold_headroom(
         &mut self,
         fleet: usize,
         entry: QueueKey,
         worker: WorkerKey,
-        mut feasible: impl FnMut(QueueKey) -> bool,
+        require_fair_head: bool,
     ) -> bool {
         if self.headroom(fleet).is_some_and(|(head, _)| entry > head) {
             return false;
         }
-        let Some(index) = self.by_fleet.get(fleet) else {
-            return false;
-        };
-        let head = index
-            .ordered_tiers()
-            .into_iter()
-            .flat_map(|tier| index.tiers[tier].iter().copied())
-            .find(|&candidate| feasible(candidate));
-        if head != Some(entry) {
+        if require_fair_head && !self.is_fair_head(fleet, entry) {
             return false;
         }
         self.headroom[fleet] = Some((entry, worker));
