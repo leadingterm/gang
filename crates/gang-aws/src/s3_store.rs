@@ -55,6 +55,14 @@ enum SnapshotVersion {
     Present(String),
 }
 
+fn snapshot_version(
+    etag: Option<&str>,
+    operation: &'static str,
+) -> Result<SnapshotVersion, PortError> {
+    let etag = etag.ok_or_else(|| AwsError::malformed(operation, "etag"))?;
+    Ok(SnapshotVersion::Present(etag.to_owned()))
+}
+
 /// Shared state for [`S3ContentStore`] and [`S3ActionStore`].
 pub(crate) struct S3Backend {
     config: S3CacheConfig,
@@ -108,10 +116,12 @@ impl S3Backend {
             .await
     }
 
-    pub(crate) async fn warm_cache(&self) {
+    pub(crate) async fn warm_cache(&self) -> Result<(), PortError> {
         if !self.config.tuning.existence_snapshot {
-            return;
+            return Ok(());
         }
+        let mut version = self.snapshot_etag.lock().await;
+        *version = SnapshotVersion::Unknown;
         let epoch = self.existence.restore_epoch();
         let key = format!(
             "{}meta/existence-cache-v1.zst",
@@ -125,22 +135,17 @@ impl S3Backend {
             .key(key)
             .send()
             .await;
-        let mut version = self.snapshot_etag.lock().await;
         let mut body = match result {
             Ok(output) => {
-                *version = output.e_tag().map_or(SnapshotVersion::Unknown, |etag| {
-                    SnapshotVersion::Present(etag.to_owned())
-                });
+                *version = snapshot_version(output.e_tag(), "GetObject")?;
                 output.body
             }
             Err(error) if is_get_not_found(&error) => {
                 *version = SnapshotVersion::Missing;
-                tracing::warn!("existence snapshot is missing");
-                return;
+                return Ok(());
             }
             Err(error) => {
-                tracing::warn!(%error, "could not load existence snapshot");
-                return;
+                return Err(AwsError::from(call_error("GetObject", error)).into());
             }
         };
         let max = self
@@ -157,30 +162,30 @@ impl S3Backend {
                     data.extend_from_slice(&chunk);
                 }
                 Ok(Some(_)) => {
-                    tracing::warn!("existence snapshot is too large");
-                    return;
+                    return Err(PortError::backend(std::io::Error::other(
+                        "existence snapshot is too large",
+                    )));
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    tracing::warn!(%error, "could not read existence snapshot");
-                    return;
+                    return Err(PortError::unavailable(error));
                 }
             }
         }
         let existence = Arc::clone(&self.existence);
         let now = self.clock.wall();
-        match tokio::task::spawn_blocking(move || existence.restore(&data, now, epoch)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "invalid existence snapshot"),
-            Err(error) => tracing::warn!(%error, "existence snapshot task failed"),
-        }
+        tokio::task::spawn_blocking(move || existence.restore(&data, now, epoch))
+            .await
+            .map_err(PortError::backend)?
+            .map_err(PortError::backend)
     }
 
-    pub(crate) async fn reconcile_cache(&self) {
+    pub(crate) async fn reconcile_cache(&self) -> Result<(), PortError> {
         if !self.config.tuning.existence_snapshot {
-            return;
+            return Ok(());
         }
         let mut version = self.snapshot_etag.lock().await;
+        *version = SnapshotVersion::Unknown;
         let key = format!(
             "{}meta/existence-cache-v1.zst",
             self.config.key_prefix.as_str()
@@ -195,42 +200,38 @@ impl S3Backend {
             .await
         {
             Ok(output) => {
-                *version = output.e_tag().map_or(SnapshotVersion::Unknown, |etag| {
-                    SnapshotVersion::Present(etag.to_owned())
-                });
+                *version = snapshot_version(output.e_tag(), "HeadObject")?;
             }
             Err(error) if is_head_not_found(&error) => *version = SnapshotVersion::Missing,
             Err(error) => {
-                *version = SnapshotVersion::Unknown;
-                tracing::warn!(%error, "could not refresh existence snapshot version");
+                return Err(AwsError::from(call_error("HeadObject", error)).into());
             }
         }
+        Ok(())
     }
 
-    pub(crate) async fn flush_cache(&self) {
+    pub(crate) async fn flush_cache(&self) -> Result<(), PortError> {
         if !self.config.tuning.existence_snapshot {
-            return;
+            return Ok(());
+        }
+        // Snapshot capture and publication share one ordering with warmup and reconciliation.
+        let mut version = self.snapshot_etag.lock().await;
+        if matches!(*version, SnapshotVersion::Unknown) {
+            return Err(AwsError::SnapshotVersionUnknown.into());
         }
         let existence = Arc::clone(&self.existence);
         let now = self.clock.wall();
-        let (data, revision) =
-            match tokio::task::spawn_blocking(move || existence.snapshot(now)).await {
-                Ok(Ok(Some(snapshot))) => snapshot,
-                Ok(Ok(None)) => return,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "could not encode existence snapshot");
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "existence snapshot task failed");
-                    return;
-                }
-            };
+        let snapshot = tokio::task::spawn_blocking(move || existence.snapshot(now))
+            .await
+            .map_err(PortError::backend)?
+            .map_err(PortError::backend)?;
+        let Some((data, revision)) = snapshot else {
+            return Ok(());
+        };
         let key = format!(
             "{}meta/existence-cache-v1.zst",
             self.config.key_prefix.as_str()
         );
-        let mut version = self.snapshot_etag.lock().await;
         let request = self
             .client()
             .await
@@ -239,22 +240,19 @@ impl S3Backend {
             .key(key)
             .body(ByteStream::from(data));
         let request = match &*version {
-            SnapshotVersion::Unknown => return,
+            SnapshotVersion::Unknown => return Err(AwsError::SnapshotVersionUnknown.into()),
             SnapshotVersion::Missing => request.if_none_match("*"),
             SnapshotVersion::Present(etag) => request.if_match(etag),
         };
-        match request.send().await {
-            Ok(output) => {
-                *version = output.e_tag().map_or(SnapshotVersion::Unknown, |etag| {
-                    SnapshotVersion::Present(etag.to_owned())
-                });
-                self.existence.saved(revision);
-            }
-            Err(error) => {
-                *version = SnapshotVersion::Unknown;
-                tracing::warn!(%error, "could not save existence snapshot");
-            }
-        }
+        // Cancellation can follow an S3 commit without receiving its ETag.
+        *version = SnapshotVersion::Unknown;
+        let output = request
+            .send()
+            .await
+            .map_err(|error| AwsError::from(call_error("PutObject", error)))?;
+        *version = snapshot_version(output.e_tag(), "PutObject")?;
+        self.existence.saved(revision);
+        Ok(())
     }
 
     pub(crate) fn bucket(&self) -> &str {
@@ -704,9 +702,6 @@ impl S3ContentStore {
             .await
             .map_err(|err| PortError::from(AwsError::from(call_error("PutObject", err))))?;
 
-        self.backend
-            .existence
-            .record_write(digest, self.backend.clock.wall());
         Ok(())
     }
 
@@ -775,9 +770,6 @@ impl S3ContentStore {
             .send()
             .await
             .map_err(|err| PortError::from(AwsError::from(call_error("PutObject", err))))?;
-        self.backend
-            .existence
-            .record_write(digest, self.backend.clock.wall());
         Ok(())
     }
 
@@ -844,9 +836,6 @@ impl S3ContentStore {
         }
         abort_guard.armed = false;
 
-        self.backend
-            .existence
-            .record_write(digest, self.backend.clock.wall());
         Ok(())
     }
 
@@ -1198,6 +1187,8 @@ impl ContentStore for S3ContentStore {
         } else {
             (body, None)
         };
+        let started = self.backend.clock.wall();
+        let generation = self.backend.existence.generation();
         if digest.size() <= self.backend.config.tuning.single_put_max.as_u64() {
             self.upload_single(digest, body).await?;
         } else if self.backend.config.compression == S3Compression::Zstd {
@@ -1205,15 +1196,13 @@ impl ContentStore for S3ContentStore {
         } else {
             self.upload_multipart(digest, body, false).await?;
         }
-        if let (Some(cache), Some(bytes)) = (&self.small, small) {
-            let now = self.backend.clock.wall();
-            cache.insert(
-                digest,
-                &bytes,
-                self.backend.existence.compute_expiry(Some(now), now),
-                now,
-            );
-        }
+        self.backend.existence.record_write(
+            digest,
+            started,
+            self.backend.clock.wall(),
+            generation,
+            small.as_deref(),
+        );
         Ok(())
     }
 
@@ -1644,6 +1633,7 @@ mod tests {
         put_requests: usize,
         fail_upload_head: bool,
         fail_next_snapshot_put: bool,
+        snapshot_status: Option<StatusCode>,
         get_requests: usize,
         after_range: Option<RangeReplacement>,
         create_multipart_requests: usize,
@@ -1660,6 +1650,7 @@ mod tests {
         cleanup_unblocked: HashSet<String>,
         object_removed: Arc<tokio::sync::Notify>,
         get_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        put_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     }
 
     impl FakeS3State {
@@ -1674,6 +1665,7 @@ mod tests {
                 put_requests: 0,
                 fail_upload_head: false,
                 fail_next_snapshot_put: false,
+                snapshot_status: None,
                 get_requests: 0,
                 after_range: None,
                 create_multipart_requests: 0,
@@ -1690,6 +1682,7 @@ mod tests {
                 cleanup_unblocked: HashSet::new(),
                 object_removed: Arc::new(tokio::sync::Notify::new()),
                 get_gate: None,
+                put_gate: None,
             }
         }
     }
@@ -1853,6 +1846,11 @@ mod tests {
         let (delay, in_flight, max_concurrent, expected_bucket, gate, object) = {
             let mut guard = state.lock();
             guard.head_requests += 1;
+            if key.ends_with("meta/existence-cache-v1.zst")
+                && let Some(status) = guard.snapshot_status
+            {
+                return status.into_response();
+            }
             (
                 guard.head_delay,
                 Arc::clone(&guard.in_flight_heads),
@@ -1922,6 +1920,11 @@ mod tests {
         let (object, gate) = {
             let mut guard = state.lock();
             guard.get_requests += 1;
+            if key.ends_with("meta/existence-cache-v1.zst")
+                && let Some(status) = guard.snapshot_status
+            {
+                return status.into_response();
+            }
             if bucket != guard.bucket {
                 return not_found_response("NoSuchBucket");
             }
@@ -2019,7 +2022,24 @@ mod tests {
         State(state): State<Arc<Mutex<FakeS3State>>>,
         body: AxumBytes,
     ) -> Response {
-        let query = parse_query(&uri);
+        let response = store_put(&bucket, &key, &uri, &headers, &state, &body);
+        let gate = state.lock().put_gate.clone();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
+        }
+        response
+    }
+
+    fn store_put(
+        bucket: &str,
+        key: &str,
+        uri: &Uri,
+        headers: &HeaderMap,
+        state: &Mutex<FakeS3State>,
+        body: &AxumBytes,
+    ) -> Response {
+        let query = parse_query(uri);
         let mut guard = state.lock();
         if bucket != guard.bucket {
             return not_found_response("NoSuchBucket");
@@ -2042,7 +2062,7 @@ mod tests {
             return (StatusCode::OK, headers).into_response();
         }
 
-        let existing = guard.objects.get(&key);
+        let existing = guard.objects.get(key);
         if headers
             .get(header::IF_NONE_MATCH)
             .is_some_and(|value| value == "*")
@@ -2070,9 +2090,9 @@ mod tests {
             return StatusCode::BAD_REQUEST.into_response();
         }
         let now = guard.clock.wall();
-        let etag = format!("\"{}\"", Digest::from_bytes(&body).hex());
+        let etag = format!("\"{}\"", Digest::from_bytes(body).hex());
         guard.objects.insert(
-            key,
+            key.to_owned(),
             StoredObject {
                 data: body.to_vec(),
                 last_modified: now,
@@ -3260,6 +3280,255 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalidation_during_put_fences_presence_and_small_bytes() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+                1_794_960_000_000,
+            )));
+            let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+            let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+            let content = cache.controller_content_store()?;
+            let bytes = Bytes::from_static(b"invalidated write");
+            let digest = Digest::from_bytes(&bytes);
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            fake.state.lock().put_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+            let write = content.write(digest, BlobStream::from_bytes(bytes));
+            tokio::pin!(write);
+            tokio::select! {
+                result = &mut write => return Err(format!("PUT was not held: {result:?}").into()),
+                () = started.notified() => {}
+            }
+            fake.state.lock().objects.remove(&content.key(digest));
+            cache.content_store()?.invalidate_existence(&[digest]);
+            release.notify_one();
+            write.await?;
+            let mut missing = Vec::new();
+            content.find_missing(&[digest], &mut missing).await?;
+            assert_eq!(
+                missing,
+                [digest],
+                "neither cache tier may resurrect the invalidated PUT"
+            );
+            assert!(content.read(digest, ByteRange::FULL).await?.is_none());
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn delayed_put_uses_conservative_upload_start_expiry() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+                1_794_960_000_999,
+            )));
+            let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+            let cache = make_cache(
+                &fake,
+                Arc::clone(&clock),
+                json!({"tuning": {
+                    "consider_expired_after": "60s", "existence_ttl": "1h"
+                }}),
+            )
+            .await?;
+            let content = cache.controller_content_store()?;
+            let bytes = Bytes::from_static(b"delayed response");
+            let digest = Digest::from_bytes(&bytes);
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            fake.state.lock().put_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+            let write = content.write(digest, BlobStream::from_bytes(bytes.clone()));
+            tokio::pin!(write);
+            tokio::select! {
+                result = &mut write => return Err(format!("PUT was not held: {result:?}").into()),
+                () = started.notified() => {}
+            }
+            clock.advance(Duration::from_secs(30));
+            release.notify_one();
+            write.await?;
+            clock.advance(Duration::from_millis(29_000));
+            assert_eq!(
+                content
+                    .read(digest, ByteRange::FULL)
+                    .await?
+                    .ok_or("missing")?
+                    .collect()
+                    .await?,
+                bytes
+            );
+            assert_eq!(fake.state.lock().get_requests, 0);
+            clock.advance(Duration::from_millis(1));
+            let mut missing = Vec::new();
+            content.find_missing(&[digest], &mut missing).await?;
+            assert_eq!(
+                missing,
+                [digest],
+                "S3's second-granularity expiry bounds both tiers"
+            );
+            assert!(content.read(digest, ByteRange::FULL).await?.is_none());
+            Ok(())
+        })
+        .await?
+    }
+
+    #[test]
+    fn warmup_and_queued_flush_publish_the_latest_revision() -> TestResult {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+                        1_794_960_000_000,
+                    )));
+                    let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+                    let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+                    cache.warm_cache().await?;
+                    let content = cache.content_store()?;
+                    let first = Bytes::from_static(b"first revision");
+                    let initial = Digest::from_bytes(&first);
+                    content
+                        .write(initial, BlobStream::from_bytes(first))
+                        .await?;
+                    cache.flush_cache().await?;
+                    let started = Arc::new(tokio::sync::Notify::new());
+                    let release = Arc::new(tokio::sync::Notify::new());
+                    fake.state.lock().get_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+                    let mut warm = Box::pin(cache.warm_cache());
+                    tokio::select! {
+                        result = &mut warm => return Err(format!("warmup was not held: {result:?}").into()),
+                        () = started.notified() => {}
+                    }
+                    let next = Bytes::from_static(b"next revision");
+                    let pending = Digest::from_bytes(&next);
+                    content.write(pending, BlobStream::from_bytes(next)).await?;
+                    let mut flush = Box::pin(cache.flush_cache());
+                    assert!(futures::poll!(flush.as_mut()).is_pending());
+                    // The sole blocking worker completes any snapshot queued before the lock.
+                    tokio::task::spawn_blocking(|| {}).await?;
+                    let last = Bytes::from_static(b"latest revision");
+                    let latest = Digest::from_bytes(&last);
+                    content.write(latest, BlobStream::from_bytes(last)).await?;
+                    fake.state.lock().get_gate = None;
+                    release.notify_one();
+                    let (publication, restoration) = tokio::join!(biased; &mut flush, &mut warm);
+                    publication?;
+                    restoration?;
+                    assert_snapshot_contains(&fake, &clock, &[initial, pending, latest]).await?;
+                    let tail = Bytes::from_static(b"after warmup");
+                    let after = Digest::from_bytes(&tail);
+                    content.write(after, BlobStream::from_bytes(tail)).await?;
+                    cache.flush_cache().await?;
+                    assert_snapshot_contains(&fake, &clock, &[initial, pending, latest, after]).await
+                })
+                .await?
+            })
+    }
+
+    async fn assert_snapshot_contains(
+        fake: &FakeS3,
+        clock: &Arc<TestClock>,
+        digests: &[Digest],
+    ) -> TestResult {
+        let reader = make_cache(fake, Arc::clone(clock), json!({})).await?;
+        reader.warm_cache().await?;
+        for digest in digests {
+            assert!(
+                reader
+                    .existence_cache()
+                    .contains_fresh(digest, clock.wall()),
+                "published snapshot lost {digest}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconcile_recovers_a_cancelled_committed_checkpoint() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_794_960_000_000)));
+            let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+            let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+            cache.warm_cache().await?;
+            let content = cache.content_store()?;
+            let bytes = Bytes::from_static(b"periodic checkpoint");
+            let periodic = Digest::from_bytes(&bytes);
+            content.write(periodic, BlobStream::from_bytes(bytes)).await?;
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            fake.state.lock().put_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+            let mut flush = Box::pin(cache.flush_cache());
+            tokio::select! {
+                result = &mut flush => return Err(format!("checkpoint was not held: {result:?}").into()),
+                () = started.notified() => {}
+            }
+            drop(flush);
+            fake.state.lock().put_gate = None;
+            release.notify_one();
+            let bytes = Bytes::from_static(b"after cancelled checkpoint");
+            let intervening = Digest::from_bytes(&bytes);
+            content.write(intervening, BlobStream::from_bytes(bytes)).await?;
+            cache.reconcile_cache().await?;
+            cache.flush_cache().await?;
+            assert_snapshot_contains(&fake, &clock, &[periodic, intervening]).await
+        }).await?
+    }
+
+    #[tokio::test]
+    async fn snapshot_hooks_return_backend_and_unknown_version_errors() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+                1_794_960_000_000,
+            )));
+            let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+            let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+            let bytes = Bytes::from_static(b"unsaved");
+            cache
+                .content_store()?
+                .write(Digest::from_bytes(&bytes), BlobStream::from_bytes(bytes))
+                .await?;
+            assert!(matches!(
+                cache.flush_cache().await,
+                Err(PortError::Backend(_))
+            ));
+            fake.state.lock().snapshot_status = Some(StatusCode::BAD_REQUEST);
+            assert!(matches!(
+                cache.warm_cache().await,
+                Err(PortError::Backend(_))
+            ));
+            assert!(matches!(
+                cache.reconcile_cache().await,
+                Err(PortError::Backend(_))
+            ));
+            fake.state.lock().snapshot_status = Some(StatusCode::OK);
+            assert!(
+                matches!(cache.warm_cache().await, Err(PortError::Backend(_))),
+                "a successful GET without an ETag cannot establish the publication version"
+            );
+            assert!(
+                matches!(cache.reconcile_cache().await, Err(PortError::Backend(_))),
+                "a successful HEAD without an ETag cannot establish the publication version"
+            );
+            fake.state.lock().snapshot_status = None;
+            cache.reconcile_cache().await?;
+            fake.state.lock().fail_next_snapshot_put = true;
+            assert!(matches!(
+                cache.flush_cache().await,
+                Err(PortError::Backend(_))
+            ));
+            assert!(matches!(
+                cache.flush_cache().await,
+                Err(PortError::Backend(_))
+            ));
+            cache.reconcile_cache().await?;
+            cache.flush_cache().await?;
+            assert_snapshot_contains(&fake, &clock, &[Digest::from_bytes(b"unsaved")]).await
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn existence_snapshot_warms_a_new_controller() -> TestResult {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
             1_794_960_000_000,
@@ -3320,7 +3589,10 @@ mod tests {
             .content_store()?
             .write(Digest::from_bytes(&old), BlobStream::from_bytes(old))
             .await?;
-        stale.flush_cache().await?;
+        assert!(matches!(
+            stale.flush_cache().await,
+            Err(PortError::Backend(_))
+        ));
         let reader = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
         reader.warm_cache().await?;
         let mut missing = Vec::new();
@@ -3352,7 +3624,10 @@ mod tests {
             .write(after_digest, BlobStream::from_bytes(after_failure))
             .await?;
         fake.state.lock().fail_next_snapshot_put = true;
-        stale.flush_cache().await?;
+        assert!(matches!(
+            stale.flush_cache().await,
+            Err(PortError::Backend(_))
+        ));
         stale.reconcile_cache().await?;
         stale.flush_cache().await?;
         let recovered = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
@@ -3538,7 +3813,8 @@ mod tests {
                 );
             }
             let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
-            cache.warm_cache().await?;
+            let result = cache.warm_cache().await;
+            assert_eq!(result.is_err(), bytes.is_some(), "{result:?}");
             let mut missing = Vec::new();
             cache
                 .controller_content_store()?

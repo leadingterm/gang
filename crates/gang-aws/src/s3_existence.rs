@@ -90,10 +90,26 @@ impl S3ExistenceCache {
         now: Timestamp,
         generation: u64,
     ) {
+        self.record(digest, last_modified, now, generation, None);
+    }
+
+    fn record(
+        &self,
+        digest: Digest,
+        last_modified: Option<Timestamp>,
+        now: Timestamp,
+        generation: u64,
+        bytes: Option<&[u8]>,
+    ) {
         let expires_at = self.compute_expiry(last_modified, now);
         let mut state = self.state.lock();
         if state.generation == generation && generation != u64::MAX {
             Self::insert_or_evict(&mut state, digest, expires_at, now);
+            if let Some(bytes) = bytes
+                && let Some(cache) = state.small.upgrade()
+            {
+                cache.insert(digest, bytes, expires_at, now);
+            }
         }
     }
 
@@ -101,10 +117,18 @@ impl S3ExistenceCache {
         self.state.lock().generation
     }
 
-    /// Records a verified `PutObject` or completed multipart upload at `now`.
-    pub(crate) fn record_write(&self, digest: Digest, now: Timestamp) {
-        let expires_at = self.compute_expiry(Some(now), now);
-        Self::insert_or_evict(&mut self.state.lock(), digest, expires_at, now);
+    /// Admits a verified upload's presence and optional bytes under the same invalidation fence.
+    pub(crate) fn record_write(
+        &self,
+        digest: Digest,
+        started: Timestamp,
+        now: Timestamp,
+        generation: u64,
+        bytes: Option<&[u8]>,
+    ) {
+        // HTTP Last-Modified truncates to seconds; upload completion can only be later.
+        let modified = Timestamp::from_unix_millis(started.as_unix_millis() / 1000 * 1000);
+        self.record(digest, Some(modified), now, generation, bytes);
     }
 
     /// Removes `digest` immediately (for example on `NotFound`, expiry, or corruption).
@@ -317,8 +341,14 @@ mod tests {
         let now = Timestamp::from_unix_millis(1_000_000);
         let stale = Digest::from_bytes(b"stale");
         let fresh = Digest::from_bytes(b"fresh");
-        cache.record_write(stale, now);
-        cache.record_write(fresh, now + Duration::from_secs(5));
+        cache.record_write(stale, now, now, cache.generation(), None);
+        cache.record_write(
+            fresh,
+            now + Duration::from_secs(5),
+            now + Duration::from_secs(5),
+            cache.generation(),
+            None,
+        );
         let (snapshot, revision) = cache
             .snapshot(now + Duration::from_secs(10))?
             .ok_or("missing snapshot")?;
@@ -375,7 +405,7 @@ mod tests {
         let cache = S3ExistenceCache::with_bounds(NonZeroUsize::MIN, Duration::from_hours(1), None);
         let now = Timestamp::from_unix_millis(1_000_000);
         let digest = Digest::from_bytes(b"stale");
-        cache.record_write(digest, now);
+        cache.record_write(digest, now, now, cache.generation(), None);
         let (snapshot, _) = cache.snapshot(now)?.ok_or("missing snapshot")?;
         let restored =
             S3ExistenceCache::with_bounds(NonZeroUsize::MIN, Duration::from_hours(1), None);
@@ -392,7 +422,7 @@ mod tests {
         let original =
             S3ExistenceCache::with_bounds(NonZeroUsize::MIN, Duration::from_hours(1), None);
         let digest = Digest::from_bytes(b"old policy");
-        original.record_write(digest, now);
+        original.record_write(digest, now, now, original.generation(), None);
         let (snapshot, _) = original.snapshot(now)?.ok_or("missing snapshot")?;
         let tightened =
             S3ExistenceCache::with_bounds(NonZeroUsize::MIN, Duration::from_secs(10), None);
@@ -430,7 +460,7 @@ mod tests {
         let digest = Digest::from_bytes(b"ttl-only");
         let t0 = Timestamp::from_unix_millis(1_000_000);
 
-        cache.record_write(digest, t0);
+        cache.record_write(digest, t0, t0, cache.generation(), None);
         assert!(cache.contains_fresh(&digest, t0));
         assert!(cache.contains_fresh(
             &digest,
@@ -478,7 +508,7 @@ mod tests {
         let digest = Digest::from_bytes(b"already-expired");
         let t0 = Timestamp::from_unix_millis(1_000_000);
 
-        cache.record_write(digest, t0);
+        cache.record_write(digest, t0, t0, cache.generation(), None);
         assert!(cache.contains_fresh(&digest, t0));
 
         // Recording a stale head removes any prior entry.
@@ -501,11 +531,11 @@ mod tests {
         let d3 = Digest::from_bytes(b"d3");
         let now = Timestamp::from_unix_millis(1_000_000);
 
-        cache.record_write(d1, now);
-        cache.record_write(d2, now);
+        cache.record_write(d1, now, now, cache.generation(), None);
+        cache.record_write(d2, now, now, cache.generation(), None);
         // Touch d1 so d2 becomes LRU.
         assert!(cache.contains_fresh(&d1, now));
-        cache.record_write(d3, now);
+        cache.record_write(d3, now, now, cache.generation(), None);
         assert!(cache.contains_fresh(&d1, now));
         assert!(!cache.contains_fresh(&d2, now));
         assert!(cache.contains_fresh(&d3, now));

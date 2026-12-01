@@ -126,18 +126,15 @@ impl CacheStorePort for S3Cache {
     }
 
     async fn warm_cache(&self) -> Result<(), PortError> {
-        self.backend.warm_cache().await;
-        Ok(())
+        self.backend.warm_cache().await
     }
 
     async fn reconcile_cache(&self) -> Result<(), PortError> {
-        self.backend.reconcile_cache().await;
-        Ok(())
+        self.backend.reconcile_cache().await
     }
 
     async fn flush_cache(&self) -> Result<(), PortError> {
-        self.backend.flush_cache().await;
-        Ok(())
+        self.backend.flush_cache().await
     }
 
     fn action_store(

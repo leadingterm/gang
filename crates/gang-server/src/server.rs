@@ -391,32 +391,38 @@ async fn cache_checkpoint_periodically<D: Deployment>(context: &LeadContext<'_, 
             .clock
             .sleep(std::time::Duration::from_mins(5))
             .await;
-        let result = context
-            .core
-            .host
-            .clock
-            .timeout(
-                std::time::Duration::from_secs(5),
-                checkpoint_cache(context.leadership.fence(), context.cache, true),
-            )
-            .await;
-        if !matches!(result, Ok(Ok(()))) {
-            tracing::warn!("cache checkpoint failed or timed out");
-        }
+        checkpoint_cache_with_timeout(context, Duration::from_secs(5)).await;
+    }
+}
+
+async fn checkpoint_cache_with_timeout<D: Deployment>(
+    context: &LeadContext<'_, D>,
+    timeout: Duration,
+) {
+    let result = context
+        .core
+        .host
+        .clock
+        .timeout(
+            timeout,
+            checkpoint_cache(context.leadership.fence(), context.cache),
+        )
+        .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, ?timeout, "cache checkpoint failed"),
+        Err(error) => tracing::warn!(%error, ?timeout, "cache checkpoint timed out"),
     }
 }
 
 async fn checkpoint_cache<C: CacheStorePort>(
     fence: &gang_spi::Fence,
     cache: &C,
-    reconcile: bool,
 ) -> Result<(), gang_spi::RunError<PortError>> {
     fence
         .run(async |held| {
-            if reconcile {
-                cache.reconcile_cache().await?;
-                held.check().map_err(PortError::backend)?;
-            }
+            cache.reconcile_cache().await?;
+            held.check().map_err(PortError::backend)?;
             cache.flush_cache().await
         })
         .await
@@ -503,18 +509,7 @@ async fn freeze_and_release<D: Deployment>(
     };
     let checkpoint = async {
         if publish_checkpoint {
-            let result = context
-                .core
-                .host
-                .clock
-                .timeout(
-                    std::time::Duration::from_secs(1),
-                    checkpoint_cache(context.leadership.fence(), context.cache, false),
-                )
-                .await;
-            if !matches!(result, Ok(Ok(()))) {
-                tracing::warn!("final cache checkpoint failed or timed out");
-            }
+            checkpoint_cache_with_timeout(context, Duration::from_secs(1)).await;
         }
     };
     tokio::pin!(keep_authority, preparation, checkpoint);
@@ -1229,8 +1224,10 @@ impl<D: Deployment> Server<D> {
             .clock
             .timeout(std::time::Duration::from_secs(5), self.cache.warm_cache())
             .await;
-        if !matches!(warm, Ok(Ok(()))) {
-            tracing::warn!("cache warmup failed or timed out");
+        match warm {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "cache warmup failed"),
+            Err(error) => tracing::warn!(%error, "cache warmup timed out"),
         }
         let stores = self.cache_stores()?;
         let spec = ControllerSpec {
@@ -1633,6 +1630,9 @@ mod tests {
         publication_value: usize,
         hold_flush: Arc<std::sync::atomic::AtomicBool>,
         release_flush: Arc<tokio::sync::Notify>,
+        fail_warm: bool,
+        fail_reconcile: bool,
+        fail_flush: bool,
     }
 
     impl gang_spi::CacheStorePort for ObservedCache {
@@ -1675,21 +1675,32 @@ mod tests {
 
         async fn warm_cache(&self) -> Result<(), gang_spi::PortError> {
             self.warm.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_warm {
+                return Err(gang_spi::PortError::unavailable("warmup unavailable"));
+            }
             Ok(())
         }
 
         async fn reconcile_cache(&self) -> Result<(), gang_spi::PortError> {
             self.reconciles
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_reconcile {
+                return Err(gang_spi::PortError::unavailable(
+                    "reconciliation unavailable",
+                ));
+            }
             Ok(())
         }
 
         async fn flush_cache(&self) -> Result<(), gang_spi::PortError> {
+            self.flush.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_flush {
+                return Err(gang_spi::PortError::unavailable("publication unavailable"));
+            }
             self.published.store(
                 self.publication_value + 1,
                 std::sync::atomic::Ordering::SeqCst,
             );
-            self.flush.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.hold_flush.load(std::sync::atomic::Ordering::SeqCst) {
                 self.release_flush.notified().await;
             }
@@ -1751,7 +1762,74 @@ mod tests {
         stop.send(()).map_err(|()| "server stopped early")?;
         run.await?;
         assert_eq!(cache.flush.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            cache.reconciles.load(Ordering::SeqCst),
+            2,
+            "shutdown refreshes the precondition after a possibly cancelled periodic PUT"
+        );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_hook_errors_do_not_stop_startup_serving_or_shutdown() -> gang_testkit::TestResult
+    {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for fail_reconcile in [false, true] {
+                let (parts, _, handles) = crate::test_support::plain_parts();
+                let cache = ObservedCache {
+                    fail_warm: true,
+                    fail_reconcile,
+                    fail_flush: true,
+                    ..ObservedCache::default()
+                };
+                let parts = crate::Parts::<CacheDeployment> {
+                    provisioner: parts.provisioner,
+                    fleets: parts.fleets,
+                    cache: cache.clone(),
+                    signer: parts.signer,
+                    scheduler: parts.scheduler,
+                    repository: parts.repository,
+                    providers: parts.providers,
+                    clock: parts.clock,
+                    listeners: parts.listeners,
+                    controller: parts.controller,
+                    clients: parts.clients,
+                    workers: parts.workers,
+                };
+                let server = super::Server::prepare(parts, crate::test_support::plain_settings()).await?;
+                let (stop, stopped) = super::stop_channel();
+                let (ready, prepared) = gang_spi::ControllerReady::channel();
+                let run = server.run(stopped, ready);
+                tokio::pin!(run);
+                tokio::select! {
+                    result = &mut run => return Err(format!("warmup failure stopped controller: {result:?}").into()),
+                    result = prepared => result?,
+                }
+                assert_eq!(cache.warm.load(Ordering::SeqCst), 1);
+                for _ in 0..600 {
+                    handles.clock.advance(Duration::from_secs(1));
+                    assert!(futures::poll!(&mut run).is_pending());
+                }
+                assert_eq!(cache.reconciles.load(Ordering::SeqCst), 2,
+                    "periodic checkpoints continue after hook failures");
+                let expected_flushes = if fail_reconcile { 0 } else { 2 };
+                assert_eq!(cache.flush.load(Ordering::SeqCst), expected_flushes);
+                let controller = handles.scheduler.controller().await.ok_or("controller missing")?;
+                let response = controller.call_api(crate::test_support::api_request(
+                    "GET", gang_wire::routes::GET_SERVER.template, None, None,
+                )).await;
+                assert_eq!(response.status(), http::StatusCode::OK,
+                    "the controller serves requests after cache hook failures");
+                stop.send(()).map_err(|()| "controller stopped early")?;
+                run.await?;
+                assert_eq!(cache.reconciles.load(Ordering::SeqCst), 3);
+                assert_eq!(cache.flush.load(Ordering::SeqCst), expected_flushes + usize::from(!fail_reconcile));
+            }
+            Ok(())
+        }).await?
     }
 
     #[tokio::test]
@@ -1850,7 +1928,7 @@ mod tests {
             ..ObservedCache::default()
         };
         gang_spi::CacheStorePort::flush_cache(&successor_cache).await?;
-        let result = super::checkpoint_cache(leadership.fence(), &cache, true).await;
+        let result = super::checkpoint_cache(leadership.fence(), &cache).await;
         assert!(result.is_err(), "expired leader must not checkpoint");
         assert_eq!(cache.reconciles.load(Ordering::SeqCst), 0);
         assert_eq!(cache.flush.load(Ordering::SeqCst), 0);
