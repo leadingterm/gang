@@ -1340,6 +1340,7 @@ mod tests {
         head_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         branch_reads: Option<Arc<CleanupGate>>,
         tree_deletes: Option<Arc<CleanupGate>>,
+        cleanup_unblocked: HashSet<String>,
         object_removed: Arc<tokio::sync::Notify>,
     }
 
@@ -1367,9 +1368,16 @@ mod tests {
                 head_gate: None,
                 branch_reads: None,
                 tree_deletes: None,
+                cleanup_unblocked: HashSet::new(),
                 object_removed: Arc::new(tokio::sync::Notify::new()),
             }
         }
+    }
+
+    #[derive(Default)]
+    struct CleanupConcurrency {
+        in_flight: AtomicUsize,
+        max_inflight: AtomicUsize,
     }
 
     struct CleanupGate {
@@ -1377,33 +1385,39 @@ mod tests {
         max_inflight: AtomicUsize,
         entered: tokio::sync::Notify,
         release: tokio::sync::Semaphore,
+        combined: Arc<CleanupConcurrency>,
     }
 
     impl CleanupGate {
-        fn new() -> Self {
+        fn new(combined: Arc<CleanupConcurrency>) -> Self {
             Self {
                 in_flight: AtomicUsize::new(0),
                 max_inflight: AtomicUsize::new(0),
                 entered: tokio::sync::Notify::new(),
-                // Let the single root complete so its children can run concurrently.
-                release: tokio::sync::Semaphore::new(1),
+                release: tokio::sync::Semaphore::new(0),
+                combined,
             }
         }
 
-        async fn enter(&self) {
+        async fn enter(&self, block: bool) {
+            let combined = self.combined.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.combined
+                .max_inflight
+                .fetch_max(combined, Ordering::SeqCst);
             let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_inflight.fetch_max(active, Ordering::SeqCst);
             self.entered.notify_one();
-            if let Ok(permit) = self.release.acquire().await {
+            if block && let Ok(permit) = self.release.acquire().await {
                 permit.forget();
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.combined.in_flight.fetch_sub(1, Ordering::SeqCst);
         }
 
-        async fn wait_for_concurrency(&self) {
+        async fn wait_for_concurrency(&self, expected: usize) {
             loop {
                 let entered = self.entered.notified();
-                if self.max_inflight.load(Ordering::SeqCst) > 1 {
+                if self.max_inflight.load(Ordering::SeqCst) >= expected {
                     return;
                 }
                 entered.await;
@@ -1573,16 +1587,17 @@ mod tests {
         headers: HeaderMap,
         State(state): State<Arc<Mutex<FakeS3State>>>,
     ) -> Response {
-        let gate = {
+        let (gate, block) = {
             let guard = state.lock();
-            if key.contains("/nodes/") {
+            let gate = if key.contains("/nodes/") {
                 guard.branch_reads.clone()
             } else {
                 None
-            }
+            };
+            (gate, !guard.cleanup_unblocked.contains(&key))
         };
         if let Some(gate) = gate {
-            gate.enter().await;
+            gate.enter(block).await;
         }
         let object = {
             let mut guard = state.lock();
@@ -1824,16 +1839,17 @@ mod tests {
         headers: HeaderMap,
         State(state): State<Arc<Mutex<FakeS3State>>>,
     ) -> Response {
-        let gate = {
+        let (gate, block) = {
             let guard = state.lock();
-            if key.contains("/nodes/") || key.contains("/chunks/") {
+            let gate = if key.contains("/nodes/") || key.contains("/chunks/") {
                 guard.tree_deletes.clone()
             } else {
                 None
-            }
+            };
+            (gate, !guard.cleanup_unblocked.contains(&key))
         };
         if let Some(gate) = gate {
-            gate.enter().await;
+            gate.enter(block).await;
         }
         let query = parse_query(&uri);
         let mut guard = state.lock();
@@ -1930,7 +1946,7 @@ mod tests {
                 .await?
                 .upload_session_store()?;
             let session = Digest::from_bytes(b"pipelined-cleanup");
-            for value in 0..8_u8 {
+            for value in 0..128_u8 {
                 assert_eq!(
                     store
                         .append(session, u64::from(value), Bytes::from(vec![value]))
@@ -1938,28 +1954,35 @@ mod tests {
                     UploadAppend::Appended
                 );
             }
-            let reads = Arc::new(CleanupGate::new());
-            let deletes = Arc::new(CleanupGate::new());
+            let combined = Arc::new(CleanupConcurrency::default());
+            let reads = Arc::new(CleanupGate::new(Arc::clone(&combined)));
+            let deletes = Arc::new(CleanupGate::new(Arc::clone(&combined)));
             {
                 let mut state = fake.state.lock();
-                assert_eq!(
-                    state.objects.len(),
-                    16,
-                    "head, seven branches, eight leaves"
-                );
+                assert_eq!(state.objects.len(), 256, "head, 127 branches, 128 leaves");
+                // Let the upper levels expand; hold the 32 subtrees of height two and below.
+                state.cleanup_unblocked = state
+                    .objects
+                    .iter()
+                    .filter_map(|(key, object)| {
+                        let branch: Value = serde_json::from_slice(&object.data).ok()?;
+                        (branch.get("left")?.get("height")?.as_u64()? >= 2).then(|| key.clone())
+                    })
+                    .collect();
                 state.branch_reads = Some(Arc::clone(&reads));
                 state.tree_deletes = Some(Arc::clone(&deletes));
             }
             // Both gates hold sibling requests. remove() must return before reclamation finishes.
             store.remove(session).await?;
             assert!(store.load(session).await?.is_none());
-            reads.wait_for_concurrency().await;
+            reads.wait_for_concurrency(16).await;
             reads.release.close();
-            deletes.wait_for_concurrency().await;
+            deletes.wait_for_concurrency(16).await;
             deletes.release.close();
             wait_for_empty_objects(&fake).await?;
-            assert!(reads.max_inflight.load(Ordering::SeqCst) > 1);
-            assert!(deletes.max_inflight.load(Ordering::SeqCst) > 1);
+            assert_eq!(reads.max_inflight.load(Ordering::SeqCst), 16);
+            assert_eq!(deletes.max_inflight.load(Ordering::SeqCst), 16);
+            assert_eq!(combined.max_inflight.load(Ordering::SeqCst), 16);
             assert!(
                 fake.state.lock().objects.is_empty(),
                 "all branches and leaves reclaimed"
