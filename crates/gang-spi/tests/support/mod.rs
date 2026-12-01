@@ -1,6 +1,7 @@
 //! Plugins shared by the `compose!` integration tests. Each test crate declares this module and
 //! composes the same plugins, so every item here is used by both crates.
 
+use gang_spi::UploadSessionStore;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -455,6 +456,11 @@ macro_rules! cache_plugin {
         impl CacheStorePort for $plugin {
             type Content = StubContentStore;
             type Actions = StubActionStore;
+            type Uploads = gang_testkit::MemoryUploadSessionStore;
+
+            fn upload_session_store(&self) -> Result<Self::Uploads, PortError> {
+                Ok(Self::Uploads::default())
+            }
 
             fn content_store(&self) -> Result<Self::Content, PortError> {
                 Ok(StubContentStore::new(self.number))
@@ -641,6 +647,7 @@ impl SchedulerPort for Stub {
     async fn run_controller<
         C: ContentStore,
         Ac: ActionStore,
+        U: UploadSessionStore,
         P: RequestGate,
         W: RequestGate,
         A: ApiService,
@@ -648,7 +655,7 @@ impl SchedulerPort for Stub {
         &self,
         _spec: &ControllerSpec<'_>,
         _connections: ControllerConnections<P, W, A>,
-        _stores: ControllerStores<C, Ac>,
+        _stores: ControllerStores<C, Ac, U>,
         ready: ControllerReady,
     ) -> Result<(), PortError> {
         ready.signal();

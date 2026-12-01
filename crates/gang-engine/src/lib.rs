@@ -20,6 +20,8 @@ mod reapi_execution;
 mod refusals;
 mod serve;
 mod standing;
+#[cfg(test)]
+mod upload_handoff;
 mod worker;
 mod worker_graveyard;
 mod worker_runner;

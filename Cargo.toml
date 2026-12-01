@@ -293,6 +293,7 @@ time = { default-features = false, features = [
     "parsing",
 ], version = "0.3.55" }
 tokio = { features = [
+    "fs",
     "io-util",
     "macros",
     "net",

@@ -143,57 +143,117 @@ fn finish_encoder(encoder: &mut Encoder<'static>, scratch: &mut [u8]) -> Result<
     Ok(out.freeze())
 }
 
+/// A bounded incremental ZSTD decoder for one transport stream.
+///
+/// A resumed compressed upload starts a fresh decoder at its decoded prefix offset.
+/// Digest verification belongs to the complete canonical byte stream, not this suffix.
+pub struct ZstdDecoder {
+    decoder: Decoder<'static>,
+    scratch: Vec<u8>,
+    decoded_bytes: u64,
+    limit: u64,
+    frame_remaining: usize,
+    started: bool,
+}
+
+impl ZstdDecoder {
+    /// Creates a decoder that rejects output beyond `limit`, emitting at most `chunk_size`
+    /// bytes per step.
+    ///
+    /// # Errors
+    /// Returns a backend error if ZSTD initialization fails.
+    pub fn new(limit: u64, chunk_size: std::num::NonZeroUsize) -> Result<Self, PortError> {
+        Ok(Self {
+            decoder: Decoder::new().map_err(PortError::backend)?,
+            scratch: vec![
+                0;
+                chunk_size
+                    .get()
+                    .min(STREAM_CHUNK_BYTES)
+                    .min(usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX))
+            ],
+            decoded_bytes: 0,
+            limit,
+            frame_remaining: 0,
+            started: false,
+        })
+    }
+
+    /// Consumes part of `input` and returns its consumed length and bounded decoded output.
+    /// Call again with the remaining input; after output is produced, also drain with empty
+    /// input until no output remains or a frame boundary is reached.
+    ///
+    /// # Errors
+    /// Rejects malformed data and output exceeding the configured limit.
+    pub fn decode<'a>(&'a mut self, input: &[u8]) -> Result<(usize, &'a [u8]), PortError> {
+        // Empty input can drain pending output, but at a boundary it must not start
+        // waiting for another frame header and invalidate the completed frame.
+        if input.is_empty() && (!self.started || self.frame_complete()) {
+            return Ok((0, &[]));
+        }
+        self.started |= !input.is_empty();
+        let mut in_buf = InBuffer::around(input);
+        let allow = allowed_write_len(
+            self.decoded_bytes,
+            self.limit.saturating_add(1),
+            self.scratch.len(),
+        );
+        let mut out_buf = OutBuffer::around(&mut self.scratch[..allow]);
+        self.frame_remaining = self
+            .decoder
+            .run(&mut in_buf, &mut out_buf)
+            .map_err(map_zstd_decode_err)?;
+        let produced = out_buf.pos();
+        self.decoded_bytes = self
+            .decoded_bytes
+            .saturating_add(u64::try_from(produced).unwrap_or(u64::MAX));
+        if self.decoded_bytes > self.limit {
+            return Err(PortError::refused(Rejection::DigestMismatch));
+        }
+        Ok((in_buf.pos(), &self.scratch[..produced]))
+    }
+
+    /// Whether at least one complete frame has been received with no incomplete trailing frame.
+    #[must_use]
+    pub fn frame_complete(&self) -> bool {
+        self.started && self.frame_remaining == 0
+    }
+}
+
 struct DecodeStep {
     consumed: usize,
     produced: usize,
 }
 
 struct BoundedDecoder {
-    decoder: Decoder<'static>,
-    scratch: Vec<u8>,
+    codec: ZstdDecoder,
     hasher: Sha256,
-    decoded_bytes: u64,
     expected: Digest,
-    frame_remaining: usize,
 }
 
 impl BoundedDecoder {
     fn new(expected: Digest) -> Result<Self, PortError> {
-        let decoder = Decoder::new().map_err(PortError::backend)?;
         Ok(Self {
-            decoder,
-            scratch: vec![0_u8; STREAM_CHUNK_BYTES],
+            codec: ZstdDecoder::new(
+                expected.size(),
+                std::num::NonZeroUsize::MIN.saturating_add(STREAM_CHUNK_BYTES - 1),
+            )?,
             hasher: Sha256::new(),
-            decoded_bytes: 0,
             expected,
-            frame_remaining: 0,
         })
     }
 
     fn decode_chunk(&mut self, chunk: &[u8]) -> Result<DecodeStep, PortError> {
-        let mut in_buf = InBuffer::around(chunk);
-        let hard_cap = self.expected.size().saturating_add(1);
-        let allow = allowed_write_len(self.decoded_bytes, hard_cap, self.scratch.len());
-        let mut out_buf = OutBuffer::around(&mut self.scratch[..allow]);
-        self.frame_remaining = self
-            .decoder
-            .run(&mut in_buf, &mut out_buf)
-            .map_err(map_zstd_decode_err)?;
-        let written = out_buf.as_slice();
-        let written_u64 = u64::try_from(written.len()).unwrap_or(u64::MAX);
-        self.decoded_bytes = self.decoded_bytes.saturating_add(written_u64);
-        if self.decoded_bytes > self.expected.size() {
-            return Err(PortError::refused(Rejection::DigestMismatch));
-        }
-        self.hasher.update(written);
+        let (consumed, bytes) = self.codec.decode(chunk)?;
+        self.hasher.update(bytes);
         Ok(DecodeStep {
-            consumed: in_buf.pos(),
-            produced: written.len(),
+            consumed,
+            produced: bytes.len(),
         })
     }
 
     fn finish(&mut self) -> Result<(), PortError> {
-        if self.frame_remaining != 0 || self.decoded_bytes != self.expected.size() {
+        if !self.codec.frame_complete() || self.codec.decoded_bytes != self.expected.size() {
             return Err(PortError::refused(Rejection::DigestMismatch));
         }
         let actual_hash: [u8; 32] = self.hasher.finalize_reset().into();
@@ -222,8 +282,8 @@ pub fn decompress_zstd_bounded(digest: Digest, compressed: &[u8]) -> Result<Byte
         let step = decoder.decode_chunk(remaining)?;
         remaining = &remaining[step.consumed..];
         let produced = step.produced != 0;
-        out.extend_from_slice(&decoder.scratch[..step.produced]);
-        if remaining.is_empty() && (!produced || decoder.frame_remaining == 0) {
+        out.extend_from_slice(&decoder.codec.scratch[..step.produced]);
+        if remaining.is_empty() && (!produced || decoder.codec.frame_remaining == 0) {
             break;
         }
         if step.consumed == 0 && !produced {
@@ -296,9 +356,10 @@ pub fn decompress_zstd_stream(
             match state.decoder.decode_chunk(&state.pending) {
                 Ok(step) => {
                     state.pending = state.pending.slice(step.consumed..);
-                    state.drain = step.produced != 0 && state.decoder.frame_remaining != 0;
+                    state.drain = step.produced != 0 && state.decoder.codec.frame_remaining != 0;
                     if step.produced != 0 {
-                        let out = Bytes::copy_from_slice(&state.decoder.scratch[..step.produced]);
+                        let out =
+                            Bytes::copy_from_slice(&state.decoder.codec.scratch[..step.produced]);
                         return Some((Ok(out), state));
                     }
                     if step.consumed == 0 && !state.pending.is_empty() {

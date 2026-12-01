@@ -1621,6 +1621,7 @@ pub(crate) mod tests {
                     CasService::new(Arc::clone(&content), budget.clone(), CasConfig::default());
                 let bytestream = ByteStreamService::new(
                     Arc::clone(&content),
+                    Arc::new(gang_testkit::MemoryUploadSessionStore::default()),
                     budget,
                     ByteStreamConfig::default(),
                 );

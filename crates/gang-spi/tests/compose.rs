@@ -450,6 +450,19 @@ fn selecting_the_other_provisioner_plugin_dispatches_to_it() -> Result<(), Box<d
 }
 
 #[test]
+fn composed_upload_stores_obey_the_session_contract() -> Result<(), Box<dyn Error>> {
+    for text in [
+        CONFIG.to_owned(),
+        CONFIG.replace("[cache.disk]\nnumber = 10", "[cache.cloud]\nnumber = 20"),
+    ] {
+        let cache = Cache::build(parse(&text)?.cache, &context())?;
+        let sessions: CacheUploads = cache.upload_session_store()?;
+        ready(gang_testkit::upload_session_contract(&sessions))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn cache_port_reaches_the_selected_plugin_and_delegates_stores() -> Result<(), Box<dyn Error>> {
     let disk_config = parse(CONFIG)?;
     let disk_cache = Cache::build(disk_config.cache, &context())?;
@@ -650,6 +663,7 @@ fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
     let scheduler = Stub::build(NumberConfig { number: 3 }, &context())?;
     let cache = Cache::build(parse(CONFIG)?.cache, &context())?;
     let controller_stores = ControllerStores {
+        uploads: Arc::new(cache.upload_session_store()?),
         content: Arc::new(cache.content_store()?),
         actions: Arc::new(cache.action_store(&gang_types::EnvironmentName::default())?),
     };

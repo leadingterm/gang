@@ -5,6 +5,7 @@
 //! connection loop with `RequestGate` admission, `BuildObserverLayer`, `HandOff`, term-spanning
 //! [`LearnedSlot`] persistence, and the native [`run_worker`] runtime with `gang-tls` dialing.
 
+use gang_spi::UploadSessionStore;
 use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -68,7 +69,7 @@ const HANDOFF_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Inputs required to run a controller term on [`Engine`], mirroring `gang_spi::ControllerSpec`
 /// with typed [`ControllerStores`] (`§3.1`, `§6.1`).
 #[derive(Clone)]
-pub struct EngineControllerSpec<'a, C, A> {
+pub struct EngineControllerSpec<'a, C, A, U> {
     /// Shared action scheduling and enforcement policy.
     pub actions: Arc<ActionsConfig>,
     /// Shared rate estimation and scaling policy.
@@ -78,7 +79,7 @@ pub struct EngineControllerSpec<'a, C, A> {
     /// Bound on control-plane enqueueing before returning [`PortError::Unavailable`].
     pub control_acquire_timeout: NonZeroDuration,
     /// Typed content and action stores served by the controller.
-    pub stores: ControllerStores<C, A>,
+    pub stores: ControllerStores<C, A, U>,
     /// Configured fleets in preference order.
     pub fleets: &'a FleetCatalog,
     /// Maximum aggregate workers across all configured fleets.
@@ -91,10 +92,11 @@ pub struct EngineControllerSpec<'a, C, A> {
     pub observations: &'a ObservationSink,
 }
 
-impl<C, A> std::fmt::Debug for EngineControllerSpec<'_, C, A>
+impl<C, A, U> std::fmt::Debug for EngineControllerSpec<'_, C, A, U>
 where
     C: std::fmt::Debug,
     A: std::fmt::Debug,
+    U: std::fmt::Debug,
 {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -475,12 +477,13 @@ impl Engine {
     pub async fn run_controller<
         C: ContentStore,
         A: ActionStore,
+        U: UploadSessionStore,
         P: RequestGate,
         W: RequestGate,
         Api: ApiService,
     >(
         &self,
-        spec: &EngineControllerSpec<'_, C, A>,
+        spec: &EngineControllerSpec<'_, C, A, U>,
         connections: ControllerConnections<P, W, Api>,
         ready: ControllerReady,
     ) -> Result<(), PortError> {
@@ -707,6 +710,7 @@ impl SchedulerPort for Engine {
     async fn run_controller<
         C: ContentStore,
         Ac: ActionStore,
+        U: UploadSessionStore,
         P: RequestGate,
         W: RequestGate,
         A: ApiService,
@@ -714,7 +718,7 @@ impl SchedulerPort for Engine {
         &self,
         spec: &ControllerSpec<'_>,
         connections: ControllerConnections<P, W, A>,
-        stores: ControllerStores<C, Ac>,
+        stores: ControllerStores<C, Ac, U>,
         ready: ControllerReady,
     ) -> Result<(), PortError> {
         let engine_spec = EngineControllerSpec {
@@ -768,9 +772,9 @@ impl SchedulerPort for Engine {
     }
 }
 
-fn build_scheduler_policy<C, A>(
+fn build_scheduler_policy<C, A, U>(
     config: &EngineConfig,
-    spec: &EngineControllerSpec<'_, C, A>,
+    spec: &EngineControllerSpec<'_, C, A, U>,
 ) -> Result<SchedulerPolicy, PortError> {
     let mut seed_bytes = [0_u8; 8];
     getrandom::fill(&mut seed_bytes)
@@ -789,8 +793,8 @@ fn build_scheduler_policy<C, A>(
     })
 }
 
-fn make_store_usage_fn<C: ContentStore, A: ActionStore>(
-    stores: &ControllerStores<C, A>,
+fn make_store_usage_fn<C: ContentStore, A: ActionStore, U>(
+    stores: &ControllerStores<C, A, U>,
 ) -> StoreUsageFn {
     let content = Arc::clone(&stores.content);
     let actions = Arc::clone(&stores.actions);
@@ -805,8 +809,8 @@ fn make_store_usage_fn<C: ContentStore, A: ActionStore>(
     })
 }
 
-fn shared_cache_routes<C: ContentStore, A: ActionStore>(
-    stores: &ControllerStores<C, A>,
+fn shared_cache_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
+    stores: &ControllerStores<C, A, U>,
     budget: &InflightBlobBudget,
     cas_config: CasConfig,
     bytestream_config: ByteStreamConfig,
@@ -823,6 +827,7 @@ fn shared_cache_routes<C: ContentStore, A: ActionStore>(
         .max_encoding_message_size(limit);
     let bytestream_service = ByteStreamService::new(
         Arc::clone(&stores.content),
+        Arc::clone(&stores.uploads),
         budget.clone(),
         bytestream_config,
     );
@@ -839,9 +844,14 @@ fn shared_cache_routes<C: ContentStore, A: ActionStore>(
     (routes, bytestream_shutdown)
 }
 
-fn build_controller_routes<C: ContentStore, A: ActionStore, Api: ApiService>(
+fn build_controller_routes<
+    C: ContentStore,
+    A: ActionStore,
+    U: UploadSessionStore,
+    Api: ApiService,
+>(
     config: &EngineConfig,
-    spec: &EngineControllerSpec<'_, C, A>,
+    spec: &EngineControllerSpec<'_, C, A, U>,
     handle: &ControllerHandle,
     handoff: &HandOff,
     api: Api,
@@ -1369,6 +1379,17 @@ mod tests {
         }
     }
 
+    fn test_stores<C, A>(
+        content: Arc<C>,
+        actions: Arc<A>,
+    ) -> ControllerStores<C, A, gang_testkit::MemoryUploadSessionStore> {
+        ControllerStores {
+            content,
+            actions,
+            uploads: Arc::new(gang_testkit::MemoryUploadSessionStore::default()),
+        }
+    }
+
     fn tcp_listening(
         listener: TcpListener,
         stop: oneshot::Receiver<()>,
@@ -1608,7 +1629,7 @@ mod tests {
             scaling: Arc::new(ScalingConfig::default()),
             clock: Arc::new(SystemClock::new()),
             control_acquire_timeout: NonZeroDuration::from_secs(1),
-            stores: ControllerStores { content, actions },
+            stores: test_stores(content, actions),
             fleets: &catalog,
             max_workers: 4,
             client_action_timeout: Duration::from_secs(30),
@@ -1627,6 +1648,7 @@ mod tests {
                 clock: Arc::new(SystemClock::new()),
                 control_acquire_timeout: NonZeroDuration::from_secs(1),
                 stores: ControllerStores {
+                    uploads: Arc::new(gang_testkit::MemoryUploadSessionStore::default()),
                     content: Arc::new(MemoryContentStore::new()),
                     actions: Arc::new(MemoryActionStore::new()),
                 },
@@ -2025,7 +2047,7 @@ mod tests {
                     scaling: Arc::new(ScalingConfig::default()),
                     clock: Arc::new(SystemClock::new()),
                     control_acquire_timeout: NonZeroDuration::from_secs(2),
-                    stores: ControllerStores { content, actions },
+                    stores: test_stores(content, actions),
                     fleets: &ctrl_catalog,
                     max_workers: 4,
                     client_action_timeout: Duration::from_secs(30),

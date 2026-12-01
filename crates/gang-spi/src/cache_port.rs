@@ -2,7 +2,7 @@
 
 use gang_clock::Timestamp;
 
-use crate::{ActionStore, ContentStore, PortError, StoreAccess, port};
+use crate::{ActionStore, ContentStore, PortError, StoreAccess, UploadSessionStore, port};
 
 /// The cache stores: content-addressed blobs and action results.
 #[port]
@@ -11,6 +11,14 @@ pub trait CacheStorePort: Send + Sync {
     type Content: ContentStore;
     /// The action-result store type.
     type Actions: ActionStore;
+    /// Shared durable staging for resumable uploads.
+    type Uploads: UploadSessionStore;
+
+    /// Opens upload staging in the same backend namespace as the content store.
+    ///
+    /// # Errors
+    /// Returns the backend's error if staging cannot be opened.
+    fn upload_session_store(&self) -> Result<Self::Uploads, PortError>;
 
     /// Opens the store that holds content-addressable blobs.
     ///

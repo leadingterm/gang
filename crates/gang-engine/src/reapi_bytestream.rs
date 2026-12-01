@@ -5,42 +5,39 @@
 //! `write_offset`, `finish_write`, and bounded `size + 1` ZSTD decompression), and
 //! `QueryWriteStatus`, all bounded by [`InflightBlobBudget`] (`max_inflight_blob_bytes`).
 
-use std::collections::{HashMap, VecDeque};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
 use gang_cas::{
-    Compression, DEFAULT_ZSTD_LEVEL, ResourceName, compress_zstd, compress_zstd_stream,
-    decompress_zstd_bounded, decompress_zstd_stream, verify_identity_stream,
+    Compression, DEFAULT_ZSTD_LEVEL, ResourceName, ZstdDecoder, compress_zstd,
+    compress_zstd_stream, decompress_zstd_bounded,
 };
 use gang_reapi::google::bytestream::byte_stream_server::{ByteStream, ByteStreamServer};
 use gang_reapi::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
     WriteResponse,
 };
-use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
+use gang_spi::{
+    BlobStream, ByteRange, ContentStore, PortError, Rejection, UploadAppend, UploadSessionStore,
+};
 use gang_types::{Digest, NonZeroBytes};
-use parking_lot::Mutex;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::reapi_cas::{BlobPermit, InflightBlobBudget, map_port_error};
 
 const DEFAULT_READ_CHUNK: NonZeroBytes = NonZeroBytes::kib(64);
 const DEFAULT_MAX_PENDING_UPLOADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1023);
-const UPLOAD_CHANNEL_CAPACITY: usize = 8;
 
 /// Configuration for [`ByteStreamService`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteStreamConfig {
     /// Target chunk size emitted per `ByteStream.Read` response frame (`[server] read_chunk`).
     pub read_chunk: NonZeroBytes,
-    /// Maximum number of concurrent or paused incomplete upload sessions tracked for resumption.
+    /// Maximum number of concurrent upload RPCs. Paused prefixes live in shared staging.
     pub max_pending_uploads: NonZeroUsize,
 }
 
@@ -55,8 +52,6 @@ impl Default for ByteStreamConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct UploadKey {
-    instance_name: String,
-    upload_id: String,
     compression: Compression,
     digest: Digest,
 }
@@ -65,13 +60,10 @@ impl UploadKey {
     fn from_resource(resource: &ResourceName) -> Result<Self, Status> {
         match resource {
             ResourceName::Upload {
-                instance_name,
-                upload_id,
                 compression,
                 digest,
+                ..
             } => Ok(Self {
-                instance_name: instance_name.clone(),
-                upload_id: upload_id.clone(),
                 compression: *compression,
                 digest: *digest,
             }),
@@ -82,178 +74,41 @@ impl UploadKey {
     }
 }
 
-enum UploadItem {
-    Chunk(Bytes, BlobPermit),
-    Finish,
+struct UploadProgress {
+    session: Digest,
+    decoded_offset: u64,
+    initial_offset: u64,
+    wire_offset: i64,
+    decoder: Option<ZstdDecoder>,
 }
 
-struct UploadEntry {
-    active_writer: AsyncMutex<()>,
-    decoded_chunk_limit: u64,
-    committed_size: AtomicI64,
-    chunk_tx: Mutex<Option<mpsc::Sender<UploadItem>>>,
-    result_rx: AsyncMutex<Option<oneshot::Receiver<Result<(), PortError>>>>,
-    terminal_error: Mutex<Option<Status>>,
-    error_notify: Notify,
-    task: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl UploadEntry {
-    fn committed_size(&self) -> i64 {
-        self.committed_size.load(Ordering::Acquire)
-    }
-
-    fn record_error(&self, status: &Status) {
-        let mut guard = self.terminal_error.lock();
-        if guard.is_none() {
-            *guard = Some(status.clone());
-        }
-        self.error_notify.notify_waiters();
-    }
-
-    fn take_terminal_error(&self) -> Option<Status> {
-        self.terminal_error.lock().clone()
-    }
-}
-
-#[derive(Default)]
-struct UploadRegistryState {
-    entries: HashMap<UploadKey, Arc<UploadEntry>>,
-    order: VecDeque<UploadKey>,
-    retired_tasks: Vec<JoinHandle<()>>,
-}
-
-struct UploadRegistry {
-    max_pending: usize,
-    state: Mutex<UploadRegistryState>,
-}
-
-impl UploadRegistry {
-    fn new(max_pending: NonZeroUsize) -> Self {
-        Self {
-            max_pending: max_pending.get(),
-            state: Mutex::new(UploadRegistryState::default()),
-        }
-    }
-
-    fn get(&self, key: &UploadKey) -> Option<Arc<UploadEntry>> {
-        self.state.lock().entries.get(key).cloned()
-    }
-
-    fn remove(&self, key: &UploadKey) {
-        let removed = {
-            let mut state = self.state.lock();
-            state.order.retain(|existing| existing != key);
-            state.entries.remove(key)
-        };
-        if let Some(entry) = removed {
-            self.retire_entry(&entry);
-        }
-    }
-
-    fn retire_entry(&self, entry: &UploadEntry) {
-        drop(entry.chunk_tx.lock().take());
-        if let Some(handle) = entry.task.lock().take()
-            && !handle.is_finished()
-        {
-            let mut state = self.state.lock();
-            state.retired_tasks.retain(|task| !task.is_finished());
-            state.retired_tasks.push(handle);
-        }
-    }
-
-    fn get_or_insert_with(
-        &self,
-        key: &UploadKey,
-        create: impl FnOnce() -> Arc<UploadEntry>,
-    ) -> Arc<UploadEntry> {
-        let evicted: Option<Arc<UploadEntry>>;
-        let entry = {
-            let mut state = self.state.lock();
-            if let Some(existing) = state.entries.get(key) {
-                return Arc::clone(existing);
-            }
-            evicted = if state.entries.len() >= self.max_pending {
-                state
-                    .order
-                    .pop_front()
-                    .and_then(|old_key| state.entries.remove(&old_key))
-            } else {
-                None
-            };
-            let created = create();
-            state.entries.insert(key.clone(), Arc::clone(&created));
-            state.order.push_back(key.clone());
-            created
-        };
-        if let Some(old) = evicted {
-            // Dropping `chunk_tx` without `UploadItem::Finish` causes the writer task to abort;
-            // retain its handle so shutdown waits for cleanup to finish before draining S3 aborts.
-            self.retire_entry(&old);
-        }
-        entry
-    }
-
-    /// Cancels all pending resumable uploads and joins every active and previously retired writer
-    /// task so store-level abort cleanup observes every cancelled upload.
-    async fn shutdown(&self) {
-        loop {
-            let (entries, retired) = {
-                let mut state = self.state.lock();
-                state.order.clear();
-                let entries: Vec<Arc<UploadEntry>> =
-                    state.entries.drain().map(|(_, entry)| entry).collect();
-                let retired = std::mem::take(&mut state.retired_tasks);
-                (entries, retired)
-            };
-            if entries.is_empty() && retired.is_empty() {
-                break;
-            }
-            let mut handles = retired;
-            for entry in entries {
-                drop(entry.chunk_tx.lock().take());
-                if let Some(handle) = entry.task.lock().take() {
-                    handles.push(handle);
-                }
-            }
-            for handle in handles {
-                let _ = handle.await;
-            }
-        }
-    }
-}
-
-/// Shutdown handle for draining all pending and evicted [`ByteStreamService`] writer tasks.
-#[derive(Clone)]
+/// Shutdown handle for waiting for [`ByteStreamService`] uploads after transport drain.
+#[derive(Debug, Clone)]
 pub struct ByteStreamShutdown {
-    uploads: Arc<UploadRegistry>,
-}
-
-impl std::fmt::Debug for ByteStreamShutdown {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ByteStreamShutdown")
-            .finish_non_exhaustive()
-    }
+    slots: Arc<Semaphore>,
+    capacity: u32,
 }
 
 impl ByteStreamShutdown {
-    /// Cancels pending resumable uploads and joins every active and retired writer task.
+    /// Waits for in-flight RPCs and closes upload admission. Call after HTTP/2 drain;
+    /// interrupted RPCs retain durable staging for a subsequent controller.
     pub async fn shutdown(&self) {
-        self.uploads.shutdown().await;
+        let _drained = self.slots.acquire_many(self.capacity).await;
+        self.slots.close();
     }
 }
 
 /// `google.bytestream.ByteStream` gRPC server backed by a [`ContentStore`].
 #[derive(Clone)]
-pub struct ByteStreamService<C> {
+pub struct ByteStreamService<C, U> {
     store: Arc<C>,
+    sessions: Arc<U>,
     budget: InflightBlobBudget,
     config: ByteStreamConfig,
-    uploads: Arc<UploadRegistry>,
+    uploads: ByteStreamShutdown,
 }
 
-impl<C: ContentStore> std::fmt::Debug for ByteStreamService<C> {
+impl<C: ContentStore, U: UploadSessionStore> std::fmt::Debug for ByteStreamService<C, U> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ByteStreamService")
@@ -263,33 +118,42 @@ impl<C: ContentStore> std::fmt::Debug for ByteStreamService<C> {
     }
 }
 
-impl<C: ContentStore> ByteStreamService<C> {
+impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
     /// Creates a [`ByteStreamService`] backed by `store`, `budget`, and `config`.
     #[must_use]
-    pub fn new(store: Arc<C>, budget: InflightBlobBudget, config: ByteStreamConfig) -> Self {
+    pub fn new(
+        store: Arc<C>,
+        sessions: Arc<U>,
+        budget: InflightBlobBudget,
+        config: ByteStreamConfig,
+    ) -> Self {
         Self {
             store,
+            sessions,
             budget,
             config,
-            uploads: Arc::new(UploadRegistry::new(config.max_pending_uploads)),
+            uploads: ByteStreamShutdown {
+                capacity: u32::try_from(config.max_pending_uploads.get()).unwrap_or(u32::MAX),
+                slots: Arc::new(Semaphore::new(
+                    config.max_pending_uploads.get().min(u32::MAX as usize),
+                )),
+            },
         }
     }
 
     /// Creates a [`ByteStreamService`] with default [`ByteStreamConfig`].
     #[must_use]
-    pub fn with_defaults(store: Arc<C>, budget: InflightBlobBudget) -> Self {
-        Self::new(store, budget, ByteStreamConfig::default())
+    pub fn with_defaults(store: Arc<C>, sessions: Arc<U>, budget: InflightBlobBudget) -> Self {
+        Self::new(store, sessions, budget, ByteStreamConfig::default())
     }
 
-    /// Returns a handle that cancels and joins all active and retired writer tasks on shutdown.
+    /// Returns a handle that waits for upload RPCs after transport drain.
     #[must_use]
     pub fn shutdown_handle(&self) -> ByteStreamShutdown {
-        ByteStreamShutdown {
-            uploads: Arc::clone(&self.uploads),
-        }
+        self.uploads.clone()
     }
 
-    /// Cancels pending resumable uploads and joins every active and retired writer task.
+    /// Waits for upload RPCs after transport drain and closes upload admission.
     pub async fn shutdown(&self) {
         self.uploads.shutdown().await;
     }
@@ -306,6 +170,25 @@ impl<C: ContentStore> ByteStreamService<C> {
             .unwrap_or(usize::MAX)
             .max(1);
         configured.min(cap)
+    }
+
+    async fn committed_status(
+        &self,
+        digest: Digest,
+    ) -> Result<Option<QueryWriteStatusResponse>, Status> {
+        let mut missing = Vec::new();
+        self.store
+            .find_missing(&[digest], &mut missing)
+            .await
+            .map_err(|error| map_port_error(&error))?;
+        if !missing.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(QueryWriteStatusResponse {
+            committed_size: i64::try_from(digest.size())
+                .map_err(|_| Status::out_of_range("blob size exceeds upload offset range"))?,
+            complete: true,
+        }))
     }
 
     async fn read_identity(
@@ -392,83 +275,272 @@ impl<C: ContentStore> ByteStreamService<C> {
         ))
     }
 
-    fn spawn_upload_entry(&self, digest: Digest, compression: Compression) -> Arc<UploadEntry> {
-        let (tx, rx) = mpsc::channel::<UploadItem>(UPLOAD_CHANNEL_CAPACITY);
-        let (result_tx, result_rx) = oneshot::channel();
-        let store = Arc::clone(&self.store);
-
-        let entry = Arc::new(UploadEntry {
-            active_writer: AsyncMutex::new(()),
-            decoded_chunk_limit: match compression {
-                Compression::Identity => 0,
-                Compression::Zstd => digest
-                    .size()
-                    .saturating_add(1)
-                    .min(u64::try_from(gang_cas::STREAM_CHUNK_BYTES).unwrap_or(u64::MAX)),
-            },
-            committed_size: AtomicI64::new(0),
-            chunk_tx: Mutex::new(Some(tx)),
-            result_rx: AsyncMutex::new(Some(result_rx)),
-            terminal_error: Mutex::new(None),
-            error_notify: Notify::new(),
-            task: Mutex::new(None),
-        });
-
-        let entry_weak = Arc::downgrade(&entry);
-        let handle = tokio::spawn(async move {
-            let raw_stream = upload_item_stream(rx);
-            let body: BlobStream = match compression {
-                Compression::Identity => verify_identity_stream(digest, raw_stream),
-                Compression::Zstd => decompress_zstd_stream(digest, raw_stream),
-            };
-            let result = store.write(digest, body).await;
-            if let Err(ref err) = result
-                && let Some(entry_ref) = entry_weak.upgrade()
-            {
-                entry_ref.record_error(&map_port_error(err));
+    async fn append_decoded(
+        &self,
+        progress: &mut UploadProgress,
+        bytes: Bytes,
+    ) -> Result<(), Status> {
+        let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        match self
+            .sessions
+            .append(progress.session, progress.decoded_offset, bytes)
+            .await
+            .map_err(|error| map_port_error(&error))?
+        {
+            UploadAppend::Appended => {
+                progress.decoded_offset = progress
+                    .decoded_offset
+                    .checked_add(length)
+                    .ok_or_else(|| Status::out_of_range("upload offset overflow"))?;
+                Ok(())
             }
-            let _ = result_tx.send(result);
-        });
-        *entry.task.lock() = Some(handle);
-        entry
+            UploadAppend::Conflict => Err(Status::aborted("upload prefix changed concurrently")),
+        }
+    }
+
+    async fn stage_request(
+        &self,
+        progress: &mut UploadProgress,
+        mut data: Bytes,
+        digest: Digest,
+    ) -> Result<(), Status> {
+        let capacity = usize::try_from(self.budget.capacity())
+            .unwrap_or(usize::MAX)
+            .max(1);
+        loop {
+            let reservation = u64::try_from(data.len().min(capacity))
+                .unwrap_or(u64::MAX)
+                .max(progress.decoder.as_ref().map_or(0, |_| {
+                    digest
+                        .size()
+                        .saturating_sub(progress.decoded_offset)
+                        .saturating_add(1)
+                        .min(capacity as u64)
+                        .min(gang_cas::STREAM_CHUNK_BYTES as u64)
+                }));
+            let _permit = self.budget.acquire(reservation).await?;
+            let (consumed, decoded, drain) = if let Some(decoder) = &mut progress.decoder {
+                let (consumed, decoded) = decoder
+                    .decode(&data)
+                    .map_err(|error| map_port_error(&error))?;
+                let decoded = Bytes::copy_from_slice(decoded);
+                let drain = !decoded.is_empty() && !decoder.frame_complete();
+                (consumed, decoded, drain)
+            } else {
+                let consumed = data.len().min(capacity);
+                (consumed, data.slice(..consumed), false)
+            };
+            if progress.decoded_offset.saturating_add(decoded.len() as u64) > digest.size() {
+                return Err(Status::invalid_argument("upload exceeds digest size"));
+            }
+            let produced = !decoded.is_empty();
+            if produced {
+                self.append_decoded(progress, decoded).await?;
+            }
+            data = data.slice(consumed..);
+            if data.is_empty() && !drain {
+                return Ok(());
+            }
+            if consumed == 0 && !produced {
+                return Err(Status::invalid_argument(
+                    "compressed upload made no progress",
+                ));
+            }
+        }
+    }
+
+    async fn upload_progress(
+        &self,
+        session: Digest,
+        key: &UploadKey,
+        first_offset: i64,
+    ) -> Result<UploadProgress, Status> {
+        let prefix = self
+            .sessions
+            .load(session)
+            .await
+            .map_err(|error| map_port_error(&error))?;
+        let offset = prefix.map_or(0, |prefix| prefix.size);
+        if u64::try_from(first_offset).ok() != Some(offset) || offset > key.digest.size() {
+            return Err(Status::invalid_argument(
+                "resume offset differs from committed decoded prefix",
+            ));
+        }
+        let capacity = usize::try_from(self.budget.capacity())
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let decoder = match key.compression {
+            Compression::Identity => None,
+            Compression::Zstd => Some(
+                ZstdDecoder::new(
+                    key.digest.size() - offset,
+                    NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN),
+                )
+                .map_err(|error| map_port_error(&error))?,
+            ),
+        };
+        let mut progress = UploadProgress {
+            session,
+            decoded_offset: offset,
+            initial_offset: offset,
+            wire_offset: first_offset,
+            decoder,
+        };
+        // Persist an empty prefix too: a compressed header may decode no bytes before disconnect.
+        self.append_decoded(&mut progress, Bytes::new()).await?;
+        Ok(progress)
+    }
+
+    async fn finish_upload(&self, progress: &UploadProgress, digest: Digest) -> Result<(), Status> {
+        let empty_finalization = progress.initial_offset == digest.size()
+            && u64::try_from(progress.wire_offset).ok() == Some(progress.initial_offset);
+        if progress.decoded_offset != digest.size()
+            || (!empty_finalization
+                && progress
+                    .decoder
+                    .as_ref()
+                    .is_some_and(|decoder| !decoder.frame_complete()))
+        {
+            return Err(Status::invalid_argument(
+                "upload ended before the complete blob or ZSTD frame",
+            ));
+        }
+        let prefix = self
+            .sessions
+            .load(progress.session)
+            .await
+            .map_err(|error| map_port_error(&error))?
+            .ok_or_else(|| Status::aborted("upload prefix disappeared"))?;
+        let body = BlobStream {
+            size: prefix.size,
+            chunks: replay_prefix(prefix, self.budget.clone()),
+        };
+        self.store
+            .write(digest, body)
+            .await
+            .map_err(|error| map_port_error(&error))?;
+        self.sessions
+            .remove(progress.session)
+            .await
+            .map_err(|error| map_port_error(&error))?;
+        Ok(())
+    }
+
+    async fn drive_upload_stream(
+        &self,
+        first: WriteRequest,
+        stream: &mut Streaming<WriteRequest>,
+        key: &UploadKey,
+        session: Digest,
+    ) -> Result<WriteResponse, Status> {
+        let expected_name = first.resource_name.clone();
+        let mut progress = self
+            .upload_progress(session, key, first.write_offset)
+            .await?;
+        let mut current = Some(first);
+        loop {
+            let msg = if let Some(msg) = current.take() {
+                msg
+            } else if let Some(msg) = stream.message().await? {
+                msg
+            } else {
+                if let Some(response) = self.completed_write(key).await? {
+                    return Ok(response);
+                }
+                return Ok(WriteResponse {
+                    committed_size: i64::try_from(progress.decoded_offset)
+                        .map_err(|_| Status::out_of_range("upload offset overflow"))?,
+                });
+            };
+            if let Some(response) = self.completed_write(key).await? {
+                return Ok(response);
+            }
+            if !msg.resource_name.is_empty() && msg.resource_name != expected_name {
+                return Err(Status::invalid_argument(
+                    "ByteStream.Write resource_name changed mid-stream",
+                ));
+            }
+            if msg.write_offset != progress.wire_offset {
+                return Err(Status::invalid_argument("ByteStream.Write offset mismatch"));
+            }
+            progress.wire_offset = progress
+                .wire_offset
+                .checked_add(
+                    i64::try_from(msg.data.len())
+                        .map_err(|_| Status::out_of_range("chunk length overflow"))?,
+                )
+                .ok_or_else(|| Status::out_of_range("upload offset overflow"))?;
+            let staged = self
+                .stage_request(&mut progress, msg.data, key.digest)
+                .await;
+            self.discard_invalid(&progress, staged).await?;
+            if msg.finish_write {
+                if stream.message().await?.is_some() {
+                    return Err(Status::invalid_argument(
+                        "received WriteRequest after finish_write",
+                    ));
+                }
+                let finished = self.finish_upload(&progress, key.digest).await;
+                self.discard_invalid(&progress, finished).await?;
+                return Ok(WriteResponse {
+                    committed_size: progress.wire_offset,
+                });
+            }
+        }
+    }
+
+    async fn discard_invalid(
+        &self,
+        progress: &UploadProgress,
+        result: Result<(), Status>,
+    ) -> Result<(), Status> {
+        if matches!(&result, Err(error) if matches!(error.code(), tonic::Code::InvalidArgument | tonic::Code::DataLoss))
+        {
+            self.sessions
+                .remove_if_unchanged(progress.session, progress.decoded_offset)
+                .await
+                .map_err(|error| map_port_error(&error))?;
+        }
+        result
+    }
+
+    async fn completed_write(&self, key: &UploadKey) -> Result<Option<WriteResponse>, Status> {
+        Ok(self
+            .committed_status(key.digest)
+            .await?
+            .map(|status| WriteResponse {
+                committed_size: match key.compression {
+                    Compression::Identity => status.committed_size,
+                    Compression::Zstd => -1,
+                },
+            }))
     }
 }
 
-fn upload_item_stream(
-    rx: mpsc::Receiver<UploadItem>,
+fn replay_prefix(
+    prefix: BlobStream,
+    budget: InflightBlobBudget,
 ) -> BoxStream<'static, Result<Bytes, PortError>> {
-    struct State {
-        rx: mpsc::Receiver<UploadItem>,
-        active_permit: Option<BlobPermit>,
-        done: bool,
-    }
-
-    let state = State {
-        rx,
-        active_permit: None,
-        done: false,
-    };
-
-    Box::pin(stream::unfold(state, |mut state| async move {
-        if state.done {
-            return None;
-        }
-        state.active_permit = None;
-        match state.rx.recv().await {
-            Some(UploadItem::Chunk(bytes, permit)) => {
-                state.active_permit = Some(permit);
-                Some((Ok(bytes), state))
+    let capacity = usize::try_from(budget.capacity()).unwrap_or(usize::MAX);
+    Box::pin(stream::try_unfold(
+        (prefix.chunks, Bytes::new(), budget, None::<BlobPermit>),
+        move |(mut chunks, mut pending, budget, permit)| async move {
+            drop(permit);
+            while pending.is_empty() {
+                let Some(bytes) = chunks.next().await else {
+                    return Ok(None);
+                };
+                pending = bytes?;
             }
-            Some(UploadItem::Finish) => None,
-            None => {
-                state.done = true;
-                Some((
-                    Err(PortError::unavailable("upload aborted before finish_write")),
-                    state,
-                ))
-            }
-        }
-    }))
+            let bytes = pending.split_to(pending.len().min(capacity));
+            let reservation = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            let permit = budget
+                .acquire(reservation)
+                .await
+                .map_err(PortError::unavailable)?;
+            Ok(Some((bytes, (chunks, pending, budget, Some(permit)))))
+        },
+    ))
 }
 
 fn slice_compressed_stream(
@@ -677,7 +749,7 @@ async fn handle_empty_digest_write(
                     "received WriteRequest after finish_write",
                 ));
             }
-            if compression == Compression::Zstd {
+            if compression == Compression::Zstd && !zstd_buf.is_empty() {
                 decompress_zstd_bounded(Digest::EMPTY, &zstd_buf)
                     .map_err(|err| map_port_error(&err))?;
             }
@@ -688,165 +760,8 @@ async fn handle_empty_digest_write(
     }
 }
 
-async fn send_chunk_bounded(
-    entry: &UploadEntry,
-    budget: &InflightBlobBudget,
-    tx: &mpsc::Sender<UploadItem>,
-    data: Bytes,
-) -> Result<(), Status> {
-    let max_slice = usize::try_from(budget.capacity())
-        .unwrap_or(usize::MAX)
-        .max(1);
-    let mut offset = 0_usize;
-    while offset < data.len() {
-        let end = offset.saturating_add(max_slice).min(data.len());
-        let slice = data.slice(offset..end);
-        let slice_len = u64::try_from(slice.len()).unwrap_or(u64::MAX);
-        // The decoder retains this input permit until it has drained all output
-        // from the slice. Reserve for either representation once; never acquire
-        // an output permit while retaining an input permit from the same budget.
-        let reservation = slice_len.max(entry.decoded_chunk_limit);
-
-        let permit = {
-            let notified = entry.error_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(err) = entry.take_terminal_error() {
-                return Err(err);
-            }
-            tokio::select! {
-                res = budget.acquire(reservation) => res?,
-                () = notified => {
-                    return Err(entry.take_terminal_error().unwrap_or_else(|| {
-                        Status::internal("upload task terminated unexpectedly")
-                    }));
-                }
-            }
-        };
-
-        let notified = entry.error_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if let Some(err) = entry.take_terminal_error() {
-            return Err(err);
-        }
-        tokio::select! {
-            res = tx.send(UploadItem::Chunk(slice, permit)) => {
-                if res.is_err() {
-                    return Err(entry.take_terminal_error().unwrap_or_else(|| {
-                        Status::internal("upload writer closed")
-                    }));
-                }
-            }
-            () = notified => {
-                return Err(entry.take_terminal_error().unwrap_or_else(|| {
-                    Status::internal("upload writer failed")
-                }));
-            }
-        }
-        offset = end;
-    }
-    Ok(())
-}
-
-async fn drive_upload_stream(
-    entry: &UploadEntry,
-    budget: &InflightBlobBudget,
-    tx: &mpsc::Sender<UploadItem>,
-    first: WriteRequest,
-    stream: &mut Streaming<WriteRequest>,
-    expected_name: &str,
-) -> Result<(i64, bool), Status> {
-    let mut expected_offset = entry.committed_size();
-    let mut current = Some(first);
-
-    loop {
-        let msg = match current.take() {
-            Some(msg) => msg,
-            None => match stream.message().await {
-                Ok(Some(msg)) => msg,
-                Ok(None) => return Ok((expected_offset, false)),
-                Err(status) => {
-                    return Err(entry.take_terminal_error().unwrap_or(status));
-                }
-            },
-        };
-
-        if !msg.resource_name.is_empty() && msg.resource_name != expected_name {
-            return Err(Status::invalid_argument(
-                "ByteStream.Write resource_name changed mid-stream",
-            ));
-        }
-        if msg.write_offset < 0 || msg.write_offset != expected_offset {
-            return Err(Status::invalid_argument(format!(
-                "ByteStream.Write offset mismatch: expected {expected_offset}, got {}",
-                msg.write_offset
-            )));
-        }
-
-        let len_i64 = i64::try_from(msg.data.len())
-            .map_err(|_| Status::invalid_argument("WriteRequest chunk size overflow"))?;
-        let next_offset = expected_offset
-            .checked_add(len_i64)
-            .ok_or_else(|| Status::invalid_argument("write_offset overflow"))?;
-
-        if !msg.data.is_empty() {
-            send_chunk_bounded(entry, budget, tx, msg.data).await?;
-            expected_offset = next_offset;
-            entry
-                .committed_size
-                .store(expected_offset, Ordering::Release);
-        }
-
-        if msg.finish_write {
-            if stream.message().await?.is_some() {
-                drop(entry.chunk_tx.lock().take());
-                return Err(Status::invalid_argument(
-                    "received WriteRequest after finish_write",
-                ));
-            }
-            return Ok((expected_offset, true));
-        }
-    }
-}
-
-async fn finalize_upload(
-    uploads: &UploadRegistry,
-    key: &UploadKey,
-    entry: &UploadEntry,
-    committed_size: i64,
-) -> Result<Response<WriteResponse>, Status> {
-    let sender = entry.chunk_tx.lock().take();
-    if let Some(sender) = sender {
-        let _ = sender.send(UploadItem::Finish).await;
-        drop(sender);
-    }
-
-    let result_rx = entry.result_rx.lock().await.take();
-    if let Some(rx) = result_rx {
-        match rx.await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                uploads.remove(key);
-                return Err(map_port_error(&err));
-            }
-            Err(_) => {
-                uploads.remove(key);
-                return Err(Status::internal("upload writer task dropped unexpectedly"));
-            }
-        }
-    }
-    let handle = entry.task.lock().take();
-    if let Some(handle) = handle {
-        let _ = handle.await;
-    }
-    uploads.remove(key);
-
-    Ok(Response::new(WriteResponse { committed_size }))
-}
-
 #[tonic::async_trait]
-impl<C: ContentStore> ByteStream for ByteStreamService<C> {
+impl<C: ContentStore, U: UploadSessionStore> ByteStream for ByteStreamService<C, U> {
     type ReadStream = BoxStream<'static, Result<ReadResponse, Status>>;
 
     async fn read(
@@ -903,61 +818,31 @@ impl<C: ContentStore> ByteStream for ByteStreamService<C> {
         let parsed = ResourceName::parse(&expected_name)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
         let key = UploadKey::from_resource(&parsed)?;
+        let session = Digest::from_bytes(parsed.to_string().as_bytes());
 
         if key.digest.is_empty() {
             return handle_empty_digest_write(first, stream, &expected_name, key.compression).await;
         }
 
-        let entry = self.uploads.get_or_insert_with(&key, || {
-            self.spawn_upload_entry(key.digest, key.compression)
-        });
-        let Ok(_writer_guard) = entry.active_writer.try_lock() else {
-            return Err(Status::aborted(
-                "concurrent Write in progress for the same upload resource",
-            ));
-        };
-        if let Some(err) = entry.take_terminal_error() {
-            self.uploads.remove(&key);
-            return Err(err);
+        let _slot = self
+            .uploads
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| Status::unavailable("upload writers stopped"))?;
+        if let Some(response) = self.completed_write(&key).await? {
+            return Ok(Response::new(response));
         }
-
-        let Some(tx) = entry.chunk_tx.lock().clone() else {
-            return Err(Status::failed_precondition(
-                "upload has already been finalized",
-            ));
-        };
-
-        let (expected_offset, finished) = match drive_upload_stream(
-            &entry,
-            &self.budget,
-            &tx,
-            first,
-            &mut stream,
-            &expected_name,
-        )
-        .await
+        let result = self
+            .drive_upload_stream(first, &mut stream, &key, session)
+            .await;
+        // Another controller can publish CAS and delete staging during any awaited operation.
+        if result.is_err()
+            && let Some(response) = self.completed_write(&key).await?
         {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                if entry.take_terminal_error().is_some() || entry.chunk_tx.lock().is_none() {
-                    self.uploads.remove(&key);
-                }
-                return Err(err);
-            }
-        };
-
-        if !finished {
-            if let Some(err) = entry.take_terminal_error() {
-                self.uploads.remove(&key);
-                return Err(err);
-            }
-            return Ok(Response::new(WriteResponse {
-                committed_size: expected_offset,
-            }));
+            return Ok(Response::new(response));
         }
-
-        drop(tx);
-        finalize_upload(&self.uploads, &key, &entry, expected_offset).await
+        result.map(Response::new)
     }
 
     async fn query_write_status(
@@ -968,17 +853,7 @@ impl<C: ContentStore> ByteStream for ByteStreamService<C> {
         let parsed = ResourceName::parse(&req.resource_name)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
         let key = UploadKey::from_resource(&parsed)?;
-
-        if let Some(entry) = self.uploads.get(&key) {
-            if let Some(err) = entry.take_terminal_error() {
-                self.uploads.remove(&key);
-                return Err(err);
-            }
-            return Ok(Response::new(QueryWriteStatusResponse {
-                committed_size: entry.committed_size(),
-                complete: false,
-            }));
-        }
+        let session = Digest::from_bytes(parsed.to_string().as_bytes());
 
         if key.digest.is_empty() {
             return Ok(Response::new(QueryWriteStatusResponse {
@@ -987,24 +862,29 @@ impl<C: ContentStore> ByteStream for ByteStreamService<C> {
             }));
         }
 
-        let mut missing = Vec::new();
-        self.store
-            .find_missing(&[key.digest], &mut missing)
-            .await
-            .map_err(|err| map_port_error(&err))?;
-
-        if missing.is_empty() {
-            let committed_size = i64::try_from(key.digest.size()).unwrap_or(i64::MAX);
-            Ok(Response::new(QueryWriteStatusResponse {
-                committed_size,
-                complete: true,
-            }))
-        } else {
-            Err(Status::not_found(format!(
-                "upload `{}` not found",
-                req.resource_name
-            )))
+        if let Some(complete) = self.committed_status(key.digest).await? {
+            return Ok(Response::new(complete));
         }
+        if let Some(prefix) = self
+            .sessions
+            .load(session)
+            .await
+            .map_err(|error| map_port_error(&error))?
+        {
+            return Ok(Response::new(QueryWriteStatusResponse {
+                committed_size: i64::try_from(prefix.size)
+                    .map_err(|_| Status::out_of_range("upload offset overflow"))?,
+                complete: false,
+            }));
+        }
+        // CAS can have committed and staging disappeared after the first existence check.
+        if let Some(complete) = self.committed_status(key.digest).await? {
+            return Ok(Response::new(complete));
+        }
+        Err(Status::not_found(format!(
+            "upload `{}` not found",
+            req.resource_name
+        )))
     }
 }
 
@@ -1022,12 +902,12 @@ mod tests {
     };
     use gang_reapi::google::bytestream::byte_stream_client::ByteStreamClient;
     use gang_reapi::google::bytestream::{QueryWriteStatusRequest, ReadRequest, WriteRequest};
-    use gang_spi::{BlobStream, ByteRange, ContentStore, EngineStore, PortError};
-    use gang_testkit::MemoryContentStore;
+    use gang_spi::{
+        BlobStream, ByteRange, ContentStore, EngineStore, PortError, UploadSessionStore,
+    };
+    use gang_testkit::{MemoryContentStore, MemoryUploadSessionStore};
     use gang_types::{Digest, NonZeroBytes};
-    use parking_lot::Mutex;
     use tokio::net::TcpListener;
-    use tokio::sync::watch;
     use tokio::task::JoinHandle;
     use tonic::Code;
     use tonic::transport::server::TcpIncoming;
@@ -1049,14 +929,19 @@ mod tests {
                 .expect("nonzero chunk"),
             max_pending_uploads: NonZeroUsize::new(16).expect("16"),
         };
-        let service = ByteStreamService::new(store, budget.clone(), config);
+        let service = ByteStreamService::new(
+            store,
+            Arc::new(MemoryUploadSessionStore::default()),
+            budget.clone(),
+            config,
+        );
 
         let (channel, handle) = serve_service(service).await;
         (channel, budget, handle)
     }
 
-    async fn serve_service<C: ContentStore>(
-        service: ByteStreamService<C>,
+    async fn serve_service<C: ContentStore, U: UploadSessionStore>(
+        service: ByteStreamService<C, U>,
     ) -> (Channel, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -1148,7 +1033,11 @@ mod tests {
             peak_reserved: Arc::new(AtomicU64::new(0)),
             decoded_chunks: Arc::new(AtomicU64::new(0)),
         });
-        let service = ByteStreamService::with_defaults(Arc::clone(&store), budget.clone());
+        let service = ByteStreamService::with_defaults(
+            Arc::clone(&store),
+            Arc::new(MemoryUploadSessionStore::default()),
+            budget.clone(),
+        );
         let (channel, handle) = serve_service(service).await;
         let upload = |id: &'static str, value: u8| {
             let channel = channel.clone();
@@ -1539,13 +1428,14 @@ mod tests {
         // Verify direct service ReadStream also drops permits on cancellation.
         let svc = ByteStreamService::new(
             store,
+            Arc::new(MemoryUploadSessionStore::default()),
             budget.clone(),
             ByteStreamConfig {
                 read_chunk: NonZeroBytes::new(gang_types::Bytes::new(16)).expect("16"),
                 max_pending_uploads: NonZeroUsize::new(8).expect("8"),
             },
         );
-        let mut direct = <ByteStreamService<MemoryContentStore> as gang_reapi::google::bytestream::byte_stream_server::ByteStream>::read(
+        let mut direct = <ByteStreamService<MemoryContentStore, MemoryUploadSessionStore> as gang_reapi::google::bytestream::byte_stream_server::ByteStream>::read(
             &svc,
             tonic::Request::new(ReadRequest {
                 resource_name: ResourceName::blob("", Compression::Identity, digest)
@@ -1607,142 +1497,5 @@ mod tests {
         assert_eq!(budget.available(), 32);
 
         handle.abort();
-    }
-
-    #[derive(Debug)]
-    struct BarrierAbortStore {
-        writes_started: Arc<std::sync::atomic::AtomicUsize>,
-        aborts_registered: Arc<std::sync::atomic::AtomicUsize>,
-        aborts_finished: Arc<std::sync::atomic::AtomicUsize>,
-        release_abort: watch::Sender<bool>,
-        abort_tasks: Mutex<Vec<JoinHandle<()>>>,
-    }
-
-    impl BarrierAbortStore {
-        fn new() -> Self {
-            let (release_abort, _) = watch::channel(false);
-            Self {
-                writes_started: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                aborts_registered: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                aborts_finished: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                release_abort,
-                abort_tasks: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    struct AbortReleaseGuard(watch::Sender<bool>);
-
-    impl Drop for AbortReleaseGuard {
-        fn drop(&mut self) {
-            let _ = self.0.send(true);
-        }
-    }
-
-    impl ContentStore for BarrierAbortStore {
-        async fn find_missing(
-            &self,
-            digests: &[Digest],
-            missing: &mut Vec<Digest>,
-        ) -> Result<(), PortError> {
-            missing.clear();
-            missing.extend_from_slice(digests);
-            Ok(())
-        }
-
-        async fn read(
-            &self,
-            _digest: Digest,
-            _range: ByteRange,
-        ) -> Result<Option<BlobStream>, PortError> {
-            Ok(None)
-        }
-
-        async fn write(&self, _digest: Digest, mut body: BlobStream) -> Result<(), PortError> {
-            self.writes_started.fetch_add(1, Ordering::AcqRel);
-            while let Some(chunk) = body.chunks.next().await {
-                if let Err(err) = chunk {
-                    // Mimic S3ContentStore's MultipartAbortGuard: spawn an async abort task
-                    // whose completion is awaited by ContentStore::shutdown().
-                    let mut release_rx = self.release_abort.subscribe();
-                    let finished = Arc::clone(&self.aborts_finished);
-                    self.aborts_registered.fetch_add(1, Ordering::AcqRel);
-                    self.abort_tasks.lock().push(tokio::spawn(async move {
-                        let _ = release_rx.wait_for(|released| *released).await;
-                        finished.fetch_add(1, Ordering::AcqRel);
-                    }));
-                    return Err(err);
-                }
-            }
-            Ok(())
-        }
-
-        fn usage(&self) -> Option<gang_spi::EngineStore> {
-            None
-        }
-
-        async fn shutdown(&self) {
-            let tasks = std::mem::take(&mut *self.abort_tasks.lock());
-            for task in tasks {
-                let _ = task.await;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn shutdown_drains_unfinished_and_evicted_uploads_before_store_shutdown() {
-        let store = Arc::new(BarrierAbortStore::new());
-        let _release_guard = AbortReleaseGuard(store.release_abort.clone());
-        let budget = InflightBlobBudget::new(NonZeroBytes::mib(1));
-        let cfg = ByteStreamConfig {
-            max_pending_uploads: NonZeroUsize::new(1).expect("1 is nonzero"),
-            ..ByteStreamConfig::default()
-        };
-        let service = ByteStreamService::new(Arc::clone(&store), budget, cfg);
-        let shutdown = service.shutdown_handle();
-        let (channel, server_task) = serve_service(service).await;
-        let mut client = ByteStreamClient::new(channel);
-
-        let d1 = Digest::from_bytes(b"unfinished-evicted-blob");
-        let d2 = Digest::from_bytes(b"unfinished-active-blob!");
-        for (uuid, digest) in [("u-evict", d1), ("u-active", d2)] {
-            let name = ResourceName::upload("", uuid, Compression::Identity, digest)
-                .expect("name")
-                .to_string();
-            let resp = client
-                .write(futures::stream::iter(vec![WriteRequest {
-                    resource_name: name,
-                    write_offset: 0,
-                    finish_write: false,
-                    data: Bytes::from_static(b"unfin"),
-                }]))
-                .await
-                .expect("partial write succeeds")
-                .into_inner();
-            assert_eq!(resp.committed_size, 5);
-        }
-        server_task.abort();
-
-        // Draining ByteStream writer tasks must join BOTH evicted and active writers so both
-        // abort tasks are registered before ContentStore::shutdown() begins.
-        shutdown.shutdown().await;
-        assert_eq!(store.writes_started.load(Ordering::Acquire), 2);
-        assert_eq!(store.aborts_registered.load(Ordering::Acquire), 2);
-        assert_eq!(store.aborts_finished.load(Ordering::Acquire), 0);
-
-        let mut shutdown_fut = std::pin::pin!(store.shutdown());
-        let pending = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(
-                std::future::Future::poll(shutdown_fut.as_mut(), cx).is_pending(),
-            )
-        })
-        .await;
-        let _ = store.release_abort.send(true);
-        shutdown_fut.await;
-        assert!(
-            pending,
-            "store shutdown must remain Pending while barrier-held multipart aborts are blocked"
-        );
-        assert_eq!(store.aborts_finished.load(Ordering::Acquire), 2);
     }
 }

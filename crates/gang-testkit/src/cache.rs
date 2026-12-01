@@ -11,6 +11,11 @@ pub struct FakeCache;
 impl CacheStorePort for FakeCache {
     type Content = MemoryContentStore;
     type Actions = MemoryActionStore;
+    type Uploads = crate::MemoryUploadSessionStore;
+
+    fn upload_session_store(&self) -> Result<Self::Uploads, PortError> {
+        Ok(Self::Uploads::default())
+    }
 
     fn content_store(&self) -> Result<Self::Content, PortError> {
         Ok(MemoryContentStore::new())
