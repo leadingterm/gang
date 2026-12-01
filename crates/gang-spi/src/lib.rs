@@ -63,7 +63,7 @@ pub use authentication_port::{
     IssuedCertificate, IssuedToken, Peer, Scheme, TokenIssue,
 };
 pub use blob_store::{ActionStore, BlobStream, ByteRange, ContentStore};
-pub use cache_port::{CacheStorePort, MeasuredUsage};
+pub use cache_port::{CacheFlush, CacheStorePort, MeasuredUsage, checkpoint_cache};
 pub use candidate_priority::{CandidatePriority, CandidatePriorityRef};
 pub use completion_rates::{CompletionRates, NonNegativeFinite, ResourceRates};
 pub use credential_port::WorkloadCredentialPort;

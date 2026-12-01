@@ -13,7 +13,9 @@
 use std::sync::Arc;
 
 use gang_clock::{Clock, SystemClock};
-use gang_spi::{CacheStorePort, MeasuredUsage, Plugin, PluginContext, PortError, StoreAccess};
+use gang_spi::{
+    CacheFlush, CacheStorePort, MeasuredUsage, Plugin, PluginContext, PortError, StoreAccess,
+};
 use tokio::sync::OnceCell;
 
 use crate::cloudwatch::BucketMetrics;
@@ -133,7 +135,7 @@ impl CacheStorePort for S3Cache {
         self.backend.reconcile_cache().await
     }
 
-    async fn flush_cache(&self) -> Result<(), PortError> {
+    async fn flush_cache(&self) -> Result<CacheFlush, PortError> {
         self.backend.flush_cache().await
     }
 

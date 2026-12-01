@@ -18,7 +18,7 @@ use gang_spi::{
     ControllerHostIdentity, ControllerId, ControllerIdentityPort, ControllerReady, ControllerSpec,
     ControllerStores, CredentialLifecyclePort, Lease, Listening, ObservationSink, Observations,
     PortError, ProvisionerPort, RevocationEpoch, SchedulerPort, SchedulerSnapshot, Scheme,
-    ServerEndpoints, StateRepositoryPort,
+    ServerEndpoints, StateRepositoryPort, checkpoint_cache,
 };
 use gang_state::CacheBaseline;
 use gang_tls::{Alpn, ClientAuth, RevocationSet};
@@ -413,19 +413,6 @@ async fn checkpoint_cache_with_timeout<D: Deployment>(
         Ok(Err(error)) => tracing::warn!(%error, ?timeout, "cache checkpoint failed"),
         Err(error) => tracing::warn!(%error, ?timeout, "cache checkpoint timed out"),
     }
-}
-
-async fn checkpoint_cache<C: CacheStorePort>(
-    fence: &gang_spi::Fence,
-    cache: &C,
-) -> Result<(), gang_spi::RunError<PortError>> {
-    fence
-        .run(async |held| {
-            cache.reconcile_cache().await?;
-            held.check().map_err(PortError::backend)?;
-            cache.flush_cache().await
-        })
-        .await
 }
 
 /// Stops mutation producers before publishing the frozen worker set and freeing authority.
@@ -1615,6 +1602,7 @@ mod tests {
     use gang_types::Url;
     use std::pin::Pin;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::{UnauthenticatedListeners, unauthenticated_listeners};
     use crate::endpoint::EndpointRole;
@@ -1633,6 +1621,14 @@ mod tests {
         fail_warm: bool,
         fail_reconcile: bool,
         fail_flush: bool,
+        conflicts: Arc<std::sync::atomic::AtomicUsize>,
+        on_reconcile: Option<(usize, ReconcileEffect)>,
+    }
+
+    #[derive(Clone)]
+    enum ReconcileEffect {
+        Advance(Arc<gang_clock::TestClock>, Duration),
+        Revoke(Arc<gang_spi::Keeper>),
     }
 
     impl gang_spi::CacheStorePort for ObservedCache {
@@ -1682,8 +1678,18 @@ mod tests {
         }
 
         async fn reconcile_cache(&self) -> Result<(), gang_spi::PortError> {
-            self.reconciles
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let attempt = self
+                .reconciles
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if let Some((after, effect)) = &self.on_reconcile
+                && attempt >= *after
+            {
+                match effect {
+                    ReconcileEffect::Advance(clock, elapsed) => clock.advance(*elapsed),
+                    ReconcileEffect::Revoke(keeper) => keeper.revoke(),
+                }
+            }
             if self.fail_reconcile {
                 return Err(gang_spi::PortError::unavailable(
                     "reconciliation unavailable",
@@ -1692,10 +1698,21 @@ mod tests {
             Ok(())
         }
 
-        async fn flush_cache(&self) -> Result<(), gang_spi::PortError> {
+        async fn flush_cache(&self) -> Result<gang_spi::CacheFlush, gang_spi::PortError> {
             self.flush.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fail_flush {
                 return Err(gang_spi::PortError::unavailable("publication unavailable"));
+            }
+            if self
+                .conflicts
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |remaining| remaining.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Ok(gang_spi::CacheFlush::Conflict);
             }
             self.published.store(
                 self.publication_value + 1,
@@ -1704,7 +1721,7 @@ mod tests {
             if self.hold_flush.load(std::sync::atomic::Ordering::SeqCst) {
                 self.release_flush.notified().await;
             }
-            Ok(())
+            Ok(gang_spi::CacheFlush::Complete)
         }
     }
 
@@ -1776,7 +1793,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), Box::pin(async {
             for fail_reconcile in [false, true] {
                 let (parts, _, handles) = crate::test_support::plain_parts();
                 let cache = ObservedCache {
@@ -1829,7 +1846,7 @@ mod tests {
                 assert_eq!(cache.flush.load(Ordering::SeqCst), expected_flushes + usize::from(!fail_reconcile));
             }
             Ok(())
-        }).await?
+        })).await?
     }
 
     #[tokio::test]
@@ -1893,6 +1910,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkpoint_retries_respect_authority_and_the_original_deadline()
+    -> gang_testkit::TestResult {
+        use gang_clock::Clock;
+        use std::sync::atomic::Ordering;
+
+        for revoke in [false, true] {
+            let clock = crate::test_support::start_clock();
+            let (fence, keeper) =
+                gang_spi::Fence::lease(clock.clone(), gang_types::NonZeroDuration::from_secs(3));
+            let keeper = Arc::new(keeper);
+            keeper.extend_to(clock.monotonic() + Duration::from_mins(1));
+            let effect = if revoke {
+                (2, ReconcileEffect::Revoke(Arc::clone(&keeper)))
+            } else {
+                (
+                    1,
+                    ReconcileEffect::Advance(Arc::clone(&clock), Duration::from_secs(2)),
+                )
+            };
+            let cache = ObservedCache {
+                on_reconcile: Some(effect),
+                ..ObservedCache::default()
+            };
+            cache.conflicts.store(2, Ordering::SeqCst);
+            assert!(super::checkpoint_cache(&fence, &cache).await.is_err());
+            assert_eq!(cache.reconciles.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                cache.flush.load(Ordering::SeqCst),
+                1,
+                "a conflict cannot permit publication after revocation or reset the call budget"
+            );
+            assert_eq!(cache.published.load(Ordering::SeqCst), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checkpoint_does_not_retry_other_backend_errors() -> gang_testkit::TestResult {
+        use gang_clock::Clock;
+        use std::sync::atomic::Ordering;
+
+        let clock = crate::test_support::start_clock();
+        let (fence, keeper) =
+            gang_spi::Fence::lease(clock.clone(), gang_types::NonZeroDuration::from_secs(3));
+        keeper.extend_to(clock.monotonic() + Duration::from_mins(1));
+        let cache = ObservedCache {
+            fail_flush: true,
+            ..ObservedCache::default()
+        };
+        assert!(matches!(
+            super::checkpoint_cache(&fence, &cache).await,
+            Err(gang_spi::RunError::Failed(
+                gang_spi::PortError::Unavailable(_)
+            ))
+        ));
+        assert_eq!(cache.reconciles.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.flush.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn expired_leader_cannot_reconcile_or_overwrite_successor_checkpoint()
     -> gang_testkit::TestResult {
         use gang_clock::Clock;
@@ -1927,7 +2005,10 @@ mod tests {
             publication_value: 1,
             ..ObservedCache::default()
         };
-        gang_spi::CacheStorePort::flush_cache(&successor_cache).await?;
+        assert_eq!(
+            gang_spi::CacheStorePort::flush_cache(&successor_cache).await?,
+            gang_spi::CacheFlush::Complete
+        );
         let result = super::checkpoint_cache(leadership.fence(), &cache).await;
         assert!(result.is_err(), "expired leader must not checkpoint");
         assert_eq!(cache.reconciles.load(Ordering::SeqCst), 0);

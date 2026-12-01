@@ -22,7 +22,7 @@ use gang_cas::{
 };
 use gang_clock::{Clock, Timestamp};
 use gang_spi::{
-    ActionStore, BlobStream, ByteRange, ContentStore, EngineStore, PortError, Rejection,
+    ActionStore, BlobStream, ByteRange, CacheFlush, ContentStore, EngineStore, PortError, Rejection,
 };
 use gang_types::{Digest, EnvironmentName};
 use parking_lot::Mutex;
@@ -210,9 +210,9 @@ impl S3Backend {
         Ok(())
     }
 
-    pub(crate) async fn flush_cache(&self) -> Result<(), PortError> {
+    pub(crate) async fn flush_cache(&self) -> Result<CacheFlush, PortError> {
         if !self.config.tuning.existence_snapshot {
-            return Ok(());
+            return Ok(CacheFlush::Complete);
         }
         // Snapshot capture and publication share one ordering with warmup and reconciliation.
         let mut version = self.snapshot_etag.lock().await;
@@ -226,7 +226,7 @@ impl S3Backend {
             .map_err(PortError::backend)?
             .map_err(PortError::backend)?;
         let Some((data, revision)) = snapshot else {
-            return Ok(());
+            return Ok(CacheFlush::Complete);
         };
         let key = format!(
             "{}meta/existence-cache-v1.zst",
@@ -246,13 +246,16 @@ impl S3Backend {
         };
         // Cancellation can follow an S3 commit without receiving its ETag.
         *version = SnapshotVersion::Unknown;
-        let output = request
-            .send()
-            .await
-            .map_err(|error| AwsError::from(call_error("PutObject", error)))?;
+        let output = match request.send().await {
+            Ok(output) => output,
+            Err(SdkError::ServiceError(service)) if service.raw().status().as_u16() == 412 => {
+                return Ok(CacheFlush::Conflict);
+            }
+            Err(error) => return Err(AwsError::from(call_error("PutObject", error)).into()),
+        };
         *version = snapshot_version(output.e_tag(), "PutObject")?;
         self.existence.saved(revision);
-        Ok(())
+        Ok(CacheFlush::Complete)
     }
 
     pub(crate) fn bucket(&self) -> &str {
@@ -1651,6 +1654,9 @@ mod tests {
         object_removed: Arc<tokio::sync::Notify>,
         get_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         put_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        commit_gate: Option<Arc<PutCommitGate>>,
+        accepted_puts: JoinSet<()>,
+        snapshot_conflicts: usize,
     }
 
     impl FakeS3State {
@@ -1683,8 +1689,18 @@ mod tests {
                 object_removed: Arc::new(tokio::sync::Notify::new()),
                 get_gate: None,
                 put_gate: None,
+                commit_gate: None,
+                accepted_puts: JoinSet::new(),
+                snapshot_conflicts: 0,
             }
         }
+    }
+
+    #[derive(Default)]
+    struct PutCommitGate {
+        accepted: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        committed: tokio::sync::Notify,
     }
 
     #[derive(Default)]
@@ -1746,6 +1762,7 @@ mod tests {
 
     impl Drop for FakeS3 {
         fn drop(&mut self) {
+            self.state.lock().accepted_puts.abort_all();
             self.server.abort();
         }
     }
@@ -2022,6 +2039,22 @@ mod tests {
         State(state): State<Arc<Mutex<FakeS3State>>>,
         body: AxumBytes,
     ) -> Response {
+        let gate = state.lock().commit_gate.take();
+        if let Some(gate) = gate {
+            // Accepted S3 operations outlive a disconnected HTTP client.
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let accepted = Arc::clone(&state);
+            state.lock().accepted_puts.spawn(async move {
+                gate.accepted.notify_one();
+                gate.release.notified().await;
+                let output = store_put(&bucket, &key, &uri, &headers, &accepted, &body);
+                gate.committed.notify_one();
+                let _ = reply.send(output);
+            });
+            return response
+                .await
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
         let response = store_put(&bucket, &key, &uri, &headers, &state, &body);
         let gate = state.lock().put_gate.clone();
         if let Some((started, release)) = gate {
@@ -2068,12 +2101,18 @@ mod tests {
             .is_some_and(|value| value == "*")
             && existing.is_some()
         {
+            if key.ends_with("meta/existence-cache-v1.zst") {
+                guard.snapshot_conflicts += 1;
+            }
             return StatusCode::PRECONDITION_FAILED.into_response();
         }
         if let Some(expected) = headers.get(header::IF_MATCH) {
             let matches =
                 existing.is_some_and(|object| expected.as_bytes() == object.etag().as_bytes());
             if !matches {
+                if key.ends_with("meta/existence-cache-v1.zst") {
+                    guard.snapshot_conflicts += 1;
+                }
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
         }
@@ -3281,7 +3320,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalidation_during_put_fences_presence_and_small_bytes() -> TestResult {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), Box::pin(async {
             let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
                 1_794_960_000_000,
             )));
@@ -3312,13 +3351,13 @@ mod tests {
             );
             assert!(content.read(digest, ByteRange::FULL).await?.is_none());
             Ok(())
-        })
+        }))
         .await?
     }
 
     #[tokio::test]
     async fn delayed_put_uses_conservative_upload_start_expiry() -> TestResult {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), Box::pin(async {
             let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
                 1_794_960_000_999,
             )));
@@ -3346,7 +3385,7 @@ mod tests {
             clock.advance(Duration::from_secs(30));
             release.notify_one();
             write.await?;
-            clock.advance(Duration::from_millis(29_000));
+            clock.advance(Duration::from_secs(29));
             assert_eq!(
                 content
                     .read(digest, ByteRange::FULL)
@@ -3367,7 +3406,7 @@ mod tests {
             );
             assert!(content.read(digest, ByteRange::FULL).await?.is_none());
             Ok(())
-        })
+        }))
         .await?
     }
 
@@ -3378,7 +3417,7 @@ mod tests {
             .max_blocking_threads(1)
             .build()?
             .block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::time::timeout(Duration::from_secs(10), Box::pin(async {
                     let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
                         1_794_960_000_000,
                     )));
@@ -3391,7 +3430,7 @@ mod tests {
                     content
                         .write(initial, BlobStream::from_bytes(first))
                         .await?;
-                    cache.flush_cache().await?;
+                    assert_eq!(cache.flush_cache().await?, gang_spi::CacheFlush::Complete);
                     let started = Arc::new(tokio::sync::Notify::new());
                     let release = Arc::new(tokio::sync::Notify::new());
                     fake.state.lock().get_gate = Some((Arc::clone(&started), Arc::clone(&release)));
@@ -3413,15 +3452,15 @@ mod tests {
                     fake.state.lock().get_gate = None;
                     release.notify_one();
                     let (publication, restoration) = tokio::join!(biased; &mut flush, &mut warm);
-                    publication?;
+                    assert_eq!(publication?, CacheFlush::Complete);
                     restoration?;
                     assert_snapshot_contains(&fake, &clock, &[initial, pending, latest]).await?;
                     let tail = Bytes::from_static(b"after warmup");
                     let after = Digest::from_bytes(&tail);
                     content.write(after, BlobStream::from_bytes(tail)).await?;
-                    cache.flush_cache().await?;
+                    assert_eq!(cache.flush_cache().await?, gang_spi::CacheFlush::Complete);
                     assert_snapshot_contains(&fake, &clock, &[initial, pending, latest, after]).await
-                })
+                }))
                 .await?
             })
     }
@@ -3446,7 +3485,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_recovers_a_cancelled_committed_checkpoint() -> TestResult {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), Box::pin(async {
             let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_794_960_000_000)));
             let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
             let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
@@ -3470,61 +3509,119 @@ mod tests {
             let intervening = Digest::from_bytes(&bytes);
             content.write(intervening, BlobStream::from_bytes(bytes)).await?;
             cache.reconcile_cache().await?;
-            cache.flush_cache().await?;
+            assert_eq!(cache.flush_cache().await?, gang_spi::CacheFlush::Complete);
             assert_snapshot_contains(&fake, &clock, &[periodic, intervening]).await
-        }).await?
+        })).await?
+    }
+
+    #[tokio::test]
+    async fn final_checkpoint_recovers_a_cancelled_put_committed_after_head() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), Box::pin(async {
+            let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_794_960_000_000)));
+            let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+            let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+            cache.warm_cache().await?;
+            let content = cache.content_store()?;
+            let initial = write_snapshot_entry(&content, b"initial checkpoint").await?;
+            assert_eq!(cache.flush_cache().await?, gang_spi::CacheFlush::Complete);
+            let periodic = write_snapshot_entry(&content, b"periodic checkpoint").await?;
+            let gate = Arc::new(PutCommitGate::default());
+            fake.state.lock().commit_gate = Some(Arc::clone(&gate));
+            let (fence, keeper) = gang_spi::Fence::lease(clock.clone(), NonZeroDuration::from_secs(5));
+            keeper.extend_to(clock.monotonic() + Duration::from_mins(1));
+            let mut checkpoint = Box::pin(gang_spi::checkpoint_cache(&fence, &cache));
+            tokio::select! {
+                result = &mut checkpoint => return Err(format!("periodic PUT was not held: {result:?}").into()),
+                () = gate.accepted.notified() => {}
+            }
+            drop(checkpoint);
+            let intervening = write_snapshot_entry(&content, b"after periodic cancellation").await?;
+            let head_seen = Arc::new(tokio::sync::Notify::new());
+            let head_release = Arc::new(tokio::sync::Notify::new());
+            let heads = fake.state.lock().head_requests;
+            fake.state.lock().head_gate = Some((Arc::clone(&head_seen), Arc::clone(&head_release)));
+            let mut final_flush = Box::pin(gang_spi::checkpoint_cache(&fence, &cache));
+            tokio::select! {
+                result = &mut final_flush => return Err(format!("final HEAD was not held: {result:?}").into()),
+                () = head_seen.notified() => {}
+            }
+            gate.release.notify_one();
+            gate.committed.notified().await;
+            fake.state.lock().head_gate = None;
+            head_release.notify_one();
+            final_flush.await?;
+            assert_eq!(fake.state.lock().snapshot_conflicts, 1,
+                "the final PUT must actually observe the late periodic commit's 412");
+            assert_eq!(fake.state.lock().head_requests, heads + 2,
+                "the conflict must refresh the stale publication precondition");
+            assert_snapshot_contains(&fake, &clock, &[initial, periodic, intervening]).await
+        })).await?
+    }
+
+    async fn write_snapshot_entry(
+        content: &S3ContentStore,
+        bytes: &'static [u8],
+    ) -> Result<Digest, PortError> {
+        let digest = Digest::from_bytes(bytes);
+        content
+            .write(digest, BlobStream::from_bytes(Bytes::from_static(bytes)))
+            .await?;
+        Ok(digest)
     }
 
     #[tokio::test]
     async fn snapshot_hooks_return_backend_and_unknown_version_errors() -> TestResult {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
-                1_794_960_000_000,
-            )));
-            let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-            let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
-            let bytes = Bytes::from_static(b"unsaved");
-            cache
-                .content_store()?
-                .write(Digest::from_bytes(&bytes), BlobStream::from_bytes(bytes))
-                .await?;
-            assert!(matches!(
-                cache.flush_cache().await,
-                Err(PortError::Backend(_))
-            ));
-            fake.state.lock().snapshot_status = Some(StatusCode::BAD_REQUEST);
-            assert!(matches!(
-                cache.warm_cache().await,
-                Err(PortError::Backend(_))
-            ));
-            assert!(matches!(
-                cache.reconcile_cache().await,
-                Err(PortError::Backend(_))
-            ));
-            fake.state.lock().snapshot_status = Some(StatusCode::OK);
-            assert!(
-                matches!(cache.warm_cache().await, Err(PortError::Backend(_))),
-                "a successful GET without an ETag cannot establish the publication version"
-            );
-            assert!(
-                matches!(cache.reconcile_cache().await, Err(PortError::Backend(_))),
-                "a successful HEAD without an ETag cannot establish the publication version"
-            );
-            fake.state.lock().snapshot_status = None;
-            cache.reconcile_cache().await?;
-            fake.state.lock().fail_next_snapshot_put = true;
-            assert!(matches!(
-                cache.flush_cache().await,
-                Err(PortError::Backend(_))
-            ));
-            assert!(matches!(
-                cache.flush_cache().await,
-                Err(PortError::Backend(_))
-            ));
-            cache.reconcile_cache().await?;
-            cache.flush_cache().await?;
-            assert_snapshot_contains(&fake, &clock, &[Digest::from_bytes(b"unsaved")]).await
-        })
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            Box::pin(async {
+                let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+                    1_794_960_000_000,
+                )));
+                let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+                let cache = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
+                let bytes = Bytes::from_static(b"unsaved");
+                cache
+                    .content_store()?
+                    .write(Digest::from_bytes(&bytes), BlobStream::from_bytes(bytes))
+                    .await?;
+                assert!(matches!(
+                    cache.flush_cache().await,
+                    Err(PortError::Backend(_))
+                ));
+                fake.state.lock().snapshot_status = Some(StatusCode::BAD_REQUEST);
+                assert!(matches!(
+                    cache.warm_cache().await,
+                    Err(PortError::Backend(_))
+                ));
+                assert!(matches!(
+                    cache.reconcile_cache().await,
+                    Err(PortError::Backend(_))
+                ));
+                fake.state.lock().snapshot_status = Some(StatusCode::OK);
+                assert!(
+                    matches!(cache.warm_cache().await, Err(PortError::Backend(_))),
+                    "a successful GET without an ETag cannot establish the publication version"
+                );
+                assert!(
+                    matches!(cache.reconcile_cache().await, Err(PortError::Backend(_))),
+                    "a successful HEAD without an ETag cannot establish the publication version"
+                );
+                fake.state.lock().snapshot_status = None;
+                cache.reconcile_cache().await?;
+                fake.state.lock().fail_next_snapshot_put = true;
+                assert!(matches!(
+                    cache.flush_cache().await,
+                    Err(PortError::Backend(_))
+                ));
+                assert!(matches!(
+                    cache.flush_cache().await,
+                    Err(PortError::Backend(_))
+                ));
+                cache.reconcile_cache().await?;
+                assert_eq!(cache.flush_cache().await?, gang_spi::CacheFlush::Complete);
+                assert_snapshot_contains(&fake, &clock, &[Digest::from_bytes(b"unsaved")]).await
+            }),
+        )
         .await?
     }
 
@@ -3542,9 +3639,9 @@ mod tests {
             .content_store()?
             .write(digest, BlobStream::from_bytes(bytes))
             .await?;
-        first.flush_cache().await?;
+        assert_eq!(first.flush_cache().await?, gang_spi::CacheFlush::Complete);
         let writes = fake.state.lock().put_requests;
-        first.flush_cache().await?;
+        assert_eq!(first.flush_cache().await?, gang_spi::CacheFlush::Complete);
         assert_eq!(fake.state.lock().put_requests, writes);
         let second = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
         second.warm_cache().await?;
@@ -3574,7 +3671,7 @@ mod tests {
                 BlobStream::from_bytes(initial),
             )
             .await?;
-        first.flush_cache().await?;
+        assert_eq!(first.flush_cache().await?, gang_spi::CacheFlush::Complete);
         let stale = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
         stale.warm_cache().await?;
         let fresh = Bytes::from_static(b"new checkpoint");
@@ -3583,16 +3680,13 @@ mod tests {
             .content_store()?
             .write(fresh_digest, BlobStream::from_bytes(fresh))
             .await?;
-        first.flush_cache().await?;
+        assert_eq!(first.flush_cache().await?, gang_spi::CacheFlush::Complete);
         let old = Bytes::from_static(b"old controller");
         stale
             .content_store()?
             .write(Digest::from_bytes(&old), BlobStream::from_bytes(old))
             .await?;
-        assert!(matches!(
-            stale.flush_cache().await,
-            Err(PortError::Backend(_))
-        ));
+        assert_eq!(stale.flush_cache().await?, CacheFlush::Conflict);
         let reader = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
         reader.warm_cache().await?;
         let mut missing = Vec::new();
@@ -3605,7 +3699,7 @@ mod tests {
 
         // The successor refreshes the precondition only while it owns leadership.
         stale.reconcile_cache().await?;
-        stale.flush_cache().await?;
+        assert_eq!(stale.flush_cache().await?, gang_spi::CacheFlush::Complete);
         let successor = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
         successor.warm_cache().await?;
         let old_digest = Digest::from_bytes(b"old controller");
@@ -3629,7 +3723,7 @@ mod tests {
             Err(PortError::Backend(_))
         ));
         stale.reconcile_cache().await?;
-        stale.flush_cache().await?;
+        assert_eq!(stale.flush_cache().await?, gang_spi::CacheFlush::Complete);
         let recovered = make_cache(&fake, Arc::clone(&clock), json!({})).await?;
         recovered.warm_cache().await?;
         let heads = fake.state.lock().head_requests;
