@@ -6,7 +6,8 @@ use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_types::byte_stream::ByteStream;
 use bytes::Bytes;
-use futures::stream;
+use futures::StreamExt as _;
+use futures::stream::{self, FuturesUnordered};
 use gang_aws_sdk::call_error;
 use gang_clock::Timestamp;
 use gang_spi::{
@@ -26,6 +27,7 @@ const MAX_ROOTS: usize = u64::BITS as usize;
 const MAX_HEAD_BYTES: u64 = 16 * 1024;
 const MAX_BRANCH_BYTES: u64 = 1024;
 const MAX_BACKGROUND_CLEANUPS: usize = 16;
+const MAX_CLEANUP_REQUESTS: usize = 16;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +73,11 @@ struct Loaded {
 struct Object {
     bytes: Bytes,
     etag: String,
+}
+
+struct ReclaimResult {
+    children: Option<Branch>,
+    error: Option<PortError>,
 }
 
 /// S3-backed resumable uploads, shared by independently started controllers.
@@ -352,7 +359,7 @@ impl S3UploadSessionStore {
                 tracing::debug!(
                     %session,
                     %error,
-                    "background S3 upload tree cleanup ended early; bucket lifecycle will reclaim"
+                    "background S3 upload tree cleanup left objects; bucket lifecycle will reclaim"
                 );
             }
         });
@@ -364,15 +371,42 @@ impl S3UploadSessionStore {
         generation: &str,
         mut stack: Vec<Tree>,
     ) -> Result<(), PortError> {
-        while let Some(root) = stack.pop() {
-            if root.height != 0 {
-                let branch = self.branch(session, generation, &root).await?;
+        let mut pending = FuturesUnordered::new();
+        let mut first_error: Option<PortError> = None;
+        loop {
+            while pending.len() < MAX_CLEANUP_REQUESTS {
+                let Some(root) = stack.pop() else {
+                    break;
+                };
+                pending.push(self.reclaim_node(session, generation, root));
+            }
+            let Some(result) = pending.next().await else {
+                return first_error.map_or(Ok(()), Err);
+            };
+            first_error = first_error.or(result.error);
+            if let Some(branch) = result.children {
                 stack.push(branch.right);
                 stack.push(branch.left);
             }
-            self.delete_tree(session, generation, &root).await?;
         }
-        Ok(())
+    }
+
+    async fn reclaim_node(&self, session: Digest, generation: &str, root: Tree) -> ReclaimResult {
+        let children = if root.height == 0 {
+            None
+        } else {
+            match self.branch(session, generation, &root).await {
+                Ok(branch) => Some(branch),
+                Err(error) => {
+                    return ReclaimResult {
+                        children: None,
+                        error: Some(error),
+                    };
+                }
+            }
+        };
+        let error = self.delete_tree(session, generation, &root).await.err();
+        ReclaimResult { children, error }
     }
 
     async fn delete_tree(
@@ -511,5 +545,183 @@ impl UploadSessionStore for S3UploadSessionStore {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
+
+    use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+    use aws_smithy_http_client::test_util::infallible_client_fn;
+    use aws_smithy_types::retry::RetryConfig;
+    use axum::http::{Method, Response, StatusCode};
+    use gang_clock::TestClock;
+    use parking_lot::Mutex;
+    use tokio::sync::OnceCell;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct CleanupObjects {
+        objects: HashMap<String, Bytes>,
+        failure: Option<(Method, String)>,
+        failures: usize,
+    }
+
+    fn cleanup_store(objects: Arc<Mutex<CleanupObjects>>) -> S3UploadSessionStore {
+        let http = infallible_client_fn(move |request| {
+            let key = request
+                .uri()
+                .path()
+                .strip_prefix("/bucket/")
+                .expect("bucket path");
+            let mut state = objects.lock();
+            let mut response = Response::new(Bytes::new());
+            if state.failure.as_ref().is_some_and(|(method, failed_key)| {
+                request.method() == method && key == failed_key.as_str()
+            }) {
+                state.failures += 1;
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                return response;
+            }
+            match *request.method() {
+                Method::GET => {
+                    let bytes = state.objects.get(key).expect("existing branch").clone();
+                    response.headers_mut().insert(
+                        "content-length",
+                        bytes.len().to_string().parse().expect("content length"),
+                    );
+                    response
+                        .headers_mut()
+                        .insert("etag", "\"test-etag\"".parse().expect("ETag"));
+                    *response.body_mut() = bytes;
+                }
+                Method::PUT => {
+                    let bytes =
+                        Bytes::copy_from_slice(request.body().bytes().expect("immutable body"));
+                    state.objects.insert(key.to_owned(), bytes);
+                }
+                Method::DELETE => {
+                    state.objects.remove(key).expect("existing object");
+                    *response.status_mut() = StatusCode::NO_CONTENT;
+                }
+                _ => panic!("unexpected cleanup method"),
+            }
+            response
+        });
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .credentials_provider(Credentials::new("AKID", "SECRET", None, None, "cleanup"))
+                .endpoint_url("http://s3.test")
+                .force_path_style(true)
+                .retry_config(RetryConfig::disabled())
+                .http_client(http)
+                .build(),
+        );
+        let config = serde_json::from_value(serde_json::json!({
+            "region": "us-east-1", "bucket": "bucket"
+        }))
+        .expect("cache config");
+        S3UploadSessionStore::new(Arc::new(S3Backend::new(
+            config,
+            Arc::new(TestClock::default()),
+            OnceCell::new_with(Some(client)),
+        )))
+    }
+
+    async fn cleanup_roots(
+        store: &S3UploadSessionStore,
+        session: Digest,
+        generation: &str,
+    ) -> Vec<Tree> {
+        let mut leaves = Vec::new();
+        for offset in 0..4_u8 {
+            let bytes = Bytes::from(vec![offset]);
+            let leaf = Tree {
+                hash: chunk_hash(u64::from(offset), &bytes),
+                size: 1,
+                height: 0,
+            };
+            store
+                .put_immutable(store.tree_key(session, generation, &leaf), bytes)
+                .await
+                .expect("leaf");
+            leaves.push(leaf);
+        }
+        let [a, b, c, d]: [Tree; 4] = leaves.try_into().expect("four leaves");
+        let left = store
+            .merge(session, generation, a, b)
+            .await
+            .expect("failing branch");
+        let right = store
+            .merge(session, generation, c, d)
+            .await
+            .expect("sibling branch");
+        vec![
+            store
+                .merge(session, generation, left, right)
+                .await
+                .expect("root"),
+        ]
+    }
+
+    async fn check_cleanup_failure(method: Method) {
+        let objects = Arc::new(Mutex::new(CleanupObjects::default()));
+        let store = cleanup_store(Arc::clone(&objects));
+        let session = Digest::from_bytes(b"cleanup-failure");
+        let generation = Digest::from_bytes(b"generation").hex();
+        let roots = cleanup_roots(&store, session, &generation).await;
+        let branch = store
+            .branch(session, &generation, roots.first().expect("root"))
+            .await
+            .expect("root branch");
+        let root = &branch.left;
+        let failed_key = store.tree_key(session, &generation, root);
+        let mut remaining = HashSet::from([failed_key.clone()]);
+        if method == Method::GET {
+            let branch = store
+                .branch(session, &generation, root)
+                .await
+                .expect("branch before failure");
+            remaining.insert(store.tree_key(session, &generation, &branch.left));
+            remaining.insert(store.tree_key(session, &generation, &branch.right));
+        }
+        objects.lock().failure = Some((method, failed_key));
+        let error = store
+            .reclaim_tree(session, &generation, roots)
+            .await
+            .expect_err("surface S3 failure");
+        assert!(
+            matches!(error, PortError::Unavailable(_)),
+            "unexpected error: {error}"
+        );
+        let state = objects.lock();
+        assert_eq!(state.failures, 1, "inject exactly one failed request");
+        let actual: HashSet<String> = state.objects.keys().cloned().collect();
+        assert_eq!(
+            actual, remaining,
+            "reclaim every independently reachable object"
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_read_failure_preserves_only_its_unreadable_subtree() {
+        tokio::time::timeout(Duration::from_secs(10), check_cleanup_failure(Method::GET))
+            .await
+            .expect("cleanup deadline");
+    }
+
+    #[tokio::test]
+    async fn branch_delete_failure_still_reclaims_children_and_siblings() {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            check_cleanup_failure(Method::DELETE),
+        )
+        .await
+        .expect("cleanup deadline");
     }
 }
