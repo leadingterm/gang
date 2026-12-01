@@ -34,7 +34,7 @@ pub struct PlacedAssignment {
     pub priority: i32,
     /// Out-of-band `cgroup` v2 `cpu.weight` for this attempt.
     pub cpu_weight: gang_types::CpuWeight,
-    /// Whether physical CPU is protected for this attempt.
+    /// Whether an explicit client CPU floor protects physical CPU for this attempt.
     pub guaranteed: bool,
     /// Monotonic assignment sequence for this worker.
     pub assign_seq: u64,
@@ -54,7 +54,7 @@ pub fn is_eligible(worker: &Worker, op: &Operation) -> bool {
         return false;
     }
     let free = worker.ledger.free();
-    let guaranteed = qos::is_gate(op.priority) || op.has_explicit_cpu_floor;
+    let guaranteed = op.has_explicit_cpu_floor;
     worker.has_inflight_slot()
         && op.reservation.memory <= free.memory
         && op.reservation.disk <= free.disk
@@ -252,7 +252,7 @@ fn commit_operation(
     let priority = op.priority;
     let cpu_weight = op.cpu_weight;
     let is_gate = qos::is_gate(priority);
-    let guaranteed = is_gate || op.has_explicit_cpu_floor;
+    let guaranteed = op.has_explicit_cpu_floor;
 
     if workers
         .commit_assignment(worker_key, reservation, is_gate, guaranteed)
@@ -450,22 +450,34 @@ mod tests {
     }
 
     #[test]
-    fn quiet_worker_reclaims_cpu_for_normal_actions() {
+    fn quiet_worker_reclaims_cpu_without_explicit_floor() {
+        for priority in [100, 200] {
+            assert_quiet_worker_reclaims_cpu(priority);
+        }
+    }
+
+    fn assert_quiet_worker_reclaims_cpu(priority: i32) {
         let cat = two_fleet_catalog();
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
         let worker = register_worker(&mut workers, "preferred", "quiet", 1, 8_000, 32);
-        let existing = ActionResources {
-            cpu_millicores: 7_000,
-            memory: Bytes::gib(1),
-            disk: Bytes::gib(1),
-        };
-        workers
-            .commit_assignment(worker, existing, false, false)
+        let mut ops = Operations::default();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        let existing = admit_op(
+            &mut ops,
+            &mut queue,
+            "operations/existing",
+            &[0],
+            priority,
+            7_000,
+            1,
+        );
+        let initial = place_operation(existing, &mut ops, &mut queue, &mut workers)
             .expect("initial reservation");
+        assert!(!initial.guaranteed);
         let quiet = workers.get_mut(worker).expect("worker");
         let observed_assign_seq = quiet.last_assigned_seq;
         quiet.accept_load(crate::workers::WorkerLoadSnapshot {
-            non_guaranteed_observed_cpu_millicores: 0,
+            non_guaranteed_observed_cpu_millicores: 2_000,
             observed_cpu_millicores: 2_000,
             cpu_psi_percent: 0,
             cpu_saturated: false,
@@ -473,14 +485,14 @@ mod tests {
             sample_seq: 1,
             observed_assign_seq,
         });
-        let mut ops = Operations::default();
-        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        assert_eq!(quiet.ledger.free().cpu_millicores, 1_000);
+        assert_eq!(quiet.effective_cpu_free(false), 4_800);
         let key = admit_op(
             &mut ops,
             &mut queue,
             "operations/reclaim",
             &[0],
-            100,
+            priority,
             2_000,
             1,
         );
@@ -488,7 +500,11 @@ mod tests {
             workers.get(worker).expect("worker"),
             ops.get(key).expect("operation")
         ));
-        assert!(place_operation(key, &mut ops, &mut queue, &mut workers).is_some());
+        let placed = place_operation(key, &mut ops, &mut queue, &mut workers).expect("reclaimed");
+        assert!(!placed.guaranteed);
+        let entry = workers.get(worker).expect("worker");
+        assert_eq!(entry.guaranteed_cpu_millicores, 0);
+        assert_eq!(entry.gate_running, if priority == 200 { 2 } else { 0 });
         assert_eq!(
             workers
                 .get(worker)
@@ -498,11 +514,180 @@ mod tests {
                 .cpu_millicores,
             9_000
         );
-        let next = admit_op(&mut ops, &mut queue, "operations/next", &[0], 100, 3_000, 1);
+        let next = admit_op(
+            &mut ops,
+            &mut queue,
+            "operations/next",
+            &[0],
+            priority,
+            3_000,
+            1,
+        );
         assert!(!is_eligible(
             workers.get(worker).expect("worker"),
             ops.get(next).expect("operation")
         ));
+    }
+
+    #[test]
+    fn gate_reclamation_stops_on_saturation_or_pressure_hold() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let worker = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        let existing = admit_op(
+            &mut ops,
+            &mut queue,
+            "operations/existing",
+            &[0],
+            200,
+            8_000,
+            1,
+        );
+        let placed = place_operation(existing, &mut ops, &mut queue, &mut workers).expect("placed");
+        let next = admit_op(&mut ops, &mut queue, "operations/next", &[0], 200, 1_000, 1);
+        let sample = crate::workers::WorkerLoadSnapshot {
+            observed_cpu_millicores: 2_000,
+            non_guaranteed_observed_cpu_millicores: 2_000,
+            cpu_psi_percent: 0,
+            cpu_saturated: false,
+            reclaimable_cpu_millicores: 4_800,
+            sample_seq: 1,
+            observed_assign_seq: placed.assign_seq,
+        };
+        workers.get_mut(worker).expect("worker").accept_load(sample);
+        assert!(is_eligible(
+            workers.get(worker).expect("worker"),
+            ops.get(next).expect("op")
+        ));
+        for (cpu_saturated, pressure_hold) in [(true, false), (false, true)] {
+            let entry = workers.get_mut(worker).expect("worker");
+            entry.live_load = Some(crate::workers::WorkerLoadSnapshot {
+                cpu_saturated,
+                ..sample
+            });
+            entry.cpu_pressure_hold = pressure_hold;
+            assert_eq!(entry.effective_cpu_free(false), 0);
+            assert!(!is_eligible(entry, ops.get(next).expect("op")));
+            assert!(place_operation(next, &mut ops, &mut queue, &mut workers).is_none());
+            let mut assigned = Vec::new();
+            scan_queue_for_worker(
+                worker,
+                10,
+                &mut ops,
+                &mut queue,
+                &mut workers,
+                &mut assigned,
+            );
+            assert!(assigned.is_empty());
+        }
+    }
+
+    #[test]
+    fn gate_reclamation_respects_reservation_ratio() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        workers.set_cpu_tuning(gang_config::CpuTuning {
+            max_reclaimed_cpu_ratio: NonZeroU32::MIN.saturating_add(1),
+            ..gang_config::CpuTuning::default()
+        });
+        let worker = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        for (index, cpu, remaining) in [(0, 7_000, 6_800), (1, 6_000, 3_000), (2, 3_000, 0)] {
+            let name = format!("operations/gate-{index}");
+            let key = admit_op(&mut ops, &mut queue, &name, &[0], 200, cpu, 1);
+            let placed = place_operation(key, &mut ops, &mut queue, &mut workers).expect("placed");
+            assert!(!placed.guaranteed);
+            let entry = workers.get_mut(worker).expect("worker");
+            entry.accept_load(crate::workers::WorkerLoadSnapshot {
+                observed_cpu_millicores: 0,
+                non_guaranteed_observed_cpu_millicores: 0,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 6_800,
+                sample_seq: index + 1,
+                observed_assign_seq: placed.assign_seq,
+            });
+            assert_eq!(entry.effective_cpu_free(false), remaining);
+        }
+        let next = admit_op(&mut ops, &mut queue, "operations/next", &[0], 200, 1, 1);
+        assert!(place_operation(next, &mut ops, &mut queue, &mut workers).is_none());
+        assert_eq!(
+            workers
+                .get(worker)
+                .expect("worker")
+                .ledger
+                .reserved()
+                .cpu_millicores,
+            16_000
+        );
+    }
+
+    #[test]
+    fn gate_without_cpu_floor_preserves_dispatch_weight_and_worker_ranking() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let first = register_worker(&mut workers, "preferred", "a", 1, 8_000, 32);
+        let second = register_worker(&mut workers, "preferred", "b", 2, 8_000, 32);
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        let seed = admit_op(&mut ops, &mut queue, "operations/seed", &[0], 200, 1_000, 1);
+        let placed = place_operation(seed, &mut ops, &mut queue, &mut workers).expect("placed");
+        assert_eq!(placed.worker, first);
+        assert_eq!(placed.cpu_weight, gang_types::CpuWeight::GATE);
+        assert!(!placed.guaranteed);
+        workers
+            .commit_assignment(second, placed.reservation, false, false)
+            .expect("normal");
+        assert!(
+            compare_workers(
+                workers.get(second).expect("second"),
+                workers.get(first).expect("first")
+            )
+            .is_lt()
+        );
+        let normal = admit_op(
+            &mut ops,
+            &mut queue,
+            "operations/normal",
+            &[0],
+            100,
+            1_000,
+            1,
+        );
+        let gate = admit_op(&mut ops, &mut queue, "operations/gate", &[0], 200, 1_000, 1);
+        let background = admit_op(
+            &mut ops,
+            &mut queue,
+            "operations/background",
+            &[0],
+            0,
+            1_000,
+            1,
+        );
+        let mut assigned = Vec::new();
+        scan_queue_for_worker(
+            second,
+            10,
+            &mut ops,
+            &mut queue,
+            &mut workers,
+            &mut assigned,
+        );
+        assert_eq!(
+            assigned
+                .iter()
+                .map(|assignment| assignment.operation)
+                .collect::<Vec<_>>(),
+            [gate, normal, background]
+        );
+        assert_eq!(assigned[0].cpu_weight, gang_types::CpuWeight::GATE);
+        assert!(!assigned[0].guaranteed);
+        let entry = workers.get(second).expect("second");
+        assert_eq!(entry.gate_running, 1);
+        assert_eq!(entry.guaranteed_cpu_millicores, 0);
     }
 
     #[test]
@@ -550,15 +735,100 @@ mod tests {
     }
 
     #[test]
-    fn guaranteed_reservation_blocks_reclaimed_backfill() {
+    fn explicit_cpu_floor_requires_physically_unreserved_cpu() {
+        for priority in [100, 200] {
+            let cat = two_fleet_catalog();
+            let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+            let worker = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
+            let mut ops = Operations::new();
+            let mut queue = OperationQueue::new(cat.len()).expect("queue");
+            let existing = admit_op(
+                &mut ops,
+                &mut queue,
+                "operations/existing",
+                &[0],
+                200,
+                7_000,
+                1,
+            );
+            let placed =
+                place_operation(existing, &mut ops, &mut queue, &mut workers).expect("placed");
+            let entry = workers.get_mut(worker).expect("worker");
+            entry.accept_load(crate::workers::WorkerLoadSnapshot {
+                observed_cpu_millicores: 2_000,
+                non_guaranteed_observed_cpu_millicores: 2_000,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 4_800,
+                sample_seq: 1,
+                observed_assign_seq: placed.assign_seq,
+            });
+            assert_eq!(entry.effective_cpu_free(false), 4_800);
+            assert_eq!(entry.effective_cpu_free(true), 1_000);
+            let key = admit_op(
+                &mut ops,
+                &mut queue,
+                "operations/floor",
+                &[0],
+                priority,
+                2_000,
+                1,
+            );
+            ops.get_mut(key).expect("operation").has_explicit_cpu_floor = true;
+            assert!(!is_eligible(
+                workers.get(worker).expect("worker"),
+                ops.get(key).expect("op")
+            ));
+            assert!(place_operation(key, &mut ops, &mut queue, &mut workers).is_none());
+            ops.cancel(key, &mut queue).expect("cancel blocked floor");
+            let key = admit_op(
+                &mut ops,
+                &mut queue,
+                "operations/fitting-floor",
+                &[0],
+                priority,
+                1_000,
+                1,
+            );
+            ops.get_mut(key).expect("operation").has_explicit_cpu_floor = true;
+            let floor =
+                place_operation(key, &mut ops, &mut queue, &mut workers).expect("physical CPU");
+            assert!(floor.guaranteed);
+            let entry = workers.get(worker).expect("worker");
+            assert_eq!(entry.ledger.reserved().cpu_millicores, 8_000);
+            assert_eq!(entry.guaranteed_cpu_millicores, 1_000);
+            workers
+                .on_attempt_aborted(
+                    worker,
+                    floor.reservation,
+                    qos::is_gate(priority),
+                    floor.guaranteed,
+                    floor.assign_seq,
+                )
+                .expect("abort");
+            assert_eq!(
+                workers
+                    .get(worker)
+                    .expect("worker")
+                    .guaranteed_cpu_millicores,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_cpu_floor_blocks_reclaimed_backfill() {
         let cat = two_fleet_catalog();
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
         let worker = register_worker(&mut workers, "preferred", "worker", 1, 8_000, 32);
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(cat.len()).expect("queue");
         let gate = admit_op(&mut ops, &mut queue, "operations/gate", &[0], 200, 8_000, 1);
-        assert!(place_operation(gate, &mut ops, &mut queue, &mut workers).is_some());
+        ops.get_mut(gate).expect("operation").has_explicit_cpu_floor = true;
+        let placed = place_operation(gate, &mut ops, &mut queue, &mut workers).expect("placed");
+        assert!(placed.guaranteed);
         let entry = workers.get_mut(worker).expect("worker");
+        assert_eq!(entry.guaranteed_cpu_millicores, 8_000);
         entry.accept_load(crate::workers::WorkerLoadSnapshot {
             non_guaranteed_observed_cpu_millicores: 0,
             observed_cpu_millicores: 0,
@@ -566,7 +836,7 @@ mod tests {
             cpu_saturated: false,
             reclaimable_cpu_millicores: 6_800,
             sample_seq: 1,
-            observed_assign_seq: 0,
+            observed_assign_seq: placed.assign_seq,
         });
         let normal = admit_op(
             &mut ops,
@@ -584,23 +854,20 @@ mod tests {
     }
 
     #[test]
-    fn normal_cpu_burn_cannot_invade_guaranteed_headroom() {
+    fn normal_cpu_burn_cannot_invade_explicit_floor_headroom() {
         let cat = two_fleet_catalog();
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
         let worker = register_worker(&mut workers, "preferred", "worker", 1, 16_000, 32);
-        for (cpu, guaranteed) in [(8_000, true), (6_000, false)] {
-            workers
-                .commit_assignment(
-                    worker,
-                    ActionResources {
-                        cpu_millicores: cpu,
-                        memory: Bytes::gib(1),
-                        disk: Bytes::gib(1),
-                    },
-                    false,
-                    guaranteed,
-                )
-                .expect("reservation");
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        for (name, cpu, has_explicit_cpu_floor) in [
+            ("operations/floor", 8_000, true),
+            ("operations/normal", 6_000, false),
+        ] {
+            let key = admit_op(&mut ops, &mut queue, name, &[0], 100, cpu, 1);
+            ops.get_mut(key).expect("operation").has_explicit_cpu_floor = has_explicit_cpu_floor;
+            let placed = place_operation(key, &mut ops, &mut queue, &mut workers).expect("placed");
+            assert_eq!(placed.guaranteed, has_explicit_cpu_floor);
         }
         let entry = workers.get_mut(worker).expect("worker");
         let seq = entry.last_assigned_seq;
@@ -613,7 +880,7 @@ mod tests {
             sample_seq: 1,
             observed_assign_seq: seq,
         });
-        // Only the 2 unreserved physical cores remain; reclamation cannot invade guaranteed capacity.
+        // Only the 2 unreserved physical cores remain; reclamation cannot invade explicit floors.
         assert_eq!(entry.effective_cpu_free(false), 2_000);
         entry.accept_load(crate::workers::WorkerLoadSnapshot {
             observed_cpu_millicores: 8_000,
@@ -768,7 +1035,7 @@ mod tests {
         workers
             .commit_assignment(w_b, r4k, false, false)
             .expect("b");
-        workers.commit_assignment(w_c, r1k, true, true).expect("c");
+        workers.commit_assignment(w_c, r1k, true, false).expect("c");
         workers
             .commit_assignment(w_d, r2k, false, false)
             .expect("d");

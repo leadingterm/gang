@@ -740,7 +740,7 @@ pub struct AttemptRegistration {
     pub reserved_memory_bytes: u64,
     /// Initial reserved CPU in millicores.
     pub reserved_cpu_millicores: u64,
-    /// Whether the CPU reservation is guaranteed.
+    /// Whether an explicit client CPU floor protects the CPU reservation from reclamation.
     pub guaranteed: bool,
     /// Disk reservation in bytes (`0` when unreserved).
     pub reserved_disk_bytes: u64,
@@ -856,6 +856,7 @@ impl SamplingRegistry {
         updates
     }
 
+    // Explicit client floors retain their reservations; every other tier contributes measured use.
     fn cpu_totals(&self) -> (u64, u64) {
         let state = self.state.lock();
         state
@@ -1872,24 +1873,34 @@ mod tests {
     }
 
     #[test]
-    fn cpu_load_protects_guaranteed_reservation_from_normal_burn()
+    fn cpu_load_reclaims_only_reservations_without_explicit_floor()
     -> Result<(), Box<dyn std::error::Error>> {
+        for (guaranteed, expected_reclaimable) in [(false, 7_600), (true, 0)] {
+            assert_cpu_reservation_protection(guaranteed, expected_reclaimable)?;
+        }
+        Ok(())
+    }
+
+    fn assert_cpu_reservation_protection(
+        guaranteed: bool,
+        expected_reclaimable: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let probe = FakeProbe::default();
         let mut config = base_config();
         config.physical_cpu_millicores = 16_000;
         let mut sampler = WorkerSampler::new(config, probe.clone());
         let registry = sampler.registry();
-        let (guaranteed_kill, _) = kill_channel();
+        let (reserved_kill, _) = kill_channel();
         let (normal_kill, _) = kill_channel();
-        let _guaranteed = registry.register(AttemptRegistration {
-            attempt: AttemptId::try_new("guaranteed")?,
-            attempt_dir: PathBuf::from("/work/guaranteed"),
-            side_channel_dir: PathBuf::from("/side/guaranteed"),
+        let _reserved = registry.register(AttemptRegistration {
+            attempt: AttemptId::try_new("reserved")?,
+            attempt_dir: PathBuf::from("/work/reserved"),
+            side_channel_dir: PathBuf::from("/side/reserved"),
             reserved_cpu_millicores: 8_000,
-            guaranteed: true,
+            guaranteed,
             reserved_memory_bytes: 0,
             reserved_disk_bytes: 0,
-            kill: guaranteed_kill,
+            kill: reserved_kill,
         });
         let _normal = registry.register(AttemptRegistration {
             attempt: AttemptId::try_new("normal")?,
@@ -1928,7 +1939,8 @@ mod tests {
         sampler.sample_cpu(t(1_000));
         let load = registry.cpu_load().expect("load");
         assert_eq!(load.non_guaranteed_observed_cpu_millicores, 6_000);
-        assert_eq!(load.reclaimable_cpu_millicores, 0);
+        assert_eq!(load.observed_cpu_millicores, 6_000);
+        assert_eq!(load.reclaimable_cpu_millicores, expected_reclaimable);
         Ok(())
     }
 

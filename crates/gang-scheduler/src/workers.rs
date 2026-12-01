@@ -207,7 +207,7 @@ pub enum RegistrationError {
 pub struct WorkerLoadSnapshot {
     /// Smoothed observed CPU burn.
     pub observed_cpu_millicores: u64,
-    /// Smoothed CPU use by non-guaranteed attempts.
+    /// Smoothed CPU use by attempts without explicit client CPU floors, including gate-tier work.
     pub non_guaranteed_observed_cpu_millicores: u64,
     /// CPU pressure percentage.
     pub cpu_psi_percent: u32,
@@ -266,7 +266,7 @@ pub struct Worker {
     pub cpu_pressure_hold: bool,
     /// CPU dispatched since the latest load sample.
     pub dispatched_since_load_cpu: u64,
-    /// CPU reserved by guaranteed actions.
+    /// CPU reserved by actions with explicit client CPU floors, independently of priority.
     pub guaranteed_cpu_millicores: u64,
     /// Assignments not yet reflected in a CPU sample.
     pub pending_cpu: std::collections::VecDeque<(u64, u64)>,
@@ -309,6 +309,8 @@ impl Worker {
     }
 
     /// Returns the CPU reservation available under the latest load sample.
+    ///
+    /// `guaranteed` means an explicit client CPU floor; priority never bypasses reclamation.
     #[must_use]
     pub fn effective_cpu_free(&self, guaranteed: bool) -> u64 {
         let physical = self.ledger.capacity().cpu_millicores;
@@ -804,6 +806,7 @@ impl WorkerRegistry {
 
     /// Commits a placement assignment onto `key`: reserves ledger capacity, increments inflight
     /// and optional gate counters, and stamps `last_assigned_seq`.
+    /// `is_gate` controls QoS accounting; `guaranteed` protects an explicit client CPU floor.
     ///
     /// # Errors
     ///
