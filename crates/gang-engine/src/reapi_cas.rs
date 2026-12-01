@@ -76,20 +76,25 @@ impl BlobPermit {
     pub const fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    /// Releases the reservation above `new_bytes`, retaining at most the current size.
+    pub(crate) fn shrink(&mut self, new_bytes: u64) {
+        if new_bytes >= self.bytes {
+            return;
+        }
+        let released = self.bytes - new_bytes;
+        self.bytes = new_bytes;
+        {
+            let mut available = self.inner.available.lock();
+            *available = available.saturating_add(released).min(self.inner.capacity);
+        }
+        self.inner.notify.notify_waiters();
+    }
 }
 
 impl Drop for BlobPermit {
     fn drop(&mut self) {
-        if self.bytes == 0 {
-            return;
-        }
-        {
-            let mut available = self.inner.available.lock();
-            *available = available
-                .saturating_add(self.bytes)
-                .min(self.inner.capacity);
-        }
-        self.inner.notify.notify_waiters();
+        self.shrink(0);
     }
 }
 
