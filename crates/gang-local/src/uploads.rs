@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -290,7 +291,11 @@ fn io_error(action: &'static str, path: &Path, error: io::Error) -> PortError {
 }
 
 impl UploadSessionStore for FilesystemUploadSessionStore {
-    async fn load(&self, session: Digest) -> Result<Option<BlobStream>, PortError> {
+    async fn load(
+        &self,
+        session: Digest,
+        max_chunk: NonZeroUsize,
+    ) -> Result<Option<BlobStream>, PortError> {
         let store = self.clone();
 
         let opened = tokio::task::spawn_blocking(move || {
@@ -308,14 +313,14 @@ impl UploadSessionStore for FilesystemUploadSessionStore {
         let Some(Opened { file, size }) = opened else {
             return Ok(None);
         };
+        let limit = READ_CHUNK.min(max_chunk.get());
         let chunks = stream::try_unfold(
             (tokio::fs::File::from_std(file), size),
-            |(mut file, remaining)| async move {
+            move |(mut file, remaining)| async move {
                 if remaining == 0 {
                     return Ok(None);
                 }
-                let length =
-                    usize::try_from(remaining.min(READ_CHUNK as u64)).unwrap_or(READ_CHUNK);
+                let length = usize::try_from(remaining).unwrap_or(usize::MAX).min(limit);
                 let mut bytes = vec![0; length];
                 file.read_exact(&mut bytes)
                     .await
@@ -440,6 +445,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filesystem_upload_reads_obey_a_small_requested_bound() -> gang_testkit::TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::TempDir::new()?;
+            let store = FilesystemUploadSessionStore::new(
+                root.path().to_owned(),
+                Arc::new(TestClock::new(Timestamp::UNIX_EPOCH)),
+                u64::MAX,
+            )?;
+            let payload = Bytes::from(vec![23; 64 * 1024]);
+            let session = Digest::from_bytes(&payload);
+            store.append(session, 0, payload.clone()).await?;
+            let bound = NonZeroUsize::new(32).ok_or("nonzero bound")?;
+            let mut prefix = store.load(session, bound).await?.ok_or("prefix missing")?;
+            let mut actual = Vec::new();
+            use futures::StreamExt as _;
+            while let Some(bytes) = prefix.chunks.next().await {
+                let bytes = bytes?;
+                assert!(
+                    bytes.len() <= bound.get(),
+                    "filesystem read exceeds reservation"
+                );
+                actual.extend_from_slice(&bytes);
+            }
+            assert_eq!(actual.as_slice(), payload.as_ref());
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn filesystem_recovery_reclaims_unpublished_tails_before_admission()
     -> gang_testkit::TestResult {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -466,7 +501,10 @@ mod tests {
             assert_eq!(fs::metadata(store.path(key))?.len(), HEADER_BYTES + 6);
             assert_eq!(
                 store
-                    .load(key)
+                    .load(
+                        key,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
                     .await?
                     .ok_or("durable prefix lost")?
                     .collect()
@@ -519,7 +557,10 @@ mod tests {
             );
             assert_eq!(
                 store
-                    .load(key)
+                    .load(
+                        key,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
                     .await?
                     .ok_or("durable prefix lost")?
                     .collect()
@@ -572,7 +613,10 @@ mod tests {
             assert_eq!(fs::read(&unrelated)?, b"keep");
             assert_eq!(
                 store
-                    .load(key)
+                    .load(
+                        key,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
                     .await?
                     .ok_or("durable prefix lost")?
                     .collect()
@@ -625,7 +669,10 @@ mod tests {
             };
             assert_eq!(
                 second
-                    .load(winner)
+                    .load(
+                        winner,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
                     .await?
                     .ok_or("winning prefix missing")?
                     .size,
@@ -652,7 +699,10 @@ mod tests {
             first.append(a, 0, Bytes::from_static(b"recovered")).await?;
             assert_eq!(
                 first
-                    .load(a)
+                    .load(
+                        a,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
                     .await?
                     .ok_or("recovered prefix missing")?
                     .collect()
@@ -683,7 +733,10 @@ mod tests {
             let reopened =
                 FilesystemUploadSessionStore::new(root.path().to_owned(), clock, 1024 * 1024)?;
             let prefix = reopened
-                .load(key)
+                .load(
+                    key,
+                    NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
+                )
                 .await?
                 .ok_or("missing committed prefix")?;
             assert_eq!(
@@ -696,7 +749,10 @@ mod tests {
                 .await?;
             assert_eq!(
                 reopened
-                    .load(key)
+                    .load(
+                        key,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
                     .await?
                     .ok_or("missing resumed prefix")?
                     .collect()
@@ -730,7 +786,10 @@ mod tests {
             )?;
             assert_eq!(
                 reopened
-                    .load(key)
+                    .load(
+                        key,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
                     .await?
                     .ok_or("missing reopened upload")?
                     .collect()
@@ -748,7 +807,15 @@ mod tests {
                 )
                 .await?;
             assert!(!store.path(key).exists());
-            assert!(reopened.load(key).await?.is_none());
+            assert!(
+                reopened
+                    .load(
+                        key,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
+                    .await?
+                    .is_none()
+            );
             Ok(())
         })
         .await?

@@ -77,6 +77,13 @@ impl BlobPermit {
         self.bytes
     }
 
+    /// Combines reservations from the same budget without releasing bytes.
+    pub(crate) fn merge(&mut self, mut other: Self) {
+        debug_assert!(Arc::ptr_eq(&self.inner, &other.inner));
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        other.bytes = 0;
+    }
+
     /// Releases the reservation above `new_bytes`, retaining at most the current size.
     pub(crate) fn shrink(&mut self, new_bytes: u64) {
         if new_bytes >= self.bytes {

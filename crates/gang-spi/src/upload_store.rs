@@ -1,6 +1,7 @@
 //! Durable canonical byte prefixes for resumable blob uploads.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use gang_types::Digest;
@@ -28,11 +29,16 @@ pub enum UploadAppend {
 #[port]
 pub trait UploadSessionStore: fmt::Debug + Send + Sync + 'static {
     /// Loads an immutable snapshot of the committed prefix, or `None` for an unknown or expired
-    /// session. Dropping the stream without polling it must not read the prefix's bytes.
+    /// session. Every prefix read and emitted chunk allocation must be at most `max_chunk` bytes.
+    /// Dropping the stream without polling it must not read the prefix's bytes.
     ///
     /// # Errors
     /// Returns a backend error if the session cannot be read.
-    async fn load(&self, session: Digest) -> Result<Option<BlobStream>, PortError>;
+    async fn load(
+        &self,
+        session: Digest,
+        max_chunk: NonZeroUsize,
+    ) -> Result<Option<BlobStream>, PortError>;
 
     /// Atomically appends at exactly `offset`. An unknown session can only start at zero;
     /// an empty append at zero creates a known empty prefix. Conflicts never change the prefix.

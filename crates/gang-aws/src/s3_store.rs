@@ -3004,7 +3004,7 @@ mod tests {
                     let state = fake.state.lock();
                     state.get_requests + state.head_requests
                 };
-                let mut prefix = store.load(session).await?.ok_or("missing prefix")?;
+                let mut prefix = store.load(session, NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)).await?.ok_or("missing prefix")?;
                 assert_eq!(prefix.size, offset);
                 assert_eq!(
                     prefix.chunks.next().await.ok_or("missing first chunk")??,
@@ -3079,7 +3079,15 @@ mod tests {
             }
             // Both gates hold sibling requests. remove() must return before reclamation finishes.
             store.remove(session).await?;
-            assert!(store.load(session).await?.is_none());
+            assert!(
+                store
+                    .load(
+                        session,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
+                    .await?
+                    .is_none()
+            );
             reads.wait_for_concurrency(16).await;
             reads.release.close();
             deletes.wait_for_concurrency(16).await;
@@ -3118,7 +3126,14 @@ mod tests {
                     .is_err()
             );
             assert_eq!(
-                store.load(session).await?.ok_or("known upload lost")?.size,
+                store
+                    .load(
+                        session,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
+                    .await?
+                    .ok_or("known upload lost")?
+                    .size,
                 0
             );
             assert_eq!(
@@ -3129,7 +3144,10 @@ mod tests {
             );
             assert_eq!(
                 store
-                    .load(session)
+                    .load(
+                        session,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
                     .await?
                     .ok_or("retried upload lost")?
                     .collect()
@@ -3137,7 +3155,15 @@ mod tests {
                 b"abcdef".as_slice()
             );
             store.remove(session).await?;
-            assert!(store.load(session).await?.is_none());
+            assert!(
+                store
+                    .load(
+                        session,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
+                    .await?
+                    .is_none()
+            );
             Ok(())
         })
         .await?
@@ -3166,7 +3192,10 @@ mod tests {
                     .await?;
                 assert_eq!(
                     second
-                        .load(session)
+                        .load(
+                            session,
+                            NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                        )
                         .await?
                         .ok_or("successor lost upload")?
                         .collect()
@@ -3178,7 +3207,15 @@ mod tests {
                     .append(session, 9, Bytes::from_static(b"tail"))
                     .await?;
                 clock.advance(gang_spi::UPLOAD_SESSION_TTL / 2);
-                assert!(second.load(session).await?.is_none());
+                assert!(
+                    second
+                        .load(
+                            session,
+                            NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                        )
+                        .await?
+                        .is_none()
+                );
                 wait_for_empty_objects(&fake).await?;
                 Ok(())
             },

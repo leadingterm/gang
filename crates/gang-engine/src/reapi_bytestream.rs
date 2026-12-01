@@ -372,7 +372,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             if let Some(mut held) = permit.take() {
                 held.shrink(u64::try_from(produced).unwrap_or(u64::MAX));
                 if produced > 0 {
-                    progress.buffer.permits.push(held);
+                    progress.buffer.add_permit(held);
                 }
             }
             progress.buffer.bytes.extend_from_slice(&plain);
@@ -436,7 +436,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             0
         } else {
             self.sessions
-                .load(session)
+                .load(session, upload_chunk_size_nz(&self.budget))
                 .await
                 .map_err(|error| map_port_error(&error))?
                 .map_or(0, |prefix| prefix.size)
@@ -488,9 +488,14 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         }
         let work_permit = self.replay_permit(progress).await?;
         let prefix = if progress.staged_offset > 0 {
+            let reserved = work_permit.as_ref().map_or(0, BlobPermit::bytes);
+            let bound = usize::try_from(reserved)
+                .ok()
+                .and_then(NonZeroUsize::new)
+                .ok_or_else(|| Status::resource_exhausted("missing upload replay reservation"))?;
             let prefix = self
                 .sessions
-                .load(progress.session)
+                .load(progress.session, bound)
                 .await
                 .map_err(|error| map_port_error(&error))?
                 .ok_or_else(|| Status::aborted("upload prefix disappeared"))?;
@@ -532,7 +537,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         }
         if permit.is_none() {
             // Release the entire tail before waiting, including at capacity one.
-            // Status queries normalize this exceptional full checkpoint on failure.
+            // Status queries publish this durable full checkpoint after a failure.
             if !progress.buffer.bytes.is_empty() {
                 let length = progress.buffer.bytes.len();
                 self.flush_upload(progress, length).await?;
@@ -540,6 +545,58 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             permit = Some(self.budget.acquire(size).await?);
         }
         Ok(permit)
+    }
+
+    async fn publish_full_prefix(
+        &self,
+        session: Digest,
+        digest: Digest,
+        prefix: BlobStream,
+    ) -> Result<QueryWriteStatusResponse, Status> {
+        let _slot = self
+            .uploads
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| Status::unavailable("upload service is shutting down"))?;
+        let bound = upload_chunk_size_nz(&self.budget);
+        let reservation = u64::try_from(bound.get())
+            .map_err(|_| Status::out_of_range("upload chunk size overflow"))?;
+        let work_permit = self.budget.acquire(reservation).await?;
+        let result = self
+            .store
+            .write(
+                digest,
+                BlobStream {
+                    size: digest.size(),
+                    chunks: replay_upload(Some(prefix), UploadBuffer::default(), Some(work_permit)),
+                },
+            )
+            .await;
+        if let Err(error) = result {
+            let status = map_port_error(&error);
+            if matches!(
+                status.code(),
+                tonic::Code::InvalidArgument | tonic::Code::DataLoss
+            ) {
+                self.sessions
+                    .remove_if_unchanged(session, digest.size())
+                    .await
+                    .map_err(|error| map_port_error(&error))?;
+            } else if let Some(complete) = self.committed_status(digest).await? {
+                return Ok(complete);
+            }
+            return Err(status);
+        }
+        self.sessions
+            .remove(session)
+            .await
+            .map_err(|error| map_port_error(&error))?;
+        Ok(QueryWriteStatusResponse {
+            committed_size: i64::try_from(digest.size())
+                .map_err(|_| Status::out_of_range("upload offset overflow"))?,
+            complete: true,
+        })
     }
 
     async fn direct_upload(
@@ -551,11 +608,9 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
     ) -> Result<WriteResponse, Status> {
         let mut progress = self.upload_progress(session, key, 0).await?;
         let result = async {
-            if stream.message().await?.is_some() {
-                return Err(Status::invalid_argument(
-                    "received WriteRequest after finish_write",
-                ));
-            }
+            tokio::time::timeout(self.idle_final_timeout, upload_eof(stream))
+                .await
+                .map_err(|_| stalled_upload_eof())??;
             let body = direct_upload_body(
                 first.data.clone(),
                 key.digest.size(),
@@ -584,33 +639,92 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         progress: &mut UploadProgress,
         digest: Digest,
         stream: &mut Streaming<WriteRequest>,
+        stall_deadline: &mut Option<tokio::time::Instant>,
     ) -> Result<Option<WriteRequest>, Status> {
         loop {
+            if progress.buffer.bytes.is_empty() {
+                *stall_deadline = None;
+                return stream.message().await;
+            }
+            let deadline = *stall_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + self.idle_final_timeout);
             let flushable = progress
                 .buffer
                 .flushable_len(progress.decoded_offset == digest.size());
-            if flushable > 0 {
-                if let Ok(message) =
-                    tokio::time::timeout(self.idle_stage_flush, stream.message()).await
-                {
-                    return message;
-                }
+            let flush_deadline = tokio::time::Instant::now() + self.idle_stage_flush;
+            let wait_until = if flushable > 0 {
+                flush_deadline.min(deadline)
+            } else {
+                deadline
+            };
+            if let Ok(message) = tokio::time::timeout_at(wait_until, stream.message()).await {
+                return message;
+            }
+            if flushable > 0 && flush_deadline < deadline {
                 self.flush_upload(progress, flushable).await?;
+                *stall_deadline = if progress.buffer.bytes.is_empty() {
+                    None
+                } else {
+                    Some(tokio::time::Instant::now() + self.idle_final_timeout)
+                };
                 continue;
             }
-            if progress.buffer.bytes.is_empty() {
-                return stream.message().await;
-            }
-            if let Ok(message) =
-                tokio::time::timeout(self.idle_final_timeout, stream.message()).await
-            {
-                return message;
+            if flushable > 0 {
+                self.flush_upload(progress, flushable).await?;
             }
             drop(std::mem::take(&mut progress.buffer));
             return Err(Status::aborted(
                 "upload stalled before finish_write; query status and retry",
             ));
         }
+    }
+
+    async fn accept_upload_message(
+        &self,
+        progress: &mut UploadProgress,
+        message: WriteRequest,
+        expected_name: &str,
+        digest: Digest,
+    ) -> Result<(), Status> {
+        if !message.resource_name.is_empty() && message.resource_name != expected_name {
+            return Err(Status::invalid_argument(
+                "ByteStream.Write resource_name changed mid-stream",
+            ));
+        }
+        if message.write_offset != progress.wire_offset {
+            return Err(Status::invalid_argument("ByteStream.Write offset mismatch"));
+        }
+        progress.wire_offset = progress
+            .wire_offset
+            .checked_add(
+                i64::try_from(message.data.len())
+                    .map_err(|_| Status::out_of_range("chunk length overflow"))?,
+            )
+            .ok_or_else(|| Status::out_of_range("upload offset overflow"))?;
+        self.stage_request(progress, message.data, digest).await
+    }
+
+    async fn finish_upload_stream(
+        &self,
+        progress: &mut UploadProgress,
+        digest: Digest,
+        stream: &mut Streaming<WriteRequest>,
+        stall_deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), Status> {
+        let deadline = tokio::time::Instant::now() + self.idle_final_timeout;
+        let deadline = stall_deadline.map_or(deadline, |stall| stall.min(deadline));
+        if let Ok(result) = tokio::time::timeout_at(deadline, upload_eof(stream)).await {
+            result?;
+            return self.finish_upload(progress, digest).await;
+        }
+        let flushable = progress
+            .buffer
+            .flushable_len(progress.decoded_offset == digest.size());
+        if flushable > 0 {
+            self.flush_upload(progress, flushable).await?;
+        }
+        drop(std::mem::take(&mut progress.buffer));
+        Err(stalled_upload_eof())
     }
 
     async fn drive_upload_stream(
@@ -628,11 +742,12 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             .upload_progress(session, key, first.write_offset)
             .await?;
         let mut current = Some(first);
+        let mut stall_deadline = None;
         loop {
             let msg = if let Some(msg) = current.take() {
                 Some(msg)
             } else {
-                self.next_upload_message(&mut progress, key.digest, stream)
+                self.next_upload_message(&mut progress, key.digest, stream, &mut stall_deadline)
                     .await?
             };
             let Some(msg) = msg else {
@@ -653,30 +768,21 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             };
             let finish_write = msg.finish_write;
             let result = async {
-                if !msg.resource_name.is_empty() && msg.resource_name != expected_name {
-                    return Err(Status::invalid_argument(
-                        "ByteStream.Write resource_name changed mid-stream",
-                    ));
-                }
-                if msg.write_offset != progress.wire_offset {
-                    return Err(Status::invalid_argument("ByteStream.Write offset mismatch"));
-                }
-                progress.wire_offset = progress
-                    .wire_offset
-                    .checked_add(
-                        i64::try_from(msg.data.len())
-                            .map_err(|_| Status::out_of_range("chunk length overflow"))?,
-                    )
-                    .ok_or_else(|| Status::out_of_range("upload offset overflow"))?;
-                self.stage_request(&mut progress, msg.data, key.digest)
+                let previous_offset = progress.decoded_offset;
+                let previous_staged = progress.staged_offset;
+                self.accept_upload_message(&mut progress, msg, &expected_name, key.digest)
                     .await?;
+                if progress.buffer.bytes.is_empty() {
+                    stall_deadline = None;
+                } else if progress.decoded_offset > previous_offset
+                    || progress.staged_offset > previous_staged
+                    || stall_deadline.is_none()
+                {
+                    stall_deadline = Some(tokio::time::Instant::now() + self.idle_final_timeout);
+                }
                 if finish_write {
-                    if stream.message().await?.is_some() {
-                        return Err(Status::invalid_argument(
-                            "received WriteRequest after finish_write",
-                        ));
-                    }
-                    self.finish_upload(&mut progress, key.digest).await?;
+                    self.finish_upload_stream(&mut progress, key.digest, stream, stall_deadline)
+                        .await?;
                 }
                 Ok(())
             }
@@ -724,21 +830,27 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
 #[derive(Default)]
 struct UploadBuffer {
     bytes: BytesMut,
-    permits: Vec<BlobPermit>,
+    permit: Option<BlobPermit>,
 }
 
 impl UploadBuffer {
+    fn add_permit(&mut self, permit: BlobPermit) {
+        if let Some(held) = &mut self.permit {
+            held.merge(permit);
+        } else {
+            self.permit = Some(permit);
+        }
+    }
+
     fn release(&mut self, length: usize) {
-        let mut remaining = u64::try_from(length).unwrap_or(u64::MAX);
-        while let Some(permit) = self.permits.last_mut() {
-            let released = remaining.min(permit.bytes());
-            remaining -= released;
-            permit.shrink(permit.bytes() - released);
+        if let Some(permit) = &mut self.permit {
+            permit.shrink(
+                permit
+                    .bytes()
+                    .saturating_sub(u64::try_from(length).unwrap_or(u64::MAX)),
+            );
             if permit.bytes() == 0 {
-                self.permits.pop();
-            }
-            if remaining == 0 {
-                break;
+                self.permit = None;
             }
         }
     }
@@ -750,6 +862,23 @@ impl UploadBuffer {
             self.bytes.len()
         }
     }
+}
+
+async fn upload_eof(stream: &mut Streaming<WriteRequest>) -> Result<(), Status> {
+    if stream.message().await?.is_some() {
+        return Err(Status::invalid_argument(
+            "received WriteRequest after finish_write",
+        ));
+    }
+    Ok(())
+}
+
+fn stalled_upload_eof() -> Status {
+    Status::aborted("upload stalled waiting for end of stream; query status and retry")
+}
+
+fn upload_chunk_size_nz(budget: &InflightBlobBudget) -> NonZeroUsize {
+    NonZeroUsize::new(upload_chunk_size(budget)).unwrap_or(NonZeroUsize::MIN)
 }
 
 fn upload_chunk_size(budget: &InflightBlobBudget) -> usize {
@@ -893,7 +1022,7 @@ fn replay_upload(
             // split_to can retain the original allocation even when empty. Drop
             // that allocation before returning every tail permit on this poll.
             state.buffer.bytes = BytesMut::new();
-            state.buffer.permits.clear();
+            state.buffer.permit = None;
             return Ok(None);
         }
         let take = state.buffer.bytes.len().min(gang_cas::STREAM_CHUNK_BYTES);
@@ -1228,54 +1357,26 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStream for ByteStreamService<C,
         if let Some(complete) = self.committed_status(key.digest).await? {
             return Ok(Response::new(complete));
         }
-        for attempt in 0..4 {
-            let Some(prefix) = self
-                .sessions
-                .load(session)
-                .await
-                .map_err(|error| map_port_error(&error))?
-            else {
-                break;
-            };
-            if prefix.size < key.digest.size() {
-                return Ok(Response::new(QueryWriteStatusResponse {
-                    committed_size: i64::try_from(prefix.size)
-                        .map_err(|_| Status::out_of_range("upload offset overflow"))?,
-                    complete: false,
-                }));
-            }
+        if let Some(prefix) = self
+            .sessions
+            .load(session, upload_chunk_size_nz(&self.budget))
+            .await
+            .map_err(|error| map_port_error(&error))?
+        {
             if prefix.size > key.digest.size() {
                 return Err(Status::data_loss("upload prefix exceeds digest size"));
             }
-            // Bazel cannot resume a nonfinal full prefix. Fence cleanup against
-            // concurrent appends, then recheck CAS before establishing offset zero.
-            self.sessions
-                .remove_if_unchanged(session, key.digest.size())
-                .await
-                .map_err(|error| map_port_error(&error))?;
-            if let Some(complete) = self.committed_status(key.digest).await? {
-                return Ok(Response::new(complete));
+            if prefix.size == key.digest.size() {
+                return self
+                    .publish_full_prefix(session, key.digest, prefix)
+                    .await
+                    .map(Response::new);
             }
-            if self
-                .sessions
-                .append(session, 0, Bytes::new())
-                .await
-                .map_err(|error| map_port_error(&error))?
-                == UploadAppend::Appended
-            {
-                return Ok(Response::new(QueryWriteStatusResponse {
-                    committed_size: 0,
-                    complete: false,
-                }));
-            }
-            if let Some(complete) = self.committed_status(key.digest).await? {
-                return Ok(Response::new(complete));
-            }
-            if attempt == 3 {
-                return Err(Status::aborted(
-                    "upload prefix changed; query status and retry",
-                ));
-            }
+            return Ok(Response::new(QueryWriteStatusResponse {
+                committed_size: i64::try_from(prefix.size)
+                    .map_err(|_| Status::out_of_range("upload offset overflow"))?,
+                complete: false,
+            }));
         }
         // CAS can have committed and staging disappeared after the first existence check.
         if let Some(complete) = self.committed_status(key.digest).await? {
@@ -2044,9 +2145,25 @@ mod tests {
     }
 
     impl UploadSessionStore for CountedSessions {
-        async fn load(&self, session: Digest) -> Result<Option<BlobStream>, PortError> {
+        async fn load(
+            &self,
+            session: Digest,
+            max_chunk: NonZeroUsize,
+        ) -> Result<Option<BlobStream>, PortError> {
             self.loads.fetch_add(1, Ordering::Relaxed);
-            self.inner.load(session).await
+            let Some(mut prefix) = self.inner.load(session, max_chunk).await? else {
+                return Ok(None);
+            };
+            prefix.chunks = Box::pin(prefix.chunks.map(move |chunk| {
+                if let Ok(bytes) = &chunk {
+                    assert!(
+                        bytes.len() <= max_chunk.get(),
+                        "staging read exceeds reservation"
+                    );
+                }
+                chunk
+            }));
+            Ok(Some(prefix))
         }
 
         async fn append(
@@ -2369,7 +2486,10 @@ mod tests {
                 let prefix = upload
                     .sessions
                     .inner
-                    .load(session)
+                    .load(
+                        session,
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
+                    )
                     .await
                     .expect("load")
                     .expect("prefix preserved");
@@ -2393,6 +2513,361 @@ mod tests {
         })
         .await
         .expect("stale zero deadline");
+    }
+
+    #[tokio::test]
+    async fn full_prefix_query_retries_transient_publication_without_losing_staging() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let upload = CountedUpload::new(1, true).await;
+            let payload = Bytes::from_static(b"full-prefix-query");
+            let digest = Digest::from_bytes(&payload);
+            let name = ResourceName::upload("", "query-retry", Compression::Identity, digest)
+                .expect("name")
+                .to_string();
+            let session = Digest::from_bytes(name.as_bytes());
+            upload
+                .sessions
+                .inner
+                .append(session, 0, payload.clone())
+                .await
+                .expect("seed prefix");
+            let mut client = ByteStreamClient::new(upload.channel.clone());
+            let request = QueryWriteStatusRequest {
+                resource_name: name,
+            };
+            let error = client
+                .query_write_status(request.clone())
+                .await
+                .expect_err("transient write failure");
+            assert_eq!(error.code(), Code::Unavailable);
+            let prefix = upload
+                .sessions
+                .inner
+                .load(session, NonZeroUsize::MIN)
+                .await
+                .expect("load")
+                .expect("transient failure preserves session");
+            assert_eq!(prefix.size, digest.size());
+            assert_eq!(prefix.collect().await.expect("prefix"), payload);
+            assert_eq!(upload.budget.available(), 1);
+            let status = client
+                .query_write_status(request)
+                .await
+                .expect("retry query")
+                .into_inner();
+            assert!(status.complete);
+            assert_eq!(
+                status.committed_size,
+                i64::try_from(digest.size()).expect("size")
+            );
+            assert!(
+                upload
+                    .sessions
+                    .inner
+                    .load(session, NonZeroUsize::MIN)
+                    .await
+                    .expect("cleanup")
+                    .is_none()
+            );
+            upload.assert_stored(&payload);
+        })
+        .await
+        .expect("publication retry deadline");
+    }
+
+    #[tokio::test]
+    async fn corrupt_full_prefix_query_rejects_and_cleans_staging() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let upload = CountedUpload::new(32, false).await;
+            let digest = Digest::from_bytes(b"valid");
+            let name = ResourceName::upload("", "corrupt-query", Compression::Identity, digest)
+                .expect("name")
+                .to_string();
+            let session = Digest::from_bytes(name.as_bytes());
+            upload
+                .sessions
+                .inner
+                .append(session, 0, Bytes::from_static(b"wrong"))
+                .await
+                .expect("corrupt legacy prefix");
+            let error = ByteStreamClient::new(upload.channel.clone())
+                .query_write_status(QueryWriteStatusRequest {
+                    resource_name: name,
+                })
+                .await
+                .expect_err("reject corrupt complete prefix");
+            assert_eq!(error.code(), Code::InvalidArgument);
+            assert!(
+                upload
+                    .sessions
+                    .inner
+                    .load(session, NonZeroUsize::MIN)
+                    .await
+                    .expect("cleanup")
+                    .is_none()
+            );
+            assert!(!upload.store.inner.inner.contains(digest));
+            assert_eq!(upload.budget.available(), upload.budget.capacity());
+        })
+        .await
+        .expect("corrupt prefix deadline");
+    }
+
+    #[tokio::test]
+    async fn finish_write_without_eof_releases_permits_and_preserves_checkpoint() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for capacity in [1, 64] {
+                for direct in [false, true] {
+                    let upload = CountedUpload::with_timeouts(
+                        capacity,
+                        false,
+                        Duration::from_millis(10),
+                        Duration::from_millis(30),
+                    )
+                    .await;
+                    let payload = Bytes::from_static(b"abc");
+                    let name = ResourceName::upload(
+                        "",
+                        "missing-eof",
+                        Compression::Identity,
+                        Digest::from_bytes(&payload),
+                    )
+                    .expect("name")
+                    .to_string();
+                    let (sender, receiver) = tokio::sync::mpsc::channel(4);
+                    let mut requests =
+                        upload_requests(&name, &payload, if direct { 3 } else { 1 }, 0);
+                    for request in requests.drain(..) {
+                        sender.send(request).await.expect("request");
+                    }
+                    let mut client = ByteStreamClient::new(upload.channel.clone());
+                    let error = client
+                        .write(tokio_stream::wrappers::ReceiverStream::new(receiver))
+                        .await
+                        .expect_err("finish_write requires bounded EOF");
+                    assert_eq!(error.code(), Code::Aborted);
+                    assert_eq!(upload.budget.available(), capacity);
+                    let status = client
+                        .query_write_status(QueryWriteStatusRequest {
+                            resource_name: name.clone(),
+                        })
+                        .await
+                        .expect("checkpoint retained")
+                        .into_inner();
+                    let expected_offset = if direct { 0 } else { 2 };
+                    assert_eq!(status.committed_size, expected_offset);
+                    assert!(!status.complete);
+                    drop(sender);
+                    let offset = usize::try_from(expected_offset).expect("offset");
+                    client
+                        .write(stream::iter(upload_requests(
+                            &name,
+                            &payload.slice(offset..),
+                            1,
+                            expected_offset,
+                        )))
+                        .await
+                        .expect("resume checkpoint");
+                    upload.assert_stored(&payload);
+                }
+            }
+        })
+        .await
+        .expect("finish EOF deadline");
+    }
+
+    #[tokio::test]
+    async fn empty_frames_cannot_extend_the_final_byte_deadline() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let upload = CountedUpload::with_timeouts(
+                1,
+                false,
+                Duration::from_millis(10),
+                Duration::from_millis(30),
+            )
+            .await;
+            let payload = Bytes::from_static(b"a");
+            let name = ResourceName::upload(
+                "",
+                "empty-stall",
+                Compression::Identity,
+                Digest::from_bytes(&payload),
+            )
+            .expect("name")
+            .to_string();
+            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            sender
+                .send(WriteRequest {
+                    resource_name: name.clone(),
+                    write_offset: 0,
+                    finish_write: false,
+                    data: payload.clone(),
+                })
+                .await
+                .expect("final byte");
+            let (finished, mut completion) = tokio::sync::oneshot::channel();
+            let sending = async {
+                let mut sent = 0;
+                loop {
+                    let message = WriteRequest {
+                        resource_name: String::new(),
+                        write_offset: 1,
+                        finish_write: false,
+                        data: Bytes::new(),
+                    };
+                    tokio::select! {
+                        result = sender.send(message) => {
+                            if result.is_err() { break; }
+                            sent += 1;
+                        }
+                        _ = &mut completion => break,
+                    }
+                }
+                sent
+            };
+            let mut client = ByteStreamClient::new(upload.channel.clone());
+            let writing = async {
+                let result = client
+                    .write(tokio_stream::wrappers::ReceiverStream::new(receiver))
+                    .await;
+                let _ = finished.send(());
+                result
+            };
+            let (result, sent) = tokio::join!(writing, sending);
+            assert!(sent > 1, "exercise repeated empty frames");
+            assert_eq!(
+                result
+                    .expect_err("empty frames must not keep the permit alive")
+                    .code(),
+                Code::Aborted
+            );
+            assert_eq!(upload.budget.available(), 1);
+            let status = client
+                .query_write_status(QueryWriteStatusRequest {
+                    resource_name: name,
+                })
+                .await
+                .expect("known prefix")
+                .into_inner();
+            assert_eq!(status.committed_size, 0);
+            assert!(!status.complete);
+        })
+        .await
+        .expect("empty frame deadline");
+    }
+
+    #[tokio::test]
+    async fn thousands_of_tiny_frames_share_one_permit_until_idle_checkpoint() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let budget = InflightBlobBudget::new(NonZeroBytes::kib(8));
+            let mut buffer = super::UploadBuffer::default();
+            for count in 1..=4096 {
+                buffer.add_permit(budget.acquire(1).await.expect("permit"));
+                assert_eq!(
+                    buffer.permit.as_ref().expect("single permit").bytes(),
+                    count
+                );
+                assert_eq!(budget.available(), budget.capacity() - count);
+            }
+            buffer.release(4095);
+            assert_eq!(buffer.permit.as_ref().expect("last byte").bytes(), 1);
+            buffer.release(1);
+            assert!(buffer.permit.is_none());
+            assert_eq!(budget.available(), budget.capacity());
+            let upload = CountedUpload::with_timeouts(
+                8192,
+                false,
+                Duration::from_millis(20),
+                Duration::from_secs(2),
+            )
+            .await;
+            let payload = upload_payload(4096, 47);
+            let name = ResourceName::upload(
+                "",
+                "tiny-frames",
+                Compression::Identity,
+                Digest::from_bytes(&payload),
+            )
+            .expect("name")
+            .to_string();
+            let mut requests = upload_requests(&name, &payload, 1, 0);
+            requests.last_mut().expect("last frame").finish_write = false;
+            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            let checkpoint = async {
+                upload.sessions.appended.notified().await;
+                let status = ByteStreamClient::new(upload.channel.clone())
+                    .query_write_status(QueryWriteStatusRequest {
+                        resource_name: name.clone(),
+                    })
+                    .await
+                    .expect("idle status")
+                    .into_inner();
+                assert_eq!(status.committed_size, 4095);
+                assert!(!status.complete);
+                assert_eq!(upload.budget.available(), 8191);
+                sender
+                    .send(WriteRequest {
+                        resource_name: String::new(),
+                        write_offset: 4096,
+                        finish_write: true,
+                        data: Bytes::new(),
+                    })
+                    .await
+                    .expect("finish");
+                drop(sender);
+            };
+            let mut client = ByteStreamClient::new(upload.channel.clone());
+            let writing = client.write(
+                stream::iter(requests).chain(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+            );
+            let (result, ()) = tokio::join!(writing, checkpoint);
+            result.expect("complete tiny-frame upload");
+            upload.assert_stored(&payload);
+            assert_eq!(upload.budget.available(), upload.budget.capacity());
+        })
+        .await
+        .expect("tiny frame deadline");
+    }
+
+    #[tokio::test]
+    async fn large_staged_chunks_replay_under_small_work_reservations() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for capacity in [1, 32] {
+                let upload = CountedUpload::new(capacity, false).await;
+                let payload = upload_payload(64 * 1024 + 1, 53);
+                let name = ResourceName::upload(
+                    "",
+                    "bounded-replay",
+                    Compression::Identity,
+                    Digest::from_bytes(&payload),
+                )
+                .expect("name")
+                .to_string();
+                upload
+                    .sessions
+                    .inner
+                    .append(
+                        Digest::from_bytes(name.as_bytes()),
+                        0,
+                        payload.slice(..64 * 1024),
+                    )
+                    .await
+                    .expect("large staged chunk");
+                ByteStreamClient::new(upload.channel.clone())
+                    .write(stream::iter(upload_requests(
+                        &name,
+                        &payload.slice(64 * 1024..),
+                        1,
+                        64 * 1024,
+                    )))
+                    .await
+                    .expect("bounded replay");
+                upload.assert_stored(&payload);
+                assert_eq!(upload.budget.available(), capacity);
+            }
+        })
+        .await
+        .expect("bounded replay deadline");
     }
 
     #[tokio::test]
@@ -2506,7 +2981,7 @@ mod tests {
             tail.resize(128 * 1024, 7);
             let buffer = super::UploadBuffer {
                 bytes: tail,
-                permits: vec![budget.acquire(128 * 1024).await.expect("tail permit")],
+                permit: Some(budget.acquire(128 * 1024).await.expect("tail permit")),
             };
             let checked = budget.clone();
             let prefix = BlobStream {
@@ -2540,7 +3015,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saturated_publication_failure_restarts_from_a_known_zero_prefix() {
+    async fn saturated_publication_failure_preserves_monotonic_status() {
         tokio::time::timeout(Duration::from_secs(10), async {
             for compression in [Compression::Identity, Compression::Zstd] {
                 let upload = CountedUpload::new(1, true).await;
@@ -2554,7 +3029,7 @@ mod tests {
                 .expect("name")
                 .to_string();
                 let mut client = ByteStreamClient::new(upload.channel.clone());
-                client
+                let seeded = client
                     .write(stream::iter([WriteRequest {
                         resource_name: name.clone(),
                         write_offset: 0,
@@ -2562,7 +3037,12 @@ mod tests {
                         data: upload_bytes(compression, payload.slice(..1)),
                     }]))
                     .await
-                    .expect("seed prefix");
+                    .expect("seed prefix")
+                    .into_inner();
+                assert_eq!(
+                    seeded.committed_size, 1,
+                    "acknowledge the durable prefix before failure"
+                );
                 let wire = upload_bytes(compression, payload.slice(1..));
                 let error = client
                     .write(stream::iter(upload_requests(&name, &wire, 1, 1)))
@@ -2575,7 +3055,10 @@ mod tests {
                     upload
                         .sessions
                         .inner
-                        .load(session)
+                        .load(
+                            session,
+                            NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                        )
                         .await
                         .expect("load")
                         .expect("full fallback")
@@ -2587,15 +3070,23 @@ mod tests {
                         resource_name: name.clone(),
                     })
                     .await
-                    .expect("normalize fallback")
+                    .expect("publish fallback")
                     .into_inner();
-                assert_eq!(status.committed_size, 0);
-                assert!(!status.complete);
-                let wire = upload_bytes(compression, payload.clone());
-                client
-                    .write(stream::iter(upload_requests(&name, &wire, 1, 0)))
-                    .await
-                    .expect("retry normalized fallback");
+                assert!(
+                    status.committed_size >= 1,
+                    "acknowledged prefix must never regress"
+                );
+                assert_eq!(status.committed_size, 3);
+                assert!(status.complete);
+                assert!(
+                    upload
+                        .sessions
+                        .inner
+                        .load(session, NonZeroUsize::MIN)
+                        .await
+                        .expect("load")
+                        .is_none()
+                );
                 upload.assert_stored(&payload);
             }
         })
