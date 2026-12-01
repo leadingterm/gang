@@ -2644,6 +2644,80 @@ mod tests {
     }
 
     #[test]
+    fn blocked_gate_with_single_entry_interactive_refills_cannot_starve_background() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let mut reg = worker_reg("small", "i-single-refill", 1, 8_000, 8, 100);
+        reg.max_inflight = Some(NonZeroU32::MIN);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/initial", b"init", 100),
+                &mut out,
+            )
+            .expect("initial");
+        let (_, _, mut attempt_id, _) = extract_assign(&out).expect("initial assignment");
+        let mut blocked_gate = exec_req("operations/blocked-gate", b"blocked-gate", 200);
+        blocked_gate.platform_properties.insert(
+            property::MEMORY_KB.to_owned(),
+            (16 * 1024 * 1024).to_string(),
+        );
+        sched
+            .execute(now(2), blocked_gate, &mut out)
+            .expect("blocked gate");
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/int-0", b"int-0", 100),
+                &mut out,
+            )
+            .expect("single interactive");
+        for index in 0..2 {
+            let name = format!("operations/bg-{index}");
+            sched
+                .execute(now(2), exec_req(&name, name.as_bytes(), 10), &mut out)
+                .expect("background");
+        }
+        let mut counts = [0; 2];
+        let mut background_wait = 0;
+        for dispatch in 0..8 {
+            out.clear();
+            sched.on_worker(
+                now(3),
+                worker,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+                &mut out,
+            );
+            let (operation, _, next_attempt, _) = extract_assign(&out).expect("reused slot");
+            attempt_id = next_attempt;
+            let priority = sched.operations().get(operation).expect("op").priority;
+            if priority == 10 {
+                counts[1] += 1;
+                background_wait = 0;
+            } else {
+                assert_eq!(priority, 100);
+                counts[0] += 1;
+                background_wait += 1;
+                assert!(
+                    background_wait <= 3,
+                    "single-entry Interactive refills starved Background at dispatch {dispatch}"
+                );
+            }
+            let name = format!("operations/refill-{priority}-{dispatch}");
+            sched
+                .execute(now(3), exec_req(&name, name.as_bytes(), priority), &mut out)
+                .expect("refill");
+        }
+        assert_eq!(counts, [6, 2]);
+    }
+
+    #[test]
     fn execute_refills_cannot_renew_headroom_ahead_of_fair_tiers() {
         for slots in [1, 2] {
             let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");

@@ -46,9 +46,6 @@ impl FleetQueue {
     fn remove(&mut self, entry: &QueueKey) {
         let tier = PriorityTier::from_priority(entry.priority.0).dispatch_index();
         self.tiers[tier].remove(entry);
-        if self.tiers[tier].is_empty() {
-            self.remaining[tier] = PriorityTier::DISPATCH_ORDER[tier].dispatch_weight();
-        }
         if self.tiers.iter().all(BTreeSet::is_empty) {
             self.next_tier = 0;
             self.remaining = PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight);
@@ -88,21 +85,13 @@ impl FleetQueue {
             && self.remaining[self.next_tier] > 0
             && tier != self.next_tier
         {
-            // Preserve the blocked cursor tier's entitlement while rotating multiple
-            // runnable backfill tiers fairly across repeated rounds.
-            let mut other_active = 0_usize;
-            let mut other_all_exhausted = true;
-            for (index, entries) in self.tiers.iter().enumerate() {
-                if index != self.next_tier && !entries.is_empty() {
-                    other_active += 1;
-                    if self.remaining[index] > 0 {
-                        other_all_exhausted = false;
-                    }
-                }
-            }
-            if other_active >= 2 && other_all_exhausted {
-                for (index, entries) in self.tiers.iter().enumerate() {
-                    if index != self.next_tier && !entries.is_empty() {
+            // Preserve the blocked cursor tier's entitlement while rotating backfill tiers
+            // fairly once every non-cursor tier has spent its current quantum.
+            if (0..self.tiers.len())
+                .all(|index| index == self.next_tier || self.remaining[index] == 0)
+            {
+                for index in 0..self.tiers.len() {
+                    if index != self.next_tier {
                         self.remaining[index] =
                             PriorityTier::DISPATCH_ORDER[index].dispatch_weight();
                     }
@@ -120,11 +109,7 @@ impl FleetQueue {
             .enumerate()
             .all(|(index, entries)| entries.is_empty() || self.remaining[index] == 0)
         {
-            for (index, entries) in self.tiers.iter().enumerate() {
-                if !entries.is_empty() {
-                    self.remaining[index] = PriorityTier::DISPATCH_ORDER[index].dispatch_weight();
-                }
-            }
+            self.remaining = PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight);
         }
         for offset in 1..=self.tiers.len() {
             let next = (tier + offset) % self.tiers.len();
