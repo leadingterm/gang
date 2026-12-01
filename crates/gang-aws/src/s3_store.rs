@@ -2686,40 +2686,48 @@ mod tests {
             resp_headers.insert(header::CONTENT_ENCODING, value);
         }
 
-        if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
-            && let Some(spec) = range_val.strip_prefix("bytes=")
-            && let Some((start_s, end_s)) = spec.split_once('-')
-            && let Ok(start) = start_s.parse::<usize>()
-        {
-            if start >= obj.data.len() {
-                return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-            }
-            let end_inclusive = if end_s.is_empty() {
-                obj.data.len() - 1
-            } else if let Ok(end) = end_s.parse::<usize>() {
-                end.min(obj.data.len() - 1)
-            } else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
-            if end_inclusive < start {
-                return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-            }
-            let slice = obj.data[start..=end_inclusive].to_vec();
-            if let Ok(val) = HeaderValue::from_str(&slice.len().to_string()) {
-                resp_headers.insert(header::CONTENT_LENGTH, val);
-            }
-            if let Ok(val) =
-                HeaderValue::from_str(&format!("bytes {start}-{end_inclusive}/{}", obj.data.len()))
-            {
-                resp_headers.insert(header::CONTENT_RANGE, val);
-            }
-            return (StatusCode::PARTIAL_CONTENT, resp_headers, slice).into_response();
+        if let Some(response) = range_response(&obj, &headers, &mut resp_headers) {
+            return response;
         }
 
         if let Ok(val) = HeaderValue::from_str(&obj.data.len().to_string()) {
             resp_headers.insert(header::CONTENT_LENGTH, val);
         }
         (StatusCode::OK, resp_headers, obj.data).into_response()
+    }
+
+    fn range_response(
+        obj: &StoredObject,
+        headers: &HeaderMap,
+        resp_headers: &mut HeaderMap,
+    ) -> Option<Response> {
+        let range_val = headers.get(header::RANGE).and_then(|v| v.to_str().ok())?;
+        let spec = range_val.strip_prefix("bytes=")?;
+        let (start_s, end_s) = spec.split_once('-')?;
+        let start = start_s.parse::<usize>().ok()?;
+        if start >= obj.data.len() {
+            return Some(StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+        }
+        let end_inclusive = if end_s.is_empty() {
+            obj.data.len() - 1
+        } else if let Ok(end) = end_s.parse::<usize>() {
+            end.min(obj.data.len() - 1)
+        } else {
+            return Some(StatusCode::BAD_REQUEST.into_response());
+        };
+        if end_inclusive < start {
+            return Some(StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+        }
+        let slice = obj.data[start..=end_inclusive].to_vec();
+        if let Ok(val) = HeaderValue::from_str(&slice.len().to_string()) {
+            resp_headers.insert(header::CONTENT_LENGTH, val);
+        }
+        if let Ok(val) =
+            HeaderValue::from_str(&format!("bytes {start}-{end_inclusive}/{}", obj.data.len()))
+        {
+            resp_headers.insert(header::CONTENT_RANGE, val);
+        }
+        Some((StatusCode::PARTIAL_CONTENT, resp_headers.clone(), slice).into_response())
     }
 
     fn parse_query(uri: &Uri) -> HashMap<String, String> {
@@ -3424,34 +3432,35 @@ mod tests {
             let digest = Digest::from_bytes(&bytes);
             store.write(digest, BlobStream::from_bytes(bytes)).await?;
             let chunk = manifest_chunks(&fake, &store, digest)?[0];
-            let mut state = fake.state.lock();
-            match kind {
-                "missing" => {
-                    state.objects.remove(&store.chunk_key(chunk));
-                }
-                "expired" => {
-                    state
-                        .objects
-                        .get_mut(&store.chunk_key(chunk))
-                        .ok_or("missing chunk")?
-                        .last_modified = clock.wall() - Duration::from_secs(60);
-                }
-                "chunk-corrupt" => {
-                    state
-                        .objects
-                        .get_mut(&store.chunk_key(chunk))
-                        .ok_or("missing chunk")?
-                        .data[0] ^= 1;
-                }
-                _ => {
-                    state
-                        .objects
-                        .get_mut(&store.key(digest))
-                        .ok_or("missing manifest")?
-                        .data[0] ^= 1;
+            {
+                let mut state = fake.state.lock();
+                match kind {
+                    "missing" => {
+                        state.objects.remove(&store.chunk_key(chunk));
+                    }
+                    "expired" => {
+                        state
+                            .objects
+                            .get_mut(&store.chunk_key(chunk))
+                            .ok_or("missing chunk")?
+                            .last_modified = clock.wall() - Duration::from_mins(1);
+                    }
+                    "chunk-corrupt" => {
+                        state
+                            .objects
+                            .get_mut(&store.chunk_key(chunk))
+                            .ok_or("missing chunk")?
+                            .data[0] ^= 1;
+                    }
+                    _ => {
+                        state
+                            .objects
+                            .get_mut(&store.key(digest))
+                            .ok_or("missing manifest")?
+                            .data[0] ^= 1;
+                    }
                 }
             }
-            drop(state);
             assert!(
                 store.read(digest, ByteRange::FULL).await?.is_none(),
                 "{kind}"
@@ -3534,7 +3543,7 @@ mod tests {
             .write(digest, BlobStream::from_bytes(bytes.clone()))
             .await?;
         let chunks = manifest_chunks(&fake, &store, digest)?;
-        clock.advance(Duration::from_secs(60));
+        clock.advance(Duration::from_mins(1));
         let before = fake.state.lock().put_requests;
         store
             .write(digest, BlobStream::from_bytes(bytes.clone()))
@@ -3733,7 +3742,7 @@ mod tests {
         );
         fake.state.lock().chunk_head_gate = None;
         release.add_permits(1);
-        tokio::time::timeout(Duration::from_secs(5), Box::pin(async { task.await })).await???;
+        tokio::time::timeout(Duration::from_secs(5), task).await???;
         assert!(!store.backend.corrupt_chunks.lock().contains(&chunk));
         assert_eq!(
             store
@@ -3774,15 +3783,16 @@ mod tests {
         store
             .write(digest, BlobStream::from_bytes(bytes.clone()))
             .await?;
-        let state = fake.state.lock();
-        let object = state
-            .objects
-            .get(&store.chunk_key(chunk))
-            .ok_or("deleted repaired chunk")?;
-        assert_eq!(object.etag(), etag);
-        assert!(object.encoding.is_none());
-        assert_eq!(state.chunk_delete_requests, 0);
-        drop(state);
+        {
+            let state = fake.state.lock();
+            let object = state
+                .objects
+                .get(&store.chunk_key(chunk))
+                .ok_or("deleted repaired chunk")?;
+            assert_eq!(object.etag(), etag);
+            assert!(object.encoding.is_none());
+            assert_eq!(state.chunk_delete_requests, 0);
+        }
         assert_eq!(
             store
                 .read(digest, ByteRange::FULL)
@@ -3818,7 +3828,7 @@ mod tests {
         store.mark_corrupt_chunk(chunk, chunk);
         fake.state.lock().put_gate = None;
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), Box::pin(async { task.await })).await???;
+        tokio::time::timeout(Duration::from_secs(5), task).await???;
         assert!(store.backend.corrupt_chunks.lock().contains(&chunk));
         Ok(())
     }
@@ -3901,7 +3911,7 @@ mod tests {
         clock.advance(Duration::from_secs(1));
         fake.state.lock().put_gate = None;
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), Box::pin(async { task.await })).await???;
+        tokio::time::timeout(Duration::from_secs(5), task).await???;
         let chunks = manifest_chunks(&fake, &store, digest)?;
         for chunk in chunks {
             assert_eq!(
@@ -3962,7 +3972,7 @@ mod tests {
         clock.advance(Duration::from_secs(11));
         fake.state.lock().put_gate = None;
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), Box::pin(async { task.await })).await???;
+        tokio::time::timeout(Duration::from_secs(5), task).await???;
         let chunks = manifest_chunks(&fake, &store, digest)?;
         for chunk in chunks {
             let modified = fake
@@ -4091,7 +4101,7 @@ mod tests {
         fake.state.lock().chunk_head_gate = None;
         release.add_permits(3);
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), Box::pin(async { task.await }))
+            tokio::time::timeout(Duration::from_secs(5), task)
                 .await???
                 .is_empty()
         );
