@@ -2614,7 +2614,7 @@ mod tests {
                 }),
                 &mut out,
             );
-            let (operation, _, next_attempt, _) = extract_assign(&out).expect("reused slot");
+            let (_, operation, next_attempt, _) = extract_assign(&out).expect("reused slot");
             attempt_id = next_attempt;
             let priority = sched.operations().get(operation).expect("op").priority;
             if priority == 10 {
@@ -2694,7 +2694,7 @@ mod tests {
                 }),
                 &mut out,
             );
-            let (operation, _, next_attempt, _) = extract_assign(&out).expect("reused slot");
+            let (_, operation, next_attempt, _) = extract_assign(&out).expect("reused slot");
             attempt_id = next_attempt;
             let priority = sched.operations().get(operation).expect("op").priority;
             if priority == 10 {

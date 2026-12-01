@@ -1309,11 +1309,11 @@ mod tests {
             &mut out,
         );
         assert!(out.is_empty());
-        let (head, held) = queue
+        let (head, reserved_worker) = queue
             .headroom(0)
             .expect("scan 2 yields into Interactive and installs its drain hold");
         assert_eq!(head.key, interactive);
-        assert_eq!(held, worker);
+        assert_eq!(reserved_worker, worker);
         let late_gate = admit_op(
             &mut operations,
             &mut queue,
