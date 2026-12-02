@@ -1082,10 +1082,8 @@ fn replay_upload(
         // The previously yielded prefix slice has now been consumed.
         state.work_permit = None;
         if state.buffer.bytes.is_empty() {
-            // split_to can retain the original allocation even when empty. Drop
-            // that allocation before returning every tail permit on this poll.
-            state.buffer.bytes = BytesMut::new();
-            state.buffer.permit = None;
+            // Returning `Ok(None)` drops `state` on this poll, freeing
+            // `buffer.bytes` before `buffer.permit` in field order.
             return Ok(None);
         }
         let take = state.buffer.bytes.len().min(gang_cas::STREAM_CHUNK_BYTES);
