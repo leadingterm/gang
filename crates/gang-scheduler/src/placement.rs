@@ -45,7 +45,7 @@ pub struct PlacedAssignment {
 #[must_use]
 pub fn is_eligible(worker: &Worker, op: &Operation) -> bool {
     if worker.drain.blocks_assignment()
-        || !worker.is_current_build()
+        || !worker.is_compatible()
         || worker.has_disk_hold()
         || worker.is_single_use_exhausted()
         || (worker.cpu_pressure_hold && worker.inflight_attempts > 0)
@@ -162,7 +162,7 @@ fn select_fleet_worker(
 
 fn fits_total(worker: &Worker, op: &Operation) -> bool {
     if worker.drain.blocks_assignment()
-        || !worker.is_current_build()
+        || !worker.is_compatible()
         || worker.has_disk_hold()
         || worker.is_single_use_exhausted()
         || (worker.is_single_use() && worker.inflight_attempts > 0)
@@ -506,6 +506,7 @@ mod tests {
             "0.3.9",
             false,
             WorkerRegistration {
+                protocol: gang_spi::WorkerProtocol::NativeV1,
                 instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
                 fleet: FleetName::try_new(fleet).expect("fleet"),
                 gang_version: "0.3.9".to_owned(),
@@ -2210,9 +2211,10 @@ mod tests {
         let mut queue = OperationQueue::new(cat.len()).expect("queue");
 
         let mut reg = WorkerRegistration {
+            protocol: gang_spi::WorkerProtocol::LegacyNativeLink,
             instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
             fleet: FleetName::try_new("preferred").expect("fleet"),
-            gang_version: "0.3.8".to_owned(), // stale build
+            gang_version: "0.3.9".to_owned(),
             properties: BTreeMap::new(),
             capacity: ActionResources {
                 cpu_millicores: 8_000,
@@ -2228,9 +2230,15 @@ mod tests {
         let stale = workers
             .register(now(1), "0.3.9", false, reg.clone())
             .expect("stale");
-        reg.gang_version = "0.3.9".to_owned();
+        reg.protocol = gang_spi::WorkerProtocol::NativeV1;
+        reg.gang_version = "0.3.8".to_owned();
         reg.uuid_bytes = [2; 16];
-        let good = workers.register(now(1), "0.3.9", false, reg).expect("good");
+        let good = workers
+            .register(now(1), "0.3.9", false, reg.clone())
+            .expect("good");
+        assert!(workers.get(stale).expect("legacy").is_current_build());
+        assert!(!workers.get(stale).expect("legacy").is_compatible());
+        assert!(!workers.get(good).expect("old native").is_current_build());
 
         let op1 = admit_op(&mut ops, &mut queue, "operations/1", &[0], 100, 1_000, 1);
         let op2 = admit_op(&mut ops, &mut queue, "operations/2", &[0], 100, 1_000, 1);
@@ -2250,5 +2258,20 @@ mod tests {
         let p2 = place_operation(op2, &mut ops, &mut queue, &mut workers).expect("p2");
         assert_eq!(p2.worker, good);
         assert_ne!(stale, good);
+
+        reg.instance = Arc::new(InstanceId::try_new("i-2").expect("instance"));
+        reg.gang_version = "0.3.9".to_owned();
+        reg.uuid_bytes = [3; 16];
+        let current = workers
+            .register(now(2), "0.3.9", false, reg)
+            .expect("current");
+        let op3 = admit_op(&mut ops, &mut queue, "operations/3", &[0], 100, 1_000, 1);
+        assert!(workers.get(current).expect("current").is_current_build());
+        assert_eq!(
+            place_operation(op3, &mut ops, &mut queue, &mut workers)
+                .expect("p3")
+                .worker,
+            current
+        );
     }
 }

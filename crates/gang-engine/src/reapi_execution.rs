@@ -1062,6 +1062,7 @@ mod tests {
 
     fn worker_reg(instance: &str, seed: u8) -> WorkerRegistration {
         WorkerRegistration {
+            protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
             fleet: FleetName::try_new("small").expect("fleet"),
             gang_version: "0.3.9".to_owned(),

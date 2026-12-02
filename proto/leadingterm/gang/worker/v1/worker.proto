@@ -41,7 +41,7 @@ message Register {
   string instance = 1;
   // Fleet name the worker belongs to.
   string fleet = 2;
-  // Gang build version string used to match the controller's current build.
+  // Gang build version string for diagnostics, not protocol compatibility.
   string gang_version = 3;
   // Worker properties derived from `FleetProperties::worker_properties()`.
   map<string, string> properties = 4;

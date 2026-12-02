@@ -241,7 +241,7 @@ fn parse_registration(request: ConnectWorkerRequest) -> Result<WorkerRegistratio
         .map_err(|e| Status::invalid_argument(format!("invalid instance: {e}")))?;
     let version = properties
         .get(property::GANG_VERSION)
-        .filter(|v| !v.is_empty() && v.as_str() != env!("CARGO_PKG_VERSION"))
+        .filter(|v| !v.is_empty())
         .cloned()
         .unwrap_or_else(|| "legacy-nativelink".to_owned());
     let number = |key: &str| {
@@ -264,6 +264,7 @@ fn parse_registration(request: ConnectWorkerRequest) -> Result<WorkerRegistratio
     getrandom::fill(&mut uuid_bytes)
         .map_err(|e| Status::internal(format!("failed to read OS entropy: {e}")))?;
     Ok(WorkerRegistration {
+        protocol: gang_spi::WorkerProtocol::LegacyNativeLink,
         instance: Arc::new(instance),
         fleet,
         gang_version: version,
@@ -372,10 +373,16 @@ mod tests {
         let (tx, rx) = mpsc::channel(8);
         tx.send(UpdateForScheduler {
             update: Some(scheduler_update::Update::Connect(ConnectWorkerRequest {
-                properties: vec![Property {
-                    name: property::FLEET.to_owned(),
-                    value: "alpha".to_owned(),
-                }],
+                properties: vec![
+                    Property {
+                        name: property::FLEET.to_owned(),
+                        value: "alpha".to_owned(),
+                    },
+                    Property {
+                        name: property::GANG_VERSION.to_owned(),
+                        value: env!("CARGO_PKG_VERSION").to_owned(),
+                    },
+                ],
                 worker_id_prefix: "i-123-".to_owned(),
                 max_inflight_tasks: 1,
             })),
@@ -478,7 +485,8 @@ mod tests {
             controller.snapshot(&mut snapshot).await.expect("snapshot");
             assert_eq!(snapshot.fleet_capacity, before.fleet_capacity);
             assert_eq!(snapshot.workers.len(), 1);
-            assert!(!snapshot.workers[0].current_build);
+            assert!(snapshot.workers[0].current_build);
+            assert!(!snapshot.workers[0].protocol.is_compatible());
             assert!(snapshot.workers[0].draining);
             assert_eq!(snapshot.workers[0].running_actions, 0);
             assert!(snapshot.cordons.iter().any(|cordon| cordon.replacing));

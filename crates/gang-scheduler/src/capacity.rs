@@ -179,7 +179,7 @@ impl CapacityCatalog {
         let mut observed = [None::<Resources>; MAX_FLEETS];
         let millicores_per_physical_vcpu = property::MILLICORES_PER_CORE;
         for (_, worker) in workers.workers_sorted() {
-            if !worker.is_current_build() || worker.fleet >= self.estimates.len() {
+            if !worker.is_compatible() || worker.fleet >= self.estimates.len() {
                 continue;
             }
             let capacity = worker.ledger.capacity();
@@ -427,6 +427,7 @@ mod tests {
             "0.3.9",
             false,
             WorkerRegistration {
+                protocol: gang_spi::WorkerProtocol::NativeV1,
                 instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
                 fleet: FleetName::try_new(fleet).expect("fleet"),
                 gang_version: "0.3.9".to_owned(),
@@ -525,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_generation_does_not_change_fleet_capacity() {
+    fn incompatible_generation_does_not_change_fleet_capacity() {
         let mut cap = CapacityCatalog::new(two_fleets());
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
         register_worker(&mut workers, "alpha", "i-1", 1, Bytes::gib(40));
@@ -538,6 +539,7 @@ mod tests {
                 "0.3.9",
                 false,
                 WorkerRegistration {
+                    protocol: gang_spi::WorkerProtocol::LegacyNativeLink,
                     instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
                     fleet: FleetName::try_new("alpha").expect("fleet"),
                     gang_version: "legacy".to_owned(),
@@ -558,7 +560,7 @@ mod tests {
                     uuid_bytes: [2; 16],
                 },
             )
-            .expect("stale registration");
+            .expect("incompatible registration");
         cap.refresh_local(&workers);
         let mut after = Vec::new();
         cap.fleet_capacity(&mut after);
@@ -667,6 +669,7 @@ mod tests {
                 "0.3.9",
                 false,
                 WorkerRegistration {
+                    protocol: gang_spi::WorkerProtocol::NativeV1,
                     instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
                     fleet: FleetName::try_new("alpha").expect("fleet"),
                     gang_version: "0.3.9".to_owned(),
@@ -703,6 +706,7 @@ mod tests {
                 "0.3.9",
                 false,
                 WorkerRegistration {
+                    protocol: gang_spi::WorkerProtocol::NativeV1,
                     instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
                     fleet: FleetName::try_new("alpha").expect("fleet"),
                     gang_version: "0.3.9".to_owned(),

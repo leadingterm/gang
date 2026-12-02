@@ -306,6 +306,7 @@ impl Harness {
             paused: false,
             draining,
             current_build: true,
+            protocol: gang_spi::WorkerProtocol::NativeV1,
             last_seen,
         });
         Ok(())
@@ -396,7 +397,9 @@ impl Harness {
             .iter()
             .any(|cordon| cordon.fleet == fleet && *cordon.instance == id && cordon.replacing)
             || self.snapshot.workers.iter().any(|worker| {
-                worker.fleet == fleet_name && id.hosts(&worker.id) && !worker.current_build
+                worker.fleet == fleet_name
+                    && id.hosts(&worker.id)
+                    && !worker.protocol.is_compatible()
             });
         if replacing && !draining {
             return Ok(());

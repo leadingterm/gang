@@ -948,6 +948,7 @@ mod tests {
             cache: None,
             draining: false,
             current_build: true,
+            protocol: gang_spi::WorkerProtocol::NativeV1,
             paused: false,
             last_seen: Timestamp::from_unix_millis(1_000_000),
         }

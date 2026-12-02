@@ -383,6 +383,11 @@ mod harness {
             );
 
             WorkerRegistration {
+                protocol: if stale {
+                    gang_spi::WorkerProtocol::LegacyNativeLink
+                } else {
+                    gang_spi::WorkerProtocol::NativeV1
+                },
                 instance,
                 fleet: self.fleet_name(fleet_idx),
                 gang_version: if stale {
@@ -685,7 +690,7 @@ mod harness {
                 70..=73 => self.action_worker_lost(),
                 74..=77 => self.action_watch_unwatch_cancel(),
                 78..=82 => self.action_cordon_or_retain(),
-                83..=85 => self.action_going_away_or_stale_sweep(),
+                83..=85 => self.action_going_away(),
                 86..=87 => self.action_peer_memory(),
                 _ => self.action_timer_sweep(),
             }
@@ -968,30 +973,22 @@ mod harness {
             self.check_invariants("cordon_or_retain");
         }
 
-        fn action_going_away_or_stale_sweep(&mut self) {
+        fn action_going_away(&mut self) {
             self.capture_pre_workers();
             let now = self.now();
             self.effects.clear();
-            if self.rng.chance(1, 2) {
-                let workers: Vec<WorkerKey> = self
-                    .scheduler
-                    .workers()
-                    .workers_sorted()
-                    .map(|(k, _)| k)
-                    .collect();
-                if let Some(&worker) = workers.get(self.rng.range(workers.len().max(1))) {
-                    self.scheduler.on_worker(
-                        now,
-                        worker,
-                        WorkerEvent::GoingAway,
-                        &mut self.effects,
-                    );
-                }
-            } else {
-                let _ = self.scheduler.stale_build_drains(&mut self.effects);
+            let workers: Vec<WorkerKey> = self
+                .scheduler
+                .workers()
+                .workers_sorted()
+                .map(|(k, _)| k)
+                .collect();
+            if let Some(&worker) = workers.get(self.rng.range(workers.len().max(1))) {
+                self.scheduler
+                    .on_worker(now, worker, WorkerEvent::GoingAway, &mut self.effects);
             }
-            self.verify_effects("going_away_or_stale", false);
-            self.check_invariants("going_away_or_stale");
+            self.verify_effects("going_away", false);
+            self.check_invariants("going_away");
         }
 
         fn action_peer_memory(&mut self) {
@@ -1177,7 +1174,7 @@ mod harness {
                 .expect("assigned worker connected");
             assert!(
                 !w.drain.blocks_assignment()
-                    && w.is_current_build()
+                    && w.is_compatible()
                     && !w.has_disk_hold()
                     && op.candidates.contains(w.fleet),
                 "seed={} step={} ({context}): assigned to ineligible worker {worker:?}",
@@ -1425,6 +1422,7 @@ mod harness {
                 assert_eq!(ws.reserved, Some(w.ledger.reserved()));
                 assert_eq!(ws.draining, w.drain.is_draining());
                 assert_eq!(ws.current_build, w.is_current_build());
+                assert_eq!(ws.protocol.is_compatible(), w.is_compatible());
             }
             assert_eq!(self.snap.queued.len(), self.scheduler.queue().len());
             for pair in self.snap.queued.windows(2) {

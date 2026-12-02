@@ -1005,6 +1005,7 @@ mod tests {
             cache: None,
             draining,
             current_build: true,
+            protocol: gang_spi::WorkerProtocol::NativeV1,
             paused: false,
             last_seen: Timestamp::default(),
         }

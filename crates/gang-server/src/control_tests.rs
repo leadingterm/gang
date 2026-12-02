@@ -538,6 +538,7 @@ fn idle_worker(instance: &InstanceId, last_seen: Timestamp) -> TestResult<Worker
         reserved: None,
         cache: None,
         current_build: true,
+        protocol: gang_spi::WorkerProtocol::NativeV1,
         draining: false,
         last_seen,
         paused: false,

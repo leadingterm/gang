@@ -173,8 +173,9 @@ pub struct ScalingConfig {
     pub scale_in_waterline_percent: WaterlinePercent,
     /// Continuous N−1 feasibility before cordoning. Default: `5m`; at least `load_half_life`.
     pub scale_in_dwell: NonZeroDuration,
-    /// Concurrent physical-instance cordon budget per fleet. Default: 1.
-    /// Zero disables rate-based cordons, not idle-timeout drains.
+    /// Concurrent physical-instance cordon budget per fleet for rate-based scale-in and
+    /// planned worker rollouts. Default: 1. Zero disables both, not idle-timeout drains
+    /// or protocol admission checks.
     pub max_cordons: u16,
 }
 

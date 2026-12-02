@@ -55,6 +55,7 @@ pub fn fill_snapshot(
             fleet: worker.fleet_name.clone(),
             environment: worker.environment.clone(),
             current_build: worker.is_current_build(),
+            protocol: worker.protocol,
             running_actions: worker.inflight_attempts,
             max_inflight_actions: worker.max_inflight,
             capacity: Some(worker.ledger.capacity()),
@@ -229,6 +230,7 @@ mod tests {
                 "0.3.9",
                 false,
                 WorkerRegistration {
+                    protocol: gang_spi::WorkerProtocol::NativeV1,
                     instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
                     fleet: FleetName::try_new(fleet).expect("fleet"),
                     gang_version: "0.3.9".to_owned(),

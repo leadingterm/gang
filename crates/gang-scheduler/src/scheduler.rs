@@ -54,7 +54,7 @@ pub struct SchedulerPolicy {
     pub actions: ActionsConfig,
     /// Rate estimation and scaling policy.
     pub scaling: ScalingConfig,
-    /// Expected controller Gang package version for stale-build replacement detection.
+    /// Controller Gang package version used to report exact build freshness.
     pub expected_gang_version: String,
     /// Timeout before an unacknowledged `Assign` triggers worker-loss retry.
     pub dispatch_ack_timeout: Duration,
@@ -569,7 +569,7 @@ impl Scheduler {
         }
     }
 
-    /// Registers a newly connected worker generation, synchronizes physical cordons/stale-build
+    /// Registers a newly connected worker generation, synchronizes physical cordons/protocol
     /// drains, refreshes local capacity facts, and performs a worker-driven dispatch scan.
     ///
     /// # Errors
@@ -769,7 +769,7 @@ impl Scheduler {
     /// connected worker generations.
     ///
     /// Clearing drain intent (`draining == false`) is ignored once leadership handoff has started
-    /// (`!handoff.allows_uncordon()`), and never clears a stale-build replacement cordon.
+    /// (`!handoff.allows_uncordon()`), and never clears an incompatible protocol replacement cordon.
     ///
     /// # Errors
     ///
@@ -805,13 +805,6 @@ impl Scheduler {
     pub fn retain_drains(&mut self, now: Tick, grace: Duration, census: &Census) {
         self.cordons
             .retain_drains(now, grace, census, &mut self.workers);
-    }
-
-    /// Scans connected workers for stale builds and permanently cordons their physical instances.
-    pub fn stale_build_drains(&mut self, out: &mut Effects) -> Vec<WorkerKey> {
-        let affected = self.cordons.stale_build_drains(&mut self.workers);
-        self.emit_draining_updates(&affected, out);
-        affected
     }
 
     /// Permanently drains a physical instance for replacement.
@@ -1487,6 +1480,7 @@ mod tests {
         disk_gib: u64,
     ) -> WorkerRegistration {
         WorkerRegistration {
+            protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
             fleet: FleetName::try_new(fleet).expect("fleet"),
             gang_version: "0.3.9".to_owned(),

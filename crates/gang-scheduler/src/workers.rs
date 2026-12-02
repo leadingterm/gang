@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use gang_spi::WorkerCacheStats;
+use gang_spi::WorkerProtocol;
 use gang_types::ActionEnvironment;
 use gang_types::ActionResources;
 use gang_types::AttemptId;
@@ -157,6 +158,8 @@ pub fn mint_random_worker_id(instance: &InstanceId) -> Result<WorkerId, WorkerId
 /// Registration payload for a newly connected worker generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerRegistration {
+    /// Protocol selected by the connection route.
+    pub protocol: WorkerProtocol,
     /// Physical instance hosting this worker process.
     pub instance: Arc<InstanceId>,
     /// Fleet name the worker belongs to.
@@ -273,6 +276,7 @@ pub struct Worker {
     /// Last accepted CPU sample sequence.
     pub last_load_sample_seq: u64,
     cpu_tuning: gang_config::CpuTuning,
+    pub(crate) protocol: WorkerProtocol,
     flags: WorkerFlags,
 }
 
@@ -353,6 +357,12 @@ impl Worker {
         self.flags.get(WorkerFlags::CURRENT_BUILD)
     }
 
+    /// Returns whether this worker's protocol supports dispatch.
+    #[must_use]
+    pub const fn is_compatible(&self) -> bool {
+        self.protocol.is_compatible()
+    }
+
     /// Returns `true` when this worker is configured for single-use execution.
     #[must_use]
     pub const fn is_single_use(&self) -> bool {
@@ -383,12 +393,12 @@ impl Worker {
         }
     }
 
-    /// Returns `true` when the worker's flags, build match, disk hold, and slot limit allow
+    /// Returns `true` when the worker's flags, protocol, disk hold, and slot limit allow
     /// scheduling new work onto it (before checking an operation's fleet/resource fit).
     #[must_use]
     pub const fn is_available_for_dispatch(&self) -> bool {
         !self.drain.blocks_assignment()
-            && self.is_current_build()
+            && self.is_compatible()
             && !self.has_disk_hold()
             && (!self.cpu_pressure_hold || self.inflight_attempts == 0)
             && self.has_inflight_slot()
@@ -402,7 +412,7 @@ pub struct InstanceState {
     pub generations: Vec<WorkerKey>,
     /// Persistent operator/reconciler drain intent for this physical instance.
     pub draining: bool,
-    /// Persistent cordon state (e.g. stale-build replacement) for this physical instance.
+    /// Persistent cordon state (e.g. incompatible protocol replacement) for this physical instance.
     pub cordoned: bool,
     /// Latest authoritative ledger CPU capacity fact (in millicores) reported by this instance.
     pub cpu_capacity_millicores: Option<u64>,
@@ -564,7 +574,7 @@ impl WorkerRegistry {
         let instance_entry = self.instances.entry(instance_key).or_default();
         let instance_generation_seq = instance_entry.next_generation_seq;
         instance_entry.next_generation_seq = instance_entry.next_generation_seq.saturating_add(1);
-        if registration.gang_version == expected_gang_version {
+        if registration.protocol.is_compatible() {
             instance_entry.cpu_capacity_millicores = Some(registration.capacity.cpu_millicores);
             instance_entry.memory_capacity = Some(registration.capacity.memory);
             instance_entry.disk_capacity = Some(registration.capacity.disk);
@@ -609,6 +619,7 @@ impl WorkerRegistry {
             pending_cpu: std::collections::VecDeque::new(),
             last_load_sample_seq: 0,
             cpu_tuning: self.cpu_tuning,
+            protocol: registration.protocol,
             flags,
         };
 
@@ -659,7 +670,7 @@ impl WorkerRegistry {
         cache: Option<WorkerCacheStats>,
         memory_capacity: Option<Bytes>,
     ) -> Option<bool> {
-        let (fleet, instance, gen_seq, had_hold, current_build) = {
+        let (fleet, instance, gen_seq, had_hold, compatible) = {
             let worker = self.get_mut(key)?;
             worker.last_seen = now;
             let had_hold = worker.has_disk_hold();
@@ -672,11 +683,11 @@ impl WorkerRegistry {
                 Arc::clone(&worker.instance),
                 worker.instance_generation_seq,
                 had_hold,
-                worker.is_current_build(),
+                worker.is_compatible(),
             )
         };
 
-        if let Some(memory) = memory_capacity.filter(|_| current_build) {
+        if let Some(memory) = memory_capacity.filter(|_| compatible) {
             let instance_key = (fleet, instance);
             let generations_to_update = if let Some(state) = self.instances.get_mut(&instance_key) {
                 if gen_seq >= state.capacity_fact_seq {
@@ -959,6 +970,7 @@ mod tests {
 
     fn registration(instance: &str, seed: u8, mem_gib: u64) -> WorkerRegistration {
         WorkerRegistration {
+            protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
             fleet: FleetName::try_new("build-x86").expect("fleet"),
             gang_version: "0.3.9".to_owned(),

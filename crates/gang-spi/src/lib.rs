@@ -121,7 +121,8 @@ pub use scheduler_port::{
     EngineStore, ExecutingDemand, FleetResourceCapacity, GateDecision, InstanceCordon,
     LeaderUnavailable, LearnedHistory, Listening, ListingLimits, QueuedActionView, QueuedDemand,
     RequestGate, RequestScope, RunningActionView, SchedulerPort, SchedulerSnapshot, StoreAccess,
-    StoreKind, WorkerCacheStats, WorkerSpec, WorkerState, WorkerStores, WorkerTls, full_body,
+    StoreKind, WorkerCacheStats, WorkerProtocol, WorkerSpec, WorkerState, WorkerStores, WorkerTls,
+    full_body,
 };
 pub use schema::SchemaMismatch;
 pub use scratch_port::{MountedScratchVolume, ScratchVolumePort};

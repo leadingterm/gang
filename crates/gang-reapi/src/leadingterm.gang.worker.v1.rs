@@ -43,7 +43,7 @@ pub struct Register {
     /// Fleet name the worker belongs to.
     #[prost(string, tag = "2")]
     pub fleet: ::prost::alloc::string::String,
-    /// Gang build version string used to match the controller's current build.
+    /// Gang build version string for diagnostics, not protocol compatibility.
     #[prost(string, tag = "3")]
     pub gang_version: ::prost::alloc::string::String,
     /// Worker properties derived from `FleetProperties::worker_properties()`.
