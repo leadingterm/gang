@@ -5908,15 +5908,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_expiration_handles_s3_formats_and_malformed_headers() {
+    fn parse_expiration_handles_s3_formats_and_malformed_headers() -> TestResult {
         let expected = DateTime::from_str(
             "Sun, 06 Dec 2026 00:00:00 GMT",
             aws_smithy_types::date_time::Format::HttpDate,
-        )
-        .expect("valid test date");
-        let expected = Timestamp::from_unix_millis(
-            u64::try_from(expected.to_millis().expect("valid millis")).expect("post-epoch"),
-        );
+        )?;
+        let expected = Timestamp::from_unix_millis(u64::try_from(expected.to_millis()?)?);
         assert_eq!(
             parse_expiration(Some(
                 r#"expiry-date="Sun, 06 Dec 2026 00:00:00 GMT", rule-id="expire-cache-objects""#
@@ -5945,6 +5942,7 @@ mod tests {
             parse_expiration(Some(r#"expiry-date="Sun, 06 Dec 2026 00:00:00 GMT"#)),
             None
         );
+        Ok(())
     }
 
     #[tokio::test]
