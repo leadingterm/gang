@@ -231,8 +231,10 @@ pub async fn upload_session_contract<S: UploadSessionStore>(store: &S) -> crate:
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use futures::StreamExt as _;
     use gang_clock::TestClock;
+
+    use super::*;
 
     #[tokio::test]
     async fn memory_upload_reads_bounded_frames_from_large_staged_chunks() -> crate::TestResult {
@@ -246,7 +248,6 @@ mod tests {
                 let mut loaded = store.load(key, bound).await?.ok_or("prefix missing")?;
                 let mut actual = Vec::new();
                 let mut count = 0;
-                use futures::StreamExt as _;
                 while let Some(chunk) = loaded.chunks.next().await {
                     let chunk = chunk?;
                     assert!(chunk.len() <= limit, "read exceeds requested bound");

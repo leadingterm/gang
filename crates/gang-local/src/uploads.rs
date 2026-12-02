@@ -421,8 +421,10 @@ impl UploadSessionStore for FilesystemUploadSessionStore {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use futures::StreamExt as _;
     use gang_clock::TestClock;
+
+    use super::*;
 
     fn interrupt_append(
         store: &FilesystemUploadSessionStore,
@@ -459,7 +461,6 @@ mod tests {
             let bound = NonZeroUsize::new(32).ok_or("nonzero bound")?;
             let mut prefix = store.load(session, bound).await?.ok_or("prefix missing")?;
             let mut actual = Vec::new();
-            use futures::StreamExt as _;
             while let Some(bytes) = prefix.chunks.next().await {
                 let bytes = bytes?;
                 assert!(
