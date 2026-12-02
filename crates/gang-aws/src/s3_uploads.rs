@@ -321,13 +321,10 @@ impl S3UploadSessionStore {
             ),
             move |(store, key, mut offset, mut active)| async move {
                 loop {
-                    if let Some(mut body) = active.take() {
-                        if let Some(bytes) = body.try_next().await? {
-                            return Ok::<_, PortError>(Some((
-                                bytes,
-                                (store, key, offset, Some(body)),
-                            )));
-                        }
+                    if let Some(mut body) = active.take()
+                        && let Some(bytes) = body.try_next().await?
+                    {
+                        return Ok::<_, PortError>(Some((bytes, (store, key, offset, Some(body)))));
                     }
                     if offset == size {
                         return Ok(None);
