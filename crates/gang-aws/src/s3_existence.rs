@@ -133,13 +133,23 @@ impl S3ExistenceCache {
 
     /// Removes `digest` immediately (for example on `NotFound`, expiry, or corruption).
     pub(crate) fn invalidate(&self, digest: &Digest) {
+        self.invalidate_many(std::slice::from_ref(digest));
+    }
+
+    pub(crate) fn invalidate_many(&self, digests: &[Digest]) {
+        if digests.is_empty() {
+            return;
+        }
         let mut state = self.state.lock();
         state.generation = state.generation.saturating_add(1);
-        if state.entries.pop(digest).is_some() {
-            state.revision = state.revision.wrapping_add(1);
-        }
-        if let Some(cache) = state.small.upgrade() {
-            cache.invalidate(digest);
+        let small = state.small.upgrade();
+        for digest in digests {
+            if state.entries.pop(digest).is_some() {
+                state.revision = state.revision.wrapping_add(1);
+            }
+            if let Some(cache) = &small {
+                cache.invalidate(digest);
+            }
         }
     }
 
@@ -542,5 +552,37 @@ mod tests {
 
         cache.invalidate(&d1);
         assert!(!cache.contains_fresh(&d1, now));
+    }
+
+    #[test]
+    fn invalidate_many_fences_once_and_removes_both_caches() {
+        let cache = S3ExistenceCache::with_bounds(
+            NonZeroUsize::MIN.saturating_add(2),
+            Duration::from_hours(1),
+            None,
+        );
+        let small = cache.small_cache(1024, 1024);
+        let now = Timestamp::from_unix_millis(1_000_000);
+        let first = Digest::from_bytes(b"first");
+        let second = Digest::from_bytes(b"second");
+        let retained = Digest::from_bytes(b"retained");
+        for (digest, bytes) in [
+            (first, &b"first"[..]),
+            (second, &b"second"[..]),
+            (retained, &b"retained"[..]),
+        ] {
+            cache.record_write(digest, now, now, cache.generation(), Some(bytes));
+        }
+        let generation = cache.generation();
+        cache.invalidate_many(&[]);
+        assert_eq!(cache.generation(), generation);
+        cache.invalidate_many(&[first, second]);
+        assert_eq!(cache.generation(), generation + 1);
+        for digest in [first, second] {
+            assert!(!cache.contains_fresh(&digest, now));
+            assert!(small.get(&digest, now).is_none());
+        }
+        assert!(cache.contains_fresh(&retained, now));
+        assert!(small.get(&retained, now).is_some());
     }
 }

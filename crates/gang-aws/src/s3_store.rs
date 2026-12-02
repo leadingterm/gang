@@ -1132,9 +1132,7 @@ async fn upload_one_part(
 
 impl ContentStore for S3ContentStore {
     fn invalidate_existence(&self, digests: &[Digest]) {
-        for digest in digests {
-            self.invalidate_blob(digest);
-        }
+        self.backend.existence.invalidate_many(digests);
     }
 
     async fn find_missing(
