@@ -12,6 +12,7 @@ use bytes::Bytes;
 use futures::{poll, stream};
 use rustix::fs::Mode;
 use rustix::process::Gid;
+use tokio::sync::{Mutex, oneshot};
 use vfs_mount::ContentLease as _;
 use vfs_store::{
     Capacity, DirectoryCache, FileLease, FilePolicy, IndexKey, ObjectKey, ObjectPath, ObjectSource,
@@ -43,14 +44,30 @@ impl ObjectKey for Key {
     }
 
     fn verifier(&self) -> Verifier {
-        Verifier(Some(self.bytes))
+        let gate = if *self == WARM {
+            WARM_VERIFICATION.blocking_lock().take()
+        } else {
+            None
+        };
+        Verifier(Some(self.bytes), gate)
     }
 }
 
-struct Verifier(Option<&'static [u8]>);
+struct VerificationGate {
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+static WARM_VERIFICATION: Mutex<Option<VerificationGate>> = Mutex::const_new(None);
+
+struct Verifier(Option<&'static [u8]>, Option<VerificationGate>);
 
 impl ObjectVerifier for Verifier {
     fn update(&mut self, bytes: &[u8]) {
+        if let Some(gate) = self.1.take() {
+            let _ = gate.started.send(());
+            let _ = gate.resume.blocking_recv();
+        }
         self.0 = self.0.and_then(|remaining| remaining.strip_prefix(bytes));
     }
 
@@ -72,7 +89,7 @@ impl PartitionLayout for Layout {
         if shard != "shard" {
             return None;
         }
-        [FIRST, SECOND, CACHED, INPUT, LAZY]
+        [FIRST, SECOND, CACHED, INPUT, LAZY, WARM]
             .into_iter()
             .find(|key| key.name == file)
     }
@@ -170,6 +187,10 @@ const LAZY: Key = Key {
     name: "lazy",
     bytes: &[b'l'; 90],
 };
+const WARM: Key = Key {
+    name: "warm-large",
+    bytes: &[b'w'; 2 * 64 * 1024],
+};
 
 struct VolumeQuota {
     cached: PathBuf,
@@ -237,6 +258,47 @@ async fn reclaims_unpinned_storage_before_refusing_resident_or_transient_load() 
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn failed_physical_reclaim_preserves_other_warm_objects() {
+    tokio::time::timeout(DEADLINE, async {
+        for resident_only in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let alias = root.path().join("still-linked-from-graveyard");
+            let quota = VolumeQuota {
+                cached: alias.clone(),
+                charges: TestQuota::new(100),
+            };
+            let store = TestStore::open(File::open(root.path()).unwrap(), Layout, 120, quota)
+                .unwrap();
+            for key in [CACHED, FIRST, SECOND] {
+                assert!(store.write_resident(key, upload(key), None).await.unwrap());
+            }
+            std::fs::hard_link(root.path().join("shard").join(CACHED.name), &alias).unwrap();
+            let source = Source(Arc::new(ScriptedSource::new([(INPUT, good(INPUT))])));
+            let scope = WorkScope::default();
+            if resident_only {
+                assert!(store.acquire_resident(INPUT, source.clone(), &scope).await.unwrap().is_none());
+            } else {
+                assert!(matches!(store.acquire(INPUT, source.clone(), &scope).await, Err(error) if matches!(&*error, StoreError::Capacity(_))));
+            }
+            assert_eq!(source.0.gets(&INPUT), 0);
+            assert!(alias.is_file());
+            assert!(!root.path().join("shard").join(CACHED.name).exists());
+            assert!(store.pin_verified(FIRST).is_some());
+            assert!(store.pin_verified(SECOND).is_some());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn upload(key: Key) -> ObjectStream<io::Error> {
+    ObjectStream::new(
+        key.byte_len(),
+        stream::iter([Ok(Bytes::from_static(key.bytes))]),
+    )
 }
 
 fn response(bytes: &'static [u8], size: u64) -> Reply {
@@ -427,6 +489,60 @@ async fn missing_corrupt_short_and_quota_exhausted_fail_without_a_file() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn warm_verification_does_not_stall_unrelated_publication() {
+    tokio::time::timeout(DEADLINE, async {
+        let budget = WARM.byte_len() + 100;
+        let root = tempfile::tempdir().unwrap();
+        let source = Source(Arc::new(ScriptedSource::new([(SECOND, good(SECOND))])));
+        let quota = TestQuota::new(budget);
+        let store = Store::open(
+            File::open(root.path()).unwrap(),
+            Layout,
+            budget,
+            quota.clone(),
+        )
+        .unwrap();
+        assert!(
+            store
+                .write_resident(WARM, upload(WARM), None)
+                .await
+                .unwrap()
+        );
+        drop(store);
+
+        let warm = Store::open(File::open(root.path()).unwrap(), Layout, budget, quota).unwrap();
+        let (started, verifying) = oneshot::channel();
+        let (resume, released) = oneshot::channel();
+        *WARM_VERIFICATION.lock().await = Some(VerificationGate {
+            started,
+            resume: released,
+        });
+        let scope = WorkScope::default();
+        let mut waiting = Box::pin(warm.acquire(WARM, source.clone(), &scope));
+        tokio::select! {
+            started = verifying => started.unwrap(),
+            _ = &mut waiting => panic!("warm verification escaped its gate"),
+        }
+
+        assert!(
+            warm.write_resident(FIRST, upload(FIRST), None)
+                .await
+                .unwrap()
+        );
+        let cold = warm.acquire(SECOND, source.clone(), &scope).await.unwrap();
+        contents(&cold, SECOND.bytes).unwrap();
+        resume.send(()).unwrap();
+
+        contents(&waiting.await.unwrap(), WARM.bytes).unwrap();
+        assert_eq!(warm.warm_verified_bytes(), WARM.byte_len());
+        assert_eq!(source.0.gets(&WARM), 0);
+        assert_eq!(source.0.gets(&SECOND), 1);
+    })
+    .await
+    .expect("unrelated publication did not finish while warm verification was blocked");
 }
 
 #[tokio::test]

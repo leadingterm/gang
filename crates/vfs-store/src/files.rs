@@ -336,7 +336,6 @@ impl Staging<'_> {
             self.writer
                 .set_times(FileTimes::new().set_accessed(stamp).set_modified(stamp))?;
         }
-        self.writer.sync_all()?;
         Ok(())
     }
 

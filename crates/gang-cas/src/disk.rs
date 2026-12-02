@@ -476,14 +476,14 @@ impl ContentStore for DiskCas {
             if digest.is_empty() {
                 continue;
             }
-            if self
-                .read_mode(digest, ByteRange::FULL, false)
-                .await?
-                .is_none()
-                && self
-                    .read_mode(digest, ByteRange::FULL, true)
-                    .await?
-                    .is_none()
+            if !self
+                .inner
+                .lru
+                .contains(CacheKey::new(digest, BlobMode::Plain))
+                && !self
+                    .inner
+                    .lru
+                    .contains(CacheKey::new(digest, BlobMode::Executable))
             {
                 missing.push(digest);
             }
@@ -979,6 +979,16 @@ mod tests {
             ScratchLedger::new(dir.path().to_path_buf()),
         )
         .await?;
+        let absent = Digest::from_bytes(b"not indexed");
+        let mut missing = Vec::new();
+        cas.find_missing(&[digest, absent, Digest::EMPTY], &mut missing)
+            .await?;
+        assert_eq!(missing, [absent]);
+        assert_eq!(
+            cas.warm_verifications(),
+            0,
+            "missing scan must not hash a warm entry"
+        );
         assert!(cas.read(digest, ByteRange::FULL).await?.is_none());
         assert_eq!(cas.local_corruptions(), 1);
         assert_eq!(cas.warm_verifications(), 1);

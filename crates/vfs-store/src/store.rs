@@ -226,11 +226,12 @@ where
     }
 
     /// Gets a resident backing or reports that the caller must use its owned destination.
+    /// Physical capacity refusal also returns `None` so eager callers can try their own volume.
     /// A known transient transfer does not delay an eager caller.
     ///
     /// # Errors
     ///
-    /// Returns a typed source, capacity, verification or local filesystem failure.
+    /// Returns a typed source, verification or local filesystem failure.
     pub async fn acquire_resident<Source>(
         &self,
         key: Layout::Key,
@@ -240,10 +241,13 @@ where
     where
         Source: ObjectSource<Layout::Key, Failure = Failure>,
     {
-        Ok(self
+        match self
             .acquire_for(key, source, scope, LoadKind::Resident, true)
-            .await?
-            .filter(FileLease::is_resident))
+            .await
+        {
+            Err(error) if matches!(&*error, StoreError::Capacity(_)) => Ok(None),
+            result => result,
+        }
     }
 
     async fn acquire_for<Source>(
@@ -422,9 +426,15 @@ where
         let mut charge = if existing.is_some() {
             None
         } else {
-            self.inner
+            match self
+                .inner
                 .reserve_load(key, LoadKind::Resident, &blocking, scope)
-                .await?
+                .await
+            {
+                Ok(charge) => charge,
+                Err(StoreError::Capacity(_)) => None,
+                Err(error) => return Err(error),
+            }
         };
         let owner = Arc::clone(&self.inner);
         write(&blocking, body, scope, move |chunks, state| {
@@ -576,36 +586,29 @@ where
         blocking: &Arc<BlockingJobs>,
         scope: Option<&WorkScope>,
     ) -> Result<Option<Charge>, StoreError<Failure>> {
-        loop {
-            if kind == LoadKind::Resident && !self.can_admit(&key) {
-                return Ok(None);
-            }
-            let owner = Arc::clone(self);
-            let reservation = blocking.spawn(move || owner.quota.reserve(key.byte_len()));
-            if let Some(scope) = scope {
-                scope.track(Arc::clone(blocking));
-            }
-            let reservation = reservation.await.map_err(io::Error::other)?;
-            let error = match reservation {
+        if kind == LoadKind::Resident && !self.can_admit(&key) {
+            return Ok(None);
+        }
+        let owner = Arc::clone(self);
+        let reservation = blocking.spawn(move || {
+            let bytes = key.byte_len();
+            let error = match owner.quota.reserve(bytes) {
                 Ok(charge) => return Ok(Some(charge)),
                 Err(error) => error,
             };
-            let owner = Arc::clone(self);
-            let reclaimed = blocking.spawn(move || {
+            let reclaimed = {
                 let _publication = owner.publication.lock();
-                owner.evict_until(owner.lru.size_bytes().saturating_sub(1))
-            });
-            if let Some(scope) = scope {
-                scope.track(Arc::clone(blocking));
-            }
-            let reclaimed = reclaimed.await.map_err(io::Error::other)??;
+                owner.evict_until(owner.lru.size_bytes().saturating_sub(bytes))?
+            };
             if !reclaimed {
-                return match kind {
-                    LoadKind::Resident => Ok(None),
-                    LoadKind::Transient => Err(error.into()),
-                };
+                return Err(error.into());
             }
+            Ok(Some(owner.quota.reserve(bytes)?))
+        });
+        if let Some(scope) = scope {
+            scope.track(Arc::clone(blocking));
         }
+        reservation.await.map_err(io::Error::other)?
     }
 
     fn can_admit(&self, key: &Layout::Key) -> bool {
@@ -615,22 +618,6 @@ where
     }
 
     fn open_resident(
-        &self,
-        key: Layout::Key,
-        path: &ObjectPath,
-    ) -> Result<Option<LayoutBacking<Layout, Charge>>, StoreError<Failure>> {
-        let pin = self.lru.pin_resident(key);
-        match pin {
-            Some(pin) if pin.verified() => self.open_pinned(key, path, pin),
-            Some(pin) => {
-                let _publication = self.publication.lock();
-                self.open_pinned(key, path, pin)
-            }
-            None => Ok(None),
-        }
-    }
-
-    fn open_indexed_resident(
         &self,
         key: Layout::Key,
         path: &ObjectPath,
@@ -671,10 +658,12 @@ where
                 return Ok(None);
             }
             if !pin.mark_verified() {
-                return Err(StoreError::Interrupted);
+                return Ok(None);
             }
         }
-        pin.touch();
+        if !pin.touch() {
+            return Ok(None);
+        }
         Ok(Some(Backing {
             file: Arc::new(file),
             holding: Arc::new(BackingHolding {
@@ -701,29 +690,36 @@ where
         charge: Option<Arc<SharedCharge>>,
         commit: impl FnOnce() -> io::Result<()>,
     ) -> PublishResult<Layout, Failure, Charge> {
-        let _publication = self.publication.lock();
         let path = self.layout.object_path(&key)?;
-        if let Some(existing) = self.open_indexed_resident(key, &path)? {
-            return Ok(Some(Publication::Existing(existing)));
-        }
-        let Some(target) = self.resident_bytes.checked_sub(key.byte_len()) else {
-            return Ok(None);
-        };
-        if self.lru.pinned_bytes() > target {
-            return Ok(None);
-        }
-        self.evict_until(target)?;
-        if self.lru.size_bytes() > target {
-            return Ok(None);
-        }
-        let (outcome, pin) = self
-            .lru
-            .publish_charged(key, key.byte_len(), charge, commit)?;
-        match outcome {
-            InsertOutcome::Inserted { .. } => Ok(Some(Publication::Inserted(pin))),
-            InsertOutcome::AlreadyPresent => Ok(self
-                .open_pinned(key, &path, pin)?
-                .map(Publication::Existing)),
+        loop {
+            let publication = self.publication.lock();
+            if let Some(pin) = self.lru.pin_resident(key) {
+                drop(publication);
+                if let Some(existing) = self.open_pinned(key, &path, pin)? {
+                    return Ok(Some(Publication::Existing(existing)));
+                }
+                continue;
+            }
+            let Some(target) = self.resident_bytes.checked_sub(key.byte_len()) else {
+                return Ok(None);
+            };
+            if self.lru.pinned_bytes() > target {
+                return Ok(None);
+            }
+            self.evict_until(target)?;
+            if self.lru.size_bytes() > target {
+                return Ok(None);
+            }
+            let (outcome, pin) = self
+                .lru
+                .publish_charged(key, key.byte_len(), charge, commit)?;
+            drop(publication);
+            return match outcome {
+                InsertOutcome::Inserted { .. } => Ok(Some(Publication::Inserted(pin))),
+                InsertOutcome::AlreadyPresent => Ok(self
+                    .open_pinned(key, &path, pin)?
+                    .map(Publication::Existing)),
+            };
         }
     }
 

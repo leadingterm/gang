@@ -171,8 +171,8 @@ pub struct ScanReport {
     pub removed_corrupt_or_stale: u64,
 }
 
-/// Scans `<root>` in parallel across shard directories, removing stale temp files, malformed
-/// names, and size-mismatched files, and returns valid entries for LRU reconstruction.
+/// Scans `<root>` in parallel, normalizes existing shard permissions, and removes stale temp
+/// files, malformed names, and size-mismatched files before reconstructing the LRU.
 ///
 /// # Errors
 ///

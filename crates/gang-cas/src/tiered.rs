@@ -1405,7 +1405,7 @@ mod tests {
             crate::ScratchLedger::new(root.path().to_owned()),
         )
         .await?;
-        disk.write_with_mode(digest, BlobStream::from_bytes(data), false)
+        disk.write_with_mode(digest, BlobStream::from_bytes(data.clone()), false)
             .await?;
         let tiered = Tiered::new(disk, Arc::clone(&slow)).for_attempt(TestQuota);
         assert!(matches!(
@@ -1415,13 +1415,21 @@ mod tests {
         assert_eq!(fs::metadata(&shard)?.mode() & 0o777, 0o755);
         drop(tiered);
 
-        fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+        let legacy = TempDir::new()?;
+        let shard = legacy.path().join(crate::shard_dir_name(&digest));
+        fs::create_dir(&shard)?;
+        assert_eq!(fs::metadata(&shard)?.mode() & 0o777, 0o700);
+        let key = crate::CacheKey::new(digest, crate::BlobMode::Plain);
+        let entry = crate::blob_path(legacy.path(), key);
+        fs::write(&entry, data)?;
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o444))?;
         let disk = DiskCas::open(
-            root.path(),
+            legacy.path(),
             1024,
-            crate::ScratchLedger::new(root.path().to_owned()),
+            crate::ScratchLedger::new(legacy.path().to_owned()),
         )
         .await?;
+        assert_eq!(fs::metadata(&shard)?.mode() & 0o777, 0o755);
         let tiered = Tiered::new(disk, Arc::clone(&slow)).for_attempt(TestQuota);
         assert!(matches!(
             tiered.fetch_to_local(digest, false).await?,
