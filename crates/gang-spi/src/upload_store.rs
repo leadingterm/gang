@@ -1,7 +1,6 @@
 //! Durable canonical byte prefixes for resumable blob uploads.
 
 use std::fmt;
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use gang_types::Digest;
@@ -37,7 +36,7 @@ pub trait UploadSessionStore: fmt::Debug + Send + Sync + 'static {
     async fn load(
         &self,
         session: Digest,
-        max_chunk: NonZeroUsize,
+        max_chunk: std::num::NonZeroUsize,
     ) -> Result<Option<BlobStream>, PortError>;
 
     /// Atomically appends at exactly `offset`. An unknown session can only start at zero;

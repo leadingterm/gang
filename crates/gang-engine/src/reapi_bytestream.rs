@@ -30,7 +30,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::reapi_cas::{BlobPermit, InflightBlobBudget, map_port_error};
 
-const STAGE_CHUNK_BYTES: usize = 5 * 1024 * 1024;
+const STAGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const IDLE_STAGE_FLUSH: Duration = Duration::from_millis(500);
 const IDLE_FINAL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -318,7 +318,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
                     .checked_add(u64::try_from(length).unwrap_or(u64::MAX))
                     .ok_or_else(|| Status::out_of_range("upload offset overflow"))?;
                 progress.session_touched = true;
-                progress.buffer.release(length);
+                progress.buffer.shrink_to_capacity();
                 Ok(())
             }
             UploadAppend::Conflict => Err(Status::aborted("upload prefix changed concurrently")),
@@ -331,9 +331,10 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         mut data: Bytes,
         digest: Digest,
     ) -> Result<(), Status> {
-        let chunk_size = upload_chunk_size(&self.budget);
-        let stage_target =
-            STAGE_CHUNK_BYTES.min(usize::try_from(self.budget.capacity()).unwrap_or(usize::MAX));
+        let stage_target = STAGE_CHUNK_BYTES.min(floor_power_of_two(
+            usize::try_from(self.budget.capacity()).unwrap_or(usize::MAX),
+        ));
+        let chunk_size = upload_chunk_size(&self.budget).min(stage_target);
         loop {
             let remaining = digest.size().saturating_sub(progress.decoded_offset);
             if progress.decoder.is_none()
@@ -350,7 +351,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             };
             // A frame checksum can arrive after all plain bytes. The decoder rejects
             // any further output itself; never checkpoint the final byte to read it.
-            let mut permit = if remaining == 0 && progress.decoder.is_some() {
+            let target_cap = if remaining == 0 && progress.decoder.is_some() {
                 None
             } else {
                 Some(self.reserve_upload(progress, need, stage_target).await?)
@@ -369,13 +370,14 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             if u64::try_from(produced).unwrap_or(u64::MAX) > remaining {
                 return Err(Status::invalid_argument("upload exceeds digest size"));
             }
-            if let Some(mut held) = permit.take() {
-                held.shrink(u64::try_from(produced).unwrap_or(u64::MAX));
-                if produced > 0 {
-                    progress.buffer.add_permit(held);
+            if produced > 0 {
+                if let Some(target_cap) = target_cap {
+                    progress.buffer.grow_to(target_cap);
                 }
+                progress.buffer.bytes.extend_from_slice(&plain);
+            } else {
+                progress.buffer.shrink_to_capacity();
             }
-            progress.buffer.bytes.extend_from_slice(&plain);
             progress.decoded_offset = progress
                 .staged_offset
                 .checked_add(u64::try_from(progress.buffer.bytes.len()).unwrap_or(u64::MAX))
@@ -397,20 +399,33 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         progress: &mut UploadProgress,
         need: usize,
         stage_target: usize,
-    ) -> Result<BlobPermit, Status> {
-        let reservation = u64::try_from(need).unwrap_or(u64::MAX);
+    ) -> Result<usize, Status> {
+        let required = progress.buffer.bytes.len().saturating_add(need);
+        let current_cap = progress.buffer.bytes.capacity();
+        if required <= current_cap && progress.buffer.reserved() >= current_cap {
+            return Ok(current_cap);
+        }
         if !progress.buffer.bytes.is_empty() {
-            if progress.buffer.bytes.len().saturating_add(need) <= stage_target
-                && let Some(permit) = self.budget.try_acquire(reservation)?
-            {
-                return Ok(permit);
+            let target_cap = required.next_power_of_two();
+            if required <= stage_target && target_cap <= stage_target {
+                let extra = target_cap.saturating_sub(progress.buffer.reserved());
+                let reservation = u64::try_from(extra).unwrap_or(u64::MAX);
+                if let Some(permit) = self.budget.try_acquire(reservation)? {
+                    progress.buffer.add_permit(permit);
+                    return Ok(target_cap);
+                }
             }
             // There is still decoded output to come, so this checkpoint is strictly
             // shorter than the digest. Release every held permit before waiting.
             let length = progress.buffer.bytes.len();
             self.flush_upload(progress, length).await?;
         }
-        self.budget.acquire(reservation).await
+        let target_cap = need.next_power_of_two().min(stage_target);
+        let extra = target_cap.saturating_sub(progress.buffer.reserved());
+        let reservation = u64::try_from(extra).unwrap_or(u64::MAX);
+        let permit = self.budget.acquire(reservation).await?;
+        progress.buffer.add_permit(permit);
+        Ok(target_cap)
     }
 
     async fn upload_progress(
@@ -528,12 +543,16 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         if progress.staged_offset == 0 {
             return Ok(None);
         }
-        let size = u64::try_from(upload_chunk_size(&self.budget)).unwrap_or(u64::MAX);
-        let mut permit = self.budget.try_acquire(size)?;
+        let preferred = u64::try_from(replay_chunk_size(&self.budget)).unwrap_or(u64::MAX);
+        let fallback = u64::try_from(upload_chunk_size(&self.budget)).unwrap_or(u64::MAX);
+        let mut permit = self.budget.try_acquire(preferred)?;
+        if permit.is_none() && fallback < preferred {
+            permit = self.budget.try_acquire(fallback)?;
+        }
         if permit.is_none() && progress.buffer.bytes.len() > 1 {
             let length = progress.buffer.bytes.len() - 1;
             self.flush_upload(progress, length).await?;
-            permit = self.budget.try_acquire(size)?;
+            permit = self.budget.try_acquire(fallback)?;
         }
         if permit.is_none() {
             // Release the entire tail before waiting, including at capacity one.
@@ -542,7 +561,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
                 let length = progress.buffer.bytes.len();
                 self.flush_upload(progress, length).await?;
             }
-            permit = Some(self.budget.acquire(size).await?);
+            permit = Some(self.budget.acquire(fallback).await?);
         }
         Ok(permit)
     }
@@ -834,6 +853,12 @@ struct UploadBuffer {
 }
 
 impl UploadBuffer {
+    fn reserved(&self) -> usize {
+        self.permit.as_ref().map_or(0, |permit| {
+            usize::try_from(permit.bytes()).unwrap_or(usize::MAX)
+        })
+    }
+
     fn add_permit(&mut self, permit: BlobPermit) {
         if let Some(held) = &mut self.permit {
             held.merge(permit);
@@ -842,13 +867,25 @@ impl UploadBuffer {
         }
     }
 
-    fn release(&mut self, length: usize) {
+    fn grow_to(&mut self, target_cap: usize) {
+        if self.bytes.capacity() >= target_cap {
+            return;
+        }
+        if self.bytes.is_empty() {
+            self.bytes = BytesMut::with_capacity(target_cap);
+        } else if target_cap < 8 {
+            let mut next = BytesMut::with_capacity(target_cap);
+            next.extend_from_slice(&self.bytes);
+            self.bytes = next;
+        } else {
+            self.bytes.reserve(target_cap - self.bytes.len());
+        }
+    }
+
+    fn shrink_to_capacity(&mut self) {
+        let cap = u64::try_from(self.bytes.capacity()).unwrap_or(u64::MAX);
         if let Some(permit) = &mut self.permit {
-            permit.shrink(
-                permit
-                    .bytes()
-                    .saturating_sub(u64::try_from(length).unwrap_or(u64::MAX)),
-            );
+            permit.shrink(cap);
             if permit.bytes() == 0 {
                 self.permit = None;
             }
@@ -862,6 +899,20 @@ impl UploadBuffer {
             self.bytes.len()
         }
     }
+}
+
+fn floor_power_of_two(value: usize) -> usize {
+    if value <= 1 {
+        1
+    } else {
+        1_usize << value.ilog2()
+    }
+}
+
+fn replay_chunk_size(budget: &InflightBlobBudget) -> usize {
+    usize::try_from(budget.capacity())
+        .unwrap_or(usize::MAX)
+        .min(STAGE_CHUNK_BYTES)
 }
 
 async fn upload_eof(stream: &mut Streaming<WriteRequest>) -> Result<(), Status> {
@@ -1009,7 +1060,11 @@ fn replay_upload(
             if capacity == 0 {
                 return Err(PortError::refused(Rejection::ResourceExhausted));
             }
-            let take = state.pending.len().min(capacity);
+            let take = state
+                .pending
+                .len()
+                .min(capacity)
+                .min(gang_cas::STREAM_CHUNK_BYTES);
             let bytes = state.pending.split_to(take);
             if state.pending.is_empty() {
                 state.pending = Bytes::new();

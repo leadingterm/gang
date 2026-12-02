@@ -3004,12 +3004,20 @@ mod tests {
                     let state = fake.state.lock();
                     state.get_requests + state.head_requests
                 };
-                let mut prefix = store.load(session, NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)).await?.ok_or("missing prefix")?;
+                let max_chunk =
+                    NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1);
+                let mut prefix = store
+                    .load(session, max_chunk)
+                    .await?
+                    .ok_or("missing prefix")?;
                 assert_eq!(prefix.size, offset);
-                assert_eq!(
-                    prefix.chunks.next().await.ok_or("missing first chunk")??,
-                    Bytes::from(vec![0; 64 * 1024])
-                );
+                let mut collected = Vec::with_capacity(usize::try_from(offset)?);
+                while collected.len() < 64 * 1024 {
+                    let frame = prefix.chunks.next().await.ok_or("missing first chunk")??;
+                    assert!(frame.len() <= max_chunk.get());
+                    collected.extend_from_slice(&frame);
+                }
+                assert_eq!(&collected[..64 * 1024], vec![0; 64 * 1024].as_slice());
                 let after = {
                     let state = fake.state.lock();
                     state.get_requests + state.head_requests
@@ -3019,13 +3027,16 @@ mod tests {
                     "first prefix chunk took {} storage reads for 129 chunks",
                     after - before
                 );
-                for value in 1..129_u8 {
-                    assert_eq!(
-                        prefix.chunks.next().await.ok_or("missing chunk")??,
-                        Bytes::from(vec![value; 64 * 1024])
-                    );
+                while let Some(frame) = prefix.chunks.next().await {
+                    let frame = frame?;
+                    assert!(frame.len() <= max_chunk.get());
+                    collected.extend_from_slice(&frame);
                 }
-                assert!(prefix.chunks.next().await.is_none());
+                assert_eq!(u64::try_from(collected.len())?, offset);
+                for (index, chunk) in collected.chunks_exact(64 * 1024).enumerate() {
+                    let expected = u8::try_from(index)?;
+                    assert!(chunk.iter().all(|&byte| byte == expected));
+                }
                 let before_remove = fake.state.lock().get_requests;
                 store.remove(session).await?;
                 let remove_gets = fake.state.lock().get_requests - before_remove;

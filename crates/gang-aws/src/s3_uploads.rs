@@ -284,9 +284,7 @@ impl S3UploadSessionStore {
         root: &Tree,
         chunk_limit: usize,
     ) -> Result<BlobStream, PortError> {
-        if root.size > u64::try_from(chunk_limit).unwrap_or(u64::MAX)
-            && chunk_limit < gang_cas::STREAM_CHUNK_BYTES
-        {
+        if root.size > u64::try_from(chunk_limit).unwrap_or(u64::MAX) {
             return Ok(self.ranged_chunk(
                 self.tree_key(session, generation, root),
                 root.size,
@@ -310,7 +308,7 @@ impl S3UploadSessionStore {
         {
             return Err(AwsError::malformed("GetObject", "upload chunk length").into());
         }
-        Ok(chunk_stream(object.body, root.size, chunk_limit))
+        Ok(chunk_stream(object.body, root.size))
     }
 
     fn ranged_chunk(&self, key: String, size: u64, chunk_limit: usize) -> BlobStream {
@@ -353,7 +351,7 @@ impl S3UploadSessionStore {
                     {
                         return Err(AwsError::malformed("GetObject", "upload range length").into());
                     }
-                    active = Some(chunk_stream(object.body, length, chunk_limit).chunks);
+                    active = Some(chunk_stream(object.body, length).chunks);
                     offset += length;
                 }
             },
@@ -519,39 +517,25 @@ fn chunk_hash(offset: u64, bytes: &[u8]) -> String {
     Digest::new(hash.finalize().into(), 0).hex()
 }
 
-fn chunk_stream(body: ByteStream, size: u64, chunk_limit: usize) -> BlobStream {
-    let chunks = stream::try_unfold(
-        (body, Bytes::new(), size, false),
-        move |(mut body, mut pending, mut remaining, mut detach)| async move {
-            while pending.is_empty() {
-                let Some(bytes) = body.try_next().await.map_err(PortError::unavailable)? else {
-                    return if remaining == 0 {
-                        Ok(None)
-                    } else {
-                        Err(AwsError::malformed("GetObject", "complete upload chunk").into())
-                    };
+fn chunk_stream(body: ByteStream, size: u64) -> BlobStream {
+    let chunks = stream::try_unfold((body, size), move |(mut body, mut remaining)| async move {
+        loop {
+            let Some(bytes) = body.try_next().await.map_err(PortError::unavailable)? else {
+                return if remaining == 0 {
+                    Ok(None)
+                } else {
+                    Err(AwsError::malformed("GetObject", "complete upload chunk").into())
                 };
-                let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                remaining = remaining
-                    .checked_sub(length)
-                    .ok_or_else(|| AwsError::malformed("GetObject", "bounded upload chunk"))?;
-                detach = bytes.len() > chunk_limit;
-                pending = bytes;
-            }
-            let length = pending.len().min(chunk_limit);
-            let bytes = if detach {
-                let bytes = Bytes::copy_from_slice(&pending[..length]);
-                pending = pending.slice(length..);
-                bytes
-            } else {
-                std::mem::take(&mut pending)
             };
-            if pending.is_empty() {
-                pending = Bytes::new();
+            let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            remaining = remaining
+                .checked_sub(length)
+                .ok_or_else(|| AwsError::malformed("GetObject", "bounded upload chunk"))?;
+            if !bytes.is_empty() {
+                return Ok(Some((bytes, (body, remaining))));
             }
-            Ok(Some((bytes, (body, pending, remaining, detach))))
-        },
-    );
+        }
+    });
     BlobStream {
         size,
         chunks: Box::pin(chunks),
@@ -570,7 +554,7 @@ impl UploadSessionStore for S3UploadSessionStore {
         let size = loaded.head.size;
         let mut roots = loaded.head.roots;
         roots.reverse();
-        let chunk_limit = max_chunk.get().min(gang_cas::STREAM_CHUNK_BYTES);
+        let chunk_limit = max_chunk.get();
         let chunks = stream::try_unfold(
             (
                 self.clone(),
@@ -888,8 +872,7 @@ mod tests {
                 .expect("SDK streaming body");
             // Make the rest available only after the first frame; eager collect() fails.
             file.as_file().set_len(frame_size).expect("initial body");
-            let mut chunks =
-                chunk_stream(body, frame_size * 2, gang_cas::STREAM_CHUNK_BYTES).chunks;
+            let mut chunks = chunk_stream(body, frame_size * 2).chunks;
             let first = chunks.next().await.expect("first frame").expect("read");
             assert_eq!(first.len(), gang_cas::STREAM_CHUNK_BYTES);
             assert!(first.iter().all(|byte| *byte == 0));
@@ -931,35 +914,39 @@ mod tests {
                 );
                 state.objects.insert(key.clone(), payload.clone());
             }
+            let full_bound = NonZeroUsize::new(payload.len()).expect("full bound");
             let loaded = store
-                .load(
-                    session,
-                    NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
-                )
+                .load(session, full_bound)
                 .await
                 .expect("load")
                 .expect("session");
             assert_eq!(loaded.size, head.size);
-            let mut chunks = loaded.chunks;
-            let first = chunks.next().await.expect("first frame").expect("read");
-            assert_eq!(first, payload.slice(..gang_cas::STREAM_CHUNK_BYTES));
-            drop(first);
-            let mut actual = payload[..gang_cas::STREAM_CHUNK_BYTES].to_vec();
-            let mut frames = 1;
-            while let Some(frame) = chunks.next().await {
-                let frame = frame.expect("read frame");
-                assert!(frame.len() <= gang_cas::STREAM_CHUNK_BYTES);
+            let actual = loaded.collect().await.expect("single GET body");
+            assert_eq!(actual, payload);
+            assert_eq!(
+                objects.lock().chunk_gets,
+                1,
+                "bounds at or above chunk size keep one GET per chunk"
+            );
+            assert!(objects.lock().ranges.is_empty());
+            // A 64 KiB caller bound must be enforced via Range GETs even for larger objects.
+            let sixty_four_kib = NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1);
+            let mut ranged = store
+                .load(session, sixty_four_kib)
+                .await
+                .expect("ranged load")
+                .expect("session");
+            let mut actual = Vec::new();
+            let mut frames = 0;
+            while let Some(frame) = ranged.chunks.next().await {
+                let frame = frame.expect("read ranged frame");
+                assert!(frame.len() <= sixty_four_kib.get());
                 actual.extend_from_slice(&frame);
                 frames += 1;
             }
             assert_eq!(frames, 4);
             assert_eq!(actual.as_slice(), payload.as_ref());
-            assert_eq!(
-                objects.lock().chunk_gets,
-                1,
-                "normal bounds keep one GET per chunk"
-            );
-            assert!(objects.lock().ranges.is_empty());
+            assert_eq!(objects.lock().ranges.len(), 4);
             for length in [payload.len() - 1, payload.len() + 1] {
                 {
                     let mut state = objects.lock();
@@ -969,10 +956,7 @@ mod tests {
                     state.lengths.insert(key.clone(), head.size);
                 }
                 let loaded = store
-                    .load(
-                        session,
-                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
-                    )
+                    .load(session, full_bound)
                     .await
                     .expect("load malformed body")
                     .expect("session");
@@ -987,10 +971,7 @@ mod tests {
             }
             objects.lock().lengths.insert(key, head.size + 1);
             let loaded = store
-                .load(
-                    session,
-                    NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
-                )
+                .load(session, full_bound)
                 .await
                 .expect("load malformed metadata")
                 .expect("session");
