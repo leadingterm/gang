@@ -14,9 +14,10 @@ use rustix::process::Gid;
 use vfs_mount::ContentLease as _;
 use vfs_store::{
     Capacity, DirectoryCache, FileLease, FilePolicy, IndexKey, ObjectKey, ObjectPath, ObjectSource,
-    ObjectStream, ObjectVerifier, PartitionLayout, Quota, Store, StoreError,
+    ObjectStream, ObjectVerifier, PartitionLayout, Quota, QuotaCharge, Store, StoreError,
+    WorkScope,
 };
-use vfs_testkit::{Charge, QuotaLedger, Reply, ScriptedSource};
+use vfs_testkit::{QuotaLedger, Reply, ScriptedSource};
 use vfs_view::{Directory, Entry, EntryKind, MountGeneration, NodeIds};
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -105,23 +106,44 @@ impl ObjectSource<Key> for Source {
 }
 
 #[derive(Clone)]
-struct TestQuota(QuotaLedger);
+struct TestQuota(QuotaLedger, Arc<AtomicUsize>);
+
+struct Charge {
+    _held: vfs_testkit::Charge,
+    allocated: Arc<AtomicUsize>,
+}
+
+impl QuotaCharge for Charge {
+    fn mark_allocated(&mut self) {
+        self.allocated.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 impl Quota for TestQuota {
     type Charge = Charge;
 
     fn reserve(&self, bytes: u64) -> Result<Self::Charge, Capacity> {
-        self.0.reserve(bytes).ok_or(Capacity { requested: bytes })
+        self.0
+            .reserve(bytes)
+            .map(|held| Charge {
+                _held: held,
+                allocated: Arc::clone(&self.1),
+            })
+            .ok_or(Capacity { requested: bytes })
     }
 }
 
 impl TestQuota {
     fn new(limit: u64) -> Self {
-        Self(QuotaLedger::new(limit))
+        Self(QuotaLedger::new(limit), Arc::default())
     }
 
     fn used(&self) -> u64 {
         self.0.used()
+    }
+
+    fn allocations(&self) -> usize {
+        self.1.load(Ordering::Relaxed)
     }
 }
 
@@ -145,14 +167,17 @@ fn good(key: Key) -> Reply {
     response(key.bytes, key.byte_len())
 }
 
+type TestStore = Store<Layout, io::Error, Charge>;
+
 fn open_store(
     source: impl IntoIterator<Item = (Key, Reply)>,
     capacity: u64,
-) -> io::Result<(tempfile::TempDir, Source, Store<Layout, Source, Charge>)> {
+) -> io::Result<(tempfile::TempDir, Source, TestStore, TestQuota)> {
     let root = tempfile::tempdir()?;
     let source = Source(std::sync::Arc::new(ScriptedSource::new(source)));
-    let store = Store::open(File::open(root.path())?, Layout, source.clone(), capacity)?;
-    Ok((root, source, store))
+    let quota = TestQuota::new(256);
+    let store = Store::open(File::open(root.path())?, Layout, capacity, quota.clone())?;
+    Ok((root, source, store, quota))
 }
 
 fn contents(lease: &FileLease, expected: &[u8]) -> io::Result<std::fs::Metadata> {
@@ -167,15 +192,15 @@ fn contents(lease: &FileLease, expected: &[u8]) -> io::Result<std::fs::Metadata>
 #[tokio::test]
 async fn cancellation_leaves_the_other_waiter_on_one_get() {
     tokio::time::timeout(DEADLINE, async {
-        let (_root, source, store) = open_store([(FIRST, good(FIRST))], 20).unwrap();
-        let quota = TestQuota::new(20);
+        let scope = WorkScope::default();
+        let (_root, source, store, quota) = open_store([(FIRST, good(FIRST))], 20).unwrap();
         let gate = source.0.gate_next(FIRST);
-        let mut first = Box::pin(store.acquire(FIRST, quota.clone()));
+        let mut first = Box::pin(store.acquire(FIRST, source.clone(), &scope));
         tokio::select! {
             () = gate.entered() => {},
             _ = &mut first => panic!("GET escaped gate"),
         }
-        let mut second = Box::pin(store.acquire(FIRST, quota.clone()));
+        let mut second = Box::pin(store.acquire(FIRST, source.clone(), &scope));
         assert!(poll!(&mut second).is_pending());
         drop(first);
         gate.release();
@@ -195,11 +220,11 @@ async fn cancellation_leaves_the_other_waiter_on_one_get() {
 #[tokio::test]
 async fn final_cancellation_releases_the_charge_and_allows_a_fresh_get() {
     tokio::time::timeout(DEADLINE, async {
-        let (_root, source, store) =
+        let scope = WorkScope::default();
+        let (_root, source, store, quota) =
             open_store([(FIRST, good(FIRST)), (FIRST, good(FIRST))], 20).unwrap();
-        let quota = TestQuota::new(20);
         let gate = source.0.gate_next(FIRST);
-        let mut first = Box::pin(store.acquire(FIRST, quota.clone()));
+        let mut first = Box::pin(store.acquire(FIRST, source.clone(), &scope));
         tokio::select! {
             () = gate.entered() => {},
             _ = &mut first => panic!("GET escaped gate"),
@@ -209,7 +234,7 @@ async fn final_cancellation_releases_the_charge_and_allows_a_fresh_get() {
         store.drain().await;
         assert_eq!(quota.used(), 0);
         assert_eq!(store.pinned_bytes(), 0);
-        let lease = store.acquire(FIRST, quota.clone()).await.unwrap();
+        let lease = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
         assert_eq!(source.0.gets(&FIRST), 2);
         contents(&lease, FIRST.bytes).unwrap();
         drop(gate);
@@ -221,37 +246,38 @@ async fn final_cancellation_releases_the_charge_and_allows_a_fresh_get() {
 #[tokio::test]
 async fn admission_race_reuses_the_download_and_keeps_the_transient_unlinked() {
     tokio::time::timeout(DEADLINE, async {
-        let (root, source, store) =
+        let scope = WorkScope::default();
+        let (root, source, store, quota) =
             open_store([(FIRST, good(FIRST)), (SECOND, good(SECOND))], 6).unwrap();
-        let quota = TestQuota::new(20);
         let gate = source.0.gate_next(SECOND);
-        let mut slower = Box::pin(store.acquire(SECOND, quota.clone()));
+        let mut slower = Box::pin(store.acquire(SECOND, source.clone(), &scope));
         tokio::select! {
             () = gate.entered() => {},
             _ = &mut slower => panic!("GET escaped gate"),
         }
-        let pinned = store.acquire(FIRST, quota.clone()).await.unwrap();
+        let pinned = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
         gate.release();
         let transient = slower.await.unwrap();
         assert!(!transient.is_resident());
         assert_eq!(contents(&transient, SECOND.bytes).unwrap().nlink(), 0);
-        let again = store.acquire(SECOND, quota.clone()).await.unwrap();
+        let again = store.acquire(SECOND, source.clone(), &scope).await.unwrap();
         assert_eq!(source.0.gets(&SECOND), 1);
         assert_eq!(
             contents(&transient, SECOND.bytes).unwrap().ino(),
             contents(&again, SECOND.bytes).unwrap().ino()
         );
-        assert_eq!(quota.used(), SECOND.byte_len());
+        assert_eq!(quota.used(), FIRST.byte_len() + SECOND.byte_len());
         drop(transient);
-        assert_eq!(quota.used(), SECOND.byte_len());
+        assert_eq!(quota.used(), FIRST.byte_len() + SECOND.byte_len());
         drop(again);
-        assert_eq!(quota.used(), 0);
+        assert_eq!(quota.used(), FIRST.byte_len());
         assert!(root.path().join("shard/first").is_file());
         assert!(!root.path().join("shard/second").exists());
         contents(&pinned, FIRST.bytes).unwrap();
         drop(pinned);
         store.drain().await;
         assert_eq!(store.pinned_bytes(), 0);
+        assert_eq!(quota.used(), 0);
     })
     .await
     .unwrap();
@@ -260,7 +286,8 @@ async fn admission_race_reuses_the_download_and_keeps_the_transient_unlinked() {
 #[tokio::test]
 async fn missing_corrupt_short_and_quota_exhausted_fail_without_a_file() {
     tokio::time::timeout(DEADLINE, async {
-        let (root, source, store) = open_store(
+        let scope = WorkScope::default();
+        let (root, source, store, quota) = open_store(
             [
                 (FIRST, Reply::Missing),
                 (FIRST, response(b"wrong", FIRST.byte_len())),
@@ -269,17 +296,40 @@ async fn missing_corrupt_short_and_quota_exhausted_fail_without_a_file() {
             20,
         )
         .unwrap();
-        let quota = TestQuota::new(20);
-        let rejected = store.acquire(FIRST, TestQuota::new(2)).await.unwrap_err();
+        let rejected_root = tempfile::tempdir().unwrap();
+        let rejected_store = Store::open(
+            File::open(rejected_root.path()).unwrap(),
+            Layout,
+            20,
+            TestQuota::new(2),
+        )
+        .unwrap();
+        assert!(
+            rejected_store
+                .acquire_resident(FIRST, source.clone(), &scope)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let rejected = rejected_store
+            .acquire(FIRST, source.clone(), &scope)
+            .await
+            .unwrap_err();
         assert!(matches!(
             *rejected,
             StoreError::Capacity(Capacity { requested: 5 })
         ));
         assert_eq!(source.0.gets(&FIRST), 0);
-        let missing = store.acquire(FIRST, quota.clone()).await.unwrap_err();
+        let missing = store
+            .acquire(FIRST, source.clone(), &scope)
+            .await
+            .unwrap_err();
         assert!(matches!(*missing, StoreError::Missing));
         for _ in 0..2 {
-            let refused = store.acquire(FIRST, quota.clone()).await.unwrap_err();
+            let refused = store
+                .acquire(FIRST, source.clone(), &scope)
+                .await
+                .unwrap_err();
             assert!(matches!(*refused, StoreError::Corrupt));
         }
         assert_eq!(source.0.gets(&FIRST), 3);
@@ -299,16 +349,16 @@ async fn missing_corrupt_short_and_quota_exhausted_fail_without_a_file() {
 #[tokio::test]
 async fn reopen_verifies_warm_bytes_without_an_upstream_probe() {
     tokio::time::timeout(DEADLINE, async {
-        let (root, source, store) = open_store([(FIRST, good(FIRST))], 20).unwrap();
-        let quota = TestQuota::new(20);
-        let lease = store.acquire(FIRST, quota.clone()).await.unwrap();
+        let scope = WorkScope::default();
+        let (root, source, store, quota) = open_store([(FIRST, good(FIRST))], 20).unwrap();
+        let lease = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
         drop(lease);
         store.drain().await;
         drop(store);
 
         let warm =
-            Store::open(File::open(root.path()).unwrap(), Layout, source.clone(), 20).unwrap();
-        let lease = warm.acquire(FIRST, quota.clone()).await.unwrap();
+            Store::open(File::open(root.path()).unwrap(), Layout, 20, quota.clone()).unwrap();
+        let lease = warm.acquire(FIRST, source.clone(), &scope).await.unwrap();
         contents(&lease, FIRST.bytes).unwrap();
         drop(lease);
         warm.drain().await;
@@ -319,8 +369,11 @@ async fn reopen_verifies_warm_bytes_without_an_upstream_probe() {
         std::fs::write(&path, b"wrong").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
         let final_store =
-            Store::open(File::open(root.path()).unwrap(), Layout, source.clone(), 20).unwrap();
-        let error = final_store.acquire(FIRST, quota).await.unwrap_err();
+            Store::open(File::open(root.path()).unwrap(), Layout, 20, quota.clone()).unwrap();
+        let error = final_store
+            .acquire(FIRST, source.clone(), &scope)
+            .await
+            .unwrap_err();
         assert!(matches!(*error, StoreError::Corrupt));
         assert_eq!(source.0.gets(&FIRST), 1);
         assert_eq!(final_store.pinned_bytes(), 0);
@@ -353,16 +406,19 @@ fn subtree(root: &Directory<DirectoryKey, Key, ()>) -> Option<DirectoryKey> {
 #[tokio::test]
 async fn separate_roots_fetch_and_decode_their_shared_child_once() {
     tokio::time::timeout(DEADLINE, async {
-        let (_root, source, store) = open_store([(FIRST, good(FIRST))], 20).unwrap();
+        let scope = WorkScope::default();
+        let (_root, source, store, _quota) = open_store([(FIRST, good(FIRST))], 20).unwrap();
         let store = Arc::new(store);
         let metadata = DirectoryCache::new(100);
         let decode_count = Arc::new(AtomicUsize::new(0));
         let load = |id: DirectoryKey| {
             let store = Arc::clone(&store);
             let decode_count = Arc::clone(&decode_count);
+            let source = source.clone();
+            let scope = scope.clone();
             move || async move {
                 let lease = store
-                    .acquire(id.0, TestQuota::new(20))
+                    .acquire(id.0, source.clone(), &scope)
                     .await
                     .map_err(io::Error::other)?;
                 let file = File::from(lease.fd().try_clone_to_owned()?);
@@ -405,6 +461,237 @@ async fn separate_roots_fetch_and_decode_their_shared_child_once() {
         let mut nodes_one = NodeIds::new(MountGeneration::new(2, 1));
         let mut nodes_two = NodeIds::new(MountGeneration::new(2, 2));
         assert_ne!(nodes_one.allocate().unwrap(), nodes_two.allocate().unwrap());
+    })
+    .await
+    .unwrap();
+}
+
+const OVERSIZED: Key = Key {
+    name: "oversized",
+    bytes: &[b'x'; 128],
+};
+
+#[tokio::test]
+async fn unlinked_lease_remains_coalescible_when_capacity_returns() {
+    tokio::time::timeout(DEADLINE, async {
+        let (_root, source, store, quota) =
+            open_store([(FIRST, good(FIRST)), (SECOND, good(SECOND))], 6).unwrap();
+        let scope = WorkScope::default();
+        let pinned = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
+        let transient = store.acquire(SECOND, source.clone(), &scope).await.unwrap();
+        assert!(!transient.is_resident());
+        drop(pinned);
+        let later = store.acquire(SECOND, source.clone(), &scope).await.unwrap();
+        assert!(!later.is_resident());
+        assert_eq!(source.0.gets(&SECOND), 1);
+        assert_eq!(
+            contents(&transient, SECOND.bytes).unwrap().ino(),
+            contents(&later, SECOND.bytes).unwrap().ino()
+        );
+        assert_eq!(quota.allocations(), 2);
+        drop((transient, later));
+        assert_eq!(quota.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fdless_pin_retains_resident_charge_and_prevents_eviction() {
+    tokio::time::timeout(DEADLINE, async {
+        let (root, source, store, quota) =
+            open_store([(FIRST, good(FIRST)), (SECOND, good(SECOND))], 6).unwrap();
+        let scope = WorkScope::default();
+        let lease = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
+        let pin = lease.into_resident_pin().unwrap();
+        assert_eq!(quota.used(), FIRST.byte_len());
+        assert_eq!(store.pinned_bytes(), FIRST.byte_len());
+        assert!(
+            store
+                .acquire_resident(SECOND, source.clone(), &scope)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(root.path().join("shard/first").is_file());
+        assert_eq!(source.0.gets(&FIRST), 1);
+        assert_eq!(source.0.gets(&SECOND), 0);
+
+        drop(pin);
+        assert_eq!(quota.used(), 0);
+        assert_eq!(store.pinned_bytes(), 0);
+        assert_eq!(source.0.gets(&FIRST), 1);
+        assert_eq!(source.0.gets(&SECOND), 0);
+        let second = store
+            .acquire_resident(SECOND, source.clone(), &scope)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!root.path().join("shard/first").exists());
+        assert_eq!(source.0.gets(&FIRST), 1);
+        assert_eq!(source.0.gets(&SECOND), 1);
+        assert_eq!(quota.used(), SECOND.byte_len());
+        drop(second);
+        assert_eq!(quota.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn oversized_owned_file_holds_one_charge_until_adopted_charge_drops() {
+    tokio::time::timeout(DEADLINE, async {
+        let (root, source, store, store_quota) =
+            open_store([(OVERSIZED, good(OVERSIZED))], 16).unwrap();
+        let scope = WorkScope::default();
+        let owned_quota = TestQuota::new(128);
+        let destination = root.path().join("workspace/object");
+        assert!(
+            store
+                .acquire_resident(OVERSIZED, source.clone(), &scope)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let owned = store
+            .fetch_owned(
+                OVERSIZED,
+                &destination,
+                &owned_quota,
+                source.clone(),
+                &scope,
+            )
+            .await
+            .unwrap();
+        assert_eq!(source.0.gets(&OVERSIZED), 1);
+        assert_eq!(std::fs::read(&destination).unwrap(), OVERSIZED.bytes);
+        let metadata = std::fs::metadata(&destination).unwrap();
+        assert!(metadata.blocks() > 0);
+        assert_eq!(metadata.nlink(), 1);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("tmp")).unwrap().count(),
+            0
+        );
+        assert_eq!(store.pinned_bytes(), 0);
+        assert_eq!(store_quota.used(), 0);
+        assert_eq!(owned_quota.used(), 128);
+        assert_eq!(owned_quota.allocations(), 1);
+        let charge = owned.adopt();
+        assert_eq!(owned_quota.used(), 128);
+        std::fs::remove_file(&destination).unwrap();
+        drop(charge);
+        assert_eq!(owned_quota.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unaccepted_owned_publication_unlinks_before_releasing_its_charge() {
+    tokio::time::timeout(DEADLINE, async {
+        let (root, source, store, store_quota) =
+            open_store([(OVERSIZED, good(OVERSIZED))], 16).unwrap();
+        let scope = WorkScope::default();
+        let owned_quota = TestQuota::new(128);
+        let destination = root.path().join("workspace/object");
+        let owned = store
+            .fetch_owned(
+                OVERSIZED,
+                &destination,
+                &owned_quota,
+                source.clone(),
+                &scope,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store_quota.used(), 0);
+        assert_eq!(owned_quota.used(), 128);
+        assert!(destination.exists());
+        drop(owned);
+        assert!(!destination.exists());
+        assert_eq!(owned_quota.used(), 0);
+        assert_eq!(owned_quota.allocations(), 1);
+        assert_eq!(source.0.gets(&OVERSIZED), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn oversized_owned_requests_do_not_join_lazy_or_each_other() {
+    tokio::time::timeout(DEADLINE, async {
+        let (root, source, store, quota) = open_store([(OVERSIZED, good(OVERSIZED)), (OVERSIZED, good(OVERSIZED)), (OVERSIZED, good(OVERSIZED))], 16).unwrap();
+        let scope = WorkScope::default();
+        let lazy_quota = quota;
+        let first_quota = TestQuota::new(128);
+        let second_quota = TestQuota::new(128);
+        let first_path = root.path().join("first/object");
+        let second_path = root.path().join("second/object");
+        let lazy_gate = source.0.gate_next(OVERSIZED);
+        let mut lazy = Box::pin(store.acquire(OVERSIZED, source.clone(), &scope));
+        tokio::select! { () = lazy_gate.entered() => {}, _ = &mut lazy => panic!("lazy GET escaped gate") }
+        assert!(store.acquire_resident(OVERSIZED, source.clone(), &scope).await.unwrap().is_none());
+        let first_gate = source.0.gate_next(OVERSIZED);
+        let mut first = Box::pin(store.fetch_owned(OVERSIZED, &first_path, &first_quota, source.clone(), &scope));
+        tokio::select! { () = first_gate.entered() => {}, _ = &mut first => panic!("first GET escaped gate") }
+        assert!(store.acquire_resident(OVERSIZED, source.clone(), &scope).await.unwrap().is_none());
+        let second_gate = source.0.gate_next(OVERSIZED);
+        let mut second = Box::pin(store.fetch_owned(OVERSIZED, &second_path, &second_quota, source.clone(), &scope));
+        tokio::select! { () = second_gate.entered() => {}, _ = &mut second => panic!("second GET escaped gate") }
+        assert_eq!(source.0.gets(&OVERSIZED), 3);
+        assert_eq!((lazy_quota.used(), first_quota.used(), second_quota.used()), (128, 128, 128));
+        first_gate.release();
+        second_gate.release();
+        lazy_gate.release();
+        let (lazy, first, second) = tokio::join!(lazy, first, second);
+        let lazy = lazy.unwrap();
+        let first = first.unwrap();
+        let second = second.unwrap();
+        let lazy_metadata = contents(&lazy, OVERSIZED.bytes).unwrap();
+        let first_metadata = std::fs::metadata(&first_path).unwrap();
+        let second_metadata = std::fs::metadata(&second_path).unwrap();
+        assert_eq!(lazy_metadata.nlink(), 0);
+        assert_ne!(first_metadata.ino(), second_metadata.ino());
+        assert_ne!(first_metadata.ino(), lazy_metadata.ino());
+        assert_ne!(second_metadata.ino(), lazy_metadata.ino());
+        assert_eq!(std::fs::read(&first_path).unwrap(), OVERSIZED.bytes);
+        assert_eq!(std::fs::read(&second_path).unwrap(), OVERSIZED.bytes);
+        assert_eq!(store.pinned_bytes(), 0);
+        drop(lazy);
+        drop(first);
+        drop(second);
+        store.drain().await;
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
+        assert_eq!((lazy_quota.used(), first_quota.used(), second_quota.used()), (0, 0, 0));
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn admitted_eager_and_lazy_requests_share_one_get() {
+    tokio::time::timeout(DEADLINE, async {
+        let (_root, source, store, quota) = open_store([(FIRST, good(FIRST))], 20).unwrap();
+        let scope = WorkScope::default();
+        let gate = source.0.gate_next(FIRST);
+        let mut eager = Box::pin(store.acquire_resident(FIRST, source.clone(), &scope));
+        tokio::select! { () = gate.entered() => {}, _ = &mut eager => panic!("GET escaped gate") }
+        let mut lazy = Box::pin(store.acquire(FIRST, source.clone(), &scope));
+        assert!(poll!(&mut lazy).is_pending());
+        gate.release();
+        let (eager, lazy) = tokio::join!(eager, lazy);
+        let eager = eager.unwrap().unwrap();
+        let lazy = lazy.unwrap();
+        assert_eq!(source.0.gets(&FIRST), 1);
+        assert!(eager.is_resident());
+        assert_eq!(
+            contents(&eager, FIRST.bytes).unwrap().ino(),
+            contents(&lazy, FIRST.bytes).unwrap().ino()
+        );
+        drop(eager);
+        drop(lazy);
+        store.drain().await;
+        assert_eq!(store.pinned_bytes(), 0);
+        assert_eq!(quota.used(), 0);
     })
     .await
     .unwrap();

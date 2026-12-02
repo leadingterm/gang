@@ -1,12 +1,11 @@
-//! Tiered fast/slow [`ContentStore`] composition with [`SingleFlight`] coalescing and bypass.
+//! Tiered fast/slow [`ContentStore`] composition with verified local and owned publication.
 
 use std::borrow::Borrow;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -17,9 +16,10 @@ use gang_types::Digest;
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
+use vfs_mount::{ContentLeases, ViewError};
+use vfs_store::{Capacity, FileLease, ObjectSource, ObjectStream, Quota, StoreError, WorkScope};
 
-use crate::disk::{BlockingScope, DiskCas, WriteOutcome};
-use crate::flight::{FlightCancel, SingleFlight};
+use crate::disk::{BlockingScope, Charge, DiskCas, WriteOutcome};
 use crate::layout::blob_path;
 use crate::lru::{BlobMode, CacheKey};
 use crate::pins::CasPin;
@@ -38,7 +38,7 @@ pub enum FetchOutcome {
     /// The blob could not fit in [`DiskCas`] even after evicting all unpinned entries.
     ///
     /// Callers should stream directly into the action directory via [`Tiered::fetch_direct_to`]
-    /// (backed by [`DiskCas::write_verified_direct`]).
+    /// on the owned destination's volume.
     Bypassed,
     /// The blob was absent from both [`DiskCas`] and the slow store.
     Missing,
@@ -57,16 +57,8 @@ pub struct ReadStats {
     pub remote_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FlightOutcome {
-    CachedFromSlow,
-    CachedFromFast,
-    Bypassed,
-    Missing,
-}
-
 #[derive(Debug, Clone)]
-struct SharedPortError(Arc<PortError>);
+pub(crate) struct SharedPortError(Arc<PortError>);
 
 impl SharedPortError {
     fn new(error: PortError) -> Self {
@@ -110,12 +102,46 @@ impl std::error::Error for SharedPortError {
     }
 }
 
-/// Composes a fast local [`DiskCas`] with a slow [`ContentStore`], using [`SingleFlight`] to
-/// deduplicate concurrent slow fetches and supporting write-through and bypass-to-action-dir.
+/// The scratch charge backing a verified file adopted into an eager attempt directory.
+pub struct OwnedInput {
+    _charge: Charge,
+}
+
+impl fmt::Debug for OwnedInput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("OwnedInput").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+struct AttemptFetch {
+    reserve: Arc<dyn Fn(u64) -> Result<Charge, Capacity> + Send + Sync>,
+    work: WorkScope,
+    failure: Arc<OnceLock<Arc<PortError>>>,
+}
+
+impl fmt::Debug for AttemptFetch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AttemptFetch")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Quota for AttemptFetch {
+    type Charge = Charge;
+
+    fn reserve(&self, bytes: u64) -> Result<Self::Charge, Capacity> {
+        (self.reserve)(bytes)
+    }
+}
+
+/// Composes a fast local [`DiskCas`] with a slow [`ContentStore`].
 #[derive(Debug)]
 pub struct Tiered<F, S> {
     inner: Arc<TieredInner<F, S>>,
     reads: Option<Arc<Mutex<ReadStats>>>,
+    attempt: Option<AttemptFetch>,
 }
 
 impl<F, S> Clone for Tiered<F, S> {
@@ -123,6 +149,7 @@ impl<F, S> Clone for Tiered<F, S> {
         Self {
             inner: Arc::clone(&self.inner),
             reads: self.reads.clone(),
+            attempt: self.attempt.clone(),
         }
     }
 }
@@ -131,7 +158,6 @@ impl<F, S> Clone for Tiered<F, S> {
 struct TieredInner<F, S> {
     fast: F,
     slow: S,
-    flight: SingleFlight<CacheKey, Result<FlightOutcome, SharedPortError>>,
     scope: BlockingScope,
 }
 
@@ -143,10 +169,10 @@ impl<F, S> Tiered<F, S> {
             inner: Arc::new(TieredInner {
                 fast,
                 slow,
-                flight: SingleFlight::new(),
                 scope: BlockingScope::new(),
             }),
             reads: None,
+            attempt: None,
         }
     }
 
@@ -168,7 +194,39 @@ impl<F, S> Tiered<F, S> {
         Self {
             inner: Arc::clone(&self.inner),
             reads: Some(Arc::default()),
+            attempt: self.attempt.clone(),
         }
+    }
+
+    /// Binds staging's verified transfers to the attempt's scratch reservation.
+    #[must_use]
+    pub fn for_attempt<Q: Quota + Send + 'static>(&self, quota: Q) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            reads: self.reads.clone(),
+            attempt: Some(AttemptFetch {
+                reserve: Arc::new(move |bytes| {
+                    quota
+                        .reserve(bytes)
+                        .map(|charge| Box::new(charge) as Charge)
+                }),
+                work: WorkScope::default(),
+                failure: Arc::default(),
+            }),
+        }
+    }
+
+    /// Joins abandoned verified transfers for this attempt after its waiters have been dropped.
+    pub async fn drain_attempt(&self) {
+        if let Some(attempt) = &self.attempt {
+            attempt.work.drain().await;
+        }
+    }
+
+    /// Returns the first terminal backing failure from this attempt's demanded content.
+    #[must_use]
+    pub fn infrastructure_failure(&self) -> Option<Arc<PortError>> {
+        self.attempt.as_ref()?.failure.get().cloned()
     }
 
     /// Returns the tracked read counts, or zeros for a handle without a tally.
@@ -202,24 +260,7 @@ impl<F, S> Tiered<F, S> {
 
     /// Signals cache-owned network and filesystem cancellation without stopping the shared store.
     pub fn cancel_inflight(&self) {
-        self.inner.flight.cancel();
         self.inner.scope.cancel();
-    }
-
-    /// Cancels detached fetches and joins every filesystem task before returning.
-    ///
-    /// Callers must stop submitting fetches before shutdown.
-    pub async fn shutdown_inflight(&self) {
-        self.cancel_inflight();
-        self.inner.flight.drain().await;
-        self.inner.scope.cancel_and_join().await;
-    }
-
-    /// Waits for detached blob fetches without shutting down the shared slow store.
-    ///
-    /// Stop admitting fetches before draining; new fetches may otherwise start afterwards.
-    pub async fn drain_inflight(&self) {
-        self.inner.flight.drain().await;
     }
 }
 
@@ -234,8 +275,20 @@ where
         self.inner.fast.borrow()
     }
 
+    /// Stops new acquisitions and joins filesystem tasks after callers detach their waiters.
+    pub async fn shutdown_inflight(&self) {
+        self.cancel_inflight();
+        self.disk().verified().drain().await;
+    }
+
+    fn attempt(&self) -> Result<&AttemptFetch, PortError> {
+        self.attempt
+            .as_ref()
+            .ok_or_else(|| PortError::config("missing attempt scratch reservation"))
+    }
+
     /// Ensures `(digest, executable)` is staged in [`DiskCas`] and protected by an RAII
-    /// [`CasPin`], coalescing concurrent slow reads with [`SingleFlight`].
+    /// [`CasPin`], coalescing concurrent verified resident fetches.
     ///
     /// - [`Digest::EMPTY`] is short-circuited in memory as [`FetchOutcome::Empty`].
     /// - Fast hits record a local read on [`DiskCas`] and return [`FetchOutcome::Cached`].
@@ -261,42 +314,27 @@ where
             return Ok(FetchOutcome::Empty);
         }
 
-        if let Some(pin) = disk.pin_attempt(digest, executable) {
-            disk.stats().record_local_read(digest.size());
-            self.record_local_hit(digest.size());
-            return Ok(FetchOutcome::Cached(pin));
-        }
-
-        if !disk.can_admit(digest.size()) {
-            return Ok(FetchOutcome::Bypassed);
-        }
-
         let key = CacheKey::new(digest, BlobMode::from_executable(executable));
-        loop {
-            let (outcome, was_leader) = self.coalesce_fetch(key, executable).await?;
-            match outcome {
-                FlightOutcome::Missing => return Ok(FetchOutcome::Missing),
-                FlightOutcome::Bypassed => return Ok(FetchOutcome::Bypassed),
-                FlightOutcome::CachedFromSlow | FlightOutcome::CachedFromFast => {
-                    if let Some(pin) = disk.pin_attempt(digest, executable) {
-                        if !was_leader || outcome == FlightOutcome::CachedFromFast {
-                            disk.stats().record_local_read(digest.size());
-                            self.record_local_hit(digest.size());
-                        }
-                        return Ok(FetchOutcome::Cached(pin));
-                    }
-                    if !disk.can_admit(digest.size()) {
-                        return Ok(FetchOutcome::Bypassed);
-                    }
+        match self.acquire_resident(key).await {
+            Ok(Some(lease)) => {
+                if !lease.supplied_source() {
+                    disk.stats().record_local_read(digest.size());
+                    self.record_local_hit(digest.size());
                 }
+                let pin = lease.into_resident_pin().ok_or_else(|| {
+                    PortError::unavailable("resident acquisition returned a transient lease")
+                })?;
+                Ok(FetchOutcome::Cached(CasPin::from_verified(key, pin)))
             }
+            Ok(None) => Ok(FetchOutcome::Bypassed),
+            Err(error) if matches!(&error, PortError::NotFound(_)) => Ok(FetchOutcome::Missing),
+            Err(error) => Err(error),
         }
     }
 
-    /// Streams `digest` directly from the slow store into `dest` via
-    /// [`DiskCas::write_verified_direct`], bypassing [`DiskCas`] admission and eviction.
+    /// Verifies `digest` on the owned destination's volume after resident admission is refused.
     ///
-    /// Returns `Ok(true)` if written and verified, or `Ok(false)` if absent from the slow store.
+    /// Returns a charge to hold until the file's attempt is retired, or `None` if absent upstream.
     ///
     /// # Errors
     ///
@@ -307,89 +345,59 @@ where
         digest: Digest,
         dest: &Path,
         executable: bool,
-    ) -> Result<bool, PortError> {
-        let disk = self.disk();
-        if digest.is_empty() {
-            disk.write_verified_direct(Digest::EMPTY, BlobStream::empty(), dest, executable)
-                .await?;
-            return Ok(true);
-        }
-
-        let Some(stream) = self.read_slow(digest, ByteRange::FULL).await? else {
-            return Ok(false);
+    ) -> Result<Option<OwnedInput>, PortError> {
+        let attempt = self.attempt()?;
+        let key = CacheKey::new(digest, BlobMode::from_executable(executable));
+        let store = self.disk().verified();
+        let result = tokio::select! {
+            biased;
+            () = self.inner.scope.cancelled() => return Err(PortError::unavailable("cache fetch cancelled")),
+            result = store.fetch_owned(key, dest, attempt, TierSource::new(self), &attempt.work) => result,
         };
-        disk.write_verified_direct(digest, stream, dest, executable)
-            .await?;
-        Ok(true)
+        match result {
+            Ok(owned) => Ok(Some(OwnedInput {
+                _charge: owned.adopt(),
+            })),
+            Err(StoreError::Missing) => Ok(None),
+            Err(error) => Err(map_store_error(digest, Arc::new(error))),
+        }
     }
 
-    /// Like [`Self::fetch_direct_to`], routing both the opener and writer blocking tasks through
-    /// `scope` so cancellation stops and joins them before directory cleanup.
+    async fn acquire_resident(&self, key: CacheKey) -> Result<Option<FileLease>, PortError> {
+        let attempt = self.attempt()?;
+        tokio::select! {
+            biased;
+            () = self.inner.scope.cancelled() => Err(PortError::unavailable("cache fetch cancelled")),
+            result = self.disk().verified().acquire_resident(
+                key, TierSource::new(self), &attempt.work,
+            ) => result.map_err(|error| map_store_error(key.digest, error)),
+        }
+    }
+
+    /// Acquires a whole verified backing for a previously authorized lower-view content key.
     ///
     /// # Errors
     ///
-    /// Returns [`PortError::Rejected`] with [`Rejection::DigestMismatch`] if the slow stream does
-    /// not match `digest`, or [`PortError`] on cancellation, slow-store, or filesystem failure.
-    pub async fn fetch_direct_to_scoped(
+    /// Returns typed capacity, upstream, cancellation, verification, or filesystem failure.
+    pub async fn acquire_lease(
         &self,
         digest: Digest,
-        dest: &Path,
         executable: bool,
-        scope: &BlockingScope,
-    ) -> Result<bool, PortError> {
-        if scope.is_cancelled() {
-            return Err(PortError::unavailable("direct fetch cancelled"));
-        }
-        let disk = self.disk();
-        if digest.is_empty() {
-            disk.write_verified_direct_scoped(
-                Digest::EMPTY,
-                BlobStream::empty(),
-                dest,
-                executable,
-                scope,
-            )
-            .await?;
-            return Ok(true);
-        }
-
-        let stream = tokio::select! {
+    ) -> Result<FileLease, PortError> {
+        let attempt = self.attempt()?;
+        let key = CacheKey::new(digest, BlobMode::from_executable(executable));
+        let result = tokio::select! {
             biased;
-            () = scope.cancelled() => {
-                return Err(PortError::unavailable("direct fetch cancelled"));
-            }
-            result = self.read_slow(digest, ByteRange::FULL) => result?,
-        };
-        let Some(stream) = stream else {
-            return Ok(false);
-        };
-        disk.write_verified_direct_scoped(digest, stream, dest, executable, scope)
-            .await?;
-        Ok(true)
-    }
-
-    async fn coalesce_fetch(
-        &self,
-        key: CacheKey,
-        executable: bool,
-    ) -> Result<(FlightOutcome, bool), PortError> {
-        let is_leader = Arc::new(AtomicBool::new(false));
-        let leader_flag = Arc::clone(&is_leader);
-        let store = self.clone();
-
-        let result = self
-            .inner
-            .flight
-            .run_detached_cancellable(key, move |cancel| async move {
-                leader_flag.store(true, Ordering::Release);
-                fetch_into_disk(&store, key.digest, executable, &cancel)
-                    .await
-                    .map_err(SharedPortError::new)
-            })
-            .await
-            .map_err(SharedPortError::into_port_error)?;
-
-        Ok((result, is_leader.load(Ordering::Acquire)))
+            () = self.inner.scope.cancelled() => return Err(PortError::unavailable("cache fetch cancelled")),
+            result = self.disk().verified().acquire(
+                key, TierSource::new(self), &attempt.work,
+            ) => result.map_err(|error| map_store_error(digest, error)),
+        }?;
+        if !result.supplied_source() {
+            self.disk().stats().record_local_read(digest.size());
+            self.record_local_hit(digest.size());
+        }
+        Ok(result)
     }
 
     async fn read_slow(
@@ -405,61 +413,118 @@ where
     }
 }
 
-async fn fetch_into_disk<F, S>(
-    store: &Tiered<F, S>,
-    digest: Digest,
-    executable: bool,
-    cancel: &FlightCancel,
-) -> Result<FlightOutcome, PortError>
+impl<F, S> ContentLeases for Tiered<F, S>
 where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
     S: ContentStore,
 {
-    if cancel.is_cancelled() {
-        return Err(PortError::unavailable("cache fetch cancelled"));
-    }
-    let disk = store.disk();
-    let scope = &store.inner.scope;
-    if disk.pin_attempt(digest, executable).is_some() {
-        return Ok(FlightOutcome::CachedFromFast);
-    }
+    type ContentId = Digest;
+    type Lease = FileLease;
+    type Failure = Arc<PortError>;
 
-    if let Some(_other_pin) = disk.pin_attempt(digest, !executable) {
-        if !disk.can_admit(digest.size()) {
-            return Ok(FlightOutcome::Bypassed);
+    async fn acquire(
+        &self,
+        content: &Digest,
+        executable: bool,
+    ) -> Result<FileLease, ViewError<Self::Failure>> {
+        match self.acquire_lease(*content, executable).await {
+            Ok(lease) => Ok(lease),
+            Err(_) if self.inner.scope.is_cancelled() => Err(ViewError::Interrupted),
+            Err(error) => {
+                let error = Arc::new(error);
+                if let Some(attempt) = &self.attempt {
+                    let _ = attempt.failure.set(Arc::clone(&error));
+                }
+                if matches!(
+                    &*error,
+                    PortError::Rejected {
+                        reason: Rejection::PolicyDenied | Rejection::PrincipalRevoked,
+                        ..
+                    }
+                ) {
+                    Err(ViewError::Denied)
+                } else {
+                    Err(ViewError::Backing(error))
+                }
+            }
         }
-        if let Some(stream) = read_cached_range_without_stats(disk, digest, ByteRange::FULL).await?
+    }
+}
+
+struct TierSource<F, S>(Tiered<F, S>);
+
+impl<F, S> TierSource<F, S> {
+    fn new(tiered: &Tiered<F, S>) -> Self {
+        Self(Tiered {
+            inner: Arc::clone(&tiered.inner),
+            reads: tiered.reads.clone(),
+            attempt: None,
+        })
+    }
+}
+
+impl<F, S> Clone for TierSource<F, S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<F, S> ObjectSource<CacheKey> for TierSource<F, S>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
+    type Failure = SharedPortError;
+
+    async fn read(
+        &self,
+        key: &CacheKey,
+    ) -> Result<Option<ObjectStream<Self::Failure>>, Self::Failure> {
+        let disk = self.0.disk();
+        let digest = key.digest;
+        let convert = |stream: BlobStream| {
+            ObjectStream::new(
+                stream.size,
+                stream
+                    .chunks
+                    .map(|chunk| chunk.map_err(SharedPortError::new)),
+            )
+        };
+        if digest.is_empty() {
+            return Ok(Some(convert(BlobStream::empty())));
+        }
+        if let Some(_other_mode) = disk.pin_attempt(digest, !key.mode.is_executable())
+            && let Some(stream) = read_cached_range_without_stats(disk, digest, ByteRange::FULL)
+                .await
+                .map_err(SharedPortError::new)?
         {
-            return match disk
-                .write_with_mode_scoped(digest, stream, executable, scope)
-                .await?
-            {
-                WriteOutcome::Cached => Ok(FlightOutcome::CachedFromFast),
-                WriteOutcome::Bypassed => Ok(FlightOutcome::Bypassed),
-            };
+            disk.stats().record_local_read(stream.size);
+            self.0.record_local_hit(stream.size);
+            return Ok(Some(convert(stream)));
         }
+        let stream = self
+            .0
+            .read_slow(digest, ByteRange::FULL)
+            .await
+            .map_err(SharedPortError::new)?;
+        if let Some(stream) = &stream {
+            disk.stats().record_slow_read(stream.size);
+        }
+        Ok(stream.map(convert))
     }
+}
 
-    let stream = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            return Err(PortError::unavailable("cache fetch cancelled"));
+fn map_store_error(digest: Digest, error: Arc<StoreError<SharedPortError>>) -> PortError {
+    match error.as_ref() {
+        StoreError::Upstream(source) => source.clone().into_port_error(),
+        StoreError::Missing => PortError::NotFound(gang_spi::Subject::Blob(digest)),
+        StoreError::Corrupt => PortError::rejected(Rejection::DigestMismatch, error),
+        StoreError::Interrupted => PortError::unavailable(error),
+        StoreError::Capacity(_) => PortError::rejected(Rejection::ResourceExhausted, error),
+        StoreError::Io(cause) if cause.kind() == io::ErrorKind::StorageFull => {
+            PortError::rejected(Rejection::ResourceExhausted, error)
         }
-        result = store.read_slow(digest, ByteRange::FULL) => result?,
-    };
-    let Some(stream) = stream else {
-        return Ok(FlightOutcome::Missing);
-    };
-
-    match disk
-        .write_with_mode_scoped(digest, stream, executable, scope)
-        .await?
-    {
-        WriteOutcome::Cached => {
-            disk.stats().record_slow_read(digest.size());
-            Ok(FlightOutcome::CachedFromSlow)
-        }
-        WriteOutcome::Bypassed => Ok(FlightOutcome::Bypassed),
+        StoreError::Io(_) => PortError::backend(error),
     }
 }
 
@@ -505,7 +570,7 @@ where
             return Ok(Some(stream));
         }
 
-        if !disk.can_admit(digest.size()) {
+        if self.attempt.is_none() {
             let slow_stream = self.read_slow(digest, range).await?;
             if let Some(stream) = &slow_stream {
                 disk.stats().record_slow_read(stream.size);
@@ -513,41 +578,10 @@ where
             return Ok(slow_stream);
         }
 
-        let key = CacheKey::new(digest, BlobMode::Plain);
-        loop {
-            let (outcome, was_leader) = self.coalesce_fetch(key, false).await?;
-            match outcome {
-                FlightOutcome::Missing => return Ok(None),
-                FlightOutcome::Bypassed => {
-                    let slow_stream = self.read_slow(digest, range).await?;
-                    if let Some(stream) = &slow_stream {
-                        disk.stats().record_slow_read(stream.size);
-                    }
-                    return Ok(slow_stream);
-                }
-                FlightOutcome::CachedFromSlow | FlightOutcome::CachedFromFast => {
-                    if range.offset > digest.size() {
-                        return Err(PortError::refused(Rejection::OutOfRange));
-                    }
-                    if was_leader && outcome == FlightOutcome::CachedFromSlow {
-                        if let Some(stream) =
-                            read_cached_range_without_stats(disk, digest, range).await?
-                        {
-                            return Ok(Some(stream));
-                        }
-                    } else if let Some(stream) = disk.read(digest, range).await? {
-                        self.record_local_hit(stream.size);
-                        return Ok(Some(stream));
-                    }
-                    if !disk.can_admit(digest.size()) {
-                        let slow_stream = self.read_slow(digest, range).await?;
-                        if let Some(stream) = &slow_stream {
-                            disk.stats().record_slow_read(stream.size);
-                        }
-                        return Ok(slow_stream);
-                    }
-                }
-            }
+        match self.acquire_lease(digest, false).await {
+            Ok(lease) => lease_stream(lease, digest, range).map(Some),
+            Err(PortError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -597,6 +631,45 @@ where
         self.shutdown_inflight().await;
         self.inner.slow.shutdown().await;
     }
+}
+
+fn lease_stream(
+    lease: FileLease,
+    digest: Digest,
+    range: ByteRange,
+) -> Result<BlobStream, PortError> {
+    let available = digest
+        .size()
+        .checked_sub(range.offset)
+        .ok_or_else(|| PortError::refused(Rejection::OutOfRange))?;
+    let size = range
+        .limit
+        .map_or(available, |limit| available.min(limit.get()));
+    let chunks = stream::unfold(Some((lease, range.offset, size)), |state| async move {
+        let (lease, offset, remaining) = state?;
+        if remaining == 0 {
+            return None;
+        }
+        let count = usize::try_from(remaining.min(READ_CHUNK_SIZE_U64)).unwrap_or(READ_CHUNK_SIZE);
+        let read = tokio::task::spawn_blocking(move || {
+            let mut bytes = vec![0; count];
+            lease.read_exact_at(&mut bytes, offset)?;
+            Ok::<_, io::Error>((Bytes::from(bytes), lease))
+        })
+        .await;
+        match read {
+            Ok(Ok((bytes, lease))) => Some((
+                Ok(bytes),
+                Some((lease, offset + count as u64, remaining - count as u64)),
+            )),
+            Ok(Err(error)) => Some((Err(PortError::backend(error)), None)),
+            Err(error) => Some((Err(PortError::backend(error)), None)),
+        }
+    });
+    Ok(BlobStream {
+        size,
+        chunks: Box::pin(chunks),
+    })
 }
 
 fn channel_to_stream(
@@ -783,6 +856,18 @@ async fn read_cached_range_without_stats(
 }
 
 #[cfg(test)]
+pub(crate) struct TestQuota;
+
+#[cfg(test)]
+impl Quota for TestQuota {
+    type Charge = ();
+
+    fn reserve(&self, _bytes: u64) -> Result<Self::Charge, Capacity> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::fs;
@@ -800,8 +885,32 @@ mod tests {
     use parking_lot::Mutex;
     use tokio::sync::Notify;
 
-    use super::{FetchOutcome, ReadStats, Tiered};
+    use super::{FetchOutcome, ReadStats, TestQuota, Tiered};
     use crate::disk::DiskCas;
+
+    #[derive(Clone)]
+    struct CountingQuota(Arc<AtomicUsize>);
+
+    struct TestCharge(Arc<AtomicUsize>);
+
+    impl vfs_store::QuotaCharge for TestCharge {
+        fn mark_allocated(&mut self) {}
+    }
+
+    impl Drop for TestCharge {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl vfs_store::Quota for CountingQuota {
+        type Charge = TestCharge;
+
+        fn reserve(&self, _bytes: u64) -> Result<Self::Charge, vfs_store::Capacity> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(TestCharge(Arc::clone(&self.0)))
+        }
+    }
 
     struct TempDir {
         directory: tempfile::TempDir,
@@ -961,17 +1070,16 @@ mod tests {
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
             slow.set_read_gate(Arc::clone(&entered), Arc::clone(&release));
-            let tiered = Tiered::new(fast.clone(), Arc::clone(&slow));
+            let tiered = Tiered::new(fast.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
 
             let mut fetch = Box::pin(tiered.fetch_to_local(digest, false));
-            assert!(futures::poll!(fetch.as_mut()).is_pending());
-            entered.notified().await;
+            tokio::select! {
+                () = entered.notified() => {}
+                result = &mut fetch => panic!("slow read must be gated, got {result:?}"),
+            }
             drop(fetch);
-
-            let mut shutdown = Box::pin(tiered.shutdown());
-            assert!(futures::poll!(shutdown.as_mut()).is_pending());
-            assert_eq!(slow.shutdown_calls.load(Ordering::SeqCst), 0);
-            shutdown.await;
+            tiered.drain_attempt().await;
+            tiered.shutdown().await;
 
             assert_eq!(slow.shutdown_calls.load(Ordering::SeqCst), 1);
             assert!(fast.read(digest, ByteRange::FULL).await?.is_none());
@@ -981,38 +1089,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_cancels_never_ending_stream_and_joins_held_writer() -> TestResult {
+    async fn cancelled_stream_releases_staging_before_attempt_drain() -> TestResult {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let dir = TempDir::new()?;
-            let fast = DiskCas::open(dir.path(), 1024).await?;
+            let allocations = Arc::new(AtomicUsize::new(0));
+            let fast =
+                DiskCas::open_with_quota(dir.path(), 1024, CountingQuota(Arc::clone(&allocations)))
+                    .await?;
             let slow = Arc::new(MockSlowStore::default());
             let digest = slow.insert(b"unfinished-stream");
             let stalled = Arc::new(Notify::new());
             *slow.stalled_stream.lock() = Some(Arc::clone(&stalled));
-            let writing = Arc::new(Notify::new());
-            let (release, gate) = tokio::sync::oneshot::channel();
-            fast.gate_next_write(Arc::clone(&writing), gate);
-            let tiered = Tiered::new(fast.clone(), Arc::clone(&slow));
+            let tiered = Tiered::new(fast.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
 
             let mut fetch = Box::pin(tiered.fetch_to_local(digest, false));
-            assert!(futures::poll!(fetch.as_mut()).is_pending());
-            writing.notified().await;
-            stalled.notified().await;
+            tokio::select! {
+                () = stalled.notified() => {}
+                result = &mut fetch => panic!("stream must stall, got {result:?}"),
+            }
+            assert_eq!(allocations.load(Ordering::SeqCst), 1);
             drop(fetch);
+            tiered.drain_attempt().await;
 
-            let mut shutdown = Box::pin(tiered.shutdown_inflight());
-            let pending = futures::poll!(shutdown.as_mut()).is_pending();
-            // Always release the blocking pool before any assertion can unwind the runtime.
-            let released = release.send(());
-            assert!(
-                pending,
-                "shutdown released ownership while the disk writer was held"
-            );
-            released.map_err(|()| "writer gate closed")?;
-            shutdown.await;
-
+            assert_eq!(allocations.load(Ordering::SeqCst), 0);
             assert!(fast.pin_attempt(digest, false).is_none());
             assert!(fast.read(digest, ByteRange::FULL).await?.is_none());
+            assert_eq!(fast.usage().ok_or("cache usage")?.used, 0);
             assert_eq!(
                 fs::read_dir(fast.root().join(crate::TMP_DIR_NAME))?.count(),
                 0
@@ -1034,10 +1136,12 @@ mod tests {
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
             slow.set_read_gate(Arc::clone(&entered), Arc::clone(&release));
-            let tiered = Tiered::new(fast.clone(), Arc::clone(&slow));
+            let tiered = Tiered::new(fast.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
             let mut leader = Box::pin(tiered.fetch_to_local(digest, false));
-            assert!(futures::poll!(leader.as_mut()).is_pending());
-            entered.notified().await;
+            tokio::select! {
+                () = entered.notified() => {}
+                result = &mut leader => panic!("slow read must be gated, got {result:?}"),
+            }
             let mut follower = Box::pin(tiered.fetch_to_local(digest, false));
             assert!(futures::poll!(follower.as_mut()).is_pending());
             drop(leader);
@@ -1056,7 +1160,7 @@ mod tests {
         let dir = TempDir::new()?;
         let fast = DiskCas::open(dir.path(), 4).await?;
         let slow = Arc::new(MockSlowStore::default());
-        let tiered = Tiered::new(fast.clone(), Arc::clone(&slow));
+        let tiered = Tiered::new(fast.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
         let payload = Bytes::from_static(b"larger than fast capacity");
         let digest = Digest::from_bytes(&payload);
         tiered
@@ -1079,7 +1183,7 @@ mod tests {
         let dir = TempDir::new()?;
         let fast = DiskCas::open(dir.path(), 1024 * 1024).await?;
         let slow = Arc::new(MockSlowStore::default());
-        let tiered = Tiered::new(fast, slow);
+        let tiered = Tiered::new(fast, slow).for_attempt(TestQuota);
         content_store_contract(&tiered).await
     }
 
@@ -1088,7 +1192,7 @@ mod tests {
         let dir = TempDir::new()?;
         let fast = DiskCas::open(dir.path(), 1024 * 1024).await?;
         let slow = Arc::new(MockSlowStore::default());
-        let tiered = Tiered::new(fast.clone(), Arc::clone(&slow));
+        let tiered = Tiered::new(fast.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
 
         // Empty digest short-circuits without touching slow store.
         assert!(matches!(
@@ -1166,7 +1270,7 @@ mod tests {
         let release = Arc::new(Notify::new());
         slow.set_read_gate(Arc::clone(&entered), Arc::clone(&release));
 
-        let tiered = Tiered::new(fast.clone(), Arc::clone(&slow));
+        let tiered = Tiered::new(fast.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
         let leader_store = tiered.track_reads();
         let follower_store = tiered.track_reads();
 
@@ -1217,6 +1321,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn eager_and_lazy_reads_share_admitted_fetch() -> TestResult {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let dir = TempDir::new()?;
+            let fast = DiskCas::open(dir.path(), 1024).await?;
+            let slow = Arc::new(MockSlowStore::default());
+            let payload = b"eager and lazy input";
+            let digest = slow.insert(payload);
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            slow.set_read_gate(Arc::clone(&entered), Arc::clone(&release));
+            let tiered = Tiered::new(fast, Arc::clone(&slow)).for_attempt(TestQuota);
+
+            let mut eager = Box::pin(tiered.fetch_to_local(digest, false));
+            tokio::select! {
+                () = entered.notified() => {}
+                result = &mut eager => panic!("slow read must be gated, got {result:?}"),
+            }
+            let mut lazy = Box::pin(tiered.acquire_lease(digest, false));
+            assert!(futures::poll!(lazy.as_mut()).is_pending());
+            release.notify_one();
+            assert!(matches!(eager.await?, FetchOutcome::Cached(_)));
+            let mut contents = [0; b"eager and lazy input".len()];
+            lazy.await?.read_exact_at(&mut contents, 0)?;
+            assert_eq!(&contents, payload);
+            assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn disk_cas_never_evicts_a_live_content_lease() -> TestResult {
+        let dir = TempDir::new()?;
+        let allocations = Arc::new(AtomicUsize::new(0));
+        let fast = DiskCas::open_with_quota(dir.path(), 4, CountingQuota(Arc::clone(&allocations)))
+            .await?;
+        let slow = Arc::new(MockSlowStore::default());
+        let first = slow.insert(b"hold");
+        let second = slow.insert(b"next");
+        let tiered = Tiered::new(fast.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
+        let lease = tiered.acquire_lease(first, false).await?;
+        assert!(lease.is_resident());
+        assert!(matches!(
+            tiered.fetch_to_local(second, false).await?,
+            FetchOutcome::Bypassed
+        ));
+        let mut bytes = [0; 4];
+        lease.read_exact_at(&mut bytes, 0)?;
+        assert_eq!(&bytes, b"hold");
+        assert_eq!(allocations.load(Ordering::SeqCst), 1);
+        assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+
+        drop(lease);
+        assert_eq!(allocations.load(Ordering::SeqCst), 0);
+        let FetchOutcome::Cached(pin) = tiered.fetch_to_local(second, false).await? else {
+            return Err("released lease should make room for new resident".into());
+        };
+        assert!(fast.pin_attempt(first, false).is_none());
+        assert_eq!(allocations.load(Ordering::SeqCst), 1);
+        assert_eq!(slow.read_calls.load(Ordering::SeqCst), 2);
+        drop(pin);
+        tiered.shutdown().await;
+        assert_eq!(allocations.load(Ordering::SeqCst), 0);
+        assert!(fast.can_admit(second.size()));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn oversized_or_pinned_budget_bypasses_and_streams_direct_to_action_dir() -> TestResult {
         let dir = TempDir::new()?;
         let small = b"pinned-ok";
@@ -1228,7 +1400,7 @@ mod tests {
         let slow = Arc::new(MockSlowStore::default());
         slow.insert(big);
 
-        let tiered = Tiered::new(fast.clone(), Arc::clone(&slow));
+        let tiered = Tiered::new(fast.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
         tiered
             .write(
                 small_digest,
@@ -1246,11 +1418,10 @@ mod tests {
 
         // Direct bypass streams directly into action directory with executable permissions.
         let action_bin = dir.path().join("work/attempt-1/bin/tool");
-        assert!(
-            tiered
-                .fetch_direct_to(big_digest, &action_bin, true)
-                .await?
-        );
+        let owned = tiered
+            .fetch_direct_to(big_digest, &action_bin, true)
+            .await?
+            .ok_or("direct input")?;
         assert_eq!(fs::read(&action_bin)?, big);
         assert_eq!(
             fs::metadata(&action_bin)?.permissions().mode() & 0o777,
@@ -1269,6 +1440,8 @@ mod tests {
             .await?
             .ok_or("oversized blob readable via slow fallback")?;
         assert_eq!(read_back.collect().await?.as_ref(), big);
+        fs::remove_file(&action_bin)?;
+        drop(owned);
         Ok(())
     }
 }

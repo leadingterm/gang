@@ -13,6 +13,7 @@ mod lru;
 mod pins;
 mod remote;
 mod resource;
+mod scratch;
 mod small_blobs;
 mod stats;
 mod tiered;
@@ -36,7 +37,11 @@ pub use lru::{BlobMode, CacheKey, EvictedEntry, InsertOutcome, PinKind, SHARD_CO
 pub use pins::CasPin;
 pub use remote::{RemoteCas, RemoteCasConfig};
 pub use resource::{ResourceName, ResourceNameError};
+pub use scratch::{
+    AttemptQuota, AttemptReservation, ScratchCharge, ScratchLedger, ScratchUsage, StoreCharge,
+    StoreQuota, StoreScratchUsage,
+};
 pub use small_blobs::{SmallBlobCache, SmallBlobStats};
 pub use stats::CasStats;
-pub use tiered::{FetchOutcome, ReadStats, Tiered};
+pub use tiered::{FetchOutcome, OwnedInput, ReadStats, Tiered};
 pub use trees::{EvictedTree, TreeCache, TreeCacheConfig, TreeLease};

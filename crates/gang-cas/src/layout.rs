@@ -9,7 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gang_types::Digest;
 use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
+use rustix::process::Gid;
 use sha2::{Digest as _, Sha256};
+use vfs_store::{FilePolicy, ObjectPath, PartitionLayout};
 
 #[cfg(target_os = "linux")]
 use rustix::fs::{CWD, ioctl_ficlone, linkat};
@@ -23,6 +25,40 @@ use std::os::fd::AsRawFd as _;
 use std::sync::atomic::AtomicBool;
 
 use crate::lru::{BlobMode, CacheKey};
+
+pub(crate) struct GangLayout;
+
+impl PartitionLayout for GangLayout {
+    type Key = CacheKey;
+
+    fn object_path(&self, key: &CacheKey) -> io::Result<ObjectPath> {
+        ObjectPath::new(
+            shard_dir_name(&key.digest).into(),
+            entry_file_name(*key).into(),
+        )
+    }
+
+    fn parse_object(&self, shard: &str, file: &str, observed_size: u64) -> Option<CacheKey> {
+        let (digest, mode) = parse_entry_name(file)?;
+        (observed_size == digest.size() && shard == shard_dir_name(&digest))
+            .then_some(CacheKey::new(digest, mode))
+    }
+
+    fn file_policy(&self, key: &CacheKey) -> FilePolicy {
+        FilePolicy {
+            mode: file_mode(key.mode),
+            timestamp: Some(deterministic_mtime()),
+        }
+    }
+
+    fn directory_mode(&self) -> Mode {
+        Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH
+    }
+
+    fn group(&self) -> Option<Gid> {
+        None
+    }
+}
 
 /// Unix timestamp for `2000-01-01T00:00:00Z` applied to every stored CAS file.
 pub const DETERMINISTIC_MTIME_SECS: u64 = 946_684_800;
@@ -171,7 +207,9 @@ pub fn scan_cas_root(root: &Path) -> io::Result<ScanReport> {
             removed = removed.saturating_add(1);
         }
     }
-    fs::create_dir_all(root.join(TMP_DIR_NAME))?;
+    let temp = root.join(TMP_DIR_NAME);
+    fs::create_dir_all(&temp)?;
+    fchmod(File::open(temp)?, Mode::RWXU)?;
 
     let mut shard_dirs = Vec::new();
     for entry_res in fs::read_dir(root)? {
@@ -348,8 +386,7 @@ impl From<io::Error> for VerifiedWriteError {
     }
 }
 
-/// Streaming SHA-256 verifying writer targeting either `DiskCas` (`O_TMPFILE` / `<cas>/tmp`) or a
-/// direct destination path (bypass path).
+/// Streaming SHA-256 verifying writer for authoritative `DiskCas` writes.
 pub struct VerifiedWriter {
     file: File,
     hasher: Sha256,
@@ -369,12 +406,6 @@ enum WriterTarget {
         tmp_dir: rustix::fd::OwnedFd,
         tmp_name: String,
         shard_dir: rustix::fd::OwnedFd,
-        dest_name: String,
-        guard: TempFileGuard,
-    },
-    DirectPath {
-        parent_dir: rustix::fd::OwnedFd,
-        tmp_name: String,
         dest_name: String,
         guard: TempFileGuard,
     },
@@ -435,47 +466,6 @@ impl VerifiedWriter {
                 tmp_dir,
                 tmp_name,
                 shard_dir,
-                dest_name,
-                guard,
-            },
-        })
-    }
-
-    /// Opens a staged writer directly in the parent directory of `dest` (for the bypass path).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `dest` has no filename/parent or the temp file cannot be created.
-    pub fn open_direct(dest: &Path, expected: Digest, mode: BlobMode) -> io::Result<Self> {
-        let parent = dest.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "direct destination path has no parent directory",
-            )
-        })?;
-        let dest_name = dest
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "direct destination filename is missing or non-UTF-8",
-                )
-            })?
-            .to_owned();
-        fs::create_dir_all(parent)?;
-        let parent_dir = open_dir(parent)?;
-        let tmp_name = unique_temp_name("bypass");
-        let (file, guard) = create_exclusive_temp(&parent_dir, &tmp_name)?;
-        Ok(Self {
-            file,
-            hasher: Sha256::new(),
-            written: 0,
-            expected,
-            mode,
-            target: WriterTarget::DirectPath {
-                parent_dir,
-                tmp_name,
                 dest_name,
                 guard,
             },
@@ -590,22 +580,6 @@ fn publish_target(file: File, target: WriterTarget) -> io::Result<()> {
             }
 
             renameat(&tmp_dir, tmp_name.as_str(), &shard_dir, dest_name.as_str())?;
-            guard.persist();
-            Ok(())
-        }
-        WriterTarget::DirectPath {
-            parent_dir,
-            tmp_name,
-            dest_name,
-            guard,
-        } => {
-            drop(file);
-            renameat(
-                &parent_dir,
-                tmp_name.as_str(),
-                &parent_dir,
-                dest_name.as_str(),
-            )?;
             guard.persist();
             Ok(())
         }

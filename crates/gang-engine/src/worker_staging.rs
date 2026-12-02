@@ -21,18 +21,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt as _;
 use gang_cas::{
-    BlobMode, BlockingScope, CacheKey, CasPin, DiskCas, FetchOutcome, Tiered, TreeCache, TreeLease,
+    BlobMode, BlockingScope, CacheKey, CasPin, DiskCas, FetchOutcome, OwnedInput, Tiered,
+    TreeCache, TreeLease,
 };
 use gang_config::WorkerConfig;
 use gang_reapi::build::bazel::remote::execution::v2 as reapi;
 use gang_reapi::build::bazel::remote::execution::v2::content_addressable_storage_client::ContentAddressableStorageClient;
 use gang_reapi::from_proto;
 use gang_reapi::leadingterm::gang::worker::v1 as worker_proto;
-use gang_spi::{ByteRange, ContentStore, MAX_RO_BINDS, PortError};
+use gang_spi::{ByteRange, ContentStore, MAX_RO_BINDS, PortError, Rejection};
 use gang_types::{AttemptId, AttemptIdError, Digest, NonZeroBytes};
 use parking_lot::Mutex;
 use prost::Message as _;
 use tonic::transport::Channel;
+
+use gang_cas::ScratchLedger;
 
 /// Maximum REAPI directory tree nesting depth accepted during staging.
 const MAX_TREE_DEPTH: usize = 256;
@@ -123,6 +126,7 @@ pub struct StagedAttempt {
     read_only_trees: Vec<BoundTree>,
     tree_leases: Vec<TreeLease>,
     blob_pins: Vec<CasPin>,
+    _owned_inputs: Vec<OwnedInput>,
 }
 
 impl StagedAttempt {
@@ -464,10 +468,16 @@ where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
     S: ContentStore,
 {
+    create_dir(work_root)?;
+    let ledger = ScratchLedger::new(work_root.to_owned());
+    let reservation = ledger
+        .try_admit(assign.reservation.as_ref().map_or(0, |r| r.disk_bytes))
+        .map_err(|_| PortError::refused(Rejection::ResourceExhausted))?;
+    let tiered = tiered.for_attempt(reservation.quota());
     stage_attempt_with_scope(
         assign,
         work_root,
-        tiered,
+        &tiered,
         tree_cache,
         dir_cache,
         remote_tree,
@@ -617,78 +627,83 @@ where
     let tmp_dir = attempt_dir.join("tmp");
 
     let guard = cleanup_dir_on_drop.then(|| AttemptDirGuard::new(attempt_dir.clone()));
+    let result = async {
+        let (read_only_trees, tree_leases, bound_prefixes) = bind_read_only_trees(
+            &inventory,
+            dir_map,
+            &work_dir,
+            cwd_rel,
+            output_paths_rel,
+            tree_cache,
+            tiered,
+            config,
+        )
+        .await?;
 
-    let (read_only_trees, tree_leases, bound_prefixes) = bind_read_only_trees(
-        &inventory,
-        dir_map,
-        &work_dir,
-        cwd_rel,
-        output_paths_rel,
-        tree_cache,
-        tiered,
-        config,
-    )
-    .await?;
+        let (unbound_files, unbound_dirs, unbound_symlinks) =
+            partition_unbound(inventory, &bound_prefixes);
 
-    let (unbound_files, unbound_dirs, unbound_symlinks) =
-        partition_unbound(inventory, &bound_prefixes);
+        let (blob_pins, bypassed_keys) =
+            fetch_unbound_blobs(&unbound_files, tiered, config.download_concurrency).await?;
 
-    let (blob_pins, bypassed_keys) =
-        fetch_unbound_blobs(&unbound_files, tiered, config.download_concurrency).await?;
+        let output_parents = output_parent_dirs(&working_dir, &command)?;
+        let mount_points: Vec<PathBuf> = read_only_trees
+            .iter()
+            .map(|bound| bound.target.clone())
+            .collect();
 
-    let output_parents = output_parent_dirs(&working_dir, &command)?;
-    let mount_points: Vec<PathBuf> = read_only_trees
-        .iter()
-        .map(|bound| bound.target.clone())
-        .collect();
+        materialize_workspace(
+            &work_dir,
+            &working_dir,
+            &tmp_dir,
+            &unbound_dirs,
+            &mount_points,
+            &output_parents,
+            &unbound_files,
+            &unbound_symlinks,
+            &bypassed_keys,
+            tiered.disk(),
+            blocking,
+            #[cfg(test)]
+            before_materialize,
+        )
+        .await?;
 
-    materialize_workspace(
-        &work_dir,
-        &working_dir,
-        &tmp_dir,
-        &unbound_dirs,
-        &mount_points,
-        &output_parents,
-        &unbound_files,
-        &unbound_symlinks,
-        &bypassed_keys,
-        tiered.disk(),
-        blocking,
-        #[cfg(test)]
-        before_materialize,
-    )
-    .await?;
+        if blocking.is_some_and(BlockingScope::is_cancelled) {
+            return Err(StagingError::Cancelled);
+        }
 
-    if blocking.is_some_and(BlockingScope::is_cancelled) {
-        return Err(StagingError::Cancelled);
+        let owned_inputs = stream_bypassed_files(
+            &unbound_files,
+            &bypassed_keys,
+            &work_dir,
+            tiered,
+            config.download_concurrency,
+            blocking,
+        )
+        .await?;
+
+        Ok(StagedAttempt {
+            attempt_id,
+            attempt_dir,
+            work_dir,
+            working_dir,
+            tmp_dir,
+            action,
+            command,
+            read_only_trees,
+            tree_leases,
+            blob_pins,
+            _owned_inputs: owned_inputs,
+        })
     }
-
-    stream_bypassed_files(
-        &unbound_files,
-        &bypassed_keys,
-        &work_dir,
-        tiered,
-        config.download_concurrency,
-        blocking,
-    )
-    .await?;
-
-    if let Some(guard) = guard {
+    .await;
+    if result.is_err() {
+        tiered.drain_attempt().await;
+    } else if let Some(guard) = guard {
         guard.disarm();
     }
-
-    Ok(StagedAttempt {
-        attempt_id,
-        attempt_dir,
-        work_dir,
-        working_dir,
-        tmp_dir,
-        action,
-        command,
-        read_only_trees,
-        tree_leases,
-        blob_pins,
-    })
+    result
 }
 
 async fn expand_missing_input_blobs<F, S>(
@@ -1831,13 +1846,13 @@ async fn stream_bypassed_files<F, S>(
     tiered: &Tiered<F, S>,
     concurrency: NonZeroUsize,
     blocking: Option<&BlockingScope>,
-) -> Result<(), StagingError>
+) -> Result<Vec<OwnedInput>, StagingError>
 where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
     S: ContentStore,
 {
     if bypassed_keys.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if blocking.is_some_and(BlockingScope::is_cancelled) {
         return Err(StagingError::Cancelled);
@@ -1855,31 +1870,21 @@ where
         })
         .collect();
 
-    let results: Vec<Result<(), StagingError>> = futures::stream::iter(direct_jobs)
+    let results: Vec<Result<OwnedInput, StagingError>> = futures::stream::iter(direct_jobs)
         .map(|(digest, executable, dest)| async move {
-            let found = if let Some(scope) = blocking {
-                tiered
-                    .fetch_direct_to_scoped(digest, &dest, executable, scope)
-                    .await?
-            } else {
-                tiered.fetch_direct_to(digest, &dest, executable).await?
-            };
-            if !found {
-                return Err(StagingError::MissingBlobs {
+            tiered
+                .fetch_direct_to(digest, &dest, executable)
+                .await?
+                .ok_or_else(|| StagingError::MissingBlobs {
                     kind: "input file",
                     digests: vec![digest],
-                });
-            }
-            Ok(())
+                })
         })
         .buffer_unordered(concurrency.get())
         .collect()
         .await;
 
-    for result in results {
-        result?;
-    }
-    Ok(())
+    results.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -1901,6 +1906,8 @@ mod tests {
     use gang_types::{AttemptId, Digest, NonZeroBytes, Percent};
     use prost::Message as _;
     use tempfile::TempDir;
+
+    use gang_cas::ScratchLedger;
 
     use super::{
         BlockingScope, DirectoryCache, StageConfig, StagingError, stage_attempt,
@@ -2304,6 +2311,11 @@ mod tests {
         // Tiny DiskCas budget forces both 128-byte blobs onto the bypassed streaming path.
         let disk = DiskCas::open(tmp.path().join("cas"), 16).await?;
         let tiered = Tiered::new(disk, slow.clone());
+        let ledger = ScratchLedger::new(tmp.path().to_owned());
+        let reservation = ledger
+            .try_admit(0)
+            .map_err(|_| "scratch admission failed")?;
+        let tiered = tiered.for_attempt(reservation.quota());
         let dir_cache = DirectoryCache::new(NonZeroBytes::mib(1));
 
         let first = slow.insert(Bytes::from(vec![b'a'; 128]));
@@ -2895,11 +2907,12 @@ mod tests {
     async fn stages_bypassed_blobs_directly() -> TestResult {
         let tmp = TempDir::new()?;
         let slow = MemoryContentStore::new();
-        let disk = DiskCas::open(tmp.path().join("cas"), 8).await?;
+        let disk = DiskCas::open(tmp.path().join("cas"), 16).await?;
         let tiered = Tiered::new(disk, slow.clone());
         let dir_cache = DirectoryCache::new(NonZeroBytes::mib(1));
 
-        let big_blob = slow.insert(Bytes::from_static(b"0123456789abcdef"));
+        let payload = vec![b'a'; 128];
+        let big_blob = slow.insert(Bytes::from(payload.clone()));
         let root = make_dir(&slow, vec![("big.sh", big_blob, true)], vec![], vec![])?;
         let valid_cmd = reapi::Command {
             arguments: vec!["./big.sh".to_owned()],
@@ -2929,7 +2942,7 @@ mod tests {
         )
         .await?;
         let big_path = staged.work_dir().join("big.sh");
-        assert_eq!(fs::read(&big_path)?, b"0123456789abcdef");
+        assert_eq!(fs::read(&big_path)?, payload);
         assert_eq!(fs::metadata(&big_path)?.permissions().mode() & 0o111, 0o111);
         Ok(())
     }
@@ -3166,6 +3179,11 @@ mod tests {
         let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
         let slow = MemoryContentStore::new();
         let tiered = Tiered::new(disk, slow.clone());
+        let ledger = ScratchLedger::new(tmp.path().to_owned());
+        let reservation = ledger
+            .try_admit(0)
+            .map_err(|_| "scratch admission failed")?;
+        let tiered = tiered.for_attempt(reservation.quota());
         let dir_cache = DirectoryCache::new(NonZeroBytes::mib(8));
 
         let payload = slow.insert(Bytes::from_static(b"hello-stage"));
@@ -3248,6 +3266,11 @@ mod tests {
         let disk = DiskCas::open(tmp.path().join("cas"), 16).await?;
         let slow = MemoryContentStore::new();
         let tiered = Tiered::new(disk, slow.clone());
+        let ledger = ScratchLedger::new(tmp.path().to_owned());
+        let reservation = ledger
+            .try_admit(0)
+            .map_err(|_| "scratch admission failed")?;
+        let tiered = tiered.for_attempt(reservation.quota());
         let dir_cache = DirectoryCache::new(NonZeroBytes::mib(8));
 
         let payload = Bytes::from(vec![b'b'; 128]);

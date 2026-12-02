@@ -1,9 +1,25 @@
 use crate::errors::Capacity;
 
+/// Lifetime charge, initially a promise against available storage.
+pub trait QuotaCharge: Send + Sync + 'static {
+    /// Converts the reserved promise to bytes already allocated at verified publication.
+    fn mark_allocated(&mut self);
+}
+
+impl<Charge: QuotaCharge + ?Sized> QuotaCharge for Box<Charge> {
+    fn mark_allocated(&mut self) {
+        (**self).mark_allocated();
+    }
+}
+
+impl QuotaCharge for () {
+    fn mark_allocated(&mut self) {}
+}
+
 /// The physical storage owner charges bytes before the store starts a transfer.
 pub trait Quota: Sync {
     /// Exact charge released by drop. A charge can outlive the request that paid for it.
-    type Charge: Send + Sync + 'static;
+    type Charge: QuotaCharge;
 
     /// Charges `bytes` against the backing volume before allocating a file or streaming a body.
     ///

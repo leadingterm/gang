@@ -1,11 +1,13 @@
+use std::ffi::OsString;
 use std::fs::{File, FileTimes};
 use std::io::{self, Write as _};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use rustix::fs::{
     AtFlags, Dev, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, fchown, flock, fstat,
-    linkat, mkdirat, openat, statat, unlinkat,
+    linkat, mkdirat, openat, renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::process::Gid;
@@ -120,15 +122,22 @@ impl Files {
     }
 
     pub(crate) fn stage(&self) -> io::Result<Staging<'_>> {
+        self.stage_at(&self.temp)
+    }
+
+    pub(crate) fn stage_at<'directory>(
+        &self,
+        directory: &'directory File,
+    ) -> io::Result<Staging<'directory>> {
         loop {
             let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
             let name = format!("stage-{}-{sequence}", std::process::id());
             let create =
                 OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            match openat(&self.temp, name.as_str(), create, Mode::RUSR | Mode::WUSR) {
+            match openat(directory, name.as_str(), create, Mode::RUSR | Mode::WUSR) {
                 Ok(fd) => {
                     return Ok(Staging {
-                        files: self,
+                        directory,
                         name,
                         writer: File::from(fd),
                         unlinked: false,
@@ -138,6 +147,24 @@ impl Files {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    pub(crate) fn publish(&self, staging: &Staging<'_>, path: &ObjectPath) -> io::Result<()> {
+        let shard = ensure_directory(
+            &self.root,
+            &path.shard,
+            self.directory_mode,
+            self.group,
+            self.device,
+        )?;
+        staging.link(&shard, Path::new(&*path.file))
+    }
+
+    pub(crate) fn finish(&self, staging: &Staging<'_>, policy: FilePolicy) -> io::Result<File> {
+        staging.set_policy(policy, self.group)?;
+        let file = staging.open_read_only()?;
+        check_file(&file, policy, self.group, self.device)?;
+        Ok(file)
     }
 
     pub(crate) fn open(&self, path: &ObjectPath, policy: FilePolicy) -> io::Result<Option<File>> {
@@ -221,11 +248,51 @@ impl Files {
     }
 }
 
-pub(crate) struct Staging<'partition> {
-    files: &'partition Files,
+pub(crate) struct Staging<'directory> {
+    directory: &'directory File,
     name: String,
     writer: File,
     unlinked: bool,
+}
+
+/// A newly published owned file not yet accepted by its caller.
+pub struct OwnedFile<Charge> {
+    cleanup: OwnedName,
+    charge: Charge,
+}
+
+struct OwnedName {
+    directory: File,
+    name: OsString,
+    armed: bool,
+}
+
+impl<Charge> OwnedFile<Charge> {
+    pub(crate) fn new(directory: File, name: OsString, charge: Charge) -> Self {
+        Self {
+            cleanup: OwnedName {
+                directory,
+                name,
+                armed: true,
+            },
+            charge,
+        }
+    }
+
+    /// Accepts the file and passes responsibility for its lifetime and quota to the caller.
+    #[must_use]
+    pub fn adopt(mut self) -> Charge {
+        self.cleanup.armed = false;
+        self.charge
+    }
+}
+
+impl Drop for OwnedName {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = unlinkat(&self.directory, self.name.as_os_str(), AtFlags::empty());
+        }
+    }
 }
 
 impl Staging<'_> {
@@ -233,8 +300,14 @@ impl Staging<'_> {
         self.writer.write_all(bytes)
     }
 
-    pub(crate) fn finish(&self, policy: FilePolicy) -> io::Result<File> {
-        if let Some(group) = self.files.group {
+    pub(crate) fn set_policy(&self, policy: FilePolicy, group: Option<Gid>) -> io::Result<()> {
+        if policy.mode.intersects(Mode::WUSR | Mode::WGRP | Mode::WOTH) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "writable backing mode",
+            ));
+        }
+        if let Some(group) = group {
             fchown(&self.writer, None, Some(group))?;
         }
         fchmod(&self.writer, policy.mode)?;
@@ -242,8 +315,12 @@ impl Staging<'_> {
             self.writer
                 .set_times(FileTimes::new().set_accessed(stamp).set_modified(stamp))?;
         }
+        Ok(())
+    }
+
+    fn open_read_only(&self) -> io::Result<File> {
         let file = File::from(openat(
-            &self.files.temp,
+            self.directory,
             &*self.name,
             READ_ONLY,
             Mode::empty(),
@@ -253,30 +330,28 @@ impl Staging<'_> {
         if expected.st_ino != observed.st_ino || expected.st_dev != observed.st_dev {
             return Err(io::Error::other("staged backing changed identity"));
         }
-        check_file(&file, policy, self.files.group, self.files.device)?;
         Ok(file)
     }
 
-    pub(crate) fn publish(&self, path: &ObjectPath) -> io::Result<()> {
-        let shard = ensure_directory(
-            &self.files.root,
-            &path.shard,
-            self.files.directory_mode,
-            self.files.group,
-            self.files.device,
-        )?;
+    fn link(&self, directory: &File, name: &Path) -> io::Result<()> {
         linkat(
-            &self.files.temp,
+            self.directory,
             &*self.name,
-            &shard,
-            &*path.file,
+            directory,
+            name,
             AtFlags::empty(),
         )?;
         Ok(())
     }
 
+    pub(crate) fn adopt(mut self, name: &Path) -> io::Result<()> {
+        renameat(self.directory, &*self.name, self.directory, name)?;
+        self.unlinked = true;
+        Ok(())
+    }
+
     pub(crate) fn unlink(mut self) -> io::Result<()> {
-        unlinkat(&self.files.temp, &*self.name, AtFlags::empty())?;
+        unlinkat(self.directory, &*self.name, AtFlags::empty())?;
         self.unlinked = true;
         Ok(())
     }
@@ -285,7 +360,7 @@ impl Staging<'_> {
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
         if !self.unlinked {
-            let _ = unlinkat(&self.files.temp, &*self.name, AtFlags::empty());
+            let _ = unlinkat(self.directory, &*self.name, AtFlags::empty());
         }
     }
 }

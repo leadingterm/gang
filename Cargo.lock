@@ -1844,6 +1844,8 @@ dependencies = [
  "tokio",
  "tonic",
  "tracing",
+ "vfs-mount",
+ "vfs-store",
  "zstd",
 ]
 

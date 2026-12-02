@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use vfs_view::DirectoryIndex;
 
 use crate::flight::FlightTable;
+use crate::jobs::{BlockingJobs, WorkScope};
 
 type ResultHandle<Directory, Failure> = Result<Arc<Directory>, Arc<Failure>>;
 
@@ -15,6 +16,7 @@ type ResultHandle<Directory, Failure> = Result<Arc<Directory>, Arc<Failure>>;
 pub struct DirectoryCache<Key: Copy + Eq + Hash, Directory, Failure> {
     index: Arc<Mutex<DirectoryIndex<Key, Arc<Directory>>>>,
     loads: FlightTable<Key, ResultHandle<Directory, Failure>>,
+    jobs: Arc<BlockingJobs>,
 }
 
 impl<Key, Directory, Failure> DirectoryCache<Key, Directory, Failure>
@@ -29,6 +31,7 @@ where
         Self {
             index: Arc::new(Mutex::new(DirectoryIndex::new(budget))),
             loads: FlightTable::new(),
+            jobs: Arc::default(),
         }
     }
 
@@ -90,13 +93,15 @@ where
             return Ok(entry);
         }
         let index = Arc::clone(&self.index);
-        let flight = self.loads.join(key, move || async move {
-            if let Some(entry) = index.lock().get(key).cloned() {
-                return Ok(entry);
-            }
-            let (entry, bytes) = load().await.map_err(Arc::new)?;
-            Ok(index.lock().intern(key, Arc::new(entry), bytes))
-        });
+        let (flight, _) =
+            self.loads
+                .join(key, &self.jobs, WorkScope::default(), move |_| async move {
+                    if let Some(entry) = index.lock().get(key).cloned() {
+                        return Ok(entry);
+                    }
+                    let (entry, bytes) = load().await.map_err(Arc::new)?;
+                    Ok(index.lock().intern(key, Arc::new(entry), bytes))
+                });
         flight.result().await.as_ref().clone()
     }
 }

@@ -15,22 +15,41 @@ use gang_spi::WorkerCacheStats;
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
 use gang_types::Digest;
 use parking_lot::Mutex;
+use rustix::fs::{FlockOperation, flock};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use vfs_store::{Capacity, Quota, Store};
 
 use crate::layout::{
-    self, VerifiedWriteError, VerifiedWriter, blob_path, copy_with_metadata, create_empty_file,
-    hardlink_or_reflink_file,
+    self, GangLayout, VerifiedWriteError, VerifiedWriter, blob_path, copy_with_metadata,
+    create_empty_file, hardlink_or_reflink_file,
 };
 use crate::lru::{BlobMode, CacheKey, InsertOutcome, PinKind, ResidencyPin, ShardedLru};
 use crate::pins::CasPin;
+use crate::scratch::ScratchLedger;
 use crate::stats::CasStats;
+use crate::tiered::SharedPortError;
 
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 const READ_CHUNK_SIZE_U64: u64 = 64 * 1024;
 const WRITE_CHANNEL_CAPACITY: usize = 8;
 
 static EVICT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) type Charge = Box<dyn vfs_store::QuotaCharge>;
+pub(crate) type VerifiedStore = Store<GangLayout, SharedPortError, Charge>;
+
+struct ErasedQuota<Q>(Q);
+
+impl<Q: Quota> Quota for ErasedQuota<Q> {
+    type Charge = Charge;
+
+    fn reserve(&self, bytes: u64) -> Result<Self::Charge, Capacity> {
+        self.0
+            .reserve(bytes)
+            .map(|charge| Box::new(charge) as Charge)
+    }
+}
 
 type BlockingTaskList = Vec<JoinHandle<()>>;
 
@@ -149,7 +168,7 @@ pub enum WriteOutcome {
     /// Evicting every unpinned entry still could not fit the blob within `budget_bytes`.
     ///
     /// Existing warm entries were left untouched; callers needing the bytes on disk should stream
-    /// directly to the action directory via [`DiskCas::write_verified_direct`].
+    /// directly to the action directory via [`crate::Tiered::fetch_direct_to`].
     Bypassed,
 }
 
@@ -157,9 +176,6 @@ enum WriteChunk {
     Data(Bytes),
     Commit,
 }
-
-#[cfg(test)]
-type WriteGate = (Arc<Notify>, Arc<Mutex<Option<oneshot::Receiver<()>>>>);
 
 /// Fast local `NVMe` content-addressed store backed by a 256-way sharded directory tree and a
 /// 16-way sharded O(1) LRU index.
@@ -173,9 +189,8 @@ struct DiskCasInner {
     root: PathBuf,
     budget_bytes: u64,
     lru: Arc<ShardedLru>,
+    verified: VerifiedStore,
     stats: CasStats,
-    #[cfg(test)]
-    write_gate: Mutex<Option<WriteGate>>,
 }
 
 impl DiskCas {
@@ -189,21 +204,43 @@ impl DiskCas {
     ///
     /// Returns [`PortError`] if `root` cannot be scanned or created.
     pub async fn open(root: impl AsRef<Path>, budget_bytes: u64) -> Result<Self, PortError> {
+        let quota = ScratchLedger::new(root.as_ref().to_path_buf()).store_quota();
+        Self::open_with_quota(root, budget_bytes, quota).await
+    }
+
+    /// Opens a disk CAS whose shared verified transfers use the supplied store-owned quota.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] if `root` cannot be scanned or created.
+    pub async fn open_with_quota(
+        root: impl AsRef<Path>,
+        budget_bytes: u64,
+        quota: impl Quota + Send + 'static,
+    ) -> Result<Self, PortError> {
         let root_path = root.as_ref().to_path_buf();
-        let report = tokio::task::spawn_blocking(move || {
+        let (root_path, lru, verified) = tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&root_path)?;
+            let directory = File::open(&root_path)?;
+            flock(&directory, FlockOperation::NonBlockingLockExclusive)?;
             let scan = layout::scan_cas_root(&root_path)?;
-            Ok::<_, io::Error>((root_path, scan))
+            let lru = Arc::new(ShardedLru::new());
+            for entry in scan.entries {
+                lru.insert_with_stamp(entry.key, entry.size, entry.stamp);
+            }
+            lru.rebuild_startup_order();
+            let verified = Store::open_indexed(
+                directory,
+                GangLayout,
+                budget_bytes,
+                Arc::clone(&lru),
+                ErasedQuota(quota),
+            )?;
+            Ok::<_, io::Error>((root_path, lru, verified))
         })
         .await
         .map_err(PortError::backend)?
         .map_err(PortError::backend)?;
-
-        let (root_path, scan) = report;
-        let lru = Arc::new(ShardedLru::new());
-        for entry in scan.entries {
-            lru.insert_with_stamp(entry.key, entry.size, entry.stamp);
-        }
-        lru.rebuild_startup_order();
 
         let stats = CasStats::new(budget_bytes);
         stats.set_size_bytes(lru.size_bytes());
@@ -213,9 +250,8 @@ impl DiskCas {
                 root: root_path,
                 budget_bytes,
                 lru,
+                verified,
                 stats,
-                #[cfg(test)]
-                write_gate: Mutex::new(None),
             }),
         };
 
@@ -223,6 +259,10 @@ impl DiskCas {
             cas.evict_and_unlink_until(budget_bytes).await?;
         }
         Ok(cas)
+    }
+
+    pub(crate) fn verified(&self) -> &VerifiedStore {
+        &self.inner.verified
     }
 
     /// Returns the filesystem root directory of this store.
@@ -246,7 +286,10 @@ impl DiskCas {
     /// Returns a [`WorkerCacheStats`] snapshot of this store's metrics.
     #[must_use]
     pub fn worker_cache_stats(&self) -> WorkerCacheStats {
-        self.inner.stats.worker_cache_stats()
+        WorkerCacheStats {
+            size_bytes: self.inner.lru.size_bytes(),
+            ..self.inner.stats.worker_cache_stats()
+        }
     }
 
     /// Returns distinct bytes currently held by [`PinKind::Tree`] pins.
@@ -266,23 +309,23 @@ impl DiskCas {
             && self.inner.lru.pinned_bytes().saturating_add(size) <= self.inner.budget_bytes
     }
 
-    /// Acquires an RAII [`PinKind::Attempt`] pin for `(digest, executable)` if resident.
+    /// Acquires an RAII [`PinKind::Lease`] pin for `(digest, executable)` if resident.
     ///
     /// [`Digest::EMPTY`] is always considered resident and returns an inert pin.
     #[must_use]
     pub fn pin_attempt(&self, digest: Digest, executable: bool) -> Option<CasPin> {
         let key = CacheKey::new(digest, BlobMode::from_executable(executable));
         if digest.is_empty() {
-            return Some(CasPin::inert(key, PinKind::Attempt, 0));
+            return Some(CasPin::inert(key, PinKind::Lease, 0));
         }
         self.inner
             .lru
-            .pin_generation(key, PinKind::Attempt)
+            .pin_generation(key, PinKind::Lease)
             .map(|generation| {
                 CasPin::new(
                     Arc::clone(&self.inner.lru),
                     key,
-                    PinKind::Attempt,
+                    PinKind::Lease,
                     digest.size(),
                     Some(generation),
                 )
@@ -424,29 +467,7 @@ impl DiskCas {
             }
         };
 
-        #[cfg(test)]
-        let on_write = self
-            .inner
-            .write_gate
-            .lock()
-            .take()
-            .map(|(entered, release)| {
-                Arc::new(move || {
-                    entered.notify_one();
-                    if let Some(release) = release.lock().take() {
-                        let _ = release.blocking_recv();
-                    }
-                }) as Arc<dyn Fn() + Send + Sync>
-            });
-        stream_into_verified_writer(
-            body,
-            writer,
-            Some((Arc::clone(&self.inner), key)),
-            scope,
-            #[cfg(test)]
-            on_write,
-        )
-        .await?;
+        stream_into_verified_writer(body, writer, (Arc::clone(&self.inner), key), scope).await?;
 
         if self.inner.lru.size_bytes() > self.inner.budget_bytes {
             self.evict_and_unlink_until_scoped(self.inner.budget_bytes, scope)
@@ -454,153 +475,6 @@ impl DiskCas {
         }
 
         Ok(WriteOutcome::Cached)
-    }
-
-    /// Streams `body` directly to `dest` (bypassing `DiskCas` admission and eviction), verifies
-    /// SHA-256 and byte length, applies deterministic mtime and mode, and counts a slow read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Rejected`] with [`Rejection::DigestMismatch`] on mismatch (leaving no
-    /// file at `dest`), or [`PortError::Backend`] on filesystem or stream failure.
-    pub async fn write_verified_direct(
-        &self,
-        digest: Digest,
-        body: BlobStream,
-        dest: &Path,
-        executable: bool,
-    ) -> Result<(), PortError> {
-        self.write_verified_direct_inner(
-            digest,
-            body,
-            dest,
-            executable,
-            None,
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-        )
-        .await
-    }
-
-    /// Like [`Self::write_verified_direct`], routing both the opener and streaming writer blocking
-    /// tasks through `scope` so cancellation stops and joins them before directory retirement.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Rejected`] with [`Rejection::DigestMismatch`] on mismatch, or
-    /// [`PortError::Backend`] on cancellation, filesystem, or stream failure.
-    pub async fn write_verified_direct_scoped(
-        &self,
-        digest: Digest,
-        body: BlobStream,
-        dest: &Path,
-        executable: bool,
-        scope: &BlockingScope,
-    ) -> Result<(), PortError> {
-        self.write_verified_direct_inner(
-            digest,
-            body,
-            dest,
-            executable,
-            Some(scope),
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn write_verified_direct_inner(
-        &self,
-        digest: Digest,
-        body: BlobStream,
-        dest: &Path,
-        executable: bool,
-        scope: Option<&BlockingScope>,
-        #[cfg(test)] on_open: Option<Arc<dyn Fn() + Send + Sync>>,
-        #[cfg(test)] on_write: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<(), PortError> {
-        if body.size != digest.size() {
-            return Err(PortError::refused(Rejection::DigestMismatch));
-        }
-        if scope.is_some_and(BlockingScope::is_cancelled) {
-            return Err(PortError::unavailable("direct write cancelled"));
-        }
-        let mode = BlobMode::from_executable(executable);
-        if digest.is_empty() {
-            verify_empty_stream(body, scope).await?;
-            let dest_owned = dest.to_path_buf();
-            let create = move |cancelled: &AtomicBool| -> io::Result<()> {
-                #[cfg(test)]
-                if let Some(hook) = on_open {
-                    hook();
-                }
-                if cancelled.load(Ordering::Acquire) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "direct write cancelled",
-                    ));
-                }
-                create_empty_file(&dest_owned, mode)
-            };
-            if let Some(scope) = scope {
-                scope
-                    .run(create)
-                    .await
-                    .map_err(PortError::backend)?
-                    .map_err(PortError::backend)?;
-            } else {
-                tokio::task::spawn_blocking(move || create(&AtomicBool::new(false)))
-                    .await
-                    .map_err(PortError::backend)?
-                    .map_err(PortError::backend)?;
-            }
-            self.inner.stats.record_slow_read(0);
-            return Ok(());
-        }
-
-        let dest_owned = dest.to_path_buf();
-        let open = move |cancelled: &AtomicBool| -> io::Result<VerifiedWriter> {
-            #[cfg(test)]
-            if let Some(hook) = on_open {
-                hook();
-            }
-            if cancelled.load(Ordering::Acquire) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "direct write cancelled",
-                ));
-            }
-            VerifiedWriter::open_direct(&dest_owned, digest, mode)
-        };
-        let writer = if let Some(scope) = scope {
-            scope
-                .run(open)
-                .await
-                .map_err(PortError::backend)?
-                .map_err(PortError::backend)?
-        } else {
-            tokio::task::spawn_blocking(move || open(&AtomicBool::new(false)))
-                .await
-                .map_err(PortError::backend)?
-                .map_err(PortError::backend)?
-        };
-
-        stream_into_verified_writer(
-            body,
-            writer,
-            None,
-            scope,
-            #[cfg(test)]
-            on_write,
-        )
-        .await?;
-        self.inner.stats.record_slow_read(digest.size());
-        Ok(())
     }
 
     /// Stages `(digest, executable)` at `dest` by reflinking (`ioctl_ficlone` on Linux /
@@ -756,11 +630,6 @@ impl DiskCas {
                 .await
                 .map_err(PortError::backend)?
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn gate_next_write(&self, entered: Arc<Notify>, release: oneshot::Receiver<()>) {
-        *self.inner.write_gate.lock() = Some((entered, Arc::new(Mutex::new(Some(release)))));
     }
 
     fn detach_evicted_until(&self, target_bytes: u64) -> Result<Vec<PathBuf>, PortError> {
@@ -1026,34 +895,27 @@ impl WriterHandle {
 fn write_chunks(
     mut writer: VerifiedWriter,
     mut rx: mpsc::Receiver<WriteChunk>,
-    publication: Option<(Arc<DiskCasInner>, CacheKey)>,
+    publication: (Arc<DiskCasInner>, CacheKey),
     cancelled: &AtomicBool,
-    #[cfg(test)] mut on_write: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(), VerifiedWriteError> {
     while let Some(msg) = rx.blocking_recv() {
-        #[cfg(test)]
-        if let Some(callback) = on_write.take() {
-            callback();
-        }
         if cancelled.load(Ordering::Acquire) {
             return Err(VerifiedWriteError::Io(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "direct write cancelled",
+                "cache write cancelled",
             )));
         }
         match msg {
             WriteChunk::Data(bytes) => writer.write_chunk(&bytes)?,
             WriteChunk::Commit => {
-                if let Some((inner, key)) = publication {
-                    let outcome = inner
-                        .lru
-                        .publish(key, key.digest.size(), || writer.commit())?;
-                    if let InsertOutcome::Inserted { size } = outcome {
-                        inner.stats.add_size_bytes(size);
-                    }
-                    return Ok(());
+                let (inner, key) = publication;
+                let outcome = inner
+                    .lru
+                    .publish(key, key.digest.size(), || writer.commit())?;
+                if let InsertOutcome::Inserted { size } = outcome {
+                    inner.stats.add_size_bytes(size);
                 }
-                return writer.commit();
+                return Ok(());
             }
         }
     }
@@ -1064,22 +926,12 @@ fn write_chunks(
 async fn stream_into_verified_writer(
     mut body: BlobStream,
     writer: VerifiedWriter,
-    publication: Option<(Arc<DiskCasInner>, CacheKey)>,
+    publication: (Arc<DiskCasInner>, CacheKey),
     scope: Option<&BlockingScope>,
-    #[cfg(test)] on_write: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(), PortError> {
     let (tx, rx) = mpsc::channel::<WriteChunk>(WRITE_CHANNEL_CAPACITY);
 
-    let run_writer = move |cancelled: &AtomicBool| {
-        write_chunks(
-            writer,
-            rx,
-            publication,
-            cancelled,
-            #[cfg(test)]
-            on_write,
-        )
-    };
+    let run_writer = move |cancelled: &AtomicBool| write_chunks(writer, rx, publication, cancelled);
 
     let writer_handle = if let Some(scope) = scope {
         let rx = scope.spawn_tracked(run_writer);
@@ -1630,22 +1482,6 @@ mod tests {
         assert!(cas.read(small_digest, ByteRange::FULL).await?.is_some());
         assert!(cas.read(big_digest, ByteRange::FULL).await?.is_none());
 
-        // Direct bypass writes directly to destination and records slow read.
-        let direct_dest = dir.path().join("action-work/big-bin");
-        cas.write_verified_direct(
-            big_digest,
-            BlobStream::from_bytes(Bytes::from_static(big)),
-            &direct_dest,
-            true,
-        )
-        .await?;
-        assert_eq!(fs::read(&direct_dest)?, big);
-        assert_eq!(
-            fs::metadata(&direct_dest)?.permissions().mode() & 0o777,
-            0o555
-        );
-        assert_eq!(cas.worker_cache_stats().slow_read_requests, 1);
-        assert_eq!(cas.worker_cache_stats().slow_read_bytes, big_digest.size());
         Ok(())
     }
 
@@ -1712,115 +1548,5 @@ mod tests {
         fn drop(&mut self) {
             self.0.release();
         }
-    }
-
-    #[tokio::test]
-    async fn direct_write_cancellation_joins_opener_before_creating_parent_dir() -> TestResult {
-        use std::future::Future as _;
-        use std::task::Poll;
-
-        let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 16).await?;
-        let payload = Bytes::from_static(b"oversized-direct-bypass-opener-payload");
-        let digest = Digest::from_bytes(&payload);
-        let dest = dir.path().join("retired-attempt/work/bypass.bin");
-
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let latch = TestLatch::new();
-        let _guard = LatchGuard(Arc::clone(&latch));
-        let hook_entered = Arc::clone(&entered);
-        let hook_latch = Arc::clone(&latch);
-        let on_open: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            hook_entered.notify_one();
-            hook_latch.wait();
-        });
-
-        let scope = BlockingScope::new();
-        let write_fut = cas.write_verified_direct_inner(
-            digest,
-            BlobStream::from_bytes(payload),
-            &dest,
-            false,
-            Some(&scope),
-            Some(on_open),
-            None,
-        );
-        let outcome = tokio::select! {
-            biased;
-            () = entered.notified() => None,
-            res = write_fut => Some(res),
-        };
-        assert!(outcome.is_none(), "cancellation must interrupt opener");
-
-        let mut join_fut = std::pin::pin!(scope.cancel_and_join());
-        let pending =
-            std::future::poll_fn(|cx| Poll::Ready(join_fut.as_mut().poll(cx).is_pending())).await;
-        latch.release();
-        join_fut.await;
-
-        assert!(
-            pending,
-            "cancel_and_join must remain Pending while direct-write opener is held"
-        );
-        assert!(
-            !dir.path().join("retired-attempt").exists(),
-            "cancelled opener must never recreate the retired attempt directory"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn direct_write_cancellation_joins_writer_before_committing_file() -> TestResult {
-        use std::future::Future as _;
-        use std::task::Poll;
-
-        let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 16).await?;
-        let payload = Bytes::from_static(b"oversized-direct-bypass-writer-payload");
-        let digest = Digest::from_bytes(&payload);
-        let dest = dir.path().join("retired-attempt/work/bypass.bin");
-
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let latch = TestLatch::new();
-        let _guard = LatchGuard(Arc::clone(&latch));
-        let hook_entered = Arc::clone(&entered);
-        let hook_latch = Arc::clone(&latch);
-        let on_write: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            hook_entered.notify_one();
-            hook_latch.wait();
-        });
-
-        let scope = BlockingScope::new();
-        let write_fut = cas.write_verified_direct_inner(
-            digest,
-            BlobStream::from_bytes(payload),
-            &dest,
-            false,
-            Some(&scope),
-            None,
-            Some(on_write),
-        );
-        let outcome = tokio::select! {
-            biased;
-            () = entered.notified() => None,
-            res = write_fut => Some(res),
-        };
-        assert!(outcome.is_none(), "cancellation must interrupt writer");
-
-        let mut join_fut = std::pin::pin!(scope.cancel_and_join());
-        let pending =
-            std::future::poll_fn(|cx| Poll::Ready(join_fut.as_mut().poll(cx).is_pending())).await;
-        latch.release();
-        join_fut.await;
-
-        assert!(
-            pending,
-            "cancel_and_join must remain Pending while direct-write writer is held"
-        );
-        assert!(
-            !dest.exists(),
-            "cancelled direct writer must never publish the destination file"
-        );
-        Ok(())
     }
 }
