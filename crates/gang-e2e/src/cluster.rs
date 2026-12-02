@@ -106,6 +106,19 @@ async fn probe_leadership(
     })
 }
 
+async fn probe_fenced_leadership(
+    address: SocketAddr,
+    policy: &Policy,
+    timeout: Duration,
+    owns_lease: bool,
+) -> Option<LeadershipHealth> {
+    probe_leadership(address, policy, timeout)
+        .await
+        .map(|health| LeadershipHealth {
+            leading: owns_lease && health.leading,
+        })
+}
+
 fn observed_leaders(observations: &[Option<LeadershipHealth>]) -> impl Iterator<Item = usize> + '_ {
     observations
         .iter()
@@ -887,21 +900,21 @@ impl<'a> Cluster<'a> {
         self.runtime.block_on(async {
             let mut checks = JoinSet::new();
             for (index, address, policy, identity) in probes {
+                let owns_lease = lease
+                    .as_ref()
+                    .zip(identity.as_ref())
+                    .zip(now)
+                    .is_some_and(|((lease, identity), now)| lease.is_held_by(identity, now));
                 checks.spawn(async move {
                     (
                         index,
-                        identity,
-                        probe_leadership(address, &policy, timeout).await,
+                        probe_fenced_leadership(address, &policy, timeout, owns_lease).await,
                     )
                 });
             }
             while let Some(result) = checks.join_next().await {
-                if let Ok((index, identity, Some(_))) = result {
-                    let leading =
-                        lease.as_ref().zip(identity.as_ref()).zip(now).is_some_and(
-                            |((lease, identity), now)| lease.is_held_by(identity, now),
-                        );
-                    observations[index] = Some(LeadershipHealth { leading });
+                if let Ok((index, health)) = result {
+                    observations[index] = health;
                 }
             }
         });
@@ -2718,6 +2731,30 @@ mod tests {
             served?;
             let health = health.ok_or("missing health response")?;
             assert_eq!(health.leading, leading);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fenced_leadership_waits_for_the_lease_holder_to_serve() -> TestResult {
+        let listener = TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let address = listener.local_addr()?;
+        let policy = leadership_policy("/ready");
+        let not_ready =
+            b"HTTP/1.1 503 Unavailable\r\ngang-leading: false\r\ncontent-length: 0\r\n\r\n";
+        let ready = b"HTTP/1.1 200 OK\r\ngang-leading: true\r\ncontent-length: 0\r\n\r\n";
+        for (response, owns_lease, expected) in [
+            (not_ready.as_slice(), true, None),
+            (ready.as_slice(), true, Some(0)),
+            (ready.as_slice(), false, None),
+        ] {
+            let (health, served) = tokio::join!(
+                super::probe_fenced_leadership(address, &policy, DEADLINE, owns_lease),
+                answer_health(&listener, "/ready", response, false),
+            );
+            served?;
+            let observations = [Some(health.ok_or("missing health response")?)];
+            assert_eq!(super::observed_leaders(&observations).next(), expected);
         }
         Ok(())
     }
