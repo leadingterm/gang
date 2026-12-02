@@ -1307,19 +1307,33 @@ impl ContentStore for S3ContentStore {
             (body, None)
         };
         let generation = self.backend.existence.generation();
-        let expiration = if self.backend.config.chunking == S3Chunking::Fastcdc
+        let upload_result = if self.backend.config.chunking == S3Chunking::Fastcdc
             && digest.size() >= CHUNK_THRESHOLD
         {
-            Box::pin(self.upload_chunked(digest, body)).await?
+            Box::pin(self.upload_chunked(digest, body)).await
         } else if digest.size() <= self.backend.config.tuning.single_put_max.as_u64() {
-            self.upload_single(digest, body).await?
+            self.upload_single(digest, body).await
         } else if self.backend.config.compression == S3Compression::Zstd {
-            self.upload_compressed(digest, body).await?
+            self.upload_compressed(digest, body).await
         } else {
-            self.upload_multipart(digest, body, false).await?
+            self.upload_multipart(digest, body, false).await
+        };
+        let expiration = match upload_result {
+            Ok(expiration) => expiration,
+            Err(error) => {
+                if matches!(error, PortError::Config(_)) {
+                    self.invalidate_blob(&digest);
+                }
+                return Err(error);
+            }
         };
         let finished = self.backend.clock.wall();
-        check_write_expiration(expiration, self.backend.min_remaining_lifetime(), finished)?;
+        if let Err(error) =
+            check_write_expiration(expiration, self.backend.min_remaining_lifetime(), finished)
+        {
+            self.invalidate_blob(&digest);
+            return Err(error);
+        }
         self.backend.existence.record_write(
             digest,
             expiration,
@@ -1478,11 +1492,10 @@ impl S3ContentStore {
         let expiration = result?;
         let finished = self.backend.wall();
         check_write_expiration(expiration, self.backend.min_remaining_lifetime(), finished)?;
-        let modified = Timestamp::from_unix_millis(finished.as_unix_millis() / 1000 * 1000);
         Ok((
             digest,
             ChunkFreshness {
-                last_modified: Some(modified),
+                last_modified: Some(started),
                 expiration,
             },
         ))
@@ -4133,7 +4146,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn short_lifetime_refreshes_aged_chunks_before_publication() -> TestResult {
+    async fn delayed_chunk_put_expiring_in_flight_fails_closed() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
         fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(2));
@@ -4159,7 +4172,47 @@ mod tests {
             Box::pin(async { started.notified().await }),
         )
         .await?;
+        // FakeS3 stored the chunk with expiration = t0 + 2s before holding the response;
+        // advancing 1s leaves 1s remaining (== min_remaining_lifetime), so the write fails closed.
         clock.advance(Duration::from_secs(1));
+        fake.state.lock().put_gate = None;
+        release.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(5), task).await??;
+        assert!(matches!(result, Err(PortError::Config(_))));
+        assert!(!fake.state.lock().objects.contains_key(&store.key(digest)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn short_lifetime_refreshes_aged_chunks_before_publication() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(4));
+        let store = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({"chunking": "fastcdc", "tuning": {"min_remaining_lifetime": "1s", "multipart_max_concurrent_uploads": 1}}),
+        )
+        .await?
+        .s3_content_store();
+        let bytes = chunk_payload();
+        let digest = Digest::from_bytes(&bytes);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        fake.state.lock().put_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let worker = store.clone();
+        let input = bytes.clone();
+        let task = tokio::spawn(async move {
+            Box::pin(worker.write(digest, BlobStream::from_bytes(input))).await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Box::pin(async { started.notified().await }),
+        )
+        .await?;
+        // 2s elapsed out of 4s lifetime: still > 1s min_remaining_lifetime, but at half-life so
+        // refresh_dependencies re-uploads the aged chunk before manifest publication.
+        clock.advance(Duration::from_secs(2));
         fake.state.lock().put_gate = None;
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), task).await???;
@@ -6005,6 +6058,97 @@ mod tests {
         content.find_missing(&[digest], &mut missing).await?;
         assert_eq!(missing, vec![digest]);
         assert_eq!(fake.state.lock().head_requests, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_write_invalidates_cached_presence_and_blocks_overlapping_read() -> TestResult
+    {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        let cache = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({
+                "tuning": {
+                    "min_remaining_lifetime": "60s",
+                    "existence_ttl": "1h"
+                }
+            }),
+        )
+        .await?;
+        let controller = cache.controller_content_store()?;
+        let worker = cache.s3_content_store();
+        let bytes = Bytes::from_static(b"cached-then-shortened");
+        let digest = Digest::from_bytes(&bytes);
+        controller
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        assert!(
+            controller
+                .backend
+                .existence
+                .contains_fresh(&digest, clock.wall())
+        );
+
+        // Shorten bucket lifecycle and overwrite: write fails closed and evicts both caches.
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(60));
+        assert!(matches!(
+            controller
+                .write(digest, BlobStream::from_bytes(bytes.clone()))
+                .await,
+            Err(PortError::Config(_))
+        ));
+        assert!(
+            !controller
+                .backend
+                .existence
+                .contains_fresh(&digest, clock.wall())
+        );
+        assert!(controller.read(digest, ByteRange::FULL).await?.is_none());
+        let mut missing = Vec::new();
+        controller.find_missing(&[digest], &mut missing).await?;
+        assert_eq!(missing, vec![digest]);
+
+        // An overlapping read that saw the older 120s object must not re-admit after the
+        // rejected write advances the invalidation generation.
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        worker
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        worker.invalidate_existence(&[digest]);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        fake.state.lock().get_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let reader = worker.clone();
+        let read_task = tokio::spawn(async move { reader.read(digest, ByteRange::FULL).await });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Box::pin(async { started.notified().await }),
+        )
+        .await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(60));
+        assert!(matches!(
+            controller
+                .write(digest, BlobStream::from_bytes(bytes.clone()))
+                .await,
+            Err(PortError::Config(_))
+        ));
+        fake.state.lock().get_gate = None;
+        release.notify_one();
+        let stream = tokio::time::timeout(Duration::from_secs(5), read_task)
+            .await???
+            .ok_or("overlapping read missing")?;
+        assert_eq!(stream.collect().await?, bytes);
+        assert!(
+            !controller
+                .backend
+                .existence
+                .contains_fresh(&digest, clock.wall())
+        );
         Ok(())
     }
 

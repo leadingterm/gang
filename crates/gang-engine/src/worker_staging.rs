@@ -1861,7 +1861,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeSet, HashMap, HashSet};
     use std::fs;
     use std::num::NonZeroUsize;
     use std::os::unix::fs::PermissionsExt as _;

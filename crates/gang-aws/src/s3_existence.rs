@@ -114,6 +114,8 @@ impl S3ExistenceCache {
                 if now < expires_at {
                     if let Some(bytes) = bytes {
                         cache.insert(digest, bytes, expires_at, now);
+                    } else {
+                        cache.clamp_expiry(&digest, expires_at, now);
                     }
                 } else {
                     cache.invalidate(&digest);
@@ -569,6 +571,39 @@ mod tests {
         );
         assert!(!cache.contains_fresh(&digest, t0));
         assert!(small.get(&digest, t0).is_none());
+    }
+
+    #[test]
+    fn shorter_positive_head_clamps_resident_small_blob_deadline() {
+        let cap = NonZeroUsize::MIN.saturating_add(15);
+        let cache =
+            S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_secs(60));
+        let small = cache.small_cache(1024, 1024);
+        let bytes = b"tightened-lifecycle";
+        let digest = Digest::from_bytes(bytes);
+        let t0 = Timestamp::from_unix_millis(1_000_000);
+
+        cache.record_write(
+            digest,
+            Some(t0 + Duration::from_hours(2)),
+            t0,
+            cache.generation(),
+            Some(bytes),
+        );
+        assert!(cache.contains_fresh(&digest, t0 + Duration::from_mins(30)));
+        assert!(small.get(&digest, t0 + Duration::from_mins(30)).is_some());
+
+        // Bucket lifecycle shortened: head now reports 70s remaining (10s usable).
+        cache.record_head(
+            digest,
+            Some(t0 + Duration::from_secs(70)),
+            t0,
+            cache.generation(),
+        );
+        assert!(cache.contains_fresh(&digest, t0 + Duration::from_secs(9)));
+        assert!(small.get(&digest, t0 + Duration::from_secs(9)).is_some());
+        assert!(!cache.contains_fresh(&digest, t0 + Duration::from_secs(10)));
+        assert!(small.get(&digest, t0 + Duration::from_secs(10)).is_none());
     }
 
     #[test]
