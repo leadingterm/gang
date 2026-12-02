@@ -331,10 +331,8 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         mut data: Bytes,
         digest: Digest,
     ) -> Result<(), Status> {
-        let stage_target = STAGE_CHUNK_BYTES.min(floor_power_of_two(
-            usize::try_from(self.budget.capacity()).unwrap_or(usize::MAX),
-        ));
-        let chunk_size = upload_chunk_size(&self.budget).min(stage_target);
+        let stage_target = stage_target(&self.budget);
+        let chunk_size = stage_chunk_size(&self.budget);
         loop {
             let remaining = digest.size().saturating_sub(progress.decoded_offset);
             if progress.decoder.is_none()
@@ -938,6 +936,16 @@ fn upload_chunk_size(budget: &InflightBlobBudget) -> usize {
         .min(gang_cas::STREAM_CHUNK_BYTES)
 }
 
+fn stage_target(budget: &InflightBlobBudget) -> usize {
+    STAGE_CHUNK_BYTES.min(floor_power_of_two(
+        usize::try_from(budget.capacity()).unwrap_or(usize::MAX),
+    ))
+}
+
+fn stage_chunk_size(budget: &InflightBlobBudget) -> usize {
+    upload_chunk_size(budget).min(stage_target(budget))
+}
+
 fn upload_decoder(
     compression: Compression,
     remaining: u64,
@@ -947,7 +955,7 @@ fn upload_decoder(
         Compression::Identity => Ok(None),
         Compression::Zstd => ZstdDecoder::new(
             remaining,
-            NonZeroUsize::new(upload_chunk_size(budget)).unwrap_or(NonZeroUsize::MIN),
+            NonZeroUsize::new(stage_chunk_size(budget)).unwrap_or(NonZeroUsize::MIN),
         )
         .map(Some),
     }
@@ -959,7 +967,7 @@ fn direct_upload_body(
     decoder: Option<ZstdDecoder>,
     budget: InflightBlobBudget,
 ) -> BlobStream {
-    let chunk_size = upload_chunk_size(&budget);
+    let chunk_size = stage_chunk_size(&budget);
     let chunks = stream::try_unfold(
         (data, decoder, 0_u64, budget, None::<BlobPermit>),
         move |(mut data, mut decoder, mut decoded_offset, budget, permit)| async move {
@@ -2816,17 +2824,36 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let budget = InflightBlobBudget::new(NonZeroBytes::kib(8));
             let mut buffer = super::UploadBuffer::default();
-            for count in 1..=4096 {
-                buffer.add_permit(budget.acquire(1).await.expect("permit"));
+            for count in 1..=4096_usize {
+                let target_cap = count.next_power_of_two();
+                let extra = target_cap.saturating_sub(buffer.reserved());
+                if extra > 0 {
+                    buffer.add_permit(
+                        budget
+                            .acquire(u64::try_from(extra).expect("extra"))
+                            .await
+                            .expect("permit"),
+                    );
+                    buffer.grow_to(target_cap);
+                }
+                buffer.bytes.extend_from_slice(&[0x5A]);
+                assert!(
+                    buffer.bytes.capacity() <= buffer.reserved(),
+                    "allocated capacity {} exceeds reserved {}",
+                    buffer.bytes.capacity(),
+                    buffer.reserved()
+                );
                 assert_eq!(
                     buffer.permit.as_ref().expect("single permit").bytes(),
-                    count
+                    u64::try_from(target_cap).expect("cap")
                 );
-                assert_eq!(budget.available(), budget.capacity() - count);
             }
-            buffer.release(4095);
+            buffer.bytes = bytes::BytesMut::from(&buffer.bytes[4095..]);
+            buffer.shrink_to_capacity();
+            assert_eq!(buffer.bytes.capacity(), 1);
             assert_eq!(buffer.permit.as_ref().expect("last byte").bytes(), 1);
-            buffer.release(1);
+            buffer.bytes = bytes::BytesMut::new();
+            buffer.shrink_to_capacity();
             assert!(buffer.permit.is_none());
             assert_eq!(budget.available(), budget.capacity());
             let upload = CountedUpload::with_timeouts(
@@ -3290,6 +3317,50 @@ mod tests {
         })
         .await
         .expect("tight concurrent upload deadline");
+    }
+
+    #[tokio::test]
+    async fn non_power_of_two_budget_zstd_staging_stays_within_reserved_capacity() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            // 48 KiB is non-power-of-two; stage_target and ZstdDecoder must share the 32 KiB floor.
+            let upload = CountedUpload::new(48 * 1024, false).await;
+            assert_eq!(super::stage_target(&upload.budget), 32 * 1024);
+            assert_eq!(super::stage_chunk_size(&upload.budget), 32 * 1024);
+            let payload = upload_payload(256 * 1024, 53);
+            let digest = Digest::from_bytes(&payload);
+            let mut decoder =
+                super::upload_decoder(Compression::Zstd, digest.size(), &upload.budget)
+                    .expect("decoder")
+                    .expect("zstd decoder");
+            let wire = upload_bytes(Compression::Zstd, payload.clone());
+            let mut buffer = super::UploadBuffer::default();
+            let (_, plain) = decoder.decode(&wire).expect("decode first chunk");
+            assert!(plain.len() <= 32 * 1024);
+            let target_cap = plain.len().next_power_of_two();
+            buffer.add_permit(
+                upload
+                    .budget
+                    .acquire(u64::try_from(target_cap).expect("cap"))
+                    .await
+                    .expect("permit"),
+            );
+            buffer.grow_to(target_cap);
+            buffer.bytes.extend_from_slice(plain);
+            assert!(buffer.bytes.capacity() <= buffer.reserved());
+            drop(buffer);
+            assert_eq!(upload.budget.available(), upload.budget.capacity());
+
+            let name = ResourceName::upload("", "non-pow2-zstd", Compression::Zstd, digest)
+                .expect("name")
+                .to_string();
+            ByteStreamClient::new(upload.channel.clone())
+                .write(stream::iter(upload_requests(&name, &wire, 8 * 1024, 0)))
+                .await
+                .expect("non-power-of-two zstd upload");
+            upload.assert_stored(&payload);
+        })
+        .await
+        .expect("non-power-of-two zstd deadline");
     }
 
     #[tokio::test]
