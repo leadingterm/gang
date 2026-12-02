@@ -1443,10 +1443,10 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStream for ByteStreamService<C,
         if let Some(complete) = self.committed_status(key.digest).await? {
             return Ok(Response::new(complete));
         }
-        Err(Status::not_found(format!(
-            "upload `{}` not found",
-            req.resource_name
-        )))
+        Ok(Response::new(QueryWriteStatusResponse {
+            committed_size: 0,
+            complete: false,
+        }))
     }
 }
 
@@ -1798,7 +1798,7 @@ mod tests {
         let (channel, _budget, handle) = spawn_service(Arc::clone(&store), 4096, 64).await;
         let mut client = ByteStreamClient::new(channel);
 
-        // 1. Unknown upload -> QueryWriteStatus returns NOT_FOUND.
+        // 1. Unknown upload starts at zero; non-upload names remain invalid.
         let payload = Bytes::from_static(b"hello-resumable-bytestream-payload");
         let digest = Digest::from_bytes(&payload);
         let upload_name = ResourceName::upload("team", "u-1", Compression::Identity, digest)
@@ -1809,8 +1809,19 @@ mod tests {
                 resource_name: upload_name.clone(),
             })
             .await
-            .expect_err("unknown upload");
-        assert_eq!(missing_status.code(), Code::NotFound);
+            .expect("unknown upload")
+            .into_inner();
+        assert_eq!(missing_status.committed_size, 0);
+        assert!(!missing_status.complete);
+        let invalid = client
+            .query_write_status(QueryWriteStatusRequest {
+                resource_name: ResourceName::blob("team", Compression::Identity, digest)
+                    .expect("name")
+                    .to_string(),
+            })
+            .await
+            .expect_err("blob is not an upload");
+        assert_eq!(invalid.code(), Code::InvalidArgument);
 
         // 2. Partial write (finish_write = false) -> QueryWriteStatus -> Resume -> Complete.
         let part1 = payload.slice(..12);
