@@ -1,0 +1,10 @@
+load("//bazel/rust:defs.bzl", "workspace_rust_library")
+
+workspace_rust_library(
+    name = "vfs_store",
+    dev_deps = ["//crates/vfs-testkit:vfs_testkit"],
+    deps = [
+        "//crates/vfs-mount:vfs_mount",
+        "//crates/vfs-view:vfs_view",
+    ],
+)

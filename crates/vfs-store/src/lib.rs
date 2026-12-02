@@ -1,0 +1,21 @@
+//! Verified filesystem storage scoped to one authorized backing partition.
+
+mod directory;
+mod errors;
+mod files;
+mod flight;
+mod jobs;
+mod lease;
+mod lru;
+mod object;
+mod quota;
+mod store;
+
+pub use directory::DirectoryCache;
+pub use errors::{Capacity, StoreError};
+pub use files::{FilePolicy, ObjectPath, PartitionLayout};
+pub use lease::FileLease;
+pub use lru::{EvictedEntry, IndexKey, InsertOutcome, PinKind, ResidencyPin, ShardedLru};
+pub use object::{ObjectKey, ObjectSource, ObjectStream, ObjectVerifier};
+pub use quota::Quota;
+pub use store::Store;
