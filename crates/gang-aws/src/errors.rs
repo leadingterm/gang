@@ -1,8 +1,11 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
 use gang_aws_sdk::CallError;
+use gang_clock::Timestamp;
 use gang_os::PathIo;
 use gang_spi::PortFailure;
 use gang_types::FleetName;
-use std::path::PathBuf;
 
 /// Every failure the AWS adapters can report. Converted into `PortError` at the port boundary.
 #[derive(Debug, thiserror::Error, PortFailure)]
@@ -47,6 +50,19 @@ pub enum AwsError {
         key_id: String,
         /// Which property of the key rules it out.
         reason: &'static str,
+    },
+    /// A newly written S3 object expires within `min_remaining_lifetime`.
+    #[error(
+        "s3 object expires at {expires_at} ({remaining:?} remaining), which is not longer than min_remaining_lifetime ({min_remaining_lifetime:?})"
+    )]
+    #[failure(config)]
+    ExpirationTooShort {
+        /// Expiry timestamp reported by S3 in `x-amz-expiration`.
+        expires_at: Timestamp,
+        /// Remaining lifetime observed when the write completed.
+        remaining: Duration,
+        /// Configured `min_remaining_lifetime` margin.
+        min_remaining_lifetime: Duration,
     },
     /// The scratch volume is not usable.
     #[error(transparent)]
@@ -184,5 +200,18 @@ mod tests {
         let text = malformed.to_string();
         assert!(text.contains("GetWebIdentityToken"));
         assert!(text.contains("token"));
+    }
+
+    #[test]
+    fn expiration_too_short_maps_to_config() {
+        let error = AwsError::ExpirationTooShort {
+            expires_at: Timestamp::from_unix_millis(1_800_000_000_000),
+            remaining: Duration::from_hours(6),
+            min_remaining_lifetime: Duration::from_hours(12),
+        };
+        assert!(matches!(
+            &PortError::from(error),
+            PortError::Config(cause) if cause.to_string().contains("min_remaining_lifetime")
+        ));
     }
 }

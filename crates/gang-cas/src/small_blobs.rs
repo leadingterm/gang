@@ -96,6 +96,22 @@ impl SmallBlobCache {
         }
     }
 
+    /// Shortens an existing entry's expiry to `expires_at`, evicting it if already expired at `now`.
+    pub fn clamp_expiry(&self, digest: &Digest, expires_at: Timestamp, now: Timestamp) {
+        let mut state = self.state.lock();
+        if expires_at <= now {
+            if let Some((bytes, _)) = state.entries.pop(digest) {
+                state.bytes -= bytes.len() as u64 + NODE_OVERHEAD_BYTES;
+            }
+            return;
+        }
+        if let Some((_, existing)) = state.entries.peek_mut(digest)
+            && expires_at < *existing
+        {
+            *existing = expires_at;
+        }
+    }
+
     /// Inserts verified bytes if fresh and within the limits.
     pub fn insert(&self, digest: Digest, bytes: &[u8], expires_at: Timestamp, now: Timestamp) {
         if !self.admits(digest.size()) || digest.size() != bytes.len() as u64 || expires_at <= now {

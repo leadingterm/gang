@@ -548,12 +548,71 @@ where
 
     let inventory = build_inventory(root_digest, &dir_map)?;
 
+    match stage_attempt_inventory(
+        attempt_id,
+        action,
+        command,
+        &cwd_rel,
+        &output_paths_rel,
+        &dir_map,
+        inventory,
+        work_root,
+        tiered,
+        tree_cache,
+        config,
+        blocking,
+        cleanup_dir_on_drop,
+        #[cfg(test)]
+        before_materialize,
+    )
+    .await
+    {
+        Ok(staged) => Ok(staged),
+        Err(StagingError::MissingBlobs {
+            kind: "input file",
+            digests,
+        }) => {
+            let digests =
+                expand_missing_input_blobs(digests, root_digest, &dir_map, tiered, blocking)
+                    .await?;
+            Err(StagingError::MissingBlobs {
+                kind: "input file",
+                digests,
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+const MISSING_SCAN_BATCH_SIZE: usize = 256;
+
+#[allow(clippy::too_many_arguments)]
+async fn stage_attempt_inventory<F, S>(
+    attempt_id: AttemptId,
+    action: reapi::Action,
+    command: reapi::Command,
+    cwd_rel: &Path,
+    output_paths_rel: &[PathBuf],
+    dir_map: &HashMap<Digest, reapi::Directory>,
+    inventory: TreeInventory,
+    work_root: &Path,
+    tiered: &Tiered<F, S>,
+    tree_cache: Option<&TreeCache>,
+    config: &StageConfig,
+    blocking: Option<&BlockingScope>,
+    cleanup_dir_on_drop: bool,
+    #[cfg(test)] before_materialize: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<StagedAttempt, StagingError>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
     let attempt_dir = work_root.join(attempt_id.as_str());
     let work_dir = attempt_dir.join("work");
     let working_dir = if cwd_rel.as_os_str().is_empty() {
         work_dir.clone()
     } else {
-        work_dir.join(&cwd_rel)
+        work_dir.join(cwd_rel)
     };
     let tmp_dir = attempt_dir.join("tmp");
 
@@ -561,10 +620,10 @@ where
 
     let (read_only_trees, tree_leases, bound_prefixes) = bind_read_only_trees(
         &inventory,
-        &dir_map,
+        dir_map,
         &work_dir,
-        &cwd_rel,
-        &output_paths_rel,
+        cwd_rel,
+        output_paths_rel,
         tree_cache,
         tiered,
         config.tree_cache_min_files.get(),
@@ -630,6 +689,100 @@ where
         tree_leases,
         blob_pins,
     })
+}
+
+async fn expand_missing_input_blobs<F, S>(
+    initial: Vec<Digest>,
+    root_digest: Digest,
+    dir_map: &HashMap<Digest, reapi::Directory>,
+    tiered: &Tiered<F, S>,
+    blocking: Option<&BlockingScope>,
+) -> Result<Vec<Digest>, StagingError>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
+    if blocking.is_some_and(BlockingScope::is_cancelled) {
+        return Err(StagingError::Cancelled);
+    }
+    let mut missing_set: HashSet<Digest> = initial
+        .into_iter()
+        .filter(|digest| !digest.is_empty())
+        .collect();
+    if missing_set.len() < gang_reapi::MAX_REPORTED_MISSING_BLOBS {
+        let mut candidates = collect_input_file_digests(root_digest, dir_map, &missing_set);
+        candidates.sort_unstable();
+        let mut batch_missing = Vec::new();
+        for chunk in candidates.chunks(MISSING_SCAN_BATCH_SIZE) {
+            if blocking.is_some_and(BlockingScope::is_cancelled) {
+                return Err(StagingError::Cancelled);
+            }
+            if missing_set.len() >= gang_reapi::MAX_REPORTED_MISSING_BLOBS {
+                break;
+            }
+            match tiered.find_missing(chunk, &mut batch_missing).await {
+                Ok(()) => {
+                    for digest in batch_missing.drain(..) {
+                        if !digest.is_empty() {
+                            missing_set.insert(digest);
+                            if missing_set.len() >= gang_reapi::MAX_REPORTED_MISSING_BLOBS {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        reported = missing_set.len(),
+                        "failed to expand missing input blobs; returning partial set"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    let mut digests: Vec<Digest> = missing_set.into_iter().collect();
+    digests.sort_unstable();
+    digests.truncate(gang_reapi::MAX_REPORTED_MISSING_BLOBS);
+    Ok(digests)
+}
+
+fn collect_input_file_digests(
+    root_digest: Digest,
+    dir_map: &HashMap<Digest, reapi::Directory>,
+    already_missing: &HashSet<Digest>,
+) -> Vec<Digest> {
+    let mut visited_dirs = HashSet::new();
+    let mut stack = vec![root_digest];
+    let mut seen_files = HashSet::new();
+    let mut candidates = Vec::new();
+    while let Some(dir_digest) = stack.pop() {
+        if !visited_dirs.insert(dir_digest) {
+            continue;
+        }
+        let Some(dir) = dir_map.get(&dir_digest) else {
+            continue;
+        };
+        for file in &dir.files {
+            if let Some(proto) = file.digest.as_ref()
+                && let Ok(digest) = from_proto(proto)
+                && !digest.is_empty()
+                && !already_missing.contains(&digest)
+                && seen_files.insert(digest)
+            {
+                candidates.push(digest);
+            }
+        }
+        for child in &dir.directories {
+            if let Some(proto) = child.digest.as_ref()
+                && let Ok(child_digest) = from_proto(proto)
+            {
+                stack.push(child_digest);
+            }
+        }
+    }
+    candidates
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1708,7 +1861,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeSet, HashMap, HashSet};
     use std::fs;
     use std::num::NonZeroUsize;
     use std::os::unix::fs::PermissionsExt as _;
@@ -1865,12 +2018,222 @@ mod tests {
                 return Err("expected missing blobs".into());
             };
             assert!(digests.contains(&first));
-            if kind == 2 {
+            if kind >= 1 {
                 assert!(digests.contains(&second));
             }
             let status = gang_reapi::missing_blobs_rpc_status(&digests, "missing");
             assert_eq!(gang_reapi::extract_missing_blobs(&status), digests);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn staging_expands_missing_inputs_across_bound_and_unbound_trees() -> TestResult {
+        let tmp = TempDir::new()?;
+        let slow = MemoryContentStore::new();
+        let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
+        let tiered = Tiered::new(disk.clone(), slow.clone());
+        let tree_cache = TreeCache::open(
+            tmp.path().join("trees"),
+            None,
+            disk,
+            TreeCacheConfig {
+                min_files: 1,
+                ..TreeCacheConfig::default()
+            },
+        )
+        .await?;
+        let present = slow.insert(Bytes::from_static(b"present input"));
+        let missing_bound_a = Digest::from_bytes(b"missing bound a");
+        let missing_bound_b = Digest::from_bytes(b"missing bound b");
+        let missing_unbound = Digest::from_bytes(b"missing unbound");
+        let sub = make_dir(
+            &slow,
+            vec![
+                ("a", missing_bound_a, false),
+                ("a-exec", missing_bound_a, true),
+                ("b", missing_bound_b, false),
+                ("ok", present, false),
+            ],
+            vec![],
+            vec![],
+        )?;
+        let root = make_dir(
+            &slow,
+            vec![("root-miss", missing_unbound, false)],
+            vec![("sub", sub)],
+            vec![],
+        )?;
+        let command = reapi::Command {
+            arguments: vec!["true".to_owned()],
+            ..Default::default()
+        };
+        let command_digest = store_proto(&slow, &command);
+        let action = reapi::Action {
+            command_digest: Some(to_proto(&command_digest)?),
+            input_root_digest: Some(to_proto(&root)?),
+            ..Default::default()
+        };
+        let assign = make_assign(
+            AttemptId::generate()?.as_str(),
+            store_proto(&slow, &action),
+            Some(&action),
+            Some(&command),
+        )?;
+        let dir_cache = DirectoryCache::new(NonZeroBytes::mib(1));
+        let result = stage_attempt(
+            &assign,
+            &tmp.path().join("work"),
+            &tiered,
+            Some(&tree_cache),
+            &dir_cache,
+            None,
+            &simple_config(1),
+        )
+        .await;
+        let Err(StagingError::MissingBlobs { kind, digests }) = result else {
+            return Err("expected missing blobs".into());
+        };
+        assert_eq!(kind, "input file");
+        let mut expected = vec![missing_bound_a, missing_bound_b, missing_unbound];
+        expected.sort_unstable();
+        assert_eq!(digests, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn staging_expands_missing_bypassed_files() -> TestResult {
+        let tmp = TempDir::new()?;
+        let slow = MemoryContentStore::new();
+        // Tiny DiskCas budget forces both 128-byte blobs onto the bypassed streaming path.
+        let disk = DiskCas::open(tmp.path().join("cas"), 16).await?;
+        let tiered = Tiered::new(disk, slow.clone());
+        let dir_cache = DirectoryCache::new(NonZeroBytes::mib(1));
+
+        let first = slow.insert(Bytes::from(vec![b'a'; 128]));
+        let second = slow.insert(Bytes::from(vec![b'b'; 128]));
+        let present = slow.insert(Bytes::from(vec![b'c'; 128]));
+        let root = make_dir(
+            &slow,
+            vec![
+                ("first.bin", first, false),
+                ("second.bin", second, false),
+                ("present.bin", present, false),
+            ],
+            vec![],
+            vec![],
+        )?;
+        let command = reapi::Command {
+            arguments: vec!["true".to_owned()],
+            ..Default::default()
+        };
+        let command_digest = store_proto(&slow, &command);
+        let action = reapi::Action {
+            command_digest: Some(to_proto(&command_digest)?),
+            input_root_digest: Some(to_proto(&root)?),
+            ..Default::default()
+        };
+        let assign = make_assign(
+            AttemptId::generate()?.as_str(),
+            store_proto(&slow, &action),
+            Some(&action),
+            Some(&command),
+        )?;
+
+        let slow_for_hook = slow.clone();
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = slow_for_hook.remove(first);
+            let _ = slow_for_hook.remove(second);
+        });
+        let result = stage_attempt_with_scope(
+            &assign,
+            &tmp.path().join("work"),
+            &tiered,
+            None,
+            &dir_cache,
+            None,
+            &simple_config(1),
+            None,
+            true,
+            Some(hook),
+        )
+        .await;
+        let Err(StagingError::MissingBlobs { kind, digests }) = result else {
+            return Err("expected missing blobs".into());
+        };
+        assert_eq!(kind, "input file");
+        let mut expected = vec![first, second];
+        expected.sort_unstable();
+        assert_eq!(digests, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn staging_caps_expanded_missing_inputs_at_reapi_limit() -> TestResult {
+        let tmp = TempDir::new()?;
+        let slow = MemoryContentStore::new();
+        let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
+        let tiered = Tiered::new(disk.clone(), slow.clone());
+        let tree_cache = TreeCache::open(
+            tmp.path().join("trees"),
+            None,
+            disk,
+            TreeCacheConfig {
+                min_files: 1,
+                ..TreeCacheConfig::default()
+            },
+        )
+        .await?;
+        let total = gang_reapi::MAX_REPORTED_MISSING_BLOBS + 50;
+        let mut files = Vec::with_capacity(total);
+        let mut all_missing = Vec::with_capacity(total);
+        for index in 0..total {
+            let digest = Digest::from_bytes(format!("missing-cap-{index}").as_bytes());
+            all_missing.push(digest);
+            files.push((format!("f{index:04}"), digest, false));
+        }
+        let file_refs: Vec<(&str, Digest, bool)> = files
+            .iter()
+            .map(|(name, digest, exec)| (name.as_str(), *digest, *exec))
+            .collect();
+        let sub = make_dir(&slow, file_refs, vec![], vec![])?;
+        let root = make_dir(&slow, vec![], vec![("sub", sub)], vec![])?;
+        let command = reapi::Command {
+            arguments: vec!["true".to_owned()],
+            ..Default::default()
+        };
+        let command_digest = store_proto(&slow, &command);
+        let action = reapi::Action {
+            command_digest: Some(to_proto(&command_digest)?),
+            input_root_digest: Some(to_proto(&root)?),
+            ..Default::default()
+        };
+        let assign = make_assign(
+            AttemptId::generate()?.as_str(),
+            store_proto(&slow, &action),
+            Some(&action),
+            Some(&command),
+        )?;
+        let dir_cache = DirectoryCache::new(NonZeroBytes::mib(4));
+        let result = stage_attempt(
+            &assign,
+            &tmp.path().join("work"),
+            &tiered,
+            Some(&tree_cache),
+            &dir_cache,
+            None,
+            &simple_config(1),
+        )
+        .await;
+        let Err(StagingError::MissingBlobs { kind, digests }) = result else {
+            return Err("expected missing blobs".into());
+        };
+        assert_eq!(kind, "input file");
+        assert_eq!(digests.len(), gang_reapi::MAX_REPORTED_MISSING_BLOBS);
+        let unique: HashSet<Digest> = digests.iter().copied().collect();
+        assert_eq!(unique.len(), gang_reapi::MAX_REPORTED_MISSING_BLOBS);
+        let all_set: HashSet<Digest> = all_missing.into_iter().collect();
+        assert!(digests.iter().all(|digest| all_set.contains(digest)));
         Ok(())
     }
 

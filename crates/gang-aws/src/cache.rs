@@ -2,9 +2,9 @@
 //! under one bucket and key prefix.
 //!
 //! Workers open the stores themselves with their own credentials (the instance role), so the
-//! controller never proxies blob traffic. Bucket lifecycle expiry should exceed
-//! `consider_expired_after`, so that an object is never deleted while the engine still treats it
-//! as existing.
+//! controller never proxies blob traffic. Each object's expiration deadline comes from S3's
+//! `x-amz-expiration` response header, and objects whose remaining life drops to or below
+//! `min_remaining_lifetime` are treated as missing so clients re-upload before S3 deletes them.
 //!
 //! The cache measures the bucket through `CloudWatch`'s daily storage metrics (the `cloudwatch`
 //! module). An S3-compatible service set through `endpoint` has no `CloudWatch`, so the cache

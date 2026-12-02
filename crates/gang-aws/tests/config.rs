@@ -4,8 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use gang_aws::{
-    AwsConfig, AwsFleetOptions, CooldownPolicy, ExpiryAge, KmsSignerConfig, RetrySpotAfter,
-    S3CacheConfig, SpotFallback, UsageInterval, WorkloadTokenAlgorithm,
+    AwsConfig, AwsFleetOptions, CooldownPolicy, KmsSignerConfig, RetrySpotAfter, S3CacheConfig,
+    SpotFallback, UsageInterval, WorkloadTokenAlgorithm,
 };
 use gang_aws_sdk::ClientSettings;
 use gang_types::Bytes;
@@ -390,7 +390,10 @@ fn s3_defaults_apply_when_optional_keys_are_absent() -> TestResult {
     assert_eq!(config.tuning.retry_jitter_percent.get(), 50);
     assert_eq!(config.tuning.multipart_max_concurrent_uploads.get(), 10);
     assert_eq!(config.tuning.retry_buffer_per_request.get(), Bytes::mib(5));
-    assert!(config.tuning.consider_expired_after.is_none());
+    assert_eq!(
+        config.tuning.min_remaining_lifetime.get(),
+        Duration::from_hours(12)
+    );
     assert_eq!(config.usage_interval.get(), Duration::from_hours(1));
     assert_eq!(config.client, ClientSettings::default());
     assert_eq!(serde_json::to_value(&config)?["compression"], "none");
@@ -517,34 +520,31 @@ fn multipart_and_retry_delay_must_be_non_zero() {
     );
 }
 
-/// `consider_expired_after` is whole seconds from one second to `u32::MAX` seconds.
+/// `min_remaining_lifetime` is a positive whole-millisecond duration, and the legacy
+/// `consider_expired_after` key is rejected as unknown.
 #[test]
-fn consider_expired_after_bounds() -> TestResult {
+fn min_remaining_lifetime_bounds() -> TestResult {
     assert_all_rejected(
         [
-            json!({"tuning": {"consider_expired_after": "0s"}}),
-            json!({"tuning": {"consider_expired_after": "500ms"}}),
-            json!({"tuning": {"consider_expired_after": "1500ms"}}),
-            json!({"tuning": {"consider_expired_after": "4294967296s"}}),
-            json!({"tuning": {"consider_expired_after": "49711d"}}),
+            json!({"tuning": {"min_remaining_lifetime": "0s"}}),
+            json!({"tuning": {"min_remaining_lifetime": "1us"}}),
+            json!({"tuning": {"consider_expired_after": "6d"}}),
         ],
         s3,
     );
     assert_all_accepted(
         [
-            json!({"tuning": {"consider_expired_after": "1s"}}),
-            json!({"tuning": {"consider_expired_after": "6d"}}),
-            json!({"tuning": {"consider_expired_after": "4294967295s"}}),
+            json!({"tuning": {"min_remaining_lifetime": "1s"}}),
+            json!({"tuning": {"min_remaining_lifetime": "500ms"}}),
+            json!({"tuning": {"min_remaining_lifetime": "12h"}}),
+            json!({"tuning": {"min_remaining_lifetime": "6d"}}),
         ],
         s3,
     );
-    let six_days = s3(json!({"tuning": {"consider_expired_after": "6d"}}))?;
+    let six_hours = s3(json!({"tuning": {"min_remaining_lifetime": "6h"}}))?;
     assert_eq!(
-        six_days
-            .tuning
-            .consider_expired_after
-            .map(ExpiryAge::as_secs),
-        Some(518_400)
+        six_hours.tuning.min_remaining_lifetime.get(),
+        Duration::from_hours(6)
     );
     Ok(())
 }
@@ -607,6 +607,7 @@ fn old_flat_keys_are_rejected() {
             json!({"retry_jitter_percent": 50}),
             json!({"multipart_max_concurrent_uploads": 10}),
             json!({"retry_buffer_per_request": "5MiB"}),
+            json!({"min_remaining_lifetime": "12h"}),
             json!({"consider_expired_after": "6d"}),
         ],
         s3,
@@ -734,7 +735,7 @@ fn configuration_round_trips() -> TestResult {
             "retry_jitter_percent": 10,
             "multipart_max_concurrent_uploads": 4,
             "retry_buffer_per_request": "8MiB",
-            "consider_expired_after": "6d",
+            "min_remaining_lifetime": "6h",
         },
     }))?)?;
     assert_round_trip(&s3(json!({
