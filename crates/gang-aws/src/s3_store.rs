@@ -3666,7 +3666,7 @@ mod tests {
         for kind in ["missing", "expired", "chunk-corrupt", "manifest-corrupt"] {
             let clock = test_clock();
             let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-            fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+            fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
             let store = make_cache(
                 &fake,
                 Arc::clone(&clock),
@@ -3689,7 +3689,7 @@ mod tests {
                             .objects
                             .get_mut(&store.chunk_key(chunk))
                             .ok_or("missing chunk")?
-                            .expiration = Some(clock.wall() + Duration::from_secs(60));
+                            .expiration = Some(clock.wall() + Duration::from_mins(1));
                     }
                     "chunk-corrupt" => {
                         state
@@ -3776,7 +3776,7 @@ mod tests {
     async fn chunked_reupload_refreshes_expired_chunks() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
         let store = make_cache(
             &fake,
             Arc::clone(&clock),
@@ -3823,7 +3823,7 @@ mod tests {
     async fn reused_chunks_bound_existence_expiry() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
         let store = make_cache(
             &fake,
             Arc::clone(&clock),
@@ -4091,7 +4091,7 @@ mod tests {
     async fn chunks_at_half_expiry_are_refreshed() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
         let store = make_cache(
             &fake,
             Arc::clone(&clock),
@@ -4105,7 +4105,7 @@ mod tests {
             .write(digest, BlobStream::from_bytes(bytes.clone()))
             .await?;
         let chunks = manifest_chunks(&fake, &store, digest)?;
-        clock.advance(Duration::from_secs(60));
+        clock.advance(Duration::from_mins(1));
         store.write(digest, BlobStream::from_bytes(bytes)).await?;
         for chunk in chunks {
             assert_eq!(
@@ -4244,7 +4244,7 @@ mod tests {
     async fn slow_upload_refreshes_chunks_before_publishing_manifest() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
         let store = make_cache(
             &fake,
             Arc::clone(&clock),
@@ -4288,7 +4288,7 @@ mod tests {
                 .ok_or("missing chunk")?
                 .expiration
                 .ok_or("missing chunk expiration")?;
-            assert!(expiration > clock.wall() + Duration::from_secs(60));
+            assert!(expiration > clock.wall() + Duration::from_mins(1));
         }
         Ok(())
     }
@@ -5289,7 +5289,7 @@ mod tests {
                 1_794_960_000_999,
             )));
             let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-            fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+            fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
             let cache = make_cache(
                 &fake,
                 Arc::clone(&clock),
@@ -5862,7 +5862,7 @@ mod tests {
             1_794_960_000_000,
         )));
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
         let cache = make_cache(
             &fake,
             Arc::clone(&clock),
@@ -5951,7 +5951,7 @@ mod tests {
             1_794_960_000_000,
         )));
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(60));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(1));
         let cache = make_cache(
             &fake,
             Arc::clone(&clock),
@@ -6028,7 +6028,7 @@ mod tests {
             1_794_960_000_000,
         )));
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
         let cache = make_cache(
             &fake,
             Arc::clone(&clock),
@@ -6066,7 +6066,7 @@ mod tests {
             1_794_960_000_000,
         )));
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
         let cache = make_cache(
             &fake,
             Arc::clone(&clock),
@@ -6093,7 +6093,7 @@ mod tests {
         );
 
         // Shorten bucket lifecycle and overwrite: write fails closed and evicts both caches.
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(60));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(1));
         assert!(matches!(
             controller
                 .write(digest, BlobStream::from_bytes(bytes.clone()))
@@ -6113,7 +6113,7 @@ mod tests {
 
         // An overlapping read that saw the older 120s object must not re-admit after the
         // rejected write advances the invalidation generation.
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
         worker
             .write(digest, BlobStream::from_bytes(bytes.clone()))
             .await?;
@@ -6128,7 +6128,7 @@ mod tests {
             Box::pin(async { started.notified().await }),
         )
         .await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(60));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(1));
         assert!(matches!(
             controller
                 .write(digest, BlobStream::from_bytes(bytes.clone()))
@@ -6156,7 +6156,7 @@ mod tests {
             1_794_960_000_000,
         )));
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(2));
         let cache = make_cache(
             &fake,
             Arc::clone(&clock),

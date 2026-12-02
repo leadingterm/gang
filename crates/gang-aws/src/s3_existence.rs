@@ -538,7 +538,7 @@ mod tests {
     fn expiry_is_clamped_to_s3_expiry_minus_margin() {
         let cap = NonZeroUsize::MIN.saturating_add(15);
         let cache =
-            S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_secs(600));
+            S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_mins(10));
         let digest = Digest::from_bytes(b"clamped");
         let now = Timestamp::from_unix_millis(1_000_000);
         // S3 expiry is 700s away, margin is 600s -> usable for 100s (< 1h TTL).
@@ -553,7 +553,7 @@ mod tests {
     fn expiry_is_clamped_to_now_plus_ttl_when_s3_lifetime_is_longer() {
         let cap = NonZeroUsize::MIN.saturating_add(15);
         let cache =
-            S3ExistenceCache::with_bounds(cap, Duration::from_mins(1), Duration::from_secs(600));
+            S3ExistenceCache::with_bounds(cap, Duration::from_mins(1), Duration::from_mins(10));
         let digest = Digest::from_bytes(b"ttl-shorter");
         let now = Timestamp::from_unix_millis(1_000_000);
         let s3_expiry = now + Duration::from_hours(2);
@@ -567,7 +567,7 @@ mod tests {
     fn already_expiring_head_is_not_cached_and_evicts_both_caches() {
         let cap = NonZeroUsize::MIN.saturating_add(15);
         let cache =
-            S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_secs(60));
+            S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_mins(1));
         let small = cache.small_cache(1024, 1024);
         let bytes = b"already-expiring";
         let digest = Digest::from_bytes(bytes);
@@ -575,7 +575,7 @@ mod tests {
 
         cache.record_write(
             digest,
-            Some(t0 + Duration::from_secs(120)),
+            Some(t0 + Duration::from_mins(2)),
             t0,
             cache.generation(),
             Some(bytes),
@@ -586,7 +586,7 @@ mod tests {
         // Recording a head whose S3 expiry is within the 60s margin evicts both caches.
         cache.record_head(
             digest,
-            Some(t0 + Duration::from_secs(60)),
+            Some(t0 + Duration::from_mins(1)),
             t0,
             cache.generation(),
         );
@@ -598,7 +598,7 @@ mod tests {
     fn shorter_positive_head_clamps_resident_small_blob_deadline() {
         let cap = NonZeroUsize::MIN.saturating_add(15);
         let cache =
-            S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_secs(60));
+            S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_mins(1));
         let small = cache.small_cache(1024, 1024);
         let bytes = b"tightened-lifecycle";
         let digest = Digest::from_bytes(bytes);
@@ -631,7 +631,7 @@ mod tests {
     fn concurrent_shorter_write_clamps_both_caches_despite_stale_generation() {
         let cap = NonZeroUsize::MIN.saturating_add(15);
         let cache =
-            S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_secs(60));
+            S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_mins(1));
         let small = cache.small_cache(1024, 1024);
         let bytes = b"concurrent-write";
         let digest = Digest::from_bytes(bytes);
@@ -642,7 +642,7 @@ mod tests {
         // First write finishes with 120s expiry (60s usable) and advances generation to g + 1.
         cache.record_write(
             digest,
-            Some(t0 + Duration::from_secs(120)),
+            Some(t0 + Duration::from_mins(2)),
             t0,
             g,
             Some(bytes),
