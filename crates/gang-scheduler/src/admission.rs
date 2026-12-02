@@ -393,14 +393,14 @@ mod tests {
     }
 
     #[test]
-    fn explicit_cpu_properties_control_protection_independently_of_qos() {
+    fn explicit_cpu_properties_set_the_initial_reservation_in_every_tier() {
         let cap = CapacityCatalog::new(catalog());
         let actions = ActionsConfig::default();
         for priority in [0, 100, 200] {
-            for floor in [
-                None,
-                Some((property::CPU_COUNT, "1")),
-                Some((property::CPU_MILLICORES, "1000")),
+            for (floor, reserved_cpu) in [
+                (None, 250),
+                (Some((property::CPU_COUNT, "8")), 8_000),
+                (Some((property::CPU_MILLICORES, "6000")), 6_000),
             ] {
                 let mut properties =
                     BTreeMap::from([(property::ISA.to_owned(), "x86-64".to_owned())]);
@@ -444,11 +444,11 @@ mod tests {
                 };
                 let op = ops.get(key).expect("operation");
                 assert_eq!(op.has_explicit_cpu_floor, floor.is_some());
+                assert_eq!(op.reservation.cpu_millicores, reserved_cpu);
                 assert_eq!(
-                    op.reservation.cpu_millicores,
-                    if floor.is_some() { 1_000 } else { 250 }
+                    cpu_weight,
+                    qos::weight_for_reservation(priority, reserved_cpu)
                 );
-                assert_eq!(cpu_weight, qos::weight(priority));
                 assert_eq!(gate_audit.is_some(), priority == 200);
             }
         }

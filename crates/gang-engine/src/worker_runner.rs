@@ -599,7 +599,7 @@ pub struct RunSpec {
     pub reserved_memory_bytes: u64,
     /// Reserved CPU in millicores used as the initial live reporting threshold.
     pub reserved_cpu_millicores: u64,
-    /// Whether an explicit client CPU floor protects the CPU reservation from reclamation.
+    /// Whether the scheduler protects this CPU reservation from reclamation.
     pub guaranteed: bool,
     /// Reserved disk in bytes for soft-ceiling and pressure-victim ranking.
     pub reserved_disk_bytes: u64,

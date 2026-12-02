@@ -93,7 +93,7 @@ pub enum Effect {
         operation: OperationKey,
         /// Out-of-band `cgroup` v2 `cpu.weight` derived from operation priority.
         cpu_weight: CpuWeight,
-        /// Whether an explicit client CPU floor protects the reservation from reclamation.
+        /// Whether this attempt's CPU reservation is protected from reclamation.
         guaranteed: bool,
         /// Monotonic sequence of this assignment on the worker.
         assign_seq: u64,

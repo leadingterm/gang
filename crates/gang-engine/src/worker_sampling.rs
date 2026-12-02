@@ -740,7 +740,7 @@ pub struct AttemptRegistration {
     pub reserved_memory_bytes: u64,
     /// Initial reserved CPU in millicores.
     pub reserved_cpu_millicores: u64,
-    /// Whether an explicit client CPU floor protects the CPU reservation from reclamation.
+    /// Whether the scheduler protects this CPU reservation from reclamation.
     pub guaranteed: bool,
     /// Disk reservation in bytes (`0` when unreserved).
     pub reserved_disk_bytes: u64,
@@ -856,7 +856,7 @@ impl SamplingRegistry {
         updates
     }
 
-    // Explicit client floors retain their reservations; every other tier contributes measured use.
+    // Protected attempts contribute their reservation; elastic attempts contribute measured use.
     fn cpu_totals(&self) -> (u64, u64) {
         let state = self.state.lock();
         state
@@ -1873,8 +1873,7 @@ mod tests {
     }
 
     #[test]
-    fn cpu_load_reclaims_only_reservations_without_explicit_floor()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn cpu_load_reclaims_only_unprotected_reservations() -> Result<(), Box<dyn std::error::Error>> {
         for (guaranteed, expected_reclaimable) in [(false, 7_600), (true, 0)] {
             assert_cpu_reservation_protection(guaranteed, expected_reclaimable)?;
         }

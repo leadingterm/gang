@@ -2016,7 +2016,100 @@ mod tests {
     }
 
     #[test]
-    fn explicit_cpu_floor_requires_unreserved_physical_cpu() {
+    fn queued_gates_borrow_cpu_from_a_whole_worker_background_floor() {
+        for explicit_gate_floor in [false, true] {
+            let catalog = whole_worker_catalog();
+            let mut policy = default_policy();
+            policy.actions.cpu.headroom_percent = 5;
+            policy.actions.cold_start.cpu_millicores = NonZeroU32::MIN.saturating_add(5_999);
+            let mut sched = make_scheduler(&catalog, policy);
+            let mut out = Effects::new();
+            let mut reg = worker_reg("small", "i-floor", 1, 15_000, 60, 1_000);
+            reg.ceilings.cpu_millicores = 15_000;
+            let worker = sched.register(now(1), reg, &mut out).expect("worker");
+            let mut background = exec_req("operations/background", b"background", 10);
+            background
+                .platform_properties
+                .insert(property::CPU_COUNT.to_owned(), "15".to_owned());
+            let background = sched
+                .execute(now(2), background, &mut out)
+                .expect("background");
+            let (seq, attempt_id) = out
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::AssignWorker {
+                        operation,
+                        attempt_id,
+                        assign_seq,
+                        reservation,
+                        ..
+                    } if *operation == background && reservation.cpu_millicores == 15_000 => {
+                        Some((*assign_seq, attempt_id.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("background assigned its requested size");
+
+            out.clear();
+            sched.on_worker(now(3), worker, WorkerEvent::Accept { attempt_id }, &mut out);
+            let mut gate = exec_req("operations/gate", b"gate", 200);
+            if explicit_gate_floor {
+                gate.platform_properties
+                    .insert(property::CPU_MILLICORES.to_owned(), "6000".to_owned());
+            }
+            let gate = sched.execute(now(3), gate, &mut out).expect("gate");
+            assert_eq!(
+                sched.operations().get(gate).expect("gate").stage,
+                OperationStage::Queued
+            );
+            for (time, observed_assign_seq, saturated) in
+                [(4, seq - 1, false), (5, seq, true), (6, seq, false)]
+            {
+                sched.on_worker(
+                    now(time),
+                    worker,
+                    WorkerEvent::KeepAlive {
+                        cache: None,
+                        memory_capacity: None,
+                        inflight: Vec::new(),
+                        load: Some(crate::workers::WorkerLoadSnapshot {
+                            non_guaranteed_observed_cpu_millicores: 7_500,
+                            observed_cpu_millicores: 7_500,
+                            cpu_psi_percent: if saturated { 20 } else { 0 },
+                            cpu_saturated: saturated,
+                            reclaimable_cpu_millicores: if saturated { 0 } else { 6_750 },
+                            sample_seq: time,
+                            observed_assign_seq,
+                        }),
+                    },
+                    &mut out,
+                );
+                if observed_assign_seq < seq || saturated {
+                    assert!(
+                        extract_assign(&out).is_none(),
+                        "unmeasured startup and pressure must prevent borrowing"
+                    );
+                }
+            }
+            assert!(
+                out.iter().any(|effect| matches!(effect,
+                    Effect::AssignWorker { operation, guaranteed, .. }
+                        if *operation == gate && *guaranteed == explicit_gate_floor
+                )),
+                "fresh load must admit the gate without evicting background work"
+            );
+            let worker = sched.workers.get(worker).expect("worker");
+            assert_eq!(worker.ledger.reserved().cpu_millicores, 21_000);
+            assert_eq!(
+                worker.guaranteed_cpu_millicores,
+                if explicit_gate_floor { 6_000 } else { 0 }
+            );
+            assert_eq!(worker.inflight_attempts, 2);
+        }
+    }
+
+    #[test]
+    fn interactive_cpu_floor_dispatches_using_measured_slack() {
         let catalog = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
         let mut sched = make_scheduler(&catalog, default_policy());
         let mut out = Effects::new();
@@ -2056,7 +2149,7 @@ mod tests {
         let key = sched.execute(now(4), request, &mut out).expect("floor");
         let operation = sched.operations().get(key).expect("operation");
         assert!(operation.has_explicit_cpu_floor);
-        assert_eq!(operation.stage, OperationStage::Queued);
+        assert_eq!(operation.stage, OperationStage::Running);
     }
 
     #[test]

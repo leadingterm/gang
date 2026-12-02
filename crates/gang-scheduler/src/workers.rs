@@ -207,7 +207,7 @@ pub enum RegistrationError {
 pub struct WorkerLoadSnapshot {
     /// Smoothed observed CPU burn.
     pub observed_cpu_millicores: u64,
-    /// Smoothed CPU use by attempts without explicit client CPU floors, including gate-tier work.
+    /// Smoothed CPU use by attempts whose reservations are not protected.
     pub non_guaranteed_observed_cpu_millicores: u64,
     /// CPU pressure percentage.
     pub cpu_psi_percent: u32,
@@ -266,7 +266,7 @@ pub struct Worker {
     pub cpu_pressure_hold: bool,
     /// CPU dispatched since the latest load sample.
     pub dispatched_since_load_cpu: u64,
-    /// CPU reserved by actions with explicit client CPU floors, independently of priority.
+    /// CPU reserved by active attempts with protected reservations.
     pub guaranteed_cpu_millicores: u64,
     /// Assignments not yet reflected in a CPU sample.
     pub pending_cpu: std::collections::VecDeque<(u64, u64)>,
@@ -308,14 +308,12 @@ impl Worker {
         can_dispatch
     }
 
-    /// Returns the CPU reservation available under the latest load sample.
-    ///
-    /// `guaranteed` means an explicit client CPU floor; priority never bypasses reclamation.
+    /// Returns CPU available to a new assignment, including measured slack in elastic reservations.
     #[must_use]
-    pub fn effective_cpu_free(&self, guaranteed: bool) -> u64 {
+    pub fn effective_cpu_free(&self) -> u64 {
         let physical = self.ledger.capacity().cpu_millicores;
         let physical_free = self.ledger.free().cpu_millicores;
-        if guaranteed || self.inflight_attempts == 0 {
+        if self.inflight_attempts == 0 {
             return physical_free;
         }
         let headroom = u64::try_from(
@@ -806,7 +804,7 @@ impl WorkerRegistry {
 
     /// Commits a placement assignment onto `key`: reserves ledger capacity, increments inflight
     /// and optional gate counters, and stamps `last_assigned_seq`.
-    /// `is_gate` controls `QoS` accounting; `guaranteed` protects an explicit client CPU floor.
+    /// `is_gate` controls `QoS` accounting; `guaranteed` protects the new reservation from reuse.
     ///
     /// # Errors
     ///
@@ -824,7 +822,7 @@ impl WorkerRegistry {
         };
         worker
             .ledger
-            .try_reserve_with_cpu_free(reservation, worker.effective_cpu_free(guaranteed))?;
+            .try_reserve_with_cpu_free(reservation, worker.effective_cpu_free())?;
         worker.dispatched_since_load_cpu = worker
             .dispatched_since_load_cpu
             .saturating_add(reservation.cpu_millicores);
