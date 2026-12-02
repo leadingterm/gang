@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -13,11 +13,11 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::errors::StoreError;
-use crate::files::{Files, ObjectPath, OwnedFile, PartitionLayout, Staging};
+use crate::files::{Files, ObjectPath, OpenFile, OwnedFile, PartitionLayout, Staging};
 use crate::flight::{FlightTable, Waiter};
-use crate::jobs::{BlockingJobs, WorkScope};
-use crate::lease::FileLease;
-use crate::lru::{IndexKey, InsertOutcome, ResidencyPin, ShardedLru};
+use crate::jobs::{BlockingJobs, BlockingScope, WorkScope};
+use crate::lease::{FileLease, FilePin};
+use crate::lru::{IndexKey, InsertOutcome, ResidencyPin, ShardedLru, SharedCharge};
 use crate::object::{ObjectKey, ObjectSource, ObjectStream, ObjectVerifier};
 use crate::quota::{Quota, QuotaCharge};
 
@@ -45,10 +45,11 @@ impl Drop for CancelOnDrop {
 enum Holding<Key: IndexKey, Charge> {
     Resident {
         _pin: ResidencyPin<Key>,
-        _charge: Option<Charge>,
+        _charge: std::marker::PhantomData<Charge>,
     },
     Transient {
-        _charge: Charge,
+        _charge: Arc<SharedCharge>,
+        _marker: std::marker::PhantomData<Charge>,
     },
 }
 
@@ -78,6 +79,14 @@ type Loads<Layout, Failure, Charge> =
 type LoadWaiter<Layout, Failure, Charge> =
     Waiter<(LayoutKey<Layout>, LoadKind), LoadResult<LayoutKey<Layout>, Charge, Failure>>;
 
+enum Publication<Key: IndexKey, Charge> {
+    Existing(Backing<Key, Charge>),
+    Inserted(ResidencyPin<Key>),
+}
+
+type PublishResult<Layout, Failure, Charge> =
+    Result<Option<Publication<LayoutKey<Layout>, Charge>>, StoreError<Failure>>;
+
 /// One store and cache index for one preauthorized partition.
 pub struct Store<Layout: PartitionLayout, Failure, Charge> {
     inner: Arc<Inner<Layout, Failure, Charge>>,
@@ -92,6 +101,9 @@ struct Inner<Layout: PartitionLayout, Failure, Charge> {
     publication: Mutex<()>,
     loads: Loads<Layout, Failure, Charge>,
     blocking: Arc<BlockingJobs>,
+    local_corruptions: AtomicU64,
+    warm_verifications: AtomicU64,
+    warm_verified_bytes: AtomicU64,
 }
 
 impl<Layout: PartitionLayout, Failure, Charge> fmt::Debug for Store<Layout, Failure, Charge> {
@@ -172,6 +184,9 @@ where
                 publication: Mutex::new(()),
                 loads: FlightTable::new(),
                 blocking: Arc::new(BlockingJobs::default()),
+                local_corruptions: AtomicU64::new(0),
+                warm_verifications: AtomicU64::new(0),
+                warm_verified_bytes: AtomicU64::new(0),
             }),
         }
     }
@@ -200,12 +215,12 @@ where
                 .ok_or_else(|| Arc::new(StoreError::Interrupted));
         }
         if let Some(lease) = self
-            .acquire_for(key, source.clone(), scope, LoadKind::Resident)
+            .acquire_for(key, source.clone(), scope, LoadKind::Resident, false)
             .await?
         {
             return Ok(lease);
         }
-        self.acquire_for(key, source, scope, LoadKind::Transient)
+        self.acquire_for(key, source, scope, LoadKind::Transient, false)
             .await?
             .ok_or_else(|| Arc::new(StoreError::Interrupted))
     }
@@ -226,7 +241,7 @@ where
         Source: ObjectSource<Layout::Key, Failure = Failure>,
     {
         Ok(self
-            .acquire_for(key, source, scope, LoadKind::Resident)
+            .acquire_for(key, source, scope, LoadKind::Resident, true)
             .await?
             .filter(FileLease::is_resident))
     }
@@ -237,30 +252,34 @@ where
         source: Source,
         scope: &WorkScope,
         kind: LoadKind,
+        resident_only: bool,
     ) -> Result<Option<FileLease>, Arc<StoreError<Failure>>>
     where
         Source: ObjectSource<Layout::Key, Failure = Failure>,
     {
         let inner = Arc::clone(&self.inner);
-        let (waiter, first) = self.inner.loads.join(
+        let (waiter, _) = self.inner.loads.join(
             (key, kind),
             &self.inner.blocking,
             scope.clone(),
             move |jobs| async move { inner.load(key, source, kind, jobs).await.map_err(Arc::new) },
         );
-        Self::lease(waiter, first).await
+        Self::lease(waiter, resident_only).await
     }
 
     async fn lease(
         waiter: LoadWaiter<Layout, Failure, Charge>,
-        first: bool,
+        resident_only: bool,
     ) -> Result<Option<FileLease>, Arc<StoreError<Failure>>> {
         let result = waiter.result().await;
         let Some(backing) = result.as_ref().as_ref().map_err(Arc::clone)? else {
             return Ok(None);
         };
         let file = Arc::clone(&backing.file);
-        let fetched = first && backing.fetched;
+        if resident_only && matches!(&backing.holding.kind, Holding::Transient { .. }) {
+            return Ok(None);
+        }
+        let fetched = backing.fetched && waiter.claim_delivery();
         Ok(Some(match &backing.holding.kind {
             Holding::Resident { .. } => {
                 let holding: Arc<dyn Send + Sync> = backing.holding.clone();
@@ -282,19 +301,21 @@ where
         &self,
         key: Layout::Key,
         destination: &Path,
-        quota: &RequestQuota,
+        quota: RequestQuota,
         source: Source,
         scope: &WorkScope,
     ) -> Result<OwnedFile<RequestQuota::Charge>, StoreError<Failure>>
     where
-        RequestQuota: Quota,
+        RequestQuota: Quota + Send + 'static,
         Source: ObjectSource<Layout::Key, Failure = Failure>,
     {
-        let mut charge = quota.reserve(key.byte_len())?;
+        let blocking = self.inner.blocking.child();
+        let reservation = blocking.spawn(move || quota.reserve(key.byte_len()));
+        scope.track(Arc::clone(&blocking));
+        let mut charge = reservation.await.map_err(io::Error::other)??;
         let body = read(&source, &key).await?;
         let destination = destination.to_owned();
         let owner = Arc::clone(&self.inner);
-        let blocking = self.inner.blocking.child();
         write(&blocking, body, Some(scope), move |chunks, state| {
             let parent = destination
                 .parent()
@@ -308,7 +329,7 @@ where
             fs::create_dir_all(parent)?;
             let directory = File::open(parent)?;
             let mut staging = owner.files.stage_at(&directory)?;
-            receive_verified(&key, chunks, state, &mut staging)?;
+            receive_verified(&key, chunks, state, Some(&mut staging))?;
             staging.set_policy(owner.layout.file_policy(&key), None)?;
             staging.adopt(Path::new(name))?;
             charge.mark_allocated();
@@ -322,21 +343,146 @@ where
         self.inner.blocking.drain().await;
     }
 
-    /// Prepares the same confined shard used by verified transfers for an adapter-side writer.
+    /// Pins an already verified resident object without opening it.
+    #[must_use]
+    pub fn pin_verified(&self, key: Layout::Key) -> Option<FilePin> {
+        let pin = self.inner.lru.pin_resident(key)?;
+        if !pin.verified() {
+            return None;
+        }
+        pin.touch();
+        let holding = BackingHolding {
+            kind: Holding::<Layout::Key, Charge>::Resident {
+                _pin: pin,
+                _charge: std::marker::PhantomData,
+            },
+            _files: Arc::clone(&self.inner.files),
+        };
+        Some(FilePin::new(Arc::new(holding)))
+    }
+
+    /// Opens and verifies an indexed local object without contacting a source.
     ///
     /// # Errors
-    ///
-    /// Returns I/O errors when the shard cannot be safely prepared.
-    pub fn prepare_shard(&self, key: &Layout::Key) -> io::Result<File> {
+    /// Returns local filesystem errors.
+    pub fn open_local(&self, key: Layout::Key) -> Result<Option<File>, StoreError<Failure>> {
+        let path = self.inner.layout.object_path(&key)?;
         self.inner
-            .files
-            .prepare_shard(&self.inner.layout.object_path(key)?)
+            .open_resident(key, &path)?
+            .map(|backing| backing.file.try_clone().map_err(StoreError::from))
+            .transpose()
+    }
+
+    /// Verifies an uploaded object and admits it to the resident store when possible.
+    ///
+    /// # Errors
+    /// Returns stream, integrity, or local filesystem errors.
+    pub async fn write_resident(
+        &self,
+        key: Layout::Key,
+        body: ObjectStream<Failure>,
+        scope: Option<&BlockingScope>,
+    ) -> Result<bool, StoreError<Failure>> {
+        let work = self.write_resident_inner(key, body, scope.map(BlockingScope::work));
+        if let Some(scope) = scope {
+            tokio::select! { result = work => result, () = scope.cancelled() => Err(StoreError::Interrupted) }
+        } else {
+            work.await
+        }
+    }
+
+    async fn write_resident_inner(
+        &self,
+        key: Layout::Key,
+        body: ObjectStream<Failure>,
+        scope: Option<&WorkScope>,
+    ) -> Result<bool, StoreError<Failure>> {
+        if body.size != key.byte_len() {
+            return Err(StoreError::Corrupt);
+        }
+        let blocking = self.inner.blocking.child();
+        let existing = if let Some(pin) = self.pin_verified(key) {
+            Some(pin)
+        } else if self.inner.lru.contains(key) {
+            let owner = Arc::clone(&self.inner);
+            let check = blocking.spawn(move || {
+                let path = owner.layout.object_path(&key)?;
+                owner.open_resident(key, &path)
+            });
+            if let Some(scope) = scope {
+                scope.track(Arc::clone(&blocking));
+            }
+            check
+                .await
+                .map_err(io::Error::other)??
+                .map(|backing| FilePin::new(backing.holding))
+        } else {
+            None
+        };
+        let mut charge = if existing.is_some() {
+            None
+        } else {
+            self.inner
+                .reserve_load(key, LoadKind::Resident, &blocking, scope)
+                .await?
+        };
+        let owner = Arc::clone(&self.inner);
+        write(&blocking, body, scope, move |chunks, state| {
+            let mut staging = if charge.is_some() {
+                Some(owner.files.stage()?)
+            } else {
+                None
+            };
+            receive_verified(&key, chunks, state, staging.as_mut())?;
+            let Some(staging) = staging else {
+                return Ok(existing.is_some());
+            };
+            let _file = owner
+                .files
+                .finish(&staging, owner.layout.file_policy(&key))?;
+            if let Some(charge) = &mut charge {
+                charge.mark_allocated();
+            }
+            let charge = charge.map(SharedCharge::new);
+            let path = owner.layout.object_path(&key)?;
+            let published = owner.publish(key, charge, || owner.files.publish(&staging, &path))?;
+            Ok(published.is_some())
+        })
+        .await
     }
 
     /// Returns logical bytes with a live resident pin.
     #[must_use]
     pub fn pinned_bytes(&self) -> u64 {
         self.inner.lru.pinned_bytes()
+    }
+
+    /// Returns the number of locally invalid objects removed.
+    #[must_use]
+    pub fn local_corruptions(&self) -> u64 {
+        self.inner.local_corruptions.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of warm object verifications.
+    #[must_use]
+    pub fn warm_verifications(&self) -> u64 {
+        self.inner.warm_verifications.load(Ordering::Relaxed)
+    }
+
+    /// Returns the bytes checked during warm object verification.
+    #[must_use]
+    pub fn warm_verified_bytes(&self) -> u64 {
+        self.inner.warm_verified_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Evicts unpinned objects until the target or the pinned floor is reached.
+    ///
+    /// # Errors
+    /// Returns an error if removing an object fails.
+    pub fn evict_to(&self, target_bytes: u64) -> io::Result<()> {
+        let _publication = self.inner.publication.lock();
+        self.inner.evict_until(target_bytes)?;
+        Ok(())
     }
 }
 
@@ -367,45 +513,49 @@ where
         if let Some(resident) = resident? {
             return Ok(Some(resident));
         }
-        let Some(mut charge) = self.reserve_load(key, kind, &blocking).await? else {
+        let Some(mut charge) = self.reserve_load(key, kind, &blocking, None).await? else {
             return Ok(None);
         };
         let body = read(&source, &key).await?;
+        let fetched = !body.is_local_cache();
         let owner = Arc::clone(&self);
         write(&blocking, body, None, move |chunks, state| {
             let mut staging = owner.files.stage()?;
-            receive_verified(&key, chunks, state, &mut staging)?;
+            receive_verified(&key, chunks, state, Some(&mut staging))?;
             let file = Arc::new(
                 owner
                     .files
                     .finish(&staging, owner.layout.file_policy(&key))?,
             );
+            charge.mark_allocated();
+            let charge = SharedCharge::new(charge);
             let publication = if kind == LoadKind::Resident {
-                owner.publish(key, || owner.files.publish(&staging, &path))?
+                owner.publish(key, Some(Arc::clone(&charge)), || {
+                    owner.files.publish(&staging, &path)
+                })?
             } else {
                 None
             };
             let pin = match publication {
-                Some((InsertOutcome::AlreadyPresent, pin)) => {
-                    if let Some(mut resident) = owner.open_pinned(key, &path, pin)? {
-                        drop(file);
-                        staging.unlink()?;
-                        resident.fetched = true;
-                        return Ok(Some(resident));
-                    }
-                    None
+                Some(Publication::Existing(mut resident)) => {
+                    drop(file);
+                    staging.unlink()?;
+                    resident.fetched = fetched;
+                    return Ok(Some(resident));
                 }
-                Some((InsertOutcome::Inserted { .. }, pin)) => Some(pin),
+                Some(Publication::Inserted(pin)) => Some(pin),
                 None => None,
             };
-            charge.mark_allocated();
             staging.unlink()?;
             let holding = match pin {
                 Some(pin) => Holding::Resident {
                     _pin: pin,
-                    _charge: Some(charge),
+                    _charge: std::marker::PhantomData,
                 },
-                None => Holding::Transient { _charge: charge },
+                None => Holding::Transient {
+                    _charge: charge,
+                    _marker: std::marker::PhantomData,
+                },
             };
             Ok(Some(Backing {
                 file,
@@ -413,7 +563,7 @@ where
                     kind: holding,
                     _files: Arc::clone(&owner.files),
                 }),
-                fetched: true,
+                fetched,
             }))
         })
         .await
@@ -424,22 +574,31 @@ where
         key: Layout::Key,
         kind: LoadKind,
         blocking: &Arc<BlockingJobs>,
+        scope: Option<&WorkScope>,
     ) -> Result<Option<Charge>, StoreError<Failure>> {
         loop {
             if kind == LoadKind::Resident && !self.can_admit(&key) {
                 return Ok(None);
             }
-            let error = match self.quota.reserve(key.byte_len()) {
+            let owner = Arc::clone(self);
+            let reservation = blocking.spawn(move || owner.quota.reserve(key.byte_len()));
+            if let Some(scope) = scope {
+                scope.track(Arc::clone(blocking));
+            }
+            let reservation = reservation.await.map_err(io::Error::other)?;
+            let error = match reservation {
                 Ok(charge) => return Ok(Some(charge)),
                 Err(error) => error,
             };
             let owner = Arc::clone(self);
-            let reclaimed = blocking
-                .run(move || {
-                    let _publication = owner.publication.lock();
-                    owner.evict_until(owner.lru.size_bytes().saturating_sub(1))
-                })
-                .await??;
+            let reclaimed = blocking.spawn(move || {
+                let _publication = owner.publication.lock();
+                owner.evict_until(owner.lru.size_bytes().saturating_sub(1))
+            });
+            if let Some(scope) = scope {
+                scope.track(Arc::clone(blocking));
+            }
+            let reclaimed = reclaimed.await.map_err(io::Error::other)??;
             if !reclaimed {
                 return match kind {
                     LoadKind::Resident => Ok(None),
@@ -460,6 +619,22 @@ where
         key: Layout::Key,
         path: &ObjectPath,
     ) -> Result<Option<LayoutBacking<Layout, Charge>>, StoreError<Failure>> {
+        let pin = self.lru.pin_resident(key);
+        match pin {
+            Some(pin) if pin.verified() => self.open_pinned(key, path, pin),
+            Some(pin) => {
+                let _publication = self.publication.lock();
+                self.open_pinned(key, path, pin)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn open_indexed_resident(
+        &self,
+        key: Layout::Key,
+        path: &ObjectPath,
+    ) -> Result<Option<LayoutBacking<Layout, Charge>>, StoreError<Failure>> {
         let Some(pin) = self.lru.pin_resident(key) else {
             return Ok(None);
         };
@@ -472,27 +647,40 @@ where
         path: &ObjectPath,
         pin: ResidencyPin<Layout::Key>,
     ) -> Result<Option<LayoutBacking<Layout, Charge>>, StoreError<Failure>> {
-        let Some(file) = self.files.open(path, self.layout.file_policy(&key))? else {
-            pin.remove_missing();
-            return Ok(None);
+        let file = match self.files.open(path, self.layout.file_policy(&key))? {
+            OpenFile::Missing => {
+                pin.remove_missing();
+                return Ok(None);
+            }
+            OpenFile::Invalid => {
+                self.invalidate(&pin, path)?;
+                return Ok(None);
+            }
+            OpenFile::Valid(file) => file,
         };
         if file.metadata()?.len() != key.byte_len() {
-            return Err(StoreError::Corrupt);
+            self.invalidate(&pin, path)?;
+            return Ok(None);
         }
         if !pin.verified() {
+            self.warm_verifications.fetch_add(1, Ordering::Relaxed);
+            self.warm_verified_bytes
+                .fetch_add(key.byte_len(), Ordering::Relaxed);
             if !verify_existing(&file, &key)? {
-                return Err(StoreError::Corrupt);
+                self.invalidate(&pin, path)?;
+                return Ok(None);
             }
             if !pin.mark_verified() {
                 return Err(StoreError::Interrupted);
             }
         }
+        pin.touch();
         Ok(Some(Backing {
             file: Arc::new(file),
             holding: Arc::new(BackingHolding {
                 kind: Holding::Resident {
                     _pin: pin,
-                    _charge: None,
+                    _charge: std::marker::PhantomData,
                 },
                 _files: Arc::clone(&self.files),
             }),
@@ -500,33 +688,43 @@ where
         }))
     }
 
+    fn invalidate(&self, pin: &ResidencyPin<Layout::Key>, path: &ObjectPath) -> io::Result<()> {
+        if pin.remove_with(|| self.files.unlink(path))?.is_some() {
+            self.local_corruptions.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     fn publish(
         &self,
         key: Layout::Key,
+        charge: Option<Arc<SharedCharge>>,
         commit: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<Option<(InsertOutcome, ResidencyPin<Layout::Key>)>> {
+    ) -> PublishResult<Layout, Failure, Charge> {
         let _publication = self.publication.lock();
-        let reuse = || {
-            self.lru
-                .pin_resident(key)
-                .map(|pin| (InsertOutcome::AlreadyPresent, pin))
-        };
-        if let Some(existing) = reuse() {
-            return Ok(Some(existing));
+        let path = self.layout.object_path(&key)?;
+        if let Some(existing) = self.open_indexed_resident(key, &path)? {
+            return Ok(Some(Publication::Existing(existing)));
         }
         let Some(target) = self.resident_bytes.checked_sub(key.byte_len()) else {
             return Ok(None);
         };
         if self.lru.pinned_bytes() > target {
-            return Ok(reuse());
+            return Ok(None);
         }
         self.evict_until(target)?;
         if self.lru.size_bytes() > target {
-            return Ok(reuse());
+            return Ok(None);
         }
-        self.lru
-            .publish_pinned(key, key.byte_len(), commit)
-            .map(Some)
+        let (outcome, pin) = self
+            .lru
+            .publish_charged(key, key.byte_len(), charge, commit)?;
+        match outcome {
+            InsertOutcome::Inserted { .. } => Ok(Some(Publication::Inserted(pin))),
+            InsertOutcome::AlreadyPresent => Ok(self
+                .open_pinned(key, &path, pin)?
+                .map(Publication::Existing)),
+        }
     }
 
     fn evict_until(&self, target: u64) -> io::Result<bool> {
@@ -593,7 +791,7 @@ fn receive_verified<Key: ObjectKey, Failure>(
     key: &Key,
     mut stream: mpsc::Receiver<Message>,
     state: &AtomicU8,
-    staging: &mut Staging<'_>,
+    mut staging: Option<&mut Staging<'_>>,
 ) -> Result<(), StoreError<Failure>> {
     let mut verifier = key.verifier();
     let mut received = 0_u64;
@@ -608,7 +806,9 @@ fn receive_verified<Key: ObjectKey, Failure>(
                     .filter(|length| *length <= key.byte_len())
                     .ok_or(StoreError::Corrupt)?;
                 verifier.update(&bytes);
-                staging.write(&bytes)?;
+                if let Some(staging) = &mut staging {
+                    staging.write(&bytes)?;
+                }
             }
             Message::Finish => {
                 if received != key.byte_len() || !verifier.matches() {

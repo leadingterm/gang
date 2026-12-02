@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use gang_cas::{
-    AttemptReservation, BlockingScope, Compression, DiskCas, RemoteCas, RemoteCasConfig,
-    ScratchLedger, Tiered, TreeCache, TreeCacheConfig,
+    AttemptReservation, Compression, DiskCas, RemoteCas, RemoteCasConfig, ScratchLedger, Tiered,
+    TreeCache, TreeCacheConfig,
 };
 use gang_clock::{Clock, Timestamp};
 use gang_config::ActionsConfig;
@@ -37,6 +37,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tonic::transport::Channel;
+use vfs_store::BlockingScope;
 
 use crate::worker_graveyard::{Graveyard, GraveyardError, sweep_work_root};
 use crate::worker_runner::{
@@ -466,10 +467,10 @@ where
     .await?;
 
     let disk_reservations = ScratchLedger::new(spec.work_directory.clone());
-    let disk_cas = DiskCas::open_with_quota(
+    let disk_cas = DiskCas::open(
         &spec.fast_cas_directory,
         spec.fast_cas_budget.get(),
-        disk_reservations.store_quota(),
+        disk_reservations.clone(),
     )
     .await?;
     let tree_cache = open_optional_tree_cache(spec, &graveyard, &disk_cas).await?;
@@ -706,10 +707,16 @@ where
                             continue;
                         }
                         let requested_disk = assign.reservation.as_ref().map_or(0, |r| r.disk_bytes);
-                        let reservation = match runtime
-                            .disk_reservations
-                            .try_admit(requested_disk)
-                        {
+                        let ledger = runtime.disk_reservations.clone();
+                        let admission = tokio::task::spawn_blocking(move || ledger.try_admit(requested_disk)).await;
+                        let admission = match admission {
+                            Ok(admission) => admission,
+                            Err(err) => {
+                                fatal_error = Some(WorkerError::Config(format!("scratch admission task failed: {err}")));
+                                break;
+                            }
+                        };
+                        let reservation = match admission {
                             Ok(guard) => guard,
                             Err(free) => {
                                 let _ = outbound
@@ -1050,6 +1057,9 @@ where
         store_scratch_promised_bytes = store_usage.promised,
         store_scratch_owned_bytes = store_usage.owned,
         store_scratch_peak_bytes = store_usage.peak,
+        store_local_corruptions = tiered.disk().local_corruptions(),
+        store_warm_verifications = tiered.disk().warm_verifications(),
+        store_warm_verified_bytes = tiered.disk().warm_verified_bytes(),
         "attempt scratch usage"
     );
     let remote_source = if runtime.via_controller {
@@ -2321,9 +2331,9 @@ pub(crate) mod tests {
             let lease = second.await?.ok_or("tree was not materialized")?;
             assert_eq!(fs::read(lease.path().join("a"))?, b"first cold file");
             assert_eq!(fs::read(lease.path().join("b"))?, b"second cold file");
-            for digest in digests {
+            for digest in &digests {
                 assert_eq!(
-                    content.reads.lock().get(&digest),
+                    content.reads.lock().get(digest),
                     Some(&1),
                     "expected one GET per blob"
                 );
@@ -2332,9 +2342,15 @@ pub(crate) mod tests {
             tiered_b.drain_attempt().await;
             assert_eq!(b.usage().promised, 0);
             assert_eq!(b.usage().owned, 0);
-            let store_usage = prepared.runtime.disk_reservations.store_usage();
+            let ledger = prepared.runtime.disk_reservations.clone();
+            let store_usage = ledger.store_usage();
             assert_eq!(store_usage.promised, 0);
-            assert_eq!(store_usage.owned, 0);
+            assert_eq!(store_usage.owned, digests.iter().map(Digest::size).sum::<u64>());
+            drop(lease);
+            trees.shutdown().await;
+            drop(prepared);
+            assert_eq!(tiered_b.disk().tree_pinned_bytes(), 0);
+            assert_eq!(ledger.store_usage().owned, 0);
             Ok(())
         })
         .await?

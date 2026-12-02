@@ -98,6 +98,12 @@ pub(crate) struct Files {
     sequence: AtomicU64,
 }
 
+pub(crate) enum OpenFile {
+    Missing,
+    Invalid,
+    Valid(File),
+}
+
 impl Files {
     pub(crate) fn new(root: File, directory_mode: Mode, group: Option<Gid>) -> io::Result<Self> {
         let stat = fstat(&root)?;
@@ -171,21 +177,28 @@ impl Files {
     pub(crate) fn finish(&self, staging: &Staging<'_>, policy: FilePolicy) -> io::Result<File> {
         staging.set_policy(policy, self.group)?;
         let file = staging.open_read_only()?;
-        check_file(&file, policy, self.group, self.device)?;
+        if !check_file(&file, policy, self.group, self.device)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid backing file attributes",
+            ));
+        }
         Ok(file)
     }
 
-    pub(crate) fn open(&self, path: &ObjectPath, policy: FilePolicy) -> io::Result<Option<File>> {
-        let open = || -> io::Result<File> {
+    pub(crate) fn open(&self, path: &ObjectPath, policy: FilePolicy) -> io::Result<OpenFile> {
+        let open = || -> io::Result<OpenFile> {
             let shard = File::from(openat(&self.root, &*path.shard, DIRECTORY, Mode::empty())?);
             self.check_shard(&shard)?;
             let file = File::from(openat(&shard, &*path.file, READ_ONLY, Mode::empty())?);
-            check_file(&file, policy, self.group, self.device)?;
-            Ok(file)
+            if !check_file(&file, policy, self.group, self.device)? {
+                return Ok(OpenFile::Invalid);
+            }
+            Ok(OpenFile::Valid(file))
         };
         match open() {
-            Ok(file) => Ok(Some(file)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(file) => Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(OpenFile::Missing),
             Err(error) => Err(error),
         }
     }
@@ -323,6 +336,7 @@ impl Staging<'_> {
             self.writer
                 .set_times(FileTimes::new().set_accessed(stamp).set_modified(stamp))?;
         }
+        self.writer.sync_all()?;
         Ok(())
     }
 
@@ -427,21 +441,21 @@ fn clean_temporary(directory: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn check_file(file: &File, policy: FilePolicy, group: Option<Gid>, device: Dev) -> io::Result<()> {
+fn check_file(
+    file: &File,
+    policy: FilePolicy,
+    group: Option<Gid>,
+    device: Dev,
+) -> io::Result<bool> {
     let stat = fstat(file)?;
     let writable = Mode::WUSR | Mode::WGRP | Mode::WOTH;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || stat.st_dev != device
-        || !group_matches(&stat, group)
-        || policy.mode.intersects(writable)
-        || Mode::from_raw_mode(stat.st_mode) != policy.mode
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "invalid backing file attributes",
-        ));
-    }
-    Ok(())
+    Ok(
+        !(FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_dev != device
+            || !group_matches(&stat, group)
+            || policy.mode.intersects(writable)
+            || Mode::from_raw_mode(stat.st_mode) != policy.mode),
+    )
 }
 
 fn group_matches(stat: &rustix::fs::Stat, group: Option<Gid>) -> bool {

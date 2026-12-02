@@ -7,7 +7,7 @@ use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
 
-use crate::jobs::{BlockingJobs, WorkScope};
+use crate::jobs::{BlockingJobs, BlockingScope, WorkScope};
 
 const SHARDS: usize = 64;
 
@@ -19,6 +19,7 @@ struct State {
     waiters: usize,
     closed: bool,
     completed: bool,
+    delivered: bool,
 }
 
 pub(crate) struct Flight<Key: Eq + Hash, Value> {
@@ -39,6 +40,16 @@ impl<Key: Eq + Hash, Value> Waiter<Key, Value> {
         self.flight.work.clone().await
     }
 
+    /// Claims the first delivery of a completed result.
+    pub(crate) fn claim_delivery(&self) -> bool {
+        let mut state = self.flight.state.lock();
+        if !state.completed || state.delivered {
+            return false;
+        }
+        state.delivered = true;
+        true
+    }
+
     /// Retains a completed flight while its transient result is live.
     pub(crate) fn retain(&self) -> Arc<Flight<Key, Value>> {
         Arc::clone(&self.flight)
@@ -51,8 +62,61 @@ impl<Key: Eq + Hash, Value> Drop for Waiter<Key, Value> {
         state.waiters -= 1;
         if state.waiters == 0 && !state.completed {
             state.closed = true;
+            self.flight.jobs.cancel();
             self.scope.track(Arc::clone(&self.flight.jobs));
         }
+    }
+}
+
+/// Shares keyed asynchronous work among concurrent callers.
+pub struct Flights<Key: Eq + Hash, Value> {
+    table: FlightTable<Key, Value>,
+    jobs: Arc<BlockingJobs>,
+}
+
+impl<Key, Value> Flights<Key, Value>
+where
+    Key: Clone + Eq + Hash,
+    Value: Send + Sync + 'static,
+{
+    /// Creates an empty flight table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            table: FlightTable::new(),
+            jobs: Arc::new(BlockingJobs::default()),
+        }
+    }
+
+    /// Joins existing work for a key or starts a new flight.
+    pub async fn run<Fut>(
+        &self,
+        key: Key,
+        scope: &WorkScope,
+        work: impl FnOnce(BlockingScope) -> Fut + Send + 'static,
+    ) -> Arc<Value>
+    where
+        Fut: Future<Output = Value> + Send + 'static,
+    {
+        let (waiter, _) = self.table.join(key, &self.jobs, scope.clone(), |jobs| {
+            work(BlockingScope::from_jobs(jobs))
+        });
+        waiter.result().await
+    }
+
+    /// Waits for all blocking work started by flights in this table.
+    pub async fn drain(&self) {
+        self.jobs.drain().await;
+    }
+}
+
+impl<Key, Value> Default for Flights<Key, Value>
+where
+    Key: Clone + Eq + Hash,
+    Value: Send + Sync + 'static,
+{
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -176,7 +240,7 @@ mod tests {
 
     use tokio::sync::oneshot;
 
-    use super::FlightTable;
+    use super::{FlightTable, Flights};
     use crate::jobs::{BlockingJobs, WorkScope};
 
     #[tokio::test]
@@ -202,16 +266,54 @@ mod tests {
         drop(leader);
         send.send(19).unwrap();
         assert_eq!(*follower.result().await, 19);
+        assert!(follower.claim_delivery());
+        assert!(!follower.claim_delivery());
         let retained = follower.retain();
         drop(follower);
         let (again, created) = table.join(1, &jobs, WorkScope::default(), |_| async { 20 });
         assert!(!created);
         assert_eq!(*again.result().await, 19);
+        assert!(!again.claim_delivery());
         drop(again);
         drop(retained);
         let (next, created) = table.join(1, &jobs, WorkScope::default(), |_| async { 20 });
         assert!(created);
         assert_eq!(*next.result().await, 20);
+    }
+
+    #[tokio::test]
+    async fn cancellation_belongs_to_the_last_waiter_and_its_flight() {
+        let flights = Flights::new();
+        let first_scope = WorkScope::default();
+        let second_scope = WorkScope::default();
+        let (first_send, first_receive) = oneshot::channel();
+        let (other_send, other_receive) = oneshot::channel();
+        let mut first = Box::pin(flights.run(1, &first_scope, |scope| async move {
+            first_send.send(scope.clone()).unwrap();
+            std::future::pending::<()>().await;
+        }));
+        let mut follower =
+            Box::pin(flights.run(1, &second_scope, |_| async { panic!("duplicate flight") }));
+        let mut other = Box::pin(flights.run(2, &second_scope, |scope| async move {
+            other_send.send(scope).unwrap();
+            std::future::pending::<()>().await;
+        }));
+        poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(follower.as_mut().poll(cx).is_pending());
+            assert!(other.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let first_jobs = first_receive.await.unwrap();
+        let other_jobs = other_receive.await.unwrap();
+        drop(first);
+        assert!(!first_jobs.is_cancelled());
+        drop(follower);
+        first_jobs.cancelled().await;
+        assert!(!other_jobs.is_cancelled());
+        drop(other);
+        other_jobs.cancelled().await;
     }
 
     #[tokio::test]

@@ -10,7 +10,6 @@ pub use vfs_store::{InsertOutcome, PinKind, SHARD_COUNT};
 pub type ShardedLru = vfs_store::ShardedLru<CacheKey>;
 /// A removed Gang resident object.
 pub type EvictedEntry = vfs_store::EvictedEntry<CacheKey>;
-pub(crate) type ResidencyPin = vfs_store::ResidencyPin<CacheKey>;
 
 /// On-disk permission variant of an immutable REAPI object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

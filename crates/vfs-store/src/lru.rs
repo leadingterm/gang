@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
@@ -55,6 +55,7 @@ struct Node<Key: IndexKey> {
     generation: u64,
     stamp: u64,
     verified: bool,
+    charge: Option<Weak<SharedCharge>>,
     lease_pins: u32,
     tree_pins: u32,
     prev: Option<usize>,
@@ -74,6 +75,25 @@ pub struct ResidencyPin<Key: IndexKey> {
     lru: Arc<ShardedLru<Key>>,
     key: Key,
     generation: u64,
+    _charge: Option<Arc<SharedCharge>>,
+}
+
+pub(crate) struct SharedCharge {
+    _held: Box<dyn Send + Sync>,
+}
+
+impl SharedCharge {
+    pub(crate) fn new(charge: impl Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            _held: Box::new(charge),
+        })
+    }
+}
+
+impl std::fmt::Debug for SharedCharge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedCharge").finish_non_exhaustive()
+    }
 }
 
 impl<Key: IndexKey> ResidencyPin<Key> {
@@ -90,6 +110,14 @@ impl<Key: IndexKey> ResidencyPin<Key> {
     /// Removes a vanished file's residency without affecting a replacement.
     pub fn remove_missing(&self) -> Option<u64> {
         self.lru.remove_if_generation(self.key, self.generation)
+    }
+
+    pub(crate) fn remove_with<E>(
+        &self,
+        before_remove: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Option<u64>, E> {
+        self.lru
+            .remove_inner_with(self.key, Some(self.generation), before_remove)
     }
 
     pub(crate) fn verified(&self) -> bool {
@@ -435,18 +463,48 @@ impl<Key: IndexKey> ShardedLru<Key> {
         size: u64,
         publish: impl FnOnce() -> Result<(), E>,
     ) -> Result<(InsertOutcome, ResidencyPin<Key>), E> {
+        self.publish_charged(key, size, None, publish)
+    }
+
+    pub(crate) fn publish_charged<E>(
+        self: &Arc<Self>,
+        key: Key,
+        size: u64,
+        charge: Option<Arc<SharedCharge>>,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(InsertOutcome, ResidencyPin<Key>), E> {
         let mut shard = self.shards[Self::shard_index(&key)].lock();
         if !shard.index.contains_key(&key) {
             publish()?;
         }
         let (outcome, generation) =
             self.insert_in_shard(&mut shard, key, size, None, Some(PinKind::Lease));
+        let held = if matches!(outcome, InsertOutcome::Inserted { .. }) {
+            if let Some(node) = shard
+                .index
+                .get(&key)
+                .copied()
+                .and_then(|idx| shard.node_mut(idx))
+            {
+                node.charge = charge.as_ref().map(Arc::downgrade);
+                node.verified = charge.is_some();
+            }
+            charge
+        } else {
+            shard
+                .index
+                .get(&key)
+                .and_then(|idx| shard.node(*idx))
+                .and_then(|node| node.charge.as_ref())
+                .and_then(Weak::upgrade)
+        };
         Ok((
             outcome,
             ResidencyPin {
                 lru: Arc::clone(self),
                 key,
                 generation,
+                _charge: held,
             },
         ))
     }
@@ -503,6 +561,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
             generation: self.generation_clock.fetch_add(1, Ordering::Relaxed),
             stamp,
             verified: explicit_stamp.is_none(),
+            charge: None,
             lease_pins,
             tree_pins,
             prev: None,
@@ -558,11 +617,12 @@ impl<Key: IndexKey> ShardedLru<Key> {
 
     /// Atomically observes a residency and acquires its generation-bound lease pin.
     pub fn pin_resident(self: &Arc<Self>, key: Key) -> Option<ResidencyPin<Key>> {
-        let generation = self.pin_generation(key, PinKind::Lease)?;
+        let (generation, charge) = self.pin_with_charge(key, PinKind::Lease)?;
         Some(ResidencyPin {
             lru: Arc::clone(self),
             key,
             generation,
+            _charge: charge,
         })
     }
 
@@ -580,11 +640,17 @@ impl<Key: IndexKey> ShardedLru<Key> {
 
     /// Acquires a pin and returns its residency generation, or `None` if absent.
     pub fn pin_generation(&self, key: Key, kind: PinKind) -> Option<u64> {
+        self.pin_with_charge(key, kind)
+            .map(|(generation, _)| generation)
+    }
+
+    fn pin_with_charge(&self, key: Key, kind: PinKind) -> Option<(u64, Option<Arc<SharedCharge>>)> {
         let mut shard = self.shards[Self::shard_index(&key)].lock();
         let &idx = shard.index.get(&key)?;
         let node = shard.node_mut(idx)?;
         let size = node.size;
         let generation = node.generation;
+        let charge = node.charge.as_ref().and_then(Weak::upgrade);
         let was_pinned = node.is_pinned();
         let was_tree_pinned = node.tree_pins > 0;
         match kind {
@@ -599,7 +665,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
         if !was_tree_pinned && now_tree_pinned {
             self.tree_pinned_bytes.fetch_add(size, Ordering::Relaxed);
         }
-        Some(generation)
+        Some((generation, charge))
     }
 
     /// Acquires a [`PinKind::Tree`] pin on `key` only if distinct `tree_pinned_bytes` stays within
@@ -787,12 +853,27 @@ impl<Key: IndexKey> ShardedLru<Key> {
     }
 
     fn remove_inner(&self, key: Key, generation: Option<u64>) -> Option<u64> {
+        self.remove_inner_with(key, generation, || Ok::<_, std::convert::Infallible>(()))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    fn remove_inner_with<E>(
+        &self,
+        key: Key,
+        generation: Option<u64>,
+        before_remove: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Option<u64>, E> {
         let mut shard = self.shards[Self::shard_index(&key)].lock();
-        let &idx = shard.index.get(&key)?;
-        let node = shard.node(idx)?;
+        let Some(&idx) = shard.index.get(&key) else {
+            return Ok(None);
+        };
+        let Some(node) = shard.node(idx) else {
+            return Ok(None);
+        };
         if generation.is_some_and(|expected| node.generation != expected) {
-            return None;
+            return Ok(None);
         }
+        before_remove()?;
         let (size, was_pinned, was_tree_pinned) = (node.size, node.is_pinned(), node.tree_pins > 0);
         shard.index.remove(&key);
         shard.unlink(idx);
@@ -821,7 +902,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
                 |current| Some(current.saturating_sub(size)),
             );
         }
-        Some(size)
+        Ok(Some(size))
     }
 
     /// Returns total resident bytes tracked in the index (pinned plus unpinned).

@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
-use gang_cas::{BlobMode, BlockingScope, CacheKey, DiskCas, Tiered, WriteOutcome, blob_path};
+use gang_cas::{BlobMode, CacheKey, DiskCas, Tiered, WriteOutcome, blob_path};
 use gang_clock::{Clock, Timestamp};
 use gang_config::WorkerConfig;
 use gang_reapi::build::bazel::remote::execution::v2 as reapi;
@@ -33,6 +33,7 @@ use gang_types::Digest;
 use prost::Message as _;
 use rustix::fs::{self as fd_fs, AtFlags, Dir, FileType, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
+use vfs_store::BlockingScope;
 
 /// Streaming read buffer size used for hashing and uploading output files.
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -1351,7 +1352,7 @@ async fn insert_outputs_into_disk_cas(
         }
 
         let key = CacheKey::new(file.digest, BlobMode::from_executable(file.executable));
-        if !inserted_keys.insert(key) || !disk.can_admit(file.size) {
+        if !inserted_keys.insert(key) || file.size > disk.budget_bytes() {
             continue;
         }
         if let Some(_pin) = disk.pin_attempt(file.digest, file.executable) {
@@ -1376,7 +1377,7 @@ async fn insert_memory_blobs(
             continue;
         }
         let key = CacheKey::new(*digest, BlobMode::Plain);
-        if !inserted_keys.insert(key) || !disk.can_admit(digest.size()) {
+        if !inserted_keys.insert(key) || digest.size() > disk.budget_bytes() {
             continue;
         }
         if let Some(_pin) = disk.pin_attempt(*digest, false) {
@@ -1695,7 +1696,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use gang_cas::{DiskCas, Tiered};
+    use gang_cas::{DiskCas, ScratchLedger, Tiered};
     use gang_clock::{TestClock, Timestamp};
     use gang_reapi::build::bazel::remote::execution::v2 as reapi;
     use gang_reapi::from_proto;
@@ -1783,7 +1784,12 @@ mod tests {
         seed_test_outputs(&working_dir)?;
 
         let slow = MemoryContentStore::new();
-        let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
+        let disk = DiskCas::open(
+            tmp.path().join("cas"),
+            1024 * 1024,
+            ScratchLedger::new(tmp.path().to_owned()),
+        )
+        .await?;
         let tiered = Tiered::new(disk.clone(), slow.clone());
         let ac = MemoryActionStore::new();
         let clock = TestClock::new(Timestamp::from_unix_millis(10_000));
@@ -1894,7 +1900,12 @@ mod tests {
         fs::create_dir_all(&work_dir)?;
 
         let slow = MemoryContentStore::new();
-        let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
+        let disk = DiskCas::open(
+            tmp.path().join("cas"),
+            1024 * 1024,
+            ScratchLedger::new(tmp.path().to_owned()),
+        )
+        .await?;
         let tiered = Tiered::new(disk.clone(), slow.clone());
         let ac = MemoryActionStore::new();
         let clock = TestClock::new(Timestamp::from_unix_millis(5_000));
@@ -1991,7 +2002,12 @@ mod tests {
         fs::write(&stdout_file, b"hi-from-file")?;
 
         let slow = MemoryContentStore::new();
-        let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
+        let disk = DiskCas::open(
+            tmp.path().join("cas"),
+            1024 * 1024,
+            ScratchLedger::new(tmp.path().to_owned()),
+        )
+        .await?;
         let tiered = Tiered::new(disk, slow);
         let clock = TestClock::new(Timestamp::from_unix_millis(1_000));
 
@@ -2095,7 +2111,12 @@ mod tests {
         }
 
         let slow = Arc::new(BoundedSlow::default());
-        let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
+        let disk = DiskCas::open(
+            tmp.path().join("cas"),
+            1024 * 1024,
+            ScratchLedger::new(tmp.path().to_owned()),
+        )
+        .await?;
         let tiered = Tiered::new(disk, Arc::clone(&slow));
         let clock = TestClock::new(Timestamp::from_unix_millis(1_000));
 
@@ -2190,7 +2211,13 @@ mod tests {
             work: work.canonicalize()?,
             peak_output_fds: AtomicUsize::new(0),
         };
-        let tiered = Tiered::new(DiskCas::open(tmp.path().join("cas"), budget).await?, slow);
+        let disk = DiskCas::open(
+            tmp.path().join("cas"),
+            budget,
+            ScratchLedger::new(tmp.path().to_owned()),
+        )
+        .await?;
+        let tiered = Tiered::new(disk, slow);
         let command = reapi::Command {
             output_paths: vec!["out".to_owned()],
             ..Default::default()
@@ -2295,7 +2322,12 @@ mod tests {
         };
         fs::rename(work.join("out"), work.join("saved"))?;
         symlink(&outside, work.join("out"))?;
-        let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
+        let disk = DiskCas::open(
+            tmp.path().join("cas"),
+            1024 * 1024,
+            ScratchLedger::new(tmp.path().to_owned()),
+        )
+        .await?;
         let slow = MemoryContentStore::new();
         let tiered = Tiered::new(disk.clone(), slow.clone());
         let config = test_config();
@@ -2330,7 +2362,12 @@ mod tests {
         fs::write(outside.join("secret-dir/secret.txt"), secret)?;
         symlink(&outside, work.join("out"))?;
         let slow = MemoryContentStore::new();
-        let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
+        let disk = DiskCas::open(
+            tmp.path().join("cas"),
+            1024 * 1024,
+            ScratchLedger::new(tmp.path().to_owned()),
+        )
+        .await?;
         let tiered = Tiered::new(disk, slow.clone());
         let clock = TestClock::new(Timestamp::from_unix_millis(1_000));
         for command in [
@@ -2391,7 +2428,12 @@ mod tests {
         let work_dir = tmp.path().join("attempt/work");
         fs::create_dir_all(work_dir.join("is-a-dir"))?;
         let slow = MemoryContentStore::new();
-        let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
+        let disk = DiskCas::open(
+            tmp.path().join("cas"),
+            1024 * 1024,
+            ScratchLedger::new(tmp.path().to_owned()),
+        )
+        .await?;
         let tiered = Tiered::new(disk, slow);
         let clock = TestClock::new(Timestamp::from_unix_millis(1_000));
 
@@ -2452,7 +2494,12 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir()?;
-        let disk = DiskCas::open(tmp.path().join("cas"), 1024 * 1024).await?;
+        let disk = DiskCas::open(
+            tmp.path().join("cas"),
+            1024 * 1024,
+            ScratchLedger::new(tmp.path().to_owned()),
+        )
+        .await?;
         let slow = MemoryContentStore::new();
         let tiered = Tiered::new(disk, slow.clone());
         let work_dir = tmp.path().join("work");

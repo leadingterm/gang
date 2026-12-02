@@ -433,7 +433,8 @@ async fn missing_corrupt_short_and_quota_exhausted_fail_without_a_file() {
 async fn reopen_verifies_warm_bytes_without_an_upstream_probe() {
     tokio::time::timeout(DEADLINE, async {
         let scope = WorkScope::default();
-        let (root, source, store, quota) = open_store([(FIRST, good(FIRST))], 20).unwrap();
+        let (root, source, store, quota) =
+            open_store([(FIRST, good(FIRST)), (FIRST, good(FIRST))], 20).unwrap();
         let lease = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
         drop(lease);
         store.drain().await;
@@ -443,6 +444,11 @@ async fn reopen_verifies_warm_bytes_without_an_upstream_probe() {
             Store::open(File::open(root.path()).unwrap(), Layout, 20, quota.clone()).unwrap();
         let lease = warm.acquire(FIRST, source.clone(), &scope).await.unwrap();
         contents(&lease, FIRST.bytes).unwrap();
+        assert_eq!(warm.warm_verifications(), 1);
+        assert_eq!(warm.warm_verified_bytes(), FIRST.byte_len());
+        drop(lease);
+        let lease = warm.acquire(FIRST, source.clone(), &scope).await.unwrap();
+        assert_eq!(warm.warm_verifications(), 1);
         drop(lease);
         warm.drain().await;
         drop(warm);
@@ -453,13 +459,48 @@ async fn reopen_verifies_warm_bytes_without_an_upstream_probe() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
         let final_store =
             Store::open(File::open(root.path()).unwrap(), Layout, 20, quota.clone()).unwrap();
-        let error = final_store
+        let lease = final_store
             .acquire(FIRST, source.clone(), &scope)
             .await
-            .unwrap_err();
-        assert!(matches!(*error, StoreError::Corrupt));
-        assert_eq!(source.0.gets(&FIRST), 1);
+            .unwrap();
+        contents(&lease, FIRST.bytes).unwrap();
+        assert_eq!(source.0.gets(&FIRST), 2);
+        assert_eq!(final_store.local_corruptions(), 1);
+        drop(lease);
         assert_eq!(final_store.pinned_bytes(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn warm_length_and_mode_mismatches_are_replaced() {
+    tokio::time::timeout(DEADLINE, async {
+        for (bytes, mode) in [(b"bad".as_slice(), 0o400), (FIRST.bytes, 0o600)] {
+            let (root, source, store, quota) = open_store([(FIRST, good(FIRST))], 20).unwrap();
+            drop(store);
+            std::fs::create_dir(root.path().join("shard")).unwrap();
+            std::fs::set_permissions(
+                root.path().join("shard"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+            let path = root.path().join("shard/first");
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let store = Store::open(File::open(root.path()).unwrap(), Layout, 20, quota).unwrap();
+            let lease = store
+                .acquire(FIRST, source.clone(), &WorkScope::default())
+                .await
+                .unwrap();
+            contents(&lease, FIRST.bytes).unwrap();
+            assert_eq!(source.0.gets(&FIRST), 1);
+            assert_eq!(store.local_corruptions(), 1);
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+        }
     })
     .await
     .unwrap();
@@ -622,6 +663,24 @@ async fn fdless_pin_retains_resident_charge_and_prevents_eviction() {
 }
 
 #[tokio::test]
+async fn fast_pin_keeps_the_existing_charge_after_the_lease_drops() {
+    tokio::time::timeout(DEADLINE, async {
+        let (_root, source, store, quota) = open_store([(FIRST, good(FIRST))], 20).unwrap();
+        let lease = store
+            .acquire(FIRST, source, &WorkScope::default())
+            .await
+            .unwrap();
+        let pin = store.pin_verified(FIRST).unwrap();
+        drop(lease);
+        assert_eq!(quota.used(), FIRST.byte_len());
+        drop(pin);
+        assert_eq!(quota.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn oversized_owned_file_holds_one_charge_until_adopted_charge_drops() {
     tokio::time::timeout(DEADLINE, async {
         let (root, source, store, store_quota) =
@@ -640,7 +699,7 @@ async fn oversized_owned_file_holds_one_charge_until_adopted_charge_drops() {
             .fetch_owned(
                 OVERSIZED,
                 &destination,
-                &owned_quota,
+                owned_quota.clone(),
                 source.clone(),
                 &scope,
             )
@@ -681,7 +740,7 @@ async fn unaccepted_owned_publication_unlinks_before_releasing_its_charge() {
             .fetch_owned(
                 OVERSIZED,
                 &destination,
-                &owned_quota,
+                owned_quota.clone(),
                 source.clone(),
                 &scope,
             )
@@ -715,11 +774,11 @@ async fn oversized_owned_requests_do_not_join_lazy_or_each_other() {
         tokio::select! { () = lazy_gate.entered() => {}, _ = &mut lazy => panic!("lazy GET escaped gate") }
         assert!(store.acquire_resident(OVERSIZED, source.clone(), &scope).await.unwrap().is_none());
         let first_gate = source.0.gate_next(OVERSIZED);
-        let mut first = Box::pin(store.fetch_owned(OVERSIZED, &first_path, &first_quota, source.clone(), &scope));
+        let mut first = Box::pin(store.fetch_owned(OVERSIZED, &first_path, first_quota.clone(), source.clone(), &scope));
         tokio::select! { () = first_gate.entered() => {}, _ = &mut first => panic!("first GET escaped gate") }
         assert!(store.acquire_resident(OVERSIZED, source.clone(), &scope).await.unwrap().is_none());
         let second_gate = source.0.gate_next(OVERSIZED);
-        let mut second = Box::pin(store.fetch_owned(OVERSIZED, &second_path, &second_quota, source.clone(), &scope));
+        let mut second = Box::pin(store.fetch_owned(OVERSIZED, &second_path, second_quota.clone(), source.clone(), &scope));
         tokio::select! { () = second_gate.entered() => {}, _ = &mut second => panic!("second GET escaped gate") }
         assert_eq!(source.0.gets(&OVERSIZED), 3);
         assert_eq!((lazy_quota.used(), first_quota.used(), second_quota.used()), (128, 128, 128));

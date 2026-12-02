@@ -2,8 +2,7 @@
 
 use std::borrow::Borrow;
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -17,10 +16,11 @@ use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 use vfs_mount::{ContentLeases, ViewError};
-use vfs_store::{Capacity, FileLease, ObjectSource, ObjectStream, Quota, StoreError, WorkScope};
+use vfs_store::{
+    BlockingScope, Capacity, FileLease, ObjectSource, ObjectStream, Quota, StoreError, WorkScope,
+};
 
-use crate::disk::{BlockingScope, Charge, DiskCas, WriteOutcome};
-use crate::layout::blob_path;
+use crate::disk::{Charge, DiskCas, WriteOutcome};
 use crate::lru::{BlobMode, CacheKey};
 use crate::pins::CasPin;
 
@@ -61,11 +61,11 @@ pub struct ReadStats {
 pub(crate) struct SharedPortError(Arc<PortError>);
 
 impl SharedPortError {
-    fn new(error: PortError) -> Self {
+    pub(crate) fn new(error: PortError) -> Self {
         Self(Arc::new(error))
     }
 
-    fn into_port_error(self) -> PortError {
+    pub(crate) fn into_port_error(self) -> PortError {
         match Arc::try_unwrap(self.0) {
             Ok(owned) => owned,
             Err(shared) => {
@@ -275,6 +275,12 @@ where
         self.inner.fast.borrow()
     }
 
+    /// Returns the scratch ledger shared by the worker and its verified store.
+    #[must_use]
+    pub fn scratch(&self) -> &crate::ScratchLedger {
+        self.disk().scratch()
+    }
+
     /// Stops new acquisitions and joins filesystem tasks after callers detach their waiters.
     pub async fn shutdown_inflight(&self) {
         self.cancel_inflight();
@@ -292,7 +298,7 @@ where
     ///
     /// - [`Digest::EMPTY`] is short-circuited in memory as [`FetchOutcome::Empty`].
     /// - Fast hits record a local read on [`DiskCas`] and return [`FetchOutcome::Cached`].
-    /// - Slow misses coalesce via [`SingleFlight`]: one physical slow fetch populates [`DiskCas`]
+    /// - Slow misses coalesce: one physical slow fetch populates [`DiskCas`]
     ///   and records a slow read, while waiting followers acquire local pins and record local
     ///   reads.
     /// - If the blob cannot fit in [`DiskCas`] even after evicting all unpinned entries, returns
@@ -315,12 +321,13 @@ where
         }
 
         let key = CacheKey::new(digest, BlobMode::from_executable(executable));
+        if let Some(pin) = disk.verified().pin_verified(key) {
+            self.record_cached_read(digest.size());
+            return Ok(FetchOutcome::Cached(CasPin::from_verified(key, pin)));
+        }
         match self.acquire_resident(key).await {
             Ok(Some(lease)) => {
-                if !lease.supplied_source() {
-                    disk.stats().record_local_read(digest.size());
-                    self.record_local_hit(digest.size());
-                }
+                self.record_delivery(&lease, digest.size());
                 let pin = lease.into_resident_pin().ok_or_else(|| {
                     PortError::unavailable("resident acquisition returned a transient lease")
                 })?;
@@ -352,7 +359,7 @@ where
         let result = tokio::select! {
             biased;
             () = self.inner.scope.cancelled() => return Err(PortError::unavailable("cache fetch cancelled")),
-            result = store.fetch_owned(key, dest, attempt, TierSource::new(self), &attempt.work) => result,
+            result = store.fetch_owned(key, dest, attempt.clone(), TierSource(self.clone()), &attempt.work) => result,
         };
         match result {
             Ok(owned) => Ok(Some(OwnedInput {
@@ -364,12 +371,15 @@ where
     }
 
     async fn acquire_resident(&self, key: CacheKey) -> Result<Option<FileLease>, PortError> {
-        let attempt = self.attempt()?;
+        let scope = self
+            .attempt
+            .as_ref()
+            .map_or(self.inner.scope.work(), |attempt| &attempt.work);
         tokio::select! {
             biased;
             () = self.inner.scope.cancelled() => Err(PortError::unavailable("cache fetch cancelled")),
             result = self.disk().verified().acquire_resident(
-                key, TierSource::new(self), &attempt.work,
+                key, TierSource::new(self), scope,
             ) => result.map_err(|error| map_store_error(key.digest, error)),
         }
     }
@@ -393,11 +403,21 @@ where
                 key, TierSource::new(self), &attempt.work,
             ) => result.map_err(|error| map_store_error(digest, error)),
         }?;
-        if !result.supplied_source() {
-            self.disk().stats().record_local_read(digest.size());
-            self.record_local_hit(digest.size());
-        }
+        self.record_delivery(&result, digest.size());
         Ok(result)
+    }
+
+    fn record_cached_read(&self, bytes: u64) {
+        self.disk().stats().record_local_read(bytes);
+        self.record_local_hit(bytes);
+    }
+
+    fn record_delivery(&self, lease: &FileLease, bytes: u64) {
+        if lease.supplied_source() {
+            self.record_remote_read(bytes);
+        } else {
+            self.record_cached_read(bytes);
+        }
     }
 
     async fn read_slow(
@@ -457,7 +477,7 @@ impl<F, S> TierSource<F, S> {
     fn new(tiered: &Tiered<F, S>) -> Self {
         Self(Tiered {
             inner: Arc::clone(&tiered.inner),
-            reads: tiered.reads.clone(),
+            reads: None,
             attempt: None,
         })
     }
@@ -493,14 +513,15 @@ where
         if digest.is_empty() {
             return Ok(Some(convert(BlobStream::empty())));
         }
-        if let Some(_other_mode) = disk.pin_attempt(digest, !key.mode.is_executable())
-            && let Some(stream) = read_cached_range_without_stats(disk, digest, ByteRange::FULL)
-                .await
-                .map_err(SharedPortError::new)?
+        if let Some(stream) = disk
+            .read_mode(digest, ByteRange::FULL, !key.mode.is_executable())
+            .await
+            .map_err(SharedPortError::new)?
         {
-            disk.stats().record_local_read(stream.size);
-            self.0.record_local_hit(stream.size);
-            return Ok(Some(convert(stream)));
+            if self.0.reads.is_some() {
+                self.0.record_cached_read(stream.size);
+            }
+            return Ok(Some(convert(stream).from_local_cache()));
         }
         let stream = self
             .0
@@ -514,7 +535,10 @@ where
     }
 }
 
-fn map_store_error(digest: Digest, error: Arc<StoreError<SharedPortError>>) -> PortError {
+pub(crate) fn map_store_error(
+    digest: Digest,
+    error: Arc<StoreError<SharedPortError>>,
+) -> PortError {
     match error.as_ref() {
         StoreError::Upstream(source) => source.clone().into_port_error(),
         StoreError::Missing => PortError::NotFound(gang_spi::Subject::Blob(digest)),
@@ -570,16 +594,28 @@ where
             return Ok(Some(stream));
         }
 
-        if self.attempt.is_none() {
-            let slow_stream = self.read_slow(digest, range).await?;
-            if let Some(stream) = &slow_stream {
-                disk.stats().record_slow_read(stream.size);
-            }
-            return Ok(slow_stream);
+        if range.offset > digest.size() {
+            return Err(PortError::refused(Rejection::OutOfRange));
         }
-
-        match self.acquire_lease(digest, false).await {
-            Ok(lease) => lease_stream(lease, digest, range).map(Some),
+        let key = CacheKey::new(digest, BlobMode::Plain);
+        match self.acquire_resident(key).await {
+            Ok(Some(lease)) => {
+                let remote = lease.supplied_source();
+                let stream = lease_stream(lease, digest, range)?;
+                if remote {
+                    self.record_remote_read(digest.size());
+                } else {
+                    self.record_cached_read(stream.size);
+                }
+                Ok(Some(stream))
+            }
+            Ok(None) => {
+                let stream = self.read_slow(digest, range).await?;
+                if let Some(stream) = &stream {
+                    disk.stats().record_slow_read(stream.size);
+                }
+                Ok(stream)
+            }
             Err(PortError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -769,92 +805,6 @@ async fn verify_empty_stream(mut body: BlobStream) -> Result<(), PortError> {
     Ok(())
 }
 
-async fn read_cached_range_without_stats(
-    disk: &DiskCas,
-    digest: Digest,
-    range: ByteRange,
-) -> Result<Option<BlobStream>, PortError> {
-    let pin = disk
-        .pin_attempt(digest, false)
-        .or_else(|| disk.pin_attempt(digest, true));
-    let Some(pin) = pin else {
-        return Ok(None);
-    };
-
-    let total = digest.size();
-    if range.offset > total {
-        return Err(PortError::refused(Rejection::OutOfRange));
-    }
-    if range.offset == total {
-        return Ok(Some(BlobStream::empty()));
-    }
-
-    let available = total - range.offset;
-    let len = match range.limit {
-        Some(limit) => available.min(limit.get()),
-        None => available,
-    };
-
-    let path = blob_path(disk.root(), pin.key());
-    let offset = range.offset;
-    let opened = tokio::task::spawn_blocking(move || match File::open(&path) {
-        Ok(mut file) => {
-            file.seek(SeekFrom::Start(offset))?;
-            Ok(Some(file))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    })
-    .await
-    .map_err(PortError::backend)?
-    .map_err(PortError::backend)?;
-    drop(pin);
-
-    let Some(file) = opened else {
-        return Ok(None);
-    };
-
-    let chunks: BoxStream<'static, Result<Bytes, PortError>> =
-        Box::pin(stream::unfold(Some((file, len)), |state| async move {
-            let (mut file, remaining) = state?;
-            if remaining == 0 {
-                return None;
-            }
-            let to_read =
-                usize::try_from(remaining.min(READ_CHUNK_SIZE_U64)).unwrap_or(READ_CHUNK_SIZE);
-
-            let step = tokio::task::spawn_blocking(move || {
-                let mut buf = vec![0_u8; to_read];
-                let read = file.read(&mut buf)?;
-                buf.truncate(read);
-                Ok::<_, io::Error>((file, Bytes::from(buf)))
-            })
-            .await;
-
-            match step {
-                Ok(Ok((file, bytes))) => {
-                    if bytes.is_empty() {
-                        Some((
-                            Err(PortError::backend(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "cached blob truncated on disk",
-                            ))),
-                            None,
-                        ))
-                    } else {
-                        let read_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                        let next_remaining = remaining.saturating_sub(read_len);
-                        Some((Ok(bytes), Some((file, next_remaining))))
-                    }
-                }
-                Ok(Err(error)) => Some((Err(PortError::backend(error)), None)),
-                Err(join_err) => Some((Err(PortError::backend(join_err)), None)),
-            }
-        }));
-
-    Ok(Some(BlobStream { size: len, chunks }))
-}
-
 #[cfg(test)]
 pub(crate) struct TestQuota;
 
@@ -887,30 +837,6 @@ mod tests {
 
     use super::{FetchOutcome, ReadStats, TestQuota, Tiered};
     use crate::disk::DiskCas;
-
-    #[derive(Clone)]
-    struct CountingQuota(Arc<AtomicUsize>);
-
-    struct TestCharge(Arc<AtomicUsize>);
-
-    impl vfs_store::QuotaCharge for TestCharge {
-        fn mark_allocated(&mut self) {}
-    }
-
-    impl Drop for TestCharge {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    impl vfs_store::Quota for CountingQuota {
-        type Charge = TestCharge;
-
-        fn reserve(&self, _bytes: u64) -> Result<Self::Charge, vfs_store::Capacity> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(TestCharge(Arc::clone(&self.0)))
-        }
-    }
 
     struct TempDir {
         directory: tempfile::TempDir,
@@ -1063,7 +989,12 @@ mod tests {
     async fn shutdown_drains_cancelled_fetch_before_stopping_slow_store() -> TestResult {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let dir = TempDir::new()?;
-            let fast = DiskCas::open(dir.path(), 1024).await?;
+            let fast = DiskCas::open(
+                dir.path(),
+                1024,
+                crate::ScratchLedger::new(dir.path().to_owned()),
+            )
+            .await?;
             let slow = Arc::new(MockSlowStore::default());
             let payload = b"fetch must finish before shutdown";
             let digest = slow.insert(payload);
@@ -1092,10 +1023,8 @@ mod tests {
     async fn cancelled_stream_releases_staging_before_attempt_drain() -> TestResult {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let dir = TempDir::new()?;
-            let allocations = Arc::new(AtomicUsize::new(0));
-            let fast =
-                DiskCas::open_with_quota(dir.path(), 1024, CountingQuota(Arc::clone(&allocations)))
-                    .await?;
+            let ledger = crate::ScratchLedger::new(dir.path().to_owned());
+            let fast = DiskCas::open(dir.path(), 1024, ledger.clone()).await?;
             let slow = Arc::new(MockSlowStore::default());
             let digest = slow.insert(b"unfinished-stream");
             let stalled = Arc::new(Notify::new());
@@ -1107,11 +1036,14 @@ mod tests {
                 () = stalled.notified() => {}
                 result = &mut fetch => panic!("stream must stall, got {result:?}"),
             }
-            assert_eq!(allocations.load(Ordering::SeqCst), 1);
+            assert_eq!(ledger.store_usage().promised, digest.size());
             drop(fetch);
             tiered.drain_attempt().await;
 
-            assert_eq!(allocations.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                ledger.store_usage().promised + ledger.store_usage().owned,
+                0
+            );
             assert!(fast.pin_attempt(digest, false).is_none());
             assert!(fast.read(digest, ByteRange::FULL).await?.is_none());
             assert_eq!(fast.usage().ok_or("cache usage")?.used, 0);
@@ -1130,7 +1062,12 @@ mod tests {
     async fn cancelled_fetch_keeps_coalescing_until_cache_shutdown() -> TestResult {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let dir = TempDir::new()?;
-            let fast = DiskCas::open(dir.path(), 1024).await?;
+            let fast = DiskCas::open(
+                dir.path(),
+                1024,
+                crate::ScratchLedger::new(dir.path().to_owned()),
+            )
+            .await?;
             let slow = Arc::new(MockSlowStore::default());
             let digest = slow.insert(b"shared-fetch");
             let entered = Arc::new(Notify::new());
@@ -1158,7 +1095,12 @@ mod tests {
     #[tokio::test]
     async fn authoritative_slow_write_survives_optional_fast_bypass() -> TestResult {
         let dir = TempDir::new()?;
-        let fast = DiskCas::open(dir.path(), 4).await?;
+        let fast = DiskCas::open(
+            dir.path(),
+            4,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let slow = Arc::new(MockSlowStore::default());
         let tiered = Tiered::new(fast.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
         let payload = Bytes::from_static(b"larger than fast capacity");
@@ -1181,7 +1123,12 @@ mod tests {
     #[tokio::test]
     async fn tiered_passes_content_store_contract() -> TestResult {
         let dir = TempDir::new()?;
-        let fast = DiskCas::open(dir.path(), 1024 * 1024).await?;
+        let fast = DiskCas::open(
+            dir.path(),
+            1024 * 1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let slow = Arc::new(MockSlowStore::default());
         let tiered = Tiered::new(fast, slow).for_attempt(TestQuota);
         content_store_contract(&tiered).await
@@ -1190,7 +1137,12 @@ mod tests {
     #[tokio::test]
     async fn fast_hit_slow_miss_write_through_and_empty_short_circuit() -> TestResult {
         let dir = TempDir::new()?;
-        let fast = DiskCas::open(dir.path(), 1024 * 1024).await?;
+        let fast = DiskCas::open(
+            dir.path(),
+            1024 * 1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let slow = Arc::new(MockSlowStore::default());
         let tiered = Tiered::new(fast.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
 
@@ -1261,7 +1213,12 @@ mod tests {
     async fn concurrent_misses_coalesce_via_single_flight_and_count_follower_local_reads()
     -> TestResult {
         let dir = TempDir::new()?;
-        let fast = DiskCas::open(dir.path(), 1024 * 1024).await?;
+        let fast = DiskCas::open(
+            dir.path(),
+            1024 * 1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let slow = Arc::new(MockSlowStore::default());
         let payload = b"coalesced-payload-1234567890";
         let digest = slow.insert(payload);
@@ -1321,10 +1278,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn eager_read_streams_oversized_content_without_transient_storage() -> TestResult {
+        let dir = TempDir::new()?;
+        let ledger = crate::ScratchLedger::new(dir.path().to_owned());
+        let fast = DiskCas::open(dir.path(), 4, ledger.clone()).await?;
+        let slow = Arc::new(MockSlowStore::default());
+        let digest = slow.insert(b"larger than the resident budget");
+        let tiered = Tiered::new(fast.clone(), Arc::clone(&slow))
+            .for_attempt(TestQuota)
+            .track_reads();
+        let mut body = tiered
+            .read(digest, ByteRange::FULL)
+            .await?
+            .ok_or("oversized slow object missing")?;
+        assert_eq!(ledger.store_usage().peak, 0);
+        assert_eq!(
+            body.chunks.next().await.transpose()?.as_deref(),
+            Some(&b"larger than the resident budget"[..])
+        );
+        assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tiered.read_stats().remote_blobs, 1);
+        assert!(fast.pin_attempt(digest, false).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_initializer_does_not_own_the_shared_read_tally() -> TestResult {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let dir = TempDir::new()?;
+            let fast = DiskCas::open(
+                dir.path(),
+                1024,
+                crate::ScratchLedger::new(dir.path().to_owned()),
+            )
+            .await?;
+            let slow = Arc::new(MockSlowStore::default());
+            let digest = slow.insert(b"one GET, one receiving attempt");
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            slow.set_read_gate(Arc::clone(&entered), Arc::clone(&release));
+            let tiered = Tiered::new(fast.clone(), Arc::clone(&slow));
+            let first = tiered.for_attempt(TestQuota).track_reads();
+            let second = tiered.for_attempt(TestQuota).track_reads();
+
+            let mut leader = Box::pin(first.fetch_to_local(digest, false));
+            tokio::select! {
+                () = entered.notified() => {},
+                result = &mut leader => panic!("GET escaped barrier: {result:?}"),
+            }
+            let mut follower = Box::pin(second.fetch_to_local(digest, false));
+            assert!(futures::poll!(follower.as_mut()).is_pending());
+            drop(leader);
+            first.drain_attempt().await;
+            release.notify_one();
+
+            assert!(matches!(follower.await?, FetchOutcome::Cached(_)));
+            assert_eq!(first.read_stats(), ReadStats::default());
+            assert_eq!(second.read_stats().remote_blobs, 1);
+            assert_eq!(second.read_stats().remote_bytes, digest.size());
+            assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(fast.worker_cache_stats().slow_read_requests, 1);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn eager_and_lazy_reads_share_admitted_fetch() -> TestResult {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let dir = TempDir::new()?;
-            let fast = DiskCas::open(dir.path(), 1024).await?;
+            let fast = DiskCas::open(
+                dir.path(),
+                1024,
+                crate::ScratchLedger::new(dir.path().to_owned()),
+            )
+            .await?;
             let slow = Arc::new(MockSlowStore::default());
             let payload = b"eager and lazy input";
             let digest = slow.insert(payload);
@@ -1371,7 +1399,12 @@ mod tests {
         let digest = Digest::from_bytes(&data);
         let shard = root.path().join(crate::shard_dir_name(&digest));
         let slow = Arc::new(MockSlowStore::default());
-        let disk = DiskCas::open(root.path(), 1024).await?;
+        let disk = DiskCas::open(
+            root.path(),
+            1024,
+            crate::ScratchLedger::new(root.path().to_owned()),
+        )
+        .await?;
         disk.write_with_mode(digest, BlobStream::from_bytes(data), false)
             .await?;
         let tiered = Tiered::new(disk, Arc::clone(&slow)).for_attempt(TestQuota);
@@ -1383,7 +1416,12 @@ mod tests {
         drop(tiered);
 
         fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
-        let disk = DiskCas::open(root.path(), 1024).await?;
+        let disk = DiskCas::open(
+            root.path(),
+            1024,
+            crate::ScratchLedger::new(root.path().to_owned()),
+        )
+        .await?;
         let tiered = Tiered::new(disk, Arc::clone(&slow)).for_attempt(TestQuota);
         assert!(matches!(
             tiered.fetch_to_local(digest, false).await?,
@@ -1401,10 +1439,8 @@ mod tests {
             use vfs_mount::ContentLease as _;
 
             let root = TempDir::new()?;
-            let charges = Arc::new(AtomicUsize::new(0));
-            let disk =
-                DiskCas::open_with_quota(root.path(), 1024, CountingQuota(Arc::clone(&charges)))
-                    .await?;
+            let ledger = crate::ScratchLedger::new(root.path().to_owned());
+            let disk = DiskCas::open(root.path(), 1024, ledger.clone()).await?;
             let slow = Arc::new(MockSlowStore::default());
             let data = b"one published inode";
             let digest = slow.insert(data);
@@ -1418,7 +1454,7 @@ mod tests {
                 () = entered.notified() => {},
                 result = &mut fetch => panic!("fetch escaped gate: {result:?}"),
             }
-            assert_eq!(charges.load(Ordering::SeqCst), 1);
+            assert_eq!(ledger.store_usage().promised, digest.size());
             disk.write_with_mode(
                 digest,
                 BlobStream::from_bytes(Bytes::from_static(data)),
@@ -1441,7 +1477,10 @@ mod tests {
                 published
             );
             assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(charges.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                ledger.store_usage().promised + ledger.store_usage().owned,
+                0
+            );
             assert_eq!(
                 fs::read_dir(root.path().join(crate::TMP_DIR_NAME))?.count(),
                 0
@@ -1454,9 +1493,8 @@ mod tests {
     #[tokio::test]
     async fn disk_cas_never_evicts_a_live_content_lease() -> TestResult {
         let dir = TempDir::new()?;
-        let allocations = Arc::new(AtomicUsize::new(0));
-        let fast = DiskCas::open_with_quota(dir.path(), 4, CountingQuota(Arc::clone(&allocations)))
-            .await?;
+        let ledger = crate::ScratchLedger::new(dir.path().to_owned());
+        let fast = DiskCas::open(dir.path(), 4, ledger.clone()).await?;
         let slow = Arc::new(MockSlowStore::default());
         let first = slow.insert(b"hold");
         let second = slow.insert(b"next");
@@ -1470,21 +1508,27 @@ mod tests {
         let mut bytes = [0; 4];
         lease.read_exact_at(&mut bytes, 0)?;
         assert_eq!(&bytes, b"hold");
-        assert_eq!(allocations.load(Ordering::SeqCst), 1);
+        assert_eq!(ledger.store_usage().owned, 4);
         assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
 
         drop(lease);
-        assert_eq!(allocations.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            ledger.store_usage().promised + ledger.store_usage().owned,
+            0
+        );
         let FetchOutcome::Cached(pin) = tiered.fetch_to_local(second, false).await? else {
             return Err("released lease should make room for new resident".into());
         };
         assert!(fast.pin_attempt(first, false).is_none());
-        assert_eq!(allocations.load(Ordering::SeqCst), 1);
+        assert_eq!(ledger.store_usage().owned, 4);
         assert_eq!(slow.read_calls.load(Ordering::SeqCst), 2);
         drop(pin);
         tiered.shutdown().await;
-        assert_eq!(allocations.load(Ordering::SeqCst), 0);
-        assert!(fast.can_admit(second.size()));
+        assert_eq!(
+            ledger.store_usage().promised + ledger.store_usage().owned,
+            0
+        );
+        assert_eq!(fast.verified().pinned_bytes(), 0);
         Ok(())
     }
 
@@ -1496,7 +1540,12 @@ mod tests {
         let big = b"this-oversized-binary-exceeds-fast-cas-budget";
         let big_digest = Digest::from_bytes(big);
 
-        let fast = DiskCas::open(dir.path().join("cas"), small_digest.size() + 8).await?;
+        let fast = DiskCas::open(
+            dir.path().join("cas"),
+            small_digest.size() + 8,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let slow = Arc::new(MockSlowStore::default());
         slow.insert(big);
 

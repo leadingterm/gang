@@ -17,7 +17,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use parking_lot::Mutex as SyncMutex;
 use tokio::sync::{Mutex, Notify, watch};
 
 const DEFAULT_SHARDS: usize = 64;
@@ -31,13 +30,12 @@ enum FlightState<T> {
 
 struct Flight<T> {
     tx: watch::Sender<FlightState<T>>,
-    interest: Option<Arc<Interest>>,
 }
 
 impl<T> Flight<T> {
     fn new() -> Self {
         let (tx, _rx) = watch::channel(FlightState::Running);
-        Self { tx, interest: None }
+        Self { tx }
     }
 }
 
@@ -50,12 +48,9 @@ struct DetachedTasks {
     drained: Notify,
 }
 
-/// Cancellation signalled by cache shutdown or, where applicable, waiter abandonment.
+/// Cache-owned cancellation shared by every detached flight.
 #[derive(Debug, Clone, Default)]
-pub struct FlightCancel {
-    shutdown: Arc<FlightShutdown>,
-    abandoned: Option<Arc<FlightShutdown>>,
-}
+pub struct FlightCancel(Arc<FlightShutdown>);
 
 #[derive(Debug, Default)]
 struct FlightShutdown {
@@ -64,58 +59,19 @@ struct FlightShutdown {
 }
 
 impl FlightCancel {
-    /// Returns whether cancellation has been signalled.
+    /// Returns whether cache shutdown has been signalled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.shutdown.cancelled.load(Ordering::Acquire)
-            || self
-                .abandoned
-                .as_ref()
-                .is_some_and(|local| local.cancelled.load(Ordering::Acquire))
+        self.0.cancelled.load(Ordering::Acquire)
     }
 
-    /// Waits for cancellation, including cancellation before this future was polled.
+    /// Waits for cache shutdown, including cancellation before this future was polled.
     pub async fn cancelled(&self) {
-        if let Some(local) = &self.abandoned {
-            tokio::select! {
-                () = self.shutdown.cancelled() => {},
-                () = local.cancelled() => {},
-            }
-        } else {
-            self.shutdown.cancelled().await;
-        }
-    }
-}
-
-impl FlightShutdown {
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.notify.notify_waiters();
-    }
-
-    async fn cancelled(&self) {
-        let notified = self.notify.notified();
+        let notified = self.0.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !self.cancelled.load(Ordering::Acquire) {
+        if !self.is_cancelled() {
             notified.await;
-        }
-    }
-}
-
-struct Interest {
-    count: SyncMutex<usize>,
-    abandoned: Arc<FlightShutdown>,
-}
-
-struct Waiter(Arc<Interest>);
-
-impl Drop for Waiter {
-    fn drop(&mut self) {
-        let mut count = self.0.count.lock();
-        *count -= 1;
-        if *count == 0 {
-            self.0.abandoned.cancel();
         }
     }
 }
@@ -277,80 +233,10 @@ where
         }
     }
 
-    /// Runs detached work while at least one caller remains interested in its result.
-    pub(crate) async fn run_while_waited<F, Fut>(&self, key: K, work: F) -> T
-    where
-        F: FnOnce(FlightCancel) -> Fut + Send + 'static,
-        Fut: Future<Output = T> + Send + 'static,
-    {
-        let shard = self.shard_for(&key);
-        loop {
-            let mut map = shard.lock().await;
-            if let Some(flight) = map.get(&key) {
-                let mut rx = flight.tx.subscribe();
-                let waiter = flight.interest.as_ref().and_then(|interest| {
-                    let mut count = interest.count.lock();
-                    if *count == 0 {
-                        return None;
-                    }
-                    *count += 1;
-                    Some(Waiter(Arc::clone(interest)))
-                });
-                drop(map);
-                if let Some(waiter) = waiter {
-                    let result = wait_for_flight(rx).await;
-                    drop(waiter);
-                    if let Some(value) = result {
-                        return value;
-                    }
-                } else {
-                    // An abandoned flight still owns cleanup; never join its result.
-                    while matches!(*rx.borrow_and_update(), FlightState::Running) {
-                        if rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                continue;
-            }
-            let interest = Arc::new(Interest {
-                count: SyncMutex::new(1),
-                abandoned: Arc::new(FlightShutdown::default()),
-            });
-            let mut flight = Flight::new();
-            flight.interest = Some(Arc::clone(&interest));
-            let flight = Arc::new(flight);
-            map.insert(key.clone(), Arc::clone(&flight));
-            let waiter = Waiter(Arc::clone(&interest));
-            let cancel = FlightCancel {
-                shutdown: Arc::clone(&self.cancel.shutdown),
-                abandoned: Some(Arc::clone(&interest.abandoned)),
-            };
-            let task_work = work;
-            let detached = DetachedGuard::new(&self.detached);
-            let shard_clone = Arc::clone(shard);
-            let key_clone = key.clone();
-            let handle = tokio::spawn(async move {
-                let _detached = detached;
-                drive_leader(shard_clone, key_clone, flight, async move {
-                    task_work(cancel).await
-                })
-                .await
-            });
-            drop(map);
-            let result = handle.await;
-            drop(waiter);
-            return match result {
-                Ok(value) => value,
-                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-                Err(_) => std::future::pending().await,
-            };
-        }
-    }
-
     /// Signals cache shutdown without cancelling individual callers' shared flights.
     pub fn cancel(&self) {
-        self.cancel.shutdown.cancel();
+        self.cancel.0.cancelled.store(true, Ordering::Release);
+        self.cancel.0.notify.notify_waiters();
     }
 
     /// Cancels cache-owned work and waits for every detached flight to finish.
@@ -667,78 +553,6 @@ mod tests {
         })
         .await
         .expect("cache shutdown lost cancellation or completion notification");
-    }
-
-    #[tokio::test]
-    async fn waited_follower_keeps_work_alive_after_leader_drops() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let flight = SingleFlight::new();
-            let started = Arc::new(Notify::new());
-            let release = Arc::new(Notify::new());
-            let calls = Arc::new(AtomicUsize::new(0));
-            let mut leader = Box::pin(flight.run_while_waited("key", {
-                let started = Arc::clone(&started);
-                let release = Arc::clone(&release);
-                let calls = Arc::clone(&calls);
-                move |cancel| async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    started.notify_one();
-                    release.notified().await;
-                    assert!(!cancel.is_cancelled());
-                    42
-                }
-            }));
-            assert!(futures::poll!(leader.as_mut()).is_pending());
-            started.notified().await;
-            let mut follower = Box::pin(flight.run_while_waited("key", |_| async { 99 }));
-            assert!(futures::poll!(follower.as_mut()).is_pending());
-            drop(leader);
-            release.notify_one();
-            assert_eq!(follower.await, 42);
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            flight.drain().await;
-        })
-        .await
-        .expect("waited flight timed out");
-    }
-
-    #[tokio::test]
-    async fn abandoned_flight_cleans_up_before_late_waiter_retries() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let flight = SingleFlight::new();
-            let started = Arc::new(Notify::new());
-            let cancelled = Arc::new(Notify::new());
-            let cleanup = Arc::new(Notify::new());
-            let mut leader = Box::pin(flight.run_while_waited("key", {
-                let started = Arc::clone(&started);
-                let cancelled = Arc::clone(&cancelled);
-                let cleanup = Arc::clone(&cleanup);
-                move |cancel| async move {
-                    started.notify_one();
-                    cancel.cancelled().await;
-                    assert!(cancel.is_cancelled());
-                    cancelled.notify_one();
-                    cleanup.notified().await;
-                    1
-                }
-            }));
-            assert!(futures::poll!(leader.as_mut()).is_pending());
-            started.notified().await;
-            let mut follower = Box::pin(flight.run_while_waited("key", |_| async { 2 }));
-            assert!(futures::poll!(follower.as_mut()).is_pending());
-            drop(leader);
-            drop(follower);
-            cancelled.notified().await;
-            let mut drain = Box::pin(flight.drain());
-            assert!(futures::poll!(drain.as_mut()).is_pending());
-            let mut late = Box::pin(flight.run_while_waited("key", |_| async { 3 }));
-            assert!(futures::poll!(late.as_mut()).is_pending());
-            cleanup.notify_one();
-            assert_eq!(late.await, 3);
-            drain.await;
-        })
-        .await
-        .expect("abandoned flight did not clean up");
     }
 
     #[tokio::test]

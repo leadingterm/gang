@@ -15,12 +15,14 @@ struct Ledger {
 #[derive(Default)]
 struct LedgerState {
     attempt_promised: u64,
+    attempt_pending: u64,
     store_pending: u64,
     store_owned: u64,
     store_peak: u64,
 }
 
-/// Coordinates attempt and shared-store reservations against one scratch volume.
+/// Coordinates admission promises and pending allocations on one scratch volume.
+#[derive(Clone)]
 pub struct ScratchLedger {
     ledger: Arc<Ledger>,
 }
@@ -49,13 +51,13 @@ impl ScratchLedger {
         }
     }
 
-    /// Reserves initial scratch space for an attempt.
+    /// Admits an attempt against unused and pending promises and store pending bytes.
     ///
     /// # Errors
     /// Returns the observed free bytes when the reservation cannot be admitted.
     pub fn try_admit(&self, bytes: u64) -> Result<AttemptReservation, u64> {
-        let mut state = self.ledger.state.lock();
         let free = (self.ledger.free_bytes)(&self.ledger.root).unwrap_or(0);
+        let mut state = self.ledger.state.lock();
         let Some(promised) = state.attempt_promised.checked_add(state.store_pending) else {
             return Err(free);
         };
@@ -161,11 +163,13 @@ pub struct AttemptQuota {
 }
 
 impl AttemptQuota {
-    /// Reserves bytes for an attempt allocation.
+    /// Reserves physical headroom for an attempt allocation, growing its promise if needed.
     ///
     /// # Errors
     /// Returns capacity when the attempt is closed or insufficient space remains.
     pub fn reserve(&self, bytes: u64) -> Result<ScratchCharge, Capacity> {
+        let ledger = &self.attempt.ledger;
+        let free = (ledger.free_bytes)(&ledger.root).unwrap_or(0);
         let mut state = self.attempt.state.lock();
         let fail = || Capacity { requested: bytes };
         if state.closed {
@@ -175,22 +179,24 @@ impl AttemptQuota {
         let used = pending.checked_add(state.owned).ok_or_else(fail)?;
         let growth = bytes.saturating_sub(state.unused);
         let grown = state.grown.checked_add(growth).ok_or_else(fail)?;
-        if growth != 0 {
-            let ledger = &self.attempt.ledger;
-            let mut accounting = ledger.state.lock();
-            let free = (ledger.free_bytes)(&ledger.root).unwrap_or(0);
-            let promised = accounting
-                .attempt_promised
-                .checked_add(accounting.store_pending)
-                .ok_or_else(fail)?;
-            if growth > free.saturating_sub(promised) {
-                return Err(fail());
-            }
-            accounting.attempt_promised = accounting
-                .attempt_promised
-                .checked_add(growth)
-                .ok_or_else(fail)?;
+        let mut accounting = ledger.state.lock();
+        let physical_pending = accounting
+            .attempt_pending
+            .checked_add(accounting.store_pending)
+            .ok_or_else(fail)?;
+        if bytes > free.saturating_sub(physical_pending) {
+            return Err(fail());
         }
+        let attempt_promised = accounting
+            .attempt_promised
+            .checked_add(growth)
+            .ok_or_else(fail)?;
+        let attempt_pending = accounting
+            .attempt_pending
+            .checked_add(bytes)
+            .ok_or_else(fail)?;
+        accounting.attempt_promised = attempt_promised;
+        accounting.attempt_pending = attempt_pending;
         state.grown = grown;
         state.unused = state.unused.saturating_sub(bytes);
         state.pending = pending;
@@ -224,7 +230,9 @@ impl QuotaCharge for ScratchCharge {
             return;
         }
         let mut state = self.attempt.state.lock();
-        self.attempt.ledger.state.lock().attempt_promised -= self.bytes;
+        let mut accounting = self.attempt.ledger.state.lock();
+        accounting.attempt_promised -= self.bytes;
+        accounting.attempt_pending -= self.bytes;
         state.pending -= self.bytes;
         state.owned += self.bytes;
         self.allocated = true;
@@ -239,8 +247,10 @@ impl Drop for ScratchCharge {
             return;
         }
         state.pending -= self.bytes;
+        let mut accounting = self.attempt.ledger.state.lock();
+        accounting.attempt_pending -= self.bytes;
         if state.closed {
-            self.attempt.ledger.state.lock().attempt_promised -= self.bytes;
+            accounting.attempt_promised -= self.bytes;
         } else {
             state.unused += self.bytes;
         }
@@ -252,7 +262,7 @@ impl Drop for ScratchCharge {
 pub struct ScratchUsage {
     /// Initial reservation.
     pub reserved: u64,
-    /// Additional reservation acquired after admission.
+    /// Additional promise acquired for allocations after admission.
     pub grown: u64,
     /// Bytes promised but not yet allocated.
     pub promised: u64,
@@ -273,18 +283,18 @@ impl vfs_store::Quota for StoreQuota {
 
     fn reserve(&self, bytes: u64) -> Result<StoreCharge, Capacity> {
         let fail = || Capacity { requested: bytes };
-        let mut state = self.ledger.state.lock();
         let free = (self.ledger.free_bytes)(&self.ledger.root).unwrap_or(0);
-        let promised = state
-            .attempt_promised
+        let mut state = self.ledger.state.lock();
+        let physical_pending = state
+            .attempt_pending
             .checked_add(state.store_pending)
             .ok_or_else(fail)?;
-        if bytes > free.saturating_sub(promised) {
+        if bytes > free.saturating_sub(physical_pending) {
             return Err(fail());
         }
         let pending = state.store_pending.checked_add(bytes).ok_or_else(fail)?;
         let used = pending.checked_add(state.store_owned).ok_or_else(fail)?;
-        promised.checked_add(bytes).ok_or_else(fail)?;
+        physical_pending.checked_add(bytes).ok_or_else(fail)?;
         state.store_pending = pending;
         state.store_peak = state.store_peak.max(used);
         Ok(StoreCharge {
@@ -352,6 +362,24 @@ mod tests {
     }
 
     #[test]
+    fn unused_admission_promises_do_not_block_physical_allocations() {
+        const GIB: u64 = 1 << 30;
+        let ledger = ledger(100 * GIB);
+        let attempt = ledger.try_admit(96 * GIB).unwrap();
+        assert!(ledger.try_admit(6 * GIB).is_err());
+
+        let store = ledger.store_quota().reserve(6 * GIB).unwrap();
+        let existing = attempt.quota().reserve(96 * GIB - 6 * GIB).unwrap();
+        assert!(attempt.quota().reserve(5 * GIB).is_err());
+        drop(existing);
+        drop(store);
+        let growth = attempt.quota().reserve(97 * GIB).unwrap();
+        assert!(ledger.store_quota().reserve(4 * GIB).is_err());
+        drop(growth);
+        assert!(attempt.quota().reserve(6 * GIB).is_ok());
+    }
+
+    #[test]
     fn store_promises_share_headroom_and_release_once() {
         let available = Arc::new(AtomicU64::new(100));
         let probe = Arc::clone(&available);
@@ -361,7 +389,7 @@ mod tests {
         let pending = quota.reserve(30).unwrap();
         assert!(ledger.try_admit(71).is_err());
         let attempt = ledger.try_admit(70).unwrap();
-        assert!(quota.reserve(1).is_err());
+        assert!(quota.reserve(1).is_ok());
         drop(attempt);
         drop(pending);
         assert_eq!(ledger.store_usage().promised, 0);

@@ -31,6 +31,7 @@ pub trait ObjectVerifier: Send + 'static {
 pub struct ObjectStream<Failure> {
     pub(crate) size: u64,
     pub(crate) chunks: BoxStream<'static, Result<Bytes, Failure>>,
+    local_cache: bool,
 }
 
 impl<Failure> ObjectStream<Failure> {
@@ -42,7 +43,19 @@ impl<Failure> ObjectStream<Failure> {
         Self {
             size,
             chunks: Box::pin(chunks),
+            local_cache: false,
         }
+    }
+
+    /// Identifies a stream served from an existing local cache representation.
+    #[must_use]
+    pub const fn from_local_cache(mut self) -> Self {
+        self.local_cache = true;
+        self
+    }
+
+    pub(crate) const fn is_local_cache(&self) -> bool {
+        self.local_cache
     }
 }
 

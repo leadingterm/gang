@@ -2073,6 +2073,7 @@ dependencies = [
  "tonic-prost",
  "tower",
  "tracing",
+ "vfs-store",
  "zstd",
 ]
 
@@ -5370,14 +5371,14 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vfs-mount"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "vfs-view",
 ]
 
 [[package]]
 name = "vfs-store"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "bytes",
  "futures",
@@ -5393,7 +5394,7 @@ dependencies = [
 
 [[package]]
 name = "vfs-testkit"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "bytes",
  "parking_lot",
@@ -5402,7 +5403,7 @@ dependencies = [
 
 [[package]]
 name = "vfs-view"
-version = "0.4.7"
+version = "0.4.8"
 
 [[package]]
 name = "vsimd"

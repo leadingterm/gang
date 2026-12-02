@@ -1,5 +1,5 @@
 //! Bind-only immutable directory tree cache ([`TreeCache`]) backed by [`DiskCas`] and
-//! [`SingleFlight`].
+//! [`Flights`].
 //!
 //! Materialized trees live under `<trees_root>/<hex>-<size>` with `0755` directories,
 //! `0444`/`0555` files hardlinked from [`DiskCas`], and deterministic timestamps
@@ -28,9 +28,9 @@ use parking_lot::Mutex;
 use rustix::fs::{
     AtFlags, CWD, Mode, OFlags, Timespec, Timestamps, fchmod, futimens, openat, utimensat,
 };
+use vfs_store::{BlockingScope, Flights};
 
-use crate::disk::{BlockingScope, DiskCas, WriteOutcome};
-use crate::flight::{FlightCancel, SingleFlight};
+use crate::disk::{DiskCas, WriteOutcome};
 use crate::layout::{DETERMINISTIC_MTIME_SECS, TMP_DIR_NAME, blob_path, create_empty_file};
 use crate::lru::{BlobMode, CacheKey};
 use crate::pins::CasPin;
@@ -263,7 +263,7 @@ impl std::error::Error for SharedPortError {
     }
 }
 
-/// Bind-only immutable directory tree cache backed by [`DiskCas`] and [`SingleFlight`].
+/// Bind-only immutable directory tree cache backed by [`DiskCas`] and [`Flights`].
 #[derive(Clone)]
 pub struct TreeCache {
     inner: Arc<TreeCacheInner>,
@@ -286,7 +286,7 @@ struct TreeCacheInner {
     cas: DiskCas,
     config: TreeCacheConfig,
     state: Arc<Mutex<TreeIndex>>,
-    flight: SingleFlight<Digest, Result<bool, SharedPortError>>,
+    flight: Flights<Digest, Result<bool, SharedPortError>>,
     scope: BlockingScope,
     evict_hook: Option<EvictHook>,
 }
@@ -355,7 +355,7 @@ impl TreeCache {
                 cas,
                 config,
                 state: Arc::new(Mutex::new(TreeIndex::default())),
-                flight: SingleFlight::new(),
+                flight: Flights::new(),
                 scope: BlockingScope::new(),
                 evict_hook,
             }),
@@ -388,7 +388,6 @@ impl TreeCache {
 
     /// Signals cancellation of cache-owned fetches and filesystem work.
     pub fn cancel(&self) {
-        self.inner.flight.cancel();
         self.inner.scope.cancel();
     }
 
@@ -407,6 +406,7 @@ impl TreeCache {
     /// its own cleanup queue.
     pub async fn drain(&self) {
         self.inner.flight.drain().await;
+        self.inner.scope.work().drain().await;
     }
 
     /// Returns the maximum distinct bytes allowed for `tree_pins` under [`DiskCas`].
@@ -459,7 +459,7 @@ impl TreeCache {
     }
 
     /// Returns an RAII [`TreeLease`] for the immutable directory tree rooted at `root`,
-    /// materializing it once via [`SingleFlight`] on first use (`admit_after = 1`).
+    /// materializing it once via [`Flights`] on first use (`admit_after = 1`).
     ///
     /// Expects all non-empty file blobs referenced by `directories` to already be present in
     /// [`DiskCas`]. Returns `Ok(None)` without falling back to clones or link-loops if:
@@ -545,15 +545,18 @@ impl TreeCache {
 
             let inner = Arc::clone(&self.inner);
             let plan = Arc::clone(&shared_plan);
-            let admitted = self
-                .inner
-                .flight
-                .run_while_waited(root, move |cancel| async move {
-                    materialize_tree(&inner, root, plan, cancel)
+            let admitted = tokio::select! {
+                biased;
+                () = self.inner.scope.cancelled() => return Err(PortError::unavailable("tree build cancelled")),
+                result = self.inner.flight.run(root, self.inner.scope.work(), move |scope: BlockingScope| async move {
+                    materialize_tree(&inner, root, plan, scope)
                         .await
                         .map_err(SharedPortError::new)
-                })
-                .await
+                }) => result,
+            };
+            let admitted = admitted
+                .as_ref()
+                .clone()
                 .map_err(SharedPortError::into_port_error)?;
 
             if !admitted {
@@ -924,7 +927,7 @@ async fn materialize_tree(
     inner: &TreeCacheInner,
     root: Digest,
     plan: Arc<TreePlan>,
-    cancel: FlightCancel,
+    cancel: BlockingScope,
 ) -> Result<bool, PortError> {
     {
         let index = inner.state.lock();
@@ -938,90 +941,40 @@ async fn materialize_tree(
 
     check_tree_cancellation(&cancel)?;
     let max_tree_pinned = inner.config.max_tree_pinned_bytes(inner.cas.budget_bytes());
-    let Some(mut pins) = acquire_tree_pins(inner, &plan, max_tree_pinned, &cancel).await? else {
+    let Some(pins) = acquire_tree_pins(inner, &plan, max_tree_pinned, &cancel).await? else {
         return Ok(false);
     };
 
     // Ensure max_trees room before building the directory on disk (and again before inserting).
     while needs_tree_slot(inner) {
         check_tree_cancellation(&cancel)?;
-        if !evict_one_unleased(inner).await? {
+        if !evict_one_unleased(inner, &cancel).await? {
             drop(pins);
             return Ok(false);
         }
     }
 
-    let final_path = tree_dir_path(&inner.root, root);
-    let root_dir = inner.root.clone();
-    let cas = inner.cas.clone();
-    let plan_owned = Arc::clone(&plan);
-    let final_path_clone = final_path.clone();
+    let publication = TreePublication {
+        root: inner.root.clone(),
+        cas: inner.cas.clone(),
+        state: Arc::clone(&inner.state),
+        max_trees: inner.config.max_trees,
+    };
     let build_cancel = cancel.clone();
-
-    inner
-        .scope
-        .run(move |_| {
-            build_and_publish_tree(
-                &root_dir,
-                &final_path_clone,
-                &cas,
-                &plan_owned,
-                &build_cancel,
-            )
-        })
+    cancel
+        .run(move |_| build_and_publish_tree(&publication, root, &plan, pins, &build_cancel))
         .await
-        .map_err(PortError::backend)??;
-
-    let result = register_tree(inner, root, &final_path, &plan, &mut pins, &cancel).await;
-    if !matches!(result, Ok(true)) {
-        inner
-            .scope
-            .run(move |_| gang_os::fs::remove_dir_optional(&final_path))
-            .await
-            .map_err(PortError::backend)?
-            .map_err(PortError::backend)?;
-    }
-    result
+        .map_err(PortError::backend)?
 }
 
-async fn register_tree(
-    inner: &TreeCacheInner,
-    root: Digest,
-    path: &Path,
-    plan: &TreePlan,
-    pins: &mut Vec<CasPin>,
-    cancel: &FlightCancel,
-) -> Result<bool, PortError> {
-    loop {
-        {
-            let mut index = inner.state.lock();
-            check_tree_cancellation(cancel)?;
-            if index.entries.contains_key(&root) {
-                return Ok(true);
-            }
-            if index.entries.len() < inner.config.max_trees {
-                let stamp = index.next_stamp();
-                index.entries.insert(
-                    root,
-                    TreeEntry {
-                        path: path.to_path_buf(),
-                        file_count: plan.files.len(),
-                        total_bytes: plan.total_bytes,
-                        pins: std::mem::take(pins),
-                        leases: 0,
-                        stamp,
-                    },
-                );
-                return Ok(true);
-            }
-        }
-        if !evict_one_unleased(inner).await? {
-            return Ok(false);
-        }
-    }
+struct TreePublication {
+    root: PathBuf,
+    cas: DiskCas,
+    state: Arc<Mutex<TreeIndex>>,
+    max_trees: usize,
 }
 
-fn check_tree_cancellation(cancel: &FlightCancel) -> Result<(), PortError> {
+fn check_tree_cancellation(cancel: &BlockingScope) -> Result<(), PortError> {
     if cancel.is_cancelled() {
         return Err(PortError::unavailable("tree build cancelled"));
     }
@@ -1037,7 +990,7 @@ async fn acquire_tree_pins(
     inner: &TreeCacheInner,
     plan: &TreePlan,
     max_tree_pinned_bytes: u64,
-    cancel: &FlightCancel,
+    cancel: &BlockingScope,
 ) -> Result<Option<Vec<CasPin>>, PortError> {
     let mut pins = Vec::new();
     let mut seen_keys = HashSet::new();
@@ -1063,38 +1016,42 @@ async fn acquire_tree_pins(
             }
 
             // `pin_tree` failed: distinguish missing blob from `tree_pinned_bytes` cap.
-            if inner
+            let existing = inner
                 .cas
-                .pin_attempt(file.digest, file.executable)
-                .is_none()
-            {
+                .verify_for_pin(file.digest, file.executable, cancel)
+                .await?;
+            if existing.is_none() {
                 check_tree_cancellation(cancel)?;
                 // Try promoting opposite mode in `DiskCas` if present.
-                if let Some(_other) = inner.cas.pin_attempt(file.digest, !file.executable) {
-                    if !inner.cas.can_admit(file.digest.size()) {
-                        return Ok(None);
-                    }
-                    if let Some(stream) = inner.cas.read(file.digest, ByteRange::FULL).await? {
-                        match inner
-                            .cas
-                            .write_with_mode_scoped(
-                                file.digest,
-                                stream,
-                                file.executable,
-                                &inner.scope,
-                            )
-                            .await?
-                        {
-                            WriteOutcome::Cached => continue,
-                            WriteOutcome::Bypassed => return Ok(None),
-                        }
+                if let Some(_other) = inner
+                    .cas
+                    .verify_for_pin(file.digest, !file.executable, cancel)
+                    .await?
+                    && let Some(stream) = inner.cas.read(file.digest, ByteRange::FULL).await?
+                {
+                    match inner
+                        .cas
+                        .write_with_mode_scoped(file.digest, stream, file.executable, cancel)
+                        .await?
+                    {
+                        WriteOutcome::Cached => continue,
+                        WriteOutcome::Bypassed => return Ok(None),
                     }
                 }
                 return Err(PortError::NotFound(gang_spi::Subject::Blob(file.digest)));
             }
 
+            if let Some(pin) =
+                inner
+                    .cas
+                    .pin_tree(file.digest, file.executable, max_tree_pinned_bytes)
+            {
+                pins.push(pin);
+                break;
+            }
+
             // Cap reached: evict an unleased LRU tree and wait for its pins to release.
-            if !evict_one_unleased(inner).await? {
+            if !evict_one_unleased(inner, cancel).await? {
                 return Ok(None);
             }
         }
@@ -1103,66 +1060,57 @@ async fn acquire_tree_pins(
     Ok(Some(pins))
 }
 
-async fn evict_one_unleased(inner: &TreeCacheInner) -> Result<bool, PortError> {
+async fn evict_one_unleased(
+    inner: &TreeCacheInner,
+    scope: &BlockingScope,
+) -> Result<bool, PortError> {
     let state = Arc::clone(&inner.state);
     let dest_parent = inner
         .graveyard
         .clone()
         .unwrap_or_else(|| inner.root.join(DOT_TMP_DIR_NAME));
-    let detached = inner
-        .scope
+    let hook = inner.evict_hook.clone();
+    scope
         .run(move |_| {
             let mut index = state.lock();
             let Some(victim) = index.oldest_unleased_digest() else {
-                return Ok(None);
+                return Ok(false);
             };
             let Some(entry) = index.entries.get(&victim) else {
-                return Ok(None);
+                return Ok(false);
             };
-            // Keep the entry locked until its canonical path is detached. A new publication/lease
-            // can then use that key while cleanup owns only this unique graveyard path.
             let path = move_to_graveyard(&entry.path, &dest_parent)?;
-            Ok::<_, PortError>(index.entries.remove(&victim).map(|entry| (entry, path)))
+            let Some(entry) = index.entries.remove(&victim) else {
+                return Ok(false);
+            };
+            drop(index);
+            let evicted = EvictedTree {
+                path,
+                cas_shared_bytes: entry.total_bytes,
+                walk_bytes: entry.total_bytes,
+                pins: entry.pins,
+            };
+            if let Some(hook) = hook {
+                hook(evicted);
+            } else {
+                evicted.unlink_and_release()?;
+            }
+            Ok(true)
         })
         .await
-        .map_err(PortError::backend)??;
-    let Some((entry, graveyard_path)) = detached else {
-        return Ok(false);
-    };
-
-    let evicted = EvictedTree {
-        path: graveyard_path,
-        cas_shared_bytes: entry.total_bytes,
-        walk_bytes: entry.total_bytes,
-        pins: entry.pins,
-    };
-
-    if let Some(hook) = &inner.evict_hook {
-        let hook = Arc::clone(hook);
-        inner
-            .scope
-            .run(move |_| hook(evicted))
-            .await
-            .map_err(PortError::backend)?;
-        return Ok(true);
-    }
-
-    inner
-        .scope
-        .run(move |_| evicted.unlink_and_release())
-        .await
-        .map_err(PortError::backend)??;
-
-    Ok(true)
+        .map_err(PortError::backend)?
 }
 
 fn build_and_publish_tree(
-    trees_root: &Path,
-    final_path: &Path,
-    cas: &DiskCas,
+    publication: &TreePublication,
+    root: Digest,
     plan: &TreePlan,
-    cancel: &FlightCancel,
-) -> Result<(), PortError> {
+    pins: Vec<CasPin>,
+    cancel: &BlockingScope,
+) -> Result<bool, PortError> {
+    let trees_root = &publication.root;
+    let cas = &publication.cas;
+    let final_path = tree_dir_path(trees_root, root);
     check_tree_cancellation(cancel)?;
     let tmp_root = trees_root.join(DOT_TMP_DIR_NAME);
     fs::create_dir_all(&tmp_root).map_err(PortError::backend)?;
@@ -1222,24 +1170,34 @@ fn build_and_publish_tree(
         normalize_dir(&tmp_dir.join(rel_dir), &times).map_err(PortError::backend)?;
     }
 
+    let mut index = publication.state.lock();
     check_tree_cancellation(cancel)?;
-    match fs::rename(&tmp_dir, final_path) {
-        Ok(()) => {
-            guard.path = final_path.to_path_buf();
-            normalize_dir(final_path, &times).map_err(PortError::backend)?;
-            guard.persist();
-            Ok(())
-        }
-        Err(error)
-            if matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::EXIST.raw_os_error()
-                || code == rustix::io::Errno::NOTEMPTY.raw_os_error())
-                && fs::symlink_metadata(final_path)
-                    .is_ok_and(|metadata| metadata.file_type().is_dir()) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(PortError::backend(error)),
+    if index.entries.contains_key(&root) {
+        return Ok(true);
     }
+    if index.entries.len() >= publication.max_trees {
+        return Ok(false);
+    }
+    fs::rename(&tmp_dir, &final_path).map_err(PortError::backend)?;
+    guard.path.clone_from(&final_path);
+    if let Err(error) = normalize_dir(&final_path, &times) {
+        drop(guard);
+        return Err(PortError::backend(error));
+    }
+    let stamp = index.next_stamp();
+    index.entries.insert(
+        root,
+        TreeEntry {
+            path: final_path,
+            file_count: plan.files.len(),
+            total_bytes: plan.total_bytes,
+            pins,
+            leases: 0,
+            stamp,
+        },
+    );
+    guard.persist();
+    Ok(true)
 }
 
 fn is_link_fallback_errno(error: &io::Error) -> bool {
@@ -1629,10 +1587,16 @@ mod tests {
     #[tokio::test]
     async fn publication_rejects_existing_non_directory_destination() -> TestResult {
         let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 1024).await?;
+        let cas = DiskCas::open(
+            dir.path().join("cas"),
+            1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let trees = dir.path().join("trees");
         fs::create_dir_all(&trees)?;
-        let destination = trees.join("canonical");
+        let root = Digest::from_bytes(b"canonical");
+        let destination = super::tree_dir_path(&trees, root);
         fs::write(&destination, b"not a directory")?;
         let plan = super::TreePlan {
             dirs: Vec::new(),
@@ -1642,11 +1606,16 @@ mod tests {
         };
         assert!(
             super::build_and_publish_tree(
-                &trees,
-                &destination,
-                &cas,
+                &super::TreePublication {
+                    root: trees,
+                    cas,
+                    state: Arc::default(),
+                    max_trees: 1,
+                },
+                root,
                 &plan,
-                &super::FlightCancel::default(),
+                Vec::new(),
+                &super::BlockingScope::new(),
             )
             .is_err(),
             "an unexpected rename failure must not acknowledge publication"
@@ -1670,7 +1639,7 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let dir = TempDir::new()?;
-            let cas = DiskCas::open(dir.path().join("cas"), 1024).await?;
+            let cas = DiskCas::open(dir.path().join("cas"), 1024, crate::ScratchLedger::new(dir.path().to_owned())).await?;
             let trees = dir.path().join("trees");
             let (enter, entered) = oneshot::channel();
             let (release, released) = oneshot::channel();
@@ -1728,7 +1697,12 @@ mod tests {
     #[tokio::test]
     async fn failed_eviction_detach_preserves_leaseable_tree() -> TestResult {
         let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 1024).await?;
+        let cas = DiskCas::open(
+            dir.path().join("cas"),
+            1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let file = stage_blob(&cas, b"resident", false).await?;
         let (root, directories) = build_single_file_tree("file", file, false)?;
         let graveyard = dir.path().join("graveyard");
@@ -1750,7 +1724,11 @@ mod tests {
                 .ok_or("tree")?,
         );
         fs::write(&graveyard, b"obstructed tombstone parent")?;
-        assert!(super::evict_one_unleased(&cache.inner).await.is_err());
+        assert!(
+            super::evict_one_unleased(&cache.inner, &cache.inner.scope)
+                .await
+                .is_err()
+        );
         let lease = cache
             .get_or_materialize(root, &directories)
             .await?
@@ -1762,7 +1740,12 @@ mod tests {
     #[tokio::test]
     async fn missing_tree_file_preserves_its_digest() -> TestResult {
         let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 1024 * 1024).await?;
+        let cas = DiskCas::open(
+            dir.path().join("cas"),
+            1024 * 1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let slow = Arc::new(gang_testkit::MemoryContentStore::new());
         let tiered = crate::Tiered::new(cas.clone(), slow).for_attempt(crate::tiered::TestQuota);
         let cache = TreeCache::open(
@@ -1789,7 +1772,12 @@ mod tests {
     #[tokio::test]
     async fn materializes_immutable_hardlinked_tree_with_normalized_metadata() -> TestResult {
         let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 1024 * 1024).await?;
+        let cas = DiskCas::open(
+            dir.path().join("cas"),
+            1024 * 1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let graveyard = dir.path().join("graveyard");
         let trees_root = dir.path().join("trees");
 
@@ -1873,7 +1861,12 @@ mod tests {
     #[tokio::test]
     async fn below_min_files_and_leased_cap_return_none_without_evicting_leased() -> TestResult {
         let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 1024 * 1024).await?;
+        let cas = DiskCas::open(
+            dir.path().join("cas"),
+            1024 * 1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let graveyard = dir.path().join("graveyard");
         let trees_root = dir.path().join("trees");
 
@@ -1932,7 +1925,12 @@ mod tests {
         let payload1 = b"eviction-payload-1111111111";
         let payload2 = b"eviction-payload-2222222222";
         // Budget 60 bytes -> 50% tree pin cap = 30 bytes (fits 1 tree, not 2 simultaneously).
-        let cas = DiskCas::open(dir.path().join("cas"), 60).await?;
+        let cas = DiskCas::open(
+            dir.path().join("cas"),
+            60,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let d1 = stage_blob(&cas, payload1, false).await?;
         let d2 = stage_blob(&cas, payload2, false).await?;
         let (t1, dirs1) = build_single_file_tree("f1", d1, false)?;
@@ -2021,7 +2019,12 @@ mod tests {
         let p1 = b"pin-cap-blob-1-aaaaaaaaaa";
         let p2 = b"pin-cap-blob-2-bbbbbbbbbb";
         let budget = 60_u64; // 50% = 30 bytes; each blob is 25 bytes.
-        let cas = DiskCas::open(dir.path().join("cas"), budget).await?;
+        let cas = DiskCas::open(
+            dir.path().join("cas"),
+            budget,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let d1 = stage_blob(&cas, p1, false).await?;
         let d2 = stage_blob(&cas, p2, false).await?;
         let (t1, dirs1) = build_single_file_tree("f1", d1, false)?;
@@ -2061,7 +2064,12 @@ mod tests {
     #[tokio::test]
     async fn open_moves_stale_remnants_into_graveyard_and_cleans_up() -> TestResult {
         let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 1024 * 1024).await?;
+        let cas = DiskCas::open(
+            dir.path().join("cas"),
+            1024 * 1024,
+            crate::ScratchLedger::new(dir.path().to_owned()),
+        )
+        .await?;
         let trees_root = dir.path().join("trees");
         let graveyard = dir.path().join("graveyard");
 

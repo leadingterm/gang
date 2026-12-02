@@ -69,6 +69,12 @@ impl FileLease {
     }
 }
 
+impl FilePin {
+    pub(crate) fn new(held: Arc<dyn Send + Sync>) -> Self {
+        Self { _held: held }
+    }
+}
+
 impl ContentLease for FileLease {
     fn fd(&self) -> BorrowedFd<'_> {
         self.file.as_fd()

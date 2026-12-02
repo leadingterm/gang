@@ -41,6 +41,7 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 tracing = { workspace = true }
+vfs-store = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]

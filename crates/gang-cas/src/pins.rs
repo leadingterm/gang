@@ -65,6 +65,11 @@ impl CasPin {
         }
     }
 
+    pub(crate) fn with_verified(mut self, verified: FilePin) -> Self {
+        self.verified = Some(verified);
+        self
+    }
+
     /// Returns the pinned blob's [`Digest`].
     #[must_use]
     pub const fn digest(&self) -> Digest {
