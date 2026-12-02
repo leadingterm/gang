@@ -694,21 +694,26 @@ tree materialization.
   `gang-aws-sdk`'s config loader and HTTP client (never `aws_config::load_defaults`), keyed exactly
   as today (`key_prefix`, CAS/AC prefixes, AC namespace `[actions] environment`), proven by a
   key-layout parity test against the current NativeLink keys so buckets stay warm.
-- `consider_expired_after` has identical meaning on `ContentStore::{read, find_missing}` and
-  `ActionStore::get`: an object older than it is absent, so clients re-upload and lifecycle
-  rules may delete it.
+- Object expiry comes from S3's own `x-amz-expiration` header (`expiry-date`) on
+  `PutObject`, `CompleteMultipartUpload`, `HeadObject`, and `GetObject`. `min_remaining_lifetime`
+  (default `12h`) has identical meaning on `ContentStore::{read, find_missing}` and
+  `ActionStore::get`: an object whose remaining S3 lifetime is at or below
+  `min_remaining_lifetime` is treated as absent, so clients re-upload before S3 lifecycle deletion
+  sweeps it. Freshly written objects whose remaining S3 lifetime is already at or below
+  `min_remaining_lifetime` fail closed with `AwsError::ExpirationTooShort` (`PortError::Config`).
 - Reads of a whole blob verify SHA-256 while streaming; a mismatch ends the stream with
   `PortError` (data loss), logged with the key. Ranged reads are not verifiable and are not
   verified. `DiskCas` inserts verify always.
 - S3 tuning lives in `[cache.s3.tuning]` (`S3Tuning`, `crates/gang-aws/src/config.rs`), which
-  owns `last_modified` and `consider_expired_after` handling:
+  owns `min_remaining_lifetime` handling:
   - Writes: blobs ≤ `single_put_max` are buffered, verified, then `PutObject`; larger blobs use
     multipart upload with on-the-fly SHA-256 and `AbortMultipartUpload` on mismatch, so nothing
     unverified is ever visible. `single_put_max` is validated `≥ 5 MiB`, S3's minimum size for a
     non-final multipart part.
   - `find_missing`: bounded-concurrency `HeadObject`s (`head_concurrency`) behind a positive
     existence cache inside `S3Cache` (`existence_cache_entries`; an entry expires at
-    `min(last_modified + consider_expired_after, now + existence_ttl)`).
+    `min(s3_expiry - min_remaining_lifetime, now + existence_ttl)` when S3 reports an expiration
+    header, or `now + existence_ttl` otherwise).
 - Controller-side transport limits stay in `[server]`: in-flight blob bytes are bounded by
   `max_inflight_blob_bytes` (a byte semaphore), and ByteStream reads stream `read_chunk` frames
   and never buffer whole blobs.
@@ -1089,7 +1094,8 @@ Critical path: 0.1 → A1 → A2 → A8 → A9 → A11 → D2 → D5 → D6 → 
   binds read-only; `admit_after = 1`; `link` is the escape hatch.
 - **Q6 Handoff.** Single session per worker with `Rehome` (ADR-59 parity); dual-session workers
   deferred.
-- **Q7 ActionCache.** No completeness checking; `consider_expired_after` applies identically to
-  `ActionStore::get` and `ContentStore::{read, find_missing}`.
+- **Q7 ActionCache.** Completeness checking via `ContentStore::find_missing`; S3
+  `x-amz-expiration` + `min_remaining_lifetime` applies identically to `ActionStore::get` and
+  `ContentStore::{read, find_missing}`.
 - **`[worker] cleanup_wait`.** Removed in H1; rejected as an unknown key; announced in
   `CHANGELOG.md`.

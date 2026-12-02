@@ -450,9 +450,9 @@ pub struct S3Tuning {
     pub multipart_max_concurrent_uploads: NonZeroU32,
     /// Bytes buffered per request so that a failed request can be retried. Defaults to 5 MiB.
     pub retry_buffer_per_request: NonZeroBytes,
-    /// Age after which a cached object is treated as expired. Unset, which disables the check,
-    /// by default. When set, it must be a whole number of seconds, at most `4294967295`.
-    pub consider_expired_after: Option<ExpiryAge>,
+    /// Minimum remaining S3 object lifetime before a cached object is treated as missing.
+    /// Defaults to `12h`.
+    pub min_remaining_lifetime: NonZeroDuration,
     /// Maximum concurrent `HeadObject` requests issued by `ContentStore::find_missing`.
     /// Defaults to `128`.
     pub head_concurrency: NonZeroUsize,
@@ -497,7 +497,7 @@ impl Default for S3Tuning {
             retry_jitter_percent: Percent::from_percent(50),
             multipart_max_concurrent_uploads: NonZeroU32::MIN.saturating_add(9),
             retry_buffer_per_request: NonZeroBytes::mib(5),
-            consider_expired_after: None,
+            min_remaining_lifetime: NonZeroDuration::from_hours(12),
             head_concurrency: NonZeroUsize::MIN.saturating_add(127),
             single_put_max: SinglePutMax::MIN,
             existence_cache_entries: NonZeroUsize::MIN.saturating_add(1_048_575),
@@ -576,53 +576,6 @@ pub enum SinglePutMaxError {
         /// Smallest accepted size.
         min: Bytes,
     },
-}
-
-/// Age of a cached object after which it is treated as expired, in whole seconds.
-/// The maximum supported age is `u32::MAX` seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "NonZeroDuration", into = "NonZeroDuration")]
-pub struct ExpiryAge(NonZeroU32);
-
-impl ExpiryAge {
-    /// Returns the age in whole seconds.
-    #[must_use]
-    pub const fn as_secs(self) -> u32 {
-        self.0.get()
-    }
-}
-
-impl TryFrom<NonZeroDuration> for ExpiryAge {
-    type Error = ExpiryAgeError;
-
-    fn try_from(value: NonZeroDuration) -> Result<Self, Self::Error> {
-        let duration = value.get();
-        if duration.subsec_nanos() != 0 {
-            return Err(ExpiryAgeError::SubSecond);
-        }
-        u32::try_from(duration.as_secs())
-            .ok()
-            .and_then(NonZeroU32::new)
-            .map(Self)
-            .ok_or(ExpiryAgeError::TooLong)
-    }
-}
-
-impl From<ExpiryAge> for NonZeroDuration {
-    fn from(age: ExpiryAge) -> Self {
-        Self::from_secs(u64::from(age.as_secs()))
-    }
-}
-
-/// Why a duration is not a valid [`ExpiryAge`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum ExpiryAgeError {
-    /// The duration has a part smaller than one second.
-    #[error("consider_expired_after must be a whole number of seconds")]
-    SubSecond,
-    /// The duration is longer than `u32::MAX` seconds.
-    #[error("consider_expired_after must be at most 4294967295 seconds")]
-    TooLong,
 }
 
 /// How often the leader asks `CloudWatch` for the bucket's storage metrics, read from
@@ -906,6 +859,10 @@ mod tests {
         assert_eq!(tuning.single_put_max.as_u64(), 5 * 1024 * 1024);
         assert_eq!(tuning.existence_cache_entries.get(), 1_048_576);
         assert_eq!(tuning.existence_ttl.get(), Duration::from_hours(1));
+        assert_eq!(
+            tuning.min_remaining_lifetime.get(),
+            Duration::from_hours(12)
+        );
 
         let parsed: super::S3Tuning = serde_json::from_value(json!({}))?;
         assert_eq!(parsed, tuning);
@@ -939,6 +896,14 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_value::<super::S3Tuning>(json!({"existence_ttl": "0s"})).is_err());
+        assert!(
+            serde_json::from_value::<super::S3Tuning>(json!({"min_remaining_lifetime": "0s"}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<super::S3Tuning>(json!({"consider_expired_after": "6d"}))
+                .is_err()
+        );
         Ok(())
     }
 }

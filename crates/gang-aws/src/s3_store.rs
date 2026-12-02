@@ -32,7 +32,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::config::{ExpiryAge, S3CacheConfig, S3Chunking, S3Compression};
+use crate::config::{S3CacheConfig, S3Chunking, S3Compression};
 use crate::errors::AwsError;
 use crate::s3_chunks;
 use crate::s3_existence::S3ExistenceCache;
@@ -324,8 +324,8 @@ impl S3Backend {
         self.clock.wall()
     }
 
-    fn expiry_age(&self) -> Option<ExpiryAge> {
-        self.config.tuning.consider_expired_after
+    fn min_remaining_lifetime(&self) -> Duration {
+        self.config.tuning.min_remaining_lifetime.get()
     }
 
     #[cfg(test)]
@@ -491,8 +491,8 @@ impl S3ContentStore {
         let Some(output) = self.get_full_blob(digest, &key).await? else {
             return Ok(None);
         };
-        let modified = parse_last_modified(output.last_modified());
-        if is_expired(modified, self.backend.expiry_age(), now) {
+        let expiration = parse_expiration(output.expiration());
+        if is_expiring(expiration, self.backend.min_remaining_lifetime(), now) {
             self.invalidate_blob(&digest);
             return Ok(None);
         }
@@ -512,13 +512,19 @@ impl S3ContentStore {
                     ByteRange::FULL,
                     decoded.chunks,
                     Arc::clone(&self.backend.existence),
-                    modified,
+                    expiration,
                     observation,
                 )
             }
             None | Some("identity") => {
-                match self.full_read_stream(digest, key, output.body, length, modified, observation)
-                {
+                match self.full_read_stream(
+                    digest,
+                    key,
+                    output.body,
+                    length,
+                    expiration,
+                    observation,
+                ) {
                     Ok(stream) => stream,
                     Err(error) => {
                         self.invalidate_blob(&digest);
@@ -552,9 +558,9 @@ impl S3ContentStore {
             collected.extend_from_slice(&chunk);
         }
         let bytes = collected.freeze();
-        let expires_at = self.backend.existence.compute_expiry(modified, now);
+        let expires_at = self.backend.existence.compute_expiry(expiration, now);
         let finished = self.backend.clock.wall();
-        if is_expired(modified, self.backend.expiry_age(), finished) {
+        if is_expiring(expiration, self.backend.min_remaining_lifetime(), finished) {
             self.invalidate_blob(&digest);
             return Ok(None);
         }
@@ -689,8 +695,8 @@ impl S3ContentStore {
             }
         };
 
-        let last_modified = parse_last_modified(head.last_modified());
-        if is_expired(last_modified, self.backend.expiry_age(), now) {
+        let expiration = parse_expiration(head.expiration());
+        if is_expiring(expiration, self.backend.min_remaining_lifetime(), now) {
             self.invalidate_blob(&digest);
             return Ok(None);
         }
@@ -725,7 +731,7 @@ impl S3ContentStore {
 
         self.backend
             .existence
-            .record_head(digest, last_modified, now, generation);
+            .record_head(digest, expiration, now, generation);
         Ok(Some(digest.size()))
     }
 
@@ -740,7 +746,7 @@ impl S3ContentStore {
         let is_full_read =
             range.offset == 0 && range.limit.is_none_or(|limit| limit.get() >= digest.size());
         let key = self.key(digest);
-        let last_modified = parse_last_modified(output.last_modified());
+        let expiration = parse_expiration(output.expiration());
         let content_length = output
             .content_length()
             .and_then(|length| u64::try_from(length).ok());
@@ -752,7 +758,7 @@ impl S3ContentStore {
                 range,
                 decoded.chunks,
                 Arc::clone(&self.backend.existence),
-                last_modified,
+                expiration,
                 observation,
             )));
         }
@@ -766,7 +772,7 @@ impl S3ContentStore {
                 key,
                 output.body,
                 content_length,
-                last_modified,
+                expiration,
                 observation,
             )?;
             return Ok(Some(verified_range_stream(
@@ -774,7 +780,7 @@ impl S3ContentStore {
                 range,
                 verified.chunks,
                 Arc::clone(&self.backend.existence),
-                last_modified,
+                expiration,
                 observation,
             )));
         }
@@ -785,7 +791,7 @@ impl S3ContentStore {
                     key,
                     output.body,
                     content_length,
-                    last_modified,
+                    expiration,
                     observation,
                 )
                 .map(Some);
@@ -804,7 +810,11 @@ impl S3ContentStore {
         }))
     }
 
-    async fn upload_single(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
+    async fn upload_single(
+        &self,
+        digest: Digest,
+        body: BlobStream,
+    ) -> Result<Option<Timestamp>, PortError> {
         let capacity = usize::try_from(digest.size()).map_err(|_| {
             PortError::from(AwsError::Config {
                 field: "single_put_max",
@@ -841,7 +851,8 @@ impl S3ContentStore {
         let encoding = compressed.as_ref().map(|_| "zstd");
         let payload = compressed.unwrap_or(raw);
         let content_length = i64::try_from(payload.len()).unwrap_or(i64::MAX);
-        self.backend
+        let output = self
+            .backend
             .client()
             .await
             .put_object()
@@ -854,10 +865,14 @@ impl S3ContentStore {
             .await
             .map_err(|err| PortError::from(AwsError::from(call_error("PutObject", err))))?;
 
-        Ok(())
+        Ok(parse_expiration(output.expiration()))
     }
 
-    async fn upload_compressed(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
+    async fn upload_compressed(
+        &self,
+        digest: Digest,
+        body: BlobStream,
+    ) -> Result<Option<Timestamp>, PortError> {
         let threshold = usize::try_from(self.backend.config.tuning.single_put_max.as_u64())
             .unwrap_or(usize::MAX);
         let mut input = body.chunks;
@@ -910,7 +925,8 @@ impl S3ContentStore {
             }
         }
         let content_length = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
-        self.backend
+        let output = self
+            .backend
             .client()
             .await
             .put_object()
@@ -922,7 +938,7 @@ impl S3ContentStore {
             .send()
             .await
             .map_err(|err| PortError::from(AwsError::from(call_error("PutObject", err))))?;
-        Ok(())
+        Ok(parse_expiration(output.expiration()))
     }
 
     async fn upload_multipart(
@@ -930,7 +946,7 @@ impl S3ContentStore {
         digest: Digest,
         body: BlobStream,
         compressed: bool,
-    ) -> Result<(), PortError> {
+    ) -> Result<Option<Timestamp>, PortError> {
         let min_part = self.backend.config.tuning.single_put_max.as_u64();
         // Zstd's worst-case expansion is bounded by input / 128 plus a small frame margin.
         let encoded_bound = if compressed {
@@ -982,13 +998,16 @@ impl S3ContentStore {
                 compressed,
             )
             .await;
-        if let Err(error) = result {
-            abort_guard.abort().await;
-            return Err(error);
-        }
+        let expiration = match result {
+            Ok(expiration) => expiration,
+            Err(error) => {
+                abort_guard.abort().await;
+                return Err(error);
+            }
+        };
         abort_guard.armed = false;
 
-        Ok(())
+        Ok(expiration)
     }
 
     async fn upload_multipart_parts(
@@ -999,7 +1018,7 @@ impl S3ContentStore {
         upload_id: &str,
         part_size: usize,
         compressed: bool,
-    ) -> Result<(), PortError> {
+    ) -> Result<Option<Timestamp>, PortError> {
         let client = self.backend.client().await;
         let bucket = self.backend.bucket();
         let max_concurrent = usize::try_from(
@@ -1083,7 +1102,7 @@ impl S3ContentStore {
 
         completed_parts.sort_unstable_by_key(CompletedPart::part_number);
 
-        client
+        let output = client
             .complete_multipart_upload()
             .bucket(bucket)
             .key(key)
@@ -1099,7 +1118,7 @@ impl S3ContentStore {
                 PortError::from(AwsError::from(call_error("CompleteMultipartUpload", err)))
             })?;
 
-        Ok(())
+        Ok(parse_expiration(output.expiration()))
     }
 }
 
@@ -1229,8 +1248,8 @@ impl ContentStore for S3ContentStore {
             return Ok(None);
         };
 
-        let last_modified = parse_last_modified(output.last_modified());
-        if is_expired(last_modified, self.backend.expiry_age(), now) {
+        let expiration = parse_expiration(output.expiration());
+        if is_expiring(expiration, self.backend.min_remaining_lifetime(), now) {
             self.invalidate_blob(&digest);
             return Ok(None);
         }
@@ -1287,21 +1306,24 @@ impl ContentStore for S3ContentStore {
         } else {
             (body, None)
         };
-        let mut started = self.backend.clock.wall();
         let generation = self.backend.existence.generation();
-        if self.backend.config.chunking == S3Chunking::Fastcdc && digest.size() >= CHUNK_THRESHOLD {
-            started = started.min(Box::pin(self.upload_chunked(digest, body)).await?);
+        let expiration = if self.backend.config.chunking == S3Chunking::Fastcdc
+            && digest.size() >= CHUNK_THRESHOLD
+        {
+            Box::pin(self.upload_chunked(digest, body)).await?
         } else if digest.size() <= self.backend.config.tuning.single_put_max.as_u64() {
-            self.upload_single(digest, body).await?;
+            self.upload_single(digest, body).await?
         } else if self.backend.config.compression == S3Compression::Zstd {
-            self.upload_compressed(digest, body).await?;
+            self.upload_compressed(digest, body).await?
         } else {
-            self.upload_multipart(digest, body, false).await?;
-        }
+            self.upload_multipart(digest, body, false).await?
+        };
+        let finished = self.backend.clock.wall();
+        check_write_expiration(expiration, self.backend.min_remaining_lifetime(), finished)?;
         self.backend.existence.record_write(
             digest,
-            started,
-            self.backend.clock.wall(),
+            expiration,
+            finished,
             generation,
             small.as_deref(),
         );
@@ -1348,6 +1370,14 @@ fn is_chunked(output: &aws_sdk_s3::operation::get_object::GetObjectOutput) -> bo
         .is_some_and(|value| value == s3_chunks::FORMAT)
 }
 
+#[derive(Clone, Copy)]
+struct ChunkFreshness {
+    last_modified: Option<Timestamp>,
+    expiration: Option<Timestamp>,
+}
+
+const FALLBACK_CHUNK_REFRESH_AGE: Duration = Duration::from_hours(12);
+
 impl S3ContentStore {
     fn chunk_key(&self, digest: Digest) -> String {
         object_key(&format!("{}chunks/sha256/", self.prefix), digest)
@@ -1384,19 +1414,32 @@ impl S3ContentStore {
         }
     }
 
-    fn chunk_refresh_age(&self) -> Duration {
-        self.backend
-            .expiry_age()
-            .map_or(Duration::from_hours(12), |age| {
-                Duration::from_secs(u64::from(age.as_secs()) / 2)
-            })
+    fn chunk_needs_refresh(
+        &self,
+        modified: Option<Timestamp>,
+        expiration: Option<Timestamp>,
+        now: Timestamp,
+    ) -> bool {
+        match expiration {
+            Some(expiry) => {
+                if is_expiring(Some(expiry), self.backend.min_remaining_lifetime(), now) {
+                    return true;
+                }
+                modified.is_none_or(|modified| {
+                    let lifetime = expiry.saturating_duration_since(modified);
+                    let remaining = expiry.saturating_duration_since(now);
+                    remaining <= lifetime / 2
+                })
+            }
+            None => modified.is_none_or(|modified| modified + FALLBACK_CHUNK_REFRESH_AGE <= now),
+        }
     }
 
-    fn chunk_needs_refresh(&self, modified: Option<Timestamp>, now: Timestamp) -> bool {
-        modified.is_none_or(|modified| modified + self.chunk_refresh_age() <= now)
-    }
-
-    async fn put_chunk(&self, bytes: Bytes, force: bool) -> Result<(Digest, Timestamp), PortError> {
+    async fn put_chunk(
+        &self,
+        bytes: Bytes,
+        force: bool,
+    ) -> Result<(Digest, ChunkFreshness), PortError> {
         let now = self.backend.wall();
         let started = Timestamp::from_unix_millis(now.as_unix_millis() / 1000 * 1000);
         let digest = Digest::from_bytes(&bytes);
@@ -1409,10 +1452,17 @@ impl S3ContentStore {
             && let Some(head) = Box::pin(self.head_chunk(digest)).await?
         {
             let modified = parse_last_modified(head.last_modified());
-            if !self.chunk_needs_refresh(modified, self.backend.wall())
+            let expiration = parse_expiration(head.expiration());
+            if !self.chunk_needs_refresh(modified, expiration, self.backend.wall())
                 && self.backend.corrupt_chunks.lock().generation() == corrupt_gen
             {
-                return Ok((digest, modified.unwrap_or(started)));
+                return Ok((
+                    digest,
+                    ChunkFreshness {
+                        last_modified: modified.or(Some(started)),
+                        expiration,
+                    },
+                ));
             }
         }
         let flagged = self.backend.corrupt_chunks.lock().peek(&digest);
@@ -1425,10 +1475,24 @@ impl S3ContentStore {
                 .lock()
                 .clear_if(&digest, observed);
         }
-        result.map(|()| (digest, started))
+        let expiration = result?;
+        let finished = self.backend.wall();
+        check_write_expiration(expiration, self.backend.min_remaining_lifetime(), finished)?;
+        let modified = Timestamp::from_unix_millis(finished.as_unix_millis() / 1000 * 1000);
+        Ok((
+            digest,
+            ChunkFreshness {
+                last_modified: Some(modified),
+                expiration,
+            },
+        ))
     }
 
-    async fn upload_chunk_bytes(&self, digest: Digest, bytes: Bytes) -> Result<(), PortError> {
+    async fn upload_chunk_bytes(
+        &self,
+        digest: Digest,
+        bytes: Bytes,
+    ) -> Result<Option<Timestamp>, PortError> {
         let compressed = if self.backend.config.compression == S3Compression::Zstd {
             let data = compress_zstd(&bytes, DEFAULT_ZSTD_LEVEL)?;
             (data.len() < bytes.len()).then_some(data)
@@ -1436,7 +1500,8 @@ impl S3ContentStore {
             None
         };
         let encoding = compressed.as_ref().map(|_| "zstd".to_owned());
-        self.backend
+        let output = self
+            .backend
             .client()
             .await
             .put_object()
@@ -1447,7 +1512,7 @@ impl S3ContentStore {
             .send()
             .await
             .map_err(|error| PortError::from(AwsError::from(call_error("PutObject", error))))?;
-        Ok(())
+        Ok(parse_expiration(output.expiration()))
     }
 
     fn mark_corrupt_chunk(&self, blob: Digest, chunk: Digest) {
@@ -1459,9 +1524,8 @@ impl S3ContentStore {
         &self,
         digest: Digest,
         body: BlobStream,
-    ) -> Result<Timestamp, PortError> {
-        let upload_started = self.backend.wall();
-        let mut timestamps = HashMap::new();
+    ) -> Result<Option<Timestamp>, PortError> {
+        let mut chunks = HashMap::new();
         let mut chunker = FastCdcChunker::default();
         let mut input = body.chunks;
         let mut hasher = Sha256::new();
@@ -1496,9 +1560,9 @@ impl S3ContentStore {
                 if unique.insert(chunk_digest) {
                     pending.push(Box::pin(self.put_chunk(chunk, false)));
                     if pending.len() >= concurrency
-                        && let Some((completed, modified)) = pending.next().await.transpose()?
+                        && let Some((completed, freshness)) = pending.next().await.transpose()?
                     {
-                        timestamps.insert(completed, modified);
+                        chunks.insert(completed, freshness);
                     }
                 }
             }
@@ -1516,18 +1580,18 @@ impl S3ContentStore {
                 pending.push(Box::pin(self.put_chunk(chunk, false)));
             }
         }
-        while let Some((chunk, modified)) = pending.next().await.transpose()? {
-            timestamps.insert(chunk, modified);
+        while let Some((chunk, freshness)) = pending.next().await.transpose()? {
+            chunks.insert(chunk, freshness);
         }
         let hash: [u8; 32] = hasher.finalize().into();
         if size != digest.size() || hash != *digest.hash() {
             return Err(PortError::refused(Rejection::DigestMismatch));
         }
-        let earliest =
-            Box::pin(self.refresh_dependencies(digest, &mut timestamps, upload_started)).await?;
+        let earliest_chunks = Box::pin(self.refresh_dependencies(digest, &mut chunks)).await?;
         let encoded = s3_chunks::encode(size, &manifest)
             .ok_or_else(|| PortError::refused(Rejection::DigestMismatch))?;
-        self.backend
+        let output = self
+            .backend
             .client()
             .await
             .put_object()
@@ -1538,47 +1602,45 @@ impl S3ContentStore {
             .send()
             .await
             .map_err(|error| PortError::from(AwsError::from(call_error("PutObject", error))))?;
-        Ok(earliest)
+        let manifest_expiration = parse_expiration(output.expiration());
+        Ok(min_expiration(earliest_chunks, manifest_expiration))
     }
 
     async fn refresh_dependencies(
         &self,
         blob: Digest,
-        timestamps: &mut HashMap<Digest, Timestamp>,
-        started: Timestamp,
-    ) -> Result<Timestamp, PortError> {
+        chunks: &mut HashMap<Digest, ChunkFreshness>,
+    ) -> Result<Option<Timestamp>, PortError> {
         let now = self.backend.wall();
-        let refresh: Vec<_> = timestamps
+        let refresh: Vec<_> = chunks
             .iter()
-            .filter_map(|(&chunk, &modified)| {
-                let interval = self.chunk_refresh_age();
-                let due = if interval == Duration::ZERO {
-                    modified < now
-                } else {
-                    self.chunk_needs_refresh(Some(modified), now)
-                };
-                due.then_some(chunk)
+            .filter_map(|(&chunk, &freshness)| {
+                self.chunk_needs_refresh(freshness.last_modified, freshness.expiration, now)
+                    .then_some(chunk)
             })
             .collect();
         for chunk in refresh {
             let bytes = Box::pin(self.load_chunk(blob, chunk, true))
                 .await?
                 .ok_or_else(|| PortError::refused(Rejection::DigestMismatch))?;
-            let (_, modified) = Box::pin(self.put_chunk(bytes, true)).await?;
-            timestamps.insert(chunk, modified);
+            let (_, freshness) = Box::pin(self.put_chunk(bytes, true)).await?;
+            chunks.insert(chunk, freshness);
         }
         let now = self.backend.wall();
-        let mut earliest = started;
-        for &modified in timestamps.values() {
-            if (self.chunk_refresh_age() != Duration::ZERO
-                && self.chunk_needs_refresh(Some(modified), now))
-                || is_expired(Some(modified), self.backend.expiry_age(), now)
+        let mut earliest = None;
+        for &freshness in chunks.values() {
+            if self.chunk_needs_refresh(freshness.last_modified, freshness.expiration, now)
+                || is_expiring(
+                    freshness.expiration,
+                    self.backend.min_remaining_lifetime(),
+                    now,
+                )
             {
                 return Err(PortError::unavailable(std::io::Error::other(
                     "chunk freshness elapsed before manifest publication",
                 )));
             }
-            earliest = earliest.min(modified);
+            earliest = min_expiration(earliest, freshness.expiration);
         }
         Ok(earliest)
     }
@@ -1614,8 +1676,14 @@ impl S3ContentStore {
         let Some(output) = self.get_full_blob(digest, &self.key(digest)).await? else {
             return Ok(None);
         };
-        let modified = parse_last_modified(output.last_modified());
-        if !is_chunked(&output) || is_expired(modified, self.backend.expiry_age(), now) {
+        let manifest_expiration = parse_expiration(output.expiration());
+        if !is_chunked(&output)
+            || is_expiring(
+                manifest_expiration,
+                self.backend.min_remaining_lifetime(),
+                now,
+            )
+        {
             self.invalidate_blob(&digest);
             return Ok(None);
         }
@@ -1626,25 +1694,23 @@ impl S3ContentStore {
             .map(|chunk| async move {
                 match Box::pin(self.head_chunk(chunk)).await? {
                     Some(head) => {
-                        let modified = parse_last_modified(head.last_modified());
-                        let fresh = !is_expired(modified, self.backend.expiry_age(), now)
-                            && (modified.is_some() || self.backend.expiry_age().is_none());
-                        Ok::<_, PortError>((fresh, modified))
+                        let expiration = parse_expiration(head.expiration());
+                        let fresh =
+                            !is_expiring(expiration, self.backend.min_remaining_lifetime(), now);
+                        Ok::<_, PortError>((fresh, expiration))
                     }
                     None => Ok((false, None)),
                 }
             })
             .buffer_unordered(self.backend.config.tuning.head_concurrency.get());
         let results: Vec<(bool, Option<Timestamp>)> = checks.try_collect().await?;
-        let mut earliest = modified;
-        for (fresh, chunk_modified) in results {
+        let mut earliest = manifest_expiration;
+        for (fresh, chunk_expiration) in results {
             if !fresh {
                 self.invalidate_blob(&digest);
                 return Ok(None);
             }
-            if let Some(value) = chunk_modified {
-                earliest = Some(earliest.map_or(value, |previous| previous.min(value)));
-            }
+            earliest = min_expiration(earliest, chunk_expiration);
         }
         self.backend
             .existence
@@ -1671,9 +1737,9 @@ impl S3ContentStore {
             return Ok(None);
         };
         if !allow_expired
-            && is_expired(
-                parse_last_modified(output.last_modified()),
-                self.backend.expiry_age(),
+            && is_expiring(
+                parse_expiration(output.expiration()),
+                self.backend.min_remaining_lifetime(),
                 self.backend.wall(),
             )
         {
@@ -1806,7 +1872,7 @@ fn verified_range_stream(
     range: ByteRange,
     input: BoxStream<'static, Result<Bytes, PortError>>,
     existence: Arc<S3ExistenceCache>,
-    last_modified: Option<Timestamp>,
+    expiration: Option<Timestamp>,
     observation: ReadObservation,
 ) -> BlobStream {
     let available = digest.size() - range.offset;
@@ -1843,7 +1909,7 @@ fn verified_range_stream(
                     None => {
                         existence.record_head(
                             digest,
-                            last_modified,
+                            expiration,
                             observation.now,
                             observation.generation,
                         );
@@ -1863,7 +1929,7 @@ impl S3ContentStore {
         key: String,
         body: ByteStream,
         content_length: Option<u64>,
-        last_modified: Option<Timestamp>,
+        expiration: Option<Timestamp>,
         observation: ReadObservation,
     ) -> Result<BlobStream, PortError> {
         if let Some(len) = content_length
@@ -1892,7 +1958,7 @@ impl S3ContentStore {
             digest,
             key,
             Arc::clone(&self.backend.existence),
-            last_modified,
+            expiration,
             observation.now,
             observation.generation,
         );
@@ -1911,7 +1977,7 @@ struct VerifiedReadState {
     expected: Digest,
     key: String,
     existence: Arc<S3ExistenceCache>,
-    last_modified: Option<Timestamp>,
+    expiration: Option<Timestamp>,
     now: Timestamp,
     generation: u64,
     done: bool,
@@ -1922,7 +1988,7 @@ fn verified_read_stream(
     expected: Digest,
     key: String,
     existence: Arc<S3ExistenceCache>,
-    last_modified: Option<Timestamp>,
+    expiration: Option<Timestamp>,
     now: Timestamp,
     generation: u64,
 ) -> BoxStream<'static, Result<Bytes, PortError>> {
@@ -1933,7 +1999,7 @@ fn verified_read_stream(
         expected,
         key,
         existence,
-        last_modified,
+        expiration,
         now,
         generation,
         done: false,
@@ -1983,7 +2049,7 @@ fn verified_read_stream(
                     }
                     state.existence.record_head(
                         state.expected,
-                        state.last_modified,
+                        state.expiration,
                         state.now,
                         state.generation,
                     );
@@ -2060,10 +2126,10 @@ impl ActionStore for S3ActionStore {
             }
         };
 
-        let last_modified = parse_last_modified(object.last_modified());
-        if is_expired(
-            last_modified,
-            self.backend.expiry_age(),
+        let expiration = parse_expiration(object.expiration());
+        if is_expiring(
+            expiration,
+            self.backend.min_remaining_lifetime(),
             self.backend.clock.wall(),
         ) {
             return Ok(None);
@@ -2079,7 +2145,8 @@ impl ActionStore for S3ActionStore {
 
     async fn put(&self, action: Digest, result: Bytes) -> Result<(), PortError> {
         let content_length = i64::try_from(result.len()).unwrap_or(i64::MAX);
-        self.backend
+        let output = self
+            .backend
             .client()
             .await
             .put_object()
@@ -2090,6 +2157,11 @@ impl ActionStore for S3ActionStore {
             .send()
             .await
             .map_err(|err| PortError::from(AwsError::from(call_error("PutObject", err))))?;
+        check_write_expiration(
+            parse_expiration(output.expiration()),
+            self.backend.min_remaining_lifetime(),
+            self.backend.clock.wall(),
+        )?;
         Ok(())
     }
 
@@ -2124,15 +2196,100 @@ fn parse_last_modified(dt: Option<&DateTime>) -> Option<Timestamp> {
     Some(Timestamp::from_unix_millis(clamped))
 }
 
-fn is_expired(
-    last_modified: Option<Timestamp>,
-    consider_expired_after: Option<ExpiryAge>,
+fn parse_expiration(header: Option<&str>) -> Option<Timestamp> {
+    let header = header?;
+    let value = extract_expiration_param(header, "expiry-date")?;
+    let Ok(dt) = DateTime::from_str(value, aws_smithy_types::date_time::Format::HttpDate) else {
+        tracing::warn!(
+            header,
+            "ignoring unparseable expiry-date in x-amz-expiration header"
+        );
+        return None;
+    };
+    let millis = dt.to_millis().ok()?;
+    let clamped = u64::try_from(millis).unwrap_or(0);
+    Some(Timestamp::from_unix_millis(clamped))
+}
+
+fn extract_expiration_param<'a>(header: &'a str, target: &str) -> Option<&'a str> {
+    let mut rest = header;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|ch: char| ch.is_ascii_whitespace() || ch == ',');
+        if rest.is_empty() {
+            break;
+        }
+        let eq = rest.find('=')?;
+        let key = rest[..eq].trim();
+        rest = rest[eq + 1..].trim_start();
+        let value = if let Some(after_quote) = rest.strip_prefix('"') {
+            let mut end = None;
+            let mut escaped = false;
+            for (idx, ch) in after_quote.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    end = Some(idx);
+                    break;
+                }
+            }
+            let end = end?;
+            let value = &after_quote[..end];
+            rest = &after_quote[end + 1..];
+            if let Some(comma) = rest.find(',') {
+                rest = &rest[comma + 1..];
+            } else {
+                rest = "";
+            }
+            value
+        } else {
+            let (value, tail) = match rest.find(',') {
+                Some(comma) => (&rest[..comma], &rest[comma + 1..]),
+                None => (rest, ""),
+            };
+            rest = tail;
+            value.trim()
+        };
+        if key.eq_ignore_ascii_case(target) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn is_expiring(
+    s3_expiry: Option<Timestamp>,
+    min_remaining_lifetime: Duration,
     now: Timestamp,
 ) -> bool {
-    let (Some(modified), Some(age)) = (last_modified, consider_expired_after) else {
-        return false;
-    };
-    modified + Duration::from_secs(u64::from(age.as_secs())) <= now
+    s3_expiry.is_some_and(|expiry| expiry - min_remaining_lifetime <= now)
+}
+
+fn min_expiration(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
+    match (a, b) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
+fn check_write_expiration(
+    s3_expiry: Option<Timestamp>,
+    min_remaining_lifetime: Duration,
+    now: Timestamp,
+) -> Result<(), PortError> {
+    if let Some(expires_at) = s3_expiry
+        && is_expiring(Some(expires_at), min_remaining_lifetime, now)
+    {
+        return Err(AwsError::ExpirationTooShort {
+            expires_at,
+            remaining: expires_at.saturating_duration_since(now),
+            min_remaining_lifetime,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2169,6 +2326,7 @@ mod tests {
     struct StoredObject {
         data: Vec<u8>,
         last_modified: Timestamp,
+        expiration: Option<Timestamp>,
         encoding: Option<String>,
         format: Option<String>,
     }
@@ -2225,6 +2383,7 @@ mod tests {
         commit_gate: Option<Arc<PutCommitGate>>,
         accepted_puts: JoinSet<()>,
         snapshot_conflicts: usize,
+        lifecycle_ttl: Option<Duration>,
     }
 
     impl FakeS3State {
@@ -2263,7 +2422,15 @@ mod tests {
                 commit_gate: None,
                 accepted_puts: JoinSet::new(),
                 snapshot_conflicts: 0,
+                lifecycle_ttl: None,
             }
+        }
+
+        fn object_expiration(&self, now: Timestamp) -> Option<Timestamp> {
+            self.lifecycle_ttl.map(|ttl| {
+                let raw = now + ttl;
+                Timestamp::from_unix_millis(raw.as_unix_millis() / 1_000 * 1_000)
+            })
         }
     }
 
@@ -2520,6 +2687,17 @@ mod tests {
         format!("{weekday}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT")
     }
 
+    fn insert_expiration_header(headers: &mut HeaderMap, expiration: Option<Timestamp>) {
+        if let Some(expiration) = expiration
+            && let Ok(val) = HeaderValue::from_str(&format!(
+                "expiry-date=\"{}\", rule-id=\"expire-cache-objects\"",
+                format_http_date(expiration)
+            ))
+        {
+            headers.insert("x-amz-expiration", val);
+        }
+    }
+
     fn not_found_response(code: &str) -> Response {
         let body = format!("<Error><Code>{code}</Code><Message>not found</Message></Error>");
         (
@@ -2585,6 +2763,7 @@ mod tests {
                 if let Ok(val) = HeaderValue::from_str(&format_http_date(obj.last_modified)) {
                     headers.insert(header::LAST_MODIFIED, val);
                 }
+                insert_expiration_header(&mut headers, obj.expiration);
                 headers.insert(
                     header::ETAG,
                     HeaderValue::from_str(&obj.etag()).expect("valid ETag"),
@@ -2665,6 +2844,7 @@ mod tests {
         if let Ok(val) = HeaderValue::from_str(&format_http_date(obj.last_modified)) {
             resp_headers.insert(header::LAST_MODIFIED, val);
         }
+        insert_expiration_header(&mut resp_headers, obj.expiration);
         resp_headers.insert(
             header::ETAG,
             HeaderValue::from_str(&obj.etag()).expect("valid ETag"),
@@ -2837,12 +3017,14 @@ mod tests {
             return StatusCode::BAD_REQUEST.into_response();
         }
         let now = guard.clock.wall();
+        let expiration = guard.object_expiration(now);
         let etag = format!("\"{}\"", Digest::from_bytes(body).hex());
         guard.objects.insert(
             key.to_owned(),
             StoredObject {
                 data: body.to_vec(),
                 last_modified: now,
+                expiration,
                 format: headers
                     .get("x-amz-meta-gang-format")
                     .and_then(|value| value.to_str().ok())
@@ -2858,6 +3040,7 @@ mod tests {
             header::ETAG,
             HeaderValue::from_str(&etag).expect("valid ETag"),
         );
+        insert_expiration_header(&mut headers, expiration);
         (StatusCode::OK, headers).into_response()
     }
 
@@ -2911,11 +3094,13 @@ mod tests {
                 }
             }
             let now = guard.clock.wall();
+            let expiration = guard.object_expiration(now);
             guard.objects.insert(
                 upload.key,
                 StoredObject {
                     data: assembled,
                     last_modified: now,
+                    expiration,
                     encoding: upload.encoding,
                     format: None,
                 },
@@ -2923,12 +3108,13 @@ mod tests {
             let xml = format!(
                 "<CompleteMultipartUploadResult><Location>http://127.0.0.1/{bucket}/{key}</Location><Bucket>{bucket}</Bucket><Key>{key}</Key><ETag>\"done\"</ETag></CompleteMultipartUploadResult>"
             );
-            return (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/xml")],
-                xml,
-            )
-                .into_response();
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/xml"),
+            );
+            insert_expiration_header(&mut resp_headers, expiration);
+            return (StatusCode::OK, resp_headers, xml).into_response();
         }
         StatusCode::BAD_REQUEST.into_response()
     }
@@ -3467,10 +3653,11 @@ mod tests {
         for kind in ["missing", "expired", "chunk-corrupt", "manifest-corrupt"] {
             let clock = test_clock();
             let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+            fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
             let store = make_cache(
                 &fake,
                 Arc::clone(&clock),
-                json!({"chunking": "fastcdc", "tuning": {"consider_expired_after": "60s"}}),
+                json!({"chunking": "fastcdc", "tuning": {"min_remaining_lifetime": "60s"}}),
             )
             .await?
             .s3_content_store();
@@ -3489,7 +3676,7 @@ mod tests {
                             .objects
                             .get_mut(&store.chunk_key(chunk))
                             .ok_or("missing chunk")?
-                            .last_modified = clock.wall() - Duration::from_mins(1);
+                            .expiration = Some(clock.wall() + Duration::from_secs(60));
                     }
                     "chunk-corrupt" => {
                         state
@@ -3576,10 +3763,11 @@ mod tests {
     async fn chunked_reupload_refreshes_expired_chunks() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
         let store = make_cache(
             &fake,
             Arc::clone(&clock),
-            json!({"chunking": "fastcdc", "tuning": {"consider_expired_after": "60s"}}),
+            json!({"chunking": "fastcdc", "tuning": {"min_remaining_lifetime": "60s"}}),
         )
         .await?
         .s3_content_store();
@@ -3622,7 +3810,14 @@ mod tests {
     async fn reused_chunks_bound_existence_expiry() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        let store = make_cache(&fake, Arc::clone(&clock), json!({"chunking": "fastcdc", "tuning": {"consider_expired_after": "60s", "existence_ttl": "1h"}})).await?.s3_content_store();
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        let store = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({"chunking": "fastcdc", "tuning": {"min_remaining_lifetime": "60s", "existence_ttl": "1h"}}),
+        )
+        .await?
+        .s3_content_store();
         let bytes = chunk_payload();
         let digest = Digest::from_bytes(&bytes);
         store
@@ -3883,10 +4078,11 @@ mod tests {
     async fn chunks_at_half_expiry_are_refreshed() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
         let store = make_cache(
             &fake,
             Arc::clone(&clock),
-            json!({"chunking": "fastcdc", "tuning": {"consider_expired_after": "60s"}}),
+            json!({"chunking": "fastcdc", "tuning": {"min_remaining_lifetime": "10s"}}),
         )
         .await?
         .s3_content_store();
@@ -3896,7 +4092,7 @@ mod tests {
             .write(digest, BlobStream::from_bytes(bytes.clone()))
             .await?;
         let chunks = manifest_chunks(&fake, &store, digest)?;
-        clock.advance(Duration::from_secs(30));
+        clock.advance(Duration::from_secs(60));
         store.write(digest, BlobStream::from_bytes(bytes)).await?;
         for chunk in chunks {
             assert_eq!(
@@ -3913,13 +4109,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_second_expiry_always_refreshes_chunks() -> TestResult {
+    async fn short_lifetime_refreshes_chunks_on_reupload() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(2));
         let store = make_cache(
             &fake,
-            clock,
-            json!({"chunking": "fastcdc", "tuning": {"consider_expired_after": "1s"}}),
+            Arc::clone(&clock),
+            json!({"chunking": "fastcdc", "tuning": {"min_remaining_lifetime": "1s"}}),
         )
         .await?
         .s3_content_store();
@@ -3928,6 +4125,7 @@ mod tests {
         store
             .write(digest, BlobStream::from_bytes(bytes.clone()))
             .await?;
+        clock.advance(Duration::from_secs(1));
         let before = fake.state.lock().put_requests;
         store.write(digest, BlobStream::from_bytes(bytes)).await?;
         assert!(fake.state.lock().put_requests - before > 1);
@@ -3935,10 +4133,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_second_expiry_refreshes_aged_chunks_before_publication() -> TestResult {
+    async fn short_lifetime_refreshes_aged_chunks_before_publication() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        let store = make_cache(&fake, Arc::clone(&clock), json!({"chunking": "fastcdc", "tuning": {"consider_expired_after": "1s", "multipart_max_concurrent_uploads": 1}})).await?.s3_content_store();
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(2));
+        let store = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({"chunking": "fastcdc", "tuning": {"min_remaining_lifetime": "1s", "multipart_max_concurrent_uploads": 1}}),
+        )
+        .await?
+        .s3_content_store();
         let bytes = chunk_payload();
         let digest = Digest::from_bytes(&bytes);
         let started = Arc::new(tokio::sync::Notify::new());
@@ -3986,10 +4191,11 @@ mod tests {
     async fn slow_upload_refreshes_chunks_before_publishing_manifest() -> TestResult {
         let clock = test_clock();
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
         let store = make_cache(
             &fake,
             Arc::clone(&clock),
-            json!({"chunking": "fastcdc", "tuning": {"consider_expired_after": "60s"}}),
+            json!({"chunking": "fastcdc", "tuning": {"min_remaining_lifetime": "10s"}}),
         )
         .await?
         .s3_content_store();
@@ -3998,7 +4204,7 @@ mod tests {
         store
             .write(original, BlobStream::from_bytes(bytes.clone()))
             .await?;
-        clock.advance(Duration::from_secs(20));
+        clock.advance(Duration::from_secs(40));
         let mut altered = bytes.to_vec();
         altered.extend_from_slice(&[123; 4096]);
         let altered = Bytes::from(altered);
@@ -4015,20 +4221,21 @@ mod tests {
             Box::pin(async { started.notified().await }),
         )
         .await?;
-        clock.advance(Duration::from_secs(11));
+        clock.advance(Duration::from_secs(21));
         fake.state.lock().put_gate = None;
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), task).await???;
         let chunks = manifest_chunks(&fake, &store, digest)?;
         for chunk in chunks {
-            let modified = fake
+            let expiration = fake
                 .state
                 .lock()
                 .objects
                 .get(&store.chunk_key(chunk))
                 .ok_or("missing chunk")?
-                .last_modified;
-            assert!(modified + Duration::from_secs(30) > clock.wall());
+                .expiration
+                .ok_or("missing chunk expiration")?;
+            assert!(expiration > clock.wall() + Duration::from_secs(60));
         }
         Ok(())
     }
@@ -4406,6 +4613,7 @@ mod tests {
             format: None,
             data: payload.to_vec(),
             last_modified: clock.wall(),
+            expiration: None,
             encoding: None,
         }));
         let blob = content.read(digest, range).await?.ok_or("missing")?;
@@ -5022,17 +5230,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delayed_put_uses_conservative_upload_start_expiry() -> TestResult {
+    async fn delayed_put_uses_s3_expiration_from_put_response() -> TestResult {
         tokio::time::timeout(Duration::from_secs(10), Box::pin(async {
             let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
                 1_794_960_000_999,
             )));
             let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+            fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
             let cache = make_cache(
                 &fake,
                 Arc::clone(&clock),
                 json!({"tuning": {
-                    "consider_expired_after": "60s", "existence_ttl": "1h"
+                    "min_remaining_lifetime": "60s", "existence_ttl": "1h"
                 }}),
             )
             .await?;
@@ -5048,9 +5257,13 @@ mod tests {
                 result = &mut write => return Err(format!("PUT was not held: {result:?}").into()),
                 () = started.notified() => {}
             }
+            // S3 stored the object at 1_794_960_000_999 with expiration 1_794_960_120_000 (120s
+            // truncated to whole seconds). Advance 30s before the response arrives.
             clock.advance(Duration::from_secs(30));
             release.notify_one();
             write.await?;
+            // Usable deadline is 1_794_960_120_000 - 60s = 1_794_960_060_000;
+            // current wall is 1_794_960_030_999 (29.001s left).
             clock.advance(Duration::from_secs(29));
             assert_eq!(
                 content
@@ -5068,7 +5281,7 @@ mod tests {
             assert_eq!(
                 missing,
                 [digest],
-                "S3's second-granularity expiry bounds both tiers"
+                "S3 x-amz-expiration minus min_remaining_lifetime bounds both tiers"
             );
             assert!(content.read(digest, ByteRange::FULL).await?.is_none());
             Ok(())
@@ -5456,7 +5669,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn small_read_uses_object_age_for_its_deadline() -> TestResult {
+    async fn small_read_uses_s3_expiration_for_its_deadline() -> TestResult {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
             1_794_960_000_000,
         )));
@@ -5465,7 +5678,7 @@ mod tests {
             &fake,
             Arc::clone(&clock),
             json!({"tuning": {
-                "consider_expired_after": "60s", "existence_ttl": "1h"
+                "min_remaining_lifetime": "60s", "existence_ttl": "1h"
             }}),
         )
         .await?;
@@ -5478,6 +5691,7 @@ mod tests {
                 format: None,
                 data: bytes.to_vec(),
                 last_modified: clock.wall() - Duration::from_secs(50),
+                expiration: Some(clock.wall() + Duration::from_secs(70)),
                 encoding: None,
             },
         );
@@ -5570,6 +5784,7 @@ mod tests {
                         format: None,
                         data: bytes.to_vec(),
                         last_modified: clock.wall(),
+                        expiration: None,
                         encoding: None,
                     },
                 );
@@ -5589,17 +5804,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consider_expired_after_applies_to_cas_and_ac() -> TestResult {
+    async fn min_remaining_lifetime_applies_to_cas_and_ac() -> TestResult {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
             1_794_960_000_000,
         )));
         let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
         let cache = make_cache(
             &fake,
             Arc::clone(&clock),
             json!({
                 "tuning": {
-                    "consider_expired_after": "60s",
+                    "min_remaining_lifetime": "60s",
                     "existence_ttl": "1h"
                 }
             }),
@@ -5619,7 +5835,7 @@ mod tests {
             .put(action_digest, Bytes::from_static(b"cached-action-result"))
             .await?;
 
-        // Before 60s: fresh in both existence cache and S3.
+        // Before 60s remaining: fresh in both existence cache and S3.
         clock.advance(Duration::from_secs(59));
         let mut missing = Vec::new();
         content.find_missing(&[blob_digest], &mut missing).await?;
@@ -5628,13 +5844,167 @@ mod tests {
         assert!(content.read(blob_digest, ByteRange::FULL).await?.is_some());
         assert!(actions.get(action_digest).await?.is_some());
 
-        // At 60s: expired for find_missing, read, and ActionStore::get.
+        // At 60s remaining (== min_remaining_lifetime): missing for find_missing, read, and AC get.
         clock.advance(Duration::from_secs(1));
         content.find_missing(&[blob_digest], &mut missing).await?;
         assert_eq!(missing, vec![blob_digest]);
         assert_eq!(fake.state.lock().head_requests, 1);
         assert!(content.read(blob_digest, ByteRange::FULL).await?.is_none());
         assert!(actions.get(action_digest).await?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_expiration_handles_s3_formats_and_malformed_headers() {
+        let expected = DateTime::from_str(
+            "Sun, 06 Dec 2026 00:00:00 GMT",
+            aws_smithy_types::date_time::Format::HttpDate,
+        )
+        .expect("valid test date");
+        let expected = Timestamp::from_unix_millis(
+            u64::try_from(expected.to_millis().expect("valid millis")).expect("post-epoch"),
+        );
+        assert_eq!(
+            parse_expiration(Some(
+                r#"expiry-date="Sun, 06 Dec 2026 00:00:00 GMT", rule-id="expire-cache-objects""#
+            )),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_expiration(Some(
+                r#"rule-id="expire-cache-objects", expiry-date="Sun, 06 Dec 2026 00:00:00 GMT""#
+            )),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_expiration(Some(
+                r#"rule-id="expiry-date=\"ignored\"", expiry-date="Sun, 06 Dec 2026 00:00:00 GMT""#
+            )),
+            Some(expected)
+        );
+        assert_eq!(parse_expiration(None), None);
+        assert_eq!(parse_expiration(Some(r#"rule-id="only-rule""#)), None);
+        assert_eq!(
+            parse_expiration(Some(r#"expiry-date="not-a-date", rule-id="r""#)),
+            None
+        );
+        assert_eq!(
+            parse_expiration(Some(r#"expiry-date="Sun, 06 Dec 2026 00:00:00 GMT"#)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn write_fails_closed_when_s3_expiration_within_min_remaining_lifetime() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(60));
+        let cache = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({
+                "tuning": {
+                    "min_remaining_lifetime": "60s",
+                    "existence_ttl": "1h"
+                }
+            }),
+        )
+        .await?;
+        let content = cache.controller_content_store()?;
+        let actions = cache.s3_action_store(&EnvironmentName::default());
+
+        let small = Bytes::from_static(b"too-short-lifecycle");
+        let small_digest = Digest::from_bytes(&small);
+        assert!(matches!(
+            content
+                .write(small_digest, BlobStream::from_bytes(small))
+                .await,
+            Err(PortError::Config(_))
+        ));
+        assert!(
+            !content
+                .backend
+                .existence
+                .contains_fresh(&small_digest, clock.wall())
+        );
+
+        let large = Bytes::from(vec![0xAB; 5 * 1024 * 1024 + 1]);
+        let large_digest = Digest::from_bytes(&large);
+        assert!(matches!(
+            content
+                .write(large_digest, BlobStream::from_bytes(large))
+                .await,
+            Err(PortError::Config(_))
+        ));
+
+        let action_digest = Digest::from_bytes(b"short-action");
+        assert!(matches!(
+            actions
+                .put(action_digest, Bytes::from_static(b"result"))
+                .await,
+            Err(PortError::Config(_))
+        ));
+
+        let chunked_cache = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({
+                "chunking": "fastcdc",
+                "tuning": {
+                    "min_remaining_lifetime": "60s",
+                    "existence_ttl": "1h"
+                }
+            }),
+        )
+        .await?;
+        let chunked = chunked_cache.s3_content_store();
+        let chunked_bytes = chunk_payload();
+        let chunked_digest = Digest::from_bytes(&chunked_bytes);
+        assert!(matches!(
+            chunked
+                .write(chunked_digest, BlobStream::from_bytes(chunked_bytes))
+                .await,
+            Err(PortError::Config(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_uses_s3_expiration_from_complete_response() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        let cache = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({
+                "tuning": {
+                    "min_remaining_lifetime": "60s",
+                    "existence_ttl": "1h"
+                }
+            }),
+        )
+        .await?;
+        let content = cache.s3_content_store();
+        let bytes = Bytes::from(vec![0x5A; 5 * 1024 * 1024 + 1]);
+        let digest = Digest::from_bytes(&bytes);
+        content.write(digest, BlobStream::from_bytes(bytes)).await?;
+        assert_eq!(fake.state.lock().complete_multipart_requests, 1);
+
+        clock.advance(Duration::from_secs(59));
+        let mut missing = Vec::new();
+        content.find_missing(&[digest], &mut missing).await?;
+        assert!(missing.is_empty());
+        assert_eq!(fake.state.lock().head_requests, 0);
+
+        clock.advance(Duration::from_secs(1));
+        content.find_missing(&[digest], &mut missing).await?;
+        assert_eq!(missing, vec![digest]);
+        assert_eq!(fake.state.lock().head_requests, 1);
         Ok(())
     }
 
