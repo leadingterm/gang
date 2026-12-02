@@ -404,11 +404,6 @@ pub enum ControlMsg {
         /// Reply channel signalling completion.
         reply: oneshot::Sender<()>,
     },
-    /// Scan connected workers for stale builds and permanently cordon their instances.
-    StaleBuildDrains {
-        /// Reply channel returning newly affected worker keys.
-        reply: oneshot::Sender<Vec<WorkerKey>>,
-    },
     /// Freeze dispatch/registration, drain connected workers, initiate public GOAWAY, and fill
     /// `into`.
     HandOff {
@@ -862,11 +857,6 @@ impl<C: Clock> ControllerActor<C> {
             } => {
                 self.scheduler.retain_drains(tick, grace, &census);
                 let _ = reply.send(());
-            }
-            ControlMsg::StaleBuildDrains { reply } => {
-                let affected = self.scheduler.stale_build_drains(&mut self.effects);
-                self.drain_effects(now);
-                let _ = reply.send(affected);
             }
             ControlMsg::HandOff {
                 public_complete,
@@ -1669,6 +1659,7 @@ mod tests {
         let watch = execute(&mut actor, name.as_str());
         // Register first so the flood uses valid worker heartbeats.
         let registration = WorkerRegistration {
+            protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new("i-fair").expect("instance")),
             fleet: FleetName::try_new("small").expect("fleet"),
             gang_version: actor.scheduler.policy().expected_gang_version.clone(),

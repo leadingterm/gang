@@ -641,6 +641,7 @@ mod tests {
                     fleet: drain.workers[0].fleet.clone(),
                     environment: Some(fleets[0].policy.action_environment.clone()),
                     current_build: true,
+                    protocol: gang_spi::WorkerProtocol::NativeV1,
                     running_actions: 0,
                     max_inflight_actions: None,
                     capacity: Some(gang_types::ActionResources {

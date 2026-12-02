@@ -592,20 +592,6 @@ impl ControllerHandle {
         self.retain_drains(now, grace, census).await
     }
 
-    /// Scans connected workers for stale builds and permanently cordons their physical instances.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Unavailable`] if the actor has stopped or enqueueing times out.
-    pub async fn stale_build_drains(&self) -> Result<Vec<WorkerKey>, PortError> {
-        let permit = self.reserve_control().await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        permit.send(ControlMsg::StaleBuildDrains { reply: reply_tx });
-        reply_rx
-            .await
-            .map_err(|_| PortError::unavailable(ControllerClosed))
-    }
-
     /// Begins or refreshes cooperative leadership handoff, filling `into`.
     ///
     /// # Errors
@@ -898,6 +884,7 @@ mod tests {
 
     fn worker_reg(instance: &str, seed: u8) -> WorkerRegistration {
         WorkerRegistration {
+            protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
             fleet: FleetName::try_new("small").expect("fleet"),
             gang_version: "0.3.9".to_owned(),

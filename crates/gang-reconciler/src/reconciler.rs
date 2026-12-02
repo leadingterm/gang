@@ -43,13 +43,16 @@ struct Hosted {
     idle_since: Option<Tick>,
     draining_since: Option<Tick>,
     serving: bool,
+    rollout_ready: bool,
     busy: bool,
     running: u32,
 }
 
 impl Hosted {
     fn add(&mut self, index: usize, seen: Seen, workers: &[WorkerState]) {
-        self.running = self.running.saturating_add(workers[index].running_actions);
+        let worker = &workers[index];
+        self.running = self.running.saturating_add(worker.running_actions);
+        self.rollout_ready |= rollout_ready(worker);
         self.worker = Some(
             self.worker
                 .map_or(index, |previous| newest(index, previous, workers)),
@@ -74,6 +77,10 @@ impl Hosted {
             }
         }
     }
+}
+
+fn rollout_ready(worker: &WorkerState) -> bool {
+    worker.protocol.is_compatible() && !worker.draining && !worker.paused
 }
 
 fn newest(a: usize, b: usize, workers: &[WorkerState]) -> usize {
@@ -108,6 +115,7 @@ struct Serving {
     instance: usize,
     running: u32,
     release_first: bool,
+    rollout_ready: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -575,6 +583,8 @@ impl Reconciler {
             instance: position,
             running: hosted.running,
             release_first: instance.release_first,
+            rollout_ready: hosted.rollout_ready
+                && instance.lifecycle == InstanceLifecycle::InService,
         });
         if !hosted.busy
             && hosted.running == 0
@@ -613,7 +623,11 @@ impl Reconciler {
                 let worker = pass
                     .hosted
                     .workers_on(&view.policy.name, &instance.id)
-                    .find(|&index| !pass.hosted.snapshot().workers[index].current_build)
+                    .find(|&index| {
+                        !pass.hosted.snapshot().workers[index]
+                            .protocol
+                            .is_compatible()
+                    })
                     .unwrap_or(worker);
                 plan.steps.push(PlanStep {
                     fleet: view.index,
@@ -763,125 +777,122 @@ impl Reconciler {
     }
 
     fn roll_generation(&mut self, pass: &Pass<'_>, view: &FleetView<'_>, plan: &mut Plan) -> bool {
+        let budget = u32::from(self.scaling.max_cordons);
+        if budget == 0 {
+            return false;
+        }
         let index = view.index;
         let census = self.census[index].census;
+        let range = self.census[index].serving.clone();
         let mut active_current = 0u32;
         let mut active_stale = 0u32;
-        let mut victim = None;
-        for serving in &self.serving[self.census[index].serving.clone()] {
-            let instance = &view.supply.instances[serving.instance];
-            if instance.lifecycle != InstanceLifecycle::InService {
-                continue;
-            }
-            let healthy = pass
-                .hosted
-                .workers_on(&view.policy.name, &instance.id)
-                .any(|worker| {
-                    let worker = &pass.hosted.snapshot().workers[worker];
-                    worker.current_build && !worker.draining && !worker.paused
-                });
-            if !healthy {
-                continue;
-            }
-            match instance.generation {
+        for serving in self.serving[range.clone()]
+            .iter()
+            .filter(|worker| worker.rollout_ready)
+        {
+            match view.supply.instances[serving.instance].generation {
                 InstanceGeneration::Current => active_current = active_current.saturating_add(1),
-                InstanceGeneration::Stale => {
-                    active_stale = active_stale.saturating_add(1);
-                    let replace = victim.is_none_or(|old_serving: &Serving| {
-                        let old = &view.supply.instances[old_serving.instance];
-                        (
-                            serving.running,
-                            std::cmp::Reverse(instance.launched_at),
-                            &instance.id,
-                        ) < (
-                            old_serving.running,
-                            std::cmp::Reverse(old.launched_at),
-                            &old.id,
-                        )
-                    });
-                    if replace {
-                        victim = Some(serving);
-                    }
-                }
+                InstanceGeneration::Stale => active_stale = active_stale.saturating_add(1),
                 InstanceGeneration::Unknown => {}
             }
         }
-        let pending_current = Self::pending_current(pass, view);
-        let pending_stale = Self::pending_stale(pass, view);
-        let awaiting_replacement = pending_current
-            || pending_stale
+        let awaiting_replacement = Self::pending_rollout(pass, view)
             || (view.supply.desired > census.live && view.supply.launch_failure.is_none());
-        let Some(victim) = victim else {
+        if active_stale == 0 {
             return census.replacing > 0 && awaiting_replacement;
-        };
-        let target = view.needed.max(view.ceiling).max(self.planner.work(index));
-        let active = active_current.saturating_add(active_stale);
-        if census.replacing == 0 && active > target {
-            plan.steps.push(PlanStep {
-                fleet: index,
-                action: Action::ReplaceInstance(view.supply.instances[victim.instance].id.clone()),
-            });
+        }
+        let available = budget.saturating_sub(census.busy_cordons);
+        if available == 0 {
             return true;
         }
-        let unknown = view.supply.instances.iter().any(|instance| {
+        let max = view.policy.instances.max().get();
+        let target = view.needed.max(view.ceiling).max(self.planner.work(index));
+        let active = active_current.saturating_add(active_stale);
+        let surplus = if active_current == 0 {
+            active.saturating_sub(max.max(target))
+        } else {
+            active.saturating_sub(target)
+        };
+        let replacements = available.min(surplus).min(active_stale);
+        if replacements > 0 {
+            Self::rollout_drains(
+                view,
+                &mut self.serving[range],
+                replacements.saturating_into(),
+                plan,
+            );
+            return true;
+        }
+        if awaiting_replacement {
+            return true;
+        }
+        let uncertain = view.supply.instances.iter().any(|instance| {
             instance.lifecycle != InstanceLifecycle::Terminating
                 && instance.generation == InstanceGeneration::Unknown
         });
-        if census.replacing > 0 {
-            return awaiting_replacement;
+        if uncertain || census.transient > 0 || view.supply.launch_failure.is_some() {
+            return false;
         }
-        if !pending_current
-            && !pending_stale
-            && !unknown
-            && view.supply.desired <= census.live
-            && census.transient == 0
-        {
-            let to = census
-                .live
-                .saturating_add(1)
-                .min(view.policy.instances.max().get().saturating_add(1));
-            if to > view.supply.desired {
-                plan.steps.push(PlanStep {
-                    fleet: index,
-                    action: Action::ScaleOut {
-                        from: view.supply.desired,
-                        to,
-                        need: view.need,
-                        summary: self.planner.scale_decision(index),
-                    },
-                });
-                return true;
-            }
+        let to = census
+            .live
+            .saturating_add(available.min(active_stale))
+            .min(max.saturating_add(budget));
+        if to <= view.supply.desired {
+            return false;
         }
-        awaiting_replacement
+        plan.steps.push(PlanStep {
+            fleet: index,
+            action: Action::ScaleOut {
+                from: view.supply.desired,
+                to,
+                need: view.need,
+                summary: self.planner.scale_decision(index),
+            },
+        });
+        true
     }
 
-    fn pending_current(pass: &Pass<'_>, view: &FleetView<'_>) -> bool {
+    fn rollout_drains(
+        view: &FleetView<'_>,
+        serving: &mut [Serving],
+        count: usize,
+        plan: &mut Plan,
+    ) {
+        let victim = |worker: &Serving| {
+            let instance = &view.supply.instances[worker.instance];
+            worker.rollout_ready && instance.generation == InstanceGeneration::Stale
+        };
+        serving.sort_unstable_by_key(|worker| {
+            let instance = &view.supply.instances[worker.instance];
+            (
+                !victim(worker),
+                worker.running,
+                std::cmp::Reverse(instance.launched_at),
+                &instance.id,
+            )
+        });
+        for worker in serving.iter().take(count) {
+            plan.steps.push(PlanStep {
+                fleet: view.index,
+                action: Action::ReplaceInstance(view.supply.instances[worker.instance].id.clone()),
+            });
+        }
+    }
+
+    fn pending_rollout(pass: &Pass<'_>, view: &FleetView<'_>) -> bool {
         view.supply.instances.iter().any(|instance| {
-            instance.generation == InstanceGeneration::Current
+            instance.generation != InstanceGeneration::Unknown
                 && instance.lifecycle != InstanceLifecycle::Terminating
+                && !pass.hosted.is_cordoned(view.index, instance.id.as_str())
                 && (instance.lifecycle == InstanceLifecycle::Pending
                     || !pass
                         .hosted
                         .workers_on(&view.policy.name, &instance.id)
                         .any(|worker| {
                             let worker = &pass.hosted.snapshot().workers[worker];
-                            worker.current_build && !worker.draining && !worker.paused
-                        }))
-        })
-    }
-
-    fn pending_stale(pass: &Pass<'_>, view: &FleetView<'_>) -> bool {
-        view.supply.instances.iter().any(|instance| {
-            instance.generation == InstanceGeneration::Stale
-                && instance.lifecycle != InstanceLifecycle::Terminating
-                && (instance.lifecycle == InstanceLifecycle::Pending
-                    || !pass
-                        .hosted
-                        .workers_on(&view.policy.name, &instance.id)
-                        .any(|worker| {
-                            let worker = &pass.hosted.snapshot().workers[worker];
-                            worker.draining || (worker.current_build && !worker.paused)
+                            rollout_ready(worker)
+                                || (instance.generation == InstanceGeneration::Stale
+                                    && worker.draining)
                         }))
         })
     }
@@ -919,7 +930,12 @@ impl Reconciler {
             retaining.saturating_add(census.handover_retained),
             max,
         )
-        .saturating_add(census.replacing.saturating_sub(terminated_replacing));
+        .saturating_add(
+            census
+                .replacing
+                .saturating_sub(terminated_replacing)
+                .min(u32::from(self.scaling.max_cordons).max(1)),
+        );
         if census.handover_retained > 0 {
             to.min(from.saturating_add(max.saturating_sub(census.live)))
         } else {
@@ -1208,6 +1224,7 @@ mod tests {
                 paused: false,
                 draining,
                 current_build: true,
+                protocol: gang_spi::WorkerProtocol::NativeV1,
                 last_seen: Timestamp::default(),
             }],
             ..gang_spi::SchedulerSnapshot::default()
@@ -1562,6 +1579,7 @@ mod tests {
                 paused: false,
                 draining: false,
                 current_build: true,
+                protocol: gang_spi::WorkerProtocol::NativeV1,
                 last_seen: Timestamp::default(),
             },
             WorkerState {
@@ -1576,6 +1594,7 @@ mod tests {
                 paused: false,
                 draining: true,
                 current_build: true,
+                protocol: gang_spi::WorkerProtocol::NativeV1,
                 last_seen: Timestamp::default(),
             },
         ];

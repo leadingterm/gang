@@ -114,6 +114,7 @@ pub fn worker_state(
         cache: None,
         draining,
         current_build: true,
+        protocol: gang_spi::WorkerProtocol::NativeV1,
         paused: false,
         last_seen: ts(0),
     })

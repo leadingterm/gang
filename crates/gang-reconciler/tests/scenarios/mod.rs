@@ -17,6 +17,130 @@ use crate::support::{ARM, Harness, X86, policy, policy_named};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
 
 #[test]
+fn rollout_budget_refills_without_losing_serving_capacity() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(4, NonZeroU32::new(4).unwrap())?;
+    let mut scaling = settings(50)?;
+    scaling.max_cordons = 2;
+    let mut h = Harness::with_scaling(vec![policy], scaling);
+    h.settle_term()?;
+    for name in ["old-first", "old-second", "old-third", "old-fourth"] {
+        serve(&mut h, name, secs(60))?;
+        h.set_running(name, 1)?;
+    }
+    for instance in &mut h.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    for worker in &mut h.snapshot.workers {
+        worker.current_build = false;
+    }
+    h.queue(X86, 2)?;
+
+    let first = h.run();
+    assert!(
+        first
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { to: 6, .. })),
+        "expected two surge requests: {first:?}"
+    );
+    assert!(h.snapshot.cordons.is_empty());
+    for name in ["new-first", "new-second"] {
+        h.launch(X86, name, InstanceLifecycle::Pending, secs(0))?;
+        h.supply_mut(X86)?.instances.last_mut().unwrap().generation = InstanceGeneration::Current;
+    }
+    h.run();
+    assert!(
+        h.snapshot.cordons.is_empty(),
+        "pending capacity cannot justify a cordon"
+    );
+
+    for (name, drains) in [("new-first", 1), ("new-second", 2)] {
+        h.set_lifecycle(X86, name, InstanceLifecycle::InService, secs(0))?;
+        h.connect(X86, name)?;
+        h.run();
+        assert_eq!(h.snapshot.cordons.len(), drains);
+        assert!(h.snapshot.cordons.iter().all(|cordon| cordon.replacing));
+        assert_eq!(
+            h.snapshot
+                .workers
+                .iter()
+                .filter(|worker| !worker.draining)
+                .count(),
+            4
+        );
+    }
+    assert!(
+        h.run().is_empty(),
+        "the full budget must block further rollout changes"
+    );
+
+    let finished = h.snapshot.cordons[0].instance.to_string();
+    h.set_running(&finished, 0)?;
+    assert_termination_mode(&h.run(), &finished, TerminationMode::Replace);
+    let refill = h.run();
+    assert!(
+        refill
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { to: 6, .. })),
+        "one freed slot should request the next surge: {refill:?}"
+    );
+    h.launch(X86, "new-third", InstanceLifecycle::InService, secs(0))?;
+    h.supply_mut(X86)?.instances.last_mut().unwrap().generation = InstanceGeneration::Current;
+    h.connect(X86, "new-third")?;
+    h.run();
+    assert_eq!(
+        h.snapshot
+            .workers
+            .iter()
+            .filter(|worker| worker.draining)
+            .count(),
+        2
+    );
+    assert_eq!(
+        h.snapshot
+            .workers
+            .iter()
+            .filter(|worker| !worker.draining)
+            .count(),
+        4
+    );
+    Ok(())
+}
+
+#[test]
+fn compatible_package_mismatch_alone_does_not_start_rollout() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "old-build", secs(60))?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Current;
+    h.snapshot.workers[0].current_build = false;
+    h.set_running("old-build", 1)?;
+
+    assert!(h.run().is_empty());
+    assert!(!h.snapshot.workers[0].draining);
+    Ok(())
+}
+
+#[test]
+fn zero_cordon_budget_pauses_planned_rollout() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let mut scaling = settings(50)?;
+    scaling.max_cordons = 0;
+    let mut h = Harness::with_scaling(vec![policy], scaling);
+    h.settle_term()?;
+    serve(&mut h, "old-build", secs(60))?;
+    h.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Stale;
+    h.set_running("old-build", 1)?;
+
+    assert!(h.run().is_empty());
+    assert!(!h.snapshot.workers[0].draining);
+    Ok(())
+}
+
+#[test]
 fn last_stale_replacement_drain_preserves_healthy_worker_while_current_boots() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(2).unwrap())?;
@@ -494,7 +618,7 @@ fn stale_busy_instance_is_replaced_at_max_without_duplicate_purchase() -> TestRe
         .iter_mut()
         .find(|w| w.id.instance_name() == Some("local-old"))
         .unwrap()
-        .current_build = false;
+        .protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
 
     let first = changes(&h.run());
     assert!(first.contains(&Change::Reinforce(X86, "local-old".into())));
@@ -553,7 +677,7 @@ fn busy_stale_work_creates_replacement_demand_without_a_minimum() -> TestResult 
     h.settle_term()?;
     serve(&mut h, "local-old", secs(60))?;
     h.set_running("local-old", 1)?;
-    h.snapshot.workers[0].current_build = false;
+    h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
 
     let first = changes(&h.run());
     assert!(first.contains(&Change::Reinforce(X86, "local-old".into())));
@@ -600,7 +724,7 @@ fn replacement_intent_survives_current_reconnect_and_model_restart() -> TestResu
     h.settle_term()?;
     serve(&mut h, "local-old", secs(60))?;
     h.set_running("local-old", 1)?;
-    h.snapshot.workers[0].current_build = false;
+    h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
     h.run();
     h.disconnect("local-old")?;
     h.connect(X86, "local-old")?;
@@ -633,7 +757,7 @@ fn disconnected_replacement_terminates_after_connection_grace_without_rebuying()
     h.settle_term()?;
     serve(&mut h, "local-old", grace + secs(1))?;
     h.set_running("local-old", 1)?;
-    h.snapshot.workers[0].current_build = false;
+    h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
     h.run();
     h.disconnect("local-old")?;
     h.launch(X86, "local-new", InstanceLifecycle::InService, secs(0))?;
@@ -672,7 +796,7 @@ fn one_stale_connection_replaces_the_entire_physical_instance() -> TestResult {
         h.set_running("local-old", stale_running)?;
         let mut current = renewed(&h.snapshot.workers[0], 1)?;
         current.running_actions = current_running;
-        h.snapshot.workers[0].current_build = false;
+        h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
         h.snapshot.workers.push(current);
         let plan = h.run();
         let steps = changes(&plan);
@@ -707,7 +831,7 @@ fn idle_stale_draining_instance_is_destroyed() -> TestResult {
     let mut h = Harness::with_policy(policy);
     h.settle_term()?;
     serve(&mut h, "local-old", secs(60))?;
-    h.snapshot.workers[0].current_build = false;
+    h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
     h.snapshot.workers[0].draining = true;
 
     let retirement = h.run();
@@ -723,7 +847,7 @@ fn already_draining_stale_instance_gets_replacement_intent() -> TestResult {
     h.settle_term()?;
     serve(&mut h, "local-old", secs(60))?;
     h.set_running("local-old", 1)?;
-    h.snapshot.workers[0].current_build = false;
+    h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
     h.snapshot.workers[0].draining = true;
 
     let plan = h.run();

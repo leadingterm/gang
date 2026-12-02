@@ -651,6 +651,7 @@ fn parse_register_frame(reg: proto::Register) -> Result<WorkerRegistration, Stat
         .map_err(|err| Status::internal(format!("failed to read OS entropy: {err}")))?;
 
     Ok(WorkerRegistration {
+        protocol: gang_spi::WorkerProtocol::NativeV1,
         instance: Arc::new(instance),
         fleet,
         gang_version: reg.gang_version,
@@ -1053,7 +1054,7 @@ mod tests {
         );
         let (addr, server_task) =
             spawn_worker_server(WorkerGrpcService::with_defaults(controller.clone())).await?;
-        let mut worker = LiveSessionClient::spawn(addr, "inst-missing");
+        let mut worker = LiveSessionClient::spawn(addr, session_config("inst-missing"));
         let SessionEvent::Registered { outbound, .. } = recv_event(&mut worker.events).await?
         else {
             return Err("expected registration".into());
@@ -1549,11 +1550,10 @@ mod tests {
     }
 
     impl LiveSessionClient {
-        fn spawn(addr: SocketAddr, instance: &str) -> Self {
+        fn spawn(addr: SocketAddr, cfg: SessionConfig) -> Self {
             let (events_tx, events) = mpsc::channel(32);
             let stop = Arc::new(Notify::new());
             let stop_wait = Arc::clone(&stop);
-            let cfg = session_config(instance);
             let task = tokio::spawn(async move {
                 let mut connector = endpoint_connector(addr);
                 run_session(
@@ -1650,8 +1650,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_to_end_worker_session_executes_assign_accept_executed_completed_and_publishes_result()
-    -> TestResult {
+    async fn older_native_worker_completes_execution_over_grpc() -> TestResult {
         let (obs_sink, mut obs_rx) = ObservationSink::channel(
             NonZeroUsize::new(16).expect("16"),
             NonZeroUsize::new(16).expect("16"),
@@ -1661,7 +1660,10 @@ mod tests {
             ..ControllerRuntime::new()
         };
         let (controller, actor_task) = spawn_controller(
-            make_scheduler(test_policy()),
+            make_scheduler(SchedulerPolicy {
+                expected_gang_version: "0.4.7".to_owned(),
+                ..test_policy()
+            }),
             SystemClock::new(),
             ActorConfig::default(),
             LearnedSlot::empty(),
@@ -1674,7 +1676,9 @@ mod tests {
         };
         let (addr, server_task) =
             spawn_worker_server(WorkerGrpcService::new(controller.clone(), svc_config)).await?;
-        let mut worker = LiveSessionClient::spawn(addr, "inst-e2e");
+        let mut cfg = session_config("inst-e2e");
+        cfg.register.gang_version = "0.4.6".to_owned();
+        let mut worker = LiveSessionClient::spawn(addr, cfg);
 
         let SessionEvent::Registered {
             worker_id,
@@ -2095,7 +2099,7 @@ mod tests {
         assert_eq!(after_crash.queued.len(), 1);
 
         // A replacement worker immediately receives and completes the requeued operation.
-        let mut rescue = LiveSessionClient::spawn(addr, "inst-rescue");
+        let mut rescue = LiveSessionClient::spawn(addr, session_config("inst-rescue"));
         let SessionEvent::Registered { outbound, .. } = recv_event(&mut rescue.events).await?
         else {
             return Err("expected rescue Registered".into());
