@@ -423,7 +423,8 @@ impl<Key: IndexKey> ShardedLru<Key> {
         Ok(self.insert_in_shard(&mut shard, key, size, None, None).0)
     }
 
-    /// Publishes and pins the resulting residency under the same shard lock.
+    /// Publishes a missing key and pins the residency under the same shard lock.
+    /// If the key already exists, pins it without calling `publish`.
     ///
     /// # Errors
     ///
@@ -435,7 +436,9 @@ impl<Key: IndexKey> ShardedLru<Key> {
         publish: impl FnOnce() -> Result<(), E>,
     ) -> Result<(InsertOutcome, ResidencyPin<Key>), E> {
         let mut shard = self.shards[Self::shard_index(&key)].lock();
-        publish()?;
+        if !shard.index.contains_key(&key) {
+            publish()?;
+        }
         let (outcome, generation) =
             self.insert_in_shard(&mut shard, key, size, None, Some(PinKind::Lease));
         Ok((

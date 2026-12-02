@@ -17,7 +17,7 @@ use crate::files::{Files, ObjectPath, OwnedFile, PartitionLayout, Staging};
 use crate::flight::{FlightTable, Waiter};
 use crate::jobs::{BlockingJobs, WorkScope};
 use crate::lease::FileLease;
-use crate::lru::{IndexKey, ResidencyPin, ShardedLru};
+use crate::lru::{IndexKey, InsertOutcome, ResidencyPin, ShardedLru};
 use crate::object::{ObjectKey, ObjectSource, ObjectStream, ObjectVerifier};
 use crate::quota::{Quota, QuotaCharge};
 
@@ -322,6 +322,17 @@ where
         self.inner.blocking.drain().await;
     }
 
+    /// Prepares the same confined shard used by verified transfers for an adapter-side writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O errors when the shard cannot be safely prepared.
+    pub fn prepare_shard(&self, key: &Layout::Key) -> io::Result<File> {
+        self.inner
+            .files
+            .prepare_shard(&self.inner.layout.object_path(key)?)
+    }
+
     /// Returns logical bytes with a live resident pin.
     #[must_use]
     pub fn pinned_bytes(&self) -> u64 {
@@ -356,14 +367,8 @@ where
         if let Some(resident) = resident? {
             return Ok(Some(resident));
         }
-        if kind == LoadKind::Resident && !self.can_admit(&key) {
+        let Some(mut charge) = self.reserve_load(key, kind, &blocking).await? else {
             return Ok(None);
-        }
-
-        let mut charge = match self.quota.reserve(key.byte_len()) {
-            Ok(charge) => charge,
-            Err(_) if kind == LoadKind::Resident => return Ok(None),
-            Err(error) => return Err(error.into()),
         };
         let body = read(&source, &key).await?;
         let owner = Arc::clone(&self);
@@ -375,10 +380,23 @@ where
                     .files
                     .finish(&staging, owner.layout.file_policy(&key))?,
             );
-            let pin = if kind == LoadKind::Resident {
+            let publication = if kind == LoadKind::Resident {
                 owner.publish(key, || owner.files.publish(&staging, &path))?
             } else {
                 None
+            };
+            let pin = match publication {
+                Some((InsertOutcome::AlreadyPresent, pin)) => {
+                    if let Some(mut resident) = owner.open_pinned(key, &path, pin)? {
+                        drop(file);
+                        staging.unlink()?;
+                        resident.fetched = true;
+                        return Ok(Some(resident));
+                    }
+                    None
+                }
+                Some((InsertOutcome::Inserted { .. }, pin)) => Some(pin),
+                None => None,
             };
             charge.mark_allocated();
             staging.unlink()?;
@@ -401,6 +419,36 @@ where
         .await
     }
 
+    async fn reserve_load(
+        self: &Arc<Self>,
+        key: Layout::Key,
+        kind: LoadKind,
+        blocking: &Arc<BlockingJobs>,
+    ) -> Result<Option<Charge>, StoreError<Failure>> {
+        loop {
+            if kind == LoadKind::Resident && !self.can_admit(&key) {
+                return Ok(None);
+            }
+            let error = match self.quota.reserve(key.byte_len()) {
+                Ok(charge) => return Ok(Some(charge)),
+                Err(error) => error,
+            };
+            let owner = Arc::clone(self);
+            let reclaimed = blocking
+                .run(move || {
+                    let _publication = owner.publication.lock();
+                    owner.evict_until(owner.lru.size_bytes().saturating_sub(1))
+                })
+                .await??;
+            if !reclaimed {
+                return match kind {
+                    LoadKind::Resident => Ok(None),
+                    LoadKind::Transient => Err(error.into()),
+                };
+            }
+        }
+    }
+
     fn can_admit(&self, key: &Layout::Key) -> bool {
         self.resident_bytes
             .checked_sub(key.byte_len())
@@ -415,6 +463,15 @@ where
         let Some(pin) = self.lru.pin_resident(key) else {
             return Ok(None);
         };
+        self.open_pinned(key, path, pin)
+    }
+
+    fn open_pinned(
+        &self,
+        key: Layout::Key,
+        path: &ObjectPath,
+        pin: ResidencyPin<Layout::Key>,
+    ) -> Result<Option<LayoutBacking<Layout, Charge>>, StoreError<Failure>> {
         let Some(file) = self.files.open(path, self.layout.file_policy(&key))? else {
             pin.remove_missing();
             return Ok(None);
@@ -447,23 +504,37 @@ where
         &self,
         key: Layout::Key,
         commit: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<Option<ResidencyPin<Layout::Key>>> {
+    ) -> io::Result<Option<(InsertOutcome, ResidencyPin<Layout::Key>)>> {
         let _publication = self.publication.lock();
+        let reuse = || {
+            self.lru
+                .pin_resident(key)
+                .map(|pin| (InsertOutcome::AlreadyPresent, pin))
+        };
+        if let Some(existing) = reuse() {
+            return Ok(Some(existing));
+        }
         let Some(target) = self.resident_bytes.checked_sub(key.byte_len()) else {
             return Ok(None);
         };
         if self.lru.pinned_bytes() > target {
-            return Ok(None);
+            return Ok(reuse());
         }
-        self.lru.try_evict_unpinned_until(target, &mut |victim| {
+        self.evict_until(target)?;
+        if self.lru.size_bytes() > target {
+            return Ok(reuse());
+        }
+        self.lru
+            .publish_pinned(key, key.byte_len(), commit)
+            .map(Some)
+    }
+
+    fn evict_until(&self, target: u64) -> io::Result<bool> {
+        let evicted = self.lru.try_evict_unpinned_until(target, &mut |victim| {
             let victim_path = self.layout.object_path(&victim)?;
             self.files.unlink(&victim_path)
         })?;
-        if self.lru.size_bytes() > target {
-            return Ok(None);
-        }
-        let (_, pin) = self.lru.publish_pinned(key, key.byte_len(), commit)?;
-        Ok(Some(pin))
+        Ok(!evicted.is_empty())
     }
 }
 

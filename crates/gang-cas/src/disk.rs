@@ -443,7 +443,7 @@ impl DiskCas {
         }
 
         let writer = {
-            let root = self.inner.root.clone();
+            let inner = Arc::clone(&self.inner);
             let open = move |cancelled: &AtomicBool| {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(io::Error::new(
@@ -451,7 +451,8 @@ impl DiskCas {
                         "cache write cancelled",
                     ));
                 }
-                VerifiedWriter::open_cas(&root, key)
+                let shard = inner.verified.prepare_shard(&key)?;
+                VerifiedWriter::open_cas(&inner.root, key, shard)
             };
             if let Some(scope) = scope {
                 scope

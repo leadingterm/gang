@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -71,7 +72,9 @@ impl PartitionLayout for Layout {
         if shard != "shard" {
             return None;
         }
-        [FIRST, SECOND].into_iter().find(|key| key.name == file)
+        [FIRST, SECOND, CACHED, INPUT, LAZY]
+            .into_iter()
+            .find(|key| key.name == file)
     }
 
     fn file_policy(&self, _: &Key) -> FilePolicy {
@@ -155,6 +158,86 @@ const SECOND: Key = Key {
     name: "second",
     bytes: b"second",
 };
+const CACHED: Key = Key {
+    name: "cached",
+    bytes: &[b'c'; 70],
+};
+const INPUT: Key = Key {
+    name: "input",
+    bytes: &[b'i'; 40],
+};
+const LAZY: Key = Key {
+    name: "lazy",
+    bytes: &[b'l'; 90],
+};
+
+struct VolumeQuota {
+    cached: PathBuf,
+    charges: TestQuota,
+}
+
+impl Quota for VolumeQuota {
+    type Charge = Charge;
+
+    fn reserve(&self, bytes: u64) -> Result<Self::Charge, Capacity> {
+        let cached = match self.cached.metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(_) => return Err(Capacity { requested: bytes }),
+        };
+        if bytes > 100_u64.saturating_sub(cached.saturating_add(self.charges.used())) {
+            return Err(Capacity { requested: bytes });
+        }
+        self.charges.reserve(bytes)
+    }
+}
+
+#[tokio::test]
+async fn reclaims_unpinned_storage_before_refusing_resident_or_transient_load() {
+    tokio::time::timeout(DEADLINE, async {
+        for (key, resident) in [(INPUT, true), (LAZY, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let shard = root.path().join("shard");
+            std::fs::create_dir(&shard).unwrap();
+            std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let cached = shard.join(CACHED.name);
+            std::fs::write(&cached, CACHED.bytes).unwrap();
+            let charges = TestQuota::new(100);
+            let quota = VolumeQuota {
+                cached: cached.clone(),
+                charges: charges.clone(),
+            };
+            assert_eq!(
+                quota.reserve(key.byte_len()).err(),
+                Some(Capacity {
+                    requested: key.byte_len()
+                })
+            );
+            let store =
+                TestStore::open(File::open(root.path()).unwrap(), Layout, 80, quota).unwrap();
+            let source = Source(Arc::new(ScriptedSource::new([(key, good(key))])));
+            let scope = WorkScope::default();
+            let lease = if resident {
+                store
+                    .acquire_resident(key, source.clone(), &scope)
+                    .await
+                    .unwrap()
+                    .expect("reclaimable space should not bypass eager residency")
+            } else {
+                store.acquire(key, source.clone(), &scope).await.unwrap()
+            };
+            assert_eq!(lease.is_resident(), resident);
+            contents(&lease, key.bytes).unwrap();
+            assert!(!cached.exists());
+            assert_eq!(source.0.gets(&key), 1);
+            assert_eq!(charges.used(), key.byte_len());
+            drop(lease);
+            assert_eq!(charges.used(), 0);
+        }
+    })
+    .await
+    .unwrap();
+}
 
 fn response(bytes: &'static [u8], size: u64) -> Reply {
     Reply::Present {

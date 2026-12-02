@@ -144,17 +144,6 @@ pub const fn file_mode(mode: BlobMode) -> Mode {
     }
 }
 
-/// Ensures the shard directory `<root>/<hh>` exists and returns its path.
-///
-/// # Errors
-///
-/// Returns any filesystem error creating the shard directory.
-pub fn ensure_shard_dir(root: &Path, digest: &Digest) -> io::Result<PathBuf> {
-    let shard = root.join(shard_dir_name(digest));
-    fs::create_dir_all(&shard)?;
-    Ok(shard)
-}
-
 /// Applies deterministic `2000-01-01T00:00:00Z` timestamps and immutable permissions to `file`.
 ///
 /// # Errors
@@ -284,6 +273,11 @@ pub fn scan_cas_root(root: &Path) -> io::Result<ScanReport> {
 fn scan_shard_batch(shards: &[(String, PathBuf)]) -> io::Result<ScanReport> {
     let mut report = ScanReport::default();
     for (shard_name, shard_path) in shards {
+        let shard = open_dir(shard_path)?;
+        let mode = GangLayout.directory_mode();
+        if Mode::from_raw_mode(rustix::fs::fstat(&shard)?.st_mode) != mode {
+            fchmod(&shard, mode)?;
+        }
         for entry_res in fs::read_dir(shard_path)? {
             let entry = entry_res?;
             let path = entry.path();
@@ -418,9 +412,8 @@ impl VerifiedWriter {
     /// # Errors
     ///
     /// Returns any filesystem error creating the temporary staging file.
-    pub fn open_cas(root: &Path, key: CacheKey) -> io::Result<Self> {
-        let shard_path = ensure_shard_dir(root, &key.digest)?;
-        let shard_dir = open_dir(&shard_path)?;
+    pub fn open_cas(root: &Path, key: CacheKey, shard_dir: File) -> io::Result<Self> {
+        let shard_dir: rustix::fd::OwnedFd = shard_dir.into();
         let dest_name = entry_file_name(key);
 
         #[cfg(target_os = "linux")]

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use parking_lot::Mutex;
 use rustix::fs::{
     AtFlags, Dev, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, fchown, flock, fstat,
     linkat, mkdirat, openat, renameat, statat, unlinkat,
@@ -93,6 +94,7 @@ pub(crate) struct Files {
     device: Dev,
     group: Option<Gid>,
     directory_mode: Mode,
+    shard_creation: Mutex<()>,
     sequence: AtomicU64,
 }
 
@@ -117,6 +119,7 @@ impl Files {
             device,
             group,
             directory_mode,
+            shard_creation: Mutex::new(()),
             sequence: AtomicU64::new(0),
         })
     }
@@ -149,14 +152,19 @@ impl Files {
         }
     }
 
-    pub(crate) fn publish(&self, staging: &Staging<'_>, path: &ObjectPath) -> io::Result<()> {
-        let shard = ensure_directory(
+    pub(crate) fn prepare_shard(&self, path: &ObjectPath) -> io::Result<File> {
+        let _creation = self.shard_creation.lock();
+        ensure_directory(
             &self.root,
             &path.shard,
             self.directory_mode,
             self.group,
             self.device,
-        )?;
+        )
+    }
+
+    pub(crate) fn publish(&self, staging: &Staging<'_>, path: &ObjectPath) -> io::Result<()> {
+        let shard = self.prepare_shard(path)?;
         staging.link(&shard, Path::new(&*path.file))
     }
 

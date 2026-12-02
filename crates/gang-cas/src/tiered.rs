@@ -871,7 +871,7 @@ impl Quota for TestQuota {
 mod tests {
     use std::collections::HashMap;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -880,7 +880,7 @@ mod tests {
     use futures::{StreamExt as _, stream};
     use gang_spi::EngineStore;
     use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
-    use gang_testkit::{TestResult, content_store_contract};
+    use gang_testkit::{ChildTest, TestResult, content_store_contract};
     use gang_types::Digest;
     use parking_lot::Mutex;
     use tokio::sync::Notify;
@@ -1346,6 +1346,106 @@ mod tests {
             lazy.await?.read_exact_at(&mut contents, 0)?;
             assert_eq!(&contents, payload);
             assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+            Ok(())
+        })
+        .await?
+    }
+
+    const RESTRICTIVE_UMASK_CHILD: ChildTest =
+        ChildTest::new("tiered::tests::restrictive_umask_child");
+
+    #[test]
+    fn legacy_writer_and_startup_share_the_verified_shard_mode() -> TestResult {
+        RESTRICTIVE_UMASK_CHILD.assert_completed(&RESTRICTIVE_UMASK_CHILD.command()?.output()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "child test isolates the process-wide umask"]
+    async fn restrictive_umask_child() -> TestResult {
+        use rustix::fs::Mode;
+
+        rustix::process::umask(Mode::RWXG | Mode::RWXO);
+        let root = TempDir::new()?;
+        let data = Bytes::from_static(b"written through DiskCas");
+        let digest = Digest::from_bytes(&data);
+        let shard = root.path().join(crate::shard_dir_name(&digest));
+        let slow = Arc::new(MockSlowStore::default());
+        let disk = DiskCas::open(root.path(), 1024).await?;
+        disk.write_with_mode(digest, BlobStream::from_bytes(data), false)
+            .await?;
+        let tiered = Tiered::new(disk, Arc::clone(&slow)).for_attempt(TestQuota);
+        assert!(matches!(
+            tiered.fetch_to_local(digest, false).await?,
+            FetchOutcome::Cached(_)
+        ));
+        assert_eq!(fs::metadata(&shard)?.mode() & 0o777, 0o755);
+        drop(tiered);
+
+        fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+        let disk = DiskCas::open(root.path(), 1024).await?;
+        let tiered = Tiered::new(disk, Arc::clone(&slow)).for_attempt(TestQuota);
+        assert!(matches!(
+            tiered.fetch_to_local(digest, false).await?,
+            FetchOutcome::Cached(_)
+        ));
+        assert_eq!(fs::metadata(&shard)?.mode() & 0o777, 0o755);
+        assert_eq!(slow.read_calls.load(Ordering::SeqCst), 0);
+        RESTRICTIVE_UMASK_CHILD.complete();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_flight_fetch_adopts_a_concurrently_published_residency() -> TestResult {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use vfs_mount::ContentLease as _;
+
+            let root = TempDir::new()?;
+            let charges = Arc::new(AtomicUsize::new(0));
+            let disk =
+                DiskCas::open_with_quota(root.path(), 1024, CountingQuota(Arc::clone(&charges)))
+                    .await?;
+            let slow = Arc::new(MockSlowStore::default());
+            let data = b"one published inode";
+            let digest = slow.insert(data);
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            slow.set_read_gate(Arc::clone(&entered), Arc::clone(&release));
+            let tiered = Tiered::new(disk.clone(), Arc::clone(&slow)).for_attempt(TestQuota);
+
+            let mut fetch = Box::pin(tiered.acquire_lease(digest, false));
+            tokio::select! {
+                () = entered.notified() => {},
+                result = &mut fetch => panic!("fetch escaped gate: {result:?}"),
+            }
+            assert_eq!(charges.load(Ordering::SeqCst), 1);
+            disk.write_with_mode(
+                digest,
+                BlobStream::from_bytes(Bytes::from_static(data)),
+                false,
+            )
+            .await?;
+            let path = crate::blob_path(
+                disk.root(),
+                crate::CacheKey::new(digest, crate::BlobMode::Plain),
+            );
+            let published = fs::metadata(path)?.ino();
+            release.notify_one();
+
+            let lease = fetch.await?;
+            assert!(lease.is_resident());
+            assert_eq!(
+                fs::File::from(lease.fd().try_clone_to_owned()?)
+                    .metadata()?
+                    .ino(),
+                published
+            );
+            assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(charges.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                fs::read_dir(root.path().join(crate::TMP_DIR_NAME))?.count(),
+                0
+            );
             Ok(())
         })
         .await?
