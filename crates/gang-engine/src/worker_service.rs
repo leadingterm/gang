@@ -978,8 +978,8 @@ mod tests {
     use gang_reapi::leadingterm::gang::worker::v1::worker_service_client::WorkerServiceClient;
     use gang_scheduler::{AdmissionRequest, Learned, OperationUpdate, Scheduler, SchedulerPolicy};
     use gang_spi::{
-        ContentStore, ControllerDrain, Observation, ObservationSink, Origin, SchedulerSnapshot,
-        WorkerCacheStats,
+        ContentStore, ControllerDrain, Observation, ObservationSink, Observations, Origin,
+        SchedulerSnapshot, WorkerCacheStats,
     };
     use gang_testkit::TestResult;
     use gang_types::{
@@ -996,7 +996,8 @@ mod tests {
     use crate::actor::{ActorConfig, ControllerRuntime, ExecuteSpec, InlineActionPayload};
     use crate::controller::{LearnedSlot, spawn_controller};
     use crate::worker_session::{
-        ConnectError, ConnectedChannel, SessionConfig, SessionConnector, SessionEvent, run_session,
+        ConnectError, ConnectedChannel, SessionConfig, SessionConnector, SessionEvent,
+        SessionOutbound, run_session,
     };
 
     #[derive(Debug, Default)]
@@ -1649,6 +1650,65 @@ mod tests {
         Ok(state)
     }
 
+    async fn complete_attempt_and_check_result(
+        outbound: &SessionOutbound,
+        attempt: String,
+        watch: &mut crate::actor::OperationWatch,
+    ) -> TestResult {
+        outbound.accept(&attempt).await?;
+        let state = tokio::time::timeout(Duration::from_secs(5), watch.changed()).await??;
+        assert!(matches!(state.update, OperationUpdate::Executing { .. }));
+
+        outbound.executed(sample_executed(attempt.clone())).await?;
+        let expected_result = ActionResult {
+            exit_code: 0,
+            stdout_raw: RawBytes::from_static(b"hello from worker"),
+            stderr_raw: RawBytes::new(),
+            ..Default::default()
+        };
+        outbound
+            .completed(proto::Completed {
+                input_fetch: Some(proto::InputFetchStats {
+                    elapsed_millis: 10,
+                    local_blobs: 2,
+                    local_bytes: 100,
+                    remote_blobs: 1,
+                    remote_bytes: 50,
+                    remote_source: proto::InputFetchSource::Direct.into(),
+                }),
+                attempt,
+                outcome: Some(CompletedOutcome::Result(expected_result.clone())),
+            })
+            .await?;
+
+        let terminal = wait_terminal(watch).await?;
+        assert_eq!(terminal.update, OperationUpdate::Completed);
+        assert_eq!(terminal.result, Some(expected_result));
+        assert_eq!(terminal.status, None);
+        Ok(())
+    }
+
+    async fn assert_execution_observed(
+        observations: &mut Observations,
+        worker_id: WorkerId,
+    ) -> TestResult {
+        let obs = tokio::time::timeout(Duration::from_secs(5), observations.next())
+            .await?
+            .and_then(gang_spi::Delivery::into_observation)
+            .ok_or("expected Observation::Executed")?;
+        let Observation::Executed(executed_obs) = obs else {
+            return Err("expected Observation::Executed variant".into());
+        };
+        assert_eq!(executed_obs.exit_code, 0);
+        assert!(!executed_obs.error);
+        assert_eq!(executed_obs.worker, Some(worker_id));
+        assert_eq!(
+            executed_obs.times.executing.map(|p| p.duration()),
+            Some(Duration::from_millis(2_500))
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn older_native_worker_completes_execution_over_grpc() -> TestResult {
         let (obs_sink, mut obs_rx) = ObservationSink::channel(
@@ -1710,58 +1770,8 @@ mod tests {
         assert_eq!(assign.target, "//app:bin");
         assert_eq!(assign.mnemonic, "Rustc");
 
-        // Accept -> watcher observes Executing.
-        outbound.accept(&assign.attempt).await?;
-        let state = tokio::time::timeout(Duration::from_secs(5), watch.changed()).await??;
-        assert!(matches!(state.update, OperationUpdate::Executing { .. }));
-
-        // Executed -> releases compute early and caches timestamps + exit_code.
-        outbound
-            .executed(sample_executed(assign.attempt.clone()))
-            .await?;
-
-        // Completed with exact ActionResult -> watcher receives exact ActionResult!
-        let expected_result = ActionResult {
-            exit_code: 0,
-            stdout_raw: RawBytes::from_static(b"hello from worker"),
-            stderr_raw: RawBytes::new(),
-            ..Default::default()
-        };
-        outbound
-            .completed(proto::Completed {
-                input_fetch: Some(proto::InputFetchStats {
-                    elapsed_millis: 10,
-                    local_blobs: 2,
-                    local_bytes: 100,
-                    remote_blobs: 1,
-                    remote_bytes: 50,
-                    remote_source: proto::InputFetchSource::Direct.into(),
-                }),
-                attempt: assign.attempt.clone(),
-                outcome: Some(CompletedOutcome::Result(expected_result.clone())),
-            })
-            .await?;
-
-        let terminal = wait_terminal(&mut watch).await?;
-        assert_eq!(terminal.update, OperationUpdate::Completed);
-        assert_eq!(terminal.result, Some(expected_result));
-        assert_eq!(terminal.status, None);
-
-        // Build observation received the execution timestamps carried from Executed.
-        let obs = tokio::time::timeout(Duration::from_secs(5), obs_rx.next())
-            .await?
-            .and_then(gang_spi::Delivery::into_observation)
-            .ok_or("expected Observation::Executed")?;
-        let Observation::Executed(executed_obs) = obs else {
-            return Err("expected Observation::Executed variant".into());
-        };
-        assert_eq!(executed_obs.exit_code, 0);
-        assert!(!executed_obs.error);
-        assert_eq!(executed_obs.worker, Some(worker_id));
-        assert_eq!(
-            executed_obs.times.executing.map(|p| p.duration()),
-            Some(Duration::from_millis(2_500))
-        );
+        complete_attempt_and_check_result(&outbound, assign.attempt, &mut watch).await?;
+        assert_execution_observed(&mut obs_rx, worker_id).await?;
 
         // Stop worker cleanly (sends GoingAway + closes stream) -> controller removes worker.
         worker.stop_and_join().await?;
