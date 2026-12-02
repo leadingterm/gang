@@ -6153,6 +6153,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_read_cannot_undo_shortened_write_deadline() -> TestResult {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
+            1_794_960_000_000,
+        )));
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(120));
+        let cache = make_cache(
+            &fake,
+            Arc::clone(&clock),
+            json!({
+                "tuning": {
+                    "min_remaining_lifetime": "60s",
+                    "existence_ttl": "1h"
+                }
+            }),
+        )
+        .await?;
+        let controller = cache.controller_content_store()?;
+        let bytes = Bytes::from_static(b"shortened-while-reading");
+        let digest = Digest::from_bytes(&bytes);
+        controller
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+        // Evict caches so the next controller read goes to S3 and observes the 120s object.
+        controller.invalidate_existence(&[digest]);
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        fake.state.lock().get_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let reader = controller.clone();
+        let read_task = tokio::spawn(async move { reader.read(digest, ByteRange::FULL).await });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Box::pin(async { started.notified().await }),
+        )
+        .await?;
+
+        // Shorten lifecycle to 70s (10s usable) and overwrite while the older 120s GET is in flight.
+        fake.state.lock().lifecycle_ttl = Some(Duration::from_secs(70));
+        controller
+            .write(digest, BlobStream::from_bytes(bytes.clone()))
+            .await?;
+
+        fake.state.lock().get_gate = None;
+        release.notify_one();
+        let stream = tokio::time::timeout(Duration::from_secs(5), read_task)
+            .await???
+            .ok_or("overlapping read missing")?;
+        assert_eq!(stream.collect().await?, bytes);
+
+        // Both caches must retain the shortened 10s deadline, never the stale 60s GET deadline.
+        clock.advance(Duration::from_secs(9));
+        let gets_before = fake.state.lock().get_requests;
+        assert!(
+            controller
+                .backend
+                .existence
+                .contains_fresh(&digest, clock.wall())
+        );
+        assert_eq!(
+            controller
+                .read(digest, ByteRange::FULL)
+                .await?
+                .ok_or("missing before shortened deadline")?
+                .collect()
+                .await?,
+            bytes
+        );
+        assert_eq!(fake.state.lock().get_requests, gets_before);
+        clock.advance(Duration::from_secs(1));
+        assert!(
+            !controller
+                .backend
+                .existence
+                .contains_fresh(&digest, clock.wall())
+        );
+        assert!(
+            controller
+                .small
+                .as_ref()
+                .is_some_and(|small| small.get(&digest, clock.wall()).is_none())
+        );
+        let mut missing = Vec::new();
+        controller.find_missing(&[digest], &mut missing).await?;
+        assert_eq!(missing, vec![digest]);
+        assert!(controller.read(digest, ByteRange::FULL).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn worker_negative_read_invalidates_controller_bytes() -> TestResult {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
             1_794_960_000_000,

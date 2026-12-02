@@ -95,7 +95,7 @@ impl S3ExistenceCache {
         now: Timestamp,
         generation: u64,
     ) {
-        self.record(digest, s3_expiry, now, generation, None);
+        self.record(digest, s3_expiry, now, generation, None, false);
     }
 
     fn record(
@@ -105,10 +105,21 @@ impl S3ExistenceCache {
         now: Timestamp,
         generation: u64,
         bytes: Option<&[u8]>,
+        is_write: bool,
     ) {
         let expires_at = self.compute_expiry(s3_expiry, now);
+        let ttl_deadline = now + self.existence_ttl;
         let mut state = self.state.lock();
         if state.generation == generation && generation != u64::MAX {
+            let shortened = state
+                .entries
+                .peek(&digest)
+                .is_some_and(|&previous| expires_at < previous)
+                || now >= expires_at
+                || (is_write && expires_at < ttl_deadline);
+            if shortened {
+                state.generation = state.generation.saturating_add(1);
+            }
             Self::insert_or_evict(&mut state, digest, expires_at, now);
             if let Some(cache) = state.small.upgrade() {
                 if now < expires_at {
@@ -137,7 +148,7 @@ impl S3ExistenceCache {
         generation: u64,
         bytes: Option<&[u8]>,
     ) {
-        self.record(digest, s3_expiry, now, generation, bytes);
+        self.record(digest, s3_expiry, now, generation, bytes, true);
     }
 
     /// Removes `digest` immediately (for example on `NotFound`, expiry, or corruption).
