@@ -1,5 +1,6 @@
 //! `ByteStream` integration checks through the production HTTP/2 handoff transport.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -116,6 +117,7 @@ enum PauseAt {
     Load,
     Append,
     Touch,
+    Replay,
 }
 
 #[derive(Debug)]
@@ -173,9 +175,36 @@ impl PausedSessions {
 }
 
 impl UploadSessionStore for PausedSessions {
-    async fn load(&self, session: Digest) -> Result<Option<BlobStream>, PortError> {
+    async fn load(
+        &self,
+        session: Digest,
+        max_chunk: NonZeroUsize,
+    ) -> Result<Option<BlobStream>, PortError> {
         self.pause(PauseAt::Load).await;
-        self.inner.load(session).await
+        let Some(mut prefix) = self.inner.load(session, max_chunk).await? else {
+            return Ok(None);
+        };
+        if self.at == PauseAt::Replay && self.armed.swap(false, Ordering::AcqRel) {
+            let entered = self.entered.clone();
+            let dropped = self.dropped.clone();
+            let release = self.release.subscribe();
+            prefix.chunks = Box::pin(futures::stream::try_unfold(
+                (prefix.chunks, Some((entered, dropped, release))),
+                |(mut chunks, barrier)| async move {
+                    if let Some((entered, dropped, mut release)) = barrier {
+                        let _paused = Paused(dropped);
+                        let _ = entered.send(());
+                        let _ = release.wait_for(|released| *released).await;
+                    }
+                    chunks
+                        .next()
+                        .await
+                        .transpose()
+                        .map(|chunk| chunk.map(|bytes| (bytes, (chunks, None))))
+                },
+            ));
+        }
+        Ok(Some(prefix))
     }
 
     async fn append(
@@ -560,10 +589,14 @@ async fn assert_resumption(compression: Compression) {
     .expect("resume on replacement");
     assert_readable(&mut next, digest, &payload).await;
     assert!(
-        gang_spi::UploadSessionStore::load(sessions.as_ref(), Digest::from_bytes(name.as_bytes()))
-            .await
-            .expect("staging lookup")
-            .is_none(),
+        gang_spi::UploadSessionStore::load(
+            sessions.as_ref(),
+            Digest::from_bytes(name.as_bytes()),
+            NonZeroUsize::MIN,
+        )
+        .await
+        .expect("staging lookup")
+        .is_none(),
         "commit must clean staging"
     );
     let complete = next
@@ -646,7 +679,7 @@ async fn compressed_header_resumes_from_decoded_zero_after_handoff() {
         handoff.begin();
         stop.send(()).expect("stop");
         task.await.expect("join").expect("drain");
-        let (next, handoff, stop, task) = handoff_service(store, sessions).await;
+        let (next, handoff, stop, task) = handoff_service(store, Arc::clone(&sessions)).await;
         let mut next = ByteStreamClient::new(next);
         let status = query_status(&mut next, &name)
             .await
@@ -655,7 +688,7 @@ async fn compressed_header_resumes_from_decoded_zero_after_handoff() {
         assert!(!status.complete);
         next.write(futures::stream::iter([
             WriteRequest {
-                resource_name: name,
+                resource_name: name.clone(),
                 write_offset: 0,
                 finish_write: false,
                 data: wire.slice(..5),
@@ -670,6 +703,16 @@ async fn compressed_header_resumes_from_decoded_zero_after_handoff() {
         .await
         .expect("restart compression at decoded zero");
         assert_readable(&mut next, digest, &payload).await;
+        assert!(
+            sessions
+                .load(
+                    Digest::from_bytes(name.as_bytes()),
+                    NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                )
+                .await
+                .expect("session cleanup")
+                .is_none()
+        );
         handoff.begin();
         stop.send(()).expect("stop");
         task.await.expect("join").expect("drain");
@@ -709,7 +752,10 @@ async fn rejected_upload_cleans_staging_without_publishing_cas() {
             assert!(store.get_bytes(digest).is_none());
             assert!(
                 sessions
-                    .load(Digest::from_bytes(name.as_bytes()))
+                    .load(
+                        Digest::from_bytes(name.as_bytes()),
+                        NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                    )
                     .await
                     .expect("lookup")
                     .is_none()
@@ -798,7 +844,7 @@ async fn concurrent_commit_completes_an_open_partial_upload() {
 }
 
 #[tokio::test]
-async fn fully_staged_upload_accepts_empty_finalization() {
+async fn closed_nonfinal_upload_resumes_with_its_last_byte() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for compression in [Compression::Identity, Compression::Zstd] {
             let store = Arc::new(MemoryContentStore::new());
@@ -815,7 +861,7 @@ async fn fully_staged_upload_accepts_empty_finalization() {
                 Compression::Identity => payload.clone(),
                 Compression::Zstd => compress_zstd(&payload, DEFAULT_ZSTD_LEVEL).expect("compress"),
             };
-            client
+            let staged = client
                 .write(futures::stream::iter([WriteRequest {
                     resource_name: name.clone(),
                     write_offset: 0,
@@ -823,24 +869,35 @@ async fn fully_staged_upload_accepts_empty_finalization() {
                     data,
                 }]))
                 .await
-                .expect("stage complete prefix");
+                .expect("stage complete prefix")
+                .into_inner();
+            assert_eq!(
+                staged.committed_size,
+                i64::try_from(digest.size() - 1).expect("size")
+            );
             let status = query_status(&mut client, &name)
                 .await
                 .expect("staged status");
             assert_eq!(
                 status.committed_size,
-                i64::try_from(digest.size()).expect("size")
+                i64::try_from(digest.size() - 1).expect("size")
             );
             assert!(!status.complete);
             client
                 .write(futures::stream::iter([WriteRequest {
                     resource_name: name,
-                    write_offset: i64::try_from(digest.size()).expect("size"),
+                    write_offset: i64::try_from(digest.size() - 1).expect("size"),
                     finish_write: true,
-                    data: Bytes::new(),
+                    data: match compression {
+                        Compression::Identity => payload.slice(payload.len() - 1..),
+                        Compression::Zstd => {
+                            compress_zstd(&payload[payload.len() - 1..], DEFAULT_ZSTD_LEVEL)
+                                .expect("compress final byte")
+                        }
+                    },
                 }]))
                 .await
-                .expect("empty finalization must succeed");
+                .expect("resume final byte must succeed");
             assert_readable(&mut client, digest, &payload).await;
             handoff.begin();
             stop.send(()).expect("stop");
@@ -849,6 +906,140 @@ async fn fully_staged_upload_accepts_empty_finalization() {
     })
     .await
     .expect("finalization deadline");
+}
+
+#[tokio::test]
+async fn legacy_full_prefix_supports_direct_finalization_and_status_publication() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for compression in [Compression::Identity, Compression::Zstd] {
+            for query_first in [false, true] {
+                let store = Arc::new(MemoryContentStore::new());
+                let sessions = Arc::new(MemoryUploadSessionStore::default());
+                let (channel, handoff, stop, task) =
+                    handoff_service(Arc::clone(&store), Arc::clone(&sessions)).await;
+                let mut client = ByteStreamClient::new(channel);
+                let payload = Bytes::from_static(b"legacy-full-prefix");
+                let digest = Digest::from_bytes(&payload);
+                let name = ResourceName::upload("", "legacy", compression, digest)
+                    .expect("name")
+                    .to_string();
+                let session = Digest::from_bytes(name.as_bytes());
+                assert_eq!(
+                    sessions
+                        .append(session, 0, payload.clone())
+                        .await
+                        .expect("seed legacy prefix"),
+                    UploadAppend::Appended
+                );
+                if query_first {
+                    let status = query_status(&mut client, &name)
+                        .await
+                        .expect("publish legacy prefix");
+                    assert_eq!(
+                        status.committed_size,
+                        i64::try_from(digest.size()).expect("size")
+                    );
+                    assert!(status.complete);
+                } else {
+                    client
+                        .write(futures::stream::iter([WriteRequest {
+                            resource_name: name.clone(),
+                            write_offset: i64::try_from(digest.size()).expect("size"),
+                            finish_write: true,
+                            data: Bytes::new(),
+                        }]))
+                        .await
+                        .expect("empty finalization publishes legacy session");
+                }
+                assert_readable(&mut client, digest, &payload).await;
+                assert!(
+                    sessions
+                        .load(
+                            session,
+                            NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1)
+                        )
+                        .await
+                        .expect("cleanup")
+                        .is_none()
+                );
+                let status = query_status(&mut client, &name)
+                    .await
+                    .expect("committed status");
+                assert!(status.complete);
+                assert_eq!(
+                    status.committed_size,
+                    i64::try_from(digest.size()).expect("size")
+                );
+                handoff.begin();
+                stop.send(()).expect("stop");
+                task.await.expect("join").expect("drain");
+            }
+        }
+    })
+    .await
+    .expect("legacy prefix deadline");
+}
+
+#[tokio::test]
+async fn cancelled_legacy_publication_preserves_the_full_prefix() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let store = Arc::new(MemoryContentStore::new());
+        let sessions = Arc::new(MemoryUploadSessionStore::default());
+        let payload = Bytes::from_static(b"legacy-cancelled-publication");
+        let digest = Digest::from_bytes(&payload);
+        let name = ResourceName::upload("", "legacy-cancel", Compression::Identity, digest)
+            .expect("name")
+            .to_string();
+        let session = Digest::from_bytes(name.as_bytes());
+        sessions
+            .append(session, 0, payload.clone())
+            .await
+            .expect("seed prefix");
+        let (paused, mut entered, mut dropped) =
+            PausedSessions::new(Arc::clone(&sessions), PauseAt::Replay);
+        let (channel, handoff, stop, task) = handoff_service(Arc::clone(&store), paused).await;
+        let mut client = ByteStreamClient::new(channel.clone());
+        let queried = name.clone();
+        let querying = tokio::spawn(async move {
+            query_status(&mut ByteStreamClient::new(channel), &queried).await
+        });
+        entered
+            .recv()
+            .await
+            .expect("publication reached prefix read");
+        assert!(!store.contains(digest), "CAS must still be unpublished");
+        querying.abort();
+        assert!(querying.await.expect_err("cancel query").is_cancelled());
+        dropped.recv().await.expect("server cancelled publication");
+        let prefix = sessions
+            .load(session, NonZeroUsize::MIN)
+            .await
+            .expect("load")
+            .expect("cancellation preserves durable session");
+        assert_eq!(prefix.size, digest.size());
+        assert_eq!(prefix.collect().await.expect("prefix"), payload);
+        let status = query_status(&mut client, &name)
+            .await
+            .expect("retry publication");
+        assert!(status.complete);
+        assert_eq!(
+            status.committed_size,
+            i64::try_from(digest.size()).expect("size")
+        );
+        assert!(
+            sessions
+                .load(session, NonZeroUsize::MIN)
+                .await
+                .expect("cleanup")
+                .is_none()
+        );
+        assert_readable(&mut client, digest, &payload).await;
+        handoff.begin();
+        stop.send(()).expect("stop");
+        task.await.expect("join").expect("drain");
+    })
+    .await
+    .expect("cancelled publication deadline");
 }
 
 #[tokio::test]

@@ -1707,7 +1707,7 @@ dependencies = [
 
 [[package]]
 name = "gang-authn"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "base64 0.23.1",
  "gang-clock",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "gang-aws"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "gang-aws-sdk"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "aws-config",
  "aws-runtime",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "gang-bindings"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-types",
  "gang-ui",
@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "gang-bwrap"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-os",
  "gang-spi",
@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "gang-cas"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "bytes",
  "futures",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "gang-cgroup"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-clock",
  "gang-spi",
@@ -1865,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "gang-client"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "gang-clock"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-types",
  "parking_lot",
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "gang-config"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-clock",
  "gang-macros",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "gang-deploy"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "gang-dynamodb"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "aws-credential-types",
  "aws-sdk-dynamodb",
@@ -1956,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "gang-e2e"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "aws-credential-types",
  "aws-sdk-dynamodb",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "gang-embed"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "hex",
  "sha2 0.11.1",
@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "gang-engine"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "gang-exec"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "futures",
  "gang-config",
@@ -2096,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "gang-insight"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-clock",
  "gang-config",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "gang-local"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "gang-macros"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "gang-main"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anstream",
  "anstyle",
@@ -2200,7 +2200,7 @@ dependencies = [
 
 [[package]]
 name = "gang-mtls"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "const-oid 0.10.2",
  "der 0.8.3",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "gang-noop"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-os",
  "gang-spi",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "gang-oidc"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "gang-os"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-testkit",
  "gang-types",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "gang-postgres"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "deadpool-postgres",
  "gang-clock",
@@ -2297,7 +2297,7 @@ dependencies = [
 
 [[package]]
 name = "gang-protogen"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "prost-types",
  "protox",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "gang-reapi"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "bytes",
  "gang-types",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "gang-reconciler"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "allocation-counter",
  "gang-clock",
@@ -2339,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "gang-scheduler"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-clock",
  "gang-config",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "gang-server"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "allocation-counter",
  "base64 0.23.1",
@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "gang-spi"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "bytes",
  "futures",
@@ -2420,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "gang-sqlite"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-clock",
  "gang-os",
@@ -2437,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "gang-state"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "allocation-counter",
  "bytes",
@@ -2457,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "gang-testkit"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "gang-tls"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "bytes",
  "futures-core",
@@ -2520,7 +2520,7 @@ dependencies = [
 
 [[package]]
 name = "gang-types"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "allocation-counter",
  "base64 0.23.1",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "gang-ui"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "bytes",
  "http 1.5.0",
@@ -2548,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "gang-wire"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "base64 0.23.1",
  "gang-clock",
@@ -2563,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "gang-worker"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "gang-clock",
  "gang-config",
@@ -3561,7 +3561,7 @@ dependencies = [
 
 [[package]]
 name = "opentofu-runner"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -5738,7 +5738,7 @@ dependencies = [
 
 [[package]]
 name = "workspace-architecture"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "serde",
  "syn 2.0.119",

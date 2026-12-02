@@ -1,5 +1,6 @@
 //! Shared upload prefixes backed by immutable, balanced chunk trees and a conditional S3 head.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
@@ -7,7 +8,8 @@ use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_types::byte_stream::ByteStream;
 use bytes::Bytes;
 use futures::StreamExt as _;
-use futures::stream::{self, FuturesUnordered};
+use futures::TryStreamExt as _;
+use futures::stream::{self, BoxStream, FuturesUnordered};
 use gang_aws_sdk::call_error;
 use gang_clock::Timestamp;
 use gang_spi::{
@@ -280,15 +282,83 @@ impl S3UploadSessionStore {
         session: Digest,
         generation: &str,
         root: &Tree,
-    ) -> Result<Bytes, PortError> {
-        let object = self
-            .object(&self.tree_key(session, generation, root), root.size)
-            .await?
-            .ok_or_else(|| AwsError::malformed("GetObject", "upload chunk"))?;
-        if u64::try_from(object.bytes.len()).unwrap_or(u64::MAX) != root.size {
-            return Err(AwsError::malformed("GetObject", "complete upload chunk").into());
+        chunk_limit: usize,
+    ) -> Result<BlobStream, PortError> {
+        if root.size > u64::try_from(chunk_limit).unwrap_or(u64::MAX) {
+            return Ok(self.ranged_chunk(
+                self.tree_key(session, generation, root),
+                root.size,
+                chunk_limit,
+            ));
         }
-        Ok(object.bytes)
+        let object = self
+            .backend
+            .client()
+            .await
+            .get_object()
+            .bucket(self.backend.bucket())
+            .key(self.tree_key(session, generation, root))
+            .send()
+            .await
+            .map_err(|error| AwsError::from(call_error("GetObject", error)))?;
+        if object
+            .content_length()
+            .and_then(|size| u64::try_from(size).ok())
+            != Some(root.size)
+        {
+            return Err(AwsError::malformed("GetObject", "upload chunk length").into());
+        }
+        Ok(chunk_stream(object.body, root.size))
+    }
+
+    fn ranged_chunk(&self, key: String, size: u64, chunk_limit: usize) -> BlobStream {
+        let chunks = stream::try_unfold(
+            (
+                self.clone(),
+                key,
+                0_u64,
+                None::<BoxStream<'static, Result<Bytes, PortError>>>,
+            ),
+            move |(store, key, mut offset, mut active)| async move {
+                loop {
+                    if let Some(mut body) = active.take()
+                        && let Some(bytes) = body.try_next().await?
+                    {
+                        return Ok::<_, PortError>(Some((bytes, (store, key, offset, Some(body)))));
+                    }
+                    if offset == size {
+                        return Ok(None);
+                    }
+                    let length =
+                        (size - offset).min(u64::try_from(chunk_limit).unwrap_or(u64::MAX));
+                    let end = offset + length - 1;
+                    let object = store
+                        .backend
+                        .client()
+                        .await
+                        .get_object()
+                        .bucket(store.backend.bucket())
+                        .key(&key)
+                        .range(format!("bytes={offset}-{end}"))
+                        .send()
+                        .await
+                        .map_err(|error| AwsError::from(call_error("GetObject", error)))?;
+                    if object
+                        .content_length()
+                        .and_then(|value| u64::try_from(value).ok())
+                        != Some(length)
+                    {
+                        return Err(AwsError::malformed("GetObject", "upload range length").into());
+                    }
+                    active = Some(chunk_stream(object.body, length).chunks);
+                    offset += length;
+                }
+            },
+        );
+        BlobStream {
+            size,
+            chunks: Box::pin(chunks),
+        }
     }
 
     async fn publish(
@@ -446,27 +516,78 @@ fn chunk_hash(offset: u64, bytes: &[u8]) -> String {
     Digest::new(hash.finalize().into(), 0).hex()
 }
 
+fn chunk_stream(body: ByteStream, size: u64) -> BlobStream {
+    let chunks = stream::try_unfold((body, size), move |(mut body, mut remaining)| async move {
+        loop {
+            let Some(bytes) = body.try_next().await.map_err(PortError::unavailable)? else {
+                return if remaining == 0 {
+                    Ok(None)
+                } else {
+                    Err(AwsError::malformed("GetObject", "complete upload chunk").into())
+                };
+            };
+            let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            remaining = remaining
+                .checked_sub(length)
+                .ok_or_else(|| AwsError::malformed("GetObject", "bounded upload chunk"))?;
+            if !bytes.is_empty() {
+                return Ok(Some((bytes, (body, remaining))));
+            }
+        }
+    });
+    BlobStream {
+        size,
+        chunks: Box::pin(chunks),
+    }
+}
+
 impl UploadSessionStore for S3UploadSessionStore {
-    async fn load(&self, session: Digest) -> Result<Option<BlobStream>, PortError> {
+    async fn load(
+        &self,
+        session: Digest,
+        max_chunk: NonZeroUsize,
+    ) -> Result<Option<BlobStream>, PortError> {
         let Some(loaded) = self.live_head(session).await? else {
             return Ok(None);
         };
         let size = loaded.head.size;
         let mut roots = loaded.head.roots;
         roots.reverse();
+        let chunk_limit = max_chunk.get();
         let chunks = stream::try_unfold(
-            (self.clone(), loaded.head.generation, roots),
-            move |(store, generation, mut stack)| async move {
-                while let Some(root) = stack.pop() {
-                    if root.height == 0 {
-                        let bytes = store.chunk(session, &generation, &root).await?;
-                        return Ok(Some((bytes, (store, generation, stack))));
+            (
+                self.clone(),
+                loaded.head.generation,
+                roots,
+                None::<BoxStream<'static, Result<Bytes, PortError>>>,
+            ),
+            move |(store, generation, mut stack, mut active)| async move {
+                loop {
+                    if let Some(chunk) = &mut active {
+                        if let Some(bytes) = chunk.try_next().await? {
+                            return Ok::<_, PortError>(Some((
+                                bytes,
+                                (store, generation, stack, active),
+                            )));
+                        }
+                        active = None;
                     }
-                    let branch = store.branch(session, &generation, &root).await?;
-                    stack.push(branch.right);
-                    stack.push(branch.left);
+                    let Some(root) = stack.pop() else {
+                        return Ok(None);
+                    };
+                    if root.height == 0 {
+                        active = Some(
+                            store
+                                .chunk(session, &generation, &root, chunk_limit)
+                                .await?
+                                .chunks,
+                        );
+                    } else {
+                        let branch = store.branch(session, &generation, &root).await?;
+                        stack.push(branch.right);
+                        stack.push(branch.left);
+                    }
                 }
-                Ok(None)
             },
         );
         Ok(Some(BlobStream {
@@ -566,8 +687,11 @@ mod tests {
     #[derive(Default)]
     struct CleanupObjects {
         objects: HashMap<String, Bytes>,
+        lengths: HashMap<String, u64>,
         failure: Option<(Method, String)>,
         failures: usize,
+        ranges: Vec<(usize, usize)>,
+        chunk_gets: usize,
     }
 
     fn cleanup_store(objects: Arc<Mutex<CleanupObjects>>) -> S3UploadSessionStore {
@@ -588,10 +712,34 @@ mod tests {
             }
             match *request.method() {
                 Method::GET => {
-                    let bytes = state.objects.get(key).expect("existing branch").clone();
+                    if key.contains("/chunks/") {
+                        state.chunk_gets += 1;
+                    }
+                    let mut bytes = state.objects.get(key).expect("existing branch").clone();
+                    if let Some(range) = request.headers().get("range") {
+                        let (start, end) = range
+                            .to_str()
+                            .expect("range header")
+                            .strip_prefix("bytes=")
+                            .expect("byte range")
+                            .split_once('-')
+                            .expect("range bounds");
+                        let start: usize = start.parse().expect("range start");
+                        let end: usize = end.parse().expect("range end");
+                        state.ranges.push((start, end));
+                        bytes = bytes.slice(start..=end);
+                        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    }
                     response.headers_mut().insert(
                         "content-length",
-                        bytes.len().to_string().parse().expect("content length"),
+                        state
+                            .lengths
+                            .get(key)
+                            .copied()
+                            .unwrap_or_else(|| u64::try_from(bytes.len()).expect("body length"))
+                            .to_string()
+                            .parse()
+                            .expect("content length"),
                     );
                     response
                         .headers_mut()
@@ -707,6 +855,192 @@ mod tests {
             actual, remaining,
             "reclaim every independently reachable object"
         );
+    }
+
+    #[tokio::test]
+    async fn chunk_read_yields_before_the_object_is_complete() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let file = tempfile::NamedTempFile::new().expect("body file");
+            let frame_size = u64::try_from(gang_cas::STREAM_CHUNK_BYTES).expect("frame size");
+            file.as_file().set_len(frame_size * 2).expect("body size");
+            let body = ByteStream::read_from()
+                .path(file.path())
+                .buffer_size(gang_cas::STREAM_CHUNK_BYTES)
+                .build()
+                .await
+                .expect("SDK streaming body");
+            // Make the rest available only after the first frame; eager collect() fails.
+            file.as_file().set_len(frame_size).expect("initial body");
+            let mut chunks = chunk_stream(body, frame_size * 2).chunks;
+            let first = chunks.next().await.expect("first frame").expect("read");
+            assert_eq!(first.len(), gang_cas::STREAM_CHUNK_BYTES);
+            assert!(first.iter().all(|byte| *byte == 0));
+            drop(first);
+            file.as_file()
+                .set_len(frame_size * 2)
+                .expect("remaining body");
+            let last = chunks.next().await.expect("last frame").expect("read");
+            assert_eq!(last.len(), gang_cas::STREAM_CHUNK_BYTES);
+            assert!(last.iter().all(|byte| *byte == 0));
+            drop(last);
+            assert!(chunks.next().await.is_none());
+        })
+        .await
+        .expect("incremental chunk deadline");
+    }
+
+    #[tokio::test]
+    async fn load_streams_bounded_frames_and_rejects_inconsistent_chunk_lengths() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let objects = Arc::new(Mutex::new(CleanupObjects::default()));
+            let store = cleanup_store(Arc::clone(&objects));
+            let session = Digest::from_bytes(b"streamed-session");
+            let payload = Bytes::from(vec![17; 3 * gang_cas::STREAM_CHUNK_BYTES + 7]);
+            let mut head = store.create().expect("head");
+            let root = Tree {
+                hash: chunk_hash(0, &payload),
+                size: u64::try_from(payload.len()).expect("size"),
+                height: 0,
+            };
+            let key = store.tree_key(session, &head.generation, &root);
+            head.size = root.size;
+            head.roots.push(root);
+            {
+                let mut state = objects.lock();
+                state.objects.insert(
+                    store.head_key(session),
+                    Bytes::from(serde_json::to_vec(&head).expect("head bytes")),
+                );
+                state.objects.insert(key.clone(), payload.clone());
+            }
+            let full_bound = NonZeroUsize::new(payload.len()).expect("full bound");
+            let loaded = store
+                .load(session, full_bound)
+                .await
+                .expect("load")
+                .expect("session");
+            assert_eq!(loaded.size, head.size);
+            let actual = loaded.collect().await.expect("single GET body");
+            assert_eq!(actual, payload);
+            assert_eq!(
+                objects.lock().chunk_gets,
+                1,
+                "bounds at or above chunk size keep one GET per chunk"
+            );
+            assert!(objects.lock().ranges.is_empty());
+            // A 64 KiB caller bound must be enforced via Range GETs even for larger objects.
+            let sixty_four_kib = NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1);
+            let mut ranged = store
+                .load(session, sixty_four_kib)
+                .await
+                .expect("ranged load")
+                .expect("session");
+            let mut actual = Vec::new();
+            let mut frames = 0;
+            while let Some(frame) = ranged.chunks.next().await {
+                let frame = frame.expect("read ranged frame");
+                assert!(frame.len() <= sixty_four_kib.get());
+                actual.extend_from_slice(&frame);
+                frames += 1;
+            }
+            assert_eq!(frames, 4);
+            assert_eq!(actual.as_slice(), payload.as_ref());
+            assert_eq!(objects.lock().ranges.len(), 4);
+            for length in [payload.len() - 1, payload.len() + 1] {
+                {
+                    let mut state = objects.lock();
+                    state
+                        .objects
+                        .insert(key.clone(), Bytes::from(vec![17; length]));
+                    state.lengths.insert(key.clone(), head.size);
+                }
+                let loaded = store
+                    .load(session, full_bound)
+                    .await
+                    .expect("load malformed body")
+                    .expect("session");
+                let error = loaded
+                    .collect()
+                    .await
+                    .expect_err("reject truncated or oversized stream");
+                assert!(
+                    matches!(error, PortError::Backend(_) | PortError::Unavailable(_)),
+                    "unexpected error: {error}"
+                );
+                let direct_error = chunk_stream(ByteStream::from(vec![17; length]), head.size)
+                    .collect()
+                    .await
+                    .expect_err("chunk_stream must reject truncated or oversized body");
+                assert!(
+                    matches!(direct_error, PortError::Backend(_)),
+                    "unexpected direct chunk_stream error: {direct_error}"
+                );
+            }
+            objects.lock().lengths.insert(key, head.size + 1);
+            let loaded = store
+                .load(session, full_bound)
+                .await
+                .expect("load malformed metadata")
+                .expect("session");
+            assert!(
+                loaded.collect().await.is_err(),
+                "content-length must match the root size"
+            );
+        })
+        .await
+        .expect("streaming load deadline");
+    }
+
+    #[tokio::test]
+    async fn small_load_bounds_use_exact_range_reads_without_eager_io() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let objects = Arc::new(Mutex::new(CleanupObjects::default()));
+            let store = cleanup_store(Arc::clone(&objects));
+            let session = Digest::from_bytes(b"small-range-session");
+            let payload = Bytes::from(vec![37; 129]);
+            let mut head = store.create().expect("head");
+            let root = Tree {
+                hash: chunk_hash(0, &payload),
+                size: u64::try_from(payload.len()).expect("size"),
+                height: 0,
+            };
+            let key = store.tree_key(session, &head.generation, &root);
+            head.size = root.size;
+            head.roots.push(root);
+            {
+                let mut state = objects.lock();
+                state.objects.insert(
+                    store.head_key(session),
+                    Bytes::from(serde_json::to_vec(&head).expect("head bytes")),
+                );
+                state.objects.insert(key, payload.clone());
+            }
+            let bound = NonZeroUsize::new(16).expect("bound");
+            drop(store.load(session, bound).await.expect("metadata only"));
+            assert!(
+                objects.lock().ranges.is_empty(),
+                "unpolled prefix reads no bytes"
+            );
+            let mut loaded = store
+                .load(session, bound)
+                .await
+                .expect("load")
+                .expect("prefix");
+            let mut actual = Vec::new();
+            while let Some(frame) = loaded.chunks.next().await {
+                let bytes = frame.expect("range body");
+                assert!(bytes.len() <= bound.get());
+                actual.extend_from_slice(&bytes);
+            }
+            assert_eq!(actual.as_slice(), payload.as_ref());
+            let expected: Vec<_> = (0..payload.len())
+                .step_by(16)
+                .map(|start| (start, (start + 15).min(payload.len() - 1)))
+                .collect();
+            assert_eq!(objects.lock().ranges, expected, "one bounded GET per range");
+        })
+        .await
+        .expect("ranged upload deadline");
     }
 
     #[tokio::test]
