@@ -626,7 +626,7 @@ where
         output_paths_rel,
         tree_cache,
         tiered,
-        config.tree_cache_min_files.get(),
+        config,
     )
     .await?;
 
@@ -794,7 +794,7 @@ async fn bind_read_only_trees<F, S>(
     output_paths_rel: &[PathBuf],
     tree_cache: Option<&TreeCache>,
     tiered: &Tiered<F, S>,
-    min_files: usize,
+    config: &StageConfig,
 ) -> Result<(Vec<BoundTree>, Vec<TreeLease>, Vec<PathBuf>), StagingError>
 where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
@@ -803,13 +803,23 @@ where
     let Some(cache) = tree_cache else {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
-    let candidates = select_read_only_candidates(inventory, cwd_rel, output_paths_rel, min_files);
+    let candidates = select_read_only_candidates(
+        inventory,
+        cwd_rel,
+        output_paths_rel,
+        config.tree_cache_min_files.get(),
+    );
     let mut read_only_trees = Vec::new();
     let mut tree_leases = Vec::new();
     let mut bound_prefixes = Vec::new();
     for candidate in candidates {
         if let Some(lease) = cache
-            .get_or_materialize_from(candidate.digest, dir_map, tiered)
+            .get_or_materialize_from(
+                candidate.digest,
+                dir_map,
+                tiered,
+                config.download_concurrency,
+            )
             .await
             .map_err(|error| match error {
                 PortError::NotFound(gang_spi::Subject::Blob(digest)) => {
@@ -967,7 +977,10 @@ where
     if !dir_cache.contains(&root_digest)
         && let Some(remote) = remote_tree
     {
-        fetch_tree_via_grpc(remote, root_digest, dir_cache, &mut dir_map).await?;
+        fetch_tree_via_grpc(remote, root_digest, dir_cache, &mut dir_map, |bytes| {
+            tiered.record_remote_directory(bytes);
+        })
+        .await?;
     }
 
     let mut frontier = vec![root_digest];
@@ -995,17 +1008,7 @@ where
             let fetched: Vec<Result<(Digest, Option<reapi::Directory>), StagingError>> =
                 futures::stream::iter(to_fetch)
                     .map(|digest| async move {
-                        let Some(stream) = tiered.read(digest, ByteRange::FULL).await? else {
-                            return Ok((digest, None));
-                        };
-                        let bytes = stream.collect().await?;
-                        let dir = reapi::Directory::decode(bytes).map_err(|source| {
-                            StagingError::MalformedProto {
-                                kind: "Directory",
-                                source,
-                            }
-                        })?;
-                        Ok((digest, Some(dir)))
+                        Ok((digest, read_directory_blob(tiered, digest).await?))
                     })
                     .buffer_unordered(concurrency.get())
                     .collect()
@@ -1057,11 +1060,28 @@ where
     Ok((dir_map, root_digest))
 }
 
+async fn read_directory_blob(
+    store: &impl ContentStore,
+    digest: Digest,
+) -> Result<Option<reapi::Directory>, StagingError> {
+    let Some(stream) = store.read(digest, ByteRange::FULL).await? else {
+        return Ok(None);
+    };
+    let dir = reapi::Directory::decode(stream.collect().await?).map_err(|source| {
+        StagingError::MalformedProto {
+            kind: "Directory",
+            source,
+        }
+    })?;
+    Ok(Some(dir))
+}
+
 async fn fetch_tree_via_grpc(
     remote: &RemoteTreeSource,
     root_digest: Digest,
     dir_cache: &DirectoryCache,
     dir_map: &mut HashMap<Digest, reapi::Directory>,
+    mut record_read: impl FnMut(u64) + Send,
 ) -> Result<(), StagingError> {
     let proto_digest = reapi::Digest {
         hash: root_digest.hex(),
@@ -1108,6 +1128,9 @@ async fn fetch_tree_via_grpc(
             for dir in resp.directories {
                 let encoded = dir.encode_to_vec();
                 let digest = Digest::from_bytes(&encoded);
+                if !digest.is_empty() {
+                    record_read(digest.size());
+                }
                 dir_cache.insert(digest, Arc::new(dir.clone()));
                 dir_map.insert(digest, dir);
             }
@@ -1951,6 +1974,179 @@ mod tests {
             tree_cache_min_files: NonZeroUsize::new(min_files).expect("min_files non-zero"),
             directory_cache_budget: NonZeroBytes::mib(8),
         }
+    }
+
+    #[derive(Debug)]
+    struct HydrationStore {
+        inner: MemoryContentStore,
+        file_reads: std::sync::atomic::AtomicUsize,
+        first_wave: tokio::sync::Barrier,
+        wave_size: usize,
+    }
+
+    impl gang_spi::ContentStore for HydrationStore {
+        async fn find_missing(
+            &self,
+            digests: &[Digest],
+            missing: &mut Vec<Digest>,
+        ) -> Result<(), gang_spi::PortError> {
+            self.inner.find_missing(digests, missing).await
+        }
+
+        async fn read(
+            &self,
+            digest: Digest,
+            range: gang_spi::ByteRange,
+        ) -> Result<Option<gang_spi::BlobStream>, gang_spi::PortError> {
+            use std::sync::atomic::Ordering::Relaxed;
+
+            if digest.size() == 1024 && self.file_reads.fetch_add(1, Relaxed) < self.wave_size {
+                self.first_wave.wait().await;
+            }
+            self.inner.read(digest, range).await
+        }
+
+        async fn write(
+            &self,
+            digest: Digest,
+            body: gang_spi::BlobStream,
+        ) -> Result<(), gang_spi::PortError> {
+            self.inner.write(digest, body).await
+        }
+
+        fn usage(&self) -> Option<gang_spi::EngineStore> {
+            self.inner.usage()
+        }
+    }
+
+    fn deep_toolchain(
+        slow: &MemoryContentStore,
+        levels: u32,
+        files_per_level: u32,
+    ) -> TestResult<Digest> {
+        let mut child = None;
+        for depth in 0..levels {
+            let files = (0..files_per_level)
+                .map(|index| {
+                    let mut data = vec![0; 1024];
+                    data[..4].copy_from_slice(&(depth * files_per_level + index).to_le_bytes());
+                    (format!("file{index:03}"), slow.insert(data))
+                })
+                .collect::<Vec<_>>();
+            child = Some(make_dir(
+                slow,
+                files
+                    .iter()
+                    .map(|(name, digest)| (name.as_str(), *digest, false))
+                    .collect(),
+                child.into_iter().map(|digest| ("next", digest)).collect(),
+                vec![],
+            )?);
+        }
+        Ok(child.ok_or("missing fixture toolchain")?)
+    }
+
+    #[tokio::test]
+    async fn cold_shared_toolchain_hydration() -> TestResult {
+        use std::time::Duration;
+
+        const LEVELS: u32 = 32;
+        const FILES_PER_LEVEL: u32 = 128;
+        const ATTEMPTS: u32 = 9;
+
+        let tmp = TempDir::new()?;
+        let slow = MemoryContentStore::new();
+        let toolchain = deep_toolchain(&slow, LEVELS, FILES_PER_LEVEL)?;
+        let command = reapi::Command {
+            arguments: vec!["true".to_owned()],
+            ..Default::default()
+        };
+        let command_digest = store_proto(&slow, &command);
+        let assign = |name: &str| -> TestResult<worker_proto::Assign> {
+            let root = make_dir(&slow, vec![], vec![(name, toolchain)], vec![])?;
+            let action = reapi::Action {
+                command_digest: Some(to_proto(&command_digest)?),
+                input_root_digest: Some(to_proto(&root)?),
+                ..Default::default()
+            };
+            make_assign(
+                AttemptId::generate()?.as_str(),
+                store_proto(&slow, &action),
+                Some(&action),
+                Some(&command),
+            )
+        };
+        let assignments = (0..ATTEMPTS)
+            .map(|index| assign(&format!("toolchain{index}")))
+            .collect::<TestResult<Vec<_>>>()?;
+        let warm = assign("toolchain0")?;
+        let config = simple_config(512);
+        let dir_cache = DirectoryCache::new(config.directory_cache_budget);
+        let disk = DiskCas::open(tmp.path().join("cas"), 64 * 1024 * 1024).await?;
+        let tree_cache = TreeCache::open(
+            tmp.path().join("trees"),
+            None,
+            disk.clone(),
+            TreeCacheConfig::default(),
+        )
+        .await?;
+        let tiered = Tiered::new(
+            disk,
+            HydrationStore {
+                inner: slow.clone(),
+                file_reads: 0.into(),
+                first_wave: tokio::sync::Barrier::new(config.download_concurrency.get()),
+                wave_size: config.download_concurrency.get(),
+            },
+        );
+        let work = tmp.path().join("work");
+        let stage_bound = |assign, store| {
+            stage_attempt(
+                assign,
+                &work,
+                store,
+                Some(&tree_cache),
+                &dir_cache,
+                None,
+                &config,
+            )
+        };
+
+        let stores = (0..ATTEMPTS)
+            .map(|_| tiered.track_reads())
+            .collect::<Vec<_>>();
+        let staging = assignments
+            .iter()
+            .zip(&stores)
+            .map(|(assign, store)| stage_bound(assign, store));
+        let staged = tokio::time::timeout(
+            Duration::from_secs(30),
+            futures::future::try_join_all(staging),
+        )
+        .await
+        .map_err(|_| "cold shared tree must start a full window of file reads")??;
+        let warm_store = tiered.track_reads();
+        let warm = stage_bound(&warm, &warm_store).await?;
+        let [warm_bind] = warm.read_only_trees() else {
+            return Err("warm action did not bind its toolchain".into());
+        };
+        for attempt in &staged {
+            let [bound] = attempt.read_only_trees() else {
+                return Err("cold action did not bind its toolchain".into());
+            };
+            assert_eq!(bound.source, warm_bind.source);
+        }
+        let unique_reads = LEVELS * (FILES_PER_LEVEL + 1) + ATTEMPTS;
+        assert_eq!(slow.read_calls(), unique_reads as usize);
+        assert_eq!(
+            stores
+                .iter()
+                .map(|store| store.read_stats().remote_blobs)
+                .sum::<u64>(),
+            u64::from(unique_reads)
+        );
+        assert_eq!(warm_store.read_stats(), gang_cas::ReadStats::default());
+        Ok(())
     }
 
     #[tokio::test]
@@ -3200,9 +3396,15 @@ mod tests {
         };
         let mut small_map = HashMap::new();
         let small_cache = DirectoryCache::new(NonZeroBytes::mib(16));
-        let err = fetch_tree_via_grpc(&small_source, root_digest, &small_cache, &mut small_map)
-            .await
-            .expect_err("4 MiB client limit must reject > 4 MiB GetTree page");
+        let err = fetch_tree_via_grpc(
+            &small_source,
+            root_digest,
+            &small_cache,
+            &mut small_map,
+            |_| (),
+        )
+        .await
+        .expect_err("4 MiB client limit must reject > 4 MiB GetTree page");
         assert!(matches!(err, StagingError::Store(_)));
 
         // An 8 MiB client cap decodes the > 4 MiB page cleanly.
@@ -3213,7 +3415,16 @@ mod tests {
         };
         let mut large_map = HashMap::new();
         let large_cache = DirectoryCache::new(NonZeroBytes::mib(16));
-        fetch_tree_via_grpc(&large_source, root_digest, &large_cache, &mut large_map).await?;
+        let mut received = Vec::new();
+        fetch_tree_via_grpc(
+            &large_source,
+            root_digest,
+            &large_cache,
+            &mut large_map,
+            |bytes| received.push(bytes),
+        )
+        .await?;
+        assert_eq!(received, [root_digest.size()]);
         assert_eq!(large_map.len(), 1);
         assert!(large_map.contains_key(&root_digest));
         assert!(large_cache.get(&root_digest).is_some());

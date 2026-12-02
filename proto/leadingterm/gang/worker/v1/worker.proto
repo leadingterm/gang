@@ -95,6 +95,8 @@ message Executed {
 message Completed {
   // Identifier of the completed attempt.
   string attempt = 1;
+  // Per-attempt input hydration measurements, when available.
+  InputFetchStats input_fetch = 4;
   // Terminal outcome of upload and publication.
   oneof outcome {
     // Full REAPI v2 ActionResult when execution and output upload succeeded.
@@ -102,6 +104,23 @@ message Completed {
     // Non-OK status when upload failed or execution did not produce a result.
     google.rpc.Status status = 3;
   }
+}
+
+// Input blob reads attributed to this attempt. Shared reads belong to the initiating attempt;
+// resident cached-tree leases require no blob reads. Bytes are logical sizes, not wire bytes.
+message InputFetchStats {
+  // Time spent hydrating inputs, in milliseconds.
+  uint64 elapsed_millis = 1;
+  // Successful reads from the fast CAS.
+  uint64 local_blobs = 2;
+  // Logical bytes read from the fast CAS.
+  uint64 local_bytes = 3;
+  // Remote reads that produced a stream, plus directories received via GetTree.
+  uint64 remote_blobs = 4;
+  // Logical size of remote reads, including streams not consumed to EOF.
+  uint64 remote_bytes = 5;
+  // Remote source used by this worker.
+  InputFetchSource remote_source = 6;
 }
 
 // Periodic worker liveness message carrying cache statistics and memory capacity.
@@ -275,6 +294,16 @@ message CacheStats {
   uint64 size_bytes = 7;
   // Configured fast store eviction budget in bytes.
   uint64 budget_bytes = 8;
+}
+
+// Source of remote input blob reads.
+enum InputFetchSource {
+  // Remote source was not specified.
+  INPUT_FETCH_SOURCE_UNSPECIFIED = 0;
+  // Direct access to the remote store, currently S3.
+  INPUT_FETCH_SOURCE_DIRECT = 1;
+  // Reads relayed through the controller.
+  INPUT_FETCH_SOURCE_CONTROLLER = 2;
 }
 
 // Reasons a worker declines an `Assign` offer.

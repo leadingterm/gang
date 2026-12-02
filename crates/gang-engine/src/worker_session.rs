@@ -1297,6 +1297,7 @@ mod tests {
             .await?;
         outbound
             .completed(proto::Completed {
+                input_fetch: None,
                 attempt: "attempt-1".to_owned(),
                 outcome: Some(proto::completed::Outcome::Result(ActionResult {
                     exit_code: 0,

@@ -38,5 +38,5 @@ pub use remote::{RemoteCas, RemoteCasConfig};
 pub use resource::{ResourceName, ResourceNameError};
 pub use small_blobs::{SmallBlobCache, SmallBlobStats};
 pub use stats::CasStats;
-pub use tiered::{FetchOutcome, Tiered};
+pub use tiered::{FetchOutcome, ReadStats, Tiered};
 pub use trees::{EvictedTree, TreeCache, TreeCacheConfig, TreeLease};

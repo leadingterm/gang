@@ -903,13 +903,14 @@ async fn execute_assigned_attempt<C, A, K>(
         Ok(id) => id,
         Err(error) => {
             let status = rpc_status(rpc_proto::Code::InvalidArgument, error.to_string());
-            send_attempt_status(&outbound, &assign.attempt, status).await;
+            send_attempt_status(&outbound, &assign.attempt, status, None).await;
             return;
         }
     };
 
     let input_fetch_start = runtime.clock.wall();
-    let mut staged = match stage_assigned_attempt(&runtime, &assign, &kill_waiter).await {
+    let (staging, input_fetch) = stage_assigned_attempt(&runtime, &assign, &kill_waiter).await;
+    let mut staged = match staging {
         Ok(staged) => staged,
         Err(status) => {
             let _ = runtime.graveyard.retire_attempt(
@@ -918,7 +919,7 @@ async fn execute_assigned_attempt<C, A, K>(
                 0,
             );
             reservation.release();
-            send_attempt_status(&outbound, attempt_id.as_str(), status).await;
+            send_attempt_status(&outbound, attempt_id.as_str(), status, Some(input_fetch)).await;
             return;
         }
     };
@@ -948,7 +949,7 @@ async fn execute_assigned_attempt<C, A, K>(
             let _ = retire_guard.retire_now();
             reservation.release();
             let status = runner_error_status(&error);
-            send_attempt_status(&outbound, attempt_id.as_str(), status).await;
+            send_attempt_status(&outbound, attempt_id.as_str(), status, Some(input_fetch)).await;
             return;
         }
     };
@@ -968,7 +969,7 @@ async fn execute_assigned_attempt<C, A, K>(
         return;
     }
 
-    let outcome = finalize_executed_attempt(
+    let mut outcome = finalize_executed_attempt(
         &runtime,
         &assign,
         &attempt_id,
@@ -983,16 +984,22 @@ async fn execute_assigned_attempt<C, A, K>(
         &kill_waiter,
     )
     .await;
+    outcome.input_fetch = Some(input_fetch);
 
     let _ = retire_guard.retire_now();
     reservation.release();
     let _ = outbound.completed(outcome).await;
 }
 
-async fn send_attempt_status(outbound: &SessionOutbound, attempt: &str, status: rpc_proto::Status) {
-    let _ = outbound
-        .completed(completed_status(attempt.to_owned(), status))
-        .await;
+async fn send_attempt_status(
+    outbound: &SessionOutbound,
+    attempt: &str,
+    status: rpc_proto::Status,
+    input_fetch: Option<proto::InputFetchStats>,
+) {
+    let mut completed = completed_status(attempt.to_owned(), status);
+    completed.input_fetch = input_fetch;
+    let _ = outbound.completed(completed).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1053,12 +1060,17 @@ async fn stage_assigned_attempt<C, A, K>(
     runtime: &WorkerRuntime<C, A, K>,
     assign: &proto::Assign,
     kill_waiter: &KillWaiter,
-) -> Result<StagedAttempt, rpc_proto::Status>
+) -> (
+    Result<StagedAttempt, rpc_proto::Status>,
+    proto::InputFetchStats,
+)
 where
     C: ContentStore,
     A: ActionStore,
     K: Clock + Clone + 'static,
 {
+    let started = runtime.clock.monotonic();
+    let tiered = runtime.tiered.track_reads();
     let remote_tree = if runtime.via_controller {
         runtime
             .shared_channel
@@ -1078,38 +1090,50 @@ where
     let staged_result = tokio::select! {
         biased;
         reason = kill_waiter.wait() => {
-            blocking.cancel_and_join().await;
-            return Err(attempt_kill_status(reason));
+            Ok(Err(attempt_kill_status(reason)))
         }
         result = runtime.clock.timeout(
             runtime.spec.worker.download_timeout.get(),
             Box::pin(stage_attempt_in_worker(
                 assign,
                 &runtime.spec.work_directory,
-                &runtime.tiered,
+                &tiered,
                 runtime.tree_cache.as_ref(),
                 &runtime.dir_cache,
                 remote_tree.as_ref(),
                 &stage_config,
                 &blocking,
             )),
-        ) => result,
+        ) => result.map(|staged| staged.map_err(|error| staging_error_status(&error))),
     };
 
-    match staged_result {
-        Ok(Ok(staged)) => Ok(staged),
-        Ok(Err(error)) => {
-            blocking.cancel_and_join().await;
-            Err(staging_error_status(&error))
-        }
-        Err(_elapsed) => {
-            blocking.cancel_and_join().await;
-            Err(rpc_status(
-                rpc_proto::Code::DeadlineExceeded,
-                "input staging timed out",
-            ))
-        }
+    let staged = staged_result.unwrap_or_else(|_| {
+        Err(rpc_status(
+            rpc_proto::Code::DeadlineExceeded,
+            "input staging timed out",
+        ))
+    });
+    let elapsed = runtime.clock.monotonic().saturating_duration_since(started);
+    let reads = tiered.read_stats();
+    let remote_source = if runtime.via_controller {
+        proto::InputFetchSource::Controller
+    } else {
+        proto::InputFetchSource::Direct
+    };
+    if staged.is_err() {
+        blocking.cancel_and_join().await;
     }
+    (
+        staged,
+        proto::InputFetchStats {
+            elapsed_millis: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            local_blobs: reads.local_blobs,
+            local_bytes: reads.local_bytes,
+            remote_blobs: reads.remote_blobs,
+            remote_bytes: reads.remote_bytes,
+            remote_source: remote_source.into(),
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1179,6 +1203,7 @@ where
             proto::Completed {
                 attempt: attempt_id.as_str().to_owned(),
                 outcome: Some(proto::completed::Outcome::Result(outcome.action_result)),
+                input_fetch: None,
             }
         }
         Ok(Err(error)) => {
@@ -1415,6 +1440,7 @@ fn completed_status(attempt: String, status: rpc_proto::Status) -> proto::Comple
     proto::Completed {
         attempt,
         outcome: Some(proto::completed::Outcome::Status(status)),
+        input_fetch: None,
     }
 }
 
@@ -2118,6 +2144,7 @@ pub(crate) mod tests {
             assert!(trigger.kill(reason));
             let status = stage_assigned_attempt(&prepared.runtime, &assign, &waiter)
                 .await
+                .0
                 .expect_err("already killed attempt started staging");
             assert_eq!(status.code, code as i32);
             assert!(!spec.work_directory.join(&assign.attempt).exists());
@@ -2277,6 +2304,7 @@ pub(crate) mod tests {
                 stalled_root,
                 &stalled_dirs,
                 &prepared.runtime.tiered,
+                NonZeroUsize::MIN,
             ));
             assert!(futures::poll!(staging.as_mut()).is_pending());
             stalled.notified().await;
@@ -2604,6 +2632,14 @@ pub(crate) mod tests {
                     return Err("expected rich status".into());
                 };
                 assert_eq!(gang_reapi::extract_missing_blobs(&status), vec![missing]);
+                let fetch = completed
+                    .input_fetch
+                    .ok_or("failed staging omitted telemetry")?;
+                assert_eq!(
+                    fetch.remote_source,
+                    i32::from(proto::InputFetchSource::Direct)
+                );
+                assert_eq!(fetch.remote_blobs, [0, 2, 1][kind]);
                 let _ = stop_tx.send(());
                 worker.await??;
                 server.abort();
