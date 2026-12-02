@@ -455,7 +455,6 @@ async fn inflight_upload_completes_during_controller_handoff() {
             match query_status(&mut status_client, &name).await {
                 Ok(status) if status.committed_size == 5 => break,
                 Ok(_) => {}
-                Err(status) if status.code() == Code::NotFound => {}
                 Err(status) => panic!("query active upload: {status}"),
             }
         }
@@ -511,12 +510,78 @@ async fn inflight_upload_completes_during_controller_handoff() {
                 .to_string(),
             })
             .await
-            .expect_err("unknown resource");
-        assert_eq!(missing.code(), Code::NotFound);
+            .expect("unknown resource")
+            .into_inner();
+        assert_eq!(missing.committed_size, 0);
+        assert!(!missing.complete);
         old_task.await.expect("join old").expect("drain old");
         next_handoff.begin();
         next_stop.send(()).expect("stop next");
         next_task.await.expect("join next").expect("drain next");
+    })
+    .await
+    .expect("handoff deadline");
+}
+
+#[tokio::test]
+async fn refused_first_write_restarts_on_successor() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for compression in [Compression::Identity, Compression::Zstd] {
+            let store = Arc::new(MemoryContentStore::new());
+            let sessions = Arc::new(MemoryUploadSessionStore::default());
+            let (old, handoff, stop, task) =
+                handoff_service(Arc::clone(&store), Arc::clone(&sessions)).await;
+            let payload = Bytes::from_static(b"first-write-refused-during-handoff");
+            let digest = Digest::from_bytes(&payload);
+            let name = ResourceName::upload("", "refused", compression, digest)
+                .expect("name")
+                .to_string();
+            let wire = match compression {
+                Compression::Identity => payload.clone(),
+                Compression::Zstd => compress_zstd(&payload, DEFAULT_ZSTD_LEVEL).expect("compress"),
+            };
+            handoff.begin();
+            stop.send(()).expect("stop old");
+            task.await.expect("join old").expect("drain old");
+            let error = ByteStreamClient::new(old)
+                .write(futures::stream::iter([WriteRequest {
+                    resource_name: name.clone(),
+                    write_offset: 0,
+                    finish_write: true,
+                    data: wire.clone(),
+                }]))
+                .await
+                .expect_err("retired controller must refuse the write");
+            assert!(matches!(error.code(), Code::Unavailable | Code::Cancelled));
+            assert!(
+                sessions
+                    .load(Digest::from_bytes(name.as_bytes()), NonZeroUsize::MIN)
+                    .await
+                    .expect("load session")
+                    .is_none()
+            );
+
+            let (next, handoff, stop, task) =
+                handoff_service(Arc::clone(&store), Arc::clone(&sessions)).await;
+            let mut next = ByteStreamClient::new(next);
+            let status = query_status(&mut next, &name)
+                .await
+                .expect("missing upload status");
+            assert_eq!(status.committed_size, 0);
+            assert!(!status.complete);
+            next.write(futures::stream::iter([WriteRequest {
+                resource_name: name,
+                write_offset: status.committed_size,
+                finish_write: true,
+                data: wire,
+            }]))
+            .await
+            .expect("retry upload");
+            assert_readable(&mut next, digest, &payload).await;
+            handoff.begin();
+            stop.send(()).expect("stop next");
+            task.await.expect("join next").expect("drain next");
+        }
     })
     .await
     .expect("handoff deadline");
@@ -760,13 +825,11 @@ async fn rejected_upload_cleans_staging_without_publishing_cas() {
                     .expect("lookup")
                     .is_none()
             );
-            assert_eq!(
-                query_status(&mut client, &name)
-                    .await
-                    .expect_err("rejected session was removed")
-                    .code(),
-                Code::NotFound
-            );
+            let status = query_status(&mut client, &name)
+                .await
+                .expect("rejected session was removed");
+            assert_eq!(status.committed_size, 0);
+            assert!(!status.complete);
             handoff.begin();
             stop.send(()).expect("stop");
             task.await.expect("join").expect("drain");

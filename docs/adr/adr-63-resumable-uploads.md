@@ -26,7 +26,9 @@ cannot preserve that resource or its acknowledged offset across replacement.
   reclaimed before capacity rejection. Rejection cleanup compares the writer's offset.
 - Publish verified CAS content before deleting staging. QueryWriteStatus rechecks
   CAS after missing staging so a concurrent commit cannot make both appear absent.
-  Unknown resources continue to return NOT_FOUND.
+  A well-formed upload absent from both returns committed size zero and incomplete;
+  malformed and non-upload names return INVALID_ARGUMENT. Bazel queries after a
+  retryable first-write failure and does not retry a NOT_FOUND status.
 
 ## Consequences
 
@@ -37,7 +39,7 @@ The existing graceful drain remains responsible for completing live streams.
 
 ## Rejected alternatives
 
-- Changing NOT_FOUND to a retry status violates ByteStream's resource semantics.
+- Returning NOT_FOUND for an absent upload prevents Bazel from restarting a first write that never created staging.
 - Waiting for open HTTP streams misses paused uploads between RPCs.
 - Controller affinity cannot survive task removal or a client reconnect.
 - Upload records in ActionCache conflate distinct resource lifecycles.
