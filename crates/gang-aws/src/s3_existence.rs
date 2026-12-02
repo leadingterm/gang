@@ -110,11 +110,9 @@ impl S3ExistenceCache {
         let expires_at = self.compute_expiry(s3_expiry, now);
         let ttl_deadline = now + self.existence_ttl;
         let mut state = self.state.lock();
+        let previous = state.entries.peek(&digest).copied();
         if state.generation == generation && generation != u64::MAX {
-            let shortened = state
-                .entries
-                .peek(&digest)
-                .is_some_and(|&previous| expires_at < previous)
+            let shortened = previous.is_some_and(|prev| expires_at < prev)
                 || now >= expires_at
                 || (is_write && expires_at < ttl_deadline);
             if shortened {
@@ -128,6 +126,18 @@ impl S3ExistenceCache {
                     } else {
                         cache.clamp_expiry(&digest, expires_at, now);
                     }
+                } else {
+                    cache.invalidate(&digest);
+                }
+            }
+        } else if now >= expires_at || previous.is_some_and(|prev| expires_at < prev) {
+            state.generation = state.generation.saturating_add(1);
+            if previous.is_some() {
+                Self::insert_or_evict(&mut state, digest, expires_at, now);
+            }
+            if let Some(cache) = state.small.upgrade() {
+                if now < expires_at {
+                    cache.clamp_expiry(&digest, expires_at, now);
                 } else {
                     cache.invalidate(&digest);
                 }
@@ -615,6 +625,48 @@ mod tests {
         assert!(small.get(&digest, t0 + Duration::from_secs(9)).is_some());
         assert!(!cache.contains_fresh(&digest, t0 + Duration::from_secs(10)));
         assert!(small.get(&digest, t0 + Duration::from_secs(10)).is_none());
+    }
+
+    #[test]
+    fn concurrent_shorter_write_clamps_both_caches_despite_stale_generation() {
+        let cap = NonZeroUsize::MIN.saturating_add(15);
+        let cache =
+            S3ExistenceCache::with_bounds(cap, Duration::from_hours(1), Duration::from_secs(60));
+        let small = cache.small_cache(1024, 1024);
+        let bytes = b"concurrent-write";
+        let digest = Digest::from_bytes(bytes);
+        let t0 = Timestamp::from_unix_millis(1_000_000);
+
+        // Both concurrent writes capture generation `g`.
+        let g = cache.generation();
+        // First write finishes with 120s expiry (60s usable) and advances generation to g + 1.
+        cache.record_write(
+            digest,
+            Some(t0 + Duration::from_secs(120)),
+            t0,
+            g,
+            Some(bytes),
+        );
+        assert_eq!(cache.generation(), g + 1);
+
+        // Second write finishes with 70s expiry (10s usable) carrying stale generation `g`:
+        // it must still tighten both caches from 60s down to 10s.
+        cache.record_write(
+            digest,
+            Some(t0 + Duration::from_secs(70)),
+            t0,
+            g,
+            Some(bytes),
+        );
+        assert!(cache.contains_fresh(&digest, t0 + Duration::from_secs(9)));
+        assert!(small.get(&digest, t0 + Duration::from_secs(9)).is_some());
+        assert!(!cache.contains_fresh(&digest, t0 + Duration::from_secs(10)));
+        assert!(small.get(&digest, t0 + Duration::from_secs(10)).is_none());
+
+        // A stale generation must never resurrect an absent entry.
+        let absent = Digest::from_bytes(b"never-admitted");
+        cache.record_write(absent, Some(t0 + Duration::from_secs(70)), t0, g, None);
+        assert!(!cache.contains_fresh(&absent, t0));
     }
 
     #[test]
