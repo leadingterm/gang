@@ -390,6 +390,7 @@ fn s3_defaults_apply_when_optional_keys_are_absent() -> TestResult {
     assert_eq!(config.tuning.retry_jitter_percent.get(), 50);
     assert_eq!(config.tuning.multipart_max_concurrent_uploads.get(), 10);
     assert_eq!(config.tuning.retry_buffer_per_request.get(), Bytes::mib(5));
+    assert_eq!(config.tuning.refresh_concurrency.get(), 32);
     assert_eq!(
         config.tuning.min_remaining_lifetime.get(),
         Duration::from_hours(12)
@@ -514,6 +515,8 @@ fn multipart_and_retry_delay_must_be_non_zero() {
     assert_all_rejected(
         [
             json!({"tuning": {"multipart_max_concurrent_uploads": 0}}),
+            json!({"tuning": {"refresh_concurrency": 0}}),
+            json!({"tuning": {"refresh_concurrency": 65536}}),
             json!({"tuning": {"retry_delay": "0s"}}),
         ],
         s3,

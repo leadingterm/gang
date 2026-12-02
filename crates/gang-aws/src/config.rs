@@ -4,7 +4,7 @@
 //! Every struct rejects unknown keys. Each tunable has a default, applied when its key is
 //! absent. The types of the fields enforce their bounds, so a config value that parses is valid.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_types::{
@@ -450,12 +450,14 @@ pub struct S3Tuning {
     pub multipart_max_concurrent_uploads: NonZeroU32,
     /// Bytes buffered per request so that a failed request can be retried. Defaults to 5 MiB.
     pub retry_buffer_per_request: NonZeroBytes,
-    /// Minimum remaining S3 object lifetime before a cached object is treated as missing.
+    /// Minimum remaining S3 object lifetime before a cached object needs a server-side refresh.
     /// Defaults to `12h`.
     pub min_remaining_lifetime: NonZeroDuration,
     /// Maximum concurrent `HeadObject` requests issued by `ContentStore::find_missing`.
     /// Defaults to `128`.
     pub head_concurrency: NonZeroUsize,
+    /// Maximum concurrent S3 self-copies per cache backend. Defaults to `32`.
+    pub refresh_concurrency: NonZeroU16,
     /// Maximum blob size uploaded in a single `PutObject` request; larger blobs stream through
     /// multipart upload. Must be at least `5MiB`. Defaults to `5MiB`.
     pub single_put_max: SinglePutMax,
@@ -499,6 +501,7 @@ impl Default for S3Tuning {
             retry_buffer_per_request: NonZeroBytes::mib(5),
             min_remaining_lifetime: NonZeroDuration::from_hours(12),
             head_concurrency: NonZeroUsize::MIN.saturating_add(127),
+            refresh_concurrency: NonZeroU16::MIN.saturating_add(31),
             single_put_max: SinglePutMax::MIN,
             existence_cache_entries: NonZeroUsize::MIN.saturating_add(1_048_575),
             existence_ttl: NonZeroDuration::from_hours(1),
