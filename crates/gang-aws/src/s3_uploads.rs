@@ -964,8 +964,16 @@ mod tests {
                     .await
                     .expect_err("reject truncated or oversized stream");
                 assert!(
-                    matches!(error, PortError::Backend(_)),
+                    matches!(error, PortError::Backend(_) | PortError::Unavailable(_)),
                     "unexpected error: {error}"
+                );
+                let direct_error = chunk_stream(ByteStream::from(vec![17; length]), head.size)
+                    .collect()
+                    .await
+                    .expect_err("chunk_stream must reject truncated or oversized body");
+                assert!(
+                    matches!(direct_error, PortError::Backend(_)),
+                    "unexpected direct chunk_stream error: {direct_error}"
                 );
             }
             objects.lock().lengths.insert(key, head.size + 1);
