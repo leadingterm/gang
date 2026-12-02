@@ -117,6 +117,9 @@ pub struct Completed {
     /// Identifier of the completed attempt.
     #[prost(string, tag = "1")]
     pub attempt: ::prost::alloc::string::String,
+    /// Per-attempt input hydration measurements, when available.
+    #[prost(message, optional, tag = "4")]
+    pub input_fetch: ::core::option::Option<InputFetchStats>,
     /// Terminal outcome of upload and publication.
     #[prost(oneof = "completed::Outcome", tags = "2, 3")]
     pub outcome: ::core::option::Option<completed::Outcome>,
@@ -135,6 +138,29 @@ pub mod completed {
         #[prost(message, tag = "3")]
         Status(super::super::super::super::super::google::rpc::Status),
     }
+}
+/// Input blob reads attributed to this attempt. Shared reads belong to the initiating attempt;
+/// resident cached-tree leases require no blob reads. Bytes are logical sizes, not wire bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct InputFetchStats {
+    /// Time spent hydrating inputs, in milliseconds.
+    #[prost(uint64, tag = "1")]
+    pub elapsed_millis: u64,
+    /// Successful reads from the fast CAS.
+    #[prost(uint64, tag = "2")]
+    pub local_blobs: u64,
+    /// Logical bytes read from the fast CAS.
+    #[prost(uint64, tag = "3")]
+    pub local_bytes: u64,
+    /// Remote reads that produced a stream, plus directories received via GetTree.
+    #[prost(uint64, tag = "4")]
+    pub remote_blobs: u64,
+    /// Logical size of remote reads, including streams not consumed to EOF.
+    #[prost(uint64, tag = "5")]
+    pub remote_bytes: u64,
+    /// Remote source used by this worker.
+    #[prost(enumeration = "InputFetchSource", tag = "6")]
+    pub remote_source: i32,
 }
 /// Periodic worker liveness message carrying cache statistics and memory capacity.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -376,6 +402,39 @@ pub struct CacheStats {
     /// Configured fast store eviction budget in bytes.
     #[prost(uint64, tag = "8")]
     pub budget_bytes: u64,
+}
+/// Source of remote input blob reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum InputFetchSource {
+    /// Remote source was not specified.
+    Unspecified = 0,
+    /// Direct access to the remote store, currently S3.
+    Direct = 1,
+    /// Reads relayed through the controller.
+    Controller = 2,
+}
+impl InputFetchSource {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "INPUT_FETCH_SOURCE_UNSPECIFIED",
+            Self::Direct => "INPUT_FETCH_SOURCE_DIRECT",
+            Self::Controller => "INPUT_FETCH_SOURCE_CONTROLLER",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "INPUT_FETCH_SOURCE_UNSPECIFIED" => Some(Self::Unspecified),
+            "INPUT_FETCH_SOURCE_DIRECT" => Some(Self::Direct),
+            "INPUT_FETCH_SOURCE_CONTROLLER" => Some(Self::Controller),
+            _ => None,
+        }
+    }
 }
 /// Reasons a worker declines an `Assign` offer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

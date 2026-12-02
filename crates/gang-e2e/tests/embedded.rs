@@ -3130,6 +3130,7 @@ fn wire_complete(
     ))?;
     stream.send(worker_wire::worker_message::Kind::Completed(
         worker_wire::Completed {
+            input_fetch: None,
             attempt: action.attempt.clone(),
             outcome: Some(worker_wire::completed::Outcome::Result(ActionResult {
                 exit_code: 0,

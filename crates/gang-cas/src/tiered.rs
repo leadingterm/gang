@@ -14,6 +14,7 @@ use futures::stream::{self, BoxStream};
 use gang_spi::EngineStore;
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
 use gang_types::Digest;
+use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 
@@ -41,6 +42,19 @@ pub enum FetchOutcome {
     Bypassed,
     /// The blob was absent from both [`DiskCas`] and the slow store.
     Missing,
+}
+
+/// Read activity attributed to one staging attempt, excluding directory and tree cache hits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadStats {
+    /// Resident blob hits, including reuse of another attempt's fill.
+    pub local_blobs: u64,
+    /// Logical bytes represented by those hits.
+    pub local_bytes: u64,
+    /// Remote blob reads issued by the attempt, including directory reads.
+    pub remote_blobs: u64,
+    /// Logical bytes represented by those reads, before storage or transport compression.
+    pub remote_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,12 +115,14 @@ impl std::error::Error for SharedPortError {
 #[derive(Debug)]
 pub struct Tiered<F, S> {
     inner: Arc<TieredInner<F, S>>,
+    reads: Option<Arc<Mutex<ReadStats>>>,
 }
 
 impl<F, S> Clone for Tiered<F, S> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            reads: self.reads.clone(),
         }
     }
 }
@@ -130,6 +146,7 @@ impl<F, S> Tiered<F, S> {
                 flight: SingleFlight::new(),
                 scope: BlockingScope::new(),
             }),
+            reads: None,
         }
     }
 
@@ -143,6 +160,44 @@ impl<F, S> Tiered<F, S> {
     #[must_use]
     pub fn slow(&self) -> &S {
         &self.inner.slow
+    }
+
+    /// Opens an attempt-local read tally while retaining the worker's shared cache and flights.
+    #[must_use]
+    pub fn track_reads(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            reads: Some(Arc::default()),
+        }
+    }
+
+    /// Returns the tracked read counts, or zeros for a handle without a tally.
+    #[must_use]
+    pub fn read_stats(&self) -> ReadStats {
+        self.reads
+            .as_deref()
+            .map_or_else(ReadStats::default, |reads| *reads.lock())
+    }
+
+    /// Accounts for a directory received outside the store through REAPI `GetTree`.
+    pub fn record_remote_directory(&self, bytes: u64) {
+        self.record_remote_read(bytes);
+    }
+
+    fn record_remote_read(&self, bytes: u64) {
+        if let Some(reads) = &self.reads {
+            let mut reads = reads.lock();
+            reads.remote_blobs += 1;
+            reads.remote_bytes += bytes;
+        }
+    }
+
+    fn record_local_hit(&self, bytes: u64) {
+        if let Some(reads) = &self.reads {
+            let mut reads = reads.lock();
+            reads.local_blobs += 1;
+            reads.local_bytes += bytes;
+        }
     }
 
     /// Signals cache-owned network and filesystem cancellation without stopping the shared store.
@@ -208,6 +263,7 @@ where
 
         if let Some(pin) = disk.pin_attempt(digest, executable) {
             disk.stats().record_local_read(digest.size());
+            self.record_local_hit(digest.size());
             return Ok(FetchOutcome::Cached(pin));
         }
 
@@ -225,6 +281,7 @@ where
                     if let Some(pin) = disk.pin_attempt(digest, executable) {
                         if !was_leader || outcome == FlightOutcome::CachedFromFast {
                             disk.stats().record_local_read(digest.size());
+                            self.record_local_hit(digest.size());
                         }
                         return Ok(FetchOutcome::Cached(pin));
                     }
@@ -258,7 +315,7 @@ where
             return Ok(true);
         }
 
-        let Some(stream) = self.inner.slow.read(digest, ByteRange::FULL).await? else {
+        let Some(stream) = self.read_slow(digest, ByteRange::FULL).await? else {
             return Ok(false);
         };
         disk.write_verified_direct(digest, stream, dest, executable)
@@ -301,7 +358,7 @@ where
             () = scope.cancelled() => {
                 return Err(PortError::unavailable("direct fetch cancelled"));
             }
-            result = self.inner.slow.read(digest, ByteRange::FULL) => result?,
+            result = self.read_slow(digest, ByteRange::FULL) => result?,
         };
         let Some(stream) = stream else {
             return Ok(false);
@@ -318,14 +375,14 @@ where
     ) -> Result<(FlightOutcome, bool), PortError> {
         let is_leader = Arc::new(AtomicBool::new(false));
         let leader_flag = Arc::clone(&is_leader);
-        let inner = Arc::clone(&self.inner);
+        let store = self.clone();
 
         let result = self
             .inner
             .flight
             .run_detached_cancellable(key, move |cancel| async move {
                 leader_flag.store(true, Ordering::Release);
-                fetch_into_disk(&inner, key.digest, executable, &cancel)
+                fetch_into_disk(&store, key.digest, executable, &cancel)
                     .await
                     .map_err(SharedPortError::new)
             })
@@ -334,10 +391,22 @@ where
 
         Ok((result, is_leader.load(Ordering::Acquire)))
     }
+
+    async fn read_slow(
+        &self,
+        digest: Digest,
+        range: ByteRange,
+    ) -> Result<Option<BlobStream>, PortError> {
+        let stream = self.inner.slow.read(digest, range).await?;
+        if let Some(stream) = &stream {
+            self.record_remote_read(stream.size);
+        }
+        Ok(stream)
+    }
 }
 
 async fn fetch_into_disk<F, S>(
-    inner: &TieredInner<F, S>,
+    store: &Tiered<F, S>,
     digest: Digest,
     executable: bool,
     cancel: &FlightCancel,
@@ -349,7 +418,8 @@ where
     if cancel.is_cancelled() {
         return Err(PortError::unavailable("cache fetch cancelled"));
     }
-    let disk = inner.fast.borrow();
+    let disk = store.disk();
+    let scope = &store.inner.scope;
     if disk.pin_attempt(digest, executable).is_some() {
         return Ok(FlightOutcome::CachedFromFast);
     }
@@ -361,7 +431,7 @@ where
         if let Some(stream) = read_cached_range_without_stats(disk, digest, ByteRange::FULL).await?
         {
             return match disk
-                .write_with_mode_scoped(digest, stream, executable, &inner.scope)
+                .write_with_mode_scoped(digest, stream, executable, scope)
                 .await?
             {
                 WriteOutcome::Cached => Ok(FlightOutcome::CachedFromFast),
@@ -375,14 +445,14 @@ where
         () = cancel.cancelled() => {
             return Err(PortError::unavailable("cache fetch cancelled"));
         }
-        result = inner.slow.read(digest, ByteRange::FULL) => result?,
+        result = store.read_slow(digest, ByteRange::FULL) => result?,
     };
     let Some(stream) = stream else {
         return Ok(FlightOutcome::Missing);
     };
 
     match disk
-        .write_with_mode_scoped(digest, stream, executable, &inner.scope)
+        .write_with_mode_scoped(digest, stream, executable, scope)
         .await?
     {
         WriteOutcome::Cached => {
@@ -431,11 +501,12 @@ where
         }
 
         if let Some(stream) = disk.read(digest, range).await? {
+            self.record_local_hit(stream.size);
             return Ok(Some(stream));
         }
 
         if !disk.can_admit(digest.size()) {
-            let slow_stream = self.inner.slow.read(digest, range).await?;
+            let slow_stream = self.read_slow(digest, range).await?;
             if let Some(stream) = &slow_stream {
                 disk.stats().record_slow_read(stream.size);
             }
@@ -448,7 +519,7 @@ where
             match outcome {
                 FlightOutcome::Missing => return Ok(None),
                 FlightOutcome::Bypassed => {
-                    let slow_stream = self.inner.slow.read(digest, range).await?;
+                    let slow_stream = self.read_slow(digest, range).await?;
                     if let Some(stream) = &slow_stream {
                         disk.stats().record_slow_read(stream.size);
                     }
@@ -465,10 +536,11 @@ where
                             return Ok(Some(stream));
                         }
                     } else if let Some(stream) = disk.read(digest, range).await? {
+                        self.record_local_hit(stream.size);
                         return Ok(Some(stream));
                     }
                     if !disk.can_admit(digest.size()) {
-                        let slow_stream = self.inner.slow.read(digest, range).await?;
+                        let slow_stream = self.read_slow(digest, range).await?;
                         if let Some(stream) = &slow_stream {
                             disk.stats().record_slow_read(stream.size);
                         }
@@ -728,7 +800,7 @@ mod tests {
     use parking_lot::Mutex;
     use tokio::sync::Notify;
 
-    use super::{FetchOutcome, Tiered};
+    use super::{FetchOutcome, ReadStats, Tiered};
     use crate::disk::DiskCas;
 
     struct TempDir {
@@ -1095,8 +1167,10 @@ mod tests {
         slow.set_read_gate(Arc::clone(&entered), Arc::clone(&release));
 
         let tiered = Tiered::new(fast.clone(), Arc::clone(&slow));
+        let leader_store = tiered.track_reads();
+        let follower_store = tiered.track_reads();
 
-        let mut leader = Box::pin(tiered.fetch_to_local(digest, false));
+        let mut leader = Box::pin(leader_store.fetch_to_local(digest, false));
         tokio::select! {
             biased;
             () = entered.notified() => {}
@@ -1105,7 +1179,7 @@ mod tests {
 
         let mut followers = Vec::new();
         for _ in 0..4 {
-            let mut follower = Box::pin(tiered.fetch_to_local(digest, false));
+            let mut follower = Box::pin(follower_store.fetch_to_local(digest, false));
             assert!(futures::poll!(follower.as_mut()).is_pending());
             followers.push(follower);
         }
@@ -1123,6 +1197,22 @@ mod tests {
         assert_eq!(stats.slow_read_bytes, digest.size());
         assert_eq!(stats.local_read_requests, 4);
         assert_eq!(stats.local_read_bytes, digest.size() * 4);
+        assert_eq!(
+            leader_store.read_stats(),
+            ReadStats {
+                remote_blobs: 1,
+                remote_bytes: digest.size(),
+                ..ReadStats::default()
+            }
+        );
+        assert_eq!(
+            follower_store.read_stats(),
+            ReadStats {
+                local_blobs: 4,
+                local_bytes: digest.size() * 4,
+                ..ReadStats::default()
+            }
+        );
         Ok(())
     }
 

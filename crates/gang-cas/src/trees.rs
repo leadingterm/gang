@@ -13,11 +13,13 @@ use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::io;
+use std::num::NonZeroUsize;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use futures::StreamExt as _;
 use gang_reapi::build::bazel::remote::execution::v2::Directory;
 use gang_reapi::from_proto;
 use gang_spi::{ByteRange, ContentStore, PortError, Rejection};
@@ -490,7 +492,7 @@ impl TreeCache {
     }
 
     /// Like [`Self::get_or_materialize`], but fetches any file blobs missing from [`DiskCas`]
-    /// through `tiered` first.
+    /// through `tiered` first, with at most `concurrency` file fetches in flight.
     ///
     /// Returns `Ok(None)` if any file in the subtree bypasses [`DiskCas`] (`FetchOutcome::Bypassed`)
     /// or if cache caps cannot be satisfied without evicting leased trees.
@@ -504,6 +506,7 @@ impl TreeCache {
         root: Digest,
         directories: &HashMap<Digest, Directory>,
         tiered: &Tiered<F, S>,
+        concurrency: NonZeroUsize,
     ) -> Result<Option<TreeLease>, PortError>
     where
         F: std::borrow::Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
@@ -519,11 +522,9 @@ impl TreeCache {
         }
 
         let tiered = tiered.clone();
-        let cas = self.inner.cas.clone();
         self.drive_materialization(root, plan, move |plan, cancel| {
             let tiered = tiered.clone();
-            let cas = cas.clone();
-            async move { fetch_tree_files(&plan, &cas, &tiered, &cancel).await }
+            async move { fetch_tree_files(&plan, &tiered, concurrency, &cancel).await }
         })
         .await
     }
@@ -598,8 +599,8 @@ impl TreeCache {
 
 async fn fetch_tree_files<F, S>(
     plan: &TreePlan,
-    cas: &DiskCas,
     tiered: &Tiered<F, S>,
+    concurrency: NonZeroUsize,
     cancel: &FlightCancel,
 ) -> Result<Option<Vec<CasPin>>, PortError>
 where
@@ -609,35 +610,41 @@ where
     // Keep earlier blobs resident until the materializer has acquired tree pins.
     let mut pins = Vec::new();
     let mut seen_keys = HashSet::new();
-    for file in &plan.files {
-        if file.digest.is_empty() {
-            continue;
-        }
-        let key = CacheKey::new(file.digest, BlobMode::from_executable(file.executable));
-        if !seen_keys.insert(key) {
-            continue;
-        }
-        if let Some(pin) = cas.pin_attempt(file.digest, file.executable) {
-            pins.push(pin);
-            continue;
-        }
-        let outcome = tokio::select! {
+    let mut files = plan.files.iter();
+    let keys = std::iter::from_fn(|| {
+        files.find_map(|file| {
+            let key = CacheKey::new(file.digest, BlobMode::from_executable(file.executable));
+            (!file.digest.is_empty() && seen_keys.insert(key)).then_some(key)
+        })
+    });
+    let mut fetched = futures::stream::iter(keys)
+        .map(|key| async move {
+            (
+                key.digest,
+                tiered
+                    .fetch_to_local(key.digest, key.mode.is_executable())
+                    .await,
+            )
+        })
+        .buffer_unordered(concurrency.get());
+    loop {
+        let next = tokio::select! {
             biased;
-            () = cancel.cancelled() => {
-                return Err(PortError::unavailable("tree fetch cancelled"));
-            }
-            result = tiered.fetch_to_local(file.digest, file.executable) => result?,
+            () = cancel.cancelled() => return Err(PortError::unavailable("tree fetch cancelled")),
+            next = fetched.next() => next,
         };
-        match outcome {
+        let Some((digest, outcome)) = next else {
+            return Ok(Some(pins));
+        };
+        match outcome? {
             FetchOutcome::Empty => {}
             FetchOutcome::Cached(pin) => pins.push(pin),
             FetchOutcome::Bypassed => return Ok(None),
             FetchOutcome::Missing => {
-                return Err(PortError::NotFound(gang_spi::Subject::Blob(file.digest)));
+                return Err(PortError::NotFound(gang_spi::Subject::Blob(digest)));
             }
         }
     }
-    Ok(Some(pins))
 }
 
 #[derive(Debug, Clone)]
@@ -1699,7 +1706,7 @@ mod tests {
         let digest = Digest::from_bytes(b"missing file");
         let (root, directories) = build_single_file_tree("file", digest, false)?;
         let result = cache
-            .get_or_materialize_from(root, &directories, &tiered)
+            .get_or_materialize_from(root, &directories, &tiered, std::num::NonZeroUsize::MIN)
             .await;
         assert!(
             matches!(result, Err(gang_spi::PortError::NotFound(gang_spi::Subject::Blob(found))) if found == digest)

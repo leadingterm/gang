@@ -532,7 +532,8 @@ async fn dispatch_inbound_frame(
                 .map_err(|_| InboundError::ControllerClosed)
         }
         WorkerKind::Completed(completed) => {
-            let (worker_completed, payload) = parse_completed_frame(completed, executed_meta)?;
+            let (worker_completed, payload) =
+                parse_reported_completion(completed, executed_meta, worker_id)?;
             controller
                 .worker_event_with_completion(
                     worker_key,
@@ -585,6 +586,31 @@ async fn dispatch_inbound_frame(
             .await
             .map_err(|_| InboundError::ControllerClosed),
     }
+}
+
+fn parse_reported_completion(
+    completed: proto::Completed,
+    executed_meta: &mut HashMap<AttemptId, ExecutedMeta>,
+    worker_id: &WorkerId,
+) -> Result<(WorkerCompleted, CompletionPayload), InboundError> {
+    let input_fetch = completed.input_fetch;
+    let parsed = parse_completed_frame(completed, executed_meta)?;
+    if let Some(stats) = input_fetch {
+        let remote_source = proto::InputFetchSource::try_from(stats.remote_source)
+            .map_or("UNKNOWN", |source| source.as_str_name());
+        tracing::info!(
+            %worker_id,
+            attempt_id = %parsed.0.attempt_id,
+            elapsed_millis = stats.elapsed_millis,
+            local_blobs = stats.local_blobs,
+            local_bytes = stats.local_bytes,
+            remote_blobs = stats.remote_blobs,
+            remote_bytes = stats.remote_bytes,
+            remote_source,
+            "worker input hydration finished"
+        );
+    }
+    Ok(parsed)
 }
 
 fn parse_register_frame(reg: proto::Register) -> Result<WorkerRegistration, Status> {
@@ -1042,6 +1068,7 @@ mod tests {
         let digest = Digest::from_bytes(b"missing blob");
         outbound
             .completed(proto::Completed {
+                input_fetch: None,
                 attempt: assign.attempt,
                 outcome: Some(CompletedOutcome::Status(
                     gang_reapi::missing_blobs_rpc_status(&[digest], "missing"),
@@ -1293,6 +1320,7 @@ mod tests {
         let mut status = gang_reapi::missing_blobs_rpc_status(&[], "missing");
         status.details[0].value = failure.encode_to_vec();
         let frame = proto::Completed {
+            input_fetch: None,
             attempt: AttemptId::from_random_bytes([33; 16]).to_string(),
             outcome: Some(CompletedOutcome::Status(status)),
         };
@@ -1697,6 +1725,14 @@ mod tests {
         };
         outbound
             .completed(proto::Completed {
+                input_fetch: Some(proto::InputFetchStats {
+                    elapsed_millis: 10,
+                    local_blobs: 2,
+                    local_bytes: 100,
+                    remote_blobs: 1,
+                    remote_bytes: 50,
+                    remote_source: proto::InputFetchSource::Direct.into(),
+                }),
                 attempt: assign.attempt.clone(),
                 outcome: Some(CompletedOutcome::Result(expected_result.clone())),
             })
@@ -1965,6 +2001,7 @@ mod tests {
             .await?;
         outbound
             .completed(proto::Completed {
+                input_fetch: None,
                 attempt: assign.attempt.clone(),
                 outcome: Some(CompletedOutcome::Result(ActionResult::default())),
             })
@@ -2081,6 +2118,7 @@ mod tests {
             .await?;
         outbound
             .completed(proto::Completed {
+                input_fetch: None,
                 attempt: rescue_assign.attempt,
                 outcome: Some(CompletedOutcome::Result(ActionResult {
                     exit_code: 0,
@@ -2288,6 +2326,7 @@ mod tests {
         gen2.tx
             .send(proto::WorkerMessage {
                 kind: Some(WorkerKind::Completed(proto::Completed {
+                    input_fetch: None,
                     attempt: assign.attempt,
                     outcome: Some(CompletedOutcome::Result(ActionResult {
                         exit_code: 0,
