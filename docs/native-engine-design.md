@@ -698,8 +698,12 @@ tree materialization.
   `PutObject`, `CompleteMultipartUpload`, `HeadObject`, and `GetObject`. `min_remaining_lifetime`
   (default `12h`) has identical meaning on `ContentStore::{read, find_missing}` and
   `ActionStore::get`: an object whose remaining S3 lifetime is at or below
-  `min_remaining_lifetime` is treated as absent, so clients re-upload before S3 lifecycle deletion
-  sweeps it. Freshly written objects whose remaining S3 lifetime is already at or below
+  `min_remaining_lifetime` is conditionally copied onto itself, preserving metadata, and is
+  treated as absent if the refresh fails. Same-key refreshes coalesce within a backend;
+  `refresh_concurrency` (default `32`) bounds concurrent copies. Legacy objects larger than
+  5 GiB fall back to re-upload; FastCDC chunks do not need multipart copies. The backend emits
+  attempted, succeeded, and failed counts and copy latency as structured cache log fields.
+  Freshly written objects whose remaining S3 lifetime is already at or below
   `min_remaining_lifetime` fail closed with `AwsError::ExpirationTooShort` (`PortError::Config`).
 - Reads of a whole blob verify SHA-256 while streaming; a mismatch ends the stream with
   `PortError` (data loss), logged with the key. Ranged reads are not verifiable and are not
