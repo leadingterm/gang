@@ -803,7 +803,7 @@ impl Reconciler {
         }
         let available = budget.saturating_sub(census.busy_cordons);
         if available == 0 {
-            return true;
+            return awaiting_replacement;
         }
         let max = view.policy.instances.max().get();
         let target = view.needed.max(view.ceiling).max(self.planner.work(index));

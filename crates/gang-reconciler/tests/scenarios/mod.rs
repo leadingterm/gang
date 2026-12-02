@@ -11,7 +11,10 @@ use gang_reconciler::{Action, DrainReason, NeedCause, PlanStep, TerminationCause
 use gang_spi::{InstanceGeneration, ScalingEventKind, TerminationMode, WorkerState};
 use gang_testkit::{TestResult, scheduled_minimum, worker_id};
 use gang_types::health::CLIENT_REROUTE_BOUND;
-use gang_types::{FleetSet, InstanceId, InstanceLifecycle, Isa, ScalingCause, WorkerId};
+use gang_types::property::MILLICORES_PER_CORE;
+use gang_types::{
+    ActionResources, FleetSet, InstanceId, InstanceLifecycle, Isa, ScalingCause, WorkerId,
+};
 
 use crate::support::{ARM, Harness, X86, policy, policy_named};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
@@ -103,6 +106,61 @@ fn rollout_budget_refills_without_losing_serving_capacity() -> TestResult {
             .filter(|worker| !worker.draining)
             .count(),
         4
+    );
+    Ok(())
+}
+
+#[test]
+fn exhausted_rollout_budget_allows_idle_surplus_to_drain() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(3).unwrap())?;
+    let idle_timeout = policy.idle_timeout;
+    let full_cpu = u64::from(policy.vcpus_per_instance.get()) * MILLICORES_PER_CORE;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    for (name, generation) in [
+        ("old-draining", InstanceGeneration::Stale),
+        ("old-serving", InstanceGeneration::Stale),
+        ("current-first", InstanceGeneration::Current),
+        ("current-second", InstanceGeneration::Current),
+    ] {
+        serve(&mut h, name, secs(60))?;
+        h.supply_mut(X86)?.instances.last_mut().unwrap().generation = generation;
+    }
+    h.set_running("old-draining", 1)?;
+    h.set_running("old-serving", 1)?;
+    h.set_draining("old-draining", true)?;
+    h.snapshot.cordons[0].replacing = true;
+    h.queue_sized(
+        X86,
+        3,
+        ActionResources {
+            cpu_millicores: full_cpu,
+            ..ActionResources::default()
+        },
+    )?;
+    assert!(h.run().is_empty());
+    h.advance(idle_timeout + secs(1));
+    assert!(
+        h.run().is_empty(),
+        "live demand still needs all serving capacity"
+    );
+
+    h.snapshot.queued.clear();
+    assert_eq!(
+        changes(&h.run()),
+        vec![
+            Change::Drain(X86, "current-first".into(), DrainReason::IdleTimeout),
+            Change::Drain(X86, "current-second".into(), DrainReason::IdleTimeout),
+        ],
+    );
+    assert_eq!(
+        h.snapshot
+            .cordons
+            .iter()
+            .filter(|cordon| cordon.replacing)
+            .count(),
+        1
     );
     Ok(())
 }
