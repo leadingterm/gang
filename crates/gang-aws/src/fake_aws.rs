@@ -214,14 +214,6 @@ impl FakeAws {
         imds_client(http_client(), UNREACHABLE_DEADLINE, Some(&self.endpoint))
     }
 
-    /// Returns a client with a test-controlled request timeout.
-    pub(crate) fn imds_client_with_timeout(
-        &self,
-        timeout: NonZeroDuration,
-    ) -> Result<aws_config::imds::Client, AwsError> {
-        imds_client(http_client(), timeout, Some(&self.endpoint))
-    }
-
     /// Stops the endpoint so subsequent requests fail with a connection I/O error.
     pub(crate) async fn stop(&mut self) {
         self.server.abort();
@@ -235,11 +227,6 @@ impl FakeAws {
     pub(crate) fn state(&self) -> MutexGuard<'_, FakeState> {
         self.state.lock()
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum TokenFailure {
-    Timeout,
 }
 
 /// One account-wide Auto Scaling request-start window, shared by every client.
@@ -302,10 +289,6 @@ pub(crate) struct FakeState {
     pub(crate) group_tag: Option<String>,
     /// Failures by operation name; each matching call is answered with the failure.
     pub(crate) failures: HashMap<&'static str, FakeFailure>,
-    /// Transport failure injected into the IMDS token request.
-    pub(crate) token_failure: Option<TokenFailure>,
-    /// Signals that the token endpoint has received a request.
-    pub(crate) token_started: Arc<tokio::sync::Notify>,
     /// Every request received, in order.
     pub(crate) requests: Vec<FakeRequest>,
     /// Optional account-wide Auto Scaling quota and its rejected requests.
@@ -359,8 +342,6 @@ impl Default for FakeState {
             fleet_tag: None,
             group_tag: None,
             failures: HashMap::new(),
-            token_failure: None,
-            token_started: Arc::new(tokio::sync::Notify::new()),
             requests: Vec::new(),
             account_quota: None,
             throttled: Vec::new(),
@@ -1574,15 +1555,6 @@ fn json_parameters(body: &[u8]) -> Parameters {
 
 /// `PUT /latest/api/token`: issues the session token with the TTL header `IMDSv2` requires.
 async fn imds_token(State(state): State<Shared>) -> Response {
-    let failure = {
-        let guard = state.lock();
-        guard.token_started.notify_one();
-        guard.token_failure
-    };
-    match failure {
-        Some(TokenFailure::Timeout) => return std::future::pending().await,
-        None => {}
-    }
     match dispatch(
         &state,
         IMDS_TOKEN_OPERATION,

@@ -295,8 +295,20 @@ fn imds_error(error: ImdsError) -> AwsError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use aws_sdk_autoscaling::config::{AsyncSleep, Sleep};
+    use aws_smithy_runtime_api::client::http::{
+        HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
+    };
+    use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+    use aws_smithy_runtime_api::client::result::ConnectorError;
+    use gang_clock::{Clock, TestClock};
+
     use super::*;
-    use crate::fake_aws::{FakeAws, FakeFailure, TokenFailure};
+    use crate::fake_aws::{FakeAws, FakeFailure};
     use crate::names::FleetTagKey;
 
     const INSTANCE_ID: &str = "i-0123456789abcdef0";
@@ -756,16 +768,68 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
+    #[derive(Debug, Clone)]
+    struct ImdsSleep(Arc<TestClock>);
+
+    impl AsyncSleep for ImdsSleep {
+        fn sleep(&self, duration: Duration) -> Sleep {
+            Sleep::new(self.0.sleep_until(self.0.monotonic() + duration))
+        }
+    }
+
+    #[derive(Debug)]
+    struct StalledToken {
+        clock: ImdsSleep,
+        read_timeout: Duration,
+    }
+
+    impl HttpConnector for StalledToken {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            assert_eq!(request.method(), "PUT");
+            assert_eq!(request.uri(), "http://imds.test/latest/api/token");
+            let sleep = self.clock.sleep(self.read_timeout);
+            HttpConnectorFuture::new(async move {
+                sleep.await;
+                Err(ConnectorError::timeout(Box::new(std::io::Error::from(
+                    std::io::ErrorKind::TimedOut,
+                ))))
+            })
+        }
+    }
+
+    #[tokio::test]
     async fn timed_out_token_put_is_transient() -> Result<(), Box<dyn std::error::Error>> {
-        let fake = FakeAws::start().await?;
-        fake.state().token_failure = Some(TokenFailure::Timeout);
-        let started = fake.state().token_started.clone();
-        let client = fake.imds_client_with_timeout(NonZeroDuration::from_hours(24))?;
-        let task = tokio::spawn(async move { client.get(TARGET_LIFECYCLE_PATH).await });
-        started.notified().await;
-        tokio::time::advance(std::time::Duration::from_hours(24)).await;
-        let error = task.await?.err().ok_or("expected token failure")?;
+        let clock = Arc::new(TestClock::default());
+        let transport_clock = ImdsSleep(Arc::clone(&clock));
+        let http = http_client_fn(move |settings, _| {
+            SharedHttpConnector::new(StalledToken {
+                clock: transport_clock.clone(),
+                read_timeout: settings.read_timeout().expect("IMDS read deadline"),
+            })
+        });
+        let timeout = Duration::from_secs(1);
+        let config = ProviderConfig::no_configuration()
+            .with_http_client(http)
+            .with_sleep_impl(ImdsSleep(Arc::clone(&clock)));
+        let client = Client::builder()
+            .configure(&config)
+            .endpoint("http://imds.test")?
+            .read_timeout(timeout)
+            .max_attempts(1)
+            .build();
+        let mut query = std::pin::pin!(client.get(TARGET_LIFECYCLE_PATH));
+        assert!(
+            futures::poll!(query.as_mut()).is_pending(),
+            "token PUT did not stall"
+        );
+        clock.advance(timeout);
+        let Poll::Ready(Err(error)) = futures::poll!(query.as_mut()) else {
+            return Err("token PUT did not fail at its read deadline".into());
+        };
+        assert!(
+            matches!(&error, ImdsError::FailedToLoadToken(token) if token.is_dispatch_failure()),
+            "expected a token transport timeout, got {error:?}"
+        );
         assert!(matches!(
             imds_error(error),
             AwsError::Call(CallError::Transient { .. })
