@@ -461,6 +461,22 @@ impl ControllerHandle {
 
     // ---- Control-plane methods (WP D6: engine.rs / SchedulerPort) ----
 
+    /// Looks up one live or retained operation by public resource name.
+    ///
+    /// # Errors
+    /// Returns [`PortError::Unavailable`] if the controller cannot answer.
+    pub async fn operation_attribution(
+        &self,
+        name: OperationName,
+    ) -> Result<Option<gang_spi::OperationAttribution>, PortError> {
+        let permit = self.reserve_control().await?;
+        let (reply, response) = oneshot::channel();
+        permit.send(ControlMsg::Operation { name, reply });
+        response
+            .await
+            .map_err(|_| PortError::unavailable(ControllerClosed))
+    }
+
     /// Projects current scheduler state into `into`, reusing its buffers.
     ///
     /// # Errors
@@ -1487,6 +1503,7 @@ mod tests {
                 result: Some(action_result.clone()),
                 exit_code: 0,
                 error: false,
+                ..CompletionPayload::default()
             }),
         )
         .await;

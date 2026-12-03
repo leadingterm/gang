@@ -367,7 +367,8 @@ The [lazy input tree design](VFS.md) specifies the proposed read-only lower view
   | `min_targets` | 5 | Distinct measured siblings required, from 1 through `max_targets`. |
   | `max_targets` | 16 | Recent targets retained per cohort, from `min_targets` through 255. |
   | `percentile_cap` | 80 | Maximum percentile selected from the sibling distribution; 1 through 100. |
-  | `retain_completed_for` | `60s` | Completed-job retention, positive whole seconds. |
+  | `retain_completed_for` | `1h` | Terminal operation retention, positive whole seconds, subject to the memory ceiling. |
+  | `retained_operations_memory_budget` | `384MiB` | Hard charged byte ceiling for retained operation attribution, results and failures, nonzero. |
   | `max_job_retries` | 3 | Retry budget for retryable worker completions, nonzero. |
   | `max_worker_loss_retries` | 10 | Worker-loss retry budget, nonzero. |
   | `timeout` | `20m` | Action timeout, positive whole seconds. |
@@ -864,6 +865,14 @@ Space-Saving increments a present target; a new target enters with one miss and 
 `State.builds` is the basic view of builds active within the recent window, ordered by name and capped at `max_live`; independent observation refreshes it even when a pass is blocked. Running and queued action rows carry their first submitter's build when attributable. Attributed cache transfers enter the build and mnemonic usage. `Delta.builds` is keyed by name. The Builds and Build dashboard pages show these live records; [docs/API.md](API.md#builds) specifies their wire views and limits.
 The Builds page pages held idle builds with **Load earlier**.
 A session with `builds.read` but without `state.read` has no state stream, so the client reloads the loaded Builds pages and the open Build together every 5 seconds (`BUILDS_REFRESH_MS` in ui/src/client.ts); while a page's reload fails, that page says so and gives the time its builds are as of, and a refused reload (401 or 403) is classified through `GET /v1/session` as a failed stream is.
+
+#### Operation retention
+
+`GET /v1/operations/{operation}` requires `builds.read` and returns attribution independently of whether the build summary is still held. A live operation is always retrievable while the controller serves it. A terminal operation's reply and attribution move into one retention store; the scheduler releases its terminal index and the REAPI lookup reuses that store, including the original action digest. This store is in memory and is not transferred across controller terms.
+
+The monotonic age from terminal transition is bounded by `[actions] retain_completed_for`. Charged memory includes entry and index overhead, attribution and attempts, encoded action results, and retained failure payloads. If a new entry would exceed `[actions] retained_operations_memory_budget`, expired entries are removed first, then the oldest completions until it fits. An entry larger than the entire budget is not retained and counts as a `budget` eviction without evicting other entries. Both lookups return `NOT_FOUND` after eviction; subscriptions already attached still receive their terminal update. The controller's structured log sink reports the current charged retained bytes and cumulative evictions by reason (`expired` or `budget`) on scheduler snapshots, at most once a minute.
+
+The attempt history keeps at most the newest `[actions] max_job_retries + 1` finished attempts, even when disk escalation or worker loss permits additional attempts. It reports how many earlier attempts were discarded. Attempt facts come from scheduler transitions and worker reports. A late worker report may fill in measurements for an attempt still retained, without changing its outcome or extending retention. Unknown phases and staging counts are absent. The API never copies raw status details, action inputs, environment values, file paths, logs, or output contents into attribution. The build fold and its retention are unchanged.
 
 Fleet state carries optional `launchFailure` (`reason`); the fleet row shows `can't launch` and `{inService} of {desired} · {reason}`. Queued actions carry optional `refusal`, displayed as a caution. The public gRPC listener decodes Bazel's `RequestMetadata`, so running and queued actions carry the target and mnemonic from the request. The worker detail running table shows `Target`, `Mnemonic`, and `Running`; a missing target falls back to the first 12 digest hex characters and a missing mnemonic to `—`. A worker is shown by its instance, or by its full id when it names no instance. Scaling events show `launchFailed` as `{from} of {to} launched` with the reason and `withdrawn` as `{from} → {to}`. Every section header is one component (fixed height, title on one line, an optional aside that never changes the height), and fleet names and worker, instance and fleet ids in rows and cells stay on one line, truncated with their full text as a title.
 

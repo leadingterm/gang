@@ -50,6 +50,7 @@ mod info;
 mod leadership;
 mod listeners;
 mod login;
+mod operation;
 mod principals;
 mod protection;
 mod proxy_protocol;

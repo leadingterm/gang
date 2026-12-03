@@ -147,6 +147,13 @@ pub enum Effect {
     AuditGateTier(GateAudit),
     /// Emit a completed-attempt execution observation for the build observer sink.
     RecordObservation(CompletedObservation),
+    /// Record an attempt ended by a controller transition rather than a worker result.
+    RecordAttempt {
+        /// Operation the attempt belongs to.
+        operation: OperationKey,
+        /// Redacted attempt facts known to the scheduler.
+        attempt: gang_spi::AttemptAttribution,
+    },
 }
 
 /// Caller-owned reusable buffer of [`Effect`] directives (`§5.1`).

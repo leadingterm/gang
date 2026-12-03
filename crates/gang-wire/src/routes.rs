@@ -417,6 +417,18 @@ routes! {
         rate_limited: false,
     };
 
+    /// `GET /v1/operations/{operation}`: retrieves operation timing and attempt attribution.
+    GET_OPERATION = GetOperation {
+        method: Method::Get,
+        template: "/v1/operations/{operation}",
+        collection: name::Operations,
+        permission: Some(Permission::BuildsRead),
+        request: None,
+        response: "Operation",
+        cookie: true,
+        rate_limited: false,
+    };
+
     /// `GET /v1/state`: the current state. Requires `state.read`; may be identified by the session
     /// cookie.
     GET_STATE = GetState {
@@ -672,6 +684,7 @@ mod tests {
             "/v1/events",
             "/v1/builds",
             "/v1/builds/{build}",
+            "/v1/operations/{operation}",
         ];
         expected.sort_unstable();
         assert_eq!(paths, expected);
@@ -680,6 +693,7 @@ mod tests {
     #[test]
     fn cookie_eligibility_matches_request_paths() {
         assert!(accepts_cookie(&Method::Get, "/v1/builds/0123456789abcdef"));
+        assert!(accepts_cookie(&Method::Get, "/v1/operations/example"));
         assert!(accepts_cookie(&Method::Get, "/v1/state"));
         assert!(!accepts_cookie(&Method::Post, "/v1/principals/x:revoke"));
         assert!(!accepts_cookie(&Method::Get, "/v1/unknown"));
@@ -733,6 +747,7 @@ mod tests {
                 ("/v1/events", Some("events.read")),
                 ("/v1/builds", Some("builds.read")),
                 ("/v1/builds/{build}", Some("builds.read")),
+                ("/v1/operations/{operation}", Some("builds.read")),
                 ("/v1/state", Some("state.read")),
                 ("/v1/state:watch", Some("state.read")),
                 ("/v1/session", None),
@@ -761,6 +776,7 @@ mod tests {
                 route.template.starts_with("/v1/principals/")
                     || route.template.starts_with("/v1/certificates/")
                     || route.template.starts_with("/v1/builds/")
+                    || route.template.starts_with("/v1/operations/")
                     || route
                         .template
                         .starts_with("/v1/deviceAuthorizations/{deviceAuthorization}"),

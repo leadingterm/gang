@@ -250,6 +250,7 @@ fn round_trip(name: &str, value: &Value) -> Result<Value, String> {
         "ListEventsResponse" => through::<ListEventsResponse>(value),
         "ListBuildsResponse" => through::<gang_wire::ListBuildsResponse>(value),
         "Build" => through::<gang_wire::Build>(value),
+        "Operation" => through::<gang_wire::Operation>(value),
         "State" => through::<State>(value),
         "Session" => through::<Session>(value),
         "ErrorResponse" => through::<ErrorResponse>(value),
@@ -794,6 +795,7 @@ fn request_for(method: &str, route: &Route, token: &AccessToken) -> Request<ApiR
         gang_wire::routes::RouteId::GetBuild => {
             gang_wire::routes::GET_BUILD.path(&fixture_build().origin().build.id())
         }
+        gang_wire::routes::RouteId::GetOperation => "/v1/operations/fixture".to_owned(),
         _ => route.template.to_owned(),
     };
     api_request(method, &path, Some(token), body)

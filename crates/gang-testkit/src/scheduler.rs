@@ -332,6 +332,7 @@ struct SchedulerState {
     snapshot_hold: Option<oneshot::Receiver<()>>,
     /// The actions `actions` reports.
     actions: ActionsView,
+    operation: Option<gang_spi::OperationAttribution>,
     /// Live learned histories in recency order.
     history: Vec<LearnedHistory>,
     /// The operations that fail.
@@ -503,6 +504,11 @@ struct ControlAcquisition {
 }
 
 impl FakeScheduler {
+    /// Sets the operation available to the attribution API fixture.
+    pub fn set_operation_attribution(&self, operation: Option<gang_spi::OperationAttribution>) {
+        self.state.lock().operation = operation;
+    }
+
     /// Creates a scheduler whose worker endpoint uses the `grpcs` scheme, as a worker with TLS
     /// dials.
     ///
@@ -579,6 +585,7 @@ impl FakeScheduler {
                 clock: None,
                 snapshot_hold: None,
                 actions: ActionsView::default(),
+                operation: None,
                 history: Vec::new(),
                 failing: Failing::default(),
                 finish_controller: false,
@@ -805,6 +812,19 @@ impl FakeScheduler {
 }
 
 impl SchedulerPort for FakeScheduler {
+    async fn operation_attribution(
+        &self,
+        name: gang_types::OperationName,
+    ) -> Result<Option<gang_spi::OperationAttribution>, PortError> {
+        Ok(self
+            .state
+            .lock()
+            .operation
+            .as_ref()
+            .filter(|operation| operation.name == name)
+            .cloned())
+    }
+
     fn learned_history_byte_limit(&self) -> Result<NonZeroUsize, PortError> {
         Ok(NonZeroUsize::MAX)
     }

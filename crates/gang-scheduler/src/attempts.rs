@@ -14,7 +14,10 @@ use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
 use gang_config::ActionsConfig;
-use gang_types::{ActionResources, AttemptId, Bytes, Digest, NonZeroBytes, OperationName};
+use gang_spi::{AttemptAttribution, AttemptOutcome, ExecutionTimes};
+use gang_types::{
+    ActionResources, AttemptId, Bytes, Digest, NonZeroBytes, OperationName, WorkerId,
+};
 
 use crate::admission::ActionProfile;
 use crate::capacity::CapacityCatalog;
@@ -550,6 +553,43 @@ pub struct Attempts {
 }
 
 impl Attempts {
+    pub(crate) fn attribution(
+        &self,
+        key: AttemptKey,
+        worker: &WorkerId,
+        finished_at: Timestamp,
+        outcome: AttemptOutcome,
+    ) -> Option<(OperationKey, AttemptAttribution)> {
+        let attempt = self.get(key)?;
+        Some((
+            attempt.operation,
+            AttemptAttribution {
+                id: attempt.id.clone(),
+                worker: worker.clone(),
+                dispatched_at: attempt.dispatched_at.wall,
+                accepted_at: attempt.accepted_at.map(|accepted| accepted.wall),
+                finished_at,
+                times: ExecutionTimes::default(),
+                outcome,
+                input_fetch: None,
+            },
+        ))
+    }
+
+    pub(crate) fn lost_attributions<'a>(
+        &'a self,
+        worker: WorkerKey,
+        id: &'a WorkerId,
+        finished_at: Timestamp,
+    ) -> impl Iterator<Item = (OperationKey, AttemptAttribution)> + 'a {
+        self.worker_attempts(worker).iter().filter_map(move |&key| {
+            if !self.get(key)?.owns_operation() {
+                return None;
+            }
+            self.attribution(key, id, finished_at, AttemptOutcome::WorkerLost)
+        })
+    }
+
     pub(crate) fn ratchet_inflight(
         &mut self,
         worker_key: WorkerKey,

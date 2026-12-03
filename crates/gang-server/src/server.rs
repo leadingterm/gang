@@ -985,7 +985,7 @@ pub struct Server<D: Deployment> {
     provisioner: D::Provisioner,
     fleets: Fleets<D::Plugins>,
     cache: D::Cache,
-    scheduler: D::Scheduler,
+    scheduler: Arc<D::Scheduler>,
     listeners: Listeners<D::Listener>,
     health: Option<D::Listener>,
     public: PublicService<D>,
@@ -1077,6 +1077,14 @@ impl<D: Deployment> Server<D> {
             &core.host,
         )
         .await?;
+        let scheduler = Arc::new(parts.scheduler);
+        let operation_lookup: crate::operation::OperationLookup = {
+            let scheduler = Arc::clone(&scheduler);
+            Arc::new(move |name| {
+                let scheduler = Arc::clone(&scheduler);
+                Box::pin(async move { scheduler.operation_attribution(name).await })
+            })
+        };
         let public = public_service(
             &core,
             (info, &revoked_certificates),
@@ -1084,13 +1092,14 @@ impl<D: Deployment> Server<D> {
             (dashboard.as_ref(), settings.login),
             readiness.clone(),
             &builds,
+            operation_lookup,
         );
         Ok(Self {
             data_plane: None,
             provisioner: parts.provisioner,
             fleets: parts.fleets,
             cache: parts.cache,
-            scheduler: parts.scheduler,
+            scheduler,
             listeners: parts.listeners,
             health: None,
             public,
@@ -1364,6 +1373,7 @@ fn public_service<K: Stack>(
     browser: (Option<&Dashboard>, Option<LoginSettings>),
     readiness: Readiness,
     builds: &BuildsCell,
+    operations: crate::operation::OperationLookup,
 ) -> PublicService<K> {
     let (info, revoked_certificates) = initial;
     let (roles, limits, rate_limit) = settings;
@@ -1377,6 +1387,7 @@ fn public_service<K: Stack>(
         limits,
         dashboard: dashboard.map(Dashboard::api),
         builds: builds.clone(),
+        operations,
         limiter: Arc::new(RateLimiter::new(rate_limit, Arc::clone(&core.host.clock))),
         login_provider: None,
         device: None,

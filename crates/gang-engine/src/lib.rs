@@ -19,6 +19,7 @@ mod reapi_capabilities;
 mod reapi_cas;
 mod reapi_execution;
 mod refusals;
+mod retention;
 mod serve;
 mod standing;
 #[cfg(test)]

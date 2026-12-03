@@ -34,6 +34,7 @@ mod event;
 mod frame;
 mod known;
 pub mod name;
+mod operation;
 pub mod page;
 mod permission;
 mod principal;
@@ -68,6 +69,9 @@ pub use frame::{
     SNAPSHOT_EVENT, TICK_EVENT, Tick,
 };
 pub use known::Known;
+pub use operation::{
+    Operation, OperationAttempt, OperationOutcome, OperationPhases, StagingSource, StagingTelemetry,
+};
 pub use permission::Permission;
 pub use principal::{ListPrincipalsResponse, Principal, RevokePrincipalResponse};
 pub use role::{ListRolesResponse, Role};

@@ -400,6 +400,7 @@ async fn warning_api_fixture() -> (
         limits: settings.limits,
         dashboard: Some(dashboard.api()),
         builds: crate::builds::BuildsCell::new(&gang_config::BuildsConfig::default()),
+        operations: crate::operation::empty_lookup(),
         limiter: Arc::new(RateLimiter::new(
             &settings.rate_limit,
             Arc::clone(&harness.clock),

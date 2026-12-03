@@ -12,7 +12,7 @@ use gang_clock::Tick;
 use crate::attempts::{
     AckTimeoutOutcome, AttemptDeadlineOutcome, Attempts, KillDirective, PublishEvent,
 };
-use crate::operations::{Now, OperationKey, OperationStage, Operations};
+use crate::operations::{ClientLessExpiry, Now, OperationKey, OperationStage, Operations};
 use crate::queue::OperationQueue;
 use crate::workers::{WorkerKey, WorkerRegistry};
 
@@ -184,6 +184,8 @@ impl TimerQueue {
 /// Side effects produced by [`on_timer`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimerEffects {
+    /// Attempts ended by the scheduler rather than a worker completion.
+    pub finished_attempts: Vec<(OperationKey, gang_spi::AttemptAttribution)>,
     /// Worker kills to transmit (`AckTimeout`, `DeadlineExceeded`, or `Cancelled`).
     pub kills: Vec<KillDirective>,
     /// Workers disconnected due to `worker_timeout`.
@@ -194,6 +196,59 @@ pub struct TimerEffects {
     pub dropped_operations: Vec<OperationKey>,
     /// Terminal or stage-transition events to publish to operation watchers.
     pub publish: Vec<PublishEvent>,
+}
+
+impl TimerEffects {
+    fn record_client_less_expiry(
+        &mut self,
+        expired: &ClientLessExpiry,
+        timers: &mut TimerQueue,
+        attempts: &mut Attempts,
+        workers: &WorkerRegistry,
+        now: Now,
+    ) {
+        match expired.previous_stage {
+            OperationStage::Queued => self.dropped_operations.push(expired.key),
+            OperationStage::Running => {
+                if expired.needs_kill
+                    && let Some(kill) = attempts.mark_cancelled_kill(expired.key)
+                {
+                    self.record_live_kill(
+                        timers,
+                        attempts,
+                        workers,
+                        kill,
+                        now,
+                        gang_spi::AttemptOutcome::Cancelled,
+                    );
+                }
+            }
+            OperationStage::Completed | OperationStage::Cancelled => return,
+        }
+        self.publish.push(PublishEvent::Cancelled {
+            operation: expired.key,
+        });
+    }
+
+    fn record_live_kill(
+        &mut self,
+        timers: &mut TimerQueue,
+        attempts: &Attempts,
+        workers: &WorkerRegistry,
+        kill: KillDirective,
+        now: Now,
+        outcome: gang_spi::AttemptOutcome,
+    ) {
+        timers.disarm(TimerSubject::Ack(kill.attempt_key));
+        self.finished_attempts.extend(timer_attribution(
+            attempts,
+            workers,
+            kill.attempt_key,
+            now,
+            outcome,
+        ));
+        self.kills.push(kill);
+    }
 }
 
 /// Fires all timers in `timers` due at `now`, updating `attempts`, `operations`, `queue`, and
@@ -219,6 +274,13 @@ pub fn on_timer(
     for item in due {
         match item.subject {
             TimerSubject::Ack(attempt_key) => {
+                let attribution = timer_attribution(
+                    attempts,
+                    workers,
+                    attempt_key,
+                    now,
+                    gang_spi::AttemptOutcome::AckTimeout,
+                );
                 if let AckTimeoutOutcome::TimedOut {
                     operation,
                     kill,
@@ -233,6 +295,7 @@ pub fn on_timer(
                     workers,
                 ) {
                     timers.disarm(TimerSubject::AttemptDeadline(attempt_key));
+                    effects.finished_attempts.extend(attribution);
                     effects.kills.push(kill);
                     if requeued {
                         effects.requeued_operations.push(operation);
@@ -246,15 +309,24 @@ pub fn on_timer(
                 if let AttemptDeadlineOutcome::Expired { kill, publish, .. } =
                     attempts.on_attempt_deadline(attempt_key, operations, queue, workers)
                 {
-                    timers.disarm(TimerSubject::Ack(attempt_key));
-                    effects.kills.push(kill);
+                    effects.record_live_kill(
+                        timers,
+                        attempts,
+                        workers,
+                        kill,
+                        now,
+                        gang_spi::AttemptOutcome::Deadline,
+                    );
                     if let Some(publish) = publish {
                         effects.publish.push(publish);
                     }
                 }
             }
             TimerSubject::Worker(worker_key) => {
-                if workers.disconnect(worker_key).is_some() {
+                if let Some(worker) = workers.disconnect(worker_key) {
+                    effects
+                        .finished_attempts
+                        .extend(attempts.lost_attributions(worker_key, &worker.id, now.wall));
                     effects.timed_out_workers.push(worker_key);
                     let loss = attempts.on_worker_lost(
                         worker_key,
@@ -276,32 +348,24 @@ pub fn on_timer(
                     client_action_timeout,
                     queue,
                 ) {
-                    match expired.previous_stage {
-                        OperationStage::Queued => {
-                            effects.dropped_operations.push(expired.key);
-                            effects.publish.push(PublishEvent::Cancelled {
-                                operation: expired.key,
-                            });
-                        }
-                        OperationStage::Running => {
-                            if expired.needs_kill
-                                && let Some(kill) = attempts.mark_cancelled_kill(expired.key)
-                            {
-                                timers.disarm(TimerSubject::Ack(kill.attempt_key));
-                                effects.kills.push(kill);
-                            }
-                            effects.publish.push(PublishEvent::Cancelled {
-                                operation: expired.key,
-                            });
-                        }
-                        OperationStage::Completed | OperationStage::Cancelled => {}
-                    }
+                    effects.record_client_less_expiry(&expired, timers, attempts, workers, now);
                 }
             }
         }
     }
 
     effects
+}
+
+fn timer_attribution(
+    attempts: &Attempts,
+    workers: &WorkerRegistry,
+    key: crate::attempts::AttemptKey,
+    now: Now,
+    outcome: gang_spi::AttemptOutcome,
+) -> Option<(OperationKey, gang_spi::AttemptAttribution)> {
+    let worker = workers.get(attempts.get(key)?.worker)?;
+    attempts.attribution(key, &worker.id, now.wall, outcome)
 }
 
 #[cfg(test)]

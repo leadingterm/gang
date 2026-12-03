@@ -10,9 +10,9 @@ use gang_spi::{ScalingAuditEvent, ScalingEventKind, StateRepositoryPort};
 use gang_testkit::{Controller, FakeRepository, TestResult, worker_id};
 use gang_types::{AccessToken, FleetName, Proof, ProviderName, ScalingCause};
 use gang_wire::routes::{
-    AUTHENTICATE_SESSION, CREATE_CERTIFICATE, GET_BUILD, GET_SERVER, GET_SESSION, GET_STATE,
-    LIST_BUILDS, LIST_EVENTS, LIST_PRINCIPALS, LIST_ROLES, RESTORE_PRINCIPAL, REVOKE_CERTIFICATE,
-    REVOKE_PRINCIPAL, ROUTES, Route, WATCH_STATE,
+    AUTHENTICATE_SESSION, CREATE_CERTIFICATE, GET_BUILD, GET_OPERATION, GET_SERVER, GET_SESSION,
+    GET_STATE, LIST_BUILDS, LIST_EVENTS, LIST_PRINCIPALS, LIST_ROLES, RESTORE_PRINCIPAL,
+    REVOKE_CERTIFICATE, REVOKE_PRINCIPAL, ROUTES, Route, WATCH_STATE,
 };
 use gang_wire::{AuthenticateRequest, CreateCertificateRequest, Credential, ErrorReason};
 use http::StatusCode;
@@ -128,6 +128,11 @@ fn probes() -> Vec<Probe> {
             Some(GET_BUILD.path(&fixture_build().origin().build.id())),
             None,
         ),
+        probe(
+            *GET_OPERATION,
+            Some("/v1/operations/fixture".to_owned()),
+            None,
+        ),
         probe(GET_STATE, None, None),
         probe(WATCH_STATE, None, None),
         probe(GET_SESSION, None, None),
@@ -197,6 +202,19 @@ async fn every_route_is_served_and_every_json_key_is_lower_camel_case() -> TestR
             .await
             .expect("the fixture scaling event is recorded");
     }
+    handles
+        .scheduler
+        .set_operation_attribution(Some(gang_spi::OperationAttribution {
+            name: "operations/fixture".parse().expect("fixture operation"),
+            action_digest: gang_types::Digest::from_bytes(b"fixture"),
+            build: None,
+            target: None,
+            mnemonic: None,
+            queued_at: at(1),
+            completed_at: None,
+            attempts: std::collections::VecDeque::new(),
+            discarded_attempts: 0,
+        }));
     serve(
         parts,
         tls_settings(),
@@ -377,6 +395,10 @@ async fn refusals(
         (
             get(controller, "/v1/builds/0000000000000000", Some(&admin)).await,
             ErrorReason::BuildNotFound,
+        ),
+        (
+            get(controller, "/v1/operations/missing", Some(&admin)).await,
+            ErrorReason::OperationNotFound,
         ),
     ];
     refusals.extend(device_refusals(controller).await);

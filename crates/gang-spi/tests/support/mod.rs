@@ -537,6 +537,13 @@ fn controller_endpoints(number: u32) -> Result<ControllerEndpoints, PortError> {
 }
 
 impl SchedulerPort for Stub {
+    async fn operation_attribution(
+        &self,
+        _name: gang_types::OperationName,
+    ) -> Result<Option<gang_spi::OperationAttribution>, PortError> {
+        Ok(None)
+    }
+
     fn learned_history_byte_limit(&self) -> Result<NonZeroUsize, PortError> {
         Ok(NonZeroUsize::MAX)
     }

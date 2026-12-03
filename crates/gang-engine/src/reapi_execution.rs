@@ -6,7 +6,7 @@
 //! [`ActionStore`]. `ListOperations`, `DeleteOperation`, and `WaitOperation` return
 //! `UNIMPLEMENTED` (`§8.1`, Q3).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,7 +40,6 @@ use gang_types::{
 };
 use opentelemetry::Context as OtelContext;
 use opentelemetry::baggage::BaggageExt as _;
-use parking_lot::Mutex;
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
@@ -52,10 +51,6 @@ use crate::reapi_cas::{map_port_error, parse_proto_digest, validate_sha256_funct
 
 /// Default interval between keepalive `Operation` frames on an idle stream.
 const DEFAULT_KEEPALIVE_INTERVAL: NonZeroDuration = NonZeroDuration::from_secs(30);
-
-/// Default maximum number of operation metadata entries retained for `GetOperation` /
-/// `WaitExecution` lookups after actor watch pruning.
-const DEFAULT_MAX_TRACKED_OPERATIONS: usize = 16_384;
 
 /// Maximum encoded size of either an Action or Command execution metadata protobuf.
 const MAX_EXECUTION_PROTO_BYTES: usize = 4 * 1024 * 1024;
@@ -100,49 +95,6 @@ impl Default for ExecutionServiceConfig {
     }
 }
 
-#[derive(Debug, Default)]
-struct RegistryState {
-    entries: HashMap<OperationName, Digest>,
-    order: VecDeque<OperationName>,
-}
-
-/// Bounded in-memory cache of operation action digests shared between [`ExecutionService`] and [`OperationsService`].
-#[derive(Debug)]
-struct OperationRegistry {
-    max_entries: usize,
-    state: Mutex<RegistryState>,
-}
-
-impl OperationRegistry {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries,
-            state: Mutex::new(RegistryState::default()),
-        }
-    }
-
-    fn record_admitted(&self, operation: &OperationName, action_digest: Digest) {
-        let mut state = self.state.lock();
-        if let Some(entry) = state.entries.get_mut(operation) {
-            *entry = action_digest;
-            return;
-        }
-        while state.entries.len() >= self.max_entries {
-            if let Some(oldest) = state.order.pop_front() {
-                state.entries.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-        state.entries.insert(operation.clone(), action_digest);
-        state.order.push_back(operation.clone());
-    }
-
-    fn action_digest(&self, operation: &OperationName) -> Option<Digest> {
-        self.state.lock().entries.get(operation).copied()
-    }
-}
-
 /// `REAPI v2` `Execution` gRPC server backed by [`ControllerHandle`], [`ContentStore`], and
 /// [`ActionStore`].
 #[derive(Clone)]
@@ -153,7 +105,6 @@ pub struct ExecutionService<C, A> {
     clock: Arc<dyn Clock>,
     handoff: Option<HandOff>,
     config: ExecutionServiceConfig,
-    registry: Arc<OperationRegistry>,
 }
 
 impl<C, A> std::fmt::Debug for ExecutionService<C, A> {
@@ -182,7 +133,6 @@ impl<C: ContentStore, A: ActionStore> ExecutionService<C, A> {
             clock: Arc::new(SystemClock::new()),
             handoff: None,
             config,
-            registry: Arc::new(OperationRegistry::new(DEFAULT_MAX_TRACKED_OPERATIONS)),
         }
     }
 
@@ -212,13 +162,11 @@ impl<C: ContentStore, A: ActionStore> ExecutionService<C, A> {
         self
     }
 
-    /// Returns an [`OperationsService`] bound to the same controller and operation metadata
-    /// registry as this [`ExecutionService`].
+    /// Returns an [`OperationsService`] bound to the same controller as this [`ExecutionService`].
     #[must_use]
     pub fn operations_service(&self) -> OperationsService {
         OperationsService {
             controller: self.controller.clone(),
-            registry: Some(Arc::clone(&self.registry)),
             service_domain: self.config.service_domain.clone(),
         }
     }
@@ -237,7 +185,6 @@ impl<C: ContentStore, A: ActionStore> ExecutionService<C, A> {
 #[derive(Debug, Clone)]
 pub struct OperationsService {
     controller: ControllerHandle,
-    registry: Option<Arc<OperationRegistry>>,
     service_domain: Option<Arc<str>>,
 }
 
@@ -247,7 +194,6 @@ impl OperationsService {
     pub const fn new(controller: ControllerHandle) -> Self {
         Self {
             controller,
-            registry: None,
             service_domain: None,
         }
     }
@@ -647,15 +593,6 @@ fn build_operation(
     })
 }
 
-fn resolve_watch_state(
-    watch: &mut OperationWatch,
-    registry: Option<&OperationRegistry>,
-) -> (OperationWatchState, Option<Digest>) {
-    let state = watch.borrow_and_update().clone();
-    let action_digest = registry.and_then(|reg| reg.action_digest(&state.operation));
-    (state, action_digest)
-}
-
 struct WatchStreamState {
     watch: OperationWatch,
     clock: Arc<dyn Clock>,
@@ -686,10 +623,10 @@ fn operation_stream(
     mut watch: OperationWatch,
     clock: Arc<dyn Clock>,
     handoff: Option<HandOff>,
-    registry: &OperationRegistry,
     config: &ExecutionServiceConfig,
 ) -> BoxStream<'static, Result<Operation, Status>> {
-    let (initial_state, action_digest) = resolve_watch_state(&mut watch, Some(registry));
+    let initial_state = watch.borrow_and_update().clone();
+    let action_digest = Some(watch.action_digest());
     let state = WatchStreamState {
         watch,
         clock,
@@ -868,13 +805,10 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
             .execute(spec)
             .await
             .map_err(|err| map_execute_error(&err))?;
-        self.registry.record_admitted(watch.name(), action_digest);
-
         let stream = operation_stream(
             watch,
             Arc::clone(&self.clock),
             self.handoff.clone(),
-            &self.registry,
             &self.config,
         );
         Ok(Response::new(stream))
@@ -899,7 +833,6 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
             watch,
             Arc::clone(&self.clock),
             self.handoff.clone(),
-            &self.registry,
             &self.config,
         );
         Ok(Response::new(stream))
@@ -932,7 +865,8 @@ impl Operations for OperationsService {
             return Err(Status::not_found(format!("operation {op_name} not found")));
         };
 
-        let (state, action_digest) = resolve_watch_state(&mut watch, self.registry.as_deref());
+        let state = watch.borrow_and_update().clone();
+        let action_digest = Some(watch.action_digest());
         watch.close().await;
         let operation = build_operation(&state, action_digest, self.service_domain.as_deref())?;
         Ok(Response::new(operation))
@@ -1285,6 +1219,7 @@ mod tests {
                     result: Some(result),
                     exit_code: 0,
                     error: false,
+                    ..CompletionPayload::default()
                 },
             )
             .await
@@ -1409,6 +1344,7 @@ mod tests {
                         result: completion.as_ref().ok().cloned(),
                         exit_code: 7,
                         error: completion.is_err(),
+                        ..CompletionPayload::default()
                     },
                 )
                 .await
@@ -1896,6 +1832,7 @@ mod tests {
                     result: None,
                     exit_code: 0,
                     error: true,
+                    ..CompletionPayload::default()
                 },
             )
             .await

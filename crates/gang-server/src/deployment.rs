@@ -37,7 +37,7 @@ pub trait Deployment: Stack {
     /// The cache stores that clients and workers read and write.
     type Cache: CacheStorePort;
     /// The scheduler that dispatches actions to workers.
-    type Scheduler: SchedulerPort;
+    type Scheduler: SchedulerPort + 'static;
     /// The listener that accepts raw connections on each endpoint.
     type Listener: Listener;
     /// The plugins that configure the worker fleets and the sandboxes they run.

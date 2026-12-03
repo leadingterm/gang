@@ -165,7 +165,6 @@ mod harness {
             client_action_timeout: Duration::from_secs(12),
             attempt_budget: Duration::from_secs(25),
             completion_timeout: Duration::from_secs(20),
-            max_retained_terminal_operations: 32,
             attempt_seed: seed,
         }
     }
@@ -1068,6 +1067,7 @@ mod harness {
                                 self.seed,
                                 self.step
                             );
+                            self.scheduler.forget_terminal(operation);
                         }
                     }
                     Effect::AuditGateTier(audit) => {
@@ -1085,7 +1085,8 @@ mod harness {
                     Effect::KillWorker { .. }
                     | Effect::SetWorkerDraining { .. }
                     | Effect::RehomeWorker { .. }
-                    | Effect::RecordObservation(_) => {}
+                    | Effect::RecordObservation(_)
+                    | Effect::RecordAttempt { .. } => {}
                 }
             }
         }
@@ -1334,13 +1335,6 @@ mod harness {
                 }
             }
 
-            let terminal_count = ops.iter().filter(|(_, op)| op.stage.is_terminal()).count();
-            assert!(
-                terminal_count <= self.scheduler.policy().max_retained_terminal_operations,
-                "seed={} step={} ({context}): terminal operation retention exceeded policy",
-                self.seed,
-                self.step
-            );
             for key in self.op_initial_seq.keys() {
                 if ops.get(*key).is_none() {
                     assert!(

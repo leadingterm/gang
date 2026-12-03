@@ -36,7 +36,7 @@ use crate::fitting::ClientFloors;
 use crate::handoff::{ControllerHandOff, HandOffEffects, HandOffError};
 use crate::learned::Learned;
 use crate::listing::fill_actions;
-use crate::operations::{DEFAULT_MAX_RETAINED_TERMINAL_OPERATIONS, Now, OperationKey, Operations};
+use crate::operations::{Now, OperationKey, Operations};
 use crate::placement::{
     PlacedAssignment, place_operation, scan_queue_for_fleet, scan_queue_for_worker,
 };
@@ -69,8 +69,6 @@ pub struct SchedulerPolicy {
     /// Maximum time from `Executed` to `Completed`, also bounded by `attempt_budget`.
     /// Worker heartbeats never extend this deadline.
     pub completion_timeout: Duration,
-    /// Number of recent terminal operations retained for lookup; must be nonzero.
-    pub max_retained_terminal_operations: usize,
     /// Per-term deterministic seed mixed into minted `UUIDv4` [`AttemptId`]s.
     pub attempt_seed: u64,
 }
@@ -87,7 +85,6 @@ impl Default for SchedulerPolicy {
             client_action_timeout: Duration::from_mins(10),
             attempt_budget: Duration::from_mins(20),
             completion_timeout: Duration::from_mins(6),
-            max_retained_terminal_operations: DEFAULT_MAX_RETAINED_TERMINAL_OPERATIONS,
             attempt_seed: 0,
         }
     }
@@ -369,11 +366,6 @@ impl Scheduler {
                 setting: "completion_timeout",
             });
         }
-        if policy.max_retained_terminal_operations == 0 {
-            return Err(PolicyError::ZeroSetting {
-                setting: "max_retained_terminal_operations",
-            });
-        }
         if learned.rates().fleet_count() != catalog.len() {
             return Err(PolicyError::FleetCountMismatch {
                 expected: catalog.len(),
@@ -389,7 +381,7 @@ impl Scheduler {
         let capacity = CapacityCatalog::new(catalog.clone());
 
         let mut scheduler = Self {
-            operations: Operations::with_terminal_limit(policy.max_retained_terminal_operations),
+            operations: Operations::new(),
             policy,
             capacity,
             queue,
@@ -527,6 +519,11 @@ impl Scheduler {
         }
     }
 
+    /// Releases the scheduler entry after the controller takes ownership of the terminal reply.
+    pub fn forget_terminal(&mut self, operation: OperationKey) {
+        self.operations.forget_terminal(operation, &mut self.queue);
+    }
+
     /// Attaches a watcher to `operation`, disarming any pending client-less timeout.
     pub fn watch(&mut self, _now: Now, operation: &OperationName) -> Option<OperationKey> {
         let key = self.operations.watch_by_name(operation)?;
@@ -548,13 +545,19 @@ impl Scheduler {
     }
 
     /// Cancels `key` immediately, dequeuing if queued or emitting `Kill(Cancelled)` if running.
-    pub fn cancel(&mut self, _now: Now, key: OperationKey, out: &mut Effects) {
+    pub fn cancel(&mut self, now: Now, key: OperationKey, out: &mut Effects) {
         self.timers.disarm(TimerSubject::ClientLess(key));
         let outcome =
             self.attempts
                 .on_operation_cancelled(key, &mut self.operations, &mut self.queue);
         if let Some(kill) = outcome.kill {
             self.timers.disarm(TimerSubject::Ack(kill.attempt_key));
+            self.record_attempt_end(
+                kill.attempt_key,
+                now,
+                gang_spi::AttemptOutcome::Cancelled,
+                out,
+            );
             out.push(Effect::KillWorker {
                 worker: kill.worker,
                 attempt: kill.attempt_key,
@@ -697,8 +700,14 @@ impl Scheduler {
     /// facts, and requeues or fails affected operations under `max_worker_loss_retries`.
     pub fn on_worker_lost(&mut self, now: Now, worker: WorkerKey, out: &mut Effects) {
         self.timers.disarm(TimerSubject::Worker(worker));
-        if self.workers.disconnect(worker).is_none() {
+        let Some(disconnected) = self.workers.disconnect(worker) else {
             return;
+        };
+        for (operation, attempt) in
+            self.attempts
+                .lost_attributions(worker, &disconnected.id, now.wall)
+        {
+            out.push(Effect::RecordAttempt { operation, attempt });
         }
         self.refresh_local_capacity_observations();
         let loss = self.attempts.on_worker_lost(
@@ -732,6 +741,9 @@ impl Scheduler {
             &mut self.workers,
         );
 
+        for (operation, attempt) in effects.finished_attempts {
+            out.push(Effect::RecordAttempt { operation, attempt });
+        }
         let mut affected_workers = Vec::new();
         for kill in effects.kills {
             affected_workers.push(kill.worker);
@@ -1104,6 +1116,12 @@ impl Scheduler {
             ExecutedOutcome::AwaitingCompletion { .. }
             | ExecutedOutcome::ReleasedComputeOnly { .. } => {}
             ExecutedOutcome::EscalatedRequeue { operation, .. } => {
+                self.record_attempt_end(
+                    attempt_key,
+                    now,
+                    gang_spi::AttemptOutcome::ResourceLimit,
+                    out,
+                );
                 out.push(Effect::NotifyWatchers {
                     operation,
                     event: OperationUpdate::Queued,
@@ -1112,6 +1130,12 @@ impl Scheduler {
             ExecutedOutcome::Failed {
                 operation, publish, ..
             } => {
+                let outcome = if executed.deadline_exceeded {
+                    gang_spi::AttemptOutcome::Deadline
+                } else {
+                    gang_spi::AttemptOutcome::ResourceLimit
+                };
+                self.record_attempt_end(attempt_key, now, outcome, out);
                 self.timers.disarm(TimerSubject::ClientLess(operation));
                 self.remove_profile(operation);
                 self.push_publish(publish, out);
@@ -1134,6 +1158,25 @@ impl Scheduler {
         }
         self.dispatch_pending(now, out);
         self.maybe_rehome_idle(worker, out);
+    }
+
+    fn record_attempt_end(
+        &self,
+        key: AttemptKey,
+        now: Now,
+        outcome: gang_spi::AttemptOutcome,
+        out: &mut Effects,
+    ) {
+        if let Some(worker) = self
+            .attempts
+            .get(key)
+            .and_then(|attempt| self.workers.get(attempt.worker))
+            && let Some((operation, attempt)) = self
+                .attempts
+                .attribution(key, &worker.id, now.wall, outcome)
+        {
+            out.push(Effect::RecordAttempt { operation, attempt });
+        }
     }
 
     fn handle_completed(
@@ -3227,6 +3270,7 @@ mod tests {
         out: &mut Effects,
     ) {
         sched.cancel(now(4), op, out);
+        sched.forget_terminal(op);
         let eviction = sched
             .execute(
                 now(4),
@@ -3263,7 +3307,6 @@ mod tests {
             let cat = two_fleet_catalog();
             let mut policy = default_policy();
             policy.completion_timeout = Duration::from_secs(5);
-            policy.max_retained_terminal_operations = 1;
             let mut sched = make_scheduler(&cat, policy);
             let mut out = Effects::new();
             let worker = register_upload_worker(&mut sched, &mut out);

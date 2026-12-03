@@ -22,21 +22,22 @@ use bytes::Bytes as RawBytes;
 use gang_clock::{Clock, Tick, Timestamp};
 use gang_config::ServerConfig;
 use gang_reapi::build::bazel::remote::execution::v2::ActionResult;
+use gang_reapi::google::rpc::Code as RpcCode;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
 use gang_scheduler::{
-    AdmissionRequest, CapacityError, Census, CompletedObservation, CordonError, Effect, Effects,
-    ExecuteError, GateAudit, HandOffError, KillReason, Now, OperationKey, OperationUpdate,
-    RegisterError, RehomeReason, Scheduler, SketchError, WorkerEvent, WorkerKey,
-    WorkerRegistration,
+    AdmissionRequest, CapacityError, Census, CompletedObservation, CompletionStatus, CordonError,
+    Effect, Effects, ExecuteError, GateAudit, HandOffError, KillReason, Now, OperationKey,
+    OperationUpdate, RegisterError, RehomeReason, Scheduler, SketchError, WorkerCompleted,
+    WorkerEvent, WorkerFailureCode, WorkerKey, WorkerRegistration,
 };
 use gang_spi::{
-    ActionsView, ControllerDrain, Executed as ObservedExecuted, ExecutionTimes,
-    FleetResourceCapacity, LearnedHistory, ListingLimits, Observation, ObservationSink, Origin,
-    Phase, SchedulerSnapshot,
+    ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
+    ExecutionTimes, FleetResourceCapacity, InputHydration, LearnedHistory, ListingLimits,
+    Observation, ObservationSink, OperationAttribution, Origin, Phase, SchedulerSnapshot,
 };
 use gang_types::{
-    ActionResources, AttemptId, Bytes, CpuWeight, Identity, InstanceId, NonZeroDuration,
+    ActionResources, AttemptId, Bytes, CpuWeight, Digest, Identity, InstanceId, NonZeroDuration,
     OperationName, WorkerId,
 };
 use opentelemetry::KeyValue;
@@ -45,6 +46,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::controller::LearnedSlot;
 use crate::handoff::HandOff;
+use crate::retention::{RetainedOperations, public_name};
 
 /// Default bounded capacity of each actor inbox (`control_rx`, `worker_rx`, `client_rx`).
 pub const DEFAULT_SCHEDULER_QUEUE_DEPTH: NonZeroUsize =
@@ -179,6 +181,10 @@ pub struct CompletionPayload {
     pub exit_code: i32,
     /// Whether the attempt carried an execution error for build observation recording.
     pub error: bool,
+    /// Non-OK execution code when `Executed` reported an error before a result frame.
+    pub execution_error_code: Option<i32>,
+    /// Worker-reported input hydration measurements.
+    pub input_fetch: Option<InputHydration>,
 }
 
 /// Outbound controller directive delivered on a worker session's bounded channel (`§8.2`).
@@ -259,6 +265,7 @@ impl OperationWatchState {
 pub struct OperationWatch {
     key: OperationKey,
     name: OperationName,
+    action_digest: Digest,
     receiver: watch::Receiver<OperationWatchState>,
     client_tx: mpsc::Sender<ClientMsg>,
     unwatched: bool,
@@ -268,6 +275,7 @@ impl OperationWatch {
     pub(crate) const fn new(
         key: OperationKey,
         name: OperationName,
+        action_digest: Digest,
         receiver: watch::Receiver<OperationWatchState>,
         client_tx: mpsc::Sender<ClientMsg>,
         track_watcher: bool,
@@ -275,6 +283,7 @@ impl OperationWatch {
         Self {
             key,
             name,
+            action_digest,
             receiver,
             client_tx,
             unwatched: !track_watcher,
@@ -291,6 +300,12 @@ impl OperationWatch {
     #[must_use]
     pub const fn name(&self) -> &OperationName {
         &self.name
+    }
+
+    /// Returns the action digest from the operation's admission.
+    #[must_use]
+    pub const fn action_digest(&self) -> Digest {
+        self.action_digest
     }
 
     /// Clones the most recently published [`OperationWatchState`].
@@ -353,6 +368,13 @@ impl Drop for OperationWatch {
 /// Control-plane commands processed at priority 2 (strictly above worker and client lanes).
 #[derive(Debug)]
 pub enum ControlMsg {
+    /// Gets live or retained operation attribution by public resource name.
+    Operation {
+        /// Name relative to `/v1/`.
+        name: OperationName,
+        /// The operation when present under the shared retention policy.
+        reply: oneshot::Sender<Option<OperationAttribution>>,
+    },
     /// Project current scheduler state into a reused [`SchedulerSnapshot`].
     Snapshot {
         /// Caller-owned reusable buffer.
@@ -529,7 +551,8 @@ struct OperationShellMeta {
     origin: Option<Origin>,
     inline: Option<InlineActionPayload>,
     timeout: Option<Duration>,
-    queued_wall: Timestamp,
+    attribution: Option<OperationAttribution>,
+    last_queued_at: Timestamp,
 }
 
 /// Context queued alongside `Effect::AuditGateTier` during an `Execute` admission step.
@@ -633,11 +656,6 @@ pub(crate) async fn run_actor<C: Clock + Send + Sync + 'static>(
     }
 }
 
-struct RetainedOperation {
-    key: OperationKey,
-    state: OperationWatchState,
-}
-
 #[derive(Clone, Copy)]
 struct AssignmentCpu {
     weight: CpuWeight,
@@ -664,6 +682,7 @@ struct ControllerActor<C> {
     worker_outbound: HashMap<WorkerKey, mpsc::Sender<WorkerOutbound>>,
     op_watches: HashMap<OperationKey, watch::Sender<OperationWatchState>>,
     op_meta: HashMap<OperationKey, OperationShellMeta>,
+    live_aliases: HashMap<String, OperationKey>,
     effects: Effects,
     headroom_holds: Counter<u64>,
     headroom_workers: Gauge<u64>,
@@ -671,8 +690,8 @@ struct ControllerActor<C> {
     next_headroom_sample: Option<Tick>,
     effect_scratch: Effects,
     terminal_cleanup: Vec<OperationKey>,
-    terminal_operations: HashMap<OperationName, RetainedOperation>,
-    terminal_order: VecDeque<(OperationKey, OperationName)>,
+    terminal_operations: RetainedOperations,
+    next_retention_log: Tick,
     pending_audit: VecDeque<AuditContext>,
     pending_completion: Option<CompletionPayload>,
     shutdown_reply: Option<oneshot::Sender<()>>,
@@ -687,6 +706,11 @@ impl<C: Clock> ControllerActor<C> {
         inboxes: ActorInboxes,
     ) -> Self {
         let meter = opentelemetry::global::meter("gang.scheduler");
+        let actions = &scheduler.policy().actions;
+        let terminal_operations = RetainedOperations::new(
+            actions.retained_operations_memory_budget.get().as_usize(),
+            actions.retain_completed_for.get(),
+        );
         Self {
             scheduler,
             clock,
@@ -704,6 +728,7 @@ impl<C: Clock> ControllerActor<C> {
             worker_outbound: HashMap::new(),
             op_watches: HashMap::new(),
             op_meta: HashMap::new(),
+            live_aliases: HashMap::new(),
             effects: Effects::with_capacity(64),
             headroom_holds: meter
                 .u64_counter("gang.scheduler.headroom.holds")
@@ -721,8 +746,8 @@ impl<C: Clock> ControllerActor<C> {
             next_headroom_sample: None,
             effect_scratch: Effects::with_capacity(64),
             terminal_cleanup: Vec::new(),
-            terminal_operations: HashMap::new(),
-            terminal_order: VecDeque::new(),
+            terminal_operations,
+            next_retention_log: Tick::ORIGIN,
             pending_audit: VecDeque::new(),
             pending_completion: None,
             shutdown_reply: None,
@@ -746,12 +771,14 @@ impl<C: Clock> ControllerActor<C> {
     }
 
     async fn run_iteration(&mut self) -> bool {
-        let next_deadline = self
-            .scheduler
-            .next_deadline()
-            .into_iter()
-            .chain(self.next_headroom_sample)
-            .min();
+        let next_deadline = [
+            self.scheduler.next_deadline(),
+            self.terminal_operations.next_expiry(),
+            self.next_headroom_sample,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let sleep = next_deadline.map(|deadline| self.clock.sleep_until(deadline));
         let has_deadline = sleep.is_some();
         let timer_fut = async {
@@ -801,6 +828,7 @@ impl<C: Clock> ControllerActor<C> {
     }
 
     fn advance_due_timers(&mut self, now: Now) {
+        self.terminal_operations.expire(now.tick);
         if self
             .scheduler
             .next_deadline()
@@ -842,8 +870,13 @@ impl<C: Clock> ControllerActor<C> {
     fn handle_control_msg(&mut self, msg: ControlMsg) -> bool {
         let now = self.now();
         match msg {
+            ControlMsg::Operation { name, reply } => {
+                self.advance_due_timers(now);
+                let _ = reply.send(self.operation_attribution(&name).cloned());
+            }
             ControlMsg::Snapshot { mut into, reply } => {
                 self.advance_due_timers(now);
+                self.report_retention_metrics(now.tick);
                 self.scheduler.snapshot(now, &mut into);
                 let _ = reply.send(into);
             }
@@ -935,6 +968,25 @@ impl<C: Clock> ControllerActor<C> {
             }
         }
         false
+    }
+
+    fn report_retention_metrics(&mut self, now: Tick) {
+        if now < self.next_retention_log {
+            return;
+        }
+        self.next_retention_log = now + Duration::from_mins(1);
+        let metrics = self.terminal_operations.metrics();
+        tracing::info!(retained_bytes = metrics.bytes, "operation retention usage");
+        tracing::info!(
+            reason = "expired",
+            evicted_total = metrics.expired,
+            "operation retention evictions"
+        );
+        tracing::info!(
+            reason = "budget",
+            evicted_total = metrics.budget,
+            "operation retention evictions"
+        );
     }
 
     fn replace_instance(
@@ -1065,6 +1117,9 @@ impl<C: Clock> ControllerActor<C> {
                 completion,
             } => {
                 self.pending_completion = completion.map(|payload| *payload);
+                if let WorkerEvent::Completed(completed) = &event {
+                    self.observe_worker_completion(now, worker, completed);
+                }
                 self.scheduler
                     .on_worker(now, worker, event, &mut self.effects);
                 self.drain_effects(now);
@@ -1112,15 +1167,12 @@ impl<C: Clock> ControllerActor<C> {
                 let track_watcher = request.initial_watchers > 0;
                 match self.scheduler.execute(now, request, &mut self.effects) {
                     Ok(key) => {
-                        let Some(op_name) = self
-                            .scheduler
-                            .operations()
-                            .get(key)
-                            .map(|op| op.name.clone())
-                        else {
+                        let Some(op) = self.scheduler.operations().get(key) else {
                             self.drain_effects(now);
                             return;
                         };
+                        let op_name = op.name.clone();
+                        let action_digest = op.action_digest;
                         self.pending_audit.push_back(AuditContext {
                             caller,
                             operation: op_name.clone(),
@@ -1131,6 +1183,10 @@ impl<C: Clock> ControllerActor<C> {
                             let (tx, rx) =
                                 watch::channel(OperationWatchState::queued(op_name.clone()));
                             self.op_watches.insert(key, tx);
+                            let alias = public_name(&op_name);
+                            if alias != op_name.as_str() {
+                                self.live_aliases.insert(alias.to_owned(), key);
+                            }
                             self.op_meta.insert(
                                 key,
                                 OperationShellMeta {
@@ -1138,7 +1194,18 @@ impl<C: Clock> ControllerActor<C> {
                                     origin,
                                     inline,
                                     timeout,
-                                    queued_wall: now.wall,
+                                    last_queued_at: op.queued_since.wall,
+                                    attribution: Some(OperationAttribution {
+                                        name: op_name.clone(),
+                                        action_digest,
+                                        build: op.build,
+                                        target: op.target.clone(),
+                                        mnemonic: op.mnemonic.clone(),
+                                        queued_at: op.queued_since.wall,
+                                        completed_at: None,
+                                        attempts: VecDeque::new(),
+                                        discarded_attempts: 0,
+                                    }),
                                 },
                             );
                             rx
@@ -1147,6 +1214,7 @@ impl<C: Clock> ControllerActor<C> {
                         let watch = OperationWatch::new(
                             key,
                             op_name,
+                            action_digest,
                             receiver,
                             self.client_tx.clone(),
                             track_watcher,
@@ -1178,24 +1246,147 @@ impl<C: Clock> ControllerActor<C> {
         if let Some(key) = self.scheduler.operations().lookup_name(operation)
             && let Some(tx) = self.op_watches.get(&key)
         {
+            let action_digest = self.scheduler.operations().get(key)?.action_digest;
             self.scheduler.watch(now, operation)?;
             return Some(OperationWatch::new(
                 key,
                 operation.clone(),
+                action_digest,
                 tx.subscribe(),
                 self.client_tx.clone(),
                 true,
             ));
         }
-        let retained = self.terminal_operations.get(operation)?;
-        let (_tx, rx) = watch::channel(retained.state.clone());
+        self.terminal_operations.expire(now.tick);
+        let (key, retained) = self.terminal_operations.get(public_name(operation))?;
+        if &retained.attribution.name != operation {
+            return None;
+        }
+        let state = retained
+            .watch_state()
+            .inspect_err(|error| {
+                tracing::error!(%error, "failed to decode retained operation result");
+            })
+            .ok()?;
+        let (_tx, rx) = watch::channel(state);
         Some(OperationWatch::new(
-            retained.key,
+            key,
             operation.clone(),
+            retained.attribution.action_digest,
             rx,
             self.client_tx.clone(),
             false,
         ))
+    }
+
+    fn operation_attribution(&self, name: &OperationName) -> Option<&OperationAttribution> {
+        self.live_aliases
+            .get(name.as_str())
+            .copied()
+            .or_else(|| self.scheduler.operations().lookup_name(name))
+            .and_then(|key| self.op_meta.get(&key))
+            .and_then(|meta| meta.attribution.as_ref())
+            .or_else(|| {
+                self.terminal_operations
+                    .get(name.as_str())
+                    .map(|(_, entry)| &entry.attribution)
+            })
+    }
+
+    fn observe_worker_completion(
+        &mut self,
+        now: Now,
+        worker: WorkerKey,
+        completed: &WorkerCompleted,
+    ) {
+        let Some(key) = self.scheduler.attempts().lookup_id(&completed.attempt_id) else {
+            return;
+        };
+        let Some(attempt) = self
+            .scheduler
+            .attempts()
+            .get(key)
+            .filter(|attempt| attempt.worker == worker)
+        else {
+            return;
+        };
+        if !attempt.owns_operation()
+            && !self
+                .op_meta
+                .get(&attempt.operation)
+                .and_then(|meta| meta.attribution.as_ref())
+                .or_else(|| self.terminal_operations.attribution(attempt.operation))
+                .is_some_and(|operation| {
+                    operation
+                        .attempts
+                        .iter()
+                        .any(|record| record.id == attempt.id)
+                })
+        {
+            return;
+        }
+        let Some(worker) = self
+            .scheduler
+            .workers()
+            .get(worker)
+            .map(|worker| worker.id.clone())
+        else {
+            return;
+        };
+        let accepted_at = attempt.accepted_at.map(|accepted| accepted.wall);
+        let started_at = accepted_at.unwrap_or(attempt.dispatched_at.wall);
+        let input_fetch = self
+            .pending_completion
+            .as_ref()
+            .and_then(|payload| payload.input_fetch);
+        let times = completion_phases(
+            started_at,
+            now.wall,
+            completed.execution_timestamps,
+            input_fetch,
+        );
+        let outcome = completion_outcome(&completed.status, self.pending_completion.as_ref());
+        self.record_attempt(
+            attempt.operation,
+            AttemptAttribution {
+                id: completed.attempt_id.clone(),
+                worker,
+                dispatched_at: attempt.dispatched_at.wall,
+                accepted_at,
+                finished_at: now.wall,
+                times,
+                outcome,
+                input_fetch,
+            },
+        );
+    }
+
+    fn record_attempt(&mut self, operation: OperationKey, mut attempt: AttemptAttribution) {
+        let Some((attribution, queued_at)) = self
+            .op_meta
+            .get_mut(&operation)
+            .and_then(|meta| Some((meta.attribution.as_mut()?, meta.last_queued_at)))
+        else {
+            if let Some(attribution) = self.terminal_operations.attribution_mut(operation) {
+                merge_attempt_telemetry(attribution, &attempt);
+            }
+            return;
+        };
+        if merge_attempt_telemetry(attribution, &attempt) {
+            return;
+        }
+        if queued_at <= attempt.dispatched_at {
+            attempt.times.queued = Phase::reported(queued_at, attempt.dispatched_at);
+            attempt.times.whole = Phase::reported(queued_at, attempt.finished_at);
+        }
+        let limit = usize::try_from(self.scheduler.policy().actions.max_job_retries.get())
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        if attribution.attempts.len() == limit {
+            attribution.attempts.pop_front();
+            attribution.discarded_attempts = attribution.discarded_attempts.saturating_add(1);
+        }
+        attribution.attempts.push_back(attempt);
     }
 
     fn drain_effects(&mut self, now: Now) {
@@ -1209,6 +1400,7 @@ impl<C: Clock> ControllerActor<C> {
             // Completion observations in this batch still need the operation's origin.
             for op_key in self.terminal_cleanup.drain(..) {
                 self.op_meta.remove(&op_key);
+                self.scheduler.forget_terminal(op_key);
             }
             self.pending_completion = None;
             self.pending_audit.clear();
@@ -1323,7 +1515,7 @@ impl<C: Clock> ControllerActor<C> {
                 {
                     invalidate(digests);
                 }
-                self.notify_watchers(operation, event);
+                self.notify_watchers(now, operation, event);
             }
             Effect::AuditGateTier(audit) => {
                 self.emit_gate_tier_audit(audit);
@@ -1331,6 +1523,7 @@ impl<C: Clock> ControllerActor<C> {
             Effect::RecordObservation(obs) => {
                 self.record_observation(obs);
             }
+            Effect::RecordAttempt { operation, attempt } => self.record_attempt(operation, attempt),
         }
     }
 
@@ -1432,7 +1625,7 @@ impl<C: Clock> ControllerActor<C> {
         }
     }
 
-    fn notify_watchers(&mut self, operation: OperationKey, event: OperationUpdate) {
+    fn notify_watchers(&mut self, now: Now, operation: OperationKey, event: OperationUpdate) {
         let terminal = is_terminal_update(&event);
         let mut result = if matches!(event, OperationUpdate::Completed) {
             self.pending_completion
@@ -1444,9 +1637,12 @@ impl<C: Clock> ControllerActor<C> {
         if let Some(action_result) = result.as_mut()
             && let Some(exec_meta) = action_result.execution_metadata.as_mut()
             && exec_meta.queued_timestamp.is_none()
-            && let Some(op_meta) = self.op_meta.get(&operation)
+            && let Some(attribution) = self
+                .op_meta
+                .get(&operation)
+                .and_then(|meta| meta.attribution.as_ref())
         {
-            exec_meta.queued_timestamp = Some(timestamp_to_proto(op_meta.queued_wall));
+            exec_meta.queued_timestamp = Some(timestamp_to_proto(attribution.queued_at));
         }
 
         if terminal {
@@ -1461,29 +1657,23 @@ impl<C: Clock> ControllerActor<C> {
                 if tx.receiver_count() > 0 {
                     tx.send_replace(state.clone());
                 }
-                let limit = self.scheduler.policy().max_retained_terminal_operations;
-                while self.terminal_order.len() >= limit {
-                    let Some((key, oldest)) = self.terminal_order.pop_front() else {
-                        break;
-                    };
-                    if self
-                        .terminal_operations
-                        .get(&oldest)
-                        .is_some_and(|entry| entry.key == key)
-                    {
-                        self.terminal_operations.remove(&oldest);
-                    }
+                if let Some(mut attribution) = self
+                    .op_meta
+                    .get_mut(&operation)
+                    .and_then(|meta| meta.attribution.take())
+                {
+                    attribution.completed_at = Some(now.wall);
+                    self.live_aliases.remove(public_name(&op_name));
+                    self.terminal_operations
+                        .insert(now.tick, operation, attribution, state);
                 }
-                self.terminal_order.push_back((operation, op_name.clone()));
-                self.terminal_operations.insert(
-                    op_name,
-                    RetainedOperation {
-                        key: operation,
-                        state,
-                    },
-                );
             }
         } else if let Some(tx) = self.op_watches.get(&operation) {
+            if matches!(event, OperationUpdate::Queued)
+                && let Some(meta) = self.op_meta.get_mut(&operation)
+            {
+                meta.last_queued_at = now.wall;
+            }
             let current = tx.borrow();
             if current.update == event {
                 return;
@@ -1561,6 +1751,73 @@ impl<C: Clock> ControllerActor<C> {
     }
 }
 
+fn merge_attempt_telemetry(
+    attribution: &mut OperationAttribution,
+    attempt: &AttemptAttribution,
+) -> bool {
+    let Some(record) = attribution
+        .attempts
+        .iter_mut()
+        .find(|record| record.id == attempt.id)
+    else {
+        return false;
+    };
+    record.times.input_fetch = attempt.times.input_fetch.or(record.times.input_fetch);
+    record.times.executing = attempt.times.executing.or(record.times.executing);
+    record.times.output_upload = attempt.times.output_upload.or(record.times.output_upload);
+    record.input_fetch = attempt.input_fetch.or(record.input_fetch);
+    true
+}
+
+fn completion_phases(
+    started_at: Timestamp,
+    finished_at: Timestamp,
+    execution: Option<(Timestamp, Timestamp)>,
+    input_fetch: Option<InputHydration>,
+) -> ExecutionTimes {
+    let input_fetch = input_fetch
+        .and_then(|stats| {
+            Phase::reported(
+                started_at,
+                (started_at + Duration::from_millis(stats.elapsed_millis)).min(finished_at),
+            )
+        })
+        .or_else(|| execution.and_then(|(start, _)| Phase::reported(started_at, start)));
+    ExecutionTimes {
+        queued: None,
+        input_fetch,
+        executing: execution.and_then(|(start, end)| Phase::reported(start, end)),
+        output_upload: execution.and_then(|(_, end)| Phase::reported(end, finished_at)),
+        whole: None,
+    }
+}
+
+fn completion_outcome(
+    status: &CompletionStatus,
+    payload: Option<&CompletionPayload>,
+) -> AttemptOutcome {
+    let code = match status {
+        CompletionStatus::Ok => {
+            let Some(code) = payload.and_then(|payload| payload.execution_error_code) else {
+                return AttemptOutcome::ExitCode(payload.map_or(0, |payload| payload.exit_code));
+            };
+            code
+        }
+        CompletionStatus::ScratchQuota(_) => return AttemptOutcome::ResourceLimit,
+        CompletionStatus::Failed(failure) | CompletionStatus::MissingBlobs { failure, .. } => {
+            match failure.code {
+                WorkerFailureCode::ResourceExhausted => RpcCode::ResourceExhausted as i32,
+                WorkerFailureCode::Retryable(code) | WorkerFailureCode::Permanent(code) => code,
+            }
+        }
+    };
+    match RpcCode::try_from(code).unwrap_or(RpcCode::Unknown) {
+        RpcCode::DeadlineExceeded => AttemptOutcome::Deadline,
+        RpcCode::Cancelled => AttemptOutcome::Cancelled,
+        code => AttemptOutcome::Infrastructure(code as i32),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::task::{Context, Poll, Waker};
@@ -1594,7 +1851,6 @@ mod tests {
         )])
         .expect("catalog");
         let policy = SchedulerPolicy {
-            max_retained_terminal_operations: 2,
             client_action_timeout: Duration::from_secs(15),
             ..SchedulerPolicy::default()
         };
@@ -1685,9 +1941,52 @@ mod tests {
     }
 
     #[test]
-    fn terminal_replay_evicts_oldest_at_scheduler_retention_limit() {
+    fn terminal_replay_expires_without_evicting_a_live_operation() {
         let (mut actor, _control_tx, _worker_tx) = actor();
-        for name in ["operations/first", "operations/second", "operations/third"] {
+        let terminal = execute(&mut actor, "operations/terminal");
+        actor
+            .scheduler
+            .cancel(actor.now(), terminal.key(), &mut actor.effects);
+        actor.drain_effects(actor.now());
+        let live = execute(&mut actor, "operations/live");
+        let after_old_window = Duration::from_secs(61);
+        actor.clock.advance(after_old_window);
+        actor.advance_due_timers(actor.now());
+        assert!(actor.handle_watch(actor.now(), terminal.name()).is_some());
+        assert!(actor.operation_attribution(terminal.name()).is_some());
+        actor.clock.advance(
+            actor
+                .scheduler
+                .policy()
+                .actions
+                .retain_completed_for
+                .get()
+                .saturating_sub(after_old_window),
+        );
+        actor.advance_due_timers(actor.now());
+
+        assert!(actor.handle_watch(actor.now(), terminal.name()).is_none());
+        assert!(actor.operation_attribution(terminal.name()).is_none());
+        assert!(actor.handle_watch(actor.now(), live.name()).is_some());
+        assert!(actor.operation_attribution(live.name()).is_some());
+        assert_eq!(actor.terminal_operations.metrics().expired, 1);
+    }
+
+    #[test]
+    fn terminal_replay_and_attribution_share_budget_eviction() {
+        let (mut actor, _control_tx, _worker_tx) = actor();
+        let sample = execute(&mut actor, "operations/sample");
+        actor
+            .scheduler
+            .cancel(actor.now(), sample.key(), &mut actor.effects);
+        actor.drain_effects(actor.now());
+        let budget = 2 * actor.terminal_operations.metrics().bytes;
+        actor.terminal_operations = RetainedOperations::new(budget, Duration::from_hours(1));
+        for name in [
+            "operations/first1",
+            "operations/second",
+            "operations/third3",
+        ] {
             let watch = execute(&mut actor, name);
             actor
                 .scheduler
@@ -1697,19 +1996,61 @@ mod tests {
             assert!(!actor.op_watches.contains_key(&watch.key()));
             assert!(!actor.op_meta.contains_key(&watch.key()));
         }
-        assert_eq!(actor.terminal_operations.len(), 2);
-        assert_eq!(actor.terminal_order.len(), 2);
-        assert!(
-            actor
-                .handle_watch(actor.now(), &"operations/first".parse().expect("name"))
-                .is_none()
-        );
-        for name in ["operations/second", "operations/third"] {
+        assert_eq!(actor.terminal_operations.metrics().bytes, budget);
+        let evicted = "operations/first1".parse().expect("name");
+        assert!(actor.handle_watch(actor.now(), &evicted).is_none());
+        assert!(actor.operation_attribution(&evicted).is_none());
+        assert_eq!(actor.terminal_operations.metrics().budget, 1);
+        for name in ["operations/second", "operations/third3"] {
             let watch = actor
                 .handle_watch(actor.now(), &name.parse().expect("name"))
                 .expect("retained operation");
             assert_eq!(watch.current().update, OperationUpdate::Cancelled);
+            assert!(actor.operation_attribution(watch.name()).is_some());
         }
+    }
+
+    #[test]
+    fn oversized_retry_failure_is_not_retained_or_allowed_to_evict_other_operations() {
+        let (mut actor, _control_tx, _worker_tx) = actor();
+        let sample = execute(&mut actor, "operations/sample");
+        actor
+            .scheduler
+            .cancel(actor.now(), sample.key(), &mut actor.effects);
+        actor.drain_effects(actor.now());
+        let budget = 2 * actor.terminal_operations.metrics().bytes;
+        actor.terminal_operations = RetainedOperations::new(budget, Duration::from_hours(1));
+
+        let retained = execute(&mut actor, "operations/normal");
+        actor
+            .scheduler
+            .cancel(actor.now(), retained.key(), &mut actor.effects);
+        actor.drain_effects(actor.now());
+        let before = actor.terminal_operations.metrics();
+
+        let oversized = execute(&mut actor, "operations/failed");
+        let failure = OperationUpdate::Failed(gang_scheduler::TerminalFailure::Worker(Arc::new(
+            gang_scheduler::WorkerFailure {
+                code: gang_scheduler::WorkerFailureCode::Retryable(14),
+                message: "worker retries exhausted".to_owned(),
+                details: vec![gang_scheduler::WorkerFailureDetail {
+                    type_url: "type.googleapis.com/google.rpc.DebugInfo".to_owned(),
+                    value: vec![0; budget + 1],
+                }],
+            },
+        )));
+        actor.notify_watchers(actor.now(), oversized.key(), failure.clone());
+
+        assert_eq!(oversized.current().update, failure);
+        assert!(actor.handle_watch(actor.now(), oversized.name()).is_none());
+        assert!(actor.operation_attribution(oversized.name()).is_none());
+        assert!(actor.handle_watch(actor.now(), retained.name()).is_some());
+        assert!(actor.operation_attribution(retained.name()).is_some());
+        let after = actor.terminal_operations.metrics();
+        assert_eq!(after.bytes, before.bytes);
+        assert!(after.bytes <= budget);
+        assert_eq!(after.budget, before.budget + 1);
+        assert_eq!(after.expired, before.expired);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1728,8 +2069,7 @@ mod tests {
             drop(watch);
             actor.clock.advance(Duration::from_secs(15));
             actor.advance_due_timers(actor.now());
-            assert!(actor.terminal_operations.len() <= 2);
-            assert!(actor.terminal_order.len() <= 2);
+            assert_eq!(actor.terminal_operations.metrics().budget, 0);
             let terminal = actor
                 .handle_watch(actor.now(), &name)
                 .expect("retained cancellation");
@@ -1737,8 +2077,13 @@ mod tests {
         }
     }
 
+    fn register_worker(actor: &mut ControllerActor<TestClock>, generation: u8) -> RegisteredWorker {
+        register_test_worker(actor, generation, None)
+    }
+
     fn register_test_worker(
         actor: &mut ControllerActor<TestClock>,
+        generation: u8,
         max_inflight: Option<std::num::NonZeroU32>,
     ) -> RegisteredWorker {
         let registration = WorkerRegistration {
@@ -1760,7 +2105,7 @@ mod tests {
             max_inflight,
             single_use: false,
             environment: Some("host:test".parse().expect("environment")),
-            uuid_bytes: [1; 16],
+            uuid_bytes: [generation; 16],
         };
         let (reply, mut receiver) = oneshot::channel();
         actor.handle_worker_msg(WorkerMsg::Register {
@@ -1788,7 +2133,7 @@ mod tests {
         let (mut actor, _control_tx, _worker_tx) = actor();
         let age = Arc::new(GateAge::default());
         actor.headroom_age = Gauge::new(Arc::clone(&age) as Arc<dyn SyncInstrument<f64>>);
-        let _worker = register_test_worker(&mut actor, std::num::NonZeroU32::new(1));
+        let _worker = register_test_worker(&mut actor, 1, std::num::NonZeroU32::new(1));
         let _occupant = execute(&mut actor, "operations/occupant");
         let held = execute_with_priority(&mut actor, "operations/held", 200);
         assert_eq!(
@@ -1833,12 +2178,164 @@ mod tests {
         );
     }
 
+    #[test]
+    fn attribution_bounds_attempt_history_across_worker_losses() {
+        let (mut actor, _control_tx, _worker_tx) = actor();
+        let watch = execute(&mut actor, "operations/losses");
+        let mut attempts = VecDeque::new();
+        for generation in 1..=6 {
+            let mut worker = register_worker(&mut actor, generation);
+            let WorkerOutbound::Assign(assign) = worker.outbound.try_recv().expect("assignment")
+            else {
+                panic!("expected assignment");
+            };
+            attempts.push_back(assign.attempt.parse::<AttemptId>().expect("attempt id"));
+            actor.handle_worker_msg(WorkerMsg::Lost { worker: worker.key });
+        }
+        let attribution = actor
+            .operation_attribution(watch.name())
+            .expect("live operation");
+        assert_eq!(attribution.discarded_attempts, 2);
+        let retained_ids: Vec<_> = attribution
+            .attempts
+            .iter()
+            .map(|attempt| &attempt.id)
+            .collect();
+        assert_eq!(retained_ids, attempts.iter().skip(2).collect::<Vec<_>>());
+        assert!(
+            attribution
+                .attempts
+                .iter()
+                .all(|attempt| attempt.outcome == AttemptOutcome::WorkerLost)
+        );
+    }
+
+    #[test]
+    fn attribution_redacts_worker_failure_payload_preserved_in_reapi_replay() {
+        let (mut actor, _control_tx, _worker_tx) = actor();
+        let watch = execute(&mut actor, "operations/failure");
+        let mut worker = register_worker(&mut actor, 1);
+        let WorkerOutbound::Assign(assign) = worker.outbound.try_recv().expect("assignment") else {
+            panic!("expected assignment");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt id");
+        actor.handle_worker_msg(WorkerMsg::Event {
+            worker: worker.key,
+            event: WorkerEvent::Accept {
+                attempt_id: attempt_id.clone(),
+            },
+            completion: None,
+        });
+        let failure = gang_scheduler::WorkerFailure {
+            code: WorkerFailureCode::Permanent(15),
+            message: "redaction-probe-private-input".to_owned(),
+            details: vec![gang_scheduler::WorkerFailureDetail {
+                type_url: "type.googleapis.com/redaction.ProbePrivateDetail".to_owned(),
+                value: b"private".to_vec(),
+            }],
+        };
+        actor.handle_worker_msg(WorkerMsg::Event {
+            worker: worker.key,
+            event: WorkerEvent::Completed(WorkerCompleted {
+                attempt_id,
+                status: CompletionStatus::Failed(failure.clone()),
+                execution_timestamps: None,
+            }),
+            completion: None,
+        });
+        actor.clock.advance(Duration::from_secs(61));
+        actor.advance_due_timers(actor.now());
+        let retained = actor
+            .operation_attribution(watch.name())
+            .expect("retained attribution");
+        assert_eq!(retained.attempts.len(), 1);
+        assert_eq!(
+            retained.attempts[0].outcome,
+            AttemptOutcome::Infrastructure(15)
+        );
+        let attribution = format!("{retained:?}");
+        assert!(!attribution.contains(&failure.message));
+        assert!(!attribution.contains(&failure.details[0].type_url));
+        let replay = actor
+            .handle_watch(actor.now(), watch.name())
+            .expect("retained replay");
+        assert_eq!(
+            replay.current().update,
+            OperationUpdate::Failed(gang_scheduler::TerminalFailure::Worker(Arc::new(failure)))
+        );
+    }
+
+    #[test]
+    fn late_staging_report_enriches_retained_cancellation_without_changing_outcome() {
+        let (mut actor, _control_tx, _worker_tx) = actor();
+        let watch = execute(&mut actor, "instance/operations/cancel");
+        let mut worker = register_worker(&mut actor, 1);
+        let WorkerOutbound::Assign(assign) = worker.outbound.try_recv().expect("assignment") else {
+            panic!("expected assignment");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt id");
+        actor.handle_worker_msg(WorkerMsg::Event {
+            worker: worker.key,
+            event: WorkerEvent::Accept {
+                attempt_id: attempt_id.clone(),
+            },
+            completion: None,
+        });
+        actor
+            .scheduler
+            .cancel(actor.now(), watch.key(), &mut actor.effects);
+        actor.drain_effects(actor.now());
+        let name = "operations/cancel".parse().expect("resource name");
+        let before = actor
+            .operation_attribution(&name)
+            .expect("retained cancellation");
+        let attempt = &before.attempts[0];
+        assert_eq!(attempt.outcome, AttemptOutcome::Cancelled);
+        assert!(attempt.input_fetch.is_none());
+        let charged = actor.terminal_operations.metrics().bytes;
+        let input_fetch = InputHydration {
+            elapsed_millis: 10,
+            local_blobs: 1,
+            local_bytes: 42,
+            remote_blobs: 0,
+            remote_bytes: 0,
+            source: gang_spi::InputSource::Unknown,
+        };
+        actor.clock.advance(Duration::from_millis(20));
+        actor.handle_worker_msg(WorkerMsg::Event {
+            worker: worker.key,
+            event: WorkerEvent::Completed(WorkerCompleted {
+                attempt_id,
+                status: CompletionStatus::Ok,
+                execution_timestamps: None,
+            }),
+            completion: Some(Box::new(CompletionPayload {
+                result: None,
+                exit_code: 0,
+                error: false,
+                execution_error_code: None,
+                input_fetch: Some(input_fetch),
+            })),
+        });
+        let after = actor
+            .operation_attribution(&name)
+            .expect("retained cancellation");
+        assert_eq!(after.attempts.len(), 1);
+        assert_eq!(after.attempts[0].outcome, AttemptOutcome::Cancelled);
+        assert_eq!(after.attempts[0].input_fetch, Some(input_fetch));
+        assert_eq!(actor.terminal_operations.metrics().bytes, charged);
+        let replay = actor
+            .handle_watch(actor.now(), watch.name())
+            .expect("retained replay");
+        assert_eq!(replay.current().update, OperationUpdate::Cancelled);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn worker_backlog_services_client_in_same_iteration() {
         let (mut actor, _control_tx, worker_tx) = actor();
         let name: OperationName = "operations/cancel".parse().expect("name");
         let watch = execute(&mut actor, name.as_str());
-        let worker = register_test_worker(&mut actor, None);
+        let worker = register_worker(&mut actor, 1);
         for _ in 0..8 {
             worker_tx
                 .try_send(WorkerMsg::Event {

@@ -15,13 +15,13 @@ use tokio::sync::oneshot;
 use gang_clock::{Clock, Tick, Timestamp};
 use gang_types::{
     ActionEnvironment, ActionResources, BuildId, Bytes, FleetCatalog, FleetName, FleetProperties,
-    FleetSet, InstanceId, NonZeroDuration, Refusal, Resources, SourceId, Url, WorkerId,
-    WorkerLifetime,
+    FleetSet, InstanceId, NonZeroDuration, OperationName, Refusal, Resources, SourceId, Url,
+    WorkerId, WorkerLifetime,
 };
 
 use crate::{
     ActionMemoryPool, ActionStore, Authenticated, BoxedError, CompletionRates, ContentStore,
-    FleetSupply, ObservationSink, Peer, PortError, RecordKey, port,
+    FleetSupply, ObservationSink, OperationAttribution, Peer, PortError, RecordKey, port,
 };
 
 /// The remote execution scheduler Gang scales workers for. The scheduler runs inside the `gang`
@@ -29,6 +29,15 @@ use crate::{
 /// future a method returns.
 #[port]
 pub trait SchedulerPort: Send + Sync {
+    /// Looks up live or retained operation attribution by its public resource name.
+    ///
+    /// # Errors
+    /// Returns a port error if the serving controller cannot answer.
+    async fn operation_attribution(
+        &self,
+        name: OperationName,
+    ) -> Result<Option<OperationAttribution>, PortError>;
+
     /// Upper bound on the encoded body of one learned history from this scheduler.
     /// Available from controller readiness through drain.
     ///

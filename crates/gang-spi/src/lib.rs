@@ -46,6 +46,7 @@ mod lease_port;
 mod lifecycle_port;
 mod limits_port;
 mod observation_port;
+mod operation;
 mod plugin;
 mod private;
 mod provisioner_port;
@@ -104,6 +105,9 @@ pub use limits_port::{
 pub use observation_port::{
     Call, CallOutcome, ConnectionCounts, Delivery, Executed, ExecutionTimes, Observation,
     ObservationSink, Observations, Origin, Phase, PublicConnectionCount, Rpc, Traffic, Transferred,
+};
+pub use operation::{
+    AttemptAttribution, AttemptOutcome, InputHydration, InputSource, OperationAttribution,
 };
 pub use plugin::{Plugin, PluginContext, SandboxPrograms};
 pub use private::__private;
