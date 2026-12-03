@@ -40,6 +40,23 @@ upgrade_fixture(
 )
 
 alias(
+    name = "n1_gang",
+    actual = select({
+        "//bazel/platforms:linux_x86_64": "@gang_n1_linux_x86_64//:gang",
+        "//bazel/platforms:linux_arm64": "@gang_n1_linux_arm64//:gang",
+    }),
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+upgrade_fixture(
+    name = "n1_fixture",
+    srcs = ["@gang_n1_source//:sources"],
+    handoff_protocol = "release_before_drain",
+    source_root = "@gang_n1_source//:Cargo.toml",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+alias(
     name = "previous_gang",
     actual = select({
         "//bazel/platforms:linux_x86_64": "@gang_v039_linux_x86_64//file:gang",
@@ -187,6 +204,8 @@ e2e_bundle(
     gang = "//crates/gang-main:gang",
     harness = ":local",
     loaded_probe = "//crates/gang-main/tests/preload:loaded_probe",
+    n1_fixture = ":n1_fixture",
+    n1_gang = ":n1_gang",
     postgres = "//crates/gang-testkit:postgresql_archive",
     previous_fixture = ":previous_fixture",
     previous_gang = ":previous_gang",

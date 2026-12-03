@@ -50,6 +50,12 @@ jobs:
         run: |
           python3 tools/changelog.py --repo . render --ref "$RELEASE_COMMIT" \
             --tag "$TAG" --output "$CHANGELOG" --section-output "$SECTION"
+      - name: Require the latest published predecessor
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: python3 tools/release_predecessor.py check --candidate "$TAG"
       - name: Find the CI run to release
         id: ci
         env:

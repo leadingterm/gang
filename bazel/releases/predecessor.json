@@ -1,0 +1,8 @@
+{
+  "tag": "v0.4.9",
+  "binaries": {
+    "aarch64": "84830268971d1b781d32dc40acde2fee1e3184cee2fb1985a1aaacba6d84ebf5",
+    "x86_64": "805679120581a7b22991e503624cdf938223e5cafa97174bc6008529daca0a4c"
+  },
+  "source": "2cf0e5c5b4cf8f148017ef260f098b129ac1333ec73bc23e46c2dbff6eb4b1d8"
+}
