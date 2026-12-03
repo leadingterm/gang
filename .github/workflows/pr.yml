@@ -30,6 +30,7 @@ jobs:
         with:
           cache-job: linux-x86_64
       - name: Run PR preflight
+        timeout-minutes: 24
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.sha }}
@@ -37,7 +38,7 @@ jobs:
           tools/ci-pr.sh "$BASE" "$HEAD"
           echo 'PR preflight passed: portable lint, build, generated Clippy/rustfmt and affected unit tests. Full platform and E2E coverage runs in the merge queue.' >> "$GITHUB_STEP_SUMMARY"
       - name: Save the Bazel cache
-        if: success() && github.event.pull_request.head.repo.full_name == github.repository
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
         uses: ./.github/actions/save-bazel-cache
         with:
           mode: save

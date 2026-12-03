@@ -1382,6 +1382,8 @@ On every push to `main`, `pr-conflicts.yml` checks every open PR, including draf
 
 Bazel snapshots contain disk-cache files and repository `content_addressable` archives, not repository contents. The v3 keys restore the trusted default-branch baseline before overlaying a same-repository PR's scoped snapshot. PR saves with a trusted baseline are capped at **400 MB compressed**, without one at **300 MB**. The main-branch caps are **3 GB** per fastbuild snapshot and **1 GB** per opt snapshot. A zero-delta run needs no artifact or cache; saves require a prepared, pruned and bounded snapshot. The `compilation-mode` input to `setup-bazel` selects `--config=ci` for `fastbuild` or `--config=release` for `opt`. Both modes enable overflow checks. GitHub's cache allowance is repository-wide, and Nix's live-store GC target is not a hard archive bound.
 
+PR preflight reserves part of its job budget for cache export. Same-repository PRs save newly produced entries after failure or cancellation, keeping the previous partial entries within the snapshot budget. Each attempt has its own immutable key and prefers a snapshot for the same PR merge SHA on restore. The validation still fails; partial entries are never promoted to the trusted baseline.
+
 The reusable deploy workflow (§8.5) is not run by Gang's CI.
 
 ### 7.2 Releases

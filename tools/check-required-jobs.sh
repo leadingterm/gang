@@ -122,8 +122,8 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require([.steps[]? | select(.uses == "./.github/actions/setup-nix")] | length == 1; "preflight must set up Nix")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."cache-job" == "linux-x86_64")] | length == 1; "preflight must use the x86 cache")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."compilation-mode" != null)] | length == 0; "preflight must use the default fastbuild mode")
-  | require([.steps[]? | select((.run // "" | startswith("tools/ci-pr.sh \"$BASE\" \"$HEAD\"\n")) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .if == null)] | length == 1; "preflight must run the real command on the PR base and test merge")
-  | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache" and .if == "success() && github.event.pull_request.head.repo.full_name == github.repository" and .with.mode == "save" and .with.prune == "true")] | length == 1; "preflight cache writes must be restricted to same-repo PRs")
+  | require([.steps[]? | select((.run // "" | startswith("tools/ci-pr.sh \"$BASE\" \"$HEAD\"\n")) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .if == null and ."timeout-minutes" > 0 and ."timeout-minutes" <= 24)] | length == 1; "preflight must validate the PR merge and reserve job time for cache export")
+  | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache" and .if == "always() && github.event.pull_request.head.repo.full_name == github.repository" and .with.mode == "save" and .with.prune == "true")] | length == 1; "preflight must save partial progress only for same-repo PRs")
   | $p.jobs.readiness | readiness("preflight"; "always() && github.event_name == '\''pull_request'\''") | no_continue
   | true
 ' >/dev/null
