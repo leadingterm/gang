@@ -280,13 +280,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         &identity.fleet,
         fleet.policy.disk_per_instance.get(),
     )?;
-    let context = PluginContext {
-        config_path: &layout.sandbox_file(),
-    };
-    let limits = file
-        .limits
-        .map(|config| build_limits(config, &context))
-        .transpose()?;
+    let limits = build_installed_limits(&layout, file.limits, build_limits)?;
     let reserve = actions.memory.reserve.get();
     let (memory_pool, capacity) =
         prepare_memory_pool(limits.as_ref(), reserve, actions.memory.min_reservation).await?;
@@ -386,6 +380,17 @@ fn fast_cas_budget(
         });
     }
     Ok(budget)
+}
+
+fn build_installed_limits<S, L>(
+    layout: &Layout,
+    config: Option<S>,
+    build: impl FnOnce(S, &PluginContext<'_>) -> Result<L, PortError>,
+) -> Result<Option<L>, PortError> {
+    let context = PluginContext {
+        config_path: &layout.sandbox_file(),
+    };
+    config.map(|config| build(config, &context)).transpose()
 }
 
 async fn prepare_memory_pool<L: ActionLimitsPort>(
