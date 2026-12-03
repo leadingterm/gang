@@ -1,23 +1,31 @@
 //! Real worker-cgroup and gang-exec driver for the NixOS action-network VM.
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::HashMap;
     use std::error::Error;
     use std::fs;
+    use std::num::NonZeroUsize;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
     use tokio::process::{Child, Command};
 
+    use gang_clock::SystemClock;
+    use gang_engine::{
+        CapturedOutput, Graveyard, GraveyardPending, RunSpec, SideChannelInputs, kill_channel,
+    };
     use gang_main::plugins::Plugins;
     use gang_os::fs::{PRIVATE_FILE, ensure_private_dir};
     use gang_spi::{
-        ActionLimitsPort, CGROUP_POOL_FILE, Plugin, PluginContext, SIDE_CHANNEL_FILE_ENV,
+        ActionLimitsPort, ActionMemoryPool, CGROUP_POOL_FILE, Plugin, PluginContext,
+        SIDE_CHANNEL_FILE_ENV,
     };
-    use gang_types::Bytes;
+    use gang_types::{AttemptId, Bytes, NonZeroDuration};
 
     type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -131,11 +139,21 @@ mod linux {
         );
         let _: gang_config::SandboxFile<Plugins> = text.parse()?;
         fs::write(&config_path, &text)?;
-        let pool = cgroup
+        let prepared = cgroup
             .prepare(Bytes::new(128 * 1024 * 1024))
             .await?
             .ok_or("missing action pool")?;
-        let pool = pool.cgroup.as_path();
+        let pool = prepared.cgroup.as_path();
+        if std::env::var_os("ACTION_NETWORK_RESTART").is_some() {
+            wait(
+                start(&root, pool, "restart", true, "connect", "11.0.0.2")?,
+                true,
+            )
+            .await?;
+            fs::write(root.join("restart-done"), b"done")?;
+            return Ok(());
+        }
+        check_noop_pipe_holder(&root, &prepared).await?;
         for pass in 0..2 {
             for (name, network, address, expected) in [
                 ("public-granted", true, "11.0.0.2", true),
@@ -189,6 +207,86 @@ mod linux {
         check_granted_termination(&root, pool).await?;
         check_prerequisites(&root, pool, &config_path, &text).await?;
         fs::write(root.join("all-done"), b"done")?;
+        Ok(())
+    }
+
+    async fn check_noop_pipe_holder(root: &Path, pool: &ActionMemoryPool) -> Result<()> {
+        let fixture = root.join("noop");
+        let work_directory = fixture.join("work");
+        fs::create_dir_all(&work_directory)?;
+        let entrypoint = fixture.join("gang-exec");
+        symlink(std::env::var("GANG")?, &entrypoint)?;
+        fs::write(
+            gang_config::SandboxFile::<Plugins>::beside(&entrypoint),
+            format!(
+                "work_directory = \"{}\"\nselected = \"noop\"\n[sandbox.noop]\nenvironment = \"host:test\"\n[limits.cgroup]\n",
+                work_directory.display()
+            ),
+        )?;
+        let graveyard = Graveyard::open(
+            &work_directory,
+            NonZeroUsize::MIN,
+            Arc::new(GraveyardPending::new()),
+            None,
+            pool.cleanup,
+        )
+        .await?;
+        // A pinned shell leaves a background process holding the real action pipes open.
+        let spec = RunSpec {
+            attempt: AttemptId::try_new("noop-pipe-holder")?,
+            entrypoint,
+            argv: [
+                std::env::var("NOOP_SHELL")?,
+                "-c".into(),
+                "\"$1\" 20 & printf 'pipe-ready\\n'".into(),
+                "noop-pipe-holder".into(),
+                std::env::var("NOOP_SLEEP")?,
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+            work_directory,
+            working_directory: PathBuf::new(),
+            environment: Vec::new(),
+            output_paths: Vec::new(),
+            platform: HashMap::new(),
+            side_channel: SideChannelInputs::default(),
+            reserved_memory_bytes: 0,
+            reserved_cpu_millicores: 0,
+            guaranteed: false,
+            priority: None,
+            reserved_disk_bytes: 0,
+            timeout: None,
+            attempt_deadline: None,
+            kill_grace: NonZeroDuration::from_secs(1),
+            max_output_bytes: gang_engine::DEFAULT_MAX_OUTPUT_BYTES,
+        };
+        let (trigger, waiter) = kill_channel();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(15),
+            gang_engine::run_attempt(
+                &spec,
+                &SystemClock::new(),
+                None,
+                waiter,
+                trigger,
+                Some((&graveyard, pool)),
+            ),
+        )
+        .await??;
+        if outcome.exit_code != 0
+            || !matches!(outcome.stdout, CapturedOutput::Bytes(bytes) if bytes.as_slice() == b"pipe-ready\n")
+        {
+            return Err(
+                "noop action with a pipe-holding stray did not complete successfully".into(),
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(15), graveyard.drain()).await?;
+        for entry in fs::read_dir(&pool.cgroup)? {
+            if entry?.file_type()?.is_dir() {
+                return Err("noop action scope remained after graveyard drain".into());
+            }
+        }
         Ok(())
     }
 

@@ -99,17 +99,57 @@ struct ScopeCleanup {
 }
 
 impl ScopeCleanup {
-    fn reclaim(&mut self) -> Result<Removal, gang_os::PathIo> {
+    fn submit_kill(&mut self) -> Result<(), gang_os::PathIo> {
         if !self.kill_submitted {
             match kill(&self.path) {
                 Ok(()) => self.kill_submitted = true,
-                Err(error) if error.is_not_found() && !self.path.try_exists().unwrap_or(true) => {
-                    return Ok(Removal::Absent);
-                }
+                Err(error) if error.is_not_found() && !self.path.try_exists().unwrap_or(true) => {}
                 Err(error) => return Err(error),
             }
         }
-        remove_empty(&self.path)
+        Ok(())
+    }
+
+    fn reclaim(&mut self) -> Result<Removal, gang_os::PathIo> {
+        self.submit_kill()?;
+        if self.kill_submitted {
+            remove_empty(&self.path)
+        } else {
+            Ok(Removal::Absent)
+        }
+    }
+}
+
+#[must_use]
+pub(crate) struct ScopeRetirement<'a> {
+    graveyard: &'a Graveyard,
+    pool: &'a ActionMemoryPool,
+    job: Option<ScopeCleanup>,
+}
+
+impl ScopeRetirement<'_> {
+    pub(crate) async fn finish(mut self, clock: &dyn Clock) -> Result<(), gang_os::PathIo> {
+        if let Some(job) = self.job.as_mut()
+            && drain_scope(
+                self.pool.completion_drain,
+                self.pool.removal_poll,
+                clock,
+                || job.reclaim(),
+            )
+            .await?
+                != Removal::Busy
+        {
+            self.job = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScopeRetirement<'_> {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            self.graveyard.enqueue(GraveyardJob::Scope(job));
+        }
     }
 }
 
@@ -373,35 +413,23 @@ impl Graveyard {
         });
     }
 
-    pub(crate) async fn retire_cgroup(
-        &self,
-        pool: &ActionMemoryPool,
+    pub(crate) fn begin_cgroup_retirement<'a>(
+        &'a self,
+        pool: &'a ActionMemoryPool,
         scope: PathBuf,
-        clock: &dyn Clock,
-    ) -> Result<(), gang_os::PathIo> {
-        if scope.parent() != Some(pool.cgroup.as_path()) {
-            tracing::warn!(cgroup = %scope.display(), pool = %pool.cgroup.display(), "skip action scope reclaim: unexpected parent");
-            return Ok(());
-        }
+    ) -> ScopeRetirement<'a> {
         let mut job = ScopeCleanup {
             path: scope,
             retries_left: self.inner.shared.cgroup_cleanup.max_retries,
             kill_submitted: false,
         };
-        let result = drain_scope(pool.completion_drain, pool.removal_poll, clock, || {
-            job.reclaim()
-        })
-        .await;
-        match result {
-            Ok(Removal::Absent | Removal::Removed) => Ok(()),
-            Ok(Removal::Busy) => {
-                self.enqueue(GraveyardJob::Scope(job));
-                Ok(())
-            }
-            Err(error) => {
-                self.enqueue(GraveyardJob::Scope(job));
-                Err(error)
-            }
+        if let Err(error) = job.submit_kill() {
+            tracing::warn!(cgroup = %job.path.display(), %error, "cannot kill retiring action scope");
+        }
+        ScopeRetirement {
+            graveyard: self,
+            pool,
+            job: Some(job),
         }
     }
 
