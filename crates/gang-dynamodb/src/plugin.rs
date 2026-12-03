@@ -93,7 +93,10 @@ impl DynamoDb {
             .get_or_init(|| async {
                 let runtime = self.runtime.clone().unwrap_or_else(Handle::current);
                 let sdk = gang_aws_sdk::loader(&self.config.region, &self.config.client)
-                    .http_client(gang_aws_sdk::http_client_on(runtime))
+                    .http_client(gang_aws_sdk::http_client_on(
+                        runtime,
+                        gang_aws_sdk::default_http_client(),
+                    ))
                     .load()
                     .await;
                 let mut builder = aws_sdk_dynamodb::config::Builder::from(&sdk);

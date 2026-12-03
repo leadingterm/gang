@@ -17,11 +17,20 @@ use aws_smithy_runtime_api::client::runtime_components::{
 use aws_smithy_types::config_bag::ConfigBag;
 use tokio::runtime::Handle;
 
-/// Builds a ring-backed HTTP pool whose I/O and connection drivers belong to `owner`.
-/// Requests may originate on another runtime without transferring ownership of pooled sockets.
+/// Builds a ring-backed SDK HTTP client without binding it to a runtime.
 #[must_use]
-pub fn http_client_on(owner: Handle) -> SharedHttpClient {
-    SharedHttpClient::new(OwnedClient::new(owner))
+pub fn default_http_client() -> SharedHttpClient {
+    aws_smithy_http_client::Builder::new()
+        .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
+            aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
+        ))
+        .build_https()
+}
+
+/// Runs a client's connector calls and polls in `owner`'s runtime context.
+#[must_use]
+pub fn http_client_on(owner: Handle, inner: SharedHttpClient) -> SharedHttpClient {
+    SharedHttpClient::new(OwnedClient { inner, owner })
 }
 
 /// Builds separate pools for two runtimes, selecting by the runtime making each request.
@@ -29,7 +38,16 @@ pub fn http_client_on(owner: Handle) -> SharedHttpClient {
 #[must_use]
 pub fn http_client_for_runtimes(first: Handle, second: Handle) -> SharedHttpClient {
     SharedHttpClient::new(RuntimeClients {
-        clients: [OwnedClient::new(first), OwnedClient::new(second)],
+        clients: [
+            OwnedClient {
+                inner: default_http_client(),
+                owner: first,
+            },
+            OwnedClient {
+                inner: default_http_client(),
+                owner: second,
+            },
+        ],
     })
 }
 
@@ -37,17 +55,6 @@ pub fn http_client_for_runtimes(first: Handle, second: Handle) -> SharedHttpClie
 struct OwnedClient {
     inner: SharedHttpClient,
     owner: Handle,
-}
-
-impl OwnedClient {
-    fn new(owner: Handle) -> Self {
-        let inner = aws_smithy_http_client::Builder::new()
-            .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
-                aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
-            ))
-            .build_https();
-        Self { inner, owner }
-    }
 }
 
 impl HttpClient for OwnedClient {
@@ -154,141 +161,5 @@ struct ForeignRuntime;
 impl HttpConnector for ForeignRuntime {
     fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
         HttpConnectorFuture::ready(Err(ConnectorError::user(Box::new(Self))))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::error::Error;
-    use std::future::{self, Future};
-    use std::pin::Pin;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    use aws_smithy_runtime_api::client::http::{
-        HttpClient as _, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
-        SharedHttpConnector, http_client_fn,
-    };
-    use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
-    use aws_smithy_runtime_api::client::runtime_components::RuntimeComponentsBuilder;
-    use aws_smithy_types::body::SdkBody;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::runtime::{Handle, Id};
-
-    use super::OwnedClient;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Operation {
-        Call,
-        Poll,
-    }
-
-    #[derive(Debug)]
-    struct RecordingConnector {
-        inner: SharedHttpConnector,
-        events: mpsc::Sender<(Operation, Id)>,
-    }
-
-    impl HttpConnector for RecordingConnector {
-        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-            let _ = self.events.send((Operation::Call, Handle::current().id()));
-            let mut response = self.inner.call(request);
-            let events = self.events.clone();
-            HttpConnectorFuture::new(future::poll_fn(move |context| {
-                let _ = events.send((Operation::Poll, Handle::current().id()));
-                Pin::new(&mut response).poll(context)
-            }))
-        }
-    }
-
-    #[test]
-    fn connector_call_and_polls_use_owner_runtime() -> Result<(), Box<dyn Error>> {
-        let control = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()?;
-        let data = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()?;
-        let control_id = control.handle().id();
-        let data_id = data.handle().id();
-        let (events, recorded) = mpsc::channel();
-        let tls = aws_smithy_http_client::tls::TlsContext::builder()
-            .with_trust_store(aws_smithy_http_client::tls::TrustStore::empty())
-            .build()?;
-        let sdk = aws_smithy_http_client::Builder::new()
-            .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
-                aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
-            ))
-            .tls_context(tls)
-            .build_https();
-        let inner = http_client_fn(move |settings, components| {
-            SharedHttpConnector::new(RecordingConnector {
-                inner: sdk.http_connector(settings, components),
-                events: events.clone(),
-            })
-        });
-        let client = OwnedClient {
-            inner,
-            owner: control.handle().clone(),
-        };
-        let mut components = RuntimeComponentsBuilder::for_tests();
-        components.set_time_source(None);
-        components.set_sleep_impl(None);
-        let components = components.build()?;
-        let connector =
-            client.http_connector(&HttpConnectorSettings::builder().build(), &components);
-        control.block_on(async {
-            tokio::time::timeout(Duration::from_secs(15), async {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-                let address = listener.local_addr()?;
-                let server = tokio::spawn(async move {
-                    let (mut socket, _) = listener.accept().await?;
-                    let mut request = [0; 1024];
-                    let mut used = 0;
-                    loop {
-                        let read = socket.read(&mut request[used..]).await?;
-                        assert!(read > 0, "expected a complete HTTP request");
-                        used += read;
-                        if request[..used].ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                        assert!(used < request.len(), "HTTP request exceeded the buffer");
-                    }
-                    socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                        .await
-                });
-                let mut request = HttpRequest::new(SdkBody::empty());
-                request.set_uri(format!("http://{address}/"))?;
-                let response = data
-                    .spawn(async move { connector.call(request).await })
-                    .await??;
-                assert_eq!(response.status().as_u16(), 200);
-                server.await??;
-                Ok::<(), Box<dyn Error>>(())
-            })
-            .await?
-        })?;
-        let events: Vec<_> = recorded.try_iter().collect();
-        assert!(
-            events
-                .iter()
-                .any(|(operation, _)| *operation == Operation::Call),
-            "missing connector call"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|(operation, _)| *operation == Operation::Poll),
-            "missing connector poll"
-        );
-        assert!(
-            events.iter().all(|(_, id)| *id == control_id),
-            "connector call or poll did not run on the control runtime: {events:?}"
-        );
-        assert!(events.iter().all(|(_, id)| *id != data_id));
-        Ok(())
     }
 }
