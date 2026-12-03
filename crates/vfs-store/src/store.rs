@@ -19,6 +19,7 @@ use crate::jobs::{BlockingJobs, BlockingScope, WorkScope};
 use crate::lease::{FileLease, FilePin};
 use crate::lru::{IndexKey, InsertOutcome, ResidencyPin, ShardedLru, SharedCharge};
 use crate::object::{ObjectKey, ObjectSource, ObjectStream, ObjectVerifier};
+use crate::purge::{PurgeFence, PurgeGuard};
 use crate::quota::{Quota, QuotaCharge};
 
 const WRITER_QUEUE: usize = 4;
@@ -99,6 +100,7 @@ struct Inner<Layout: PartitionLayout, Failure, Charge> {
     quota: Box<dyn Quota<Charge = Charge> + Send>,
     lru: Arc<ShardedLru<Layout::Key>>,
     publication: Mutex<()>,
+    purge: Arc<PurgeFence<Layout::Key>>,
     loads: Loads<Layout, Failure, Charge>,
     blocking: Arc<BlockingJobs>,
     local_corruptions: AtomicU64,
@@ -182,6 +184,7 @@ where
                 quota: Box::new(quota),
                 lru,
                 publication: Mutex::new(()),
+                purge: PurgeFence::new(),
                 loads: FlightTable::new(),
                 blocking: Arc::new(BlockingJobs::default()),
                 local_corruptions: AtomicU64::new(0),
@@ -266,7 +269,15 @@ where
             (key, kind),
             &self.inner.blocking,
             scope.clone(),
-            move |jobs| async move { inner.load(key, source, kind, jobs).await.map_err(Arc::new) },
+            move |jobs| {
+                let fence = inner.purge.enter(key);
+                async move {
+                    inner
+                        .load(key, source, kind, jobs, fence)
+                        .await
+                        .map_err(Arc::new)
+                }
+            },
         );
         Self::lease(waiter, resident_only).await
     }
@@ -276,6 +287,9 @@ where
         resident_only: bool,
     ) -> Result<Option<FileLease>, Arc<StoreError<Failure>>> {
         let result = waiter.result().await;
+        if waiter.is_poisoned() {
+            return Err(Arc::new(StoreError::Interrupted));
+        }
         let Some(backing) = result.as_ref().as_ref().map_err(Arc::clone)? else {
             return Ok(None);
         };
@@ -351,10 +365,9 @@ where
     #[must_use]
     pub fn pin_verified(&self, key: Layout::Key) -> Option<FilePin> {
         let pin = self.inner.lru.pin_resident(key)?;
-        if !pin.verified() {
+        if !pin.verified() || !pin.touch() {
             return None;
         }
-        pin.touch();
         let holding = BackingHolding {
             kind: Holding::<Layout::Key, Charge>::Resident {
                 _pin: pin,
@@ -404,6 +417,7 @@ where
         if body.size != key.byte_len() {
             return Err(StoreError::Corrupt);
         }
+        let fence = self.inner.purge.enter(key);
         let blocking = self.inner.blocking.child();
         let existing = if let Some(pin) = self.pin_verified(key) {
             Some(pin)
@@ -445,6 +459,9 @@ where
             };
             receive_verified(&key, chunks, state, staging.as_mut())?;
             let Some(staging) = staging else {
+                if fence.is_purged() {
+                    return Err(StoreError::Interrupted);
+                }
                 return Ok(existing.is_some());
             };
             let _file = owner
@@ -455,7 +472,8 @@ where
             }
             let charge = charge.map(SharedCharge::new);
             let path = owner.layout.object_path(&key)?;
-            let published = owner.publish(key, charge, || owner.files.publish(&staging, &path))?;
+            let published =
+                owner.publish(key, charge, &fence, || owner.files.publish(&staging, &path))?;
             Ok(published.is_some())
         })
         .await
@@ -494,6 +512,40 @@ where
         self.inner.evict_until(target_bytes)?;
         Ok(())
     }
+
+    /// Returns the current monotonic purge generation of this store partition.
+    #[must_use]
+    pub fn purge_generation(&self) -> u64 {
+        self.inner.purge.generation()
+    }
+
+    /// Purges a key from this partition, advancing the monotonic purge generation.
+    ///
+    /// Matching in-flight fetches and uploads are poisoned and fenced against publishing or
+    /// handing off stale data. Any resident entry for `key` is removed from the cache index
+    /// and unlinked on disk even when pinned; readers already holding open [`FileLease`]
+    /// descriptors remain unaffected while new lookups and leases cannot observe the purged
+    /// entry.
+    ///
+    /// Returns the new monotonic purge generation.
+    ///
+    /// # Errors
+    /// Returns an error if the partition path is invalid or unlinking fails.
+    pub fn purge(&self, key: Layout::Key) -> io::Result<u64> {
+        let path = self.inner.layout.object_path(&key)?;
+        let _publication = self.inner.publication.lock();
+        let generation = self.inner.purge.advance(key);
+        self.inner.loads.poison(&(key, LoadKind::Resident));
+        self.inner.loads.poison(&(key, LoadKind::Transient));
+        let removed = self
+            .inner
+            .lru
+            .remove_with(key, || self.inner.files.unlink(&path))?;
+        if removed.is_none() {
+            self.inner.files.unlink(&path)?;
+        }
+        Ok(generation)
+    }
 }
 
 impl<Layout, Failure, Charge> Inner<Layout, Failure, Charge>
@@ -508,10 +560,14 @@ where
         source: Source,
         kind: LoadKind,
         blocking: Arc<BlockingJobs>,
+        fence: PurgeGuard<Layout::Key>,
     ) -> Result<Option<LayoutBacking<Layout, Charge>>, StoreError<Failure>>
     where
         Source: ObjectSource<Layout::Key, Failure = Failure>,
     {
+        if blocking.is_cancelled() || fence.is_purged() {
+            return Err(StoreError::Interrupted);
+        }
         let path = self.layout.object_path(&key)?;
         let owner = Arc::clone(&self);
         let (path, resident) = blocking
@@ -520,13 +576,26 @@ where
                 (path, resident)
             })
             .await?;
+        if blocking.is_cancelled() || fence.is_purged() {
+            return Err(StoreError::Interrupted);
+        }
         if let Some(resident) = resident? {
             return Ok(Some(resident));
         }
         let Some(mut charge) = self.reserve_load(key, kind, &blocking, None).await? else {
             return Ok(None);
         };
-        let body = read(&source, &key).await?;
+        if blocking.is_cancelled() || fence.is_purged() {
+            return Err(StoreError::Interrupted);
+        }
+        let body = tokio::select! {
+            biased;
+            () = blocking.cancelled() => return Err(StoreError::Interrupted),
+            result = read(&source, &key) => result?,
+        };
+        if blocking.is_cancelled() || fence.is_purged() {
+            return Err(StoreError::Interrupted);
+        }
         let fetched = !body.is_local_cache();
         let owner = Arc::clone(&self);
         write(&blocking, body, None, move |chunks, state| {
@@ -540,7 +609,7 @@ where
             charge.mark_allocated();
             let charge = SharedCharge::new(charge);
             let publication = if kind == LoadKind::Resident {
-                owner.publish(key, Some(Arc::clone(&charge)), || {
+                owner.publish(key, Some(Arc::clone(&charge)), &fence, || {
                     owner.files.publish(&staging, &path)
                 })?
             } else {
@@ -554,7 +623,13 @@ where
                     return Ok(Some(resident));
                 }
                 Some(Publication::Inserted(pin)) => Some(pin),
-                None => None,
+                None => {
+                    let _publication = owner.publication.lock();
+                    if fence.is_purged() {
+                        return Err(StoreError::Interrupted);
+                    }
+                    None
+                }
             };
             staging.unlink()?;
             let holding = match pin {
@@ -688,14 +763,21 @@ where
         &self,
         key: Layout::Key,
         charge: Option<Arc<SharedCharge>>,
+        fence: &PurgeGuard<Layout::Key>,
         commit: impl FnOnce() -> io::Result<()>,
     ) -> PublishResult<Layout, Failure, Charge> {
         let path = self.layout.object_path(&key)?;
         loop {
             let publication = self.publication.lock();
+            if fence.is_purged() {
+                return Err(StoreError::Interrupted);
+            }
             if let Some(pin) = self.lru.pin_resident(key) {
                 drop(publication);
                 if let Some(existing) = self.open_pinned(key, &path, pin)? {
+                    if fence.is_purged() {
+                        return Err(StoreError::Interrupted);
+                    }
                     return Ok(Some(Publication::Existing(existing)));
                 }
                 continue;
@@ -756,14 +838,29 @@ async fn write<Output: Send + 'static, Failure: Send + 'static>(
     + 'static,
 ) -> Result<Output, StoreError<Failure>> {
     let state = Arc::new(AtomicU8::new(OPEN));
-    let _cancel = CancelOnDrop(Arc::clone(&state));
+    let cancel = CancelOnDrop(Arc::clone(&state));
     let (send, receive) = mpsc::channel(WRITER_QUEUE);
-    let writer = blocking.spawn(move || run(receive, &state));
+    let writer_state = Arc::clone(&state);
+    let writer = blocking.spawn(move || run(receive, &writer_state));
     if let Some(scope) = scope {
         scope.track(Arc::clone(blocking));
     }
 
-    while let Some(chunk) = body.chunks.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = blocking.cancelled() => {
+                drop(cancel);
+                drop(body);
+                drop(send);
+                let _ = writer.await;
+                return Err(StoreError::Interrupted);
+            }
+            chunk = body.chunks.next() => chunk,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         match chunk {
             Ok(chunk) => {
                 if send.send(Message::Chunk(chunk)).await.is_err() {
@@ -771,6 +868,7 @@ async fn write<Output: Send + 'static, Failure: Send + 'static>(
                 }
             }
             Err(failure) => {
+                drop(cancel);
                 drop(body);
                 drop(send);
                 let _ = writer.await;
@@ -780,7 +878,9 @@ async fn write<Output: Send + 'static, Failure: Send + 'static>(
     }
     let _ = send.send(Message::Finish).await;
     drop(send);
-    writer.await.map_err(io::Error::other)?
+    let outcome = writer.await.map_err(io::Error::other)?;
+    drop(cancel);
+    outcome
 }
 
 fn receive_verified<Key: ObjectKey, Failure>(

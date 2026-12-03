@@ -26,7 +26,7 @@ pub enum StoreError<Upstream> {
     /// The stream did not match its requested identity and byte length.
     #[error("backing object failed verification")]
     Corrupt,
-    /// The last waiter cancelled or the storage owner stopped the operation.
+    /// The last waiter cancelled, or the storage owner stopped or purged the operation.
     #[error("backing acquisition interrupted")]
     Interrupted,
     /// No charge could be made for the file, verified or temporary.

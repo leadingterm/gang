@@ -14,10 +14,18 @@ const SHARDS: usize = 64;
 type Work<Value> = Shared<BoxFuture<'static, Arc<Value>>>;
 type Index<Key, Value> = Mutex<HashMap<Key, Weak<Flight<Key, Value>>>>;
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum FlightStatus {
+    #[default]
+    Open,
+    Closed,
+    Poisoned,
+}
+
 #[derive(Default)]
 struct State {
     waiters: usize,
-    closed: bool,
+    status: FlightStatus,
     completed: bool,
     delivered: bool,
 }
@@ -54,6 +62,11 @@ impl<Key: Eq + Hash, Value> Waiter<Key, Value> {
     pub(crate) fn retain(&self) -> Arc<Flight<Key, Value>> {
         Arc::clone(&self.flight)
     }
+
+    /// Returns `true` if this flight was poisoned by a purge.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.flight.state.lock().status == FlightStatus::Poisoned
+    }
 }
 
 impl<Key: Eq + Hash, Value> Drop for Waiter<Key, Value> {
@@ -61,7 +74,9 @@ impl<Key: Eq + Hash, Value> Drop for Waiter<Key, Value> {
         let mut state = self.flight.state.lock();
         state.waiters -= 1;
         if state.waiters == 0 && !state.completed {
-            state.closed = true;
+            if state.status == FlightStatus::Open {
+                state.status = FlightStatus::Closed;
+            }
             self.flight.jobs.cancel();
             self.scope.track(Arc::clone(&self.flight.jobs));
         }
@@ -155,12 +170,30 @@ where
         let shard = self.shard(key);
         let flight = shard.lock().get(key).and_then(Weak::upgrade)?;
         let mut state = flight.state.lock();
-        if state.closed {
+        if state.status != FlightStatus::Open {
             return None;
         }
         state.waiters += 1;
         drop(state);
         Some(Waiter { flight, scope })
+    }
+
+    /// Removes any active or retained flight for `key`, marks it closed and poisoned, and
+    /// cancels its blocking jobs if it has not yet completed.
+    pub(crate) fn poison(&self, key: &Key) -> bool {
+        let shard = self.shard(key);
+        let active = shard.lock().remove(key).and_then(|weak| weak.upgrade());
+        let Some(active) = active else {
+            return false;
+        };
+        let mut state = active.state.lock();
+        state.status = FlightStatus::Poisoned;
+        if !state.completed {
+            active.jobs.cancel();
+        }
+        drop(state);
+        drop(active);
+        true
     }
 
     fn shard(&self, key: &Key) -> &Arc<Index<Key, Value>> {
@@ -185,7 +218,7 @@ where
                 break index;
             };
             let mut state = active.state.lock();
-            if !state.closed {
+            if state.status == FlightStatus::Open {
                 state.waiters += 1;
                 drop(state);
                 return (
@@ -208,13 +241,14 @@ where
         let jobs = all_jobs.child();
         let work_state = Arc::clone(&state);
         let work_jobs = Arc::clone(&jobs);
+        let future = run(work_jobs);
         let active = Arc::new(Flight {
             key: key.clone(),
             index: Arc::downgrade(shard),
             state,
             jobs,
             work: async move {
-                let value = run(work_jobs).await;
+                let value = future.await;
                 work_state.lock().completed = true;
                 Arc::new(value)
             }
@@ -365,5 +399,39 @@ mod tests {
         release.send(()).unwrap();
         last_scope.drain().await;
         all.drain().await;
+    }
+
+    #[tokio::test]
+    async fn poison_evicts_active_and_retained_flights_and_cancels_jobs() {
+        let table = FlightTable::new();
+        let all = Arc::new(BlockingJobs::default());
+        let (send, receive) = oneshot::channel();
+        let (active, created) = table.join(1, &all, WorkScope::default(), move |jobs| async move {
+            let _ = receive.await;
+            jobs.is_cancelled()
+        });
+        assert!(created);
+        assert!(!active.is_poisoned());
+        assert!(table.poison(&1));
+        assert!(active.is_poisoned());
+        assert!(!table.poison(&1));
+        assert!(table.join_existing(&1, WorkScope::default()).is_none());
+
+        let (replacement, created) = table.join(1, &all, WorkScope::default(), |_| async { false });
+        assert!(created);
+        assert!(!replacement.is_poisoned());
+        assert!(!*replacement.result().await);
+
+        let retained = replacement.retain();
+        assert!(table.join_existing(&1, WorkScope::default()).is_some());
+        assert!(table.poison(&1));
+        assert!(replacement.is_poisoned());
+        assert!(table.join_existing(&1, WorkScope::default()).is_none());
+
+        let _ = send.send(());
+        assert!(*active.result().await);
+        drop(active);
+        drop(replacement);
+        drop(retained);
     }
 }

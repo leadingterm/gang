@@ -8,6 +8,7 @@ mod jobs;
 mod lease;
 mod lru;
 mod object;
+mod purge;
 mod quota;
 mod store;
 
