@@ -114,13 +114,13 @@ async fn builds_read_is_enforced() {
 async fn operation_not_found_is_visible_only_to_builds_read() {
     let (denied, _) = fixture(Permission::EventsRead);
     let (allowed, _) = fixture(Permission::BuildsRead);
-    let path = "/v1/operations/evicted";
+    let path = "/v1/operations/00000000-0000-4000-8000-000000000001/attribution";
     get(&denied, path)
         .await
         .refused(ErrorReason::MissingPermission);
     get(&allowed, path)
         .await
-        .refused(ErrorReason::OperationNotFound);
+        .refused(ErrorReason::OperationAttributionNotFound);
 }
 
 #[tokio::test]

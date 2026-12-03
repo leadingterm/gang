@@ -10,9 +10,9 @@ use gang_spi::{ScalingAuditEvent, ScalingEventKind, StateRepositoryPort};
 use gang_testkit::{Controller, FakeRepository, TestResult, worker_id};
 use gang_types::{AccessToken, FleetName, Proof, ProviderName, ScalingCause};
 use gang_wire::routes::{
-    AUTHENTICATE_SESSION, CREATE_CERTIFICATE, GET_BUILD, GET_OPERATION, GET_SERVER, GET_SESSION,
-    GET_STATE, LIST_BUILDS, LIST_EVENTS, LIST_PRINCIPALS, LIST_ROLES, RESTORE_PRINCIPAL,
-    REVOKE_CERTIFICATE, REVOKE_PRINCIPAL, ROUTES, Route, WATCH_STATE,
+    AUTHENTICATE_SESSION, CREATE_CERTIFICATE, GET_BUILD, GET_OPERATION_ATTRIBUTION, GET_SERVER,
+    GET_SESSION, GET_STATE, LIST_BUILDS, LIST_EVENTS, LIST_PRINCIPALS, LIST_ROLES,
+    RESTORE_PRINCIPAL, REVOKE_CERTIFICATE, REVOKE_PRINCIPAL, ROUTES, Route, WATCH_STATE,
 };
 use gang_wire::{AuthenticateRequest, CreateCertificateRequest, Credential, ErrorReason};
 use http::StatusCode;
@@ -129,8 +129,8 @@ fn probes() -> Vec<Probe> {
             None,
         ),
         probe(
-            *GET_OPERATION,
-            Some("/v1/operations/fixture".to_owned()),
+            *GET_OPERATION_ATTRIBUTION,
+            Some("/v1/operations/00000000-0000-4000-8000-000000000001/attribution".to_owned()),
             None,
         ),
         probe(GET_STATE, None, None),
@@ -205,7 +205,9 @@ async fn every_route_is_served_and_every_json_key_is_lower_camel_case() -> TestR
     handles
         .scheduler
         .set_operation_attribution(Some(gang_spi::OperationAttribution {
-            name: "operations/fixture".parse().expect("fixture operation"),
+            name: "operations/00000000-0000-4000-8000-000000000001"
+                .parse()
+                .expect("fixture operation"),
             action_digest: gang_types::Digest::from_bytes(b"fixture"),
             build: None,
             target: None,
@@ -397,8 +399,13 @@ async fn refusals(
             ErrorReason::BuildNotFound,
         ),
         (
-            get(controller, "/v1/operations/missing", Some(&admin)).await,
-            ErrorReason::OperationNotFound,
+            get(
+                controller,
+                "/v1/operations/00000000-0000-4000-8000-000000000002/attribution",
+                Some(&admin),
+            )
+            .await,
+            ErrorReason::OperationAttributionNotFound,
         ),
     ];
     refusals.extend(device_refusals(controller).await);

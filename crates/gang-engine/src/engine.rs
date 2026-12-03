@@ -658,11 +658,11 @@ impl Engine {
 impl SchedulerPort for Engine {
     async fn operation_attribution(
         &self,
-        name: gang_types::OperationName,
+        id: gang_types::OperationId,
     ) -> Result<Option<gang_spi::OperationAttribution>, PortError> {
         self.live_controller()?
             .handle
-            .operation_attribution(name)
+            .operation_attribution(id)
             .await
     }
 

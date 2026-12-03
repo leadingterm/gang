@@ -6,15 +6,15 @@ use futures::future::BoxFuture;
 use gang_spi::{
     AttemptAttribution, AttemptOutcome, InputHydration, InputSource, OperationAttribution, Phase,
 };
-use gang_types::OperationName;
+use gang_types::OperationId;
 use gang_wire::name;
 use gang_wire::{
-    Operation, OperationAttempt, OperationOutcome, OperationPhases, StagingSource, StagingTelemetry,
+    OperationAttempt, OperationOutcome, OperationPhases, StagingSource, StagingTelemetry,
 };
 
 pub(crate) type OperationLookup = Arc<
     dyn Fn(
-            OperationName,
+            OperationId,
         ) -> BoxFuture<'static, Result<Option<OperationAttribution>, gang_spi::PortError>>
         + Send
         + Sync,
@@ -25,8 +25,11 @@ pub(crate) fn empty_lookup() -> OperationLookup {
     Arc::new(|_| Box::pin(async { Ok(None) }))
 }
 
-pub(crate) fn view(name: String, attribution: OperationAttribution) -> Operation {
-    Operation {
+pub(crate) fn view(
+    name: String,
+    attribution: OperationAttribution,
+) -> gang_wire::OperationAttribution {
+    gang_wire::OperationAttribution {
         name,
         action_digest: attribution.action_digest.to_string(),
         build: attribution.build.as_ref().map(name::of::<name::Builds>),

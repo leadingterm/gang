@@ -1064,7 +1064,7 @@ mod tests {
     use gang_types::{
         BuildId, BuildKey, Bytes, Digest, FleetActionPolicy, FleetCatalog, FleetName,
         FleetProperties, Identity, InstanceId, InvocationId, Isa, Mnemonic, NonZeroBytes,
-        OperationName, Principal, ProviderName, Resources, SourceId, TargetLabel, property,
+        Principal, ProviderName, Resources, SourceId, TargetLabel, property,
     };
     use tokio::net::TcpListener;
     use tokio::sync::{Notify, mpsc};
@@ -1564,7 +1564,7 @@ mod tests {
 
     fn exec_spec(name: &str, seed: &[u8], origin: Option<Origin>) -> ExecuteSpec {
         let request = AdmissionRequest {
-            name: OperationName::try_new(name).expect("op"),
+            name: crate::actor::test_operation_name(name),
             action_digest: Digest::from_bytes(seed),
             command_digest: format!("cmd-{name}"),
             platform_properties: [(property::ISA.to_owned(), "x86-64".to_owned())]
@@ -1844,7 +1844,7 @@ mod tests {
         name: &gang_types::OperationName,
     ) -> TestResult {
         let mut operation = controller
-            .operation_attribution(name.clone())
+            .operation_attribution(name.id().expect("operation id"))
             .await?
             .ok_or("operation retained")?;
         assert_eq!(operation.attempts.len(), 1);
@@ -1923,7 +1923,7 @@ mod tests {
         let SessionEvent::Assign(assign) = recv_event(&mut worker.events).await? else {
             return Err("expected SessionEvent::Assign".into());
         };
-        assert_eq!(assign.operation, "operations/e2e-1");
+        assert_eq!(assign.operation, watch.name().as_str());
         assert_eq!(assign.action.as_deref(), Some(&b"inline-action"[..]));
         assert_eq!(assign.command.as_deref(), Some(&b"inline-command"[..]));
         assert_eq!(assign.target, "//app:bin");
@@ -2016,7 +2016,10 @@ mod tests {
         let SessionEvent::Assign(assign2) = recv_event(&mut ev2_rx).await? else {
             return Err("expected requeued Assign on worker 2".into());
         };
-        assert_eq!(assign2.operation, "operations/decline-op");
+        assert_eq!(
+            assign2.operation,
+            crate::actor::test_operation_name("operations/decline-op").as_str()
+        );
         out2.accept(&assign2.attempt).await?;
         let _ = tokio::time::timeout(Duration::from_secs(5), watch1.changed()).await??;
 
@@ -2277,7 +2280,10 @@ mod tests {
         let SessionEvent::Assign(rescue_assign) = recv_event(&mut rescue.events).await? else {
             return Err("expected rescue Assign".into());
         };
-        assert_eq!(rescue_assign.operation, "operations/crash-op");
+        assert_eq!(
+            rescue_assign.operation,
+            crate::actor::test_operation_name("operations/crash-op").as_str()
+        );
         outbound.accept(&rescue_assign.attempt).await?;
         outbound
             .executed(proto::Executed {

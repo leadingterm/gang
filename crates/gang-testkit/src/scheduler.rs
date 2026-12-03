@@ -814,14 +814,14 @@ impl FakeScheduler {
 impl SchedulerPort for FakeScheduler {
     async fn operation_attribution(
         &self,
-        name: gang_types::OperationName,
+        id: gang_types::OperationId,
     ) -> Result<Option<gang_spi::OperationAttribution>, PortError> {
         Ok(self
             .state
             .lock()
             .operation
             .as_ref()
-            .filter(|operation| operation.name == name)
+            .filter(|operation| operation.name.id() == Some(id))
             .cloned())
     }
 

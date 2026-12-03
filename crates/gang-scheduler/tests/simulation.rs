@@ -1319,7 +1319,10 @@ mod harness {
                         assert!(workers.get(att.worker).is_some());
                     }
                     OperationStage::Completed | OperationStage::Cancelled => {
-                        assert!(attempts.active_for_operation(op_key).is_none());
+                        panic!(
+                            "seed={} step={} ({context}): terminal operation {op_key:?} ({}) survived effect delivery",
+                            self.seed, self.step, op.name
+                        );
                     }
                 }
 

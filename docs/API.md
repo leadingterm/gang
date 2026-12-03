@@ -758,15 +758,15 @@ Pass the returned `nextPageToken` as `pageToken` with the same filter to request
 - **What the build view cannot see.** Local and disk-cache hits and transfers, worker transfers per build, local-only actions except uploaded results, analysis time, Bazel job throttling, critical path and build success are not visible. State exposes worker store totals but does not attribute those transfers to individual builds. A remote lookup hit whose outputs were evicted can be followed by an execution, so both may be counted; actions for which Bazel skips a remote lookup can execute without a lookup.
 - Both GET routes accept the session cookie.
 
-## operations
+## operation attribution
 
 | Method | Path | Permission |
 | --- | --- | --- |
-| `GET` | `/v1/operations/{operation}` | `builds.read` |
+| `GET` | `/v1/operations/{operation}/attribution` | `builds.read` |
 
-```json response Operation
+```json response OperationAttribution
 {
-  "name": "operations/ae8c39c0-bf77-4e75-b080-ba2a6557c3e4",
+  "name": "operations/ae8c39c0-bf77-4e75-b080-ba2a6557c3e4/attribution",
   "actionDigest": "0000000000000000000000000000000000000000000000000000000000000001/192",
   "queuedAt": "2026-12-02T21:07:00.000Z",
   "completedAt": "2026-12-02T21:08:03.300Z",
@@ -783,11 +783,11 @@ Pass the returned `nextPageToken` as `pageToken` with the same filter to request
 }
 ```
 
-Retrieve an operation by the final identifier from its REAPI operation name, including when the REAPI name has an instance prefix. The response has canonical `name` (`operations/{operation}`), `actionDigest`, `queuedAt`, optional `build`, `target`, `mnemonic` and `completedAt`, `attempts`, and `discardedAttempts`. Omitted `completedAt` means the operation is still live.
+The `OperationAttribution` singleton is a child of the REAPI long-running operation. Use the UUID from the operation name printed by Bazel, even when that name has an instance prefix. The response has canonical `name` (`operations/{operation}/attribution`), `actionDigest`, `queuedAt`, optional `build`, `target`, `mnemonic` and `completedAt`, `attempts`, and `discardedAttempts`. Omitted `completedAt` means the operation is still live.
 
 Each finished attempt reports `id`, `worker`, `dispatchedAt`, optional `acceptedAt`, `finishedAt`, `phases`, `outcome`, and optional `inputFetch`. `phases` has the measured durations in milliseconds: `queuedMillis`, `inputFetchMillis`, `executingMillis`, and `outputUploadMillis`. Unmeasured phases are omitted. `outcome.kind` is `exitCode`, `deadline`, `cancelled`, `resourceLimit`, `infrastructure`, `workerLost`, or `ackTimeout`. The `code` field is the process exit code for `exitCode` or the canonical gRPC code for `infrastructure`. `inputFetch` contains local and remote blob and byte counts and the `source` (`unknown`, `direct`, or `controller`). Neither raw statuses nor action inputs or outputs are exposed by this route.
 
-The leader answers this route. The same in-memory retention policy applies to this lookup and REAPI `WaitExecution`. A well-formed name not held by the controller returns HTTP 404 `OPERATION_NOT_FOUND` with the `operation` metadata key. Authorization precedes lookup; a restart clears retained operations. See [retention semantics](SPECIFICATION.md#operation-retention).
+The leader answers this route. The same in-memory retention policy applies to this lookup and REAPI `WaitExecution`. A well-formed name not held by the controller returns HTTP 404 `OPERATION_ATTRIBUTION_NOT_FOUND` with the `operationAttribution` metadata key. Authorization precedes lookup; a restart clears retained operations. See [retention semantics](SPECIFICATION.md#operation-retention).
 
 ## principals
 
@@ -1180,7 +1180,7 @@ Every non-2xx answer on `/v1/**` is the same envelope, `google.rpc.Status` as in
 | `CERTIFICATE_NOT_FOUND` | 404 | `NOT_FOUND` | `certificate` |
 | `PRINCIPAL_NOT_FOUND` | 404 | `NOT_FOUND` | `principal` |
 | `BUILD_NOT_FOUND` | 404 | `NOT_FOUND` | `build` |
-| `OPERATION_NOT_FOUND` | 404 | `NOT_FOUND` | `operation` |
+| `OPERATION_ATTRIBUTION_NOT_FOUND` | 404 | `NOT_FOUND` | `operationAttribution` |
 | `DEVICE_AUTHORIZATION_NOT_FOUND` | 404 | `NOT_FOUND` | `deviceAuthorization` |
 | `RATE_LIMITED` | 429 | `RESOURCE_EXHAUSTED` | — |
 | `DEPENDENCY_UNAVAILABLE` | 503 | `UNAVAILABLE` | — |
@@ -1201,7 +1201,7 @@ What each reason means:
 - `PRINCIPAL_REVOKED`: the caller's principal is revoked.
 - `MISSING_PERMISSION`: the caller is authenticated and lacks the permission the route requires; the metadata names it.
 - `ROUTE_NOT_FOUND`: no route matches the method and path, or the route is not mounted on this deployment.
-- `CERTIFICATE_NOT_FOUND`, `PRINCIPAL_NOT_FOUND`, `BUILD_NOT_FOUND`, `OPERATION_NOT_FOUND`: the named resource does not exist or is no longer held.
+- `CERTIFICATE_NOT_FOUND`, `PRINCIPAL_NOT_FOUND`, `BUILD_NOT_FOUND`, `OPERATION_ATTRIBUTION_NOT_FOUND`: the named resource does not exist or is no longer held.
 - `DEVICE_AUTHORIZATION_NOT_FOUND`: the device authorization is unknown, expired or already redeemed, or its secret is wrong; these cases are indistinguishable.
 - `RATE_LIMITED`: a client address, or the server as a whole, sent more requests to an open route than `[server.rate_limit]` allows. The answer carries `Retry-After` and a `RetryInfo` detail; retry after that wait.
 - `DEPENDENCY_UNAVAILABLE`: the database, an identity provider or the signer cannot be reached, including when the gate cannot check the caller (`503` on every `/v1/**` route); retrying later may succeed.

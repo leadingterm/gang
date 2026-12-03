@@ -177,7 +177,7 @@ impl<K: Stack> Api<K> {
             route.id,
             RouteId::ListBuilds
                 | RouteId::GetBuild
-                | RouteId::GetOperation
+                | RouteId::GetOperationAttribution
                 | RouteId::GetState
                 | RouteId::WatchState
                 | RouteId::RevokeCertificate
@@ -239,7 +239,7 @@ impl<K: Stack> Api<K> {
             RouteId::ListEvents => Operation::ListEvents,
             RouteId::ListBuilds => Operation::ListBuilds,
             RouteId::GetBuild => Operation::GetBuild(raw?),
-            RouteId::GetOperation => Operation::GetAttribution(raw?),
+            RouteId::GetOperationAttribution => Operation::GetAttribution(raw?),
             RouteId::GetState => Operation::GetState(shared.dashboard.as_ref()?),
             RouteId::WatchState => Operation::WatchState {
                 dashboard: shared.dashboard.as_ref()?,
@@ -279,7 +279,7 @@ impl<K: Stack> Api<K> {
             Operation::ListEvents => outcome(self.list_events(query).await),
             Operation::ListBuilds => outcome(self.list_builds(query)),
             Operation::GetBuild(raw) => outcome(self.get_build(raw)),
-            Operation::GetAttribution(raw) => outcome(self.get_operation(raw).await),
+            Operation::GetAttribution(raw) => outcome(self.get_operation_attribution(raw).await),
             Operation::GetState(dashboard) => state(dashboard),
             Operation::WatchState { dashboard, caller } => self.watch_state(dashboard, caller),
             Operation::GetSession => json(StatusCode::OK, &self.session(caller)),
@@ -619,15 +619,16 @@ impl<K: Stack> Api<K> {
             .ok_or_else(not_found)
     }
 
-    async fn get_operation(&self, raw: &str) -> Result<gang_wire::Operation, Status> {
+    async fn get_operation_attribution(
+        &self,
+        raw: &str,
+    ) -> Result<gang_wire::OperationAttribution, Status> {
         let id = id_of::<name::Operations>(raw, "operation")?;
-        let name = name::of::<name::Operations>(&id);
-        let lookup = gang_types::OperationName::try_new(name.as_str())
-            .map_err(|_| malformed_request([("operation", "invalid operation name")]))?;
-        let Some(attribution) = (self.0.operations)(lookup).await.or_status()? else {
+        let name = name::operation_attribution(id);
+        let Some(attribution) = (self.0.operations)(id).await.or_status()? else {
             return Err(status_of(
-                ErrorReason::OperationNotFound,
-                [("operation", name)],
+                ErrorReason::OperationAttributionNotFound,
+                [("operationAttribution", name)],
             ));
         };
         Ok(crate::operation::view(name, attribution))
@@ -845,7 +846,7 @@ enum Operation<'a, K: Stack> {
     ListBuilds,
     /// `GET /v1/builds/{build}`: one full live build.
     GetBuild(&'a str),
-    /// `GET /v1/operations/{operation}`: one live or retained operation.
+    /// `GET /v1/operations/{operation}/attribution`: the attribution singleton.
     GetAttribution(&'a str),
     /// `GET /v1/state`: the latest state, from the mounted dashboard.
     GetState(&'a ApiDashboard),

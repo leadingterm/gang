@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use gang_clock::{Clock, Tick, Timestamp};
 use gang_types::{
     ActionEnvironment, ActionResources, BuildId, Bytes, FleetCatalog, FleetName, FleetProperties,
-    FleetSet, InstanceId, NonZeroDuration, OperationName, Refusal, Resources, SourceId, Url,
+    FleetSet, InstanceId, NonZeroDuration, OperationId, Refusal, Resources, SourceId, Url,
     WorkerId, WorkerLifetime,
 };
 
@@ -29,13 +29,13 @@ use crate::{
 /// future a method returns.
 #[port]
 pub trait SchedulerPort: Send + Sync {
-    /// Looks up live or retained operation attribution by its public resource name.
+    /// Looks up live or retained attribution by the parent operation's UUID.
     ///
     /// # Errors
     /// Returns a port error if the serving controller cannot answer.
     async fn operation_attribution(
         &self,
-        name: OperationName,
+        id: OperationId,
     ) -> Result<Option<OperationAttribution>, PortError>;
 
     /// Upper bound on the encoded body of one learned history from this scheduler.

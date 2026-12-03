@@ -70,7 +70,8 @@ pub use frame::{
 };
 pub use known::Known;
 pub use operation::{
-    Operation, OperationAttempt, OperationOutcome, OperationPhases, StagingSource, StagingTelemetry,
+    OperationAttempt, OperationAttribution, OperationOutcome, OperationPhases, StagingSource,
+    StagingTelemetry,
 };
 pub use permission::Permission;
 pub use principal::{ListPrincipalsResponse, Principal, RevokePrincipalResponse};

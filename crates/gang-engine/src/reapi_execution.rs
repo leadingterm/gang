@@ -36,7 +36,7 @@ use gang_scheduler::{
 };
 use gang_spi::{ActionStore, Authenticated, BlobStream, ByteRange, ContentStore, Origin};
 use gang_types::{
-    AttemptId, Digest, Identity, Mnemonic, NonZeroDuration, OperationName, SourceId, TargetLabel,
+    Digest, Identity, Mnemonic, NonZeroDuration, OperationId, OperationName, SourceId, TargetLabel,
 };
 use opentelemetry::Context as OtelContext;
 use opentelemetry::baggage::BaggageExt as _;
@@ -284,7 +284,7 @@ fn extract_caller_metadata<T>(request: &Request<T>) -> CallerMetadata {
 }
 
 fn mint_operation_name(instance_name: &str) -> Result<OperationName, Status> {
-    let uuid = AttemptId::generate()
+    let uuid = OperationId::generate()
         .map_err(|err| Status::internal(format!("failed to generate operation id: {err}")))?;
     let trimmed = instance_name.trim_matches('/');
     let raw = if trimmed.is_empty() {
@@ -398,9 +398,10 @@ fn map_execute_error(error: &ControllerExecuteError) -> Status {
         | ControllerExecuteError::Execute(ExecuteError::HandingOff) => {
             Status::unavailable(error.to_string())
         }
-        ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Refused(_))) => {
-            Status::invalid_argument(error.to_string())
-        }
+        ControllerExecuteError::Execute(
+            ExecuteError::Admission(AdmissionError::Refused(_))
+            | ExecuteError::InvalidOperationName,
+        ) => Status::invalid_argument(error.to_string()),
         ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Registry(
             reg_err,
         ))) => match reg_err {

@@ -115,6 +115,9 @@ pub enum PolicyError {
 /// Errors returned by [`Scheduler::execute`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ExecuteError {
+    /// The controller operation name does not have a canonical UUID identifier.
+    #[error("invalid operation name")]
+    InvalidOperationName,
     /// Controller leadership handoff has started and new dispatches/admissions are frozen.
     #[error("controller is handing off leadership")]
     HandingOff,

@@ -1,7 +1,9 @@
 //! Identifiers for execution attempts and `REAPI` operations.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::fmt::Write as _;
+use std::str::FromStr;
 
 /// Longest allowed attempt identifier, well within `NAME_MAX` (255).
 const ATTEMPT_ID_MAX_LENGTH: usize = 128;
@@ -89,13 +91,58 @@ impl AttemptId {
     ///
     /// Sets the RFC 4122 version (`4`) and variant (`10xx`) bits automatically.
     #[must_use]
-    pub fn from_random_bytes(mut bytes: [u8; 16]) -> Self {
+    pub fn from_random_bytes(bytes: [u8; 16]) -> Self {
+        let mut text = String::with_capacity(36);
+        let _ = write!(text, "{}", OperationId::from_random_bytes(bytes));
+        Self(Cow::Owned(text))
+    }
+}
+
+/// The 16-byte UUID of a controller-minted operation, independent of its REAPI instance prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OperationId([u8; 16]);
+
+/// An operation identifier could not be parsed or minted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OperationIdError {
+    /// The input is not a canonical lowercase UUID.
+    #[error("operation id must be a lowercase UUID")]
+    Invalid,
+    /// Operating-system entropy could not be read.
+    #[error("failed to read system entropy for operation id: {message}")]
+    Entropy {
+        /// Underlying OS error description.
+        message: String,
+    },
+}
+
+impl OperationId {
+    /// Generates an operation UUID using OS entropy.
+    ///
+    /// # Errors
+    /// Returns an error if OS randomness cannot be read.
+    pub fn generate() -> Result<Self, OperationIdError> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|error| OperationIdError::Entropy {
+            message: error.to_string(),
+        })?;
+        Ok(Self::from_random_bytes(bytes))
+    }
+
+    /// Sets the RFC UUID version and variant bits on 16 random bytes.
+    #[must_use]
+    pub const fn from_random_bytes(mut bytes: [u8; 16]) -> Self {
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Self(bytes)
+    }
+}
 
-        let mut text = String::with_capacity(36);
-        let _ = write!(
-            text,
+impl fmt::Display for OperationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes = self.0;
+        write!(
+            formatter,
             "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
             u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
             u16::from_be_bytes([bytes[4], bytes[5]]),
@@ -104,8 +151,47 @@ impl AttemptId {
             u64::from_be_bytes([
                 0, 0, bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
             ]),
-        );
-        Self(Cow::Owned(text))
+        )
+    }
+}
+
+impl FromStr for OperationId {
+    type Err = OperationIdError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text: &[u8; 36] = text
+            .as_bytes()
+            .try_into()
+            .map_err(|_| OperationIdError::Invalid)?;
+        let mut bytes = [0; 16];
+        let mut digits = text
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(offset, digit)| {
+                if matches!(offset, 8 | 13 | 18 | 23) && digit == b'-' {
+                    None
+                } else {
+                    Some(digit)
+                }
+            });
+        for byte in &mut bytes {
+            let upper = operation_hex(digits.next())?;
+            let lower = operation_hex(digits.next())?;
+            *byte = upper << 4 | lower;
+        }
+        if digits.next().is_some() {
+            return Err(OperationIdError::Invalid);
+        }
+        Ok(Self(bytes))
+    }
+}
+
+fn operation_hex(digit: Option<u8>) -> Result<u8, OperationIdError> {
+    match digit {
+        Some(digit @ b'0'..=b'9') => Ok(digit - b'0'),
+        Some(digit @ b'a'..=b'f') => Ok(digit - b'a' + 10),
+        _ => Err(OperationIdError::Invalid),
     }
 }
 
@@ -158,11 +244,61 @@ crate::validated_string!(
     OperationNameError
 );
 
+impl OperationName {
+    /// Extracts the operation UUID from an unprefixed or instance-prefixed REAPI operation name.
+    #[must_use]
+    pub fn id(&self) -> Option<OperationId> {
+        let name = self.as_str();
+        name.rsplit_once("/operations/")
+            .map(|(_, uuid)| uuid)
+            .or_else(|| name.strip_prefix("operations/"))?
+            .parse()
+            .ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn operation_uuid_round_trips_and_names_have_one_optional_instance_prefix() {
+        let id = OperationId::from_random_bytes([255; 16]);
+        let text = "ffffffff-ffff-4fff-bfff-ffffffffffff";
+        assert_eq!(id.to_string(), text);
+        assert_eq!(text.parse(), Ok(id));
+        for prefix in [
+            "operations",
+            "instance/operations",
+            "tenant/region/operations",
+        ] {
+            assert_eq!(
+                OperationName::try_new(format!("{prefix}/{text}"))
+                    .unwrap()
+                    .id(),
+                Some(id)
+            );
+        }
+        for malformed in [
+            "ffffffff-ffff-4fff-bfff-fffffffffffg",
+            "fffffff-fffff-4fff-bfff-ffffffffffff",
+            "FFFFFFFF-ffff-4fff-bfff-ffffffffffff",
+            "attempt-1",
+        ] {
+            assert_eq!(
+                malformed.parse::<OperationId>(),
+                Err(OperationIdError::Invalid)
+            );
+        }
+        assert!(
+            OperationName::try_new(format!("operations/{text}/attribution"))
+                .unwrap()
+                .id()
+                .is_none()
+        );
+    }
 
     fn is_uuid_v4_text(text: &str) -> bool {
         text.len() == 36

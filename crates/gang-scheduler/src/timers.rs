@@ -213,13 +213,13 @@ impl TimerEffects {
                 if expired.needs_kill
                     && let Some(kill) = attempts.mark_cancelled_kill(expired.key)
                 {
-                    self.record_live_kill(
+                    self.record_kill(
                         timers,
                         attempts,
                         workers,
                         kill,
                         now,
-                        gang_spi::AttemptOutcome::Cancelled,
+                        Some(gang_spi::AttemptOutcome::Cancelled),
                     );
                 }
             }
@@ -230,23 +230,25 @@ impl TimerEffects {
         });
     }
 
-    fn record_live_kill(
+    fn record_kill(
         &mut self,
         timers: &mut TimerQueue,
         attempts: &Attempts,
         workers: &WorkerRegistry,
         kill: KillDirective,
         now: Now,
-        outcome: gang_spi::AttemptOutcome,
+        finish: Option<gang_spi::AttemptOutcome>,
     ) {
         timers.disarm(TimerSubject::Ack(kill.attempt_key));
-        self.finished_attempts.extend(timer_attribution(
-            attempts,
-            workers,
-            kill.attempt_key,
-            now,
-            outcome,
-        ));
+        if let Some(outcome) = finish {
+            self.finished_attempts.extend(timer_attribution(
+                attempts,
+                workers,
+                kill.attempt_key,
+                now,
+                outcome,
+            ));
+        }
         self.kills.push(kill);
     }
 }
@@ -309,13 +311,13 @@ pub fn on_timer(
                 if let AttemptDeadlineOutcome::Expired { kill, publish, .. } =
                     attempts.on_attempt_deadline(attempt_key, operations, queue, workers)
                 {
-                    effects.record_live_kill(
+                    effects.record_kill(
                         timers,
                         attempts,
                         workers,
                         kill,
                         now,
-                        gang_spi::AttemptOutcome::Deadline,
+                        publish.as_ref().map(|_| gang_spi::AttemptOutcome::Deadline),
                     );
                     if let Some(publish) = publish {
                         effects.publish.push(publish);
@@ -563,6 +565,10 @@ mod tests {
         );
         assert_eq!(e62.kills.len(), 1);
         assert_eq!(e62.kills[0].reason, KillReason::DeadlineExceeded);
+        assert!(
+            matches!(e62.finished_attempts.as_slice(), [(operation, attempt)]
+            if *operation == op_ack && attempt.id == aid2 && attempt.outcome == gang_spi::AttemptOutcome::Deadline)
+        );
         assert!(matches!(
             e62.publish.as_slice(),
             [PublishEvent::Failed {

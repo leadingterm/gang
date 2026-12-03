@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 /// Sanitized attribution for a live or retained operation.
 #[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Operation {
-    /// Canonical resource name, `operations/{operation}`.
+pub struct OperationAttribution {
+    /// Canonical resource name, `operations/{operation}/attribution`.
     pub name: String,
     /// Action digest as `<hash>/<size>`.
     pub action_digest: String,
@@ -34,6 +34,12 @@ pub struct Operation {
     pub attempts: Vec<OperationAttempt>,
     /// Earlier attempts dropped by the per-operation attempt limit.
     pub discarded_attempts: u64,
+}
+
+impl crate::Named for OperationAttribution {
+    fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// Redacted diagnostics for one finished attempt.

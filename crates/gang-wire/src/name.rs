@@ -100,7 +100,13 @@ pub enum Operations {}
 
 impl Collection for Operations {
     const NAME: &'static str = "operations";
-    type Id = gang_types::AttemptId;
+    type Id = gang_types::OperationId;
+}
+
+/// Canonical resource name of an operation's attribution singleton.
+#[must_use]
+pub fn operation_attribution(id: gang_types::OperationId) -> String {
+    format!("{}/{id}/attribution", Operations::NAME)
 }
 
 /// Collection of fleet resources, named by fleet name.

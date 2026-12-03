@@ -175,7 +175,7 @@ reasons! {
         /// No live build with the requested name exists.
         BuildNotFound = "BUILD_NOT_FOUND", "build not found", NotFound, ["build"];
         /// The requested operation was never observed or is no longer retained.
-        OperationNotFound = "OPERATION_NOT_FOUND", "operation not found", NotFound, ["operation"];
+        OperationAttributionNotFound = "OPERATION_ATTRIBUTION_NOT_FOUND", "operation attribution not found", NotFound, ["operationAttribution"];
         /// The caller sent too many requests to a route that is open to anyone.
         RateLimited = "RATE_LIMITED", "too many requests", ResourceExhausted, [];
         /// A backing dependency (ledger, identity provider or signer) is unavailable.
@@ -527,7 +527,11 @@ mod tests {
             (ErrorReason::CertificateNotFound, 404, Code::NotFound),
             (ErrorReason::PrincipalNotFound, 404, Code::NotFound),
             (ErrorReason::BuildNotFound, 404, Code::NotFound),
-            (ErrorReason::OperationNotFound, 404, Code::NotFound),
+            (
+                ErrorReason::OperationAttributionNotFound,
+                404,
+                Code::NotFound,
+            ),
             (ErrorReason::RateLimited, 429, Code::ResourceExhausted),
             (ErrorReason::DependencyUnavailable, 503, Code::Unavailable),
             (ErrorReason::RequestTimedOut, 504, Code::DeadlineExceeded),
@@ -562,7 +566,10 @@ mod tests {
             (ErrorReason::CertificateNotFound, &["certificate"]),
             (ErrorReason::PrincipalNotFound, &["principal"]),
             (ErrorReason::BuildNotFound, &["build"]),
-            (ErrorReason::OperationNotFound, &["operation"]),
+            (
+                ErrorReason::OperationAttributionNotFound,
+                &["operationAttribution"],
+            ),
             (ErrorReason::RateLimited, &[]),
             (ErrorReason::DependencyUnavailable, &[]),
             (ErrorReason::RequestTimedOut, &[]),

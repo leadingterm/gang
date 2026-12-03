@@ -10,22 +10,19 @@ use gang_scheduler::{
     OperationKey, OperationUpdate, TerminalFailure, WorkerFailure, WorkerFailureDetail,
 };
 use gang_spi::{AttemptAttribution, OperationAttribution};
-use gang_types::{Digest, OperationName};
+use gang_types::{Digest, OperationId};
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Gauge};
 use prost::Message;
 
 use crate::actor::OperationWatchState;
 
 pub(crate) struct RetainedOperation {
+    id: OperationId,
     pub(crate) attribution: OperationAttribution,
     update: OperationUpdate,
     result: Option<Box<[u8]>>,
     bytes: usize,
-}
-
-pub(crate) fn public_name(name: &OperationName) -> &str {
-    let name = name.as_str();
-    name.rfind("/operations/")
-        .map_or(name, |split| &name[split + 1..])
 }
 
 impl RetainedOperation {
@@ -49,10 +46,10 @@ fn entry_bytes(
 ) -> usize {
     let mut bytes = 2
         * (size_of::<RetainedOperation>()
-            + size_of::<OperationName>()
+            + size_of::<OperationId>()
             + 2 * size_of::<OperationKey>())
         + size_of::<(Tick, OperationKey)>()
-        + attribution.name.as_str().len().saturating_mul(4)
+        + attribution.name.as_str().len()
         + attribution
             .target
             .as_ref()
@@ -106,40 +103,43 @@ fn worker_failure_bytes(failure: &WorkerFailure) -> usize {
     })
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct RetentionMetrics {
-    pub(crate) bytes: usize,
-    pub(crate) expired: u64,
-    pub(crate) budget: u64,
-}
-
 pub(crate) struct RetainedOperations {
     entries: HashMap<OperationKey, RetainedOperation>,
-    by_name: HashMap<String, OperationKey>,
+    by_name: HashMap<OperationId, OperationKey>,
     order: VecDeque<(Tick, OperationKey)>,
-    metrics: RetentionMetrics,
+    evictions: Counter<u64>,
+    retained_bytes: Gauge<u64>,
+    bytes: usize,
     max_bytes: usize,
     retention: Duration,
 }
 
 impl RetainedOperations {
     pub(crate) fn new(max_bytes: usize, retention: Duration) -> Self {
+        let meter = opentelemetry::global::meter("gang.operations");
+        let retained_bytes = meter
+            .u64_gauge("gang.operations.retention.bytes")
+            .with_unit("By")
+            .with_description("Charged bytes of retained terminal operations")
+            .build();
+        retained_bytes.record(0, &[]);
         Self {
             entries: HashMap::new(),
             by_name: HashMap::new(),
             order: VecDeque::new(),
-            metrics: RetentionMetrics::default(),
+            evictions: meter
+                .u64_counter("gang.operations.retention.evictions")
+                .with_description("Terminal operations removed or refused by retention reason")
+                .build(),
+            retained_bytes,
+            bytes: 0,
             max_bytes,
             retention,
         }
     }
 
-    pub(crate) const fn metrics(&self) -> RetentionMetrics {
-        self.metrics
-    }
-
-    pub(crate) fn get(&self, name: &str) -> Option<(OperationKey, &RetainedOperation)> {
-        let key = *self.by_name.get(name)?;
+    pub(crate) fn get(&self, name: OperationId) -> Option<(OperationKey, &RetainedOperation)> {
+        let key = *self.by_name.get(&name)?;
         Some((key, self.entries.get(&key)?))
     }
 
@@ -161,11 +161,17 @@ impl RetainedOperations {
     }
 
     pub(crate) fn expire(&mut self, now: Tick) {
+        let mut expired = 0;
         while self.next_expiry().is_some_and(|expires| expires <= now) {
             if !self.evict_oldest() {
                 break;
             }
-            self.metrics.expired = self.metrics.expired.saturating_add(1);
+            expired += 1;
+        }
+        if expired != 0 {
+            self.evictions
+                .add(expired, &[KeyValue::new("reason", "expired")]);
+            self.record_bytes();
         }
     }
 
@@ -173,58 +179,113 @@ impl RetainedOperations {
         &mut self,
         now: Tick,
         key: OperationKey,
+        id: OperationId,
         attribution: OperationAttribution,
         state: OperationWatchState,
     ) {
         self.expire(now);
-        let name = public_name(&attribution.name);
-        if let Some(&previous) = self.by_name.get(name) {
-            self.remove(previous);
-            self.order.retain(|(_, old)| *old != previous);
-        }
         let result_bytes = state.result.as_ref().map_or(0, Message::encoded_len);
         let bytes = entry_bytes(&attribution, &state.update, result_bytes);
         if bytes > self.max_bytes {
-            self.metrics.budget = self.metrics.budget.saturating_add(1);
+            self.evictions.add(1, &[KeyValue::new("reason", "refused")]);
             return;
         }
-        while self.metrics.bytes > self.max_bytes - bytes {
+        let mut evicted = 0;
+        while self.bytes > self.max_bytes - bytes {
             if !self.evict_oldest() {
                 break;
             }
-            self.metrics.budget = self.metrics.budget.saturating_add(1);
+            evicted += 1;
+        }
+        if evicted != 0 {
+            self.evictions
+                .add(evicted, &[KeyValue::new("reason", "budget")]);
         }
         let result = state
             .result
             .map(|result| result.encode_to_vec().into_boxed_slice());
-        self.metrics.bytes += bytes;
+        self.bytes += bytes;
         self.order.push_back((now + self.retention, key));
-        self.by_name.insert(name.to_owned(), key);
+        self.by_name.insert(id, key);
         self.entries.insert(
             key,
             RetainedOperation {
+                id,
                 attribution,
                 update: state.update,
                 result,
                 bytes,
             },
         );
+        self.record_bytes();
     }
 
-    fn remove(&mut self, key: OperationKey) -> bool {
-        let Some(entry) = self.entries.remove(&key) else {
-            return false;
-        };
-        self.by_name.remove(public_name(&entry.attribution.name));
-        self.metrics.bytes -= entry.bytes;
-        true
+    fn record_bytes(&self) {
+        self.retained_bytes.record(self.bytes as u64, &[]);
     }
 
     fn evict_oldest(&mut self) -> bool {
         let Some((_, key)) = self.order.pop_front() else {
             return false;
         };
-        self.remove(key)
+        let Some(entry) = self.entries.remove(&key) else {
+            return false;
+        };
+        self.by_name.remove(&entry.id);
+        self.bytes -= entry.bytes;
+        true
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct MetricsProbe {
+    evictions: std::sync::Arc<MetricSamples>,
+    charge: std::sync::Arc<MetricSamples>,
+}
+
+#[cfg(test)]
+impl MetricsProbe {
+    pub(crate) fn evictions(&self, reason: &'static str) -> u64 {
+        self.evictions
+            .0
+            .lock()
+            .iter()
+            .filter(|(_, attrs)| attrs == &[KeyValue::new("reason", reason)])
+            .map(|(count, _)| count)
+            .sum()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.charge
+            .0
+            .lock()
+            .last()
+            .map_or(0, |(bytes, _)| usize::try_from(*bytes).unwrap())
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct MetricSamples(parking_lot::Mutex<Vec<(u64, Vec<KeyValue>)>>);
+
+#[cfg(test)]
+impl opentelemetry::metrics::SyncInstrument<u64> for MetricSamples {
+    fn measure(&self, value: u64, attrs: &[KeyValue]) {
+        self.0.lock().push((value, attrs.to_vec()));
+    }
+}
+
+#[cfg(test)]
+impl RetainedOperations {
+    pub(crate) fn metrics_probe(&mut self) -> MetricsProbe {
+        let probe = MetricsProbe {
+            evictions: std::sync::Arc::new(MetricSamples::default()),
+            charge: std::sync::Arc::new(MetricSamples::default()),
+        };
+        self.evictions = Counter::new(probe.evictions.clone());
+        self.retained_bytes = Gauge::new(probe.charge.clone());
+        self.record_bytes();
+        probe
     }
 }
 
