@@ -193,6 +193,8 @@ pub enum WorkerEvent {
         /// Material live usage increases for active attempts.
         inflight: Vec<crate::attempts::AttemptUsageUpdate>,
     },
+    /// The worker's current finite slot ceiling, after accounting for deferred retirement.
+    EffectiveSlots(u32),
     /// Worker announced graceful shutdown and must receive no new work.
     GoingAway,
 }
@@ -704,6 +706,15 @@ impl Scheduler {
                     self.refresh_local_capacity_observations();
                 }
                 if cleared_hold == Some(true) || cooled {
+                    self.dispatch_for_worker(worker, now, out);
+                }
+            }
+            WorkerEvent::EffectiveSlots(slots) => {
+                if self
+                    .workers
+                    .get_mut(worker)
+                    .is_some_and(|entry| entry.update_effective_slots(slots))
+                {
                     self.dispatch_for_worker(worker, now, out);
                 }
             }
@@ -1828,6 +1839,7 @@ mod tests {
         disk_gib: u64,
     ) -> WorkerRegistration {
         WorkerRegistration {
+            effective_max_inflight: None,
             protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
             fleet: FleetName::try_new(fleet).expect("fleet"),
@@ -3949,6 +3961,49 @@ mod tests {
         let mut records = Vec::new();
         learned.snapshot(now(11).wall, &mut records);
         assert!(!records.is_empty());
+    }
+
+    #[test]
+    fn capacity_restoration_dispatches_without_a_new_submission() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let mut reg = worker_reg("small", "i-1", 1, 16_000, 8, 100);
+        reg.max_inflight = Some(NonZeroU32::MIN);
+        reg.effective_max_inflight = Some(0);
+        let worker = sched.register(now(1), reg, &mut out).expect("register");
+
+        out.clear();
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/first", b"first", 100),
+                &mut out,
+            )
+            .unwrap();
+        assert!(extract_assign(&out).is_none());
+        sched.on_worker(now(3), worker, WorkerEvent::EffectiveSlots(1), &mut out);
+        let (_, _, attempt, _) = extract_assign(&out).expect("restoring a slot dispatched work");
+
+        out.clear();
+        sched.on_worker(now(4), worker, WorkerEvent::EffectiveSlots(0), &mut out);
+        sched
+            .execute(
+                now(5),
+                exec_req("operations/second", b"second", 100),
+                &mut out,
+            )
+            .unwrap();
+        finish_attempt_ok(&mut sched, worker, attempt, 6, 7);
+        assert_eq!(
+            sched.queue().len(),
+            1,
+            "completion did not make the retiring slot available"
+        );
+
+        sched.on_worker(now(8), worker, WorkerEvent::EffectiveSlots(1), &mut out);
+        assert!(extract_assign(&out).is_some());
+        assert_eq!(sched.queue().len(), 0);
     }
 
     #[test]

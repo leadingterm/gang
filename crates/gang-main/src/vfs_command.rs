@@ -71,8 +71,8 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     };
     let code = match command {
         Command::Supervisor { parent, root } => {
-            if gang_engine::run_vfs_supervisor(parent, root).is_err() {
-                eprintln!("VFS supervisor failed");
+            if let Err(error) = gang_engine::run_vfs_supervisor(parent, root) {
+                eprintln!("VFS supervisor failed: {error}");
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -84,12 +84,12 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<ExitCode> {
             cwd,
             argv,
         } => {
-            if gang_engine::enter_vfs_mounts(parent, cwd).is_err() {
-                eprintln!("VFS mount entry failed");
+            if let Err(error) = gang_engine::enter_vfs_mounts(parent, cwd) {
+                eprintln!("VFS mount entry failed: {error}");
                 ExitCode::FAILURE
             } else {
-                exec_command::run_mounted(entrypoint, argv).unwrap_or_else(|_| {
-                    eprintln!("VFS action failed");
+                exec_command::run_mounted(entrypoint, argv).unwrap_or_else(|error| {
+                    eprintln!("VFS action failed: {error}");
                     ExitCode::FAILURE
                 })
             }

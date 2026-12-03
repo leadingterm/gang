@@ -78,6 +78,32 @@ pub enum CgroupError {
         /// The interface file that is absent.
         file: &'static str,
     },
+    /// An ancestor's task limit cannot support the worker's declared capacity.
+    #[error("cgroup {} task ceiling {limit} is below required worker ceiling {required}", cgroup.display())]
+    #[failure(config)]
+    AncestorTasks {
+        /// The ancestor with the limiting ceiling.
+        cgroup: PathBuf,
+        /// Configured kernel ceiling.
+        limit: u32,
+        /// Ceiling requested by the worker.
+        required: u32,
+    },
+    /// The populated worker cannot fit within its declared capacity.
+    #[error("worker cgroup has {current} live tasks, exceeding the declared ceiling {ceiling}")]
+    #[failure(config)]
+    LiveWorkerTasks {
+        /// Tasks already charged to the worker.
+        current: u32,
+        /// Declared worker ceiling.
+        ceiling: u32,
+    },
+    /// The worker limit did not match the value installed.
+    #[error("worker cgroup did not retain the requested task ceiling {ceiling}")]
+    WorkerTaskReadback {
+        /// Requested ceiling.
+        ceiling: u32,
+    },
     /// The reserved memory leaves no capacity for actions.
     #[error("memory reserve {reserve} bytes must be less than effective memory {effective} bytes")]
     ReserveTooLarge {

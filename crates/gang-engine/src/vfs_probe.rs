@@ -304,27 +304,17 @@ async fn execute<K: Clock>(
         }
     };
     drop(port);
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = child.start_kill();
+        child.wait_after_kill().await;
+        return Err(error);
     }
-    let status = if result.is_ok() {
-        if let Ok(status) = clock.timeout_at(deadline, child.wait()).await {
-            status.map_err(|error| phase("supervisor reap", error))?
-        } else {
-            let _ = child.start_kill();
-            child
-                .wait()
-                .await
-                .map_err(|error| phase("supervisor reap", error))?;
-            return Err(timed_out("supervisor reap"));
-        }
-    } else {
-        child
-            .wait()
-            .await
-            .map_err(|error| phase("supervisor reap", error))?
+    let Ok(status) = clock.timeout_at(deadline, child.wait()).await else {
+        let _ = child.start_kill();
+        child.wait_after_kill().await;
+        return Err(timed_out("supervisor reap"));
     };
-    result?;
+    let status = status.map_err(|error| phase("supervisor reap", error))?;
     if !status.success() {
         return Err(phase(
             "supervisor",

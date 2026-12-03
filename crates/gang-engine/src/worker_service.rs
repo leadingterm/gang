@@ -303,16 +303,17 @@ impl WorkerService for WorkerGrpcService {
                 status
             })?;
 
-        let register_proto = match first_frame {
+        let (register_proto, effective_max_inflight) = match first_frame {
             Some(proto::WorkerMessage {
                 kind: Some(WorkerKind::Register(reg)),
-            }) => reg,
-            Some(proto::WorkerMessage { kind: Some(_) }) => {
+                effective_max_inflight,
+            }) => (reg, effective_max_inflight),
+            Some(proto::WorkerMessage { kind: Some(_), .. }) => {
                 return Err(Status::invalid_argument(
                     "first worker frame must be Register",
                 ));
             }
-            Some(proto::WorkerMessage { kind: None }) => {
+            Some(proto::WorkerMessage { kind: None, .. }) => {
                 return Err(Status::invalid_argument(
                     "first worker frame missing kind; expected Register",
                 ));
@@ -327,7 +328,7 @@ impl WorkerService for WorkerGrpcService {
         let retirement = register_proto.retirement;
         let mut register_proto = register_proto;
         let admission = register_proto.admission.take();
-        let registration = parse_register_frame(register_proto)?;
+        let registration = parse_register_frame(register_proto, effective_max_inflight)?;
         let proof = authenticate_instance(caller.as_ref(), bound_instance, &registration.instance)?;
         let registered = self
             .controller
@@ -444,6 +445,7 @@ async fn run_inbound_loop(
     };
     let mut executed_meta: HashMap<AttemptId, ExecutedMeta> = HashMap::new();
     let mut protocol_error_tx = Some(protocol_error_tx);
+    let mut advertised_slots = None;
 
     loop {
         let frame = match inbound.message().await {
@@ -458,6 +460,19 @@ async fn run_inbound_loop(
             }
         };
 
+        if let Some(slots) = frame.effective_max_inflight
+            && advertised_slots != Some(slots)
+            && matches!(frame.kind, Some(ref kind) if !matches!(kind, WorkerKind::Register(_)))
+        {
+            if controller
+                .worker_event(worker_key, WorkerEvent::EffectiveSlots(slots))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            advertised_slots = Some(slots);
+        }
         let result = dispatch_inbound_frame(
             frame,
             &controller,
@@ -722,7 +737,10 @@ pub(crate) fn authenticate_instance(
     }
 }
 
-fn parse_register_frame(reg: proto::Register) -> Result<WorkerRegistration, Status> {
+fn parse_register_frame(
+    reg: proto::Register,
+    effective_max_inflight: Option<u32>,
+) -> Result<WorkerRegistration, Status> {
     let instance = InstanceId::try_new(reg.instance)
         .map_err(|err| Status::invalid_argument(format!("invalid register.instance: {err}")))?;
     let fleet = FleetName::try_new(reg.fleet)
@@ -768,6 +786,7 @@ fn parse_register_frame(reg: proto::Register) -> Result<WorkerRegistration, Stat
         capacity,
         ceilings,
         max_inflight,
+        effective_max_inflight,
         single_use: reg.single_use,
         environment,
         uuid_bytes,
@@ -1405,7 +1424,7 @@ mod tests {
             runtime,
         );
         let mut owner = controller
-            .register_worker(parse_register_frame(sample_register("owner"))?)
+            .register_worker(parse_register_frame(sample_register("owner"), None)?)
             .await?;
         let mut watch = controller
             .execute(exec_spec("operations/ownership", b"owner", None))
@@ -1417,7 +1436,7 @@ mod tests {
         };
         let attempt: AttemptId = assign.attempt.parse()?;
         let foreign = controller
-            .register_worker(parse_register_frame(sample_register("foreign"))?)
+            .register_worker(parse_register_frame(sample_register("foreign"), None)?)
             .await?;
         let bad = Digest::from_bytes(b"untrusted");
         let good = Digest::from_bytes(b"legitimate");
@@ -1456,7 +1475,7 @@ mod tests {
             .worker_event(owner.key, completed(attempt, bad))
             .await?;
         let _barrier = controller
-            .register_worker(parse_register_frame(sample_register("barrier"))?)
+            .register_worker(parse_register_frame(sample_register("barrier"), None)?)
             .await?;
         assert_eq!(*content.invalidated.lock(), vec![good]);
         controller.shutdown().await?;
@@ -1973,6 +1992,7 @@ mod tests {
         let mut client = WorkerServiceClient::new(channel);
         let (tx, rx) = mpsc::channel::<proto::WorkerMessage>(16);
         tx.send(proto::WorkerMessage {
+            effective_max_inflight: None,
             kind: Some(WorkerKind::Register(sample_register(instance))),
         })
         .await?;
@@ -2461,6 +2481,7 @@ mod tests {
             .await?;
         let mut raw_client = WorkerServiceClient::new(channel);
         let req_stream = stream::iter(vec![proto::WorkerMessage {
+            effective_max_inflight: None,
             kind: Some(WorkerKind::Register(sample_register("inst-late"))),
         }]);
         let err = raw_client
@@ -2501,6 +2522,7 @@ mod tests {
         crashed
             .tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Accept(proto::Accept {
                     attempt: assign.attempt,
                 })),
@@ -2605,6 +2627,7 @@ mod tests {
         // 1. Non-Register first frame -> INVALID_ARGUMENT.
         let err = client
             .connect(stream::iter(vec![proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::KeepAlive(proto::KeepAlive::default())),
             }]))
             .await
@@ -2613,7 +2636,10 @@ mod tests {
 
         // 2. Empty first frame -> INVALID_ARGUMENT.
         let err = client
-            .connect(stream::iter(vec![proto::WorkerMessage { kind: None }]))
+            .connect(stream::iter(vec![proto::WorkerMessage {
+                effective_max_inflight: None,
+                kind: None,
+            }]))
             .await
             .expect_err("empty first frame must fail");
         assert_eq!(err.code(), Code::InvalidArgument);
@@ -2630,6 +2656,7 @@ mod tests {
         unknown_fleet.fleet = "does-not-exist".to_owned();
         let err = client
             .connect(stream::iter(vec![proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Register(unknown_fleet)),
             }]))
             .await
@@ -2640,6 +2667,7 @@ mod tests {
         missing_cap.capacity = None;
         let err = client
             .connect(stream::iter(vec![proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Register(missing_cap)),
             }]))
             .await
@@ -2665,6 +2693,7 @@ mod tests {
         let (dup_tx, dup_rx) = mpsc::channel::<proto::WorkerMessage>(4);
         dup_tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Register(sample_register("inst-dup"))),
             })
             .await?;
@@ -2677,6 +2706,7 @@ mod tests {
 
         dup_tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Register(sample_register("inst-dup"))),
             })
             .await?;
@@ -2737,6 +2767,7 @@ mod tests {
         };
         gen2.tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Accept(proto::Accept {
                     attempt: assign.attempt.clone(),
                 })),
@@ -2744,6 +2775,7 @@ mod tests {
             .await?;
         gen2.tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Executed(proto::Executed {
                     attempt: assign.attempt.clone(),
                     usage: Some(proto::ResourceUsage::default()),
@@ -2757,6 +2789,7 @@ mod tests {
             .await?;
         gen2.tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Completed(proto::Completed {
                     input_fetch: None,
                     attempt: assign.attempt,

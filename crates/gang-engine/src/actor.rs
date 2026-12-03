@@ -2569,6 +2569,7 @@ mod tests {
         generation: u8,
     ) -> WorkerRegistration {
         WorkerRegistration {
+            effective_max_inflight: None,
             protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(instance),
             fleet: FleetName::try_new("small").expect("fleet"),

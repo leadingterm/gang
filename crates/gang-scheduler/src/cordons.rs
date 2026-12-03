@@ -544,6 +544,7 @@ mod tests {
                 CURRENT_VERSION,
                 false,
                 WorkerRegistration {
+                    effective_max_inflight: None,
                     protocol,
                     instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
                     fleet: FleetName::try_new(fleet).expect("fleet"),

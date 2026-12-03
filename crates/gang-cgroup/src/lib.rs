@@ -22,6 +22,7 @@ mod limits;
 mod parse;
 #[cfg(test)]
 mod test_tree;
+mod worker_tasks;
 
 pub use cgroup::Cgroup;
 pub use config::{CgroupConfig, CompletionDrain, CpuPeriod, CpuPeriodError, Delegation};

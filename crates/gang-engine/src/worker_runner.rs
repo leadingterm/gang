@@ -680,11 +680,7 @@ async fn run_attempt_inner<K: Clock>(
     let mut guard = WrapperGuard::new();
     let wrapper = guard.live.insert(LiveWrapper {
         #[cfg(target_os = "linux")]
-        admission: WrapperAdmission::new(
-            admission,
-            child.id(),
-            cgroup_cleanup.map(|(_, pool)| pool.removal_poll),
-        ),
+        admission: WrapperAdmission::new(admission, child.id()),
         #[cfg(not(target_os = "linux"))]
         admission: WrapperAdmission { lease: None },
         handoff: ScopeHandoff::for_child(child.id(), cgroup_cleanup),
@@ -713,7 +709,10 @@ async fn run_attempt_inner<K: Clock>(
         Err(error) => {
             let already_reaped = matches!(&error, RunnerError::Wait { source, .. }
                 if source.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()));
-            if let Some(handoff) = guard.handoff_aborted(already_reaped) {
+            let detached = wrapper.admission.pending();
+            if let Some(handoff) = guard.handoff_aborted(already_reaped)
+                && !detached
+            {
                 let _ = handoff.await;
             }
             return Err(error);
@@ -721,7 +720,7 @@ async fn run_attempt_inner<K: Clock>(
     };
 
     let finished = clock.wall();
-    let output = finish_wrapper(wrapper, clock, sampler, &spec.attempt, pipes).await?;
+    let output = finish_wrapper(wrapper, clock, sampler, spec, pipes).await?;
     let report = wrapper.side_channel.read_report();
     let (mut usage, kill) = collect_final_usage(
         output.cgroup,
@@ -777,7 +776,7 @@ async fn finish_wrapper<K: Clock>(
     wrapper: &mut LiveWrapper<'_>,
     clock: &K,
     sampler: Option<&SamplingRegistry>,
-    attempt: &AttemptId,
+    spec: &RunSpec,
     pipes: WrapperPipes,
 ) -> Result<WrapperOutput, RunnerError> {
     if let Some(group) = wrapper.group.take() {
@@ -795,13 +794,21 @@ async fn finish_wrapper<K: Clock>(
         collect_pipe(pipes.stdout, clock),
         collect_pipe(pipes.stderr, clock)
     );
-    let cgroup = final_cgroup_sample(reported_scope.as_deref(), sampler, attempt);
+    let cgroup = final_cgroup_sample(reported_scope.as_deref(), sampler, &spec.attempt);
     let cgroup_drain = match retirement {
         Some(retirement) => Some(retirement.finish(clock).await),
         None => None,
     };
     #[cfg(target_os = "linux")]
-    wrapper.admission.reaped(clock).await;
+    if !wrapper.admission.finish().await {
+        return Err(RunnerError::Wait {
+            entrypoint: spec.entrypoint.clone(),
+            source: io::Error::new(
+                io::ErrorKind::TimedOut,
+                "mounted action group is still retiring",
+            ),
+        });
+    }
     Ok(WrapperOutput {
         stdout,
         stderr,
@@ -869,21 +876,15 @@ struct WrapperAdmission {
     lease: Option<AttemptAdmission>,
     #[cfg(target_os = "linux")]
     group: Option<rustix::process::Pid>,
-    #[cfg(target_os = "linux")]
-    poll: Option<NonZeroDuration>,
 }
 
 impl WrapperAdmission {
     #[cfg(target_os = "linux")]
-    fn new(
-        lease: Option<AttemptAdmission>,
-        leader: Option<u32>,
-        poll: Option<NonZeroDuration>,
-    ) -> Self {
+    fn new(lease: Option<AttemptAdmission>, leader: Option<u32>) -> Self {
         let group = leader
             .and_then(|id| i32::try_from(id).ok())
             .and_then(rustix::process::Pid::from_raw);
-        Self { lease, group, poll }
+        Self { lease, group }
     }
 
     fn pending(&self) -> bool {
@@ -891,32 +892,47 @@ impl WrapperAdmission {
     }
 
     #[cfg(target_os = "linux")]
-    async fn reaped(&mut self, clock: &dyn Clock) {
-        if let (Some(group), Some(poll), true) = (self.group, self.poll, self.pending()) {
-            let deadline = clock.monotonic() + ORPHAN_REAP_INTERVAL * 3;
-            loop {
-                match rustix::process::test_kill_process_group(group) {
-                    Err(rustix::io::Errno::SRCH) => {
-                        drop(self.lease.take());
-                        return;
-                    }
-                    Ok(()) if clock.monotonic() < deadline => clock.sleep(poll.get()).await,
-                    _ => return,
-                }
-            }
+    async fn finish(&mut self) -> bool {
+        let Some(admission) = self.lease.as_ref() else {
+            return true;
+        };
+        let clock = admission.clock();
+        let poll = admission.reap_poll();
+        let grace = admission.reap_grace();
+        let group = self.group;
+        if Clock::timeout(
+            &clock.as_ref(),
+            grace,
+            wait_wrapper_group(group, clock.as_ref(), poll),
+        )
+        .await
+        .is_ok()
+        {
+            drop(self.lease.take());
+            return true;
         }
+        if let Some(admission) = self.lease.take() {
+            drop(
+                admission.detach_helper(crate::StuckHelper::Wrapper, async move {
+                    wait_wrapper_group(group, clock.as_ref(), poll).await;
+                }),
+            );
+        }
+        false
     }
 }
 
-impl Drop for WrapperAdmission {
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let Some(admission) = &self.lease {
-            tracing::error!(
-                "stopping lazy admissions: action wrapper group was not confirmed gone"
-            );
-            admission.stop_admitting();
-        }
+#[cfg(target_os = "linux")]
+async fn wait_wrapper_group(
+    group: Option<rustix::process::Pid>,
+    clock: &dyn Clock,
+    poll: Duration,
+) {
+    let Some(group) = group else {
+        return std::future::pending().await;
+    };
+    while rustix::process::test_kill_process_group(group) != Err(rustix::io::Errno::SRCH) {
+        clock.sleep(poll).await;
     }
 }
 
@@ -961,31 +977,41 @@ impl WrapperGuard<'_> {
                 handoff.creator,
             )
         });
-        Some(self.runtime.spawn(async move {
-            let reaped = if already_reaped {
-                true
-            } else {
-                match child.wait().await {
-                    Ok(_) => true,
-                    Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => true,
-                    Err(error) => {
-                        tracing::warn!(%error, "cannot confirm aborted wrapper exit; reclaiming its published scope");
-                        false
+        #[cfg(target_os = "linux")]
+        if let Some(lease) = admission.lease {
+            let clock = lease.clock();
+            let poll = lease.reap_poll();
+            return Some(
+                lease.detach_helper(crate::StuckHelper::Wrapper, async move {
+                    if !already_reaped {
+                        crate::vfs_retirement::reap_child(&mut child, clock.as_ref(), poll).await;
                     }
-                }
+                    retire_aborted_scope(&handoff, &side_channel);
+                    wait_wrapper_group(admission.group, clock.as_ref(), poll).await;
+                }),
+            );
+        }
+        Some(self.runtime.spawn(async move {
+            if !already_reaped && let Err(error) = child.wait().await
+                && error.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error()) {
+                tracing::warn!(%error, "cannot confirm aborted wrapper exit; reclaiming its published scope");
             };
-            if let Some((graveyard, pool, creator)) = &handoff {
-                let handoff = ScopeHandoff { graveyard, pool, creator: *creator };
-                drop(handoff.begin(side_channel.read_cgroup_path().as_deref()));
-            }
-            #[cfg(target_os = "linux")]
-            if reaped {
-                let mut admission = admission;
-                admission.reaped(&gang_clock::SystemClock::new()).await;
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = (admission, reaped);
+            retire_aborted_scope(&handoff, &side_channel);
         }))
+    }
+}
+
+fn retire_aborted_scope(
+    handoff: &Option<(Graveyard, ActionMemoryPool, u32)>,
+    side_channel: &SideChannelDir,
+) {
+    if let Some((graveyard, pool, creator)) = handoff {
+        let handoff = ScopeHandoff {
+            graveyard,
+            pool,
+            creator: *creator,
+        };
+        drop(handoff.begin(side_channel.read_cgroup_path().as_deref()));
     }
 }
 
@@ -1433,6 +1459,18 @@ async fn escalate_kill<K: Clock>(
         tracing::warn!(%error, "failed to send SIGKILL to action process group");
     }
     kill_wrapper(child);
+    #[cfg(target_os = "linux")]
+    if let Some(admission) = &wrapper.admission.lease {
+        return clock
+            .timeout(admission.reap_grace(), child.wait())
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            .map(|_| ())
+            .map_err(|source| RunnerError::Wait {
+                entrypoint: entrypoint.to_path_buf(),
+                source,
+            });
+    }
     child
         .wait()
         .await
@@ -1804,13 +1842,13 @@ mod tests {
                     slots,
                     &config,
                     NonZeroUsize::MIN,
+                    Default::default(),
                 ))
             };
             #[cfg(target_os = "linux")]
             let admission = WrapperAdmission::new(
                 Some(transfers.admit().ok_or("missing admission")?),
                 Some(creator),
-                Some(pool.removal_poll),
             );
             #[cfg(not(target_os = "linux"))]
             let admission = WrapperAdmission { lease: None };

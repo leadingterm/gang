@@ -2850,7 +2850,7 @@ mod tests {
             let directories = DirectoryCache::new(NonZeroBytes::mib(1));
             let vfs = WorkerConfig::default().vfs;
             let slots = LeaseSlots::new(None, &vfs, 1_000, WorkerLifetime::LongLived)?;
-            let transfers = Arc::new(LeaseTransfers::new(1, slots, &vfs, NonZeroUsize::MIN));
+            let transfers = Arc::new(LeaseTransfers::new(1, slots, &vfs, NonZeroUsize::MIN, Default::default()));
             let missing_entrypoint = tmp.path().join("absent-supervisor");
             for nodes in [1, 2] {
                 let worker = WorkerConfig {

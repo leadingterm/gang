@@ -264,7 +264,9 @@ mod tests {
             task_scopes: None,
         };
         let limits = RecordingLimits::new(&CallLog::default()).with_memory_pool(pool.clone());
-        assert_eq!(ready(limits.prepare(Bytes::new(12345)))?, Some(pool));
+        let prepared = ready(limits.prepare(Bytes::new(12345)))?.ok_or("missing action pool")?;
+        assert_eq!(prepared.cgroup, pool.cgroup);
+        assert_eq!(prepared.capacity, pool.capacity);
         assert_eq!(limits.prepared_reserve(), Some(Bytes::new(12345)));
         Ok(())
     }

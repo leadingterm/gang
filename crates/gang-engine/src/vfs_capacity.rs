@@ -1,68 +1,78 @@
-use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
-use gang_config::{WorkerConfig, WorkerVfsConfig};
+#[cfg(target_os = "linux")]
+use gang_config::WorkerConfig;
+use gang_config::WorkerVfsConfig;
+#[cfg(target_os = "linux")]
 use gang_spi::{ActionTaskScopes, EXEC_RUNTIME_TASKS, JOIN_RUNTIME_TASKS};
 use gang_types::{WorkerLifetime, property};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
+#[cfg(target_os = "linux")]
 const TASKS_PER_ATTEMPT: usize =
     crate::VFS_SUPERVISOR_TASKS + EXEC_RUNTIME_TASKS + JOIN_RUNTIME_TASKS;
+#[cfg(target_os = "linux")]
+const WORKER_MAIN_TASK: usize = 1;
 
+/// Why a lazy worker could not enforce its declared task budget.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum TaskBudgetError {
+#[cfg(target_os = "linux")]
+pub enum TaskBudgetError {
+    /// The runtime has no declared scheduler thread count.
     #[error("worker runtime must declare all scheduler threads")]
-    Runtime,
+    RuntimeUndeclared,
+    /// More scheduler threads exist than the runtime declared.
+    #[error("worker runtime has {actual} scheduler threads but declares only {declared}")]
+    SchedulerThreads {
+        /// Count observed from the runtime.
+        actual: usize,
+        /// Configured maximum scheduler thread count.
+        declared: NonZeroUsize,
+    },
+    /// Task budget arithmetic exceeds the kernel interface.
     #[error("lazy task ceiling exceeds the supported range")]
     Overflow,
-    #[error("worker is outside its prepared worker cgroup")]
-    Scope,
-    #[error("worker cgroup task ceiling does not cover the declared workload")]
-    Ceiling,
+    /// The configured limits adapter could not install the ceiling.
     #[error("cannot enforce worker cgroup task ceiling")]
-    Kernel(#[from] io::Error),
+    Enforce(#[source] gang_spi::PortError),
 }
 
+/// The descriptor budget cannot guarantee one admission at the configured lease floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("lazy input trees require capacity for at least one attempt at its lease guarantee")]
+pub struct LeaseBudgetError;
+
+#[cfg(target_os = "linux")]
 pub(crate) fn enforce_tasks(
     config: &WorkerConfig,
     scopes: &ActionTaskScopes,
     admissions: u32,
 ) -> Result<NonZeroUsize, TaskBudgetError> {
-    let workers = config
-        .runtime
-        .worker_threads
-        .ok_or(TaskBudgetError::Runtime)?;
-    if tokio::runtime::Handle::current().metrics().num_workers() > workers.get() {
-        return Err(TaskBudgetError::Runtime);
-    }
+    let workers = declared_workers(
+        config.runtime.worker_threads,
+        tokio::runtime::Handle::current().metrics().num_workers(),
+    )?;
     let ceiling = worker_ceiling(config, workers, admissions, scopes.worker_helpers)?;
-    let member = gang_os::cgroup::of_process(std::process::id()).map_err(io::Error::other)?;
-    if member.as_deref() != Some(scopes.worker_leaf.as_path()) {
-        return Err(TaskBudgetError::Scope);
-    }
-    let current = std::fs::read_to_string(scopes.worker_leaf.join("pids.current"))?;
-    if !current
-        .trim()
-        .parse::<u32>()
-        .is_ok_and(|count| count <= ceiling.get())
-    {
-        return Err(TaskBudgetError::Ceiling);
-    }
-    let file = scopes.worker_leaf.join("pids.max");
-    let mut limit = std::fs::OpenOptions::new().write(true).open(&file)?;
-    std::io::Write::write_all(&mut limit, ceiling.to_string().as_bytes())?;
-    validate_ceiling(&std::fs::read_to_string(file)?, ceiling)?;
+    scopes
+        .enforce_worker_tasks(ceiling)
+        .map_err(TaskBudgetError::Enforce)?;
     caller_tasks(ceiling, scopes.action_tasks)
 }
 
-fn validate_ceiling(installed: &str, expected: NonZeroU32) -> Result<(), TaskBudgetError> {
-    if installed.trim().parse::<u32>() != Ok(expected.get()) {
-        return Err(TaskBudgetError::Ceiling);
+#[cfg(target_os = "linux")]
+fn declared_workers(
+    declared: Option<NonZeroUsize>,
+    actual: usize,
+) -> Result<NonZeroUsize, TaskBudgetError> {
+    let declared = declared.ok_or(TaskBudgetError::RuntimeUndeclared)?;
+    if actual > declared.get() {
+        return Err(TaskBudgetError::SchedulerThreads { declared, actual });
     }
-    Ok(())
+    Ok(declared)
 }
 
+#[cfg(target_os = "linux")]
 fn worker_ceiling(
     config: &WorkerConfig,
     workers: NonZeroUsize,
@@ -71,7 +81,7 @@ fn worker_ceiling(
 ) -> Result<NonZeroU32, TaskBudgetError> {
     (admissions as usize)
         .checked_mul(TASKS_PER_ATTEMPT)
-        .and_then(|count| count.checked_add(1))
+        .and_then(|count| count.checked_add(WORKER_MAIN_TASK))
         .and_then(|count| count.checked_add(limits_helpers))
         .and_then(|count| count.checked_add(workers.get()))
         .and_then(|count| count.checked_add(config.runtime.max_blocking_threads.get()))
@@ -81,6 +91,7 @@ fn worker_ceiling(
         .ok_or(TaskBudgetError::Overflow)
 }
 
+#[cfg(target_os = "linux")]
 fn caller_tasks(worker: NonZeroU32, action: NonZeroU32) -> Result<NonZeroUsize, TaskBudgetError> {
     (worker.get() as usize)
         .checked_add(action.get() as usize)
@@ -97,6 +108,8 @@ pub(crate) struct LeaseSlots {
 pub(crate) struct LeaseSlice {
     leases: Semaphore,
     _admission: OwnedSemaphorePermit,
+    #[cfg(target_os = "linux")]
+    pub(crate) retiring_helpers: std::sync::atomic::AtomicUsize,
 }
 
 impl LeaseSlots {
@@ -105,7 +118,7 @@ impl LeaseSlots {
         config: &WorkerVfsConfig,
         cpu_millicores: u64,
         lifetime: WorkerLifetime,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, LeaseBudgetError> {
         let descriptors_per_lease = config.descriptors_per_lease.get();
         let descriptor_budget = soft_limit.map_or(u64::MAX, |limit| {
             limit.saturating_sub(config.reserved_descriptors) / descriptors_per_lease
@@ -127,10 +140,7 @@ impl LeaseSlots {
         };
         let count = (total / config.guaranteed_leases.get()).min(requested as usize);
         if count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "lazy input trees require capacity for at least one attempt at its lease guarantee",
-            ));
+            return Err(LeaseBudgetError);
         }
         Ok(Self {
             admissions: Arc::new(Semaphore::new(count)),
@@ -148,11 +158,9 @@ impl LeaseSlots {
         Some(LeaseSlice {
             leases: Semaphore::new(self.per_attempt),
             _admission: admission,
+            #[cfg(target_os = "linux")]
+            retiring_helpers: std::sync::atomic::AtomicUsize::new(0),
         })
-    }
-
-    pub(crate) fn stop_admitting(&self) {
-        self.admissions.close();
     }
 }
 
@@ -170,6 +178,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn caller_budget_counts_the_worker_guardian_and_probe_helpers() -> Result<(), TaskBudgetError> {
         let mut config = WorkerConfig::default();
@@ -186,17 +195,22 @@ mod tests {
             two_attempts.get() as usize + 32
         );
 
-        let too_low = (probe.get() - 1).to_string();
-        assert!(matches!(
-            validate_ceiling(&too_low, probe),
-            Err(TaskBudgetError::Ceiling)
-        ));
-        validate_ceiling(&format!("{probe}\n"), probe)?;
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn greedy_attempt_at_cap_cannot_shrink_a_later_siblings_cap() -> io::Result<()> {
+    fn runtime_cannot_exceed_declared_scheduler_threads() {
+        let workers = NonZeroUsize::new(4).unwrap();
+        assert!(matches!(
+            declared_workers(Some(workers), 5),
+            Err(TaskBudgetError::SchedulerThreads { actual: 5, declared }) if declared == workers
+        ));
+        assert_eq!(declared_workers(Some(workers), 4).unwrap(), workers);
+    }
+
+    #[test]
+    fn greedy_attempt_at_cap_cannot_shrink_a_later_siblings_cap() -> Result<(), LeaseBudgetError> {
         let config = WorkerVfsConfig::default();
         let slots = LeaseSlots::new(Some(64 + 65 * 8), &config, 2_000, WorkerLifetime::LongLived)?;
         assert_eq!(slots.max_inflight(), 2);
@@ -222,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_budget_caps_admission_and_preserves_single_use() -> io::Result<()> {
+    fn descriptor_budget_caps_admission_and_preserves_single_use() -> Result<(), LeaseBudgetError> {
         let config = WorkerVfsConfig {
             guaranteed_leases: NonZeroUsize::MIN,
             ..WorkerVfsConfig::default()
@@ -255,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn default_slots_follow_cpu_and_descriptor_capacity() -> io::Result<()> {
+    fn default_slots_follow_cpu_and_descriptor_capacity() -> Result<(), LeaseBudgetError> {
         let worker = WorkerConfig::default();
         let soft_limit = u64::try_from(worker.max_open_files.get()).unwrap();
         let slots = |config, limit, cpu| {
