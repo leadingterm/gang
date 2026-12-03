@@ -808,12 +808,13 @@ mod tests {
             })
         });
         let timeout = Duration::from_secs(1);
-        let config = ProviderConfig::no_configuration()
+        let config = ProviderConfig::empty()
             .with_http_client(http)
             .with_sleep_impl(ImdsSleep(Arc::clone(&clock)));
         let client = Client::builder()
             .configure(&config)
-            .endpoint("http://imds.test")?
+            .endpoint("http://imds.test")
+            .expect("valid scripted IMDS endpoint")
             .read_timeout(timeout)
             .max_attempts(1)
             .build();
