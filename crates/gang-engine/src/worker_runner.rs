@@ -40,7 +40,7 @@ use tokio::task::JoinHandle;
 
 use crate::worker_sampling::{
     AttemptRegistration, AttemptUsage, KillTrigger, KillWaiter, SamplingRegistry,
-    TrackedAttemptGuard, read_cgroup_sample, read_cgroup_side_channel,
+    TrackedAttemptGuard, read_attempt_disk, read_cgroup_sample, read_cgroup_side_channel,
 };
 
 /// Subdirectory under `<work>` holding worker-written, action-unwritable side-channel directories.
@@ -601,6 +601,8 @@ pub struct RunSpec {
     pub reserved_cpu_millicores: u64,
     /// Whether the scheduler protects this CPU reservation from reclamation.
     pub guaranteed: bool,
+    /// REAPI priority at dispatch, if the controller provides it.
+    pub priority: Option<i32>,
     /// Reserved disk in bytes for soft-ceiling and pressure-victim ranking.
     pub reserved_disk_bytes: u64,
     /// Action execution timeout starting when the process spawns.
@@ -627,6 +629,7 @@ impl RunSpec {
             reserved_memory_bytes: self.reserved_memory_bytes,
             reserved_cpu_millicores: self.reserved_cpu_millicores,
             guaranteed: self.guaranteed,
+            priority: self.priority,
             reserved_disk_bytes: self.reserved_disk_bytes,
             kill,
         }
@@ -733,16 +736,15 @@ pub async fn run_attempt<K: Clock>(
         collect_pipe(stdout_task, clock),
         collect_pipe(stderr_task, clock)
     );
-    let (usage, kill) =
-        collect_final_usage(&side_channel, sampler, &spec.attempt, tracked, kill_reason);
-
-    if let Err(error) = side_channel.cleanup() {
-        tracing::warn!(
-            attempt = %spec.attempt,
-            error = %gang_types::error_chain(&error),
-            "failed to clean up attempt side-channel directory"
-        );
-    }
+    let (usage, kill) = collect_final_usage(
+        dirs.attempt_dir,
+        side_channel,
+        sampler,
+        &spec.attempt,
+        tracked,
+        kill_reason,
+    )
+    .await;
 
     Ok(RunOutcome {
         exit_code: exit_code_of(status),
@@ -755,8 +757,9 @@ pub async fn run_attempt<K: Clock>(
     })
 }
 
-fn collect_final_usage(
-    side_channel: &SideChannelDir,
+async fn collect_final_usage(
+    attempt_dir: PathBuf,
+    side_channel: SideChannelDir,
     sampler: Option<&SamplingRegistry>,
     attempt: &AttemptId,
     tracked: Option<TrackedAttemptGuard>,
@@ -800,6 +803,18 @@ fn collect_final_usage(
     }
     if usage.oom_kills > 0 && kill_reason.is_none() {
         kill_reason = Some(proto::KillReason::Memory);
+    }
+    if let Ok(Some(bytes)) =
+        tokio::task::spawn_blocking(move || read_attempt_disk(&attempt_dir)).await
+    {
+        usage.record_disk(bytes);
+    }
+    if let Err(error) = side_channel.cleanup() {
+        tracing::warn!(
+            %attempt,
+            error = %gang_types::error_chain(&error),
+            "failed to clean up attempt side-channel directory"
+        );
     }
     (usage, kill_reason)
 }
@@ -1418,12 +1433,14 @@ mod tests {
         let report =
             PathBuf::from(std::env::var_os(SIDE_CHANNEL_FILE_ENV).ok_or("missing report")?);
         assert!(!report.with_file_name("ephemeral_dirs").exists());
+        fs::write(scratch.join("output"), [0x5a; 8192])?;
         SCRATCH_READER_CHILD.complete();
         Ok(())
     }
 
     #[test]
-    fn staged_scratch_input_survives_action_execution() -> Result<(), Box<dyn std::error::Error>> {
+    fn short_attempt_records_disk_without_a_sampling_tick() -> Result<(), Box<dyn std::error::Error>>
+    {
         run_gated(async {
             let work = tempfile::tempdir()?;
             let root = work.path().canonicalize()?;
@@ -1433,8 +1450,22 @@ mod tests {
             spec.environment
                 .push(("TEST_TMPDIR".into(), "scratch".into()));
             let (trigger, waiter) = kill_channel();
-            let outcome = run_attempt(&spec, &SystemClock::new(), None, waiter, trigger).await?;
+            let registry = SamplingRegistry::new(
+                gang_config::CpuTuning::default(),
+                MemoryTuning::default(),
+                DiskTuning::default(),
+            );
+            let outcome =
+                run_attempt(&spec, &SystemClock::new(), Some(&registry), waiter, trigger).await?;
             assert_eq!(outcome.exit_code, 0);
+            assert!(!outcome.usage.sampled);
+            let executed = outcome.to_executed_proto(&spec.attempt);
+            assert!(
+                executed
+                    .usage
+                    .and_then(|usage| usage.peak_disk_bytes)
+                    .is_some_and(|bytes| bytes >= 8192)
+            );
             let CapturedOutput::Bytes(stdout) = outcome.stdout else {
                 return Err("expected captured output".into());
             };
@@ -1463,6 +1494,7 @@ mod tests {
             reserved_memory_bytes: 0,
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_disk_bytes: 0,
             timeout: Some(Duration::from_secs(15)),
             attempt_deadline: None,
@@ -1613,6 +1645,7 @@ mod tests {
                 working_set_memory_bytes: None,
                 peak_memory_bytes: Some(300 * 1024 * 1024),
                 cpu_time: Some(Duration::from_millis(45)),
+                cpu_psi_total_usec: None,
                 oom_kills: 0,
             }
         }

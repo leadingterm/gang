@@ -563,18 +563,7 @@ async fn dispatch_inbound_frame(
                     WorkerEvent::KeepAlive {
                         cache,
                         memory_capacity,
-                        load: keep_alive
-                            .load
-                            .map(|load| gang_scheduler::WorkerLoadSnapshot {
-                                observed_cpu_millicores: load.observed_cpu_millicores,
-                                non_guaranteed_observed_cpu_millicores: load
-                                    .non_guaranteed_observed_cpu_millicores,
-                                cpu_psi_percent: load.cpu_psi_percent,
-                                cpu_saturated: load.cpu_saturated,
-                                reclaimable_cpu_millicores: load.reclaimable_cpu_millicores,
-                                sample_seq: load.sample_seq,
-                                observed_assign_seq: load.observed_assign_seq,
-                            }),
+                        load: keep_alive.load.map(worker_load),
                         inflight,
                     },
                 )
@@ -585,6 +574,29 @@ async fn dispatch_inbound_frame(
             .worker_event(worker_key, WorkerEvent::GoingAway)
             .await
             .map_err(|_| InboundError::ControllerClosed),
+    }
+}
+
+fn worker_load(load: proto::WorkerLoad) -> gang_scheduler::WorkerLoadSnapshot {
+    let tier_load = |load: proto::TierCpuLoad| gang_scheduler::TierCpuLoad {
+        observed_millicores: load.observed_millicores,
+        saturated: load.saturated,
+        elastic_millicores: load.elastic_millicores,
+    };
+    gang_scheduler::WorkerLoadSnapshot {
+        observed_cpu_millicores: load.observed_cpu_millicores,
+        non_guaranteed_observed_cpu_millicores: load.non_guaranteed_observed_cpu_millicores,
+        cpu_psi_percent: load.cpu_psi_percent,
+        cpu_saturated: load.cpu_saturated,
+        reclaimable_cpu_millicores: load.reclaimable_cpu_millicores,
+        sample_seq: load.sample_seq,
+        observed_assign_seq: load.observed_assign_seq,
+        higher_tier_cpu: load
+            .gate_cpu
+            .zip(load.interactive_cpu)
+            .map(|(gate, interactive)| {
+                gang_scheduler::HigherTierCpuLoad::new(tier_load(gate), tier_load(interactive))
+            }),
     }
 }
 

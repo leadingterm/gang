@@ -698,7 +698,7 @@ where
                                 .await;
                             continue;
                         }
-                        let saturated = runtime.sampling.cpu_load().is_some_and(|load| load.cpu_saturated);
+                        let saturated = runtime.sampling.cpu_is_saturated(assign.priority);
                         if cpu_pressure_decline(saturated, &runtime.executing_attempts) {
                             let free = free_work_bytes(&runtime.spec.work_directory);
                             let _ = outbound
@@ -1321,6 +1321,7 @@ fn build_run_spec(
             .as_ref()
             .map_or(0, |res| res.cpu_millicores),
         guaranteed: assign.guaranteed,
+        priority: assign.priority,
         reserved_disk_bytes,
         timeout,
         attempt_deadline,
@@ -1782,6 +1783,7 @@ pub(crate) mod tests {
                 cpu_weight: 100,
                 assign_seq: 1,
                 guaranteed: false,
+                priority: None,
             })),
         })
     }

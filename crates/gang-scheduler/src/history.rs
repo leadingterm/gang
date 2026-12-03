@@ -286,6 +286,46 @@ mod tests {
     }
 
     #[test]
+    fn restoring_named_history_never_persists_derived_cpu_entries() {
+        let mut source = histories(86_400, 8);
+        for index in 0..5 {
+            source.resource_mut().observe(
+                SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
+                &Observation {
+                    cpu_millicores: Some(8_000),
+                    now_s: 10,
+                    ..Observation::default()
+                },
+            );
+        }
+        let mut records = Vec::new();
+        source.snapshot(time(11), &mut records);
+        assert_eq!(records.len(), 5);
+        let mut restored = histories(86_400, 8);
+        for now in [12, 13] {
+            restored.restore(time(now), &records).expect("restore");
+            assert_eq!(
+                restored.resource().sibling_cpu("//other:new", "Tlc", now),
+                Some(8_000)
+            );
+            let targetless = crate::fitting::lookup_learned_or_cold_start(
+                restored.resource_mut(),
+                None,
+                Some("Tlc"),
+                "",
+                now,
+                &gang_config::ColdStartTuning::default(),
+                crate::fitting::ClientFloors::default(),
+            );
+            assert_eq!(targetless.cpu_millicores, 250);
+            assert_eq!(targetless.memory, gang_types::Bytes::gib(4));
+            assert_eq!(targetless.disk, gang_types::Bytes::gib(4));
+            restored.snapshot(time(now), &mut records);
+            assert_eq!(records.len(), 5);
+        }
+    }
+
+    #[test]
     fn incompatible_and_malformed_resource_entries_are_discarded() {
         let mut source = histories(86_400, 4);
         let key = SketchKey::for_attempt(Some("target"), None, "");

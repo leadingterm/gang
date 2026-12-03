@@ -93,6 +93,7 @@ pub use sketch::{
 pub use snapshot::{fill_snapshot, project_snapshot};
 pub use timers::{DueTimer, TimerEffects, TimerKind, TimerQueue, TimerSubject, on_timer};
 pub use workers::{
-    DrainSources, InstanceState, RegistrationError, Worker, WorkerIdError, WorkerKey,
-    WorkerLoadSnapshot, WorkerRegistration, WorkerRegistry, mint_random_worker_id, mint_worker_id,
+    DrainSources, HigherTierCpuLoad, InstanceState, RegistrationError, TierCpuLoad, Worker,
+    WorkerIdError, WorkerKey, WorkerLoadSnapshot, WorkerRegistration, WorkerRegistry,
+    mint_random_worker_id, mint_worker_id,
 };

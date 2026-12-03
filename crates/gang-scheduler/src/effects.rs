@@ -93,6 +93,8 @@ pub enum Effect {
         operation: OperationKey,
         /// Out-of-band `cgroup` v2 `cpu.weight` derived from operation priority.
         cpu_weight: CpuWeight,
+        /// REAPI priority at dispatch.
+        priority: i32,
         /// Whether this attempt's CPU reservation is protected from reclamation.
         guaranteed: bool,
         /// Monotonic sequence of this assignment on the worker.

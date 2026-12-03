@@ -109,7 +109,6 @@ where
         self.map.contains_key(key)
     }
 
-    #[cfg(test)]
     pub(crate) fn peek<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -393,7 +392,7 @@ pub enum SketchKey {
         /// Optional action mnemonic.
         mnemonic: Option<Arc<str>>,
     },
-    /// The client named a mnemonic and no target.
+    /// Exact resource history for target-less requests.
     Mnemonic {
         /// Action mnemonic.
         mnemonic: Arc<str>,
@@ -437,12 +436,97 @@ impl SketchKey {
     }
 }
 
+const MIN_SIBLING_TARGETS: usize = 5;
+const MAX_SIBLING_TARGETS: usize = 16;
+const MAX_SIBLING_PERCENTILE: usize = 80;
+const MAX_SIBLING_COHORTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1023);
+const SIBLING_INDEX_BYTES: u64 = 1 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SiblingKey {
+    package: Option<Arc<str>>,
+    mnemonic: Arc<str>,
+}
+
+impl SiblingKey {
+    fn for_target(target: &str, mnemonic: &Arc<str>) -> [Option<Self>; 2] {
+        let package = target.rsplit_once(':').and_then(|(package, name)| {
+            let (repository, _) = package.split_once("//")?;
+            ((!name.is_empty()) && (repository.is_empty() || repository.starts_with('@'))).then(
+                || Self {
+                    package: Some(Arc::from(package)),
+                    mnemonic: Arc::clone(mnemonic),
+                },
+            )
+        });
+        [
+            package,
+            Some(Self {
+                package: None,
+                mnemonic: Arc::clone(mnemonic),
+            }),
+        ]
+    }
+}
+
+struct SiblingIndex {
+    groups: LruMap<SiblingKey, Vec<Arc<str>>>,
+    bytes: u64,
+}
+
+fn sibling_charge(key: &SiblingKey, targets: &[Arc<str>]) -> u64 {
+    let labels = targets
+        .iter()
+        .map(|target| target.len() + 32)
+        .sum::<usize>();
+    (256 + MAX_SIBLING_TARGETS * size_of::<Arc<str>>()
+        + labels
+        + key.mnemonic.len()
+        + key.package.as_ref().map_or(0, |package| package.len())) as u64
+}
+
+impl SiblingIndex {
+    fn remember(&mut self, key: SiblingKey, target: &Arc<str>) {
+        if sibling_charge(&key, std::slice::from_ref(target)) > SIBLING_INDEX_BYTES {
+            return;
+        }
+        let mut targets = self.groups.pop(&key).map_or_else(
+            || Vec::with_capacity(MAX_SIBLING_TARGETS),
+            |targets| {
+                self.bytes -= sibling_charge(&key, &targets);
+                targets
+            },
+        );
+        if let Some(index) = targets.iter().position(|existing| existing == target) {
+            targets.remove(index);
+        } else if targets.len() == MAX_SIBLING_TARGETS {
+            targets.remove(0);
+        }
+        targets.push(Arc::clone(target));
+        let mut charge = sibling_charge(&key, &targets);
+        while charge > SIBLING_INDEX_BYTES {
+            targets.remove(0);
+            charge = sibling_charge(&key, &targets);
+        }
+        while self.bytes + charge > SIBLING_INDEX_BYTES
+            || self.groups.len() == self.groups.cap().get()
+        {
+            let Some((removed, members)) = self.groups.pop_lru() else {
+                break;
+            };
+            self.bytes -= sibling_charge(&removed, &members);
+        }
+        self.groups.put(key, targets);
+        self.bytes += charge;
+    }
+}
+
 /// The three independent `LRU` families so a flood of nameless actions cannot evict target keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
     /// Target-keyed entries.
     Target,
-    /// Mnemonic-only aggregate entries.
+    /// Exact target-less mnemonic entries.
     Mnemonic,
     /// Command-digest entries.
     Command,
@@ -787,6 +871,7 @@ impl Inner {
 /// Bounded per-key resource measurement sketch across three `LRU` families.
 pub struct ResourceSketch {
     shards: Box<[Inner]>,
+    siblings: SiblingIndex,
     hasher: BuildHasherDefault<DefaultHasher>,
     policy: Policy,
     window: Duration,
@@ -849,6 +934,10 @@ impl ResourceSketch {
             .collect();
         Self {
             shards: inners,
+            siblings: SiblingIndex {
+                groups: LruMap::new(MAX_SIBLING_COHORTS),
+                bytes: 0,
+            },
             hasher: BuildHasherDefault::default(),
             policy,
             window,
@@ -876,9 +965,13 @@ impl ResourceSketch {
         }
     }
 
-    fn shard_mut(&mut self, key: &SketchKey) -> &mut Inner {
+    fn shard_index(&self, key: &SketchKey) -> usize {
         let hash = self.hasher.hash_one(key);
-        let index = usize::try_from(hash % self.shards.len() as u64).unwrap_or(0);
+        usize::try_from(hash % self.shards.len() as u64).unwrap_or(0)
+    }
+
+    fn shard_mut(&mut self, key: &SketchKey) -> &mut Inner {
+        let index = self.shard_index(key);
         &mut self.shards[index]
     }
 
@@ -906,6 +999,8 @@ impl ResourceSketch {
 
     /// Removes all learned entries and probation while retaining cumulative statistics.
     pub fn clear(&mut self) {
+        self.siblings.groups.clear();
+        self.siblings.bytes = 0;
         for inner in &mut self.shards {
             for family in &mut inner.families {
                 family.clear();
@@ -972,6 +1067,86 @@ impl ResourceSketch {
     }
 
     fn record(
+        &mut self,
+        key: SketchKey,
+        observation: &Observation,
+        memory_ceiling_kb: Option<u64>,
+    ) -> bool {
+        let candidate = observation
+            .cpu_millicores
+            .is_some_and(|cpu| cpu > 0)
+            .then(|| key.clone());
+        let recorded = self.record_key(key, observation, memory_ceiling_kb);
+        if recorded && let Some(candidate) = candidate {
+            self.index_sibling(&candidate);
+        }
+        recorded
+    }
+
+    fn index_sibling(&mut self, key: &SketchKey) {
+        if let SketchKey::Target {
+            target,
+            mnemonic: Some(mnemonic),
+        } = key
+        {
+            for group in SiblingKey::for_target(target, mnemonic)
+                .into_iter()
+                .flatten()
+            {
+                self.siblings.remember(group, target);
+            }
+        }
+    }
+
+    pub(crate) fn sibling_cpu(&self, target: &str, mnemonic: &str, now_s: u64) -> Option<u64> {
+        if !self.policy.reserve_cpu {
+            return None;
+        }
+        let mnemonic: Arc<str> = Arc::from(mnemonic);
+        let window_s = self.window_s();
+        let period = now_s / Entry::half_s(window_s);
+        let cutoff = now_s.saturating_sub(window_s);
+        let percentile = self.policy.cpu_reservation_percentile;
+        for group in SiblingKey::for_target(target, &mnemonic)
+            .into_iter()
+            .flatten()
+        {
+            let Some(targets) = self.siblings.groups.peek(&group) else {
+                continue;
+            };
+            let mut values = [0; MAX_SIBLING_TARGETS];
+            let mut count = 0;
+            for sibling in targets.iter().filter(|sibling| sibling.as_ref() != target) {
+                let key = SketchKey::Target {
+                    target: Arc::clone(sibling),
+                    mnemonic: Some(Arc::clone(&mnemonic)),
+                };
+                let Some(entry) =
+                    self.shards[self.shard_index(&key)].families[Family::Target.index()].peek(&key)
+                else {
+                    continue;
+                };
+                if entry.seeded || entry.last_seen_s < cutoff {
+                    continue;
+                }
+                let value = entry.completed_cpu_at(period, percentile);
+                if value > 0 {
+                    values[count] = value;
+                    count += 1;
+                }
+            }
+            if count >= MIN_SIBLING_TARGETS {
+                let values = &mut values[..count];
+                values.sort_unstable();
+                let rank = (count * usize::from(percentile.get()).min(MAX_SIBLING_PERCENTILE))
+                    .div_ceil(100);
+                return values.get(rank.saturating_sub(1)).copied();
+            }
+        }
+        None
+    }
+
+    fn record_key(
         &mut self,
         key: SketchKey,
         observation: &Observation,
@@ -1203,10 +1378,14 @@ impl ResourceSketch {
             if !entry.seeded && entry.last_seen_s < cutoff {
                 continue;
             }
+            let candidate = (!entry.seeded && entry.max_cpu_millicores() > 0).then(|| key.clone());
             let family = key.family();
             let inner = self.shard_mut(&key);
             if inner.families[family.index()].contains(&key) || !inner.insert(key, entry) {
                 continue;
+            }
+            if let Some(candidate) = candidate {
+                self.index_sibling(&candidate);
             }
             loaded += 1;
         }
@@ -1255,6 +1434,19 @@ pub struct HintRow {
 }
 
 impl Entry {
+    fn completed_cpu_at(&self, period: u64, percentile: Percent) -> u64 {
+        let empty = Hist::default();
+        let (previous, max) = match period.saturating_sub(self.period) {
+            0 => (&self.previous.cpu, self.max_cpu_millicores()),
+            1 => (&empty, self.current.max_cpu_millicores),
+            _ => return 0,
+        };
+        percentile_capped(
+            self.current.cpu.percentile_upper_with(previous, percentile),
+            max,
+        )
+    }
+
     fn record_with_memory_ceiling(
         &mut self,
         observation: &Observation,
@@ -1475,13 +1667,7 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
         .max(with_headroom(entry.killed_peak_memory_kb, headroom))
         .max(with_headroom(entry.live_memory_kb, headroom));
     let mut cpu = with_headroom(
-        percentile_capped(
-            entry
-                .current
-                .cpu
-                .percentile_upper_with(&entry.previous.cpu, policy.cpu_reservation_percentile),
-            entry.max_cpu_millicores(),
-        ),
+        entry.completed_cpu_at(entry.period, policy.cpu_reservation_percentile),
         headroom,
     );
     let mut disk_kb = with_headroom(
@@ -2070,6 +2256,69 @@ mod tests {
                 .killed_peak_memory_kb,
             122 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn sibling_index_does_not_evict_exact_mnemonic_history() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(0, 50, Vec::new()),
+            Budget {
+                target: 8,
+                ..small_budget()
+            },
+            Duration::from_secs(100),
+            1,
+        );
+        let exact = ["Tlc", "Rustc", "Test", "Link"]
+            .map(|mnemonic| SketchKey::for_attempt(None, Some(mnemonic), ""));
+        let sample = Observation {
+            cpu_millicores: Some(1_000),
+            now_s: 10,
+            ..Observation::default()
+        };
+        for key in &exact {
+            assert!(sketch.observe(key.clone(), &sample));
+        }
+        for index in 0..5 {
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
+                &sample,
+            ));
+        }
+        assert_eq!(sketch.sibling_cpu("//pkg:new", "Tlc", 11), Some(1_000));
+        for key in exact {
+            assert!(
+                sketch.lookup(&key, 11).is_some(),
+                "exact history evicted: {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sibling_cpu_aggregates_are_not_exact_mnemonic_history() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(0, 50, Vec::new()),
+            Budget {
+                target: 8,
+                ..small_budget()
+            },
+            Duration::from_secs(100),
+            1,
+        );
+        for index in 0..5 {
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
+                &Observation {
+                    cpu_millicores: Some(8_000),
+                    now_s: 10,
+                    ..Observation::default()
+                },
+            ));
+        }
+        let exact = SketchKey::for_attempt(None, Some("Tlc"), "");
+        assert!(sketch.lookup(&exact, 11).is_none());
+        assert_eq!(sketch.sibling_cpu("//pkg:new", "Tlc", 11), Some(8_000));
+        assert_eq!(sketch.sibling_cpu("//other:new", "Tlc", 100), None);
     }
 
     #[test]

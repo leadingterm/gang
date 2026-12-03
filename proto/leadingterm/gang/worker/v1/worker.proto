@@ -151,6 +151,20 @@ message WorkerLoad {
   uint64 observed_assign_seq = 6;
   // Smoothed CPU use by active attempts whose CPU reservations are not protected.
   uint64 non_guaranteed_observed_cpu_millicores = 7;
+  // Admission facts after discounting lower-priority CPU use, if supported.
+  TierCpuLoad gate_cpu = 8;
+  // Admission facts after discounting background CPU use, if supported.
+  TierCpuLoad interactive_cpu = 9;
+}
+
+// CPU admission facts for one priority tier.
+message TierCpuLoad {
+  // Measured CPU use after discounting lower-tier work.
+  uint64 observed_millicores = 1;
+  // Whether utilization or pressure at this tier blocks admission.
+  bool saturated = 2;
+  // Measured CPU use of unprotected attempts at or above this tier.
+  uint64 elastic_millicores = 3;
 }
 
 // Live lower-bound measurements for an active attempt.
@@ -225,6 +239,8 @@ message Assign {
   uint64 assign_seq = 15;
   // Whether the scheduler protects this CPU reservation from reclamation.
   bool guaranteed = 16;
+  // REAPI priority at dispatch; absent when the controller does not support tiered CPU load.
+  optional int32 priority = 17;
 }
 
 // Requests or reports termination of a running attempt.

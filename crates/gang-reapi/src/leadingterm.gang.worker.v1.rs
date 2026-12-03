@@ -202,6 +202,25 @@ pub struct WorkerLoad {
     /// Smoothed CPU use by active attempts whose CPU reservations are not protected.
     #[prost(uint64, tag = "7")]
     pub non_guaranteed_observed_cpu_millicores: u64,
+    /// Admission facts after discounting lower-priority CPU use, if supported.
+    #[prost(message, optional, tag = "8")]
+    pub gate_cpu: ::core::option::Option<TierCpuLoad>,
+    /// Admission facts after discounting background CPU use, if supported.
+    #[prost(message, optional, tag = "9")]
+    pub interactive_cpu: ::core::option::Option<TierCpuLoad>,
+}
+/// CPU admission facts for one priority tier.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TierCpuLoad {
+    /// Measured CPU use after discounting lower-tier work.
+    #[prost(uint64, tag = "1")]
+    pub observed_millicores: u64,
+    /// Whether utilization or pressure at this tier blocks admission.
+    #[prost(bool, tag = "2")]
+    pub saturated: bool,
+    /// Measured CPU use of unprotected attempts at or above this tier.
+    #[prost(uint64, tag = "3")]
+    pub elastic_millicores: u64,
 }
 /// Live lower-bound measurements for an active attempt.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -312,6 +331,9 @@ pub struct Assign {
     /// Whether the scheduler protects this CPU reservation from reclamation.
     #[prost(bool, tag = "16")]
     pub guaranteed: bool,
+    /// REAPI priority at dispatch; absent when the controller does not support tiered CPU load.
+    #[prost(int32, optional, tag = "17")]
+    pub priority: ::core::option::Option<i32>,
 }
 /// Requests or reports termination of a running attempt.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

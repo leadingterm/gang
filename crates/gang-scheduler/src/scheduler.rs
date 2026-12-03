@@ -1290,7 +1290,7 @@ impl Scheduler {
             let _ = self.workers.on_attempt_aborted(
                 assignment.worker,
                 assignment.reservation,
-                crate::qos::is_gate(assignment.priority),
+                crate::qos::classify(assignment.priority),
                 assignment.guaranteed,
                 assignment.assign_seq,
             );
@@ -1315,6 +1315,7 @@ impl Scheduler {
             attempt_id,
             operation: assignment.operation,
             cpu_weight: assignment.cpu_weight,
+            priority: assignment.priority,
             guaranteed: assignment.guaranteed,
             assign_seq: assignment.assign_seq,
             reservation: assignment.reservation,
@@ -1999,6 +2000,7 @@ mod tests {
                     reclaimable_cpu_millicores: 5_800,
                     sample_seq: 1,
                     observed_assign_seq: 1,
+                    higher_tier_cpu: None,
                 }),
             },
             &mut out,
@@ -2007,6 +2009,88 @@ mod tests {
             extract_assign(&out).is_some(),
             "cool heartbeat must resume queued work"
         );
+    }
+
+    #[test]
+    fn queued_priority_uses_its_cpu_budget_on_a_saturated_worker() {
+        for (running_priority, queued_priority, has_floor, dispatches) in [
+            (10, 200, true, true),
+            (10, 100, true, true),
+            (10, 10, true, false),
+            (100, 200, true, false),
+            (100, 200, false, true),
+            (100, 100, true, false),
+            (200, 200, true, false),
+        ] {
+            let catalog = whole_worker_catalog();
+            let mut policy = default_policy();
+            if !has_floor {
+                policy.actions.cold_start.cpu_millicores = NonZeroU32::MIN.saturating_add(14_999);
+            }
+            let mut sched = make_scheduler(&catalog, policy);
+            let mut out = Effects::new();
+            let mut reg = worker_reg("small", "i-priority", 1, 15_000, 60, 1_000);
+            reg.ceilings.cpu_millicores = 15_000;
+            let worker = sched.register(now(1), reg, &mut out).expect("worker");
+            let mut first = exec_req("operations/running", b"running", running_priority);
+            if has_floor {
+                first
+                    .platform_properties
+                    .insert(property::CPU_COUNT.to_owned(), "15".to_owned());
+            }
+            sched.execute(now(2), first, &mut out).expect("running");
+            let (_, _, attempt_id, _) = extract_assign(&out).expect("first assignment");
+            let seq = sched
+                .workers()
+                .get(worker)
+                .expect("worker")
+                .last_assigned_seq;
+            out.clear();
+            sched.on_worker(now(3), worker, WorkerEvent::Accept { attempt_id }, &mut out);
+            let mut next = exec_req("operations/queued", b"queued", queued_priority);
+            if !has_floor {
+                next.platform_properties
+                    .insert(property::CPU_COUNT.to_owned(), "1".to_owned());
+            }
+            let queued = sched.execute(now(4), next, &mut out).expect("queued");
+            assert!(extract_assign(&out).is_none());
+
+            let elastic = !has_floor || running_priority == 10;
+            let budget = |tier| crate::TierCpuLoad {
+                observed_millicores: if tier > running_priority { 0 } else { 14_900 },
+                saturated: tier <= running_priority,
+                elastic_millicores: if elastic && tier <= running_priority {
+                    14_900
+                } else {
+                    0
+                },
+            };
+            sched.on_worker(
+                now(5),
+                worker,
+                WorkerEvent::KeepAlive {
+                    cache: None,
+                    memory_capacity: None,
+                    inflight: Vec::new(),
+                    load: Some(crate::WorkerLoadSnapshot {
+                        observed_cpu_millicores: 14_900,
+                        non_guaranteed_observed_cpu_millicores: if elastic { 14_900 } else { 0 },
+                        cpu_psi_percent: 20,
+                        cpu_saturated: true,
+                        reclaimable_cpu_millicores: 0,
+                        sample_seq: 1,
+                        observed_assign_seq: seq,
+                        higher_tier_cpu: Some(crate::HigherTierCpuLoad::new(
+                            budget(200),
+                            budget(100),
+                        )),
+                    }),
+                },
+                &mut out,
+            );
+            assert_eq!(out.iter().any(|effect| matches!(effect, Effect::AssignWorker { operation, .. } if *operation == queued)), dispatches,
+                "running priority {running_priority}, incoming priority {queued_priority}, floor {has_floor}");
+        }
     }
 
     #[test]
@@ -2074,6 +2158,7 @@ mod tests {
                             reclaimable_cpu_millicores: if saturated { 0 } else { 6_750 },
                             sample_seq: time,
                             observed_assign_seq,
+                            higher_tier_cpu: None,
                         }),
                     },
                     &mut out,
@@ -2095,7 +2180,7 @@ mod tests {
             let worker = sched.workers.get(worker).expect("worker");
             assert_eq!(worker.ledger.reserved().cpu_millicores, 21_000);
             assert_eq!(
-                worker.guaranteed_cpu_millicores,
+                worker.guaranteed_cpu_millicores(),
                 if explicit_gate_floor { 6_000 } else { 0 }
             );
             assert_eq!(worker.inflight_attempts, 2);
@@ -2132,6 +2217,7 @@ mod tests {
                     reclaimable_cpu_millicores: 5_800,
                     sample_seq: 1,
                     observed_assign_seq: 1,
+                    higher_tier_cpu: None,
                 }),
             },
             &mut out,

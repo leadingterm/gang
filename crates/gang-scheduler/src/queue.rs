@@ -345,7 +345,8 @@ impl OperationQueue {
     }
 
     /// Worker held for the first blocked runnable action in this fleet.
-    pub(crate) fn headroom(&self, fleet: usize) -> Option<(QueueKey, WorkerKey)> {
+    #[must_use]
+    pub fn headroom(&self, fleet: usize) -> Option<(QueueKey, WorkerKey)> {
         self.headroom.get(fleet).copied().flatten()
     }
 

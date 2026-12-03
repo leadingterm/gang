@@ -205,6 +205,8 @@ pub(crate) struct LearnedBounds {
     pub(crate) floors: ClientFloors,
     /// Largest effective ceiling among the action's eligible fleets, when known.
     pub(crate) memory_ceiling_kb: Option<u64>,
+    /// Largest effective CPU ceiling among the admitted fleets.
+    pub(crate) cpu_ceiling_millicores: Option<u64>,
 }
 
 impl LearnedBounds {
@@ -218,13 +220,18 @@ impl LearnedBounds {
                 validated.candidates,
                 validated.floors,
             ),
+            cpu_ceiling_millicores: validated
+                .candidates
+                .iter()
+                .filter_map(|fleet| catalog.fleets().get(fleet))
+                .filter_map(|fleet| fleet.limit(property::CPU_MILLICORES))
+                .max(),
         }
     }
 }
 
-/// Resolves target-bearing actions using `target+mnemonic → target`, and unlabeled actions using
-/// `mnemonic → command`. Uses `cold_start` for dimensions left untagged in `floors` when no
-/// matching history exists (`§5.3` step 4).
+/// Resolves each dimension across exact keys. Actions without exact history use sibling CPU
+/// and cold-start defaults (§5.3 step 4).
 #[must_use]
 pub fn lookup_learned_or_cold_start(
     sketch: &mut ResourceSketch,
@@ -245,6 +252,7 @@ pub fn lookup_learned_or_cold_start(
         LearnedBounds {
             floors,
             memory_ceiling_kb: None,
+            cpu_ceiling_millicores: None,
         },
     )
 }
@@ -264,62 +272,73 @@ pub(crate) fn lookup_bounded_history(
     let mnemonic = mnemonic.filter(|s| !s.is_empty());
     let command = (!command_digest.is_empty()).then_some(command_digest);
 
-    let mut candidate_keys = Vec::with_capacity(4);
-    if let (Some(t), Some(m)) = (target, mnemonic) {
-        candidate_keys.push(SketchKey::for_attempt(Some(t), Some(m), ""));
-    }
-    if let Some(t) = target {
-        candidate_keys.push(SketchKey::for_attempt(Some(t), None, ""));
-    }
-    if target.is_none()
-        && let Some(m) = mnemonic
-    {
-        candidate_keys.push(SketchKey::for_attempt(None, Some(m), ""));
-    }
-    if target.is_none()
-        && let Some(cmd) = command
-    {
-        candidate_keys.push(SketchKey::for_attempt(None, None, cmd));
-    }
-
-    for key in &candidate_keys {
-        if let Some(mut entry) = sketch.lookup(key, now_s) {
-            entry.clamp_memory_ceiling(bounds.memory_ceiling_kb);
-            let mut shaped = sketch.shape(&entry);
-            if let Some(ceiling) = bounds.memory_ceiling_kb {
-                shaped.memory_kb = shaped.memory_kb.min(ceiling);
-            }
-            if !shaped.is_empty() {
-                return ActionResources {
-                    cpu_millicores: shaped.cpu_count,
-                    memory: Bytes::kib(shaped.memory_kb),
-                    disk: Bytes::kib(shaped.disk_kb),
-                };
-            }
-        }
-    }
-
-    let floors = bounds.floors;
-    if cold_start.enabled {
-        ActionResources {
-            cpu_millicores: if floors.cpu_millicores.is_some() {
-                0
-            } else {
-                u64::from(cold_start.cpu_millicores.get())
-            },
-            memory: if floors.memory_kb.is_some() {
-                Bytes::new(0)
-            } else {
-                Bytes::kib(cold_start.memory.as_units())
-            },
-            disk: if floors.disk_kb.is_some() {
-                Bytes::new(0)
-            } else {
-                Bytes::kib(cold_start.disk.as_units())
-            },
-        }
+    let exact_keys = if let Some(target) = target {
+        [
+            mnemonic.map(|mnemonic| SketchKey::for_attempt(Some(target), Some(mnemonic), "")),
+            Some(SketchKey::for_attempt(Some(target), None, "")),
+        ]
     } else {
-        ActionResources::default()
+        [
+            mnemonic.map(|mnemonic| SketchKey::for_attempt(None, Some(mnemonic), "")),
+            command.map(|command| SketchKey::for_attempt(None, None, command)),
+        ]
+    };
+    let mut cpu = 0;
+    let mut memory_kb = 0;
+    let mut disk_kb = 0;
+    let mut has_exact_history = false;
+    for key in exact_keys.into_iter().flatten() {
+        let Some(mut entry) = sketch.lookup(&key, now_s) else {
+            continue;
+        };
+        entry.clamp_memory_ceiling(bounds.memory_ceiling_kb);
+        let shaped = sketch.shape(&entry);
+        has_exact_history |= !shaped.is_empty();
+        if cpu == 0 {
+            cpu = shaped.cpu_count;
+        }
+        if memory_kb == 0 {
+            memory_kb = shaped
+                .memory_kb
+                .min(bounds.memory_ceiling_kb.unwrap_or(u64::MAX));
+        }
+        if disk_kb == 0 {
+            disk_kb = shaped.disk_kb;
+        }
+        if cpu > 0 && memory_kb > 0 && disk_kb > 0 {
+            break;
+        }
+    }
+    if !has_exact_history && let (Some(target), Some(mnemonic)) = (target, mnemonic) {
+        cpu = sketch
+            .sibling_cpu(target, mnemonic, now_s)
+            .unwrap_or(0)
+            .min(bounds.cpu_ceiling_millicores.unwrap_or(u64::MAX));
+    }
+    let with_cold_default = |learned, floor: Option<u64>, default| {
+        if !has_exact_history && learned == 0 && cold_start.enabled && floor.is_none() {
+            default
+        } else {
+            learned
+        }
+    };
+    let floors = bounds.floors;
+    ActionResources {
+        cpu_millicores: with_cold_default(
+            cpu,
+            floors.cpu_millicores,
+            u64::from(cold_start.cpu_millicores.get()),
+        ),
+        memory: Bytes::kib(with_cold_default(
+            memory_kb,
+            floors.memory_kb,
+            cold_start.memory.as_units(),
+        )),
+        disk: Bytes::kib(with_cold_default(
+            disk_kb,
+            floors.disk_kb,
+            cold_start.disk.as_units(),
+        )),
     }
 }
 
@@ -611,10 +630,14 @@ mod tests {
     }
 
     fn test_sketch() -> ResourceSketch {
+        test_sketch_with_percentile(50)
+    }
+
+    fn test_sketch_with_percentile(percentile: u8) -> ResourceSketch {
         ResourceSketch::with_shards(
             Policy {
                 headroom_percent: 20,
-                cpu_reservation_percentile: Percent::from_percent(50),
+                cpu_reservation_percentile: Percent::from_percent(percentile),
                 classes: Vec::new(),
                 reserve_cpu: true,
                 reserve_memory: true,
@@ -709,6 +732,7 @@ mod tests {
             LearnedBounds {
                 floors: ClientFloors::default(),
                 memory_ceiling_kb: Some(memory_ceiling_kb),
+                cpu_ceiling_millicores: None,
             },
         );
         assert_eq!(learned.memory, Bytes::gib(4));
@@ -815,6 +839,223 @@ mod tests {
             ClientFloors::default(),
         );
         assert_eq!(by_command_only.memory, Bytes::kib(120_000));
+    }
+
+    #[test]
+    fn cpu_history_falls_back_from_target_to_package_to_mnemonic() {
+        let mut sketch = test_sketch();
+        let cold = ColdStartTuning::default();
+        for (package, cpu) in [("//pkg", 1_800), ("//other", 8_000)] {
+            for index in 0..5 {
+                sketch.observe(
+                    SketchKey::for_attempt(
+                        Some(&format!("{package}:cell_{index}")),
+                        Some("Tlc"),
+                        "",
+                    ),
+                    &Observation {
+                        cpu_millicores: Some(cpu),
+                        peak_memory_kb: 512,
+                        now_s: 10,
+                        ..Observation::default()
+                    },
+                );
+            }
+        }
+        let mut cpu_for = |target, mnemonic| {
+            lookup_learned_or_cold_start(
+                &mut sketch,
+                Some(target),
+                Some(mnemonic),
+                "",
+                11,
+                &cold,
+                ClientFloors::default(),
+            )
+        };
+        assert_eq!(cpu_for("//other:cell_0", "Tlc").cpu_millicores, 9_600);
+        assert_eq!(cpu_for("//other:cell_c", "Tlc").cpu_millicores, 8_000);
+        assert_eq!(cpu_for("//new:cell_d", "Tlc").cpu_millicores, 1_800);
+        assert_eq!(cpu_for("//other:cell_e", "Other").cpu_millicores, 250);
+        assert_eq!(
+            cpu_for("//other:cell_f", "Tlc").memory,
+            Bytes::kib(cold.memory.as_units()),
+            "cross-target CPU history must not replace the memory default"
+        );
+    }
+
+    #[test]
+    fn sibling_cpu_history_requires_distinct_targets() {
+        let mut sketch = test_sketch();
+        for second in 1..=10 {
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some("//pkg:large"), Some("Tlc"), ""),
+                &Observation {
+                    cpu_millicores: Some(80_000),
+                    now_s: second,
+                    ..Observation::default()
+                },
+            ));
+        }
+        for target in ["//pkg:new", "//other:new"] {
+            let estimate = lookup_learned_or_cold_start(
+                &mut sketch,
+                Some(target),
+                Some("Tlc"),
+                "",
+                11,
+                &ColdStartTuning::default(),
+                ClientFloors::default(),
+            );
+            assert_eq!(estimate.cpu_millicores, 250, "{target}");
+        }
+    }
+
+    #[test]
+    fn sibling_cpu_ignores_a_lone_outlier_and_respects_admitted_worker_size() {
+        let mut sketch = test_sketch_with_percentile(100);
+        for (index, cpu) in [9_000, 9_000, 9_000, 9_000, 80_000].into_iter().enumerate() {
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
+                &Observation {
+                    cpu_millicores: Some(cpu),
+                    now_s: 10,
+                    ..Observation::default()
+                },
+            ));
+        }
+        let cold = ColdStartTuning::default();
+        let catalog =
+            FleetCatalog::try_new(vec![fleet("small", Isa::X86_64, 8, 16, 100, None, false)])
+                .expect("catalog");
+        let validated = validate_properties(&catalog, std::iter::empty()).expect("admitted");
+        let bounds = LearnedBounds::for_candidates(&catalog, &validated);
+        for target in ["//pkg:new", "//other:new"] {
+            assert_eq!(sketch.sibling_cpu(target, "Tlc", 11), Some(9_000));
+            let capped = lookup_bounded_history(
+                &mut sketch,
+                Some(target),
+                Some("Tlc"),
+                "",
+                11,
+                &cold,
+                bounds,
+            );
+            assert_eq!(capped.cpu_millicores, 8_000);
+        }
+    }
+
+    #[test]
+    fn empty_exact_history_uses_cold_defaults() {
+        let mut sketch = test_sketch();
+        assert!(sketch.observe(
+            SketchKey::for_attempt(Some("//pkg:cell"), Some("Tlc"), ""),
+            &Observation {
+                now_s: 10,
+                ..Observation::default()
+            },
+        ));
+        let estimate = lookup_learned_or_cold_start(
+            &mut sketch,
+            Some("//pkg:cell"),
+            Some("Tlc"),
+            "",
+            11,
+            &ColdStartTuning::default(),
+            ClientFloors::default(),
+        );
+        assert_eq!(
+            estimate,
+            ActionResources {
+                cpu_millicores: 250,
+                memory: Bytes::gib(4),
+                disk: Bytes::gib(4),
+            }
+        );
+    }
+
+    #[test]
+    fn targetless_actions_preserve_legacy_exact_history_and_cold_misses() {
+        let mut sketch = test_sketch();
+        let cold = ColdStartTuning::default();
+        let command = SketchKey::for_attempt(None, None, "cmd1");
+        let command_sample = Observation {
+            cpu_millicores: Some(1_000),
+            peak_memory_kb: 100_000,
+            now_s: 10,
+            ..Observation::default()
+        };
+        assert!(!sketch.observe(command.clone(), &command_sample));
+        assert!(sketch.observe(command, &command_sample));
+        for index in 0..5 {
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
+                &Observation {
+                    cpu_millicores: Some(8_000),
+                    now_s: 10,
+                    ..Observation::default()
+                },
+            ));
+        }
+        let mut estimate = |command| {
+            lookup_learned_or_cold_start(
+                &mut sketch,
+                None,
+                Some("Tlc"),
+                command,
+                11,
+                &cold,
+                ClientFloors::default(),
+            )
+        };
+        let known = estimate("cmd1");
+        assert_eq!(known.cpu_millicores, 1_200);
+        assert_eq!(known.memory, Bytes::kib(120_000));
+        assert_eq!(
+            known.disk,
+            Bytes::new(0),
+            "legacy exact history had no disk measurement"
+        );
+        let catalog =
+            FleetCatalog::try_new(vec![fleet("worker", Isa::X86_64, 8, 16, 100, None, false)])
+                .expect("catalog");
+        let admitted = catalog.admit(std::iter::empty()).expect("admitted");
+        let fit = fit_reservation(
+            &catalog,
+            admitted,
+            &BTreeMap::new(),
+            ClientFloors::default(),
+            known,
+            MinReservation::from_units(64 * 1024),
+            DiskMinReservation::from_units(1024 * 1024),
+        )
+        .expect("legacy action fits");
+        assert_eq!(fit.reservation.disk, Bytes::new(0));
+        let unknown = estimate("cmd2");
+        assert_eq!(unknown.cpu_millicores, 250);
+        assert_eq!(unknown.memory, Bytes::gib(4));
+        assert_eq!(unknown.disk, Bytes::gib(4));
+
+        assert!(sketch.observe(
+            SketchKey::for_attempt(None, Some("Tlc"), ""),
+            &Observation {
+                peak_disk_kb: 200_000,
+                now_s: 11,
+                ..Observation::default()
+            },
+        ));
+        let combined = lookup_learned_or_cold_start(
+            &mut sketch,
+            None,
+            Some("Tlc"),
+            "cmd1",
+            12,
+            &cold,
+            ClientFloors::default(),
+        );
+        assert_eq!(combined.cpu_millicores, 1_200);
+        assert_eq!(combined.memory, Bytes::kib(120_000));
+        assert_eq!(combined.disk, Bytes::kib(240_000));
     }
 
     #[test]
