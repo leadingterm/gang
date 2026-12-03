@@ -847,12 +847,14 @@ fn wait_exit_handle(fd: &ExitFd, timeout: Duration) -> rustix::io::Result<bool> 
     fd.wait(timeout)
 }
 
-/// Terminates the stack's workers and waits for their exit, killing unresponsive workers.
-///
-/// # Errors
-///
-/// Returns an error if signalling or observing a worker fails, or a killed worker does not exit.
-pub fn terminate_workers(config: &Path) -> Result<()> {
+/// A worker discovered by [`workers_of`] whose exit handle is open and that has been sent `SIGTERM`.
+struct SignalledWorker {
+    pid: u32,
+    handle: ExitHandle,
+}
+
+/// Discovers every worker of `config`, opens its exit handle, and delivers `SIGTERM`.
+fn deliver_sigterm_to_workers(config: &Path) -> Result<Vec<SignalledWorker>> {
     use rustix::process::Signal;
 
     let entries = snapshot();
@@ -863,17 +865,43 @@ pub fn terminate_workers(config: &Path) -> Result<()> {
             continue;
         };
         handle.signal(Signal::TERM)?;
-        targets.push((worker.pid, handle));
+        targets.push(SignalledWorker {
+            pid: worker.pid,
+            handle,
+        });
     }
-    let timeout = crate::settings::DEFAULT_COMMAND_TIMEOUT;
-    for (pid, handle) in targets {
-        if !handle.wait(timeout)? {
-            handle.signal(Signal::KILL)?;
-            if !handle.wait(timeout)? {
-                return Err(E2eError::timeout(format!("worker {pid} to exit"), timeout));
+    Ok(targets)
+}
+
+/// Waits up to `grace` for each signalled worker to exit, escalating to `SIGKILL` for any worker
+/// that does not exit in time. Returns the PIDs that required `SIGKILL`.
+fn wait_for_workers_exit(targets: Vec<SignalledWorker>, grace: Duration) -> Result<Vec<u32>> {
+    use rustix::process::Signal;
+
+    let mut killed = Vec::new();
+    for target in targets {
+        if !target.handle.wait(grace)? {
+            killed.push(target.pid);
+            target.handle.signal(Signal::KILL)?;
+            if !target.handle.wait(grace)? {
+                return Err(E2eError::timeout(
+                    format!("worker {} to exit after SIGKILL", target.pid),
+                    grace,
+                ));
             }
         }
     }
+    Ok(killed)
+}
+
+/// Terminates the stack's workers and waits for their exit, killing unresponsive workers.
+///
+/// # Errors
+///
+/// Returns an error if signalling or observing a worker fails, or a killed worker does not exit.
+pub fn terminate_workers(config: &Path) -> Result<()> {
+    let targets = deliver_sigterm_to_workers(config)?;
+    let _killed = wait_for_workers_exit(targets, crate::settings::DEFAULT_COMMAND_TIMEOUT)?;
     Ok(())
 }
 
@@ -903,45 +931,445 @@ mod tests {
     use super::*;
     use gang_testkit::ChildTest;
     use std::io::Read;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::ExitStatusExt;
 
     const MARKER: &str = "GANG_E2E_DEADLINE_HELPER";
     const STREAMS_CHILD: ChildTest =
         ChildTest::new("process::tests::writes_to_both_streams_when_asked");
     const CHILD_HELPER: ChildTest = ChildTest::new("process::tests::child_helper");
+    const TERM_WORKER: ChildTest = ChildTest::new("process::tests::term_worker");
+    const TERM_WORKER_READY: &str = "worker SIGTERM handler ready";
+    const TERM_WORKER_MODE: &str = "GANG_E2E_TERM_WORKER_MODE";
+    const TERM_WORKER_PRE_WAIT_GATE: &str = "GANG_E2E_TERM_WORKER_PRE_WAIT_GATE";
 
     /// Marks the child that writes to both standard streams.
     const STREAMS_CHILD_MARKER: &str = "GANG_E2E_STREAMS_CHILD";
+
+    /// Phase of a worker `SIGTERM` lifecycle run; named in every failure diagnostic.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TermPhase {
+        Readiness,
+        DeliveringTerm,
+        WaitingForExit,
+    }
+
+    impl std::fmt::Display for TermPhase {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Readiness => f.write_str("readiness"),
+                Self::DeliveringTerm => f.write_str("delivering TERM"),
+                Self::WaitingForExit => f.write_str("waiting for exit"),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct TermPhaseFailure {
+        phase: TermPhase,
+        detail: String,
+    }
+
+    impl TermPhaseFailure {
+        fn new(phase: TermPhase, detail: impl Into<String>) -> Self {
+            Self {
+                phase,
+                detail: detail.into(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for TermPhaseFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "worker termination stalled/failed in phase [{}]: {}",
+                self.phase, self.detail
+            )
+        }
+    }
+
+    fn read_log_lossy(log: &Path) -> String {
+        std::fs::read(log).map_or_else(
+            |error| format!("<unreadable log: {error}>"),
+            |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    fn accept_within(listener: &UnixListener, timeout: Duration) -> std::io::Result<UnixStream> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out waiting for worker gate connection",
+                        ));
+                    }
+                    let wait = Timespec {
+                        tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+                        tv_nsec: remaining.subsec_nanos().into(),
+                    };
+                    let mut fds = [PollFd::new(listener, PollFlags::IN)];
+                    match poll(&mut fds, Some(&wait)) {
+                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                        Err(error) => return Err(std::io::Error::from(error)),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn await_worker_ready(
+        worker_config: &Path,
+        log: &Path,
+        mode: &str,
+        phase_deadline: Duration,
+        pre_wait_gate: Option<(&UnixListener, &Path)>,
+    ) -> std::result::Result<(Supervised, Option<UnixStream>), TermPhaseFailure> {
+        let exe = std::env::current_exe().map_err(|error| {
+            TermPhaseFailure::new(
+                TermPhase::Readiness,
+                format!("resolving test binary path: {error}"),
+            )
+        })?;
+        let mut command = Command::new(exe);
+        command
+            .arg("worker")
+            .arg(worker_config)
+            .args(TERM_WORKER.arguments())
+            .env(TERM_WORKER_MODE, mode);
+        if let Some((_, gate_path)) = pre_wait_gate {
+            command.env(TERM_WORKER_PRE_WAIT_GATE, gate_path);
+        }
+        let mut child = Supervised::spawn(&mut command, log).map_err(|error| {
+            TermPhaseFailure::new(
+                TermPhase::Readiness,
+                format!("spawning worker fixture: {error}"),
+            )
+        })?;
+        let ready = child
+            .await_announcements(phase_deadline, |line| line.ends_with(TERM_WORKER_READY))
+            .map_err(|error| {
+                TermPhaseFailure::new(
+                    TermPhase::Readiness,
+                    format!(
+                        "worker {} did not announce readiness within {phase_deadline:?}: {error}\nlog:\n{}",
+                        child.pid(),
+                        read_log_lossy(log)
+                    ),
+                )
+            })?;
+        if ready.is_none() {
+            return Err(TermPhaseFailure::new(
+                TermPhase::Readiness,
+                format!(
+                    "worker {} exited before announcing readiness\nlog:\n{}",
+                    child.pid(),
+                    read_log_lossy(log)
+                ),
+            ));
+        }
+        let gate_stream = pre_wait_gate
+            .map(|(listener, _)| {
+                accept_within(listener, phase_deadline).map_err(|error| {
+                    TermPhaseFailure::new(
+                        TermPhase::Readiness,
+                        format!(
+                            "worker {} did not reach pre-wait gate within {phase_deadline:?}: {error}\nlog:\n{}",
+                            child.pid(),
+                            read_log_lossy(log)
+                        ),
+                    )
+                })
+            })
+            .transpose()?;
+        Ok((child, gate_stream))
+    }
+
+    fn deliver_worker_sigterm(
+        child: &mut Supervised,
+        signal_config: &Path,
+        gate_stream: Option<UnixStream>,
+    ) -> std::result::Result<Vec<SignalledWorker>, TermPhaseFailure> {
+        let targets = deliver_sigterm_to_workers(signal_config).map_err(|error| {
+            TermPhaseFailure::new(
+                TermPhase::DeliveringTerm,
+                format!("delivering SIGTERM to workers: {error}"),
+            )
+        })?;
+        if !targets.iter().any(|target| target.pid == child.pid()) {
+            let _ = child.kill();
+            return Err(TermPhaseFailure::new(
+                TermPhase::DeliveringTerm,
+                format!(
+                    "worker {} was not discovered for config {}",
+                    child.pid(),
+                    signal_config.display()
+                ),
+            ));
+        }
+        if let Some(mut stream) = gate_stream {
+            stream.write_all(&[1]).map_err(|error| {
+                TermPhaseFailure::new(
+                    TermPhase::DeliveringTerm,
+                    format!(
+                        "releasing pre-wait gate for worker {}: {error}",
+                        child.pid()
+                    ),
+                )
+            })?;
+        }
+        Ok(targets)
+    }
+
+    fn await_worker_exit(
+        child: &mut Supervised,
+        targets: Vec<SignalledWorker>,
+        log: &Path,
+        exit_grace: Duration,
+        reap_deadline: Duration,
+    ) -> std::result::Result<(), TermPhaseFailure> {
+        let killed = wait_for_workers_exit(targets, exit_grace).map_err(|error| {
+            TermPhaseFailure::new(
+                TermPhase::WaitingForExit,
+                format!(
+                    "observing exit of worker {}: {error}\nlog:\n{}",
+                    child.pid(),
+                    read_log_lossy(log)
+                ),
+            )
+        })?;
+        if killed.contains(&child.pid()) {
+            let _ = child.wait_within(reap_deadline, "reaping killed worker");
+            return Err(TermPhaseFailure::new(
+                TermPhase::WaitingForExit,
+                format!(
+                    "worker {} did not exit on SIGTERM within {exit_grace:?} and required SIGKILL\nlog:\n{}",
+                    child.pid(),
+                    read_log_lossy(log)
+                ),
+            ));
+        }
+        let status = child
+            .wait_within(reap_deadline, "reaping terminated worker")
+            .map_err(|error| {
+                TermPhaseFailure::new(
+                    TermPhase::WaitingForExit,
+                    format!(
+                        "reaping worker {}: {error}\nlog:\n{}",
+                        child.pid(),
+                        read_log_lossy(log)
+                    ),
+                )
+            })?;
+        if !status.success() {
+            return Err(TermPhaseFailure::new(
+                TermPhase::WaitingForExit,
+                format!(
+                    "worker {} exited with {status} instead of handling SIGTERM cleanly\nlog:\n{}",
+                    child.pid(),
+                    read_log_lossy(log)
+                ),
+            ));
+        }
+        let completed = child
+            .await_announcements(reap_deadline, |line| TERM_WORKER.completed_in(line))
+            .map_err(|error| {
+                TermPhaseFailure::new(
+                    TermPhase::WaitingForExit,
+                    format!(
+                        "reading SIGTERM acknowledgement from worker {}: {error}\nlog:\n{}",
+                        child.pid(),
+                        read_log_lossy(log)
+                    ),
+                )
+            })?;
+        if completed.is_none() {
+            return Err(TermPhaseFailure::new(
+                TermPhase::WaitingForExit,
+                format!(
+                    "worker {} exited without acknowledging SIGTERM\nlog:\n{}",
+                    child.pid(),
+                    read_log_lossy(log)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn exercise_worker_sigterm(
+        worker_config: &Path,
+        signal_config: &Path,
+        log: &Path,
+        mode: &str,
+        readiness_deadline: Duration,
+        exit_grace: Duration,
+        pre_wait_gate: Option<(&UnixListener, &Path)>,
+    ) -> std::result::Result<(), TermPhaseFailure> {
+        let (mut child, gate_stream) =
+            await_worker_ready(worker_config, log, mode, readiness_deadline, pre_wait_gate)?;
+        let targets = deliver_worker_sigterm(&mut child, signal_config, gate_stream)?;
+        await_worker_exit(
+            &mut child,
+            targets,
+            log,
+            exit_grace,
+            readiness_deadline.max(exit_grace),
+        )
+    }
 
     #[test]
     fn terminating_workers_waits_for_their_sigterm_handler() -> gang_testkit::TestResult {
         let dir = tempfile::tempdir()?;
         let config = dir.path().join("config.toml");
-        std::fs::write(
-            dir.path().join("worker"),
-            "trap 'exit 0' TERM\nprintf 'ready\\n'\nread -r value\n",
-        )?;
-        // The worker argv contract requires a real shell process with `worker` as argv[1].
-        let bash = std::fs::canonicalize(
-            std::env::var_os("GANG_E2E_TEST_BASH").ok_or("Bazel supplies pinned Bash")?,
-        )?;
-        let mut child = Command::new(bash)
-            .current_dir(dir.path())
-            .arg("worker")
-            .arg(&config)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let stdout = child.stdout.take().ok_or("worker stdout missing")?;
-        let mut reader = BufReader::new(stdout);
-        let mut ready = String::new();
-        reader.read_line(&mut ready)?;
-        assert_eq!(ready, "ready\n");
-        terminate_workers(&config)?;
+        let log = dir.path().join("worker.log");
+        let deadline = Duration::from_secs(10);
+        if let Err(failure) =
+            exercise_worker_sigterm(&config, &config, &log, "handle", deadline, deadline, None)
+        {
+            panic!("{failure}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terminating_worker_handles_sigterm_arriving_before_wait() -> gang_testkit::TestResult {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let log = dir.path().join("worker.log");
+        // Unix socket paths are short; Bazel's test temporary directory may exceed SUN_LEN.
+        let sockets = tempfile::Builder::new()
+            .prefix("gang-term")
+            .tempdir_in("/tmp")?;
+        let gate_path = sockets.path().join("gate.sock");
+        let listener = UnixListener::bind(&gate_path)?;
+        let deadline = Duration::from_secs(10);
+        if let Err(failure) = exercise_worker_sigterm(
+            &config,
+            &config,
+            &log,
+            "handle",
+            deadline,
+            deadline,
+            Some((&listener, &gate_path)),
+        ) {
+            panic!("{failure}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lost_pre_wait_sigterm_fails_in_waiting_for_exit_phase() -> gang_testkit::TestResult {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("config.toml");
+        let log = dir.path().join("worker.log");
+        let sockets = tempfile::Builder::new()
+            .prefix("gang-term")
+            .tempdir_in("/tmp")?;
+        let gate_path = sockets.path().join("gate.sock");
+        let listener = UnixListener::bind(&gate_path)?;
+        let failure = exercise_worker_sigterm(
+            &config,
+            &config,
+            &log,
+            "lost-sigterm",
+            Duration::from_secs(10),
+            Duration::from_millis(250),
+            Some((&listener, &gate_path)),
+        )
+        .expect_err("a worker that drops a pre-wait SIGTERM must fail");
+        assert_eq!(failure.phase, TermPhase::WaitingForExit);
+        let message = failure.to_string();
+        assert!(message.contains("waiting for exit"), "{message}");
+        assert!(message.contains("SIGKILL"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_readiness_and_unmatched_delivery_name_their_phase() -> gang_testkit::TestResult {
+        let dir = tempfile::tempdir()?;
+        let worker_config = dir.path().join("config.toml");
+        let other_config = dir.path().join("other.toml");
+
+        let readiness = exercise_worker_sigterm(
+            &worker_config,
+            &worker_config,
+            &dir.path().join("stall-readiness.log"),
+            "stall-readiness",
+            Duration::from_millis(250),
+            Duration::from_secs(10),
+            None,
+        )
+        .expect_err("a worker that never announces readiness must fail");
+        assert_eq!(readiness.phase, TermPhase::Readiness);
+        assert!(readiness.to_string().contains("readiness"), "{readiness}");
+
+        let delivery = exercise_worker_sigterm(
+            &worker_config,
+            &other_config,
+            &dir.path().join("unmatched-delivery.log"),
+            "handle",
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            None,
+        )
+        .expect_err("a worker missed by workers_of must fail in delivering TERM");
+        assert_eq!(delivery.phase, TermPhase::DeliveringTerm);
         assert!(
-            child.try_wait()?.is_some(),
-            "worker still runs after termination"
+            delivery.to_string().contains("delivering TERM"),
+            "{delivery}"
         );
+        Ok(())
+    }
+
+    #[ignore = "child process helper of the worker termination tests"]
+    #[tokio::test(flavor = "current_thread")]
+    async fn term_worker() -> gang_testkit::TestResult {
+        if std::env::args().nth(1).as_deref() != Some("worker") {
+            return Ok(());
+        }
+        gang_os::clear_mask()?;
+        let mode = std::env::var(TERM_WORKER_MODE).unwrap_or_else(|_| "handle".to_owned());
+        if mode == "stall-readiness" {
+            std::future::pending::<()>().await;
+        }
+        // Install the SIGTERM handler synchronously before announcing readiness. Because
+        // `tokio::signal` records signals via a self-pipe at installation time, a SIGTERM
+        // arriving after readiness and before `term.recv().await` is preserved rather than lost.
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        println!("{TERM_WORKER_READY}");
+        std::io::stdout().flush()?;
+        if let Some(gate_path) = std::env::var_os(TERM_WORKER_PRE_WAIT_GATE) {
+            let mut gate = UnixStream::connect(gate_path)?;
+            let mut byte = [0_u8; 1];
+            loop {
+                match gate.read(&mut byte) {
+                    Ok(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        if mode == "lost-sigterm" {
+            // Models the old Bash `zread` defect: SIGTERM is caught into a pending flag before
+            // the blocking read starts, and the wait blocks forever without re-checking traps.
+            let _ = term.recv().await;
+            std::future::pending::<()>().await;
+        }
+        term.recv().await.ok_or("worker SIGTERM listener closed")?;
+        TERM_WORKER.complete();
+        std::io::stdout().flush()?;
         Ok(())
     }
 
@@ -1118,8 +1546,12 @@ mod tests {
     -> gang_testkit::TestResult {
         for code in [0_u8, 17] {
             let root = tempfile::tempdir()?;
-            let path = root.path().join("control.sock");
-            let listener = std::os::unix::net::UnixListener::bind(&path)?;
+            // Unix socket paths are short; Bazel's test temporary directory may exceed SUN_LEN.
+            let sockets = tempfile::Builder::new()
+                .prefix("gang-sock")
+                .tempdir_in("/tmp")?;
+            let path = sockets.path().join("control.sock");
+            let listener = UnixListener::bind(&path)?;
             let log = root.path().join("log");
             let mut command = helper("host");
             command.env("GANG_E2E_HOST_SOCKET", &path);
