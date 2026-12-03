@@ -103,8 +103,7 @@ pub struct CgroupConfig {
     pub max_pids: NonZeroU32,
     /// The CFS period written to `cpu.max`. Defaults to 100ms.
     pub cpu_period: CpuPeriod,
-    /// How long `leave` waits for killed processes to exit before giving up on removing the
-    /// scope. Defaults to 10s.
+    /// How long startup and guardian reaping wait for a killed scope to empty. Defaults to 10s.
     #[serde(with = "gang_types::duration")]
     pub removal_timeout: Duration,
     /// Pause between removal attempts. Defaults to 10ms.

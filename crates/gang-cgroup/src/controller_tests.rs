@@ -14,7 +14,7 @@ use gang_types::{Bytes, CpuWeight, NonZeroBytes, NonZeroDuration};
 use crate::config::{CgroupConfig, CpuPeriod, Delegation};
 use crate::controller::{CgroupScope, Controller};
 use crate::errors::CgroupError;
-use crate::fs::{Cgroupfs, PROCS};
+use crate::fs::{CPU_WEIGHT, Cgroupfs, MEMORY_HIGH, PROCS};
 use crate::join::enter_scope;
 use crate::test_tree::{OWN_START, TestTree};
 
@@ -314,7 +314,7 @@ async fn missing_memory_peak_does_not_prevent_prepare_or_usage() {
         .enter(&limits(Some(3), Some(123_456)))
         .expect("enter");
 
-    let usage = controller.leave(scope).await.expect("leave");
+    let usage = controller.leave(scope).expect("leave");
 
     assert_eq!(usage.peak_memory, None);
 }
@@ -620,7 +620,6 @@ async fn a_stale_scope_that_never_empties_does_not_delay_enter_or_leave() {
         removal_poll_interval: NonZeroDuration::from_millis(1),
         ..CgroupConfig::default()
     };
-    let step = config.removal_poll_interval.get();
     let controller = controller_with(delegated(), config);
     controller
         .prepare(Bytes::new(RESERVE))
@@ -633,10 +632,7 @@ async fn a_stale_scope_that_never_empties_does_not_delay_enter_or_leave() {
 
     let scope = controller.enter(&limits(None, None));
     let scope = scope.expect("enter");
-    let (usage, leave_pauses) = settled(&controller.clock, step, controller.leave(scope));
-
-    usage.expect("leave");
-    assert_eq!(leave_pauses, 0);
+    controller.leave(scope).expect("leave");
     assert_eq!(controller.clock.monotonic(), before);
     assert!(controller.fs.exists(&stale));
     assert!(controller.fs.killed().contains(&stale));
@@ -658,7 +654,7 @@ async fn a_stale_scope_that_empties_later_is_removed_by_the_next_sweep() {
     assert!(controller.fs.killed().contains(&stale));
 
     controller.fs.populate(&stale, 0);
-    controller.leave(scope).await.expect("leave");
+    controller.leave(scope).expect("leave");
 
     assert!(!controller.fs.exists(&stale));
 }
@@ -678,7 +674,7 @@ async fn leave_reports_usage_and_removes_the_scope() {
     let scope = controller.enter(&limits(None, None)).expect("enter");
     let cgroup = scope_path(&scope);
 
-    let usage = controller.leave(scope).await.expect("leave");
+    let usage = controller.leave(scope).expect("leave");
 
     assert_eq!(usage.peak_memory, Some(Bytes::new(123_456)));
     assert_eq!(usage.cpu_time, Duration::from_millis(2500));
@@ -697,12 +693,12 @@ async fn leave_handles_missing_and_malformed_oom_counts() {
             .await
             .expect("prepare");
         let scope = controller.enter(&limits(None, None)).expect("enter");
-        assert_eq!(controller.leave(scope).await.expect("leave").oom_kills, 0);
+        assert_eq!(controller.leave(scope).expect("leave").oom_kills, 0);
     }
     let missing = controller(delegated().without_kernel_file("memory.events"));
     missing.prepare(Bytes::new(RESERVE)).await.expect("prepare");
     let scope = missing.enter(&limits(None, None)).expect("enter");
-    assert_eq!(missing.leave(scope).await.expect("leave").oom_kills, 0);
+    assert_eq!(missing.leave(scope).expect("leave").oom_kills, 0);
 
     for text in ["oom_kill invalid\n", "oom_kill\n"] {
         let controller = controller(delegated().with_memory_events(text));
@@ -713,7 +709,7 @@ async fn leave_handles_missing_and_malformed_oom_counts() {
         let scope = controller.enter(&limits(None, None)).expect("enter");
         let path = scope_path(&scope);
         assert!(matches!(
-            controller.leave(scope).await,
+            controller.leave(scope),
             Err(CgroupError::Malformed {
                 what: "memory.events",
                 ..
@@ -724,8 +720,8 @@ async fn leave_handles_missing_and_malformed_oom_counts() {
 }
 
 #[tokio::test]
-async fn leave_waits_for_processes_to_exit() {
-    let controller = controller(delegated().with_deaths_after_kill(3));
+async fn leave_preserves_usage_when_a_killed_scope_stays_populated() {
+    let controller = controller(delegated().with_deaths_after_kill(1_000_000));
     controller
         .prepare(Bytes::new(RESERVE))
         .await
@@ -733,27 +729,23 @@ async fn leave_waits_for_processes_to_exit() {
     let scope = controller.enter(&limits(None, None)).expect("enter");
     let cgroup = scope_path(&scope);
 
-    let (result, pauses) = settled(
-        &controller.clock,
-        default_poll_interval(),
-        controller.leave(scope),
-    );
-
-    result.expect("leave");
-    assert!(!controller.fs.exists(&cgroup));
+    controller
+        .fs
+        .write(&cgroup, "memory.peak", "987654")
+        .expect("set accounted usage");
+    let usage = controller.leave(scope).expect("retain final usage");
+    assert_eq!(usage.peak_memory, Some(Bytes::new(987_654)));
     assert_eq!(controller.fs.member(), worker());
-    assert_eq!(pauses, 3);
+    assert!(controller.fs.exists(&cgroup));
+    assert!(controller.fs.killed().contains(&cgroup));
+    let next = controller.enter(&limits(None, None)).expect("next scope");
+    assert_ne!(scope_path(&next), cgroup);
+    assert!(controller.fs.exists(&cgroup));
 }
 
 #[tokio::test]
-async fn leave_gives_up_when_processes_never_exit_but_still_returns_process() {
-    let config = CgroupConfig {
-        removal_timeout: Duration::from_millis(3),
-        removal_poll_interval: NonZeroDuration::from_millis(1),
-        ..CgroupConfig::default()
-    };
-    let step = config.removal_poll_interval.get();
-    let controller = controller_with(delegated().with_deaths_after_kill(1_000_000), config);
+async fn leave_cannot_defer_when_the_kill_was_not_submitted() {
+    let controller = controller(delegated().reject_writes_of("cgroup.kill"));
     controller
         .prepare(Bytes::new(RESERVE))
         .await
@@ -761,44 +753,55 @@ async fn leave_gives_up_when_processes_never_exit_but_still_returns_process() {
     let scope = controller.enter(&limits(None, None)).expect("enter");
     let cgroup = scope_path(&scope);
 
-    let (result, pauses) = settled(&controller.clock, step, controller.leave(scope));
-
-    let error = result.unwrap_err();
+    controller.fs.write(&cgroup, CPU_WEIGHT, "20").unwrap();
+    controller.fs.write(&cgroup, MEMORY_HIGH, "4096").unwrap();
+    controller.fs.populate(&cgroup, u32::MAX);
+    let error = controller.leave(scope).unwrap_err();
     assert!(
-        matches!(error, CgroupError::StillPopulated { .. }),
+        matches!(&error, CgroupError::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied),
         "{error:?}"
     );
     assert_eq!(controller.fs.member(), worker());
     assert!(controller.fs.exists(&cgroup));
-    assert_eq!(pauses, 3);
+    assert_eq!(
+        trimmed(&controller.fs, &cgroup, CPU_WEIGHT).as_deref(),
+        Some("20")
+    );
+    assert_eq!(
+        trimmed(&controller.fs, &cgroup, MEMORY_HIGH).as_deref(),
+        Some("4096")
+    );
 }
 
 #[tokio::test]
-async fn a_populated_scope_that_never_empties_waits_the_whole_removal_timeout() {
-    let config = CgroupConfig {
-        removal_timeout: Duration::from_millis(30),
-        removal_poll_interval: NonZeroDuration::from_millis(10),
-        ..CgroupConfig::default()
-    };
-    let step = config.removal_poll_interval.get();
-    let controller = controller_with(delegated().with_deaths_after_kill(1_000_000), config);
+async fn reaper_lifts_teardown_throttles_before_waiting_for_population_to_clear() {
+    let controller = controller(delegated());
+    controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    let abandoned = actions().join("99992-1-0");
+    controller.fs.mkdir_all(&abandoned);
+    controller.fs.write(&abandoned, CPU_WEIGHT, "20").unwrap();
     controller
-        .prepare(Bytes::new(RESERVE))
-        .await
-        .expect("prepare");
-    let scope = controller.enter(&limits(None, None)).expect("enter");
-    let cgroup = scope_path(&scope);
+        .fs
+        .write(&abandoned, MEMORY_HIGH, "4096")
+        .unwrap();
+    controller.fs.populate(&abandoned, 2);
 
-    let (result, pauses) = settled(&controller.clock, step, controller.leave(scope));
+    let mut reap = std::pin::pin!(controller.reap_abandoned(99_992));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(reap.as_mut().poll(&mut context).is_pending());
 
-    let error = result.unwrap_err();
-    assert!(
-        matches!(error, CgroupError::StillPopulated { .. }),
-        "{error:?}"
+    assert!(controller.fs.killed().contains(&abandoned));
+    assert_eq!(
+        trimmed(&controller.fs, &abandoned, CPU_WEIGHT).as_deref(),
+        Some("10000")
     );
-    assert_eq!(pauses, 3);
-    assert_eq!(controller.fs.member(), worker());
-    assert!(controller.fs.exists(&cgroup));
+    assert_eq!(
+        trimmed(&controller.fs, &abandoned, MEMORY_HIGH).as_deref(),
+        Some("max")
+    );
+    let (result, _) = settled(&controller.clock, Duration::from_millis(10), reap);
+    result.unwrap();
+    assert!(!controller.fs.exists(&abandoned));
 }
 
 #[tokio::test]
@@ -813,7 +816,7 @@ async fn leave_removes_cgroups_the_action_created_inside_its_scope() {
     let grandchild = cgroup.join("child").join("grandchild");
     controller.fs.mkdir_all(&grandchild);
 
-    controller.leave(scope).await.expect("leave");
+    controller.leave(scope).expect("leave");
 
     assert!(!controller.fs.exists(&cgroup.join("child")));
     assert!(!controller.fs.exists(&grandchild));
@@ -834,7 +837,7 @@ async fn leave_cleans_up_when_usage_cannot_be_read() {
         .write(&cgroup, "memory.peak", "garbage")
         .expect("overwrite memory.peak");
 
-    let error = controller.leave(scope).await.unwrap_err();
+    let error = controller.leave(scope).unwrap_err();
 
     assert!(error.to_string().contains("memory.peak"), "{error}");
     assert_eq!(controller.fs.member(), worker());
@@ -853,11 +856,11 @@ async fn successive_enter_leave_cycles_use_distinct_scope_names() {
 
     let first = controller.enter(&limits(None, None)).expect("first enter");
     let first_cgroup = scope_path(&first);
-    controller.leave(first).await.expect("first leave");
+    controller.leave(first).expect("first leave");
 
     let second = controller.enter(&limits(None, None)).expect("second enter");
     let second_cgroup = scope_path(&second);
-    controller.leave(second).await.expect("second leave");
+    controller.leave(second).expect("second leave");
 
     let pid = std::process::id();
     assert_eq!(first_cgroup, actions().join(format!("{pid}-{OWN_START}-0")));
@@ -1053,14 +1056,7 @@ async fn leave_sweeps_scopes_of_dead_creators() {
     let vanished = actions().join("99997-1-1");
     controller.fs.mkdir_all(&vanished);
 
-    let (result, pauses) = settled(
-        &controller.clock,
-        default_poll_interval(),
-        controller.leave(scope),
-    );
-
-    result.expect("leave");
-    assert_eq!(pauses, 0);
+    controller.leave(scope).expect("leave");
 
     assert!(!controller.fs.exists(&vanished));
     assert!(controller.fs.killed().contains(&vanished));
@@ -1194,7 +1190,7 @@ async fn leave_right_after_enter_removes_the_scope() {
     let scope = controller.enter(&limits(None, None)).expect("enter");
     let cgroup = scope_path(&scope);
 
-    controller.leave(scope).await.expect("leave");
+    controller.leave(scope).expect("leave");
 
     assert!(!controller.fs.exists(&cgroup));
     assert_eq!(controller.fs.member(), worker());
@@ -1222,7 +1218,7 @@ async fn enter_writes_cpu_weight_only_when_requested() {
         trimmed(&controller.fs, &scope_path(&unconstrained), "cpu.weight"),
         None
     );
-    controller.leave(unconstrained).await.expect("leave");
+    controller.leave(unconstrained).expect("leave");
 
     for (weight, expected) in [
         (CpuWeight::GATE, "1000"),
@@ -1239,6 +1235,6 @@ async fn enter_writes_cpu_weight_only_when_requested() {
             trimmed(&controller.fs, &scope_path(&scope), "cpu.weight").as_deref(),
             Some(expected)
         );
-        controller.leave(scope).await.expect("leave");
+        controller.leave(scope).expect("leave");
     }
 }

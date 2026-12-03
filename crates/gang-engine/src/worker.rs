@@ -598,13 +598,21 @@ where
     let mut current_worker_id: Option<WorkerId> = None;
     let mut current_outbound: Option<SessionOutbound> = None;
     let mut controller_draining = false;
+    let mut cleanup_draining = false;
     let mut single_use_claimed = false;
     let single_use = matches!(runtime.spec.lifetime, WorkerLifetime::SingleUse);
     let mut fatal_error: Option<WorkerError> = None;
     let mut session_finished = false;
 
     loop {
-        if single_use && single_use_claimed && attempt_tasks.is_empty() {
+        if !cleanup_draining && runtime.graveyard.cgroup_cordon_required() {
+            cleanup_draining = true;
+            tracing::warn!("worker cordoning after stuck action cgroups accumulated");
+            if let Some(outbound) = &current_outbound {
+                let _ = outbound.going_away().await;
+            }
+        }
+        if (cleanup_draining || (single_use && single_use_claimed)) && attempt_tasks.is_empty() {
             break;
         }
 
@@ -634,6 +642,7 @@ where
                 break;
             }
             Some(_) = attempt_tasks.join_next(), if !attempt_tasks.is_empty() => {}
+            () = runtime.graveyard.cgroup_cordon_requested(), if !cleanup_draining => {}
             event = events_rx.recv() => {
                 let Some(event) = event else {
                     break;
@@ -645,6 +654,9 @@ where
                         ..
                     } => {
                         current_worker_id = Some(worker_id);
+                        if cleanup_draining {
+                            let _ = outbound.going_away().await;
+                        }
                         current_outbound = Some(outbound);
                         controller_draining = false;
                     }
@@ -690,7 +702,9 @@ where
                         let Some(worker_id) = current_worker_id.clone() else {
                             continue;
                         };
-                        let draining = controller_draining || (single_use && single_use_claimed);
+                        let draining = controller_draining
+                            || runtime.graveyard.cgroup_cordon_required()
+                            || (single_use && single_use_claimed);
                         if draining {
                             let free = free_work_bytes(&runtime.spec.work_directory);
                             let _ = outbound
@@ -856,12 +870,18 @@ async fn execute_assigned_attempt<C, A, K>(
     };
 
     let run_spec = build_run_spec(&runtime.spec, &assign, &attempt_id, &staged);
+    let cgroup_cleanup = runtime
+        .spec
+        .memory_pool
+        .as_ref()
+        .map(|pool| (&runtime.graveyard, pool.cgroup.as_path()));
     let run_outcome = match run_attempt(
         &run_spec,
         &runtime.clock,
         Some(&runtime.sampling),
         kill_waiter.clone(),
         kill_trigger,
+        cgroup_cleanup,
     )
     .await
     {
@@ -875,7 +895,6 @@ async fn execute_assigned_attempt<C, A, K>(
             return;
         }
     };
-
     // Release TreeLeases and input CasPins immediately on child exit BEFORE upload (`§6.3`).
     staged.release_for_upload();
     retire_guard.walk_bytes = run_outcome.usage.peak_disk_bytes.unwrap_or(0);

@@ -18,8 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use gang_cas::EvictedTree;
+use gang_os::cgroup::{Removal, kill_and_remove};
 use gang_os::fs::{PRIVATE_DIR, ensure_private_dir, remove_dir_optional};
 use gang_types::AttemptId;
 use parking_lot::{Condvar, Mutex};
@@ -31,6 +33,9 @@ use crate::worker_sampling::{GraveyardPending, SamplingRegistry};
 /// Subdirectory under `<work>` holding retired attempt and evicted tree directories awaiting
 /// asynchronous removal.
 pub const GRAVEYARD_DIR: &str = ".graveyard";
+const CGROUP_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const CGROUP_RETRIES: u8 = 40;
+const STUCK_CGROUP_LIMIT: usize = 4;
 
 /// Errors returned by [`Graveyard::open`], [`Graveyard::retire_attempt`], or startup/work sweeps.
 #[derive(Debug, thiserror::Error)]
@@ -85,18 +90,47 @@ enum GraveyardJob {
         evicted: EvictedTree,
         reclaimable: u64,
     },
+    Scope(ScopeCleanup),
+}
+
+struct ScopeCleanup {
+    path: PathBuf,
+    retries_left: u8,
 }
 
 #[derive(Default)]
 struct QueueState {
     jobs: VecDeque<GraveyardJob>,
+    scope_retries: VecDeque<(Instant, ScopeCleanup)>,
+    stuck_scopes: Vec<PathBuf>,
+    cordoning: bool,
     closed: bool,
 }
 
+impl QueueState {
+    fn next_job(&mut self, now: Instant) -> Option<GraveyardJob> {
+        if self
+            .scope_retries
+            .front()
+            .is_some_and(|(ready, _)| *ready <= now)
+        {
+            return self
+                .scope_retries
+                .pop_front()
+                .map(|(_, job)| GraveyardJob::Scope(job));
+        }
+        self.jobs.pop_front()
+    }
+}
+
+#[derive(Default)]
 struct PoolShared {
     pending: Arc<GraveyardPending>,
     sampling: Option<SamplingRegistry>,
     failures: AtomicU64,
+    cgroup_deferred: AtomicU64,
+    cgroup_exhausted: AtomicU64,
+    cgroup_cordon: Notify,
     in_flight: AtomicUsize,
     drained: Notify,
     queue: Mutex<QueueState>,
@@ -187,11 +221,7 @@ impl Graveyard {
         let shared = Arc::new(PoolShared {
             pending,
             sampling,
-            failures: AtomicU64::new(0),
-            in_flight: AtomicUsize::new(0),
-            drained: Notify::new(),
-            queue: Mutex::new(QueueState::default()),
-            wake: Condvar::new(),
+            ..PoolShared::default()
         });
 
         let mut threads = Vec::with_capacity(workers.get());
@@ -303,6 +333,31 @@ impl Graveyard {
             evicted,
             reclaimable,
         });
+    }
+
+    pub(crate) fn retire_cgroup(&self, pool: &Path, scope: PathBuf) {
+        if scope.parent() != Some(pool) || !scope.try_exists().unwrap_or(true) {
+            return;
+        }
+        let shared = &self.inner.shared;
+        let deferred = shared.cgroup_deferred.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(
+            cgroup = %scope.display(),
+            cgroup_cleanup_deferred_total = deferred,
+            "action scope handed to graveyard"
+        );
+        self.enqueue(GraveyardJob::Scope(ScopeCleanup {
+            path: scope,
+            retries_left: CGROUP_RETRIES,
+        }));
+    }
+
+    pub(crate) fn cgroup_cordon_required(&self) -> bool {
+        self.inner.shared.queue.lock().cordoning
+    }
+
+    pub(crate) async fn cgroup_cordon_requested(&self) {
+        self.inner.shared.cgroup_cordon.notified().await;
     }
 
     /// Waits until every currently queued or active graveyard unlink finishes (or fails and records
@@ -445,23 +500,28 @@ fn run_unlink_worker(shared: &PoolShared) {
         let job = {
             let mut queue = shared.queue.lock();
             loop {
-                if let Some(job) = queue.jobs.pop_front() {
+                let now = Instant::now();
+                if let Some(job) = queue.next_job(now) {
                     break job;
                 }
                 if queue.closed {
                     return;
                 }
-                shared.wake.wait(&mut queue);
+                if let Some((ready, _)) = queue.scope_retries.front() {
+                    let delay = ready.saturating_duration_since(now);
+                    shared.wake.wait_for(&mut queue, delay);
+                } else {
+                    shared.wake.wait(&mut queue);
+                }
             }
         };
-        process_job(shared, job);
-        if shared.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if process_job(shared, job) && shared.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
             shared.drained.notify_waiters();
         }
     }
 }
 
-fn process_job(shared: &PoolShared, job: GraveyardJob) {
+fn process_job(shared: &PoolShared, job: GraveyardJob) -> bool {
     match job {
         GraveyardJob::Attempt {
             path,
@@ -496,7 +556,55 @@ fn process_job(shared: &PoolShared, job: GraveyardJob) {
             }
             shared.pending.complete(reclaimable);
         }
+        GraveyardJob::Scope(job) => {
+            let outcome = kill_and_remove(&job.path);
+            return finish_cgroup_attempt(shared, job, outcome, Instant::now);
+        }
     }
+    true
+}
+
+fn finish_cgroup_attempt(
+    shared: &PoolShared,
+    mut job: ScopeCleanup,
+    outcome: Result<Removal, gang_os::PathIo>,
+    now: impl FnOnce() -> Instant,
+) -> bool {
+    if matches!(outcome, Ok(Removal::Removed)) {
+        return true;
+    }
+    let mut queue = shared.queue.lock();
+    if job.retries_left > 0 {
+        job.retries_left -= 1;
+        queue
+            .scope_retries
+            .push_back((now() + CGROUP_RETRY_INTERVAL, job));
+        shared.wake.notify_one();
+        return false;
+    }
+    let exhausted = shared.cgroup_exhausted.fetch_add(1, Ordering::Relaxed) + 1;
+    if !queue.cordoning {
+        queue
+            .stuck_scopes
+            .retain(|scope| scope.try_exists().unwrap_or(true));
+        if job.path.try_exists().unwrap_or(true) && !queue.stuck_scopes.contains(&job.path) {
+            queue.stuck_scopes.push(job.path.clone());
+        }
+        if queue.stuck_scopes.len() >= STUCK_CGROUP_LIMIT {
+            queue.cordoning = true;
+            shared.cgroup_cordon.notify_one();
+        }
+    }
+    let stuck_cgroups = queue.stuck_scopes.len();
+    drop(queue);
+    tracing::warn!(
+        cgroup = %job.path.display(),
+        error = ?outcome.err(),
+        cgroup_cleanup_exhausted_total = exhausted,
+        stuck_cgroups,
+        "action scope reclamation exhausted its retry budget"
+    );
+    true
 }
 
 #[cfg(test)]
@@ -526,6 +634,86 @@ mod tests {
 
     fn nz(value: usize) -> NonZeroUsize {
         NonZeroUsize::new(value).expect("non-zero")
+    }
+
+    #[test]
+    fn populated_scope_retries_without_blocking_attempt_unlinks() -> TestResult {
+        let tmp = TempDir::new()?;
+        let shared = PoolShared::default();
+        let now = Instant::now();
+        let scope = tmp.path().join("123-456-0");
+        fs::create_dir(&scope)?;
+        let attempt = tmp.path().join("attempt");
+        fs::create_dir(&attempt)?;
+        shared.queue.lock().jobs.push_back(GraveyardJob::Attempt {
+            path: attempt.clone(),
+            reclaimable: 0,
+            attempt: None,
+        });
+
+        let cleanup = ScopeCleanup {
+            path: scope.clone(),
+            retries_left: CGROUP_RETRIES,
+        };
+        assert!(!finish_cgroup_attempt(
+            &shared,
+            cleanup,
+            Ok(Removal::Busy),
+            || now
+        ));
+        let unlink = shared
+            .queue
+            .lock()
+            .next_job(now)
+            .expect("unlink while cgroup waits");
+        assert!(process_job(&shared, unlink));
+        assert!(!attempt.exists());
+        assert!(scope.exists());
+        assert!(shared.queue.lock().next_job(now).is_none());
+
+        let retry = shared
+            .queue
+            .lock()
+            .next_job(now + CGROUP_RETRY_INTERVAL)
+            .expect("due retry");
+        assert!(process_job(&shared, retry));
+        assert!(!scope.exists());
+        assert!(!shared.queue.lock().cordoning);
+        assert_eq!(shared.cgroup_exhausted.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn only_distinct_still_present_exhausted_scopes_cordon_worker() -> TestResult {
+        let tmp = TempDir::new()?;
+        let shared = PoolShared::default();
+        let now = Instant::now();
+        let exhaust = |path: &Path| {
+            let job = ScopeCleanup {
+                path: path.to_owned(),
+                retries_left: 0,
+            };
+            assert!(finish_cgroup_attempt(
+                &shared,
+                job,
+                Ok(Removal::Busy),
+                || now
+            ));
+        };
+        let reaped = tmp.path().join("1-1-0");
+        fs::create_dir(&reaped)?;
+        exhaust(&reaped);
+        fs::remove_dir(&reaped)?;
+        for index in 0..STUCK_CGROUP_LIMIT {
+            let scope = tmp.path().join(format!("2-1-{index}"));
+            fs::create_dir(&scope)?;
+            assert!(!shared.queue.lock().cordoning);
+            exhaust(&scope);
+            exhaust(&scope);
+        }
+        assert!(shared.queue.lock().cordoning);
+        assert_eq!(shared.queue.lock().stuck_scopes.len(), STUCK_CGROUP_LIMIT);
+        Ok(())
     }
 
     #[tokio::test]

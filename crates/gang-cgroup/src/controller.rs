@@ -8,7 +8,8 @@
 //! the caller never enters the scope, so a kernel OOM kill of the scope never ends the caller. The
 //! sandbox then starts its first process through the launcher, the `gang-join` trampoline, which
 //! moves itself into the scope before it executes anything. [`Controller::leave`] reads the usage,
-//! kills the scope, waits until it is empty and removes it.
+//! kills the scope and removes it if it is already empty. Remaining kernel teardown is reaped
+//! after the executor reports its result.
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -22,8 +23,8 @@ use crate::config::{CgroupConfig, Delegation};
 use crate::errors::CgroupError;
 use crate::fs::{
     CONTROLLERS, CPU_MAX, CPU_STAT, CPU_WEIGHT, Cgroupfs, EVENTS, KILL, MEMBERSHIP_FILE,
-    MEMINFO_FILE, MEMORY_EVENTS, MEMORY_MAX, MEMORY_OOM_GROUP, MEMORY_PEAK, MEMORY_SWAP_MAX,
-    PIDS_MAX, PROCS, SUBTREE_CONTROL,
+    MEMINFO_FILE, MEMORY_EVENTS, MEMORY_HIGH, MEMORY_MAX, MEMORY_OOM_GROUP, MEMORY_PEAK,
+    MEMORY_SWAP_MAX, PIDS_MAX, PROCS, SUBTREE_CONTROL,
 };
 use crate::limits::KernelLimits;
 use crate::parse;
@@ -258,12 +259,11 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
         })
     }
 
-    /// Reads the action's usage, kills every process left in the scope, waits until the scope is
-    /// empty and removes it.
-    pub(crate) async fn leave(&self, scope: CgroupScope) -> Result<ActionUsage, CgroupError> {
+    /// Reads the action's usage, kills the scope, and removes it without waiting for the kernel.
+    pub(crate) fn leave(&self, scope: CgroupScope) -> Result<ActionUsage, CgroupError> {
         let cgroup = scope.cgroup;
         let usage = self.usage(&cgroup);
-        let disposed = self.dispose(&cgroup).await;
+        let disposed = self.discard(&cgroup);
         if let Some(actions) = cgroup.parent() {
             self.sweep(actions);
         }
@@ -354,21 +354,43 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
     /// sweep.
     fn discard(&self, cgroup: &Path) -> Result<bool, CgroupError> {
         self.kill(cgroup)?;
-        if self.is_empty(cgroup)? {
-            self.remove_tree(cgroup)?;
-            Ok(true)
-        } else {
-            Ok(false)
+        if !self.is_empty(cgroup)? {
+            return Ok(false);
+        }
+        match self.remove_tree(cgroup) {
+            Ok(()) => Ok(true),
+            Err(CgroupError::Io { source, .. }) if source.kind() == ErrorKind::ResourceBusy => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
     }
 
     /// Kills every process in `cgroup`. A cgroup that is already gone has none left.
     fn kill(&self, cgroup: &Path) -> Result<(), CgroupError> {
         match self.fs.write(cgroup, KILL, "1") {
+            Ok(()) => {
+                self.unthrottle_exit(cgroup);
+                Ok(())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound && !self.is_empty(cgroup)? => {
+                Err(CgroupError::MissingKernelFeature { file: KILL })
+            }
             Err(error) if error.kind() != ErrorKind::NotFound => {
                 Err(CgroupError::io(&cgroup.join(KILL))(error))
             }
             _ => Ok(()),
+        }
+    }
+
+    fn unthrottle_exit(&self, cgroup: &Path) {
+        let weight = CpuWeight::MAX.get().to_string();
+        for (file, value) in [(CPU_WEIGHT, weight.as_str()), (MEMORY_HIGH, "max")] {
+            if let Err(error) = self.fs.write(cgroup, file, value)
+                && error.kind() != ErrorKind::NotFound
+            {
+                tracing::warn!(cgroup = %cgroup.display(), file, %error, "cannot unthrottle killed scope");
+            }
         }
     }
 

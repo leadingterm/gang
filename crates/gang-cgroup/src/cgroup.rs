@@ -47,7 +47,7 @@ impl ActionLimitsPort for Cgroup {
     }
 
     async fn leave(&self, scope: CgroupScope) -> Result<ActionUsage, PortError> {
-        Ok(self.controller.leave(scope).await?)
+        Ok(self.controller.leave(scope)?)
     }
 
     async fn reap_abandoned(&self, creator: u32) -> Result<(), PortError> {

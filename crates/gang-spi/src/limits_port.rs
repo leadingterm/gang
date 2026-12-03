@@ -67,14 +67,14 @@ pub trait ActionLimitsPort: Send + Sync {
     /// [`PortError`] when the scope cannot be created or limited.
     async fn enter(&self, limits: &ActionLimits) -> Result<Self::Scope, PortError>;
 
-    /// Reads what the action used, ends every process left in the scope, waits until the scope is
-    /// empty, and removes it. Consumes `scope`, the value [`ActionLimitsPort::enter`] returned for
-    /// this action.
+    /// Reads what the action used, terminates remaining processes, and begins reclaiming its
+    /// scope. Once termination is submitted, final reclamation may be deferred to the reaper.
+    /// Consumes the scope returned by [`ActionLimitsPort::enter`].
     ///
     /// # Errors
     ///
-    /// [`PortError`] when the usage cannot be read or processes remain in the scope after the
-    /// wait.
+    /// [`PortError`] when usage cannot be read, termination cannot be submitted, or the scope
+    /// cannot be reclaimed for a reason other than pending kernel teardown.
     async fn leave(&self, scope: Self::Scope) -> Result<ActionUsage, PortError>;
 
     /// Ends processes in scopes created by `creator` whose recorded creator has gone, waits until
