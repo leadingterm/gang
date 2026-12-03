@@ -150,8 +150,6 @@ jobs:
           cache-job: linux-x86_64
           compilation-mode: opt
           restore-only: 'true'
-      - name: Check remote action shell environment
-        run: tools/check-action-shell.sh
       - name: Build gang and e2e harness
         timeout-minutes: 50
         # Cache hits materialize only top-level outputs; upload-gang needs //:gang outside the bundle.
@@ -285,8 +283,6 @@ jobs:
           cache-job: linux-arm64
           compilation-mode: opt
           restore-only: 'true'
-      - name: Check remote action shell environment
-        run: tools/check-action-shell.sh
       - name: Build gang and e2e harness
         timeout-minutes: 50
         run: bazel build --build_event_json_file="$RUNNER_TEMP/bazel-build.bep.json" --profile="$RUNNER_TEMP/bazel-build.profile.gz" //:gang //crates/gang-e2e:bundle
@@ -324,7 +320,7 @@ jobs:
   linux-arm64-checks:
     if: github.event_name == 'merge_group'
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-arm64/ram=16/image=ubuntu24-full-arm64', github.run_id) || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 65
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -337,6 +333,9 @@ jobs:
           restore-only: 'true'
       - name: Check BUILD files are in sync
         run: bazel run //:gazelle.check
+      - name: Check remote action environment and digests
+        timeout-minutes: 25
+        run: tools/check-action-shell.sh
       # Native ELF, shell/signal and PostgreSQL boundaries complement the full x86 suite (docs/SPECIFICATION.md §7).
       - name: Test
         # Allow 1.5x the observed cold ARM bundle build for compilation.
@@ -349,6 +348,7 @@ jobs:
           //crates/gang-postgres:gang_postgres_integration_tests_tests/contract_test
           //crates/gang-postgres:gang_postgres_integration_tests_tests/plugin_test
           //crates/gang-testkit:gang_testkit_integration_tests_tests/postgres_test
+          //bazel/opentofu:regression_test
       - name: Export the Bazel working set
         if: always() && job.status == 'success'
         uses: ./.github/actions/save-bazel-cache

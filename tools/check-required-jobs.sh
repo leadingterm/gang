@@ -95,9 +95,11 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | reduce [{id:"linux-arm64-bundle", shard:"arm64-bundle"}, {id:"linux-arm64-checks", shard:"arm64-checks"}, {id:"cross-build", shard:"arm64-cross"}][] as $arm (.;
       $jobs[$arm.id] | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."cache-job" == "linux-arm64" and .with."restore-only" == "true")] | length == 1; "ARM jobs must restore the shared ARM cache")
       | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache" and .with.mode == "export" and .with.shard == $arm.shard and .with.prune == "true")] | length == 1; "ARM jobs must export their working set"))
+  | require([$jobs["linux-arm64-checks"].steps[]? | select(.run == "tools/check-action-shell.sh" and (."timeout-minutes" | type) == "number")] | length == 1; "the fastbuild action audit must have a bounded check step")
   | reduce ["linux-x86_64-bundle", "linux-arm64-bundle"][] as $id (.;
       $jobs[$id] | (if $id == "linux-x86_64-bundle" then "x86_64" else "aarch64" end) as $arch
       | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."compilation-mode" == "opt")] | length == 1; "bundle must use the optimized release mode")
+      | require([.steps[]? | select(.run == "tools/check-action-shell.sh")] | length == 0; "release bundles must not run the fastbuild action audit")
       | require([.steps[]? | select(.run? | strings | contains("bazel build") and contains("//:gang") and contains("//crates/gang-e2e:bundle"))] | length == 1; "bundle must build gang and harness")
       | require([.steps[]? | select(.uses == "./.github/actions/upload-gang")] | length == 1; "bundle must upload gang")
       | require([.steps[]? | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == ("e2e-harness-" + $arch) and .with."if-no-files-found" == "error")] | length == 1; "bundle must export its harness"))

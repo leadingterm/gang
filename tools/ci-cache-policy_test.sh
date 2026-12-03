@@ -221,7 +221,8 @@ for event_mode in 'pull_request fastbuild ci' 'merge_group fastbuild ci' 'merge_
     ! awk -F= -v mode="-$compilation_mode-" 'index($2, mode)==0 { exit 1 } END { if (NR!=4) exit 1 }' "$scratch/name.output" ||
     ! HOME="$scratch/bazel-home" BAZEL_CONFIG="$mode" BAZEL_DISK_CACHE="$scratch/disk" BAZEL_REPOSITORY_CACHE="$scratch/repository" \
     bash --noprofile --norc -eu -c 'mkdir() { [[ $# == 2 && $1 == -p && $2 == /tmp/zig-cache ]]; }; source "$1"' bash "$configure_body" ||
-    ! grep -qx "build --config=$mode" "$scratch/bazel-home/.bazelrc"; then
+    ! grep -qx "build --config=$mode" "$scratch/bazel-home/.bazelrc" ||
+    ! grep -qx 'build --local_resources=cpu=2' "$scratch/bazel-home/.bazelrc"; then
     printf 'FAIL: Bazel config and cache keys for %s, %s\n' "$event" "$compilation_mode" >&2
     failures=$((failures + 1))
   fi

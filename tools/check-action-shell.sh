@@ -31,20 +31,36 @@ query_args=(--remote_executor= --remote_cache=)
 if [[ -n ${BAZEL_REPOSITORY_CACHE:-} ]]; then
   query_args+=(--repository_cache="$BAZEL_REPOSITORY_CACHE")
 fi
+client_path_actions() {
+  jq -ec --arg workspace "$workspace" --arg scratch "$scratch" --arg home "$HOME" '
+    if (.actions | length) == 0 then error("empty action graph") else
+      [.actions[] | select(any(
+        (.arguments[]?, .environmentVariables[]?.value, .paramFiles[]?.arguments[]?,
+         .fileContents?, .templateContent?, .substitutions[]?.value) | strings;
+        contains($workspace) or contains($scratch) or contains($home) or contains("/nix/store/"))) |
+       .mnemonic] | unique
+    end
+  ' "$1"
+}
 for config in gang gang_x86_64; do
   cpu=aarch64
   if [[ $config == gang_x86_64 ]]; then cpu=k8; fi
   "$BAZEL" "${startup[@]}" --output_base="$scratch/bazel-output" \
     aquery 'mnemonic(".*", deps(//...))' --config="$config" "${query_args[@]}" \
     --repo_contents_cache="$scratch/bazel-output/repos" \
-    --output=jsonproto --include_artifacts=false --include_param_files >"$scratch/graph.json"
-  if ! jq -e --arg workspace "$workspace" --arg scratch "$scratch" --arg home "$HOME" '
-    (.actions | length > 0) and
-    all(.actions[];
-      ([.arguments[]?, .environmentVariables[]?.value, .paramFiles[]?.arguments[]?] |
-       all(contains($workspace) or contains($scratch) or contains($home) or contains("/nix/store/") | not)))
+    --output=jsonproto --include_artifacts=false --include_param_files \
+    --include_file_write_contents >"$scratch/graph.json"
+  offenders=$(client_path_actions "$scratch/graph.json")
+  if [[ $offenders != '[]' ]]; then
+    echo "$config actions contain client filesystem paths: $offenders" >&2
+    exit 1
+  fi
+  if ! jq -e '
+    [.targets[] | select(.label | endswith("//:copy_validator")) | .id] as $targets |
+    any(.actions[]; .mnemonic == "CopyFile" and (.targetId as $id | $targets | index($id)) != null and
+      all(.executionInfo[]?; .key != "local" and .key != "no-remote" and .key != "no-remote-exec"))
   ' "$scratch/graph.json" >/dev/null; then
-    echo "$config actions contain client filesystem paths, or the action graph is empty" >&2
+    echo "$config TypeScript validator copy must support remote execution" >&2
     exit 1
   fi
   if ! jq -e --arg output "$cpu-fastbuild" '
@@ -79,6 +95,28 @@ case $(uname -m) in
 esac
 mkdir "$scratch/other-workspace"
 git archive HEAD | tar -xf - -C "$scratch/other-workspace"
+(
+  cd "$scratch/other-workspace"
+  mkdir client_path_probe
+  cat >client_path_probe/probe.bzl <<'STARLARK'
+def _script_impl(ctx):
+    output = ctx.actions.declare_file("probe.sh")
+    ctx.actions.write(output, ctx.attr.content, is_executable = True)
+    return [DefaultInfo(files = depset([output]))]
+
+script = rule(implementation = _script_impl, attrs = {"content": attr.string()})
+STARLARK
+  printf 'load(":probe.bzl", "script")\nscript(name = "probe", content = %s)\n' \
+    "$(jq -cn --arg home "$HOME" '"#!/bin/sh\nexec " + $home + "/tool\n"')" >client_path_probe/BUILD.bazel
+  "$BAZEL" "${startup[@]}" --output_base="$scratch/other-output" \
+    aquery //client_path_probe:probe --config="$config" "${query_args[@]}" \
+    --repo_contents_cache="$scratch/other-output/repos" \
+    --output=jsonproto --include_file_write_contents >"$scratch/probe.json"
+)
+if [[ $(client_path_actions "$scratch/probe.json") != '["FileWrite"]' ]]; then
+  echo 'client-path audit missed the home directory written into a generated script' >&2
+  exit 1
+fi
 compare_digests() (
   local_workspace=$1
   base=$2
