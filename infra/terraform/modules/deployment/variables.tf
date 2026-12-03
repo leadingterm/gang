@@ -30,6 +30,26 @@ variable "name" {
   }
 }
 
+variable "controller_logs" {
+  description = "CloudWatch Logs destination for the controller. An omitted group_name uses /ecs/<deployment>-controller on ECS and /gang/<deployment>-controller for standalone EC2."
+  type = object({
+    group_name     = optional(string)
+    retention_days = optional(number, 30)
+  })
+  default  = {}
+  nullable = false
+}
+
+variable "worker_logs" {
+  description = "CloudWatch Logs destination for worker journals. An omitted group_name uses /gang/<deployment>-worker."
+  type = object({
+    group_name     = optional(string)
+    retention_days = optional(number, 30)
+  })
+  default  = {}
+  nullable = false
+}
+
 variable "aws_events_enabled" {
   type        = bool
   description = "Enable AWS event observation. Set only after all controller and worker images support events_queue_url."

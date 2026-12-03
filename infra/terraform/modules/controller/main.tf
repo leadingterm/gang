@@ -5,6 +5,7 @@ locals {
   instance_shape = var.shape == "instance"
   service_shape  = var.shape == "service"
   state_device   = "/dev/sdg"
+  log_group_name = coalesce(var.logs.group_name, local.service_shape ? "/ecs/${var.name}" : "/gang/${var.name}")
 }
 
 moved {
@@ -43,6 +44,14 @@ data "aws_ec2_instance_type" "this" {
   instance_type = var.instance_type
 }
 
+# Preserve the existing indexed address for ECS deployments.
+resource "aws_cloudwatch_log_group" "controller" {
+  count             = 1
+  name              = local.log_group_name
+  retention_in_days = var.logs.retention_days
+  tags              = var.tags
+}
+
 resource "aws_instance" "this" {
   depends_on             = [module.instance_role]
   count                  = local.instance_shape ? 1 : 0
@@ -53,8 +62,11 @@ resource "aws_instance" "this" {
   vpc_security_group_ids = [var.security_group_id]
   iam_instance_profile   = module.instance_role.instance_profile_name
   monitoring             = true
-  # Line 1 names the role, config parameter and state device; then one "<file>=<parameter>" line per secret.
-  user_data                   = join("\n", concat(["controller ${var.config_parameter_reference} state=${local.state_device}"], [for file, parameter in var.secret_parameters : "${file}=${parameter}"]))
+  user_data = join("\n", concat(
+    ["controller ${var.config_parameter_reference} state=${local.state_device}"],
+    [for file, parameter in var.secret_parameters : "${file}=${parameter}"],
+    ["# gang-log-group=${aws_cloudwatch_log_group.controller[0].name}"],
+  ))
   user_data_replace_on_change = true
 
   # IMDSv2 only; a hop limit of 1 keeps the metadata service unreachable from containers.

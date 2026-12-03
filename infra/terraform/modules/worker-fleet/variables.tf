@@ -5,6 +5,28 @@ variable "name_prefix" {
   nullable    = false
 }
 
+variable "logs" {
+  description = "CloudWatch Logs group for worker journals. The group defaults to /gang/<name_prefix> and retains logs for 30 days."
+  type = object({
+    group_name     = optional(string)
+    retention_days = optional(number, 30)
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition = var.logs.group_name == null ? true : (
+      can(regex("^[A-Za-z0-9_./-]{1,512}$", var.logs.group_name)) && !startswith(var.logs.group_name, "aws/")
+    )
+    error_message = "logs.group_name must be a valid CloudWatch Logs group name and must not start with aws/."
+  }
+
+  validation {
+    condition     = var.logs.retention_days > 0 && floor(var.logs.retention_days) == var.logs.retention_days
+    error_message = "logs.retention_days must be a positive whole number of days supported by CloudWatch Logs."
+  }
+}
+
 variable "iam_name_prefix" {
   description = "Prefix of the name of every IAM role and instance profile, including any separator (for example `example-`). Empty keeps the module's own names. Use it where IAM names must sit under a prefix."
   type        = string

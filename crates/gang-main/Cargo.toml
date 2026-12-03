@@ -39,6 +39,8 @@ gang-wire = { workspace = true }
 gang-worker = { workspace = true }
 getrandom = { workspace = true }
 mimalloc = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
 parking_lot = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }

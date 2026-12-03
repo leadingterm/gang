@@ -10,6 +10,7 @@
     (modulesPath + "/virtualisation/amazon-image.nix")
     ./dns.nix
     ./gang-config.nix
+    ./journal-logs.nix
     ./controller.nix
     ./worker.nix
   ];

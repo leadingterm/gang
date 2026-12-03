@@ -191,9 +191,9 @@ run "one_spot_asg_per_fleet" {
   assert {
     condition = alltrue([
       for fleet in var.fleets :
-      base64decode(aws_launch_template.this[fleet.name].user_data) == "worker ${var.config_parameter_reference}"
+      base64decode(aws_launch_template.this[fleet.name].user_data) == "worker ${var.config_parameter_reference}\n# gang-log-group=/gang/gang-worker"
     ])
-    error_message = "Worker user data must carry the pinned configuration reference for the launch generation."
+    error_message = "Worker user data must carry the pinned configuration reference and default log group."
   }
 
   assert {
@@ -263,8 +263,9 @@ run "worker_role_reads_cache_and_requests_bounded_identity_tokens_only" {
       "CacheBucket",
       "WorkloadIdentityToken",
       "ReadCaPublicKey",
+      "WriteWorkerLogs",
     ])
-    error_message = "The worker policy must hold exactly the cache, token and CA public key statements; the instance-role module adds SsmCore, ReadConfig and DenyOtherParameters."
+    error_message = "The worker policy must hold exactly the cache, token, CA public key and log statements; the instance-role module adds SsmCore, ReadConfig and DenyOtherParameters."
   }
 }
 
@@ -1407,7 +1408,42 @@ run "accepts_positive_config_version" {
   command = plan
   variables { config_parameter_reference = "/gang/config:2" }
   assert {
-    condition     = alltrue([for fleet in var.fleets : base64decode(aws_launch_template.this[fleet.name].user_data) == "worker /gang/config:2"])
+    condition     = alltrue([for fleet in var.fleets : split("\n", base64decode(aws_launch_template.this[fleet.name].user_data))[0] == "worker /gang/config:2"])
     error_message = "Every worker launch template must preserve the positive version selector."
+  }
+}
+
+run "worker_logs_are_scoped_to_the_managed_group" {
+  command = apply
+
+  variables {
+    logs = { group_name = "/example/workers", retention_days = 14 }
+  }
+
+  override_resource {
+    target = aws_cloudwatch_log_group.worker
+    values = { arn = "arn:aws:logs:eu-north-1:000000000000:log-group:/example/workers" }
+  }
+
+  assert {
+    condition     = output.log_group_name == "/example/workers" && aws_cloudwatch_log_group.worker.retention_in_days == 14
+    error_message = "The configured log group and retention must be owned by the worker fleet."
+  }
+
+  assert {
+    condition = alltrue([
+      for template in aws_launch_template.this : split("\n", base64decode(template.user_data))[1] == "# gang-log-group=/example/workers"
+    ])
+    error_message = "Every launch template must forward to the configured group."
+  }
+
+  assert {
+    condition = length([
+      for statement in data.aws_iam_policy_document.worker.statement : statement
+      if statement.effect == "Allow"
+      && toset(statement.actions) == toset(["logs:CreateLogStream", "logs:PutLogEvents"])
+      && toset(statement.resources) == toset(["arn:aws:logs:eu-north-1:000000000000:log-group:/example/workers:log-stream:*"])
+    ]) == 1
+    error_message = "The worker role may create streams and put events only in the configured group's own streams."
   }
 }

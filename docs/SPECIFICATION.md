@@ -1101,11 +1101,8 @@ When `health_listen` is configured, every controller binds the plaintext health 
   `google.rpc.RetryInfo.retry_delay` equal to `wait_timeout`. A cancelled waiter immediately
   frees its queue position without consuming a serving permit.
 
-  Every ten seconds and at graceful exit, Gang exports `public cache admission metrics`
-  through its structured log sink. Each record identifies the class, its permit limit,
-  current and peak permits in use, queued waiters, rejection totals, and a histogram of
-  permit hold times (excluding admission wait). Totals count from pool creation. Histogram
-  buckets are disjoint, with inclusive upper bounds in milliseconds and a final overflow bucket.
+  Gang exports the pool's gauges, rejections and permit hold times through the shared
+  [metrics pipeline](#641-metrics). Hold times exclude admission wait.
 - **`Server::prepare`** (`crates/gang-server/src/server.rs`) prepares the server without listening:
   - checks the transport against the endpoint (§1.2): under `tls`, that `endpoint` is an https URL and that no `mtls` plugin is configured without it; under `plaintext`, that `endpoint` is an http or https URL;
   - establishes the certificate authority over the signer (`CertificateAuthority::establish`);
@@ -1144,6 +1141,50 @@ When `health_listen` is configured, every controller binds the plaintext health 
 - **Preemption.** The preemption notice is polled every `[worker] lifecycle_poll_interval`, the same interval that paces the parked check. The worker ends `[worker] preemption_margin` before the deadline, without draining; the scheduler requeues its in-flight actions.
 - **Single-use.** A single-use worker ends when its action does.
 - **Shutdown.** A shutdown request ends the worker at once.
+
+### 6.4.1 Metrics
+
+`gang server` (including cache proxies) and `gang worker` install the OpenTelemetry
+meter provider before creating instruments. `[metrics] interval` is a whole-second duration
+from `1s` to `1h`, default `10s`. The periodic reader collects on a separate thread and
+collects once more after a graceful service exit. A forced process kill does not flush.
+Each series is written as a raw CloudWatch Embedded Metric Format (EMF) JSON line to stderr,
+independently of `GANG_LOG`. Counters and histograms export deltas since the preceding
+collection (or since process start for the first sample). Gauges report the last value
+observed in the interval; cache admission gauges sample both pools on every collection.
+An absent counter or histogram sample is not a zero gauge sample.
+
+| Metric | Type | Unit | Labels | Meaning |
+| --- | --- | --- | --- | --- |
+| `gang.process.starts` | Counter | Count | `role` | Process starts after config validation, before initialization; `server` or `worker`. Not a readiness signal. |
+| `gang.scheduler.headroom.holds` | Counter | Count | `tier`, `result` | Headroom hold transitions, by priority tier and transition outcome. |
+| `gang.scheduler.headroom.held_workers` | Gauge | Count | `fleet`, `tier` | Workers pinned to a queue head; zero or one per fleet and tier. |
+| `gang.scheduler.headroom.age` | Gauge | Seconds | `fleet`, `tier` | Age of a fleet and tier's active hold, or zero when none is held. |
+| `gang.cache.admission.permit_limit` | Gauge | Count | `class` | Serving slots in the `unary` or `streaming` cache pool. |
+| `gang.cache.admission.waiters` | Gauge | Count | `class` | Queued requests waiting for a serving slot. |
+| `gang.cache.admission.permits_in_use` | Gauge | Count | `class` | Requests holding a serving slot. |
+| `gang.cache.admission.peak_permits_in_use` | Gauge | Count | `class` | Highest concurrent use since the pool was created. |
+| `gang.cache.admission.rejected` | Counter | Count | `class` | Refusals because the queue was full or the wait expired. |
+| `gang.cache.admission.hold` | Histogram | Milliseconds | `class` | Time from admission until the response releases its slot, including on cancellation. |
+
+The exporter preserves only bounded dimensions (configured fleet names and fixed
+enumerations); it does not export series with per-worker or per-operation IDs. A histogram
+publishes four metrics under the same dimensions: `.count`, `.sum`, `.min`, and `.max`,
+because EMF cannot encode an aggregate histogram as a single metric. Its log record also
+includes `histogram.upper_bounds` and `histogram.counts` (disjoint inclusive millisecond
+buckets at 1, 5, 10, 25, 50, 100, 250, 500, 1000 and 5000, then an overflow bucket for cache
+admission). It does not synthesize individual observations or CloudWatch percentiles.
+
+In **CloudWatch → Metrics → Gang**, choose the metric's exact dimension set. Use **Sum**
+for counters, **Maximum** for peak and headroom gauges, and **Sum** for histogram `.sum`
+and `.count`; divide those sums for a mean. Use **Minimum** on `.min` and **Maximum** on
+`.max`. Select the deployment's [log groups](#84-nixos-images) in Logs Insights to isolate
+its records when other deployments share the same region and metric dimensions. For example:
+
+```text
+filter ispresent(`gang.cache.admission.rejected`)
+| stats sum(`gang.cache.admission.rejected`) as rejected by class, bin(1m)
+```
 
 ### 6.5 The end-to-end harness (`gang-e2e`)
 
@@ -1369,7 +1410,29 @@ The deployment module's `fleets[].scheduled_minimum` input renders weekly window
 
 ### 8.4 NixOS Images
 
-- `system.nix`: the one system, a generic EC2 image with no SSH, chrony on the Amazon time source and a `gang` user; it imports `gang-config.nix`, `controller.nix`, `worker.nix` and `dns.nix`. One image per architecture runs either role.
+**Log delivery.** The ECS controller uses `awslogs` (default `/ecs/<deployment>-controller`,
+for example `/ecs/build-controller`). The standalone SQLite controller and workers write
+to journald. `gang-server-logs.service` or `gang-worker-logs.service` runs nixpkgs-pinned
+Fluent Bit independently of the Gang service. Its native journal input follows only the
+role's unit, and its CloudWatch Logs output forwards `MESSAGE` verbatim, so ordinary
+logs and unwrapped EMF share the same stream. Default journal destinations are
+`/gang/<deployment>-controller` and `/gang/<deployment>-worker`. The deployment owns
+`controller_logs` and `worker_logs` (`group_name` and `retention_days`, default 30 days);
+its outputs are `controller_log_group_name` and `worker_log_group_name`. The EC2 launch
+configuration passes the destination in a user-data comment; older images ignore it, and
+new images without the comment do not ship logs. Each EC2 instance uses its own log
+stream; the instance ID is not a metric dimension. Only the role that ships logs can create
+streams and put events, scoped to its own group's streams. It cannot create groups or
+put metric data.
+
+Fluent Bit retries independently of Gang, with a persistent journal cursor and a
+64 MiB per-output filesystem limit. At the limit it drops the oldest queued chunks and
+counts their records in `fluentbit_output_dropped_records_total` (`127.0.0.1:2020/api/v1/metrics/prometheus`
+on the host). Delivery is best effort; instance termination can lose an unsent batch.
+Operators can read journals centrally after replacing instances with the new image and launch
+configuration. Unmanaged hosts emit the same EMF lines locally and provide their own shipping.
+
+- `system.nix`: the one system, a generic EC2 image with no SSH, chrony on the Amazon time source and a `gang` user; it imports `gang-config.nix`, `controller.nix`, `worker.nix`, `dns.nix` and `journal-logs.nix`. One image per architecture runs either role.
 - `dns.nix` enables the shared `systemd-resolved` DNS cache and native `systemd-networkd` DHCP backend for both roles. The local `127.0.0.53` stub serves static/musl binaries as well as other clients; native DHCP metadata supplies upstream DNS servers, and DHCPv4, DHCPv6 and IPv6 router advertisements propagate search domains. The default DHCP network preserves application of the DHCP-advertised MTU. Public fallback resolvers, client-side DNSSEC validation and DNS-over-TLS are explicitly disabled, preserving VPC split-horizon resolution over plaintext DNS. The `checks.x86_64-linux.dns-cache` VM test verifies the effective resolver policy and repeated host and stub search-domain queries after a controlled upstream stops.
 - `gang-config.nix` owns the roles (`gang.roles`) and their `gang-controller.target` and `gang-worker.target`, the only parents of their roles' units; nothing else starts the targets. It owns `gang.stateDevice` (default `/dev/sdg`) and `gang-state-disk.service`, which formats a blank disk as ext4 and mounts it at `/var/lib/gang` only when named in user data, before starting the role; without the token no mount unit for `/var/lib/gang` exists. `gang-config.service` is retried with `Restart=on-failure`, so slow IAM or SSM at boot does not leave a node unconfigured.
 - `controller.nix`: hardened `gang-server.service` under `gang-controller.target`; its state directory is on the state disk when user data names it, on the root disk otherwise. The shared image firewall opens 443, 9090 and 8080 in both roles; on a worker nothing listens there, and its security group has no ingress.

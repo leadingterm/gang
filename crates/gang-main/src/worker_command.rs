@@ -38,7 +38,11 @@ impl WorkerDeployment for GangWorker {
 pub(crate) fn run(args: WorkerArgs, out: &Output) -> Result<ExitCode> {
     logging::init(out.stderr_ansi())?;
     let loaded = LoadedConfig::load(&args.config)?;
-    runtime::block_on(serve(loaded, args.endpoint, args.worker_endpoint))
+    logging::with_metrics(
+        logging::MetricsRole::Worker,
+        loaded.config.metrics.interval,
+        || runtime::block_on(serve(loaded, args.endpoint, args.worker_endpoint)),
+    )
 }
 
 /// Builds the worker from `loaded` and runs it until shutdown, preemption, or a scheduler stop.

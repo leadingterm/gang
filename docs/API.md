@@ -17,6 +17,11 @@ Conventions that hold for every route:
 - **Wrong method, unknown path.** A route is the pair of method and path. A wrong method is `404 ROUTE_NOT_FOUND`, there is no `405`, and a route that is not mounted is `404 ROUTE_NOT_FOUND` too. For an anonymous caller an unknown path is `401 CREDENTIALS_MISSING`, so routes cannot be probed anonymously.
 - **Query parameters.** An empty `pageSize=`, `pageToken=` or `filter=` counts as unset. Query values are decoded as `application/x-www-form-urlencoded`: `%XX` escapes decode, `+` is a space, and bytes that are not UTF-8 are replaced. A `pageSize` that is not an integer, or a path ID with bad percent-encoding, is `400 MALFORMED_REQUEST` whose `BadRequest` names the field (`pageSize`, or the path parameter); an unsupported `filter` names `filter`. A request body that is not valid JSON names the field `body`; unknown fields are each named.
 
+## Operational metrics
+
+Metrics are not a `/v1` resource. See the [metrics table and CloudWatch queries](SPECIFICATION.md#641-metrics)
+for names, units, dimensions, and export behavior.
+
 ## server
 
 ### Name

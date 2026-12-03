@@ -211,6 +211,7 @@ module "controller" {
   eip_allocation_id             = local.group ? null : module.network.controller_eip_allocation_id
   config_parameter_reference    = "${aws_ssm_parameter.config_generation.name}:1"
   config_parameter_arns         = local.config_parameter_arns
+  logs                          = var.controller_logs
   cache_bucket_arn              = module.storage.cache_bucket_arn
   ca_key_arn                    = module.storage.ca_key_arn
   events_queue_arn              = var.aws_events_enabled ? aws_sqs_queue.events[0].arn : null
@@ -266,6 +267,7 @@ module "worker_fleet" {
   fleet_tag_key                           = var.fleet_tag_key
   config_parameter_reference              = "${aws_ssm_parameter.config_generation.name}:1"
   config_parameter_arns                   = local.config_parameter_arns
+  logs                                    = var.worker_logs
   tags                                    = var.tags
   iam_name_prefix                         = var.iam_name_prefix
   iam_permissions_boundary_arn            = var.iam_permissions_boundary_arn

@@ -1,3 +1,8 @@
+output "log_group_name" {
+  description = "CloudWatch Logs group receiving the controller logs."
+  value       = aws_cloudwatch_log_group.controller[0].name
+}
+
 output "instance_id" {
   description = "ID of the SQLite controller instance, or null for the service shape."
   value       = local.instance_shape ? aws_instance.this[0].id : null

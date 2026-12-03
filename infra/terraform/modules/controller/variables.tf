@@ -5,6 +5,28 @@ variable "name" {
   nullable    = false
 }
 
+variable "logs" {
+  description = "Controller log destination. The default group is /ecs/<name> on ECS and /gang/<name> for standalone EC2."
+  type = object({
+    group_name     = optional(string)
+    retention_days = optional(number, 30)
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition = var.logs.group_name == null ? true : (
+      can(regex("^[A-Za-z0-9_./-]{1,512}$", var.logs.group_name)) && !startswith(var.logs.group_name, "aws/")
+    )
+    error_message = "logs.group_name must be a valid CloudWatch Logs group name and must not start with aws/."
+  }
+
+  validation {
+    condition     = var.logs.retention_days > 0 && floor(var.logs.retention_days) == var.logs.retention_days
+    error_message = "logs.retention_days must be a positive whole number of days supported by CloudWatch Logs."
+  }
+}
+
 variable "shape" {
   description = "Controller resource shape: instance for SQLite or service for shared state."
   type        = string

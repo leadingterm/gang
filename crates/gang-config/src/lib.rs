@@ -119,6 +119,7 @@ mod fleets;
 mod gang_config;
 mod http2_config;
 mod identity_config;
+mod metrics_config;
 mod open_file_limit;
 mod plugin_set;
 mod proxy_protocol_config;
@@ -153,6 +154,7 @@ pub use fleets::{FleetConfig, FleetMember, Fleets, RawFleet};
 pub use gang_config::{Document, GangConfig};
 pub use http2_config::{Http2Config, ReceiveWindow};
 pub use identity_config::IdentityConfig;
+pub use metrics_config::{MetricsConfig, MetricsInterval};
 pub use open_file_limit::{OpenFileLimit, OpenFileLimitError};
 pub use plugin_set::{
     FleetOptionsError, FleetOptionsTable, PluginSet, SandboxSelection, validated_fleet_options,

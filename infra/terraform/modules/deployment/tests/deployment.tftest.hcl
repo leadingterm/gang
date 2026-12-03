@@ -405,6 +405,31 @@ run "direct_endpoint_without_load_balancer" {
   }
 }
 
+run "deployment_exposes_separate_controller_and_worker_log_groups" {
+  command = plan
+
+  variables {
+    controller_logs = { group_name = "/example/controller" }
+    worker_logs     = { group_name = "/example/workers" }
+  }
+
+  assert {
+    condition     = output.controller_log_group_name == "/example/controller" && output.worker_log_group_name == "/example/workers"
+    error_message = "The deployment must route controller and worker logs to their configured groups."
+  }
+}
+
+run "deployment_rejects_shared_controller_and_worker_log_group" {
+  command = plan
+
+  variables {
+    controller_logs = { group_name = "/example/both" }
+    worker_logs     = { group_name = "/example/both" }
+  }
+
+  expect_failures = [output.controller_log_group_name]
+}
+
 run "network_grant_requires_egress" {
   command = plan
   variables {

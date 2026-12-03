@@ -5,6 +5,16 @@ locals {
 }
 
 data "aws_iam_policy_document" "this" {
+  dynamic "statement" {
+    for_each = local.instance_shape ? [aws_cloudwatch_log_group.controller[0].arn] : []
+    content {
+      sid       = "WriteControllerLogs"
+      effect    = "Allow"
+      actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+      resources = ["${statement.value}:log-stream:*"]
+    }
+  }
+
   # Sign certificates and read the public key with the CA key only.
   statement {
     sid       = "CaSigningKey"

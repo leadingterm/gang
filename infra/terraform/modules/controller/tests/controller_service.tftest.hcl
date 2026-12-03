@@ -134,7 +134,7 @@ run "secrets_and_roles" {
     error_message = "ECS registration tagging and tag reads must use scoped permissions."
   }
   assert {
-    condition     = length([for s in data.aws_iam_policy_document.execution[0].statement : s if s.sid == "PullControllerImage" && s.resources == toset([aws_ecr_repository.controller[0].arn]) && contains(s.actions, "ecr:BatchGetImage")]) == 1 && length([for s in data.aws_iam_policy_document.execution[0].statement : s if s.sid == "WriteControllerLogs" && s.resources == toset(["${aws_cloudwatch_log_group.controller[0].arn}:*"]) && contains(s.actions, "logs:PutLogEvents")]) == 1
+    condition     = length([for s in data.aws_iam_policy_document.execution[0].statement : s if s.sid == "PullControllerImage" && s.resources == toset([aws_ecr_repository.controller[0].arn]) && contains(s.actions, "ecr:BatchGetImage")]) == 1 && length([for s in data.aws_iam_policy_document.execution[0].statement : s if s.sid == "WriteControllerLogs" && s.resources == toset(["${aws_cloudwatch_log_group.controller[0].arn}:log-stream:*"]) && toset(s.actions) == toset(["logs:CreateLogStream", "logs:PutLogEvents"])]) == 1
     error_message = "Execution permissions must scope image pulls and log writes to the controller resources."
   }
   assert {

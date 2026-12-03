@@ -1,5 +1,5 @@
 {
-  "checksum": "99426e3ef78d1e63836925454ed2d3ee1342f74f10ee5c26453b67fbef2989bc",
+  "checksum": "971ffb92c8783f2204c6f91a7bd4c2e6ee4da9846c80cbe1c3aedce9e8357bb8",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -9498,6 +9498,69 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
+    "futures-executor 0.3.34": {
+      "name": "futures-executor",
+      "version": "0.3.34",
+      "package_url": "https://github.com/rust-lang/futures-rs",
+      "repository": {
+        "Http": {
+          "url": "https://static.crates.io/crates/futures-executor/0.3.34/download",
+          "sha256": "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "futures_executor",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "futures_executor",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "crate_features": {
+          "common": [
+            "default",
+            "std"
+          ],
+          "selects": {}
+        },
+        "deps": {
+          "common": [
+            {
+              "id": "futures-core 0.3.34",
+              "target": "futures_core"
+            },
+            {
+              "id": "futures-task 0.3.34",
+              "target": "futures_task"
+            },
+            {
+              "id": "futures-util 0.3.34",
+              "target": "futures_util"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2018",
+        "version": "0.3.34"
+      },
+      "license": "MIT OR Apache-2.0",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "license_file": "LICENSE-APACHE"
+    },
     "futures-io 0.3.34": {
       "name": "futures-io",
       "version": "0.3.34",
@@ -9964,6 +10027,14 @@
             {
               "id": "num-traits 0.2.19",
               "target": "num_traits"
+            },
+            {
+              "id": "opentelemetry 0.32.0",
+              "target": "opentelemetry"
+            },
+            {
+              "id": "opentelemetry_sdk 0.32.1",
+              "target": "opentelemetry_sdk"
             },
             {
               "id": "parking_lot 0.12.5",
@@ -11189,6 +11260,10 @@
               "target": "h2"
             },
             {
+              "id": "opentelemetry_sdk 0.32.1",
+              "target": "opentelemetry_sdk"
+            },
+            {
               "id": "rustls 0.23.46",
               "target": "rustls"
             },
@@ -11539,6 +11614,14 @@
             {
               "id": "mimalloc 0.1.52",
               "target": "mimalloc"
+            },
+            {
+              "id": "opentelemetry 0.32.0",
+              "target": "opentelemetry"
+            },
+            {
+              "id": "opentelemetry_sdk 0.32.1",
+              "target": "opentelemetry_sdk"
             },
             {
               "id": "parking_lot 0.12.5",
@@ -19328,6 +19411,83 @@
         },
         "edition": "2021",
         "version": "0.32.0"
+      },
+      "license": "Apache-2.0",
+      "license_ids": [
+        "Apache-2.0"
+      ],
+      "license_file": null
+    },
+    "opentelemetry_sdk 0.32.1": {
+      "name": "opentelemetry_sdk",
+      "version": "0.32.1",
+      "package_url": "https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk",
+      "repository": {
+        "Http": {
+          "url": "https://static.crates.io/crates/opentelemetry_sdk/0.32.1/download",
+          "sha256": "9b59f80e1ac4d5ff7a2db8fb6c80badb7f0f3f858211fba08dd9aaec750894f9"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "opentelemetry_sdk",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "opentelemetry_sdk",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "crate_features": {
+          "common": [
+            "internal-logs",
+            "metrics"
+          ],
+          "selects": {}
+        },
+        "deps": {
+          "common": [
+            {
+              "id": "futures-channel 0.3.34",
+              "target": "futures_channel"
+            },
+            {
+              "id": "futures-executor 0.3.34",
+              "target": "futures_executor"
+            },
+            {
+              "id": "futures-util 0.3.34",
+              "target": "futures_util"
+            },
+            {
+              "id": "opentelemetry 0.32.0",
+              "target": "opentelemetry"
+            },
+            {
+              "id": "thiserror 2.0.21",
+              "target": "thiserror"
+            }
+          ],
+          "selects": {
+            "cfg(not(target_has_atomic = \"64\"))": [
+              {
+                "id": "portable-atomic 1.15.0",
+                "target": "portable_atomic"
+              }
+            ]
+          }
+        },
+        "edition": "2021",
+        "version": "0.32.1"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -35502,6 +35662,7 @@
       "x86_64-unknown-linux-gnu",
       "x86_64-unknown-nixos-gnu"
     ],
+    "cfg(not(target_has_atomic = \"64\"))": [],
     "cfg(not(target_has_atomic = \"ptr\"))": [],
     "cfg(target_arch = \"aarch64\")": [
       "aarch64-apple-darwin",
@@ -35606,6 +35767,7 @@
     "mimalloc 0.1.52",
     "num-traits 0.2.19",
     "opentelemetry 0.32.0",
+    "opentelemetry_sdk 0.32.1",
     "p256 0.14.0",
     "parking_lot 0.12.5",
     "percent-encoding 2.3.2",

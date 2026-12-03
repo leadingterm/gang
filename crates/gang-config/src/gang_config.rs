@@ -18,6 +18,7 @@ use crate::errors::ConfigError;
 use crate::execution_config::ExecutionConfig;
 use crate::fleets::{Fleets, RawFleet};
 use crate::identity_config::IdentityConfig;
+use crate::metrics_config::MetricsConfig;
 use crate::plugin_set::PluginSet;
 use crate::role_config::RoleConfig;
 use crate::scaling::ScalingConfig;
@@ -94,6 +95,9 @@ pub struct GangConfig<P: PluginSet, F = Fleets<P>> {
     /// Limits for in-memory build insight. The section may be omitted.
     #[serde(default)]
     pub builds: BuildsConfig,
+    /// Export settings shared by controller and worker processes.
+    #[serde(default, skip_serializing_if = "MetricsConfig::is_default")]
+    pub metrics: MetricsConfig,
 
     /// The provisioner plugin: the worker fleets' instances.
     pub provisioner: P::Provisioner,
@@ -153,6 +157,7 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
             worker,
             dashboard,
             builds,
+            metrics,
             provisioner,
             cache,
             signer,
@@ -224,6 +229,7 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
             worker,
             dashboard,
             builds,
+            metrics,
             provisioner,
             cache,
             signer,
