@@ -1998,8 +1998,7 @@ mod tests {
     struct HydrationStore {
         inner: MemoryContentStore,
         file_reads: std::sync::atomic::AtomicUsize,
-        first_wave: tokio::sync::Barrier,
-        wave_size: usize,
+        release: tokio::sync::watch::Receiver<bool>,
     }
 
     impl gang_spi::ContentStore for HydrationStore {
@@ -2018,8 +2017,13 @@ mod tests {
         ) -> Result<Option<gang_spi::BlobStream>, gang_spi::PortError> {
             use std::sync::atomic::Ordering::Relaxed;
 
-            if digest.size() == 1024 && self.file_reads.fetch_add(1, Relaxed) < self.wave_size {
-                self.first_wave.wait().await;
+            if digest.size() == 1024 {
+                self.file_reads.fetch_add(1, Relaxed);
+                self.release
+                    .clone()
+                    .wait_for(|released| *released)
+                    .await
+                    .map_err(gang_spi::PortError::unavailable)?;
             }
             self.inner.read(digest, range).await
         }
@@ -2064,8 +2068,9 @@ mod tests {
         Ok(child.ok_or("missing fixture toolchain")?)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cold_shared_toolchain_hydration() -> TestResult {
+        use std::sync::atomic::Ordering::Relaxed;
         use std::time::Duration;
 
         const LEVELS: u32 = 32;
@@ -2108,13 +2113,13 @@ mod tests {
             TreeCacheConfig::default(),
         )
         .await?;
+        let (release, gate) = tokio::sync::watch::channel(false);
         let tiered = Tiered::new(
             disk,
             HydrationStore {
                 inner: slow.clone(),
                 file_reads: 0.into(),
-                first_wave: tokio::sync::Barrier::new(config.download_concurrency.get()),
-                wave_size: config.download_concurrency.get(),
+                release: gate,
             },
         );
         let work = tmp.path().join("work");
@@ -2137,12 +2142,21 @@ mod tests {
             .iter()
             .zip(&stores)
             .map(|(assign, store)| stage_bound(assign, store));
-        let staged = tokio::time::timeout(
-            Duration::from_secs(30),
+        let observe_blocked_reads = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let blocked_reads = tiered.slow().file_reads.load(Relaxed);
+            assert_eq!(
+                blocked_reads,
+                config.download_concurrency.get(),
+                "cold shared tree must start exactly one full window before any file read completes",
+            );
+            release.send_replace(true);
+        };
+        let (staged, ()) = tokio::join!(
             futures::future::try_join_all(staging),
-        )
-        .await
-        .map_err(|_| "cold shared tree must start a full window of file reads")??;
+            observe_blocked_reads
+        );
+        let staged = staged?;
         let warm_store = tiered.track_reads();
         let warm = stage_bound(&warm, &warm_store).await?;
         let [warm_bind] = warm.read_only_trees() else {
