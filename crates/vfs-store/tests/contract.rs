@@ -11,11 +11,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::{poll, stream};
 use tokio::sync::{Mutex, oneshot};
-use vfs_mount::ContentLease as _;
+use vfs_mount::{ContentLease as _, ViewError};
 use vfs_store::{
-    Capacity, DirectoryCache, FileLease, FilePolicy, GroupId, IndexKey, ObjectKey, ObjectPath,
-    ObjectSource, ObjectStream, ObjectVerifier, PartitionLayout, Quota, QuotaCharge, Store,
-    StoreError, UnixMode, WorkScope,
+    Capacity, DirectoryCache, DirectoryError, FileLease, FilePolicy, GroupId, IndexKey, ObjectKey,
+    ObjectPath, ObjectSource, ObjectStream, ObjectVerifier, PartitionLayout, Quota, QuotaCharge,
+    Store, StoreError, UnixMode, WorkScope,
 };
 use vfs_testkit::{QuotaLedger, Reply, ScriptedSource};
 use vfs_view::{Directory, Entry, EntryKind, MountGeneration, NodeIds};
@@ -948,6 +948,455 @@ async fn admitted_eager_and_lazy_requests_share_one_get() {
         store.drain().await;
         assert_eq!(store.pinned_bytes(), 0);
         assert_eq!(quota.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+struct PolicyGate {
+    key: Key,
+    entered: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+#[derive(Clone, Default)]
+struct GatedLayout {
+    gate: Arc<parking_lot::Mutex<Option<PolicyGate>>>,
+}
+
+impl GatedLayout {
+    fn gate_next(&self, key: Key) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        *self.gate.lock() = Some(PolicyGate {
+            key,
+            entered: entered_tx,
+            resume: resume_rx,
+        });
+        (entered_rx, resume_tx)
+    }
+}
+
+impl PartitionLayout for GatedLayout {
+    type Key = Key;
+
+    fn object_path(&self, key: &Key) -> io::Result<ObjectPath> {
+        Layout.object_path(key)
+    }
+
+    fn parse_object(&self, shard: &str, file: &str, size: u64) -> Option<Key> {
+        Layout.parse_object(shard, file, size)
+    }
+
+    fn file_policy(&self, key: &Key) -> FilePolicy {
+        let gate = {
+            let mut slot = self.gate.lock();
+            if slot.as_ref().is_some_and(|pending| pending.key == *key) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.resume.blocking_recv();
+        }
+        Layout.file_policy(key)
+    }
+
+    fn directory_mode(&self) -> UnixMode {
+        Layout.directory_mode()
+    }
+
+    fn group(&self) -> Option<GroupId> {
+        Layout.group()
+    }
+}
+
+#[tokio::test]
+async fn purge_fences_late_resident_publisher_and_upload() {
+    tokio::time::timeout(DEADLINE, async {
+        let root = tempfile::tempdir().unwrap();
+        let layout = GatedLayout::default();
+        let quota = TestQuota::new(256);
+        let store = Store::open(
+            File::open(root.path()).unwrap(),
+            layout.clone(),
+            64,
+            quota.clone(),
+        )
+        .unwrap();
+        let source = Source(Arc::new(ScriptedSource::new([
+            (FIRST, good(FIRST)),
+            (FIRST, good(FIRST)),
+        ])));
+        let scope = WorkScope::default();
+
+        // 1. Late publisher on `acquire`: stream finishes and verifies, then pauses right before
+        // `publish` inside `file_policy`. Purging must poison and fence publication.
+        let (entered, resume) = layout.gate_next(FIRST);
+        let mut inflight = Box::pin(store.acquire(FIRST, source.clone(), &scope));
+        tokio::select! {
+            ready = entered => ready.unwrap(),
+            _ = &mut inflight => panic!("acquire escaped file_policy gate"),
+        }
+        assert_eq!(store.purge_generation(), 0);
+        assert_eq!(store.purge(FIRST).unwrap(), 1);
+        assert_eq!(store.purge_generation(), 1);
+        resume.send(()).unwrap();
+        let err = inflight.await.unwrap_err();
+        assert!(matches!(*err, StoreError::Purged { generation: 1 }));
+        assert!(matches!(err.into_view_error(), ViewError::Denied));
+        store.drain().await;
+        assert!(!root.path().join("shard/first").exists());
+        assert!(store.open_local(FIRST).unwrap().is_none());
+        assert!(store.pin_verified(FIRST).is_none());
+        assert_eq!(store.pinned_bytes(), 0);
+        assert_eq!(quota.used(), 0);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("tmp")).unwrap().count(),
+            0
+        );
+
+        // 2. Late publisher on `write_resident`: verified bytes staged before purge cannot publish
+        // after purge advances the generation.
+        let (entered, resume) = layout.gate_next(FIRST);
+        let mut uploading = Box::pin(store.write_resident(FIRST, upload(FIRST), None));
+        tokio::select! {
+            ready = entered => ready.unwrap(),
+            _ = &mut uploading => panic!("write_resident escaped file_policy gate"),
+        }
+        assert_eq!(store.purge(FIRST).unwrap(), 2);
+        resume.send(()).unwrap();
+        assert!(matches!(
+            uploading.await.unwrap_err(),
+            StoreError::Purged { generation: 2 }
+        ));
+        store.drain().await;
+        assert!(!root.path().join("shard/first").exists());
+        assert!(store.open_local(FIRST).unwrap().is_none());
+        assert_eq!(quota.used(), 0);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("tmp")).unwrap().count(),
+            0
+        );
+
+        // 3. A fresh post-purge acquisition succeeds and publishes cleanly.
+        let lease = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
+        assert!(lease.is_resident());
+        contents(&lease, FIRST.bytes).unwrap();
+        assert_eq!(source.0.gets(&FIRST), 2);
+        assert!(root.path().join("shard/first").is_file());
+        drop(lease);
+        store.drain().await;
+        assert_eq!(quota.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn purge_poisons_inflight_and_retained_transients_without_breaking_open_fds() {
+    tokio::time::timeout(DEADLINE, async {
+        let root = tempfile::tempdir().unwrap();
+        let layout = GatedLayout::default();
+        let quota = TestQuota::new(256);
+        // Zero resident capacity forces `acquire` onto the transient path.
+        let store = Store::open(
+            File::open(root.path()).unwrap(),
+            layout.clone(),
+            0,
+            quota.clone(),
+        )
+        .unwrap();
+        let source = Source(Arc::new(ScriptedSource::new([
+            (SECOND, good(SECOND)),
+            (SECOND, good(SECOND)),
+            (SECOND, good(SECOND)),
+            (SECOND, Reply::Missing),
+        ])));
+        let scope = WorkScope::default();
+
+        // 1. In-flight transient paused right before handoff is fenced by purge.
+        let (entered, resume) = layout.gate_next(SECOND);
+        let mut inflight = Box::pin(store.acquire(SECOND, source.clone(), &scope));
+        tokio::select! {
+            ready = entered => ready.unwrap(),
+            _ = &mut inflight => panic!("transient acquire escaped file_policy gate"),
+        }
+        assert_eq!(store.purge(SECOND).unwrap(), 1);
+        resume.send(()).unwrap();
+        let err = inflight.await.unwrap_err();
+        assert!(matches!(*err, StoreError::Purged { generation: 1 }));
+        assert!(matches!(err.into_view_error(), ViewError::Denied));
+        store.drain().await;
+        assert_eq!(quota.used(), 0);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("tmp")).unwrap().count(),
+            0
+        );
+
+        // 2. Retained completed transient: existing holder keeps its open FD, while post-purge
+        // callers cannot join the poisoned transient flight.
+        let pre_purge = store.acquire(SECOND, source.clone(), &scope).await.unwrap();
+        assert!(!pre_purge.is_resident());
+        let pre_meta = contents(&pre_purge, SECOND.bytes).unwrap();
+        assert_eq!(pre_meta.nlink(), 0);
+
+        assert_eq!(store.purge(SECOND).unwrap(), 2);
+        // Existing open FD remains readable.
+        contents(&pre_purge, SECOND.bytes).unwrap();
+
+        // Post-purge caller must start a fresh fetch instead of joining `pre_purge`'s flight.
+        let post_purge = store.acquire(SECOND, source.clone(), &scope).await.unwrap();
+        assert!(!post_purge.is_resident());
+        let post_meta = contents(&post_purge, SECOND.bytes).unwrap();
+        assert_ne!(pre_meta.ino(), post_meta.ino());
+        assert_eq!(source.0.gets(&SECOND), 3);
+
+        // Purging again when upstream has obliterated the object prevents joining `post_purge`.
+        assert_eq!(store.purge(SECOND).unwrap(), 3);
+        let missing = store
+            .acquire(SECOND, source.clone(), &scope)
+            .await
+            .unwrap_err();
+        assert!(matches!(*missing, StoreError::Missing));
+        assert_eq!(source.0.gets(&SECOND), 4);
+        // Existing holders can still read their already-open descriptors until dropped.
+        contents(&pre_purge, SECOND.bytes).unwrap();
+        contents(&post_purge, SECOND.bytes).unwrap();
+
+        drop(pre_purge);
+        drop(post_purge);
+        store.drain().await;
+        assert_eq!(quota.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn purge_unlinks_pinned_entry_preserves_open_fd_and_isolates_unrelated_keys() {
+    tokio::time::timeout(DEADLINE, async {
+        let scope = WorkScope::default();
+        let (root, source, store, quota) = open_store(
+            [
+                (FIRST, good(FIRST)),
+                (SECOND, good(SECOND)),
+                (FIRST, good(FIRST)),
+            ],
+            64,
+        )
+        .unwrap();
+
+        let first_lease = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
+        let first_pin = store.pin_verified(FIRST).unwrap();
+        let second_lease = store.acquire(SECOND, source.clone(), &scope).await.unwrap();
+        assert!(first_lease.is_resident());
+        assert!(second_lease.is_resident());
+        assert_eq!(store.pinned_bytes(), FIRST.byte_len() + SECOND.byte_len());
+        assert!(root.path().join("shard/first").is_file());
+        assert!(root.path().join("shard/second").is_file());
+
+        // Purge `FIRST` while pinned by both `first_lease` and `first_pin`.
+        assert_eq!(store.purge(FIRST).unwrap(), 1);
+        assert!(!root.path().join("shard/first").exists());
+        assert!(store.open_local(FIRST).unwrap().is_none());
+        assert!(store.pin_verified(FIRST).is_none());
+        assert_eq!(store.pinned_bytes(), SECOND.byte_len());
+
+        // Existing open FD for `FIRST` remains readable; unrelated `SECOND` is untouched.
+        contents(&first_lease, FIRST.bytes).unwrap();
+        assert!(root.path().join("shard/second").is_file());
+        assert!(store.open_local(SECOND).unwrap().is_some());
+        assert!(store.pin_verified(SECOND).is_some());
+
+        // Re-acquiring `FIRST` creates a fresh residency; dropping the old pre-purge lease and pin
+        // must not unpin the replacement or corrupt `pinned_bytes`.
+        let replacement = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
+        assert!(replacement.is_resident());
+        assert_eq!(source.0.gets(&FIRST), 2);
+        assert_eq!(store.pinned_bytes(), FIRST.byte_len() + SECOND.byte_len());
+
+        drop(first_lease);
+        drop(first_pin);
+        assert_eq!(store.pinned_bytes(), FIRST.byte_len() + SECOND.byte_len());
+        assert!(root.path().join("shard/first").is_file());
+        contents(&replacement, FIRST.bytes).unwrap();
+
+        drop(replacement);
+        drop(second_lease);
+        store.drain().await;
+        assert_eq!(store.pinned_bytes(), 0);
+        assert_eq!(quota.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn purge_does_not_interrupt_unrelated_inflight_acquisition() {
+    tokio::time::timeout(DEADLINE, async {
+        let scope = WorkScope::default();
+        let (root, source, store, quota) =
+            open_store([(FIRST, good(FIRST)), (SECOND, good(SECOND))], 64).unwrap();
+        let gate = source.0.gate_next(FIRST);
+        let mut inflight = Box::pin(store.acquire(FIRST, source.clone(), &scope));
+        tokio::select! {
+            () = gate.entered() => {},
+            _ = &mut inflight => panic!("GET escaped gate"),
+        }
+
+        // Purging an unrelated key while `FIRST` is in flight must not abort `FIRST`.
+        assert_eq!(store.purge(SECOND).unwrap(), 1);
+        gate.release();
+        let lease = inflight.await.unwrap();
+        assert!(lease.is_resident());
+        contents(&lease, FIRST.bytes).unwrap();
+        assert!(root.path().join("shard/first").is_file());
+        assert_eq!(source.0.gets(&FIRST), 1);
+
+        drop(lease);
+        store.drain().await;
+        assert_eq!(store.pinned_bytes(), 0);
+        assert_eq!(quota.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn purge_fences_fetch_owned_before_adopt() {
+    tokio::time::timeout(DEADLINE, async {
+        let root = tempfile::tempdir().unwrap();
+        let layout = GatedLayout::default();
+        let store = Store::open(
+            File::open(root.path()).unwrap(),
+            layout.clone(),
+            64,
+            TestQuota::new(256),
+        )
+        .unwrap();
+        let request_quota = TestQuota::new(256);
+        let source = Source(Arc::new(ScriptedSource::new([(FIRST, good(FIRST))])));
+        let scope = WorkScope::default();
+        let destination = root.path().join("owned/target");
+
+        // Pause `fetch_owned` in `file_policy`, immediately before `staging.adopt`.
+        let (entered, resume) = layout.gate_next(FIRST);
+        let mut owned = Box::pin(store.fetch_owned(
+            FIRST,
+            &destination,
+            request_quota.clone(),
+            source.clone(),
+            &scope,
+        ));
+        tokio::select! {
+            ready = entered => ready.unwrap(),
+            _ = &mut owned => panic!("fetch_owned escaped file_policy gate"),
+        }
+        assert_eq!(store.purge(FIRST).unwrap(), 1);
+        resume.send(()).unwrap();
+        assert!(matches!(
+            owned.await,
+            Err(StoreError::Purged { generation: 1 })
+        ));
+        store.drain().await;
+        assert!(!destination.exists());
+        assert_eq!(
+            std::fs::read_dir(root.path().join("owned"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(request_quota.used(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_purge_unlink_still_removes_entry_from_index() {
+    tokio::time::timeout(DEADLINE, async {
+        let scope = WorkScope::default();
+        let (root, source, store, _quota) = open_store([(FIRST, good(FIRST))], 64).unwrap();
+        let lease = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
+        assert!(lease.is_resident());
+        assert_eq!(store.pinned_bytes(), FIRST.byte_len());
+        let shard = root.path().join("shard");
+        assert!(shard.join(FIRST.name).is_file());
+
+        // Make the shard directory read-only so `unlinkat` fails (non-root) and verify that
+        // `purge` still removes `FIRST` from the index so it is immediately unservable.
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let outcome = store.purge(FIRST);
+        assert!(store.open_local(FIRST).unwrap().is_none());
+        assert!(store.pin_verified(FIRST).is_none());
+        assert_eq!(store.pinned_bytes(), 0);
+
+        // Restore permissions so tempdir cleanup and retry succeed.
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if outcome.is_err() {
+            assert!(store.purge(FIRST).is_ok());
+        }
+        assert!(!shard.join(FIRST.name).exists());
+        drop(lease);
+        store.drain().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn directory_cache_purge_evicts_cached_entries_and_fences_late_decode() {
+    tokio::time::timeout(DEADLINE, async {
+        let metadata = DirectoryCache::<DirectoryKey, Vec<u8>, io::Error>::new(256);
+        let target = DirectoryKey(FIRST);
+        let unrelated = DirectoryKey(SECOND);
+
+        metadata.intern(target, Arc::new(b"secret-dir".to_vec()), 16);
+        metadata.intern(unrelated, Arc::new(b"keep-dir".to_vec()), 16);
+        assert!(metadata.contains(target));
+        assert!(metadata.contains(unrelated));
+        assert_eq!(metadata.used_bytes(), 32);
+
+        // Purging `target` immediately evicts it without touching `unrelated`.
+        assert_eq!(metadata.purge(target).unwrap(), 1);
+        assert_eq!(metadata.purge_generation(), 1);
+        assert!(!metadata.contains(target));
+        assert!(metadata.get(target).is_none());
+        assert!(metadata.contains(unrelated));
+        assert_eq!(metadata.used_bytes(), 16);
+
+        // An in-flight decode paused when `purge` runs must fail with `DirectoryError::Purged`
+        // and must not re-intern the purged directory.
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        let mut resolving = Box::pin(metadata.resolve(target, move || async move {
+            let _ = entered_tx.send(());
+            let _ = resume_rx.await;
+            Ok((b"stale-decode".to_vec(), 16))
+        }));
+        tokio::select! {
+            ready = entered_rx => ready.unwrap(),
+            _ = &mut resolving => panic!("directory decode escaped gate"),
+        }
+        assert_eq!(metadata.purge(target).unwrap(), 2);
+        resume_tx.send(()).unwrap();
+        let err = resolving.await.unwrap_err();
+        assert!(matches!(err, DirectoryError::Purged { generation: 2 }));
+        assert!(matches!(err.into_view_error(), ViewError::Denied));
+        assert!(!metadata.contains(target));
+        assert!(metadata.get(target).is_none());
+        assert_eq!(metadata.used_bytes(), 16);
+
+        // A fresh post-purge resolution succeeds cleanly.
+        let fresh = metadata
+            .resolve(target, || async { Ok((b"fresh-dir".to_vec(), 16)) })
+            .await
+            .unwrap();
+        assert_eq!(fresh.as_slice(), b"fresh-dir");
+        assert!(metadata.contains(target));
     })
     .await
     .unwrap();

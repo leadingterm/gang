@@ -356,6 +356,35 @@ impl Files {
         }
     }
 
+    /// Unlinks a purged object from its shard directory, quarantining it into `tmp/` if
+    /// unlinking in place fails so it cannot be rediscovered on restart, while still reporting
+    /// the original unlink error.
+    pub(crate) fn purge_unlink(&self, path: &ObjectPath) -> io::Result<()> {
+        match openat(&self.root, &*path.shard, DIRECTORY, Mode::empty()) {
+            Ok(shard) => {
+                let shard = File::from(shard);
+                self.check_shard(&shard)?;
+                match unlinkat(&shard, &*path.file, AtFlags::empty()) {
+                    Ok(()) | Err(Errno::NOENT) => Ok(()),
+                    Err(error) => {
+                        let _ = self.quarantine(&shard, &path.file);
+                        Err(error.into())
+                    }
+                }
+            }
+            Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn quarantine(&self, shard: &File, file: &str) -> io::Result<()> {
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let name = format!("purge-{}-{sequence}", std::process::id());
+        renameat(shard, file, &self.temp, name.as_str())?;
+        let _ = unlinkat(&self.temp, name.as_str(), AtFlags::empty());
+        Ok(())
+    }
+
     fn check_shard(&self, directory: &File) -> io::Result<()> {
         check_directory(directory, self.directory_mode, self.group, self.device)
     }

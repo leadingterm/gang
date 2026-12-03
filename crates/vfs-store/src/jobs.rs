@@ -22,6 +22,19 @@ impl BlockingJobs {
         }
     }
 
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let notified = self.cancellation.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_cancelled() {
+            notified.await;
+        }
+    }
+
     pub(crate) fn child(self: &Arc<Self>) -> Arc<Self> {
         Arc::new(Self {
             parent: Some(Arc::clone(self)),
@@ -112,17 +125,12 @@ impl BlockingScope {
     /// Returns whether cancellation has been signalled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.jobs.cancelled.load(Ordering::Acquire)
+        self.jobs.is_cancelled()
     }
 
     /// Waits until cancellation is signalled.
     pub async fn cancelled(&self) {
-        let notified = self.jobs.cancellation.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.is_cancelled() {
-            notified.await;
-        }
+        self.jobs.cancelled().await;
     }
 
     /// Runs a blocking closure with access to the cancellation flag.

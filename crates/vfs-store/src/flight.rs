@@ -14,10 +14,20 @@ const SHARDS: usize = 64;
 type Work<Value> = Shared<BoxFuture<'static, Arc<Value>>>;
 type Index<Key, Value> = Mutex<HashMap<Key, Weak<Flight<Key, Value>>>>;
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum FlightStatus {
+    #[default]
+    Open,
+    Closed,
+    Poisoned {
+        generation: u64,
+    },
+}
+
 #[derive(Default)]
 struct State {
     waiters: usize,
-    closed: bool,
+    status: FlightStatus,
     completed: bool,
     delivered: bool,
 }
@@ -54,6 +64,14 @@ impl<Key: Eq + Hash, Value> Waiter<Key, Value> {
     pub(crate) fn retain(&self) -> Arc<Flight<Key, Value>> {
         Arc::clone(&self.flight)
     }
+
+    /// Returns the purge generation if this flight was poisoned by a purge.
+    pub(crate) fn poisoned_generation(&self) -> Option<u64> {
+        match self.flight.state.lock().status {
+            FlightStatus::Poisoned { generation } => Some(generation),
+            FlightStatus::Open | FlightStatus::Closed => None,
+        }
+    }
 }
 
 impl<Key: Eq + Hash, Value> Drop for Waiter<Key, Value> {
@@ -61,7 +79,9 @@ impl<Key: Eq + Hash, Value> Drop for Waiter<Key, Value> {
         let mut state = self.flight.state.lock();
         state.waiters -= 1;
         if state.waiters == 0 && !state.completed {
-            state.closed = true;
+            if state.status == FlightStatus::Open {
+                state.status = FlightStatus::Closed;
+            }
             self.flight.jobs.cancel();
             self.scope.track(Arc::clone(&self.flight.jobs));
         }
@@ -155,12 +175,30 @@ where
         let shard = self.shard(key);
         let flight = shard.lock().get(key).and_then(Weak::upgrade)?;
         let mut state = flight.state.lock();
-        if state.closed {
+        if state.status != FlightStatus::Open {
             return None;
         }
         state.waiters += 1;
         drop(state);
         Some(Waiter { flight, scope })
+    }
+
+    /// Removes any active or retained flight for `key`, marks it closed and poisoned at
+    /// `generation`, and cancels its blocking jobs if it has not yet completed.
+    pub(crate) fn poison(&self, key: &Key, generation: u64) -> bool {
+        let shard = self.shard(key);
+        let active = shard.lock().remove(key).and_then(|weak| weak.upgrade());
+        let Some(active) = active else {
+            return false;
+        };
+        let mut state = active.state.lock();
+        state.status = FlightStatus::Poisoned { generation };
+        if !state.completed {
+            active.jobs.cancel();
+        }
+        drop(state);
+        drop(active);
+        true
     }
 
     fn shard(&self, key: &Key) -> &Arc<Index<Key, Value>> {
@@ -178,6 +216,25 @@ where
     where
         Run: Future<Output = Value> + Send + 'static,
     {
+        match self.join_if(key, all_jobs, scope, || true, run) {
+            Some(joined) => joined,
+            None => unreachable!("unconditional predicate always allows flight creation"),
+        }
+    }
+
+    /// Joins an existing open flight for `key`, or creates a new one if `allow_create()` returns
+    /// `true` under the shard lock. `run` is never invoked while holding the shard lock.
+    pub(crate) fn join_if<Run>(
+        &self,
+        key: Key,
+        all_jobs: &Arc<BlockingJobs>,
+        scope: WorkScope,
+        allow_create: impl FnOnce() -> bool,
+        run: impl FnOnce(Arc<BlockingJobs>) -> Run + Send + 'static,
+    ) -> Option<(Waiter<Key, Value>, bool)>
+    where
+        Run: Future<Output = Value> + Send + 'static,
+    {
         let shard = self.shard(&key);
         let mut index = loop {
             let mut index = shard.lock();
@@ -185,22 +242,25 @@ where
                 break index;
             };
             let mut state = active.state.lock();
-            if !state.closed {
+            if state.status == FlightStatus::Open {
                 state.waiters += 1;
                 drop(state);
-                return (
+                return Some((
                     Waiter {
                         flight: active,
                         scope,
                     },
                     false,
-                );
+                ));
             }
             drop(state);
             index.remove(&key);
             drop(index);
             drop(active);
         };
+        if !allow_create() {
+            return None;
+        }
         let state = Arc::new(Mutex::new(State {
             waiters: 1,
             ..State::default()
@@ -222,13 +282,13 @@ where
             .shared(),
         });
         index.insert(key, Arc::downgrade(&active));
-        (
+        Some((
             Waiter {
                 flight: active,
                 scope,
             },
             true,
-        )
+        ))
     }
 }
 
@@ -365,5 +425,57 @@ mod tests {
         release.send(()).unwrap();
         last_scope.drain().await;
         all.drain().await;
+    }
+
+    #[tokio::test]
+    async fn poison_evicts_active_and_retained_flights_and_cancels_jobs() {
+        let table = FlightTable::new();
+        let all = Arc::new(BlockingJobs::default());
+        let (send, receive) = oneshot::channel();
+        let (active, created) = table.join(1, &all, WorkScope::default(), move |jobs| async move {
+            let _ = receive.await;
+            jobs.is_cancelled()
+        });
+        assert!(created);
+        assert_eq!(active.poisoned_generation(), None);
+        assert!(table.poison(&1, 7));
+        assert_eq!(active.poisoned_generation(), Some(7));
+        assert!(!table.poison(&1, 8));
+        assert!(table.join_existing(&1, WorkScope::default()).is_none());
+
+        let (replacement, created) = table.join(1, &all, WorkScope::default(), |_| async { false });
+        assert!(created);
+        assert_eq!(replacement.poisoned_generation(), None);
+        assert!(!*replacement.result().await);
+
+        let retained = replacement.retain();
+        assert!(table.join_existing(&1, WorkScope::default()).is_some());
+        assert!(table.poison(&1, 9));
+        assert_eq!(replacement.poisoned_generation(), Some(9));
+        assert!(table.join_existing(&1, WorkScope::default()).is_none());
+
+        let _ = send.send(());
+        assert!(*active.result().await);
+        drop(active);
+        drop(replacement);
+        drop(retained);
+    }
+
+    #[tokio::test]
+    async fn flights_run_does_not_invoke_constructor_under_shard_lock() {
+        let flights = Arc::new(Flights::<u32, u32>::new());
+        let nested = Arc::clone(&flights);
+        let scope = WorkScope::default();
+        let result = flights
+            .run(1, &scope, move |_| {
+                // Re-entering the same key inside the closure must not deadlock the shard lock.
+                let inner = Arc::clone(&nested);
+                async move {
+                    let _ = inner.run(2, &WorkScope::default(), |_| async { 2 }).await;
+                    1
+                }
+            })
+            .await;
+        assert_eq!(*result, 1);
     }
 }

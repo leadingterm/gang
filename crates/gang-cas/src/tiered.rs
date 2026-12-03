@@ -543,6 +543,9 @@ pub(crate) fn map_store_error(
         StoreError::Upstream(source) => source.clone().into_port_error(),
         StoreError::Missing => PortError::NotFound(gang_spi::Subject::Blob(digest)),
         StoreError::Corrupt => PortError::rejected(Rejection::DigestMismatch, error),
+        // Non-retryable at the worker/VFS boundary (`ViewError::Denied`); if a future Gang
+        // controller caller invokes `Store::purge`, map `Purged` to a terminal controller code.
+        StoreError::Purged { .. } => PortError::rejected(Rejection::PolicyDenied, error),
         StoreError::Interrupted => PortError::unavailable(error),
         StoreError::Capacity(Capacity::Reservation { required }) => PortError::rejected(
             Rejection::AttemptScratchQuota {
@@ -1625,5 +1628,24 @@ mod tests {
         fs::remove_file(&action_bin)?;
         drop(owned);
         Ok(())
+    }
+
+    #[test]
+    fn purged_store_error_maps_to_non_retryable_policy_denied() {
+        let digest = Digest::from_bytes(b"purged");
+        let purged = super::map_store_error(
+            digest,
+            Arc::new(vfs_store::StoreError::Purged { generation: 42 }),
+        );
+        assert!(matches!(
+            purged,
+            PortError::Rejected {
+                reason: Rejection::PolicyDenied,
+                ..
+            }
+        ));
+        let interrupted =
+            super::map_store_error(digest, Arc::new(vfs_store::StoreError::Interrupted));
+        assert!(matches!(interrupted, PortError::Unavailable { .. }));
     }
 }

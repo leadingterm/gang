@@ -8,10 +8,11 @@ mod jobs;
 mod lease;
 mod lru;
 mod object;
+mod purge;
 mod quota;
 mod store;
 
-pub use directory::DirectoryCache;
+pub use directory::{DirectoryCache, DirectoryError};
 pub use errors::{Capacity, StoreError};
 pub use files::{FilePolicy, GroupId, ObjectPath, OwnedFile, PartitionLayout, UnixMode};
 pub use flight::Flights;

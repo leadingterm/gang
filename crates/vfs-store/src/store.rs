@@ -19,6 +19,7 @@ use crate::jobs::{BlockingJobs, BlockingScope, WorkScope};
 use crate::lease::{FileLease, FilePin};
 use crate::lru::{IndexKey, InsertOutcome, ResidencyPin, ShardedLru, SharedCharge};
 use crate::object::{ObjectKey, ObjectSource, ObjectStream, ObjectVerifier};
+use crate::purge::{PurgeFence, PurgeGuard};
 use crate::quota::{Quota, QuotaCharge};
 
 const WRITER_QUEUE: usize = 4;
@@ -99,6 +100,7 @@ struct Inner<Layout: PartitionLayout, Failure, Charge> {
     quota: Box<dyn Quota<Charge = Charge> + Send>,
     lru: Arc<ShardedLru<Layout::Key>>,
     publication: Mutex<()>,
+    purge: Arc<PurgeFence<Layout::Key>>,
     loads: Loads<Layout, Failure, Charge>,
     blocking: Arc<BlockingJobs>,
     local_corruptions: AtomicU64,
@@ -182,6 +184,7 @@ where
                 quota: Box::new(quota),
                 lru,
                 publication: Mutex::new(()),
+                purge: PurgeFence::new(),
                 loads: FlightTable::new(),
                 blocking: Arc::new(BlockingJobs::default()),
                 local_corruptions: AtomicU64::new(0),
@@ -262,12 +265,26 @@ where
         Source: ObjectSource<Layout::Key, Failure = Failure>,
     {
         let inner = Arc::clone(&self.inner);
-        let (waiter, _) = self.inner.loads.join(
+        let fence = Arc::new(self.inner.purge.enter(key));
+        let task_fence = Arc::clone(&fence);
+        let Some((waiter, _)) = self.inner.loads.join_if(
             (key, kind),
             &self.inner.blocking,
             scope.clone(),
-            move |jobs| async move { inner.load(key, source, kind, jobs).await.map_err(Arc::new) },
-        );
+            || fence.purged_generation().is_none(),
+            move |jobs| async move {
+                inner
+                    .load(key, source, kind, jobs, task_fence)
+                    .await
+                    .map_err(Arc::new)
+            },
+        ) else {
+            let generation = fence
+                .purged_generation()
+                .unwrap_or_else(|| self.inner.purge.generation());
+            return Err(Arc::new(StoreError::Purged { generation }));
+        };
+        drop(fence);
         Self::lease(waiter, resident_only).await
     }
 
@@ -276,6 +293,9 @@ where
         resident_only: bool,
     ) -> Result<Option<FileLease>, Arc<StoreError<Failure>>> {
         let result = waiter.result().await;
+        if let Some(generation) = waiter.poisoned_generation() {
+            return Err(Arc::new(StoreError::Purged { generation }));
+        }
         let Some(backing) = result.as_ref().as_ref().map_err(Arc::clone)? else {
             return Ok(None);
         };
@@ -313,11 +333,18 @@ where
         RequestQuota: Quota + Send + 'static,
         Source: ObjectSource<Layout::Key, Failure = Failure>,
     {
+        let fence = self.inner.purge.enter(key);
         let blocking = self.inner.blocking.child();
         let reservation = blocking.spawn(move || quota.reserve(key.byte_len()));
         scope.track(Arc::clone(&blocking));
         let mut charge = reservation.await.map_err(io::Error::other)??;
+        if let Some(generation) = fence.purged_generation() {
+            return Err(StoreError::Purged { generation });
+        }
         let body = read(&source, &key).await?;
+        if let Some(generation) = fence.purged_generation() {
+            return Err(StoreError::Purged { generation });
+        }
         let destination = destination.to_owned();
         let owner = Arc::clone(&self.inner);
         write(&blocking, body, Some(scope), move |chunks, state| {
@@ -335,7 +362,12 @@ where
             let mut staging = owner.files.stage_at(&directory)?;
             receive_verified(&key, chunks, state, Some(&mut staging))?;
             staging.set_policy(owner.layout.file_policy(&key), None)?;
+            let publication = owner.publication.lock();
+            if let Some(generation) = fence.purged_generation() {
+                return Err(StoreError::Purged { generation });
+            }
             staging.adopt(Path::new(name))?;
+            drop(publication);
             charge.mark_allocated();
             Ok(OwnedFile::new(directory, name.to_owned(), charge))
         })
@@ -351,10 +383,9 @@ where
     #[must_use]
     pub fn pin_verified(&self, key: Layout::Key) -> Option<FilePin> {
         let pin = self.inner.lru.pin_resident(key)?;
-        if !pin.verified() {
+        if !pin.verified() || !pin.touch() {
             return None;
         }
-        pin.touch();
         let holding = BackingHolding {
             kind: Holding::<Layout::Key, Charge>::Resident {
                 _pin: pin,
@@ -404,6 +435,7 @@ where
         if body.size != key.byte_len() {
             return Err(StoreError::Corrupt);
         }
+        let fence = self.inner.purge.enter(key);
         let blocking = self.inner.blocking.child();
         let existing = if let Some(pin) = self.pin_verified(key) {
             Some(pin)
@@ -445,6 +477,9 @@ where
             };
             receive_verified(&key, chunks, state, staging.as_mut())?;
             let Some(staging) = staging else {
+                if let Some(generation) = fence.purged_generation() {
+                    return Err(StoreError::Purged { generation });
+                }
                 return Ok(existing.is_some());
             };
             let _file = owner
@@ -455,7 +490,9 @@ where
             }
             let charge = charge.map(SharedCharge::new);
             let path = owner.layout.object_path(&key)?;
-            let published = owner.publish(key, charge, || owner.files.publish(&staging, &path))?;
+            let published = owner.publish(key, charge, &fence, None, || {
+                owner.files.publish(&staging, &path)
+            })?;
             Ok(published.is_some())
         })
         .await
@@ -494,6 +531,71 @@ where
         self.inner.evict_until(target_bytes)?;
         Ok(())
     }
+
+    /// Returns the current monotonic purge generation of this store partition.
+    #[must_use]
+    pub fn purge_generation(&self) -> u64 {
+        self.inner.purge.generation()
+    }
+
+    /// Purges a key from this partition, advancing the monotonic purge generation.
+    ///
+    /// Removes any resident entry from the cache index first (even when pinned) and unlinks it
+    /// on disk (quarantining into `tmp/` on unlink failure) before advancing the purge
+    /// generation and poisoning matching active and retained flights. That ordering guarantees
+    /// that:
+    /// - even a failed unlink leaves the object immediately unservable;
+    /// - no replacement flight registered during a purge can observe or cache the pre-purge
+    ///   resident inode;
+    /// - matching in-flight `acquire`, `write_resident`, and `fetch_owned` operations fail with
+    ///   non-retryable [`StoreError::Purged`] without publishing or adopting stale bytes;
+    /// - readers already holding open [`FileLease`] descriptors remain unaffected.
+    ///
+    /// # Caller ordering contract
+    ///
+    /// Callers must revoke authority — the affected view generation and the upstream grant or
+    /// blob — **before or together with** calling `purge`. `Store` intentionally does not retain
+    /// indefinite digest tombstones across restarts or unrelated authorized paths; without prior
+    /// or atomic authority revocation, a brand-new post-purge request can legitimately re-fetch
+    /// the object from an upstream that still serves it. Non-retryable [`StoreError::Purged`]
+    /// prevents in-flight callers from retrying a purged load.
+    ///
+    /// Returns the new monotonic purge generation.
+    ///
+    /// # Errors
+    /// Returns an error if the partition path is invalid, unlinking fails, or the generation
+    /// counter is exhausted.
+    pub fn purge(&self, key: Layout::Key) -> io::Result<u64> {
+        self.purge_inner(key, || {})
+    }
+
+    fn purge_inner(&self, key: Layout::Key, before_poison: impl FnOnce()) -> io::Result<u64> {
+        let path = self.inner.layout.object_path(&key)?;
+        let _publication = self.inner.publication.lock();
+        self.inner.lru.remove(key);
+        let unlink_result = self.inner.files.purge_unlink(&path);
+        let generation = match self.inner.purge.advance(key) {
+            Ok(generation) => generation,
+            Err(error) => {
+                self.inner
+                    .loads
+                    .poison(&(key, LoadKind::Resident), u64::MAX);
+                self.inner
+                    .loads
+                    .poison(&(key, LoadKind::Transient), u64::MAX);
+                return Err(error);
+            }
+        };
+        before_poison();
+        self.inner
+            .loads
+            .poison(&(key, LoadKind::Resident), generation);
+        self.inner
+            .loads
+            .poison(&(key, LoadKind::Transient), generation);
+        unlink_result?;
+        Ok(generation)
+    }
 }
 
 impl<Layout, Failure, Charge> Inner<Layout, Failure, Charge>
@@ -508,10 +610,12 @@ where
         source: Source,
         kind: LoadKind,
         blocking: Arc<BlockingJobs>,
+        fence: Arc<PurgeGuard<Layout::Key>>,
     ) -> Result<Option<LayoutBacking<Layout, Charge>>, StoreError<Failure>>
     where
         Source: ObjectSource<Layout::Key, Failure = Failure>,
     {
+        check_fenced(&fence, &blocking)?;
         let path = self.layout.object_path(&key)?;
         let owner = Arc::clone(&self);
         let (path, resident) = blocking
@@ -520,15 +624,26 @@ where
                 (path, resident)
             })
             .await?;
+        check_fenced(&fence, &blocking)?;
         if let Some(resident) = resident? {
             return Ok(Some(resident));
         }
         let Some(mut charge) = self.reserve_load(key, kind, &blocking, None).await? else {
             return Ok(None);
         };
-        let body = read(&source, &key).await?;
+        check_fenced(&fence, &blocking)?;
+        let body = tokio::select! {
+            biased;
+            () = blocking.cancelled() => {
+                check_fenced(&fence, &blocking)?;
+                return Err(StoreError::Interrupted);
+            }
+            result = read(&source, &key) => result?,
+        };
+        check_fenced(&fence, &blocking)?;
         let fetched = !body.is_local_cache();
         let owner = Arc::clone(&self);
+        let writer_blocking = Arc::clone(&blocking);
         write(&blocking, body, None, move |chunks, state| {
             let mut staging = owner.files.stage()?;
             receive_verified(&key, chunks, state, Some(&mut staging))?;
@@ -540,9 +655,13 @@ where
             charge.mark_allocated();
             let charge = SharedCharge::new(charge);
             let publication = if kind == LoadKind::Resident {
-                owner.publish(key, Some(Arc::clone(&charge)), || {
-                    owner.files.publish(&staging, &path)
-                })?
+                owner.publish(
+                    key,
+                    Some(Arc::clone(&charge)),
+                    &fence,
+                    Some(&writer_blocking),
+                    || owner.files.publish(&staging, &path),
+                )?
             } else {
                 None
             };
@@ -554,7 +673,11 @@ where
                     return Ok(Some(resident));
                 }
                 Some(Publication::Inserted(pin)) => Some(pin),
-                None => None,
+                None => {
+                    let _publication = owner.publication.lock();
+                    check_fenced(&fence, &writer_blocking)?;
+                    None
+                }
             };
             staging.unlink()?;
             let holding = match pin {
@@ -688,14 +811,28 @@ where
         &self,
         key: Layout::Key,
         charge: Option<Arc<SharedCharge>>,
+        fence: &PurgeGuard<Layout::Key>,
+        blocking: Option<&BlockingJobs>,
         commit: impl FnOnce() -> io::Result<()>,
     ) -> PublishResult<Layout, Failure, Charge> {
         let path = self.layout.object_path(&key)?;
         loop {
             let publication = self.publication.lock();
+            if let Some(generation) = fence.purged_generation() {
+                return Err(StoreError::Purged { generation });
+            }
+            if blocking.is_some_and(BlockingJobs::is_cancelled) {
+                return Err(StoreError::Interrupted);
+            }
             if let Some(pin) = self.lru.pin_resident(key) {
                 drop(publication);
                 if let Some(existing) = self.open_pinned(key, &path, pin)? {
+                    if let Some(generation) = fence.purged_generation() {
+                        return Err(StoreError::Purged { generation });
+                    }
+                    if blocking.is_some_and(BlockingJobs::is_cancelled) {
+                        return Err(StoreError::Interrupted);
+                    }
                     return Ok(Some(Publication::Existing(existing)));
                 }
                 continue;
@@ -756,14 +893,29 @@ async fn write<Output: Send + 'static, Failure: Send + 'static>(
     + 'static,
 ) -> Result<Output, StoreError<Failure>> {
     let state = Arc::new(AtomicU8::new(OPEN));
-    let _cancel = CancelOnDrop(Arc::clone(&state));
+    let cancel = CancelOnDrop(Arc::clone(&state));
     let (send, receive) = mpsc::channel(WRITER_QUEUE);
-    let writer = blocking.spawn(move || run(receive, &state));
+    let writer_state = Arc::clone(&state);
+    let writer = blocking.spawn(move || run(receive, &writer_state));
     if let Some(scope) = scope {
         scope.track(Arc::clone(blocking));
     }
 
-    while let Some(chunk) = body.chunks.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = blocking.cancelled() => {
+                drop(cancel);
+                drop(body);
+                drop(send);
+                let _ = writer.await;
+                return Err(StoreError::Interrupted);
+            }
+            chunk = body.chunks.next() => chunk,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         match chunk {
             Ok(chunk) => {
                 if send.send(Message::Chunk(chunk)).await.is_err() {
@@ -771,6 +923,7 @@ async fn write<Output: Send + 'static, Failure: Send + 'static>(
                 }
             }
             Err(failure) => {
+                drop(cancel);
                 drop(body);
                 drop(send);
                 let _ = writer.await;
@@ -780,7 +933,9 @@ async fn write<Output: Send + 'static, Failure: Send + 'static>(
     }
     let _ = send.send(Message::Finish).await;
     drop(send);
-    writer.await.map_err(io::Error::other)?
+    let outcome = writer.await.map_err(io::Error::other)?;
+    drop(cancel);
+    outcome
 }
 
 fn receive_verified<Key: ObjectKey, Failure>(
@@ -836,4 +991,217 @@ fn verify_existing<Key: ObjectKey>(file: &File, key: &Key) -> io::Result<bool> {
         offset += count as u64;
     }
     Ok(verifier.matches())
+}
+
+fn check_fenced<Key: Copy + Eq + std::hash::Hash, Failure>(
+    fence: &PurgeGuard<Key>,
+    blocking: &BlockingJobs,
+) -> Result<(), StoreError<Failure>> {
+    if let Some(generation) = fence.purged_generation() {
+        return Err(StoreError::Purged { generation });
+    }
+    if blocking.is_cancelled() {
+        return Err(StoreError::Interrupted);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use futures::stream;
+    use tokio::sync::oneshot;
+
+    use super::{Store, StoreError};
+    use crate::errors::Capacity;
+    use crate::files::{FilePolicy, GroupId, ObjectPath, PartitionLayout, UnixMode};
+    use crate::jobs::WorkScope;
+    use crate::lru::IndexKey;
+    use crate::object::{ObjectKey, ObjectSource, ObjectStream, ObjectVerifier};
+    use crate::quota::{Quota, QuotaCharge};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    struct TestKey(&'static str, &'static [u8]);
+
+    impl IndexKey for TestKey {
+        fn shard_byte(&self) -> u8 {
+            self.0.as_bytes()[0]
+        }
+    }
+
+    struct ExactVerifier(Option<&'static [u8]>);
+
+    impl ObjectVerifier for ExactVerifier {
+        fn update(&mut self, bytes: &[u8]) {
+            self.0 = self.0.and_then(|rest| rest.strip_prefix(bytes));
+        }
+
+        fn matches(self) -> bool {
+            self.0 == Some(b"")
+        }
+    }
+
+    impl ObjectKey for TestKey {
+        type Verifier = ExactVerifier;
+
+        fn byte_len(&self) -> u64 {
+            self.1.len() as u64
+        }
+
+        fn verifier(&self) -> Self::Verifier {
+            ExactVerifier(Some(self.1))
+        }
+    }
+
+    struct TestLayout;
+
+    impl PartitionLayout for TestLayout {
+        type Key = TestKey;
+
+        fn object_path(&self, key: &Self::Key) -> io::Result<ObjectPath> {
+            ObjectPath::new("shard".into(), key.0.into())
+        }
+
+        fn parse_object(&self, _: &str, _: &str, _: u64) -> Option<Self::Key> {
+            None
+        }
+
+        fn file_policy(&self, _: &Self::Key) -> FilePolicy {
+            FilePolicy {
+                mode: UnixMode::READ_USER,
+                timestamp: None,
+            }
+        }
+
+        fn directory_mode(&self) -> UnixMode {
+            UnixMode::DIR_USER
+        }
+
+        fn group(&self) -> Option<GroupId> {
+            None
+        }
+    }
+
+    struct UnitCharge;
+
+    impl QuotaCharge for UnitCharge {
+        fn mark_allocated(&mut self) {}
+    }
+
+    struct UnlimitedQuota;
+
+    impl Quota for UnlimitedQuota {
+        type Charge = UnitCharge;
+
+        fn reserve(&self, _: u64) -> Result<Self::Charge, Capacity> {
+            Ok(UnitCharge)
+        }
+    }
+
+    #[derive(Clone)]
+    struct GatedMissingSource {
+        reads: Arc<AtomicUsize>,
+        entered: Arc<parking_lot::Mutex<Option<oneshot::Sender<()>>>>,
+        release: Arc<parking_lot::Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    impl ObjectSource<TestKey> for GatedMissingSource {
+        type Failure = io::Error;
+
+        async fn read(&self, _: &TestKey) -> io::Result<Option<ObjectStream<Self::Failure>>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(tx) = self.entered.lock().take() {
+                let _ = tx.send(());
+            }
+            let rx = self.release.lock().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_flight_during_purge_cannot_cache_pre_purge_inode_for_post_purge_joiner() {
+        const KEY: TestKey = TestKey("target", b"secret-bytes");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::tempdir().unwrap();
+            let store = Arc::new(
+                Store::open(
+                    File::open(root.path()).unwrap(),
+                    TestLayout,
+                    64,
+                    UnlimitedQuota,
+                )
+                .unwrap(),
+            );
+            let upload = ObjectStream::new(
+                KEY.byte_len(),
+                stream::iter([Ok::<_, io::Error>(Bytes::from_static(KEY.1))]),
+            );
+            assert!(store.write_resident(KEY, upload, None).await.unwrap());
+            assert!(root.path().join("shard/target").is_file());
+
+            let (purge_at_hook_tx, purge_at_hook_rx) = oneshot::channel();
+            let (resume_purge_tx, resume_purge_rx) = oneshot::channel();
+            let purge_store = Arc::clone(&store);
+            let purge_task = tokio::task::spawn_blocking(move || {
+                purge_store.purge_inner(KEY, move || {
+                    let _ = purge_at_hook_tx.send(());
+                    let _ = resume_purge_rx.blocking_recv();
+                })
+            });
+
+            // Wait until `purge` has removed the resident entry and advanced the generation,
+            // immediately before `loads.poison`.
+            purge_at_hook_rx.await.unwrap();
+
+            // Register a replacement resident flight in this exact mid-purge window. Because the
+            // resident entry was already removed and unlinked, `open_resident` must miss and fall
+            // through to the upstream source instead of caching the pre-purge inode.
+            let (source_entered_tx, source_entered_rx) = oneshot::channel();
+            let (source_release_tx, source_release_rx) = oneshot::channel();
+            let source = GatedMissingSource {
+                reads: Arc::new(AtomicUsize::new(0)),
+                entered: Arc::new(parking_lot::Mutex::new(Some(source_entered_tx))),
+                release: Arc::new(parking_lot::Mutex::new(Some(source_release_rx))),
+            };
+            let scope = WorkScope::default();
+            let mut replacement = Box::pin(store.acquire(KEY, source.clone(), &scope));
+            tokio::select! {
+                ready = source_entered_rx => ready.unwrap(),
+                outcome = &mut replacement => {
+                    panic!("replacement flight must not return pre-purge resident backing: {outcome:?}");
+                }
+            }
+
+            // Let `purge` finish poisoning flights and release `publication`.
+            resume_purge_tx.send(()).unwrap();
+            assert_eq!(purge_task.await.unwrap().unwrap(), 1);
+
+            // Replacement flight started mid-purge must fail with `Purged { generation: 1 }`.
+            let _ = source_release_tx.send(());
+            let mid_err = replacement.await.unwrap_err();
+            assert!(matches!(*mid_err, StoreError::Purged { generation: 1 }));
+
+            // A post-purge acquisition must not join the mid-purge flight or see the old inode.
+            let after_err = store
+                .acquire(KEY, source.clone(), &scope)
+                .await
+                .unwrap_err();
+            assert!(matches!(*after_err, StoreError::Missing));
+            assert_eq!(source.reads.load(Ordering::Relaxed), 2);
+            assert!(store.open_local(KEY).unwrap().is_none());
+            assert!(!root.path().join("shard/target").exists());
+        })
+        .await
+        .unwrap();
+    }
 }
