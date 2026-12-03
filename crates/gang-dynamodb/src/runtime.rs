@@ -52,6 +52,7 @@ async fn exercise(control: Handle, data: Handle) -> TestResult {
     let lease = acquire_setup_lease(&fake, control.clone(), now).await?;
     let before = fake.connections();
     let database = database(&fake, control, now)?;
+    database.ensure_schema().await?;
     let public = public_listener(Arc::clone(&database), &data, now).await?;
     // These real HTTP requests execute Host::observe's repository operation on the data runtime.
     // They are the first calls on `database`, so they establish its shared SDK pooled socket.
