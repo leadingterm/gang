@@ -15,6 +15,7 @@ module "gang" {
   cidr_block                   = "10.20.0.0/16"
   hostname                     = "gang.example.com"
   cache_bucket_name            = "example-gang-cache"
+  release_tag                  = "v${regex("(?ms)^\\[workspace\\.package\\]$.*?^version = \"([^\"]+)\"$", file("${path.module}/../../../../Cargo.toml"))[0]}"
   controller_image_digest      = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   default_isa                  = "x86-64"
   trust_domain                 = "example.com"

@@ -1,7 +1,7 @@
 variable "release_tag" {
   type        = string
   default     = null
-  description = "Release tag used to resolve public images; null selects this module's version."
+  description = "Release cohort of the controller and worker images, matching this module's release. Null is allowed only when the module resolves every image. Required with controller_image_digest, images, or fleets[].image; verify the override digests against that release before apply."
 
   validation {
     condition     = var.release_tag == null ? true : can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", var.release_tag))
@@ -281,7 +281,7 @@ variable "release_repository" {
 
 variable "images" {
   type        = map(object({ owner = string, sha256 = string }))
-  description = "Image per architecture: the AMI named gang-<architecture>-<first 16 hex digits of sha256> that owner (an account id, or self for an imported image) registered. The selected AMI must carry its own ec2:SharedTag/ActionEnvironment rootfs digest. An architecture not set here uses the public image of this module's release from image_publisher."
+  description = "Image per architecture: the AMI named gang-<architecture>-<first 16 hex digits of sha256> that owner (an account id, or self for an imported image) registered. The selected AMI must carry its own ec2:SharedTag/ActionEnvironment rootfs digest. Overrides require release_tag. An architecture not set here uses the public image of this module's release from image_publisher."
   default     = {}
 
   validation {
@@ -298,7 +298,7 @@ variable "controller_instance_type" {
 
 variable "controller_image_digest" {
   type        = string
-  description = "SHA-256 digest of the controller image in the deployment's private ECR repository, required for a shared database."
+  description = "SHA-256 digest of the controller image in the deployment's private ECR repository, required for a shared database. Set release_tag to the release that supplied this digest."
   default     = null
 
   validation {
@@ -523,10 +523,10 @@ variable "scratch_mount_point" {
 
 variable "gang_settings" {
   type = object({
-    poll_interval            = optional(string, "2s")
-    client_action_timeout    = optional(string, "2m")
-    metrics_interval_seconds = optional(number, 10)
-    input_links              = optional(string, "break")
+    poll_interval         = optional(string, "2s")
+    client_action_timeout = optional(string, "2m")
+    metrics_interval      = optional(string, "10s")
+    input_links           = optional(string, "break")
     cpu = optional(object({
       headroom_percent              = optional(number)
       saturate_utilization_percent  = optional(number)
@@ -544,14 +544,20 @@ variable "gang_settings" {
   description = <<-EOT
     Gang settings owned by the generated tables. poll_interval controls reconciliation and dashboard
     observation cadence; client_action_timeout bounds client action waits. The deployment supplies
-    2s and 2m. metrics_interval_seconds controls EMF collection (10s by default).
+    2s and 2m. metrics_interval controls EMF collection (10s by default).
     input_links defaults to break rather than gang's keep to protect the CAS.
     Each value must satisfy gang's own rule; the validations repeat it for plan-time feedback.
   EOT
 
   validation {
-    condition     = var.gang_settings.metrics_interval_seconds >= 1 && var.gang_settings.metrics_interval_seconds <= 3600 && floor(var.gang_settings.metrics_interval_seconds) == var.gang_settings.metrics_interval_seconds
-    error_message = "gang_settings.metrics_interval_seconds must be a whole number from 1 to 3600."
+    condition = try(
+      (tonumber(regex("^(0*[1-9][0-9]*)(ms|s|m|h)$", var.gang_settings.metrics_interval)[0]) *
+      { ms = 1, s = 1000, m = 60000, h = 3600000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h)$", var.gang_settings.metrics_interval)[1]]) % 1000 == 0 &&
+      tonumber(regex("^(0*[1-9][0-9]*)(ms|s|m|h)$", var.gang_settings.metrics_interval)[0]) *
+      { ms = 1, s = 1000, m = 60000, h = 3600000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h)$", var.gang_settings.metrics_interval)[1]] <= 3600000,
+      false
+    )
+    error_message = "gang_settings.metrics_interval must be a whole number of seconds from 1s to 1h, such as 30s."
   }
 
   validation {
@@ -645,7 +651,7 @@ variable "extra_config_toml" {
     and CI identity providers, tunables), never bare top-level keys: a key there would join the last table. TOML tables
     already opened by this module cannot be reopened here, even for settings omitted from the template such as
     [database.sqlite].busy_timeout and [authentication.workers.mtls].certificate_ttl. The module owns
-    [metrics]: use gang_settings.metrics_interval_seconds to change the interval; the deployment name sets the namespace.
+    [metrics]: use gang_settings.metrics_interval to change the interval; the deployment name sets the namespace.
     The module always opens
     [server.http2] and owns max_connections. Unexposed settings such as receive_window retain their runtime defaults.
     For load-balanced shared databases, the

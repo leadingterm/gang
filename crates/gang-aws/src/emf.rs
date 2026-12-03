@@ -161,6 +161,8 @@ impl Buckets {
     fn from_point<T: Copy + Serialize>(point: &HistogramDataPoint<T>) -> Option<Self> {
         let min = number(point.min()?)?;
         let max = number(point.max()?)?;
+        let lower = min.as_f64()?;
+        let upper = max.as_f64()?;
         let sum = number(point.sum())?;
         let mut bounds = point.bounds();
         let mut values = Vec::new();
@@ -174,8 +176,10 @@ impl Buckets {
                 return None;
             }
             values.push(match bound {
-                Some(bound) => number(bound)?,
-                None => max.clone(),
+                Some(bound) if bound.is_nan() => return None,
+                Some(bound) if bound <= lower => min.clone(),
+                Some(bound) if bound < upper => number(bound)?,
+                _ => max.clone(),
             });
             counts.push(count);
         }
@@ -514,6 +518,31 @@ mod tests {
                     "Sum": 13.25, "Count": 3
                 }}),
             ]
+        );
+    }
+
+    #[test]
+    fn histogram_bucket_representative_stays_within_observed_range() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        let histogram = provider
+            .meter("gang.test")
+            .f64_histogram("gang.test.hist")
+            .with_unit("ms")
+            .with_boundaries(vec![10.0, 25.0])
+            .build();
+        histogram.record(12.0, &[]);
+        histogram.record(12.0, &[]);
+        provider.shutdown().unwrap();
+
+        let records = read_records(&lines);
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0]["gang.test.hist"],
+            json!({
+                "Values": [12.0], "Counts": [2], "Min": 12.0, "Max": 12.0,
+                "Sum": 24.0, "Count": 2
+            })
         );
     }
 

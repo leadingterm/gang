@@ -87,6 +87,7 @@
       SupplementaryGroups = ["systemd-journal"];
       StateDirectory = "${unit}-logs";
       StateDirectoryMode = "0700";
+      MemoryHigh = "96M";
       MemoryMax = "128M";
       CPUWeight = "idle";
       IOSchedulingClass = "idle";

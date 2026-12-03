@@ -11,7 +11,7 @@ endpoint = ${jsonencode(endpoint)}
 
 [metrics]
 namespace = ${jsonencode("Gang/${deployment}")}
-interval = ${jsonencode("${gang_settings.metrics_interval_seconds}s")}
+interval = ${jsonencode(gang_settings.metrics_interval)}
 %{ for f in fleets }
 
 [[fleets]]

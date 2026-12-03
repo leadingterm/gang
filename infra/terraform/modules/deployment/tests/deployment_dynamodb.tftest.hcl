@@ -188,6 +188,7 @@ override_data {
 }
 
 variables {
+  release_tag             = "v${regex("(?ms)^\\[workspace\\.package\\]$.*?^version = \"([^\"]+)\"$", file("../../../../Cargo.toml"))[0]}"
   client_token_providers  = ["google", "github-actions"]
   region                  = "eu-north-1"
   cidr_block              = "10.20.0.0/16"
@@ -371,6 +372,12 @@ run "rejects_multiple_controllers" {
     nat_mode         = "per_az"
   }
   expect_failures = [var.controller_count]
+}
+
+run "controller_image_digest_requires_release_tag" {
+  command = plan
+  variables { release_tag = null }
+  expect_failures = [terraform_data.config_generation]
 }
 
 run "rejects_missing_controller_image" {

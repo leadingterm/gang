@@ -1149,7 +1149,7 @@ meter provider before creating instruments. `[metrics] interval` is a whole-seco
 from `1s` to `1h`, default `10s`. The periodic reader collects on a separate thread and
 collects once more after a graceful service exit. A forced process kill does not flush.
 `[metrics] namespace` defaults to `Gang` for unmanaged configurations. The AWS deployment
-module sets it to `Gang/<deployment>` and exposes the interval as `gang_settings.metrics_interval_seconds`.
+module sets it to `Gang/<deployment>` and exposes the interval as `gang_settings.metrics_interval`.
 Use distinct namespaces for deployments in the same AWS account and region.
 Each series is written as a raw CloudWatch Embedded Metric Format (EMF) JSON line to stderr,
 independently of `GANG_LOG`. Monotonic delta sums and histograms report changes since the
@@ -1177,8 +1177,8 @@ enumerations); it does not export series with per-worker or per-operation IDs. I
 combines series at its cardinality limit, the combined series has only `overflow=true`.
 The exporter counts rejected series and warns once per instrument per process.
 A histogram exports one metric, with an ADOT-compatible `Values`/`Counts` value set and
-`Min`, `Max`, `Sum`, and `Count`. The values are the upper bounds of the occupied buckets
-(the observed maximum for the overflow bucket). Cache hold bounds are 1, 5, 10, 25, 50,
+`Min`, `Max`, `Sum`, and `Count`. The values are occupied bucket upper bounds clamped to
+the observed range (the observed maximum for the overflow bucket). Cache hold bounds are 1, 5, 10, 25, 50,
 100, 250, 500, 1000, and 5000 milliseconds. Percentiles are bucket-based estimates, not
 percentiles of the individual observations.
 
@@ -1383,7 +1383,7 @@ AWS event delivery is opt-in: `aws_events_enabled` defaults to `false`. When ena
 
 Queue retention is set by `aws_events_retention_seconds` (default `86400`) and `aws_events_dead_letter_retention_seconds` (default `345600`): each is an integer from 60 to 1209600 seconds, and dead-letter retention must be at least main-queue retention. `aws_events_max_receive_count` defaults to 5 and is an integer from 1 to 1000.
 
-The `deployment` module defaults to Gang's public images of its own version; a plain deployment sets no image values. `image_publisher` selects the publishing AWS account and `release_repository` the GitHub release repository. `images` overrides images per architecture with an owner and SHA-256, and `fleets[].image` overrides an individual fleet's image in the same form. At plan time the `hashicorp/http` provider reads the release's `SHA256SUMS` over HTTPS from `release_tag`, or by default tag `v<version>` from the repository's `Cargo.toml`; the module finds the publisher's AMI named for that digest and requires its shared SHA-256 tag to match. Outside a release, planning fails unless `images` covers every architecture used that is not overridden per fleet. The `images_current` check warns when an image is deprecated within six months and names its deregistration date. An account with Allowed AMIs enabled must admit the publisher. The `images` output gives the resolved AMI ID for the controller and each fleet.
+The `deployment` module defaults to Gang's public images of its own version; a plain deployment sets no image values. `image_publisher` selects the publishing AWS account and `release_repository` the GitHub release repository. `images` overrides images per architecture with an owner and SHA-256, and `fleets[].image` overrides an individual fleet's image in the same form. At plan time the `hashicorp/http` provider reads `SHA256SUMS` over HTTPS for the module's release tag, `v<version>` from the repository's `Cargo.toml`; the module finds the publisher's AMI named for that digest and requires its shared SHA-256 tag to match. Image overrides, including `controller_image_digest`, must declare this same `release_tag`; a different or missing declaration fails planning. The declaration does not authenticate opaque digests: verify each override against the declared release before apply. The `images_current` check warns when an image is deprecated within six months and names its deregistration date. An account with Allowed AMIs enabled must admit the publisher. The `images` output gives the resolved AMI ID for the controller and each fleet.
 For shared databases, deployment input `controller_image_digest` supplies the immutable ARM64 image digest for the private ECR repository, and `controller_stop_timeout_seconds` defaults to 2460. The child controller module uses shape `service` rather than `group`, accepts a typed `target_groups` map of ARN and port, and defaults `stop_timeout_seconds` to 2460. The deployment's `controller_target_group_arns` output remains a list. The service host uses the ECS-optimized AL2023 ARM64 AMI from SSM unless `ecs_ami_id` overrides it; `ami_id` applies only to the SQLite instance.
 
 For a fresh shared-database deployment, let `GANG=module.gang`, `C=$GANG.module.controller` and `CONFIG=$GANG.aws_ssm_parameter.config_generation`, substituting the caller's actual module address. First provision the foundation and configuration dependencies through a reviewed non-consumer bootstrap: a newly created CA key, NLB ENIs or issuer identifiers can otherwise leave the rendered configuration unknown at plan time. Once those dependencies exist, review and apply a targeted bootstrap of `$C.aws_ecr_repository.controller` and `$CONFIG`; the latter pulls in the local generation marker. Extract the plan-known configuration with `gang deploy configuration` and validate it with `gang config check`. Missing or unknown configuration fails closed and must not bypass validation. Then make and review a normal full plan; the existing deploy workflow verifies and pushes the release image to the now-known repository before applying that plan. The old ASG snapshot and copied inline policy described in the migration procedure below are only needed for an existing deployment, not a fresh one. Existing v0.3.8 deployments already have these foundations. A mocked fresh baseline is not proof of real AWS resource creation.
@@ -1434,10 +1434,16 @@ put metric data.
 Fluent Bit retries independently of Gang, with a persistent journal cursor and separate
 filesystem limits of 64 MB for journals and 4 MB for diagnostics. At the limit it drops
 the oldest queued chunks and counts their records in `fluentbit_output_dropped_records_total`.
-The shipper sends its counters to the same log group each minute; in Logs Insights, filter
-on `ispresent(fluentbit_output_dropped_records_total) and name = "gang-journal"` and read
-the cumulative count by `@logStream` (it resets on shipper restart). Delivery is best effort;
-instance termination can lose an unsent batch.
+The shipper starts reclaiming memory at 96 MiB, below its 128 MiB hard limit.
+The shipper sends its counters to the same log group each minute. Query the latest
+cumulative journal drop count per instance in Logs Insights (it resets on shipper restart):
+
+```text
+filter ispresent(fluentbit_output_dropped_records_total) and name = "gang-journal"
+| stats latest(fluentbit_output_dropped_records_total) as dropped by @logStream
+```
+
+Delivery is best effort; instance termination can lose an unsent batch.
 Operators can read journals centrally after replacing instances with the new image and launch
 configuration. Unmanaged hosts emit the same EMF lines locally and provide their own shipping.
 
