@@ -11,7 +11,7 @@ use gang_clock::Tick;
 use gang_config::HeadroomTuning;
 use gang_types::{FleetCountError, FleetSet, MAX_FLEETS};
 
-use crate::operations::OperationKey;
+use crate::operations::{Operation, OperationKey, Operations};
 use crate::pending::{Block, Pending};
 use crate::qos::PriorityTier;
 use crate::workers::WorkerKey;
@@ -198,7 +198,13 @@ struct HeadroomHold {
     head: QueueKey,
     worker: WorkerKey,
     started_at: Tick,
-    shadow: Option<Tick>,
+    shadow: Option<BackfillShadow>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BackfillShadow {
+    Active(Tick),
+    Drained(Tick),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -265,6 +271,7 @@ pub struct OperationQueue {
     by_fleet: Vec<FleetQueue>,
     headroom_tuning: HeadroomTuning,
     backfill_cleanup_grace: Duration,
+    released_backfills: Vec<WorkerKey>,
     headroom_scan_limit: usize,
     headroom_now: Tick,
     headroom_events: [HeadroomEvents; PriorityTier::DISPATCH_ORDER.len()],
@@ -278,6 +285,7 @@ impl Default for OperationQueue {
             by_fleet: vec![FleetQueue::default(); MAX_FLEETS],
             headroom_tuning: HeadroomTuning::default(),
             backfill_cleanup_grace: Duration::ZERO,
+            released_backfills: Vec::new(),
             headroom_scan_limit: 256,
             headroom_now: Tick::ORIGIN,
             headroom_events: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
@@ -301,6 +309,7 @@ impl OperationQueue {
             by_fleet: vec![FleetQueue::default(); fleet_count],
             headroom_tuning: HeadroomTuning::default(),
             backfill_cleanup_grace: Duration::ZERO,
+            released_backfills: Vec::new(),
             headroom_scan_limit: 256,
             headroom_now: Tick::ORIGIN,
             headroom_events: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
@@ -356,9 +365,6 @@ impl OperationQueue {
     ) -> bool {
         let entry = QueueKey::new(priority, seq, key);
         let removed = self.global.remove(&entry);
-        if removed {
-            self.pending.remove(entry);
-        }
         for fleet in candidates {
             self.release_headroom_for(fleet, entry, HeadroomRelease::Removed);
             if let Some(index) = self.by_fleet.get_mut(fleet) {
@@ -437,12 +443,19 @@ impl OperationQueue {
             .filter(|entry| entry.tier() == tier)
     }
 
-    pub(crate) fn record_block(&mut self, entry: QueueKey, block: Block) {
-        self.pending.set(entry, block);
+    pub(crate) fn record_block(
+        &mut self,
+        operations: &mut Operations,
+        entry: QueueKey,
+        block: Block,
+    ) {
+        if let Some(op) = operations.get_mut(entry.key) {
+            self.pending.set(op, Some(block));
+        }
     }
 
-    pub(crate) fn pending_block(&self, key: OperationKey) -> Option<Block> {
-        self.pending.get(key)
+    pub(crate) fn clear_block(&mut self, op: &mut Operation) {
+        self.pending.set(op, None);
     }
 
     /// Counts queued operations by the tier and reason from their last placement pass.
@@ -458,6 +471,7 @@ impl OperationQueue {
 
     pub(crate) fn mark_scan_limit(
         &mut self,
+        operations: &mut Operations,
         fleet: usize,
         previous: &[Option<QueueKey>; PriorityTier::DISPATCH_ORDER.len()],
     ) {
@@ -472,9 +486,9 @@ impl OperationQueue {
                 None => entries.first(),
             };
             if let Some(&entry) = next
-                && self.pending.get(entry.key).is_none()
+                && let Some(op) = operations.get_mut(entry.key)
             {
-                self.pending.set(entry, Block::BeyondScanLimit);
+                self.pending.set(op, Some(Block::BeyondScanLimit));
             }
         }
     }
@@ -519,7 +533,10 @@ impl OperationQueue {
         let Some(index) = self.by_fleet.get_mut(fleet) else {
             return;
         };
-        if index.headroom[tier.dispatch_index()].hold.take().is_some() {
+        if let Some(hold) = index.headroom[tier.dispatch_index()].hold.take() {
+            if hold.shadow.is_some() {
+                self.released_backfills.push(hold.worker);
+            }
             let events = &mut self.headroom_events[tier.dispatch_index()];
             let count = match reason {
                 HeadroomRelease::Dispatched => &mut events.dispatched,
@@ -561,6 +578,10 @@ impl OperationQueue {
         self.headroom_tuning.max_backfill_preemptions.get()
     }
 
+    pub(crate) fn min_backfill_samples(&self) -> std::num::NonZeroU32 {
+        self.headroom_tuning.min_backfill_samples
+    }
+
     pub(crate) fn allows_backfill_credit(
         &self,
         fleet: usize,
@@ -580,18 +601,51 @@ impl OperationQueue {
         self.headroom_now
     }
 
-    pub(crate) fn backfill_shadow(&self, fleet: usize, head: QueueKey) -> Option<Tick> {
+    /// Returns the active shadow time of a held queue entry, if it has speculative leases.
+    #[must_use]
+    pub fn backfill_shadow(&self, fleet: usize, head: QueueKey) -> Option<Tick> {
+        match self.shadow(fleet, head)? {
+            BackfillShadow::Active(shadow) => Some(shadow),
+            BackfillShadow::Drained(_) => None,
+        }
+    }
+
+    pub(crate) fn last_backfill_shadow(&self, fleet: usize, head: QueueKey) -> Option<Tick> {
+        match self.shadow(fleet, head)? {
+            BackfillShadow::Active(shadow) | BackfillShadow::Drained(shadow) => Some(shadow),
+        }
+    }
+
+    fn shadow(&self, fleet: usize, head: QueueKey) -> Option<BackfillShadow> {
         let hold = self.by_fleet.get(fleet)?.headroom[head.tier().dispatch_index()].hold?;
         (hold.head == head).then_some(hold.shadow).flatten()
     }
 
     pub(crate) fn record_backfill_shadow(&mut self, fleet: usize, head: QueueKey, shadow: Tick) {
-        if let Some(index) = self.by_fleet.get_mut(fleet)
-            && let Some(hold) = &mut index.headroom[head.tier().dispatch_index()].hold
-            && hold.head == head
+        if let Some(hold) = self.backfill_hold_mut(fleet, head)
+            && !matches!(hold.shadow, Some(BackfillShadow::Active(_)))
         {
-            hold.shadow.get_or_insert(shadow);
+            hold.shadow = Some(BackfillShadow::Active(shadow));
         }
+    }
+
+    pub(crate) fn retire_backfill_shadow(&mut self, fleet: usize, head: QueueKey) {
+        if let Some(hold) = self.backfill_hold_mut(fleet, head)
+            && let Some(BackfillShadow::Active(shadow)) = hold.shadow
+        {
+            hold.shadow = Some(BackfillShadow::Drained(shadow));
+        }
+    }
+
+    pub(crate) fn take_released_backfill(&mut self) -> Option<WorkerKey> {
+        self.released_backfills.pop()
+    }
+
+    fn backfill_hold_mut(&mut self, fleet: usize, head: QueueKey) -> Option<&mut HeadroomHold> {
+        self.by_fleet.get_mut(fleet)?.headroom[head.tier().dispatch_index()]
+            .hold
+            .as_mut()
+            .filter(|hold| hold.head == head)
     }
 
     pub(crate) fn headroom_deadline(&self) -> Option<Tick> {
@@ -743,25 +797,6 @@ mod tests {
     fn test_key(slab: &mut Slab<u8>, tag: u8) -> OperationKey {
         let (index, generation) = slab.insert(tag).expect("slab insert");
         OperationKey::from_raw(index, generation)
-    }
-
-    #[test]
-    fn scan_frontier_does_not_overwrite_a_placement_decision() {
-        let mut queue = OperationQueue::new(2).expect("queue");
-        let fleets = FleetSet::try_from_indices([0, 1]).expect("fleets");
-        let gate = OperationKey::from_raw(0, 0);
-        let interactive = OperationKey::from_raw(1, 0);
-        queue.enqueue(gate, fleets, 200, 0);
-        queue.enqueue(interactive, fleets, 100, 1);
-        queue.record_block(QueueKey::new(200, 0, gate), Block::Disk);
-
-        queue.mark_scan_limit(1, &[None; PriorityTier::DISPATCH_ORDER.len()]);
-
-        assert_eq!(queue.pending_block(gate), Some(Block::Disk));
-        assert_eq!(
-            queue.pending_block(interactive),
-            Some(Block::BeyondScanLimit)
-        );
     }
 
     #[test]

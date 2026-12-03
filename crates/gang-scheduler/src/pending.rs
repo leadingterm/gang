@@ -1,8 +1,6 @@
-use std::collections::HashMap;
-
 use gang_spi::PendingReason;
 
-use crate::operations::{OperationKey, Operations};
+use crate::operations::{Operation, Operations};
 use crate::qos::PriorityTier;
 use crate::queue::QueueKey;
 use crate::workers::WorkerKey;
@@ -62,33 +60,24 @@ impl Block {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Pending {
-    entries: HashMap<OperationKey, Block>,
     counts: [[u64; Block::LABELS.len()]; PriorityTier::DISPATCH_ORDER.len()],
     pub(crate) revision: u64,
 }
 
 impl Pending {
-    pub(crate) fn set(&mut self, entry: QueueKey, block: Block) {
-        let counts = &mut self.counts[entry.tier().dispatch_index()];
-        if let Some(previous) = self.entries.insert(entry.key, block) {
-            if previous.index() == block.index() {
-                return;
-            }
+    pub(crate) fn set(&mut self, op: &mut Operation, block: Option<Block>) {
+        let previous = std::mem::replace(&mut op.pending_block, block);
+        if previous.map(Block::index) == block.map(Block::index) {
+            return;
+        }
+        let counts = &mut self.counts[PriorityTier::from_priority(op.priority).dispatch_index()];
+        if let Some(previous) = previous {
             counts[previous.index()] -= 1;
         }
-        counts[block.index()] += 1;
-        self.revision = self.revision.wrapping_add(1);
-    }
-
-    pub(crate) fn remove(&mut self, entry: QueueKey) {
-        if let Some(previous) = self.entries.remove(&entry.key) {
-            self.counts[entry.tier().dispatch_index()][previous.index()] -= 1;
-            self.revision = self.revision.wrapping_add(1);
+        if let Some(block) = block {
+            counts[block.index()] += 1;
         }
-    }
-
-    pub(crate) fn get(&self, key: OperationKey) -> Option<Block> {
-        self.entries.get(&key).copied()
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(crate) fn counts(&self) -> impl Iterator<Item = (PriorityTier, &'static str, u64)> + '_ {

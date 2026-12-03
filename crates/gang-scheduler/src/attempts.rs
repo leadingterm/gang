@@ -20,6 +20,7 @@ use gang_types::{
 };
 
 use crate::admission::ActionProfile;
+use crate::backfill::{BackfillKind, BackfillLease};
 use crate::capacity::CapacityCatalog;
 use crate::durations::ActionDurations;
 use crate::escalation::{
@@ -297,7 +298,8 @@ pub struct Attempt {
     owns_operation: bool,
     /// Whether the phase deadline already emitted its kill directive.
     deadline_expired: bool,
-    backfill_preempted: bool,
+    backfill_lease: Option<BackfillLease>,
+    backfill_cleanup_deadline: Option<Tick>,
     cpu_time: Option<Duration>,
 }
 
@@ -326,7 +328,19 @@ impl Attempt {
     }
 
     pub(crate) const fn backfill_preempted(&self) -> bool {
-        self.backfill_preempted
+        self.backfill_cleanup_deadline.is_some()
+    }
+
+    /// Returns the lease of this attempt, if it is still speculative.
+    #[must_use]
+    pub const fn backfill_lease(&self) -> Option<BackfillLease> {
+        self.backfill_lease
+    }
+
+    /// Deadline for releasing reservations after a speculative revocation.
+    #[must_use]
+    pub const fn backfill_cleanup_deadline(&self) -> Option<Tick> {
+        self.backfill_cleanup_deadline
     }
 }
 
@@ -745,7 +759,13 @@ impl Attempts {
             accepted_at: None,
             owns_operation: true,
             deadline_expired: false,
-            backfill_preempted: false,
+            backfill_lease: match assignment.backfill {
+                Some(BackfillKind::Speculative { holder, shadow }) => {
+                    Some(BackfillLease { holder, shadow })
+                }
+                _ => None,
+            },
+            backfill_cleanup_deadline: None,
             cpu_time: None,
         };
         let (index, generation) = self.slab.insert(attempt)?;
@@ -779,7 +799,7 @@ impl Attempts {
         attempt.accepted_at = Some(now);
 
         let publish = if attempt.owns_operation
-            && !attempt.backfill_preempted
+            && !attempt.backfill_preempted()
             && operations
                 .get(attempt.operation)
                 .is_some_and(|op| op.stage == OperationStage::Running)
@@ -850,7 +870,7 @@ impl Attempts {
                 worker: attempt.worker,
                 reason,
                 disk_hold_set,
-                preempted: attempt.backfill_preempted,
+                preempted: attempt.backfill_preempted(),
             }
         } else {
             DeclineOutcome::DroppedTerminal {
@@ -1066,7 +1086,9 @@ impl Attempts {
             && operations
                 .get(attempt.operation)
                 .is_some_and(|op| op.stage == OperationStage::Running);
-        if attempt.backfill_preempted {
+        if attempt.backfill_preempted()
+            && !(is_active_op && matches!(report.status, CompletionStatus::Ok))
+        {
             let requeued = is_active_op && operations.requeue(attempt.operation, queue);
             return CompletedOutcome::BackfillPreempted {
                 attempt_key: key,
@@ -1158,7 +1180,7 @@ impl Attempts {
     ) -> AckTimeoutOutcome {
         let Some(phase) = self
             .get(attempt_key)
-            .filter(|a| !a.backfill_preempted)
+            .filter(|a| !a.backfill_preempted())
             .map(|a| a.phase)
         else {
             return AckTimeoutOutcome::Stale;
@@ -1239,7 +1261,7 @@ impl Attempts {
             let Some(attempt) = self.slab.get_mut(attempt_key.index, attempt_key.generation) else {
                 return AttemptDeadlineOutcome::Stale;
             };
-            if attempt.backfill_preempted
+            if attempt.backfill_preempted()
                 || attempt.deadline_expired
                 || (!attempt.owns_operation && attempt.phase != AttemptPhase::Executed)
             {
@@ -1298,6 +1320,25 @@ impl Attempts {
         operations: &mut Operations,
         queue: &mut OperationQueue,
     ) -> WorkerLossOutcome {
+        self.remove_worker_attempts(worker, Some(max_worker_loss_retries), operations, queue)
+    }
+
+    pub(crate) fn on_worker_fenced(
+        &mut self,
+        worker: WorkerKey,
+        operations: &mut Operations,
+        queue: &mut OperationQueue,
+    ) -> WorkerLossOutcome {
+        self.remove_worker_attempts(worker, None, operations, queue)
+    }
+
+    fn remove_worker_attempts(
+        &mut self,
+        worker: WorkerKey,
+        max_worker_loss_retries: Option<NonZeroU32>,
+        operations: &mut Operations,
+        queue: &mut OperationQueue,
+    ) -> WorkerLossOutcome {
         let mut outcome = WorkerLossOutcome::default();
         let Some(keys) = self.by_worker.remove(&worker) else {
             return outcome;
@@ -1311,7 +1352,7 @@ impl Attempts {
                 self.active_by_op.remove(&attempt.operation);
             }
             outcome.removed_attempts.push(key);
-            if attempt.backfill_preempted {
+            if attempt.backfill_preempted() {
                 outcome.wasted_cpu = outcome
                     .wasted_cpu
                     .saturating_add(attempt.cpu_time.unwrap_or_default());
@@ -1323,12 +1364,11 @@ impl Attempts {
             if !attempt.owns_operation {
                 continue;
             }
-            let (requeued, failed) = apply_worker_loss(
-                attempt.operation,
-                max_worker_loss_retries,
-                operations,
-                queue,
-            );
+            let (requeued, failed) = if let Some(max_retries) = max_worker_loss_retries {
+                apply_worker_loss(attempt.operation, max_retries, operations, queue)
+            } else {
+                (operations.requeue(attempt.operation, queue), None)
+            };
             if requeued {
                 outcome.requeued.push(attempt.operation);
             }
@@ -1342,15 +1382,17 @@ impl Attempts {
     pub(crate) fn preempt_backfill(
         &mut self,
         attempt_key: AttemptKey,
+        cleanup_deadline: Tick,
         operations: &mut Operations,
     ) -> Option<BackfillRevocation> {
         let attempt = self
             .slab
             .get_mut(attempt_key.index, attempt_key.generation)?;
-        if attempt.backfill_preempted {
+        if attempt.backfill_preempted() {
             return None;
         }
-        attempt.backfill_preempted = true;
+        attempt.backfill_lease = None;
+        attempt.backfill_cleanup_deadline = Some(cleanup_deadline);
         if attempt.owns_operation
             && let Some(op) = operations.get_mut(attempt.operation)
             && op.stage == OperationStage::Running
@@ -1366,6 +1408,12 @@ impl Attempts {
             attempt_id: attempt.id.clone(),
             reason: KillReason::Cancelled,
         }))
+    }
+
+    pub(crate) fn set_backfill_lease(&mut self, key: AttemptKey, lease: Option<BackfillLease>) {
+        if let Some(attempt) = self.slab.get_mut(key.index, key.generation) {
+            attempt.backfill_lease = lease;
+        }
     }
 
     /// Cancels `op_key` immediately (`CancelOperation`): dequeues if queued, or marks `Cancelled`
@@ -1408,7 +1456,7 @@ impl Attempts {
             .slab
             .get_mut(attempt_key.index, attempt_key.generation)?;
         attempt.owns_operation = false;
-        if attempt.backfill_preempted {
+        if attempt.backfill_preempted() {
             return None;
         }
         Some(KillDirective {
@@ -2352,7 +2400,11 @@ mod tests {
                 Duration::from_mins(10),
             )
             .expect("dispatch");
-        assert!(env.attempts.preempt_backfill(key, &mut env.ops).is_some());
+        assert!(
+            env.attempts
+                .preempt_backfill(key, now(12).tick, &mut env.ops)
+                .is_some()
+        );
         let loss =
             env.attempts
                 .on_worker_lost(env.worker, NonZeroU32::MIN, &mut env.ops, &mut env.queue);
@@ -2399,8 +2451,16 @@ mod tests {
             disk: Bytes::gib(8),
         };
         let (op, profile, id, key) = dispatch_test_backfill(&mut env, res);
-        assert!(env.attempts.preempt_backfill(key, &mut env.ops).is_some());
-        assert!(env.attempts.preempt_backfill(key, &mut env.ops).is_none());
+        assert!(
+            env.attempts
+                .preempt_backfill(key, now(12).tick, &mut env.ops)
+                .is_some()
+        );
+        assert!(
+            env.attempts
+                .preempt_backfill(key, now(12).tick, &mut env.ops)
+                .is_none()
+        );
         assert_eq!(env.ops.get(op).expect("op").backfill_preemptions, 1);
         assert_eq!(
             env.workers
@@ -2460,7 +2520,11 @@ mod tests {
             CompletedReport {
                 attempt_id: &id,
                 now: now(12),
-                status: CompletionStatus::Ok,
+                status: CompletionStatus::Failed(WorkerFailure {
+                    code: WorkerFailureCode::Permanent(1),
+                    message: String::new(),
+                    details: Vec::new(),
+                }),
                 profile: &profile,
                 execution_timestamps: None,
             },

@@ -43,21 +43,24 @@ percentile_cap = 60
 fn backfill_headroom_settings_are_positive_and_defaulted() {
     let defaults: ActionsConfig = toml::from_str("").expect("defaults");
     assert_eq!(defaults.headroom.max_backfill_preemptions.get(), 1);
+    assert_eq!(defaults.headroom.min_backfill_samples.get(), 5);
     assert_eq!(
         defaults.headroom.backfill_cleanup_grace.get(),
         Duration::from_secs(15)
     );
 
     let configured: ActionsConfig =
-        toml::from_str("[headroom]\nmax_backfill_preemptions = 3\nbackfill_cleanup_grace = '7s'")
+        toml::from_str("[headroom]\nmax_backfill_preemptions = 3\nmin_backfill_samples = 10\nbackfill_cleanup_grace = '7s'")
             .expect("configured headroom");
     assert_eq!(configured.headroom.max_backfill_preemptions.get(), 3);
+    assert_eq!(configured.headroom.min_backfill_samples.get(), 10);
     assert_eq!(
         configured.headroom.backfill_cleanup_grace.get(),
         Duration::from_secs(7)
     );
     for text in [
         "[headroom]\nmax_backfill_preemptions = 0",
+        "[headroom]\nmin_backfill_samples = 0",
         "[headroom]\nbackfill_cleanup_grace = '0s'",
         "[headroom]\nunknown = 1",
     ] {

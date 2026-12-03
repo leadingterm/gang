@@ -1,7 +1,7 @@
 //! Golden-fixture tests proving byte-for-byte parity with the `NativeLink` v1 learned-history
 //! wire format, `SHA-256` keys, and shaped resource/duration reservations.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_clock::Timestamp;
@@ -165,7 +165,9 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         Some(Duration::from_millis(1_200))
     );
     assert_eq!(
-        median.durations_mut().p99("//app:bin", "CppCompile", now),
+        median
+            .durations_mut()
+            .p99("//app:bin", "CppCompile", now, NonZeroU32::MIN),
         None
     );
 
@@ -251,7 +253,7 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
     assert_eq!(
         restored_fresh
             .durations_mut()
-            .p99("//app:bin", "CppCompile", now),
+            .p99("//app:bin", "CppCompile", now, NonZeroU32::MIN),
         Some(Duration::from_millis(2_047))
     );
 

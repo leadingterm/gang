@@ -637,7 +637,7 @@ mod harness {
                         .find_map(|(head, held)| (held == worker).then_some(head))
                 },
             );
-            if let Some((worker, Some(gang_scheduler::BackfillKind::Speculative { shadow }))) =
+            if let Some((worker, Some(gang_scheduler::BackfillKind::Speculative { shadow, .. }))) =
                 assigned
             {
                 assert!(
@@ -1120,6 +1120,7 @@ mod harness {
                     | Effect::RecordObservation(_)
                     | Effect::RecordAttempt { .. }
                     | Effect::BackfillPreemptions(_)
+                    | Effect::BackfillFenceRefused { .. }
                     | Effect::BackfillWastedCpu(_)
                     | Effect::BackfillHeadStarted { .. } => {}
                 }
@@ -1169,7 +1170,7 @@ mod harness {
                     operation == head.key
                         || PriorityTier::from_priority(op.priority)
                             > PriorityTier::from_priority(head.priority.0)
-                        || matches!(backfill, Some(gang_scheduler::BackfillKind::Speculative { shadow }) if now.tick < shadow && shadow < deadline),
+                        || matches!(backfill, Some(gang_scheduler::BackfillKind::Speculative { shadow, .. }) if now.tick < shadow && shadow < deadline),
                     "seed={} step={} ({context}): {operation:?} refilled {worker:?} through {head:?}",
                     self.seed,
                     self.step
@@ -1304,6 +1305,34 @@ mod harness {
                 );
                 assert!(attempts.worker_attempts(att.worker).contains(&att_key));
                 assert_eq!(attempts.lookup_id(&att.id), Some(att_key));
+                if let Some(lease) = att.backfill_lease() {
+                    let fleet = workers.get(att.worker).expect("worker").fleet;
+                    let queue = self.scheduler.queue();
+                    let holder = queue
+                        .headrooms(fleet)
+                        .find_map(|(head, worker)| {
+                            (worker == att.worker && head.key == lease.holder).then_some(head)
+                        })
+                        .expect("every speculative lease must have a live hold");
+                    assert!(
+                        lease.shadow
+                            <= queue.backfill_shadow(fleet, holder).expect("active shadow")
+                    );
+                }
+                if context == "on_timer"
+                    && let Some(cleanup) = att.backfill_cleanup_deadline()
+                {
+                    assert!(
+                        cleanup > self.now().tick
+                            || workers
+                                .get(att.worker)
+                                .expect("worker")
+                                .drain
+                                .blocks_assignment(),
+                        "seed={}: overdue cleanup is still charged to an eligible worker",
+                        self.seed
+                    );
+                }
                 if att.owns_operation() {
                     let op = ops.get(att.operation).expect("owned attempt op exists");
                     assert_eq!(op.stage, OperationStage::Running);
@@ -2230,21 +2259,37 @@ mod harness {
         head_priority: i32,
         completion_timeout: Duration,
     ) -> (Sim, WorkerKey, OperationKey, AttemptId) {
+        easy_fixture_with_timeouts(
+            learned_short_job,
+            head_priority,
+            completion_timeout,
+            Duration::from_mins(5),
+        )
+    }
+
+    fn easy_fixture_with_timeouts(
+        learned_short_job: bool,
+        head_priority: i32,
+        completion_timeout: Duration,
+        ack_timeout: Duration,
+    ) -> (Sim, WorkerKey, OperationKey, AttemptId) {
         let catalog = headroom_catalog();
         let mut policy = sim_policy(125);
         policy.completion_timeout = completion_timeout;
         policy.worker_timeout = Duration::from_mins(5);
-        policy.attempt_budget = Duration::from_secs(30);
-        policy.dispatch_ack_timeout = Duration::from_mins(5);
+        policy.attempt_budget = Duration::from_secs(60);
+        policy.dispatch_ack_timeout = ack_timeout;
         policy.client_action_timeout = Duration::from_mins(5);
         let mut learned =
             Learned::new(&policy.actions, &policy.scaling, catalog.len()).expect("learned");
         let durations = learned.histories_mut().durations_mut();
         let wall = Timestamp::from_unix_millis(INITIAL_WALL_MS);
         durations.record("", "OriginalBlocker", 12_000, wall);
-        durations.record("", "LongBackfill", 20_000, wall);
-        if learned_short_job {
-            durations.record("", "ShortBackfill", 2_000, wall);
+        for _ in 0..5 {
+            durations.record("//easy:cell", "LongBackfill", 20_000, wall);
+            if learned_short_job {
+                durations.record("//easy:cell", "ShortBackfill", 2_000, wall);
+            }
         }
         let mut sim = Sim::with_learned(125, catalog, policy, learned);
         let worker = sim
@@ -2269,11 +2314,153 @@ mod harness {
 
     fn submit_backfill(sim: &mut Sim, name: &str, mnemonic: &str, priority: i32) -> OperationKey {
         let mut request = headroom_request(name, priority, 8);
+        request.target = Some(TargetLabel::try_new("//easy:cell").expect("target"));
         request.mnemonic = Some(Mnemonic::try_new(mnemonic).expect("mnemonic"));
+        let eligible_holder = sim
+            .scheduler
+            .queue()
+            .headroom(0)
+            .is_some_and(|(head, worker)| {
+                let holder = sim.scheduler.operations().get(head.key).expect("holder");
+                let worker = sim.scheduler.workers().get(worker).expect("worker");
+                gang_scheduler::is_eligible(worker, holder)
+            });
         sim.effects.clear();
-        sim.scheduler
+        let operation = sim
+            .scheduler
             .execute(sim.now(), request, &mut sim.effects)
-            .expect("candidate")
+            .expect("candidate");
+        assert!(!eligible_holder || !sim.effects.iter().any(|effect| matches!(effect, Effect::AssignWorker { operation: key, backfill: Some(gang_scheduler::BackfillKind::Speculative { .. }), .. } if *key == operation)), "an eligible holder must not grant a lease");
+        sim.check_attempt_indices("backfill arrival");
+        operation
+    }
+
+    fn lease(sim: &Sim, operation: OperationKey) -> Option<gang_scheduler::BackfillLease> {
+        let attempts = sim.scheduler.attempts();
+        attempts
+            .get(attempts.active_for_operation(operation)?)?
+            .backfill_lease()
+    }
+
+    #[test]
+    fn releasing_hold_without_successor_disarms_backfill_without_preempting() {
+        let (mut sim, _, head, _) = easy_fixture(true);
+        let short = submit_backfill(&mut sim, "operations/released-lease", "ShortBackfill", 100);
+        let old = lease(&sim, short).expect("speculative assignment");
+        sim.scheduler.cancel(sim.now(), head, &mut sim.effects);
+        assert!(sim.scheduler.queue().headroom(0).is_none());
+        assert!(lease(&sim, short).is_none());
+        sim.advance_to_tick(old.shadow);
+        sim.action_timer_sweep();
+        assert!(
+            !sim.effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::KillWorker { .. }))
+        );
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(short)
+                .is_some()
+        );
+        assert!(
+            !sim.effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::BackfillPreemptions(_)))
+        );
+    }
+
+    #[test]
+    fn gate_displacement_transfers_the_lease_without_extending_it() {
+        let (mut sim, worker, head, _) =
+            easy_fixture_with_policy(true, 100, Duration::from_secs(20));
+        let short = submit_backfill(&mut sim, "operations/inherited-lease", "ShortBackfill", 10);
+        let old = lease(&sim, short).expect("speculative assignment");
+        assert_eq!(old.holder, head);
+        sim.advance_clock(1_000, false);
+        let gate = sim
+            .execute_request(headroom_request("operations/displacing-gate", 200, 60))
+            .expect("Gate queues");
+        assert_eq!(sim.scheduler.queue().headroom(0).unwrap().0.key, gate);
+        let new = lease(&sim, short).expect("lease still protects the Gate holder");
+        assert_eq!(new.holder, gate);
+        assert!(new.shadow <= old.shadow);
+        let (_, attempt) = running_attempt(&sim, short);
+        sim.advance_to_tick(new.shadow);
+        sim.action_timer_sweep();
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { worker: key, attempt_id, .. } if *key == worker && *attempt_id == attempt)));
+    }
+
+    #[test]
+    fn the_last_completed_lease_allows_a_fresh_shadow() {
+        let (mut sim, worker, head, _) =
+            easy_fixture_with_policy(true, 100, Duration::from_secs(20));
+        let first = submit_backfill(&mut sim, "operations/first-lease", "ShortBackfill", 10);
+        let old = lease(&sim, first).expect("first lease");
+        let (_, attempt_id) = running_attempt(&sim, first);
+        sim.advance_clock(1_000, false);
+        let ordinary =
+            submit_backfill(&mut sim, "operations/later-blocker", "OriginalBlocker", 200);
+        assert!(lease(&sim, ordinary).is_none());
+        assert_eq!(running_attempt(&sim, ordinary).0, worker);
+        assert_eq!(lease(&sim, first), Some(old));
+        sim.deliver_worker_event(
+            worker,
+            WorkerEvent::Completed(WorkerCompleted {
+                attempt_id,
+                status: CompletionStatus::Ok,
+                execution_timestamps: None,
+            }),
+            "first lease completed",
+            true,
+        );
+        let second = submit_backfill(&mut sim, "operations/new-shadow", "ShortBackfill", 10);
+        let next = lease(&sim, second).expect("fresh projection");
+        assert_eq!(next.holder, head);
+        assert_eq!(next.shadow, old.shadow + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn speculative_offers_keep_the_ack_timeout_and_the_reservation() {
+        let ack_timeout = Duration::from_secs(3);
+        let (mut sim, worker, _, blocker) =
+            easy_fixture_with_timeouts(true, 200, Duration::from_secs(20), ack_timeout);
+        sim.deliver_worker_event(
+            worker,
+            WorkerEvent::Accept {
+                attempt_id: blocker,
+            },
+            "original blocker acknowledged",
+            true,
+        );
+        let fill = submit_backfill(
+            &mut sim,
+            "operations/unacknowledged-fill",
+            "ShortBackfill",
+            100,
+        );
+        let lease = lease(&sim, fill).expect("speculative assignment");
+        let (_, attempt) = running_attempt(&sim, fill);
+        let reserved = sim
+            .scheduler
+            .workers()
+            .get(worker)
+            .unwrap()
+            .ledger
+            .reserved();
+        sim.advance_to_tick(sim.now().tick + ack_timeout);
+        assert!(sim.now().tick < lease.shadow);
+        sim.action_timer_sweep();
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { attempt_id, reason: gang_scheduler::KillReason::AckTimeout, .. } if *attempt_id == attempt)));
+        assert_eq!(
+            sim.scheduler
+                .workers()
+                .get(worker)
+                .unwrap()
+                .ledger
+                .reserved(),
+            reserved
+        );
     }
 
     #[test]
@@ -2463,7 +2650,11 @@ mod harness {
             worker,
             WorkerEvent::Completed(WorkerCompleted {
                 attempt_id: overrun,
-                status: CompletionStatus::Ok,
+                status: CompletionStatus::Failed(WorkerFailure {
+                    code: WorkerFailureCode::Permanent(1),
+                    message: String::new(),
+                    details: Vec::new(),
+                }),
                 execution_timestamps: None,
             }),
             "speculative release",
@@ -2730,12 +2921,102 @@ mod harness {
         sim.run_to_quiescence();
     }
 
+    fn verify_speculation_under_cleanup_races(seed: u64) {
+        let mut rng = Rng::from_seed(seed);
+        let mut grants = 0;
+        for race in 0..3 {
+            let (mut sim, worker, head, blocker) = easy_fixture(true);
+            sim.advance_clock(rng.range_u64(0, 3_000), false);
+            let fill = submit_backfill(&mut sim, "operations/racing-fill", "ShortBackfill", 100);
+            let Some(lease) = lease(&sim, fill) else {
+                continue;
+            };
+            grants += 1;
+            let (_, attempt) = running_attempt(&sim, fill);
+            sim.advance_to_tick(lease.shadow);
+            let grace = sim.scheduler.policy().actions.backfill_cleanup_grace();
+            if race != 0 {
+                sim.advance_clock(rng.range_u64(1, 500), false);
+                sim.action_timer_sweep();
+                assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { attempt_id, .. } if *attempt_id == attempt)));
+            }
+            if race == 2 {
+                assert_fenced_after_late_kill(&mut sim, worker, head, &blocker, grace);
+                continue;
+            }
+            release_compute(&mut sim, worker, blocker);
+            sim.deliver_worker_event(
+                worker,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id: attempt,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+                "successful completion racing shadow",
+                true,
+            );
+            assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::NotifyWatchers { operation, event: OperationUpdate::Completed } if *operation == fill)));
+            assert!(
+                !sim.effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::BackfillWastedCpu(_)))
+            );
+            assert!(sim.now().tick <= lease.shadow + grace);
+            assert_eq!(running_attempt(&sim, head).0, worker);
+            sim.advance_to_tick(lease.shadow + grace);
+            sim.action_timer_sweep();
+            assert!(sim.scheduler.workers().get(worker).is_some());
+        }
+        assert_eq!(
+            grants, 3,
+            "seed={seed}: every race must exercise a speculative grant"
+        );
+    }
+
+    fn assert_fenced_after_late_kill(
+        sim: &mut Sim,
+        worker: WorkerKey,
+        head: OperationKey,
+        blocker: &AttemptId,
+        grace: Duration,
+    ) {
+        let attempts = sim.scheduler.attempts();
+        let operation = attempts
+            .get(attempts.lookup_id(blocker).unwrap())
+            .unwrap()
+            .operation;
+        let cleanup = sim.now().tick + grace;
+        sim.advance_to_tick(sim.now().tick + grace.saturating_sub(Duration::from_millis(1)));
+        sim.action_timer_sweep();
+        assert!(
+            sim.scheduler.workers().get(worker).is_some(),
+            "a late kill must receive the full cleanup grace"
+        );
+        sim.advance_to_tick(cleanup);
+        sim.action_timer_sweep();
+        assert!(sim.scheduler.workers().get(worker).is_none());
+        let collateral = sim.scheduler.operations().get(operation).unwrap();
+        assert_eq!(collateral.retry_counts.worker_loss, 0);
+        assert_eq!(collateral.stage, OperationStage::Queued);
+        let replacement = sim
+            .register_new_worker(
+                0,
+                Arc::new(InstanceId::try_new("i-racing-replacement").unwrap()),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(running_attempt(sim, head).0, replacement);
+    }
+
     #[test]
     fn randomized_multi_fleet_soak_preserves_all_invariants_and_quiesces() {
         let mut totals = SimMetrics::default();
 
         for seed in 1_u64..=20 {
             verify_bounded_drain_under_randomized_gate_backfill(seed);
+            verify_speculation_under_cleanup_races(seed);
             let catalog = multi_fleet_catalog();
             let policy = sim_policy(seed);
             let mut sim = Sim::new(seed, catalog, policy);

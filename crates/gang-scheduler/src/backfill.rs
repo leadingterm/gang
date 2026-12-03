@@ -7,7 +7,7 @@ use gang_types::{ActionResources, Mnemonic, TargetLabel};
 
 use crate::attempts::{AttemptPhase, Attempts};
 use crate::durations::ActionDurations;
-use crate::operations::{Now, Operation, Operations};
+use crate::operations::{Now, Operation, OperationKey, Operations};
 use crate::pending::Block;
 use crate::queue::{OperationQueue, QueueKey};
 use crate::workers::{Worker, WorkerKey, WorkerRegistry};
@@ -21,7 +21,18 @@ pub enum BackfillKind {
     Speculative {
         /// Fixed deadline after which the assignment must be preempted.
         shadow: Tick,
+        /// Operation whose hold owns the lease.
+        holder: OperationKey,
     },
+}
+
+/// Current owner and deadline of an unrevoked speculative assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackfillLease {
+    /// Operation whose hold owns the lease.
+    pub holder: OperationKey,
+    /// Latest tick at which this lease can be revoked.
+    pub shadow: Tick,
 }
 
 #[derive(Debug)]
@@ -54,13 +65,24 @@ impl Backfill<'_> {
         let Some(record) = workers.get(worker) else {
             return Err(blocked);
         };
+        if operations.get(head.key).is_none_or(|holder| {
+            (record.has_inflight_slot() && record.ledger.fits(holder.reservation))
+                || crate::placement::is_eligible(record, holder)
+        }) {
+            return Err(blocked);
+        }
         if !queue.allows_backfill_credit(record.fleet, op.priority, head.tier()) {
             return Err(Block::NoTierCredit);
         }
         if op.backfill_preemptions >= queue.max_backfill_preemptions() {
             return Err(blocked);
         }
-        let Some(tail) = self.durations.p99(target(op), mnemonic(op), self.now.wall) else {
+        let Some(tail) = self.durations.p99(
+            target(op),
+            mnemonic(op),
+            self.now.wall,
+            queue.min_backfill_samples(),
+        ) else {
             return Err(blocked);
         };
         let earliest_finish = self.now.tick + tail;
@@ -73,10 +95,16 @@ impl Backfill<'_> {
             return Err(blocked);
         };
         queue.record_backfill_shadow(record.fleet, head, shadow);
-        Ok((worker, Some(BackfillKind::Speculative { shadow })))
+        Ok((
+            worker,
+            Some(BackfillKind::Speculative {
+                shadow,
+                holder: head.key,
+            }),
+        ))
     }
 
-    fn projected_start(
+    pub(crate) fn projected_start(
         &mut self,
         operations: &Operations,
         head: QueueKey,
@@ -87,24 +115,45 @@ impl Backfill<'_> {
         let mut reserved = worker.ledger.reserved();
         let capacity = worker.ledger.capacity();
         let mut inflight = worker.inflight_attempts;
+        let fits = |reserved: ActionResources, inflight| {
+            worker
+                .max_inflight
+                .is_none_or(|limit| inflight < limit.get())
+                && head.reservation.cpu_millicores
+                    <= capacity
+                        .cpu_millicores
+                        .saturating_sub(reserved.cpu_millicores)
+                && head.reservation.memory <= capacity.memory.saturating_sub(reserved.memory)
+                && head.reservation.disk <= capacity.disk.saturating_sub(reserved.disk)
+        };
+        if fits(reserved, inflight) {
+            return Some(self.now.tick);
+        }
         self.releases.clear();
         for &key in self.attempts.worker_attempts(worker_key) {
             let Some(attempt) = self.attempts.get(key) else {
                 continue;
             };
-            let Some(op) = operations.get(attempt.operation) else {
-                continue;
+            let at = if let Some(lease) = attempt.backfill_lease() {
+                lease.shadow.max(self.now.tick)
+            } else if let Some(cleanup) = attempt.backfill_cleanup_deadline() {
+                cleanup.max(self.now.tick)
+            } else {
+                let Some(op) = operations.get(attempt.operation) else {
+                    continue;
+                };
+                let Some(expected) =
+                    self.durations
+                        .expected(target(op), mnemonic(op), self.now.wall)
+                else {
+                    continue;
+                };
+                let at = attempt.accepted_at.unwrap_or(attempt.dispatched_at).tick + expected;
+                if at <= self.now.tick {
+                    continue;
+                }
+                at
             };
-            let Some(expected) = self
-                .durations
-                .expected(target(op), mnemonic(op), self.now.wall)
-            else {
-                continue;
-            };
-            let at = attempt.accepted_at.unwrap_or(attempt.dispatched_at).tick + expected;
-            if at <= self.now.tick {
-                continue;
-            }
             let compute = attempt.phase != AttemptPhase::Executed;
             let resources = if compute {
                 attempt.reservation
@@ -128,16 +177,7 @@ impl Backfill<'_> {
             reserved.memory = reserved.memory.saturating_sub(release.resources.memory);
             reserved.disk = reserved.disk.saturating_sub(release.resources.disk);
             inflight = inflight.saturating_sub(u32::from(release.compute));
-            if worker
-                .max_inflight
-                .is_none_or(|limit| inflight < limit.get())
-                && head.reservation.cpu_millicores
-                    <= capacity
-                        .cpu_millicores
-                        .saturating_sub(reserved.cpu_millicores)
-                && head.reservation.memory <= capacity.memory.saturating_sub(reserved.memory)
-                && head.reservation.disk <= capacity.disk.saturating_sub(reserved.disk)
-            {
+            if fits(reserved, inflight) {
                 return Some(release.at);
             }
         }

@@ -72,7 +72,11 @@ fn check_worker(worker: &Worker, op: &Operation) -> Result<(), Block> {
         return Err(Block::CpuSaturation);
     }
     if op.reservation.cpu_millicores > worker.effective_cpu_free(tier) {
-        return Err(Block::NoFittingWorker);
+        return Err(if op.reservation.cpu_millicores <= free.cpu_millicores {
+            Block::CpuSaturation
+        } else {
+            Block::NoFittingWorker
+        });
     }
     Ok(())
 }
@@ -466,8 +470,8 @@ pub(crate) fn place_with_backfill(
         match resolve_backfill(selection, op, operations, queue, workers, backfill) {
             Ok(worker) => worker,
             Err(reason) => {
-                queue.record_block(entry, reason);
                 let _ = hold_headroom(entry, op, queue, workers, None);
+                queue.record_block(operations, entry, reason);
                 return None;
             }
         };
@@ -517,7 +521,7 @@ fn commit_operation(
     let candidates = op.candidates;
     let entry = QueueKey::new(priority, op.seq, op_key);
     let fleet = workers.get(worker_key)?.fleet;
-    let backfill_head_timing = queue.backfill_shadow(fleet, entry).map(|shadow| {
+    let backfill_head_timing = queue.last_backfill_shadow(fleet, entry).map(|shadow| {
         let now = queue.placement_tick();
         (
             now.saturating_duration_since(op.queued_since.tick),
@@ -684,11 +688,11 @@ pub(crate) fn scan_queue(
             .ok_or(Block::NoFittingWorker)
             .and_then(|(worker, op)| check_worker(worker, op));
         if let Err(reason) = worker_check {
-            queue.record_block(head, reason);
+            queue.record_block(operations, head, reason);
             continue;
         }
         if !queue.allows_dispatch_on_fleet(fleet, head.priority.0) {
-            queue.record_block(head, Block::NoTierCredit);
+            queue.record_block(operations, head, Block::NoTierCredit);
             target = ScanTarget::Fleet(fleet);
             continue;
         }
@@ -715,14 +719,14 @@ pub(crate) fn scan_queue(
         ) {
             Ok(worker) => worker,
             Err(reason) => {
-                queue.record_block(entry, reason);
                 let seen = &mut saw_feasible[usize::from(entry.tier().is_gate())];
                 if !*seen && hold_headroom(entry, op, queue, workers, Some(fleet)) {
                     *seen = true;
                 }
+                queue.record_block(operations, entry, reason);
                 skipped = skipped.saturating_add(1);
                 if skipped >= scan_limit {
-                    queue.mark_scan_limit(fleet, &previous);
+                    queue.mark_scan_limit(operations, fleet, &previous);
                     queue.yield_scan(fleet, entry.priority.0);
                     break;
                 }
@@ -869,6 +873,62 @@ mod tests {
         workers: WorkerRegistry,
         running: Vec<PlacedAssignment>,
         serial: usize,
+    }
+
+    #[test]
+    fn eligible_holder_without_credit_does_not_grant_speculation() {
+        let catalog = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&catalog).unwrap();
+        let worker = register_worker(&mut workers, "preferred", "pinned", 1, 8_000, 32);
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(catalog.len()).unwrap();
+        let head = admit_op(
+            &mut ops,
+            &mut queue,
+            "operations/holder",
+            &[0],
+            200,
+            4_000,
+            16,
+        );
+        let fill = admit_op(&mut ops, &mut queue, "operations/fill", &[0], 100, 1_000, 4);
+        let holder = ops.get(head).unwrap();
+        let entry = QueueKey::new(holder.priority, holder.seq, head);
+        queue.hold_headroom(0, entry, worker);
+        for _ in 0..qos::PriorityTier::Gate.dispatch_weight() {
+            queue.record_dispatch(0, 200);
+        }
+        let now = now(2);
+        queue.record_backfill_shadow(0, entry, now.tick + Duration::from_secs(8));
+        assert!(!queue.allows_dispatch_on_fleet(0, 200));
+        assert!(queue.allows_dispatch_on_fleet(0, 100));
+        assert!(is_eligible(workers.get(worker).unwrap(), holder));
+        let op = ops.get_mut(fill).unwrap();
+        op.target = Some(gang_types::TargetLabel::try_new("//easy:cell").unwrap());
+        op.mnemonic = Some(gang_types::Mnemonic::try_new("ShortBackfill").unwrap());
+        let actions = gang_config::ActionsConfig::default();
+        let mut durations = crate::ActionDurations::new(
+            std::num::NonZeroUsize::new(8).unwrap(),
+            actions.history_window,
+        );
+        for _ in 0..actions.headroom.min_backfill_samples.get() {
+            durations.record("//easy:cell", "ShortBackfill", 100, now.wall);
+        }
+        let mut backfill = Backfill {
+            now,
+            budget: Duration::from_secs(30),
+            attempts: &crate::Attempts::new(),
+            durations: &mut durations,
+            releases: &mut Vec::new(),
+        };
+        let blocked = Block::HeldBy {
+            head: entry,
+            worker,
+        };
+        assert_eq!(
+            backfill.try_place(blocked, ops.get(fill).unwrap(), &ops, &mut queue, &workers),
+            Err(blocked)
+        );
     }
 
     impl TierStream {
@@ -2479,6 +2539,44 @@ mod tests {
         let big = admit_op(&mut ops, &mut queue, "operations/big", &[0], 100, 8_000, 1);
         let placed = place_operation(big, &mut ops, &mut queue, &mut workers);
         assert!(placed.is_some());
+    }
+
+    #[test]
+    fn measured_cpu_shortage_is_distinct_from_a_reservation_misfit() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).unwrap();
+        let worker = register_worker(&mut workers, "preferred", "busy", 1, 8_000, 32);
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).unwrap();
+        let busy = admit_op(&mut ops, &mut queue, "operations/busy", &[0], 100, 1_000, 1);
+        let placed = place_operation(busy, &mut ops, &mut queue, &mut workers).unwrap();
+        let record = workers.get_mut(worker).unwrap();
+        record.accept_load(crate::workers::WorkerLoadSnapshot {
+            observed_cpu_millicores: 6_000,
+            non_guaranteed_observed_cpu_millicores: 6_000,
+            cpu_psi_percent: 0,
+            cpu_saturated: false,
+            reclaimable_cpu_millicores: 800,
+            sample_seq: 1,
+            observed_assign_seq: placed.assign_seq,
+            higher_tier_cpu: None,
+        });
+        assert!(!record.is_cpu_blocked(qos::PriorityTier::Interactive));
+        assert_eq!(record.ledger.free().cpu_millicores, 7_000);
+        let waits = admit_op(
+            &mut ops,
+            &mut queue,
+            "operations/needs-spare",
+            &[0],
+            100,
+            4_000,
+            1,
+        );
+        assert!(place_operation(waits, &mut ops, &mut queue, &mut workers).is_none());
+        assert_eq!(
+            ops.get(waits).unwrap().pending_block,
+            Some(Block::CpuSaturation)
+        );
     }
 
     #[test]

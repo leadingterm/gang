@@ -692,6 +692,7 @@ struct ControllerActor<C> {
     pending_count_revision: Option<u64>,
     backfill_assignments: Counter<u64>,
     backfill_preemptions: Counter<u64>,
+    backfill_fence_refused: Counter<u64>,
     backfill_wasted_cpu: Counter<f64>,
     backfill_head_wait: Histogram<f64>,
     backfill_head_overrun: Histogram<f64>,
@@ -760,6 +761,9 @@ impl<C: Clock> ControllerActor<C> {
                 .build(),
             backfill_preemptions: meter
                 .u64_counter("gang.scheduler.backfill.preemptions")
+                .build(),
+            backfill_fence_refused: meter
+                .u64_counter("gang.scheduler.backfill.fence_refused")
                 .build(),
             backfill_wasted_cpu: meter
                 .f64_counter("gang.scheduler.backfill.wasted_cpu")
@@ -1574,6 +1578,10 @@ impl<C: Clock> ControllerActor<C> {
             }
             Effect::RecordAttempt { operation, attempt } => self.record_attempt(operation, attempt),
             Effect::BackfillPreemptions(count) => self.backfill_preemptions.add(count, &[]),
+            Effect::BackfillFenceRefused { worker, error } => {
+                self.backfill_fence_refused.add(1, &[]);
+                tracing::error!(?worker, %error, "speculative cleanup fence kept the worker paused after replacement cordon failed");
+            }
             Effect::BackfillWastedCpu(cpu) => self.backfill_wasted_cpu.add(cpu.as_secs_f64(), &[]),
             Effect::BackfillHeadStarted { wait, overrun } => {
                 self.backfill_head_wait.record(wait.as_secs_f64(), &[]);

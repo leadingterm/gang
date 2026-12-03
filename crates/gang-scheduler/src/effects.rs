@@ -160,6 +160,13 @@ pub enum Effect {
     },
     /// Speculative leases revoked in a timer pass.
     BackfillPreemptions(u64),
+    /// Replacement cordon failed; the generation remains paused.
+    BackfillFenceRefused {
+        /// Worker that failed to acknowledge speculative cleanup.
+        worker: WorkerKey,
+        /// Reason the replacement cordon was refused.
+        error: crate::CordonError,
+    },
     /// Measured CPU time of a discarded speculative attempt.
     BackfillWastedCpu(std::time::Duration),
     /// Hold fulfillment measured against its fixed shadow.

@@ -350,6 +350,7 @@ pub struct Operation {
     pub retry_counts: RetryCounts,
     /// Speculative backfills interrupted before this operation completed.
     pub(crate) backfill_preemptions: u32,
+    pub(crate) pending_block: Option<crate::pending::Block>,
 }
 
 /// Outcome of admitting an operation through [`Operations::admit`].
@@ -541,6 +542,7 @@ impl Operations {
             queued_since: now,
             retry_counts: RetryCounts::default(),
             backfill_preemptions: 0,
+            pending_block: None,
         };
 
         let Some((index, generation)) = self.slab.insert(operation) else {
@@ -580,6 +582,7 @@ impl Operations {
         let mut promoted = false;
         if incoming_priority > op.priority {
             let old_priority = op.priority;
+            queue.clear_block(op);
             op.priority = incoming_priority;
             op.cpu_weight =
                 qos::weight_for_reservation(incoming_priority, op.reservation.cpu_millicores);
@@ -698,6 +701,7 @@ impl Operations {
             return false;
         }
         queue.dequeue(key, op.candidates, op.priority, op.seq);
+        queue.clear_block(op);
         op.stage = OperationStage::Running;
         true
     }
@@ -711,6 +715,7 @@ impl Operations {
         if op.stage != OperationStage::Running {
             return false;
         }
+        queue.clear_block(op);
         op.stage = OperationStage::Queued;
         queue.enqueue(key, op.candidates, op.priority, op.seq);
         true
@@ -728,6 +733,7 @@ impl Operations {
         if op.stage == OperationStage::Queued {
             queue.dequeue(key, op.candidates, op.priority, op.seq);
         }
+        queue.clear_block(op);
         op.stage = OperationStage::Completed;
         op.client_less_since = None;
         self.remove_dedup_for(key);
@@ -749,6 +755,7 @@ impl Operations {
         if previous == OperationStage::Queued {
             queue.dequeue(key, op.candidates, op.priority, op.seq);
         }
+        queue.clear_block(op);
         op.stage = OperationStage::Cancelled;
         op.client_less_since = None;
         self.remove_dedup_for(key);
@@ -776,7 +783,8 @@ impl Operations {
 
     /// Removes `key` from all indices and the slab.
     pub fn remove(&mut self, key: OperationKey, queue: &mut OperationQueue) -> Option<Operation> {
-        let op = self.slab.remove(key.index, key.generation)?;
+        let mut op = self.slab.remove(key.index, key.generation)?;
+        queue.clear_block(&mut op);
         if op.stage == OperationStage::Queued {
             queue.dequeue(key, op.candidates, op.priority, op.seq);
         }
@@ -926,6 +934,41 @@ mod tests {
             learned_reservation: None,
             initial_watchers: 1,
         }
+    }
+
+    #[test]
+    fn scan_frontier_overwrites_an_old_resource_reason_and_dispatch_clears_it() {
+        use crate::pending::Block;
+        use crate::qos::PriorityTier;
+        use crate::queue::QueueKey;
+
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        let AdmitOutcome::Inserted { key, seq } = ops.admit(
+            new_op("operations/frontier", b"frontier", 200),
+            now(0),
+            &mut queue,
+        ) else {
+            panic!("operation should enter the queue");
+        };
+        queue.record_block(&mut ops, QueueKey::new(200, seq, key), Block::Disk);
+
+        queue.mark_scan_limit(&mut ops, 0, &[None; PriorityTier::DISPATCH_ORDER.len()]);
+
+        assert_eq!(
+            ops.get(key).unwrap().pending_block,
+            Some(Block::BeyondScanLimit)
+        );
+        assert_eq!(
+            queue
+                .pending_counts()
+                .filter(|(_, _, count)| *count > 0)
+                .collect::<Vec<_>>(),
+            vec![(PriorityTier::Gate, "beyond_scan_limit", 1)]
+        );
+        assert!(ops.mark_running(key, &mut queue));
+        assert_eq!(ops.get(key).unwrap().pending_block, None);
+        assert!(queue.pending_counts().all(|(_, _, count)| count == 0));
     }
 
     #[test]

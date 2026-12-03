@@ -4,7 +4,7 @@
 
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_clock::Timestamp;
@@ -145,7 +145,7 @@ impl Entry {
         Some(Duration::from_millis(mean))
     }
 
-    fn p99(&self) -> Option<Duration> {
+    fn p99(&self, min_samples: NonZeroU32) -> Option<Duration> {
         let count: u64 = self
             .current
             .histogram
@@ -153,7 +153,7 @@ impl Entry {
             .chain(&self.previous.histogram)
             .map(|&value| u64::from(value))
             .sum();
-        if count == 0 {
+        if count < u64::from(min_samples.get()) {
             return None;
         }
         let rank = (99 * count).div_ceil(100);
@@ -282,27 +282,25 @@ impl ActionDurations {
         entry.expected()
     }
 
-    /// Returns a conservative p99 bucket bound, falling back from target to mnemonic.
+    /// Returns a conservative p99 bucket bound from sufficient exact target samples.
     ///
     /// Mean-only history does not contribute samples. Performs no allocations.
-    pub fn p99(&mut self, target: &str, mnemonic: &str, now: Timestamp) -> Option<Duration> {
-        if mnemonic.is_empty() {
+    pub fn p99(
+        &mut self,
+        target: &str,
+        mnemonic: &str,
+        now: Timestamp,
+        min_samples: NonZeroU32,
+    ) -> Option<Duration> {
+        if mnemonic.is_empty() || target.is_empty() {
             return None;
         }
         let period = now.as_unix_millis() / self.half_window_ms;
-        if !target.is_empty()
-            && let Some(duration) = self.p99_key(KeyParts::Target { mnemonic, target }, period)
-        {
-            return Some(duration);
-        }
-        self.p99_key(KeyParts::Mnemonic(mnemonic), period)
-    }
-
-    fn p99_key(&mut self, parts: KeyParts<'_>, period: u64) -> Option<Duration> {
+        let parts = KeyParts::Target { mnemonic, target };
         let query: &dyn KeyView = &parts;
         let entry = self.entries.get_mut(query)?;
         entry.settle(period);
-        entry.p99()
+        entry.p99(min_samples)
     }
 
     /// Appends live duration records into `into`, oldest (`LRU`) first.
@@ -841,27 +839,38 @@ mod tests {
         }
         h.record("a", "m", 1_000, at(0));
         assert_eq!(h.expected("a", "m", at(0)), Some(Duration::from_millis(19)));
-        assert_eq!(h.p99("a", "m", at(0)), Some(Duration::from_millis(15)));
+        assert_eq!(
+            h.p99("a", "m", at(0), NonZeroU32::MIN),
+            Some(Duration::from_millis(15))
+        );
         h.record("a", "m", 1_000, at(0));
-        assert_eq!(h.p99("a", "m", at(0)), Some(Duration::from_millis(1_023)));
-        h.record("", "huge", 1_u64 << 31, at(0));
-        assert_eq!(h.p99("", "huge", at(0)), Some(Duration::MAX));
+        assert_eq!(
+            h.p99("a", "m", at(0), NonZeroU32::MIN),
+            Some(Duration::from_millis(1_023))
+        );
+        h.record("a", "huge", 1_u64 << 31, at(0));
+        assert_eq!(
+            h.p99("a", "huge", at(0), NonZeroU32::MIN),
+            Some(Duration::MAX)
+        );
     }
 
     #[test]
-    fn percentile_expires_and_falls_back_to_mnemonic() {
+    fn percentile_requires_enough_unexpired_exact_samples() {
         let mut h = history(4);
+        let minimum = NonZeroU32::new(5).unwrap();
+        for _ in 0..4 {
+            h.record("a", "m", 10, at(0));
+            h.record("b", "m", 100, at(HALF_DAY));
+        }
+        assert_eq!(h.p99("a", "m", at(HALF_DAY), minimum), None);
+        assert_eq!(h.p99("", "m", at(HALF_DAY), minimum), None);
         h.record("a", "m", 10, at(0));
-        h.record("b", "m", 100, at(HALF_DAY));
         assert_eq!(
-            h.p99("a", "m", at(HALF_DAY)),
+            h.p99("a", "m", at(HALF_DAY), minimum),
             Some(Duration::from_millis(15))
         );
-        assert_eq!(
-            h.p99("a", "m", at(2 * HALF_DAY)),
-            Some(Duration::from_millis(127))
-        );
-        assert_eq!(h.p99("a", "m", at(3 * HALF_DAY)), None);
+        assert_eq!(h.p99("a", "m", at(2 * HALF_DAY), minimum), None);
     }
 
     #[test]
@@ -873,7 +882,7 @@ mod tests {
         let mut restored = history(4);
         restored.restore(at(2), &records);
         assert_eq!(
-            restored.p99("a", "m", at(2)),
+            restored.p99("a", "m", at(2), NonZeroU32::MIN),
             Some(Duration::from_millis(63))
         );
 
@@ -898,7 +907,7 @@ mod tests {
             restored.expected("a", "m", at(2)),
             Some(Duration::from_millis(42))
         );
-        assert_eq!(restored.p99("a", "m", at(2)), None);
+        assert_eq!(restored.p99("a", "m", at(2), NonZeroU32::MIN), None);
         records.retain(|record| {
             matches!(
                 decode_stored_duration(&record.body).unwrap().key,
@@ -907,10 +916,7 @@ mod tests {
         });
         restored.restore(at(2), &records);
         restored.record("", "m", 100, at(2));
-        assert_eq!(
-            restored.p99("a", "m", at(2)),
-            Some(Duration::from_millis(127))
-        );
+        assert_eq!(restored.p99("a", "m", at(2), NonZeroU32::MIN), None);
     }
 
     #[test]
@@ -927,7 +933,7 @@ mod tests {
             decode_stored_duration(missing.as_bytes())
                 .expect("older readers ignore histogram")
                 .entry
-                .p99()
+                .p99(NonZeroU32::MIN)
                 .is_none()
         );
     }

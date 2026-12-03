@@ -1146,6 +1146,29 @@ mod tests {
         Ok(())
     }
 
+    fn draining_worker_state(
+        id: WorkerId,
+        fleet: FleetName,
+        last_seen: Timestamp,
+    ) -> gang_testkit::TestResult<WorkerState> {
+        Ok(WorkerState {
+            placement: gang_spi::WorkerPlacement::default(),
+            id,
+            fleet,
+            environment: Some("host:test".parse()?),
+            running_actions: 0,
+            max_inflight_actions: NonZeroU32::new(4),
+            capacity: None,
+            reserved: None,
+            cache: None,
+            current_build: true,
+            protocol: gang_spi::WorkerProtocol::NativeV1,
+            draining: true,
+            paused: false,
+            last_seen,
+        })
+    }
+
     #[tokio::test]
     async fn unavailable_drain_stops_plan_and_retries_unexecuted_termination()
     -> gang_testkit::TestResult {
@@ -1180,22 +1203,7 @@ mod tests {
                 instance: Arc::new(instance.clone()),
                 replacing: false,
             }],
-            workers: vec![WorkerState {
-                placement: gang_spi::WorkerPlacement::default(),
-                id: worker.clone(),
-                fleet,
-                environment: Some("host:test".parse()?),
-                running_actions: 0,
-                max_inflight_actions: NonZeroU32::new(4),
-                capacity: None,
-                reserved: None,
-                cache: None,
-                current_build: true,
-                protocol: gang_spi::WorkerProtocol::NativeV1,
-                draining: true,
-                paused: false,
-                last_seen: clock.wall(),
-            }],
+            workers: vec![draining_worker_state(worker.clone(), fleet, clock.wall())?],
             ..SchedulerSnapshot::default()
         });
         let mut control = control(&fleets, &provisioner, &scheduler, &repository, &clock);

@@ -263,6 +263,28 @@ impl TimerEffects {
         self.kills.push(kill);
     }
 
+    fn record_ack_timeout(&mut self, timers: &mut TimerQueue, outcome: AckTimeoutOutcome, attribution: Option<(OperationKey, gang_spi::AttemptAttribution)>) {
+        if let AckTimeoutOutcome::TimedOut {
+            attempt_key,
+            operation,
+            kill,
+            requeued,
+            publish,
+            ..
+        } = outcome
+        {
+            timers.disarm(TimerSubject::AttemptDeadline(attempt_key));
+            self.finished_attempts.extend(attribution);
+            self.kills.push(kill);
+            if requeued {
+                self.requeued_operations.push(operation);
+            }
+            if let Some(event) = publish {
+                self.publish.push(event);
+            }
+        }
+    }
+
     fn record_worker_loss(&mut self, loss: WorkerLossOutcome, timers: &mut TimerQueue) {
         for removed in loss.removed_attempts {
             timers.disarm_attempt(removed);
@@ -297,36 +319,32 @@ pub fn on_timer(
     for item in due {
         match item.subject {
             TimerSubject::Ack(attempt_key) => {
-                let attribution = timer_attribution(
-                    attempts,
-                    workers,
-                    attempt_key,
-                    now,
-                    gang_spi::AttemptOutcome::AckTimeout,
-                );
-                if let AckTimeoutOutcome::TimedOut {
-                    operation,
-                    kill,
-                    requeued,
-                    publish,
-                    ..
-                } = attempts.on_ack_timeout(
+                if let Some(lease) = attempts
+                    .get(attempt_key)
+                    .filter(|attempt| attempt.phase == crate::AttemptPhase::Offered)
+                    .and_then(crate::Attempt::backfill_lease)
+                {
+                    expire_backfill(
+                        attempt_key,
+                        now.tick,
+                        now.tick.max(lease.shadow) + queue.backfill_cleanup_grace(),
+                        Some(crate::KillReason::AckTimeout),
+                        timers,
+                        attempts,
+                        operations,
+                        &mut effects,
+                    );
+                    continue;
+                }
+                let attribution = timer_attribution(attempts, workers, attempt_key, now, gang_spi::AttemptOutcome::AckTimeout);
+                let outcome = attempts.on_ack_timeout(
                     attempt_key,
                     max_worker_loss_retries,
                     operations,
                     queue,
                     workers,
-                ) {
-                    timers.disarm(TimerSubject::AttemptDeadline(attempt_key));
-                    effects.finished_attempts.extend(attribution);
-                    effects.kills.push(kill);
-                    if requeued {
-                        effects.requeued_operations.push(operation);
-                    }
-                    if let Some(event) = publish {
-                        effects.publish.push(event);
-                    }
-                }
+                );
+                effects.record_ack_timeout(timers, outcome, attribution);
             }
             TimerSubject::AttemptDeadline(attempt_key) => {
                 if let AttemptDeadlineOutcome::Expired { kill, publish, .. } =
@@ -349,7 +367,8 @@ pub fn on_timer(
                 expire_backfill(
                     attempt_key,
                     now.tick,
-                    item.deadline + queue.backfill_cleanup_grace(),
+                    now.tick.max(item.deadline) + queue.backfill_cleanup_grace(),
+                    None,
                     timers,
                     attempts,
                     operations,
@@ -398,10 +417,12 @@ fn timer_attribution(
     attempts.attribution(key, &worker.id, now.wall, outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expire_backfill(
     key: crate::attempts::AttemptKey,
     now: Tick,
     cleanup_at: Tick,
+    reason: Option<crate::KillReason>,
     timers: &mut TimerQueue,
     attempts: &mut Attempts,
     operations: &mut Operations,
@@ -411,11 +432,16 @@ fn expire_backfill(
         return;
     };
     let worker = attempt.worker;
-    if attempt.backfill_preempted() {
-        effects.backfill_fences.push(worker);
+    if let Some(cleanup) = attempt.backfill_cleanup_deadline() {
+        if cleanup <= now {
+            effects.backfill_fences.push(worker);
+        }
         return;
     }
-    let Some(revocation) = attempts.preempt_backfill(key, operations) else {
+    if attempt.backfill_lease().is_none() {
+        return;
+    }
+    let Some(revocation) = attempts.preempt_backfill(key, cleanup_at, operations) else {
         return;
     };
     timers.disarm_attempt(key);
@@ -424,7 +450,10 @@ fn expire_backfill(
     } else {
         timers.arm(TimerSubject::Backfill(key), cleanup_at);
     }
-    if let BackfillRevocation::Kill(kill) = revocation {
+    if let BackfillRevocation::Kill(mut kill) = revocation {
+        if let Some(reason) = reason {
+            kill.reason = reason;
+        }
         effects.backfill_preemptions += 1;
         effects.kills.push(kill);
     }

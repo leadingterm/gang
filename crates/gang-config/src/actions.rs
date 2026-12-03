@@ -97,6 +97,8 @@ pub struct HeadroomTuning {
     pub wait: NonZeroDuration,
     /// Maximum speculative preemptions per action. Default: 1.
     pub max_backfill_preemptions: NonZeroU32,
+    /// Minimum completed samples for an exact target's backfill p99. Default: 5.
+    pub min_backfill_samples: NonZeroU32,
     /// Cleanup time after `actions.kill_grace`. Default: `15s`.
     pub backfill_cleanup_grace: NonZeroDuration,
 }
@@ -106,6 +108,7 @@ impl Default for HeadroomTuning {
         Self {
             wait: NonZeroDuration::from_secs(30),
             max_backfill_preemptions: NonZeroU32::MIN,
+            min_backfill_samples: NonZeroU32::MIN.saturating_add(4),
             backfill_cleanup_grace: NonZeroDuration::from_secs(15),
         }
     }

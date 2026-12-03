@@ -30,7 +30,7 @@ use crate::attempts::{
     AcceptOutcome, AttemptKey, AttemptUsage, Attempts, CompletedOutcome, CompletedReport,
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport, PublishEvent,
 };
-use crate::backfill::{Backfill, BackfillKind, Release};
+use crate::backfill::{Backfill, BackfillKind, BackfillLease, Release};
 use crate::capacity::{CapacityCatalog, CapacityError};
 use crate::cordons::{Census, CordonError, CordonRegistry};
 use crate::escalation::KillCause;
@@ -218,6 +218,12 @@ pub struct Scheduler {
     next_attempt_seq: u64,
 }
 
+#[derive(Clone, Copy)]
+enum Disconnect {
+    Fault,
+    BackfillFence,
+}
+
 impl Scheduler {
     fn remove_profile(&mut self, operation: OperationKey) {
         let Some(profile) = self.profiles.remove(&operation) else {
@@ -315,6 +321,9 @@ impl Scheduler {
                 continue;
             };
             if let Some(op) = self.operations.get_mut(operation) {
+                if op.reservation != fit.reservation {
+                    self.queue.clear_block(op);
+                }
                 op.reservation = fit.reservation;
                 op.cpu_weight =
                     crate::qos::weight_for_reservation(op.priority, op.reservation.cpu_millicores);
@@ -580,6 +589,7 @@ impl Scheduler {
         if outcome.previous_stage.is_some() {
             self.remove_profile(key);
         }
+        self.flush_released_backfills(now);
     }
 
     /// Registers a newly connected worker generation, synchronizes physical cordons/protocol
@@ -708,6 +718,16 @@ impl Scheduler {
     /// Handles worker stream disconnect: releases all attempts on `worker`, updates local capacity
     /// facts, and requeues or fails affected operations under `max_worker_loss_retries`.
     pub fn on_worker_lost(&mut self, now: Now, worker: WorkerKey, out: &mut Effects) {
+        self.disconnect_worker(now, worker, Disconnect::Fault, out);
+    }
+
+    fn disconnect_worker(
+        &mut self,
+        now: Now,
+        worker: WorkerKey,
+        reason: Disconnect,
+        out: &mut Effects,
+    ) {
         self.timers.disarm(TimerSubject::Worker(worker));
         let Some(disconnected) = self.workers.disconnect(worker) else {
             return;
@@ -719,12 +739,18 @@ impl Scheduler {
             out.push(Effect::RecordAttempt { operation, attempt });
         }
         self.refresh_local_capacity_observations();
-        let loss = self.attempts.on_worker_lost(
-            worker,
-            self.policy.actions.max_worker_loss_retries,
-            &mut self.operations,
-            &mut self.queue,
-        );
+        let loss = match reason {
+            Disconnect::Fault => self.attempts.on_worker_lost(
+                worker,
+                self.policy.actions.max_worker_loss_retries,
+                &mut self.operations,
+                &mut self.queue,
+            ),
+            Disconnect::BackfillFence => {
+                self.attempts
+                    .on_worker_fenced(worker, &mut self.operations, &mut self.queue)
+            }
+        };
         for attempt_key in loss.removed_attempts {
             self.timers.disarm_attempt(attempt_key);
         }
@@ -800,10 +826,16 @@ impl Scheduler {
             .workers
             .instance_state(record.fleet, &instance)
             .map_or_else(|| vec![worker], |state| state.generations.clone());
-        let _ = self.cordons.replace(&fleet, &instance, &mut self.workers);
+        if let Err(error) = self.cordons.replace(&fleet, &instance, &mut self.workers) {
+            for key in generations {
+                self.workers.set_paused(key, true);
+            }
+            out.push(Effect::BackfillFenceRefused { worker, error });
+            return;
+        }
         for key in generations {
             out.push(Effect::CloseWorker { worker: key });
-            self.on_worker_lost(now, key, out);
+            self.disconnect_worker(now, key, Disconnect::BackfillFence, out);
         }
     }
 
@@ -1096,9 +1128,10 @@ impl Scheduler {
         reason: DeclineReason,
         out: &mut Effects,
     ) {
-        if self.owns_attempt(worker, attempt_id).is_none() {
+        let Some(attempt_key) = self.owns_attempt(worker, attempt_id) else {
             return;
-        }
+        };
+        let speculative = self.attempt_has_backfill(attempt_key);
         match self.attempts.on_decline(
             attempt_id,
             reason,
@@ -1121,14 +1154,13 @@ impl Scheduler {
                         OperationUpdate::Queued
                     },
                 });
-                self.dispatch_pending(now, out);
             }
             DeclineOutcome::DroppedTerminal { attempt_key, .. } => {
                 self.timers.disarm_attempt(attempt_key);
             }
             DeclineOutcome::Ignored => {}
         }
-        self.maybe_rehome_idle(worker, out);
+        self.redispatch_after_attempt(now, worker, speculative, out);
     }
 
     fn handle_executed(
@@ -1254,6 +1286,7 @@ impl Scheduler {
             return;
         };
         let started_at = attempt.accepted_at.unwrap_or(attempt.dispatched_at).wall;
+        let speculative = attempt.backfill_lease().is_some() || attempt.backfill_preempted();
         let fallback = fallback_profile();
         let profile = self.profiles.get(&attempt.operation).unwrap_or(&fallback);
         let worker_id = self.workers.get(worker).map(|w| w.id.clone());
@@ -1344,6 +1377,19 @@ impl Scheduler {
             CompletedOutcome::Ignored => return,
         }
 
+        self.redispatch_after_attempt(now, worker, speculative, out);
+    }
+
+    fn redispatch_after_attempt(
+        &mut self,
+        now: Now,
+        worker: WorkerKey,
+        speculative: bool,
+        out: &mut Effects,
+    ) {
+        if speculative {
+            self.sync_backfill_worker(worker, now);
+        }
         self.dispatch_pending(now, out);
         self.maybe_rehome_idle(worker, out);
     }
@@ -1373,6 +1419,7 @@ impl Scheduler {
 
     fn dispatch_pending(&mut self, now: Now, out: &mut Effects) {
         if !self.handoff.allows_dispatch() {
+            self.flush_released_backfills(now);
             return;
         }
         self.queue.advance_headroom(now.tick);
@@ -1382,6 +1429,7 @@ impl Scheduler {
             for assignment in batch.drain(..) {
                 let _ = self.commit_placed_assignment(assignment, now, out);
             }
+            self.flush_released_backfills(now);
         }
         self.placement_scratch = batch;
     }
@@ -1398,16 +1446,17 @@ impl Scheduler {
             durations: self.learned.histories_mut().durations_mut(),
             releases: &mut self.backfill_scratch,
         };
-        let Some(assignment) = place_with_backfill(
+        let assignment = place_with_backfill(
             op_key,
             &mut self.operations,
             &mut self.queue,
             &mut self.workers,
             Some(&mut backfill),
-        ) else {
-            return false;
-        };
-        self.commit_placed_assignment(assignment, now, out)
+        );
+        let assigned = assignment
+            .is_some_and(|assignment| self.commit_placed_assignment(assignment, now, out));
+        self.flush_released_backfills(now);
+        assigned
     }
 
     fn dispatch_for_worker(&mut self, worker_key: WorkerKey, now: Now, out: &mut Effects) {
@@ -1420,7 +1469,89 @@ impl Scheduler {
         for assignment in batch.drain(..) {
             let _ = self.commit_placed_assignment(assignment, now, out);
         }
+        self.flush_released_backfills(now);
         self.placement_scratch = batch;
+    }
+
+    fn attempt_has_backfill(&self, key: AttemptKey) -> bool {
+        self.attempts.get(key).is_some_and(|attempt| {
+            attempt.backfill_lease().is_some() || attempt.backfill_preempted()
+        })
+    }
+
+    fn flush_released_backfills(&mut self, now: Now) {
+        while let Some(worker) = self.queue.take_released_backfill() {
+            self.sync_backfill_worker(worker, now);
+        }
+    }
+
+    fn sync_backfill_worker(&mut self, worker: WorkerKey, now: Now) {
+        let Some(record) = self.workers.get(worker) else {
+            return;
+        };
+        let fleet = record.fleet;
+        let holder = self
+            .queue
+            .headrooms(fleet)
+            .find_map(|(head, held)| (held == worker).then_some(head));
+        let attempts = self.attempts.worker_attempts(worker);
+        let inherited = attempts
+            .iter()
+            .filter_map(|&key| self.attempts.get(key)?.backfill_lease())
+            .map(|lease| lease.shadow)
+            .max();
+        let successor = holder.zip(inherited).map(|(head, inherited)| {
+            let shadow = self.queue.backfill_shadow(fleet, head).unwrap_or_else(|| {
+                let mut backfill = Backfill {
+                    now,
+                    budget: self.policy.attempt_budget,
+                    attempts: &self.attempts,
+                    durations: self.learned.histories_mut().durations_mut(),
+                    releases: &mut self.backfill_scratch,
+                };
+                backfill
+                    .projected_start(&self.operations, head, worker, record)
+                    .unwrap_or(inherited)
+            });
+            self.queue.record_backfill_shadow(fleet, head, shadow);
+            BackfillLease {
+                holder: head.key,
+                shadow,
+            }
+        });
+        if let Some(head) = holder
+            && inherited.is_none()
+            && !attempts.iter().any(|&key| {
+                self.attempts
+                    .get(key)
+                    .is_some_and(crate::Attempt::backfill_preempted)
+            })
+        {
+            self.queue.retire_backfill_shadow(fleet, head);
+        }
+        for index in 0..attempts.len() {
+            let key = self.attempts.worker_attempts(worker)[index];
+            let Some(existing) = self
+                .attempts
+                .get(key)
+                .and_then(crate::Attempt::backfill_lease)
+            else {
+                continue;
+            };
+            let updated = successor.map(|lease| BackfillLease {
+                shadow: existing.shadow.min(lease.shadow),
+                ..lease
+            });
+            if updated == Some(existing) {
+                continue;
+            }
+            self.attempts.set_backfill_lease(key, updated);
+            if let Some(lease) = updated {
+                self.timers.arm(TimerSubject::Backfill(key), lease.shadow);
+            } else {
+                self.timers.disarm(TimerSubject::Backfill(key));
+            }
+        }
     }
 
     fn scan_placement(&mut self, now: Now, target: ScanTarget, batch: &mut Vec<PlacedAssignment>) {
@@ -1477,8 +1608,7 @@ impl Scheduler {
         let deadline_wall = attempt.deadline_wall;
         self.timers
             .arm_attempt(attempt_key, ack_deadline, attempt_deadline);
-        if let Some(BackfillKind::Speculative { shadow }) = assignment.backfill {
-            self.timers.disarm(TimerSubject::Ack(attempt_key));
+        if let Some(BackfillKind::Speculative { shadow, .. }) = assignment.backfill {
             self.timers.arm(TimerSubject::Backfill(attempt_key), shadow);
         }
         if let Some((wait, overrun)) = assignment.backfill_head_timing {
