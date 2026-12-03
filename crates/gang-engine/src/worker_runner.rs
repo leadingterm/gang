@@ -601,6 +601,8 @@ pub struct RunSpec {
     pub reserved_cpu_millicores: u64,
     /// Whether the scheduler protects this CPU reservation from reclamation.
     pub guaranteed: bool,
+    /// REAPI priority at dispatch, if the controller provides it.
+    pub priority: Option<i32>,
     /// Reserved disk in bytes for soft-ceiling and pressure-victim ranking.
     pub reserved_disk_bytes: u64,
     /// Action execution timeout starting when the process spawns.
@@ -627,6 +629,7 @@ impl RunSpec {
             reserved_memory_bytes: self.reserved_memory_bytes,
             reserved_cpu_millicores: self.reserved_cpu_millicores,
             guaranteed: self.guaranteed,
+            priority: self.priority,
             reserved_disk_bytes: self.reserved_disk_bytes,
             kill,
         }
@@ -1463,6 +1466,7 @@ mod tests {
             reserved_memory_bytes: 0,
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_disk_bytes: 0,
             timeout: Some(Duration::from_secs(15)),
             attempt_deadline: None,
@@ -1613,6 +1617,7 @@ mod tests {
                 working_set_memory_bytes: None,
                 peak_memory_bytes: Some(300 * 1024 * 1024),
                 cpu_time: Some(Duration::from_millis(45)),
+                cpu_psi_total_usec: None,
                 oom_kills: 0,
             }
         }

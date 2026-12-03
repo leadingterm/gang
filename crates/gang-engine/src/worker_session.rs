@@ -1119,6 +1119,7 @@ mod tests {
             cpu_weight: 100,
             assign_seq: 1,
             guaranteed: false,
+            priority: None,
         }
     }
 

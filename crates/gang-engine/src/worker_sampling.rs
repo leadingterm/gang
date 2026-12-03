@@ -28,6 +28,7 @@ use gang_scheduler::DiskPressureMonitor;
 use gang_scheduler::DiskSample;
 use gang_scheduler::MemoryPressureMonitor;
 use gang_scheduler::PressureCandidate;
+use gang_scheduler::PriorityTier;
 use gang_scheduler::QuiescenceGate;
 use gang_scheduler::SoftCeilingMonitor;
 use gang_scheduler::SoftVerdict;
@@ -307,6 +308,8 @@ pub struct AttemptCgroupSample {
     pub peak_memory_bytes: Option<u64>,
     /// Cumulative `CPU` time from `cpu.stat` (`usage_usec`).
     pub cpu_time: Option<Duration>,
+    /// Cumulative CPU stall time from the attempt's CPU pressure counter.
+    pub cpu_psi_total_usec: Option<u64>,
     /// Hierarchical `OOM` kills from `memory.events` (`oom_kill`).
     pub oom_kills: u64,
 }
@@ -535,6 +538,10 @@ pub fn read_cgroup_sample(cgroup: &Path) -> AttemptCgroupSample {
         .ok()
         .flatten()
         .and_then(|text| parse_cpu_stat_usage(&text));
+    let cpu_psi_total_usec = gang_os::fs::read_to_string_optional(&cgroup.join(CPU_PRESSURE_FILE))
+        .ok()
+        .flatten()
+        .and_then(|text| parse_psi_total_us(&text));
     let oom_kills = gang_os::fs::read_to_string_optional(&cgroup.join(MEMORY_EVENTS_FILE))
         .ok()
         .flatten()
@@ -545,6 +552,7 @@ pub fn read_cgroup_sample(cgroup: &Path) -> AttemptCgroupSample {
         working_set_memory_bytes,
         peak_memory_bytes,
         cpu_time,
+        cpu_psi_total_usec,
         oom_kills,
     }
 }
@@ -742,6 +750,8 @@ pub struct AttemptRegistration {
     pub reserved_cpu_millicores: u64,
     /// Whether the scheduler protects this CPU reservation from reclamation.
     pub guaranteed: bool,
+    /// REAPI priority at dispatch; unknown work is never considered reclaimable by tier.
+    pub priority: Option<i32>,
     /// Disk reservation in bytes (`0` when unreserved).
     pub reserved_disk_bytes: u64,
     /// Kill handle used by pressure and soft-ceiling monitors to terminate this attempt.
@@ -760,6 +770,9 @@ struct TrackedAttempt {
     reserved_memory_bytes: u64,
     reserved_cpu_millicores: u64,
     guaranteed: bool,
+    tier: PriorityTier,
+    cpu_psi_previous: Option<(Tick, u64)>,
+    cpu_psi_percent: Option<u32>,
     last_reported_cpu_millicores: u64,
     last_reported_memory_bytes: u64,
     last_working_set_bytes: u64,
@@ -775,6 +788,46 @@ struct TrackedAttempt {
     disk_soft: Option<SoftCeilingMonitor>,
     killing: bool,
     kill: KillTrigger,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TierUsage {
+    observed: u64,
+    guaranteed: u64,
+    elastic: u64,
+    psi: Option<u32>,
+}
+
+impl TierUsage {
+    fn merge(self, other: Self) -> Self {
+        Self {
+            observed: self.observed.saturating_add(other.observed),
+            guaranteed: self.guaranteed.saturating_add(other.guaranteed),
+            elastic: self.elastic.saturating_add(other.elastic),
+            psi: self.psi.max(other.psi),
+        }
+    }
+}
+
+fn cpu_saturated(cpu: &CpuTuning, physical: u64, usage: u64, psi: u32, latched: bool) -> bool {
+    let cpu_percent = u128::from(usage) * 100;
+    if latched {
+        !(cpu_percent <= u128::from(physical) * u128::from(cpu.clear_utilization_percent.get())
+            && psi <= u32::from(cpu.clear_psi_percent.get()))
+    } else {
+        cpu_percent >= u128::from(physical) * u128::from(cpu.saturate_utilization_percent.get())
+            || psi >= u32::from(cpu.saturate_psi_percent.get())
+    }
+}
+
+fn cpu_psi_percent(delta: u64, elapsed_micros: u128) -> u32 {
+    u32::try_from(
+        (u128::from(delta) * 100)
+            .checked_div(elapsed_micros)
+            .unwrap_or(0)
+            .min(100),
+    )
+    .unwrap_or(100)
 }
 
 /// Shared mutable state for active attempts and the post-kill quiescence gate.
@@ -817,6 +870,18 @@ impl SamplingRegistry {
         self.state.lock().load
     }
 
+    pub(crate) fn cpu_is_saturated(&self, priority: Option<i32>) -> bool {
+        self.cpu_load().is_some_and(|load| {
+            let tier = priority.map(PriorityTier::from_priority);
+            match tier {
+                Some(PriorityTier::Gate) => load.gate_cpu,
+                Some(PriorityTier::Interactive) => load.interactive_cpu,
+                _ => None,
+            }
+            .map_or(load.cpu_saturated, |tier_load| tier_load.saturated)
+        })
+    }
+
     /// Returns material increases in active attempt usage since the last report.
     #[must_use]
     pub fn inflight_updates(&self) -> Vec<proto::AttemptUsageUpdate> {
@@ -856,25 +921,26 @@ impl SamplingRegistry {
         updates
     }
 
-    // Protected attempts contribute their reservation; elastic attempts contribute measured use.
-    fn cpu_totals(&self) -> (u64, u64) {
+    fn cpu_totals(&self) -> [TierUsage; 3] {
         let state = self.state.lock();
-        state
-            .attempts
-            .iter()
-            .fold((0_u64, 0_u64), |(reserved, observed), attempt| {
-                if attempt.guaranteed {
-                    (
-                        reserved.saturating_add(attempt.reserved_cpu_millicores),
-                        observed,
-                    )
-                } else {
-                    (
-                        reserved,
-                        observed.saturating_add(attempt.observed_cpu_millicores),
-                    )
-                }
-            })
+        let mut tiers = [TierUsage::default(); 3];
+        for attempt in &state.attempts {
+            let usage = &mut tiers[attempt.tier.dispatch_index()];
+            usage.observed = usage
+                .observed
+                .saturating_add(attempt.observed_cpu_millicores);
+            usage.psi = usage.psi.max(attempt.cpu_psi_percent);
+            if attempt.guaranteed {
+                usage.guaranteed = usage
+                    .guaranteed
+                    .saturating_add(attempt.reserved_cpu_millicores);
+            } else {
+                usage.elastic = usage
+                    .elastic
+                    .saturating_add(attempt.observed_cpu_millicores);
+            }
+        }
+        tiers
     }
 
     /// Creates a new registry configured with `memory` and `disk` soft-ceiling policies.
@@ -935,6 +1001,11 @@ impl SamplingRegistry {
             reserved_memory_bytes: registration.reserved_memory_bytes,
             reserved_cpu_millicores: registration.reserved_cpu_millicores,
             guaranteed: registration.guaranteed,
+            tier: registration
+                .priority
+                .map_or(PriorityTier::Gate, PriorityTier::from_priority),
+            cpu_psi_previous: None,
+            cpu_psi_percent: None,
             last_reported_cpu_millicores: registration.reserved_cpu_millicores,
             last_reported_memory_bytes: registration.reserved_memory_bytes,
             last_working_set_bytes: 0,
@@ -1178,28 +1249,71 @@ impl<P: SampleProbe> WorkerSampler<P> {
             .zip(previous.psi_total_usec)
             .and_then(|(current, before)| current.checked_sub(before))
             .unwrap_or(0);
-        let psi = u32::try_from((u128::from(psi_delta).saturating_mul(100) / elapsed).min(100))
-            .unwrap_or(100);
+        let psi = cpu_psi_percent(psi_delta, elapsed);
+        self.cpu_sample_seq = self.cpu_sample_seq.saturating_add(1);
+        let load = self.cpu_admission_load(observed, psi, observed_assign_seq);
+        self.cpu_load = Some(load);
+        let mut state = self.registry.state.lock();
+        if state.session_generation == session_generation {
+            state.load = Some(load);
+        }
+    }
+
+    fn cpu_admission_load(
+        &self,
+        observed: u64,
+        psi: u32,
+        observed_assign_seq: u64,
+    ) -> proto::WorkerLoad {
         let physical = self.config.physical_cpu_millicores;
         let cpu = &self.config.cpu;
-        let was_saturated = self.cpu_load.is_some_and(|load| load.cpu_saturated);
-        let cpu_percent = u128::from(observed).saturating_mul(100);
-        let saturated = if was_saturated {
-            !(cpu_percent <= u128::from(physical) * u128::from(cpu.clear_utilization_percent.get())
-                && psi <= u32::from(cpu.clear_psi_percent.get()))
-        } else {
-            cpu_percent >= u128::from(physical) * u128::from(cpu.saturate_utilization_percent.get())
-                || psi >= u32::from(cpu.saturate_psi_percent.get())
-        };
         let headroom = u64::try_from(u128::from(physical) * u128::from(cpu.headroom_percent) / 100)
             .unwrap_or(u64::MAX);
-        let (guaranteed_reserved, non_guaranteed_observed) = self.registry.cpu_totals();
-        let protected_used =
-            observed.max(guaranteed_reserved.saturating_add(non_guaranteed_observed));
-        self.cpu_sample_seq = self.cpu_sample_seq.saturating_add(1);
-        let load = proto::WorkerLoad {
+        let tiers = self.registry.cpu_totals();
+        let totals = tiers
+            .into_iter()
+            .fold(TierUsage::default(), TierUsage::merge);
+        let protected_used = observed.max(totals.guaranteed.saturating_add(totals.elastic));
+        let saturated = cpu_saturated(
+            cpu,
+            physical,
+            observed,
+            psi,
+            self.cpu_load.is_some_and(|load| load.cpu_saturated),
+        );
+        let tier_load = |tier: PriorityTier, previous: Option<proto::TierCpuLoad>| {
+            let (retained, lower) = tiers.split_at(tier.dispatch_index() + 1);
+            let retained = retained
+                .iter()
+                .copied()
+                .fold(TierUsage::default(), TierUsage::merge);
+            let reclaimed = lower
+                .iter()
+                .map(|usage| usage.observed)
+                .fold(0_u64, u64::saturating_add);
+            let usage = observed.saturating_sub(reclaimed).max(retained.observed);
+            let tier_psi = match (reclaimed, retained.psi) {
+                (0, _) => psi,
+                (_, Some(retained_psi)) => psi.min(retained_psi),
+                (_, None) if retained.observed == 0 => 0,
+                (_, None) => psi,
+            };
+            let saturated = cpu_saturated(
+                cpu,
+                physical,
+                usage,
+                tier_psi,
+                previous.is_some_and(|load| load.saturated),
+            );
+            proto::TierCpuLoad {
+                observed_millicores: usage,
+                saturated,
+                elastic_millicores: retained.elastic,
+            }
+        };
+        proto::WorkerLoad {
             observed_cpu_millicores: observed,
-            non_guaranteed_observed_cpu_millicores: non_guaranteed_observed,
+            non_guaranteed_observed_cpu_millicores: totals.elastic,
             cpu_psi_percent: psi,
             cpu_saturated: saturated,
             reclaimable_cpu_millicores: if saturated {
@@ -1211,11 +1325,14 @@ impl<P: SampleProbe> WorkerSampler<P> {
             },
             sample_seq: self.cpu_sample_seq,
             observed_assign_seq,
-        };
-        self.cpu_load = Some(load);
-        let mut state = self.registry.state.lock();
-        if state.session_generation == session_generation {
-            state.load = Some(load);
+            gate_cpu: Some(tier_load(
+                PriorityTier::Gate,
+                self.cpu_load.and_then(|load| load.gate_cpu),
+            )),
+            interactive_cpu: Some(tier_load(
+                PriorityTier::Interactive,
+                self.cpu_load.and_then(|load| load.interactive_cpu),
+            )),
         }
     }
 
@@ -1241,6 +1358,17 @@ impl<P: SampleProbe> WorkerSampler<P> {
             }
             entry.cgroup = Some(cgroup);
             entry.usage.record_oom_kills(sample.oom_kills);
+            let pressure = sample.cpu_psi_total_usec.map(|total| (now, total));
+            let previous_pressure = std::mem::replace(&mut entry.cpu_psi_previous, pressure);
+            entry.cpu_psi_percent =
+                pressure
+                    .zip(previous_pressure)
+                    .map(|((_, total), (at, before))| {
+                        cpu_psi_percent(
+                            total.saturating_sub(before),
+                            now.saturating_duration_since(at).as_micros(),
+                        )
+                    });
             if let Some(memory) = sample
                 .working_set_memory_bytes
                 .or(sample.current_memory_bytes)
@@ -1873,6 +2001,124 @@ mod tests {
     }
 
     #[test]
+    fn saturated_cpu_load_only_blocks_priorities_at_or_below_the_burn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for running_priority in [10, 100, 200] {
+            let probe = FakeProbe::default();
+            let mut config = base_config();
+            config.physical_cpu_millicores = 16_000;
+            let mut sampler = WorkerSampler::new(config, probe.clone());
+            let registry = sampler.registry();
+            let (kill, _) = kill_channel();
+            let _running = registry.register(AttemptRegistration {
+                attempt: AttemptId::try_new("running")?,
+                attempt_dir: PathBuf::from("/work/running"),
+                side_channel_dir: PathBuf::from("/side/running"),
+                reserved_cpu_millicores: 250,
+                guaranteed: false,
+                priority: Some(running_priority),
+                reserved_memory_bytes: 0,
+                reserved_disk_bytes: 0,
+                kill,
+            });
+            let cgroup = Path::new("/cg/running");
+            probe.set_cgroup_path(Path::new("/side/running"), cgroup.to_path_buf());
+            for (time, cpu, psi) in [(0, 0, 0), (1_000, 15_000_000, 200_000)] {
+                probe.set_attempt_cgroup(
+                    cgroup,
+                    AttemptCgroupSample {
+                        cpu_time: Some(Duration::from_micros(cpu)),
+                        cpu_psi_total_usec: Some(psi),
+                        ..AttemptCgroupSample::default()
+                    },
+                );
+                probe.set_cpu_pool(CpuPoolSample {
+                    usage_usec: Some(cpu),
+                    psi_total_usec: Some(psi),
+                });
+                sampler.sample_cpu(t(time));
+            }
+            let load = registry.cpu_load().expect("load");
+            assert!(load.cpu_saturated);
+            assert!(
+                registry.cpu_is_saturated(None),
+                "old controller remains conservative"
+            );
+            for (incoming, budget) in [(200, load.gate_cpu), (100, load.interactive_cpu)] {
+                let budget = budget.expect("tier budget");
+                let blocked = incoming <= running_priority;
+                assert_eq!(budget.saturated, blocked);
+                assert_eq!(registry.cpu_is_saturated(Some(incoming)), blocked);
+                assert_eq!(budget.observed_millicores, if blocked { 15_000 } else { 0 });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_tier_pressure_keeps_the_gate_psi_hysteresis() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let probe = FakeProbe::default();
+        let mut config = base_config();
+        config.physical_cpu_millicores = 16_000;
+        let mut sampler = WorkerSampler::new(config, probe.clone());
+        let registry = sampler.registry();
+        let mut guards = Vec::new();
+        for (name, priority) in [("gate", 200), ("batch", 10)] {
+            let (kill, _) = kill_channel();
+            let side_channel_dir = PathBuf::from("/side").join(name);
+            probe.set_cgroup_path(&side_channel_dir, PathBuf::from("/cg").join(name));
+            guards.push(registry.register(AttemptRegistration {
+                attempt: AttemptId::try_new(name)?,
+                attempt_dir: PathBuf::from("/work").join(name),
+                side_channel_dir,
+                reserved_cpu_millicores: 0,
+                guaranteed: false,
+                priority: Some(priority),
+                reserved_memory_bytes: 0,
+                reserved_disk_bytes: 0,
+                kill,
+            }));
+        }
+        for (second, gate_psi, blocked) in [
+            (0, 0, false),
+            (1, 0, false),
+            (2, 200_000, true),
+            (3, 260_000, true),
+            (4, 260_000, false),
+        ] {
+            for (name, cpu, psi) in [
+                ("gate", 1_000_000, gate_psi),
+                ("batch", 12_000_000, second * 200_000),
+            ] {
+                let cgroup = PathBuf::from("/cg").join(name);
+                probe.set_attempt_cgroup(
+                    &cgroup,
+                    AttemptCgroupSample {
+                        cpu_time: Some(Duration::from_micros(second * cpu)),
+                        cpu_psi_total_usec: Some(psi),
+                        ..AttemptCgroupSample::default()
+                    },
+                );
+            }
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(second * 13_000_000),
+                psi_total_usec: Some(second * 250_000),
+            });
+            sampler.sample_cpu(t(second * 1_000));
+            if second > 0 {
+                assert!(registry.cpu_is_saturated(Some(10)));
+                assert_eq!(
+                    registry.cpu_is_saturated(Some(200)),
+                    blocked,
+                    "sample {second}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cpu_load_reclaims_only_unprotected_reservations() -> Result<(), Box<dyn std::error::Error>> {
         for (guaranteed, expected_reclaimable) in [(false, 7_600), (true, 0)] {
             assert_cpu_reservation_protection(guaranteed, expected_reclaimable)?;
@@ -1897,6 +2143,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/side/reserved"),
             reserved_cpu_millicores: 8_000,
             guaranteed,
+            priority: None,
             reserved_memory_bytes: 0,
             reserved_disk_bytes: 0,
             kill: reserved_kill,
@@ -1907,6 +2154,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/side/normal"),
             reserved_cpu_millicores: 6_000,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 0,
             reserved_disk_bytes: 0,
             kill: normal_kill,
@@ -1956,6 +2204,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/side/live"),
             reserved_cpu_millicores: 1_000,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 1_000,
             reserved_disk_bytes: 0,
             kill,
@@ -2002,6 +2251,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/side/burst"),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 0,
             reserved_disk_bytes: 0,
             kill,
@@ -2044,6 +2294,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/work/.side_channels/attempt-1"),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 500_000,
             reserved_disk_bytes: 0,
             kill: tx1,
@@ -2054,6 +2305,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/work/.side_channels/attempt-2"),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 100_000,
             reserved_disk_bytes: 0,
             kill: tx2,
@@ -2075,6 +2327,7 @@ mod tests {
                 working_set_memory_bytes: None,
                 peak_memory_bytes: Some(420_000),
                 cpu_time: Some(Duration::from_millis(50)),
+                cpu_psi_total_usec: None,
                 oom_kills: 0,
             },
         );
@@ -2085,6 +2338,7 @@ mod tests {
                 working_set_memory_bytes: None,
                 peak_memory_bytes: Some(260_000),
                 cpu_time: Some(Duration::from_millis(80)),
+                cpu_psi_total_usec: None,
                 oom_kills: 0,
             },
         );
@@ -2148,6 +2402,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/work/.side_channels/disk-small"),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 0,
             reserved_disk_bytes: 500,
             kill: tx1,
@@ -2158,6 +2413,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/work/.side_channels/disk-big"),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 0,
             reserved_disk_bytes: 500,
             kill: tx2,
@@ -2213,6 +2469,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/work/.side_channels/unavailable-pss"),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 1,
             reserved_disk_bytes: 0,
             kill: tx,
@@ -2243,6 +2500,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/work/.side_channels/soft-disk"),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 0,
             reserved_disk_bytes: 1_000,
             kill: tx,
@@ -2319,6 +2577,7 @@ mod tests {
             side_channel_dir: side_channel.clone(),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 10_000,
             reserved_disk_bytes: 0,
             kill,
@@ -2344,6 +2603,7 @@ mod tests {
             side_channel_dir: side_channel.clone(),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 10_000,
             reserved_disk_bytes: 0,
             kill,
@@ -2381,6 +2641,7 @@ mod tests {
             side_channel_dir: PathBuf::from("/work/.side_channels/loop-attempt"),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 1024,
             reserved_disk_bytes: 1024,
             kill: tx,
@@ -2396,6 +2657,7 @@ mod tests {
                 working_set_memory_bytes: None,
                 peak_memory_bytes: Some(888),
                 cpu_time: Some(Duration::from_millis(12)),
+                cpu_psi_total_usec: None,
                 oom_kills: 0,
             },
         );

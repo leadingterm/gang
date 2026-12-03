@@ -168,7 +168,7 @@ mod tests {
 
         let mut records = Vec::new();
         learned.snapshot(ts(11), &mut records);
-        assert_eq!(records.len(), 3);
+        assert_eq!(records.len(), 5);
         assert!(
             records
                 .iter()

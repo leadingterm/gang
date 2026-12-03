@@ -646,6 +646,7 @@ struct RetainedOperation {
 struct AssignmentCpu {
     weight: CpuWeight,
     guaranteed: bool,
+    priority: i32,
 }
 
 struct ControllerActor<C> {
@@ -1193,6 +1194,7 @@ impl<C: Clock> ControllerActor<C> {
                 attempt_id,
                 operation,
                 cpu_weight,
+                priority,
                 guaranteed,
                 assign_seq,
                 reservation,
@@ -1205,6 +1207,7 @@ impl<C: Clock> ControllerActor<C> {
                     AssignmentCpu {
                         weight: cpu_weight,
                         guaranteed,
+                        priority,
                     },
                     assign_seq,
                     reservation,
@@ -1330,6 +1333,7 @@ impl<C: Clock> ControllerActor<C> {
             do_not_cache: op.do_not_cache,
             cpu_weight: cpu.weight.get(),
             guaranteed: cpu.guaranteed,
+            priority: Some(cpu.priority),
             assign_seq,
         })
     }

@@ -30,7 +30,9 @@ pub enum PriorityTier {
 impl PriorityTier {
     pub(crate) const DISPATCH_ORDER: [Self; 3] = [Self::Gate, Self::Interactive, Self::Background];
 
-    pub(crate) const fn dispatch_index(self) -> usize {
+    /// Index in descending priority order, used for cumulative CPU admission accounting.
+    #[must_use]
+    pub const fn dispatch_index(self) -> usize {
         match self {
             Self::Gate => 0,
             Self::Interactive => 1,

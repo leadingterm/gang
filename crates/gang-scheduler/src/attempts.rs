@@ -25,6 +25,7 @@ use crate::escalation::{
 use crate::fitting;
 use crate::operations::{Now, OperationKey, OperationStage, Operations, Slab};
 use crate::placement::PlacedAssignment;
+use crate::qos::PriorityTier;
 use crate::queue::OperationQueue;
 use crate::rates::{SourceRates, execution_timing};
 use crate::sketch::{Observation, ResourceSketch, SketchKey};
@@ -245,8 +246,8 @@ pub struct Attempt {
     pub worker: WorkerKey,
     /// Resource reservation held on `worker`'s ledger for this attempt.
     pub reservation: ActionResources,
-    /// Whether this attempt counted against `worker.gate_running` at dispatch.
-    pub is_gate: bool,
+    /// CPU priority tier at dispatch, unaffected by later operation promotion.
+    pub tier: PriorityTier,
     cpu_reservation: AttemptCpuReservation,
     /// Current attempt phase.
     pub phase: AttemptPhase,
@@ -632,7 +633,7 @@ impl Attempts {
             operation: assignment.operation,
             worker: assignment.worker,
             reservation: assignment.reservation,
-            is_gate: crate::qos::is_gate(assignment.priority),
+            tier: PriorityTier::from_priority(assignment.priority),
             cpu_reservation: AttemptCpuReservation {
                 guaranteed: assignment.guaranteed,
                 assign_seq: assignment.assign_seq,
@@ -724,14 +725,14 @@ impl Attempts {
         let _ = workers.on_attempt_aborted(
             attempt.worker,
             attempt.reservation,
-            attempt.is_gate,
+            attempt.tier,
             attempt.cpu_reservation.guaranteed,
             attempt.cpu_reservation.assign_seq,
         );
         if reason == DeclineReason::CpuPressure
             && let Some(worker) = workers.get_mut(attempt.worker)
         {
-            worker.cpu_pressure_hold = true;
+            worker.hold_cpu(attempt.tier);
         }
         let disk_hold_set = if reason == DeclineReason::DiskShortage {
             workers.set_disk_hold(attempt.worker)
@@ -778,13 +779,13 @@ impl Attempts {
         let Some(key) = self.lookup_id(report.attempt_id) else {
             return ExecutedOutcome::Ignored;
         };
-        let Some((worker, operation, reservation, is_gate, guaranteed, assign_seq, owns_operation)) =
+        let Some((worker, operation, reservation, tier, guaranteed, assign_seq, owns_operation)) =
             self.mark_phase_executed(key)
         else {
             return ExecutedOutcome::Ignored;
         };
 
-        let _ = workers.on_attempt_executed(worker, reservation, is_gate, guaranteed, assign_seq);
+        let _ = workers.on_attempt_executed(worker, reservation, tier, guaranteed, assign_seq);
 
         let is_active_op = owns_operation
             && operations
@@ -879,7 +880,7 @@ impl Attempts {
         WorkerKey,
         OperationKey,
         ActionResources,
-        bool,
+        PriorityTier,
         bool,
         u64,
         bool,
@@ -893,7 +894,7 @@ impl Attempts {
             attempt.worker,
             attempt.operation,
             attempt.reservation,
-            attempt.is_gate,
+            attempt.tier,
             attempt.cpu_reservation.guaranteed,
             attempt.cpu_reservation.assign_seq,
             attempt.owns_operation,
@@ -938,7 +939,7 @@ impl Attempts {
             let _ = workers.on_attempt_aborted(
                 attempt.worker,
                 attempt.reservation,
-                attempt.is_gate,
+                attempt.tier,
                 attempt.cpu_reservation.guaranteed,
                 attempt.cpu_reservation.assign_seq,
             );
@@ -1030,7 +1031,7 @@ impl Attempts {
         let _ = workers.on_attempt_aborted(
             attempt.worker,
             attempt.reservation,
-            attempt.is_gate,
+            attempt.tier,
             attempt.cpu_reservation.guaranteed,
             attempt.cpu_reservation.assign_seq,
         );

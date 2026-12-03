@@ -318,7 +318,7 @@ mod tests {
                     memory: Bytes::gib(1),
                     disk: Bytes::gib(1),
                 },
-                false,
+                crate::PriorityTier::Background,
                 false,
             )
             .expect("assign");
@@ -455,7 +455,7 @@ mod tests {
                     memory: Bytes::gib(1),
                     disk: Bytes::gib(1),
                 },
-                false,
+                crate::PriorityTier::Background,
                 false,
                 0,
             )

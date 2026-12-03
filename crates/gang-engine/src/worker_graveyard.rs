@@ -804,6 +804,7 @@ mod tests {
             side_channel_dir: work.join(".side_channels").join(attempt.as_str()),
             reserved_cpu_millicores: 0,
             guaranteed: false,
+            priority: None,
             reserved_memory_bytes: 0,
             reserved_disk_bytes: 100,
             kill: tx,

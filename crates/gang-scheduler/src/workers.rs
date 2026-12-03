@@ -22,6 +22,7 @@ use thiserror::Error;
 
 use crate::ledger::{LedgerError, WorkerLedger};
 use crate::operations::{Now, Slab};
+use crate::qos::PriorityTier;
 
 /// Generation-checked `u32` handle for a registered worker in [`WorkerRegistry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -222,6 +223,60 @@ pub struct WorkerLoadSnapshot {
     pub sample_seq: u64,
     /// Highest assignment active at the start of the sampled interval.
     pub observed_assign_seq: u64,
+    /// Gate and interactive admission facts, absent on workers with pool-only telemetry.
+    pub higher_tier_cpu: Option<HigherTierCpuLoad>,
+}
+
+/// Admission facts after discounting measured CPU use of lower priority tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierCpuLoad {
+    /// Measured CPU use after discounting lower-tier work.
+    pub observed_millicores: u64,
+    /// Whether the worker is saturated for this tier.
+    pub saturated: bool,
+    /// Measured CPU use by unprotected attempts at or above this tier.
+    pub elastic_millicores: u64,
+}
+
+/// CPU admission facts for Gate and Interactive, kept inline in worker heartbeat messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HigherTierCpuLoad {
+    observed: [u64; 2],
+    elastic: [u64; 2],
+    saturated: [bool; 2],
+}
+
+impl HigherTierCpuLoad {
+    /// Combines both higher-tier views from one worker sample.
+    #[must_use]
+    pub const fn new(gate: TierCpuLoad, interactive: TierCpuLoad) -> Self {
+        Self {
+            observed: [gate.observed_millicores, interactive.observed_millicores],
+            elastic: [gate.elastic_millicores, interactive.elastic_millicores],
+            saturated: [gate.saturated, interactive.saturated],
+        }
+    }
+
+    fn for_tier(&self, tier: PriorityTier) -> Option<TierCpuLoad> {
+        let index = tier.dispatch_index();
+        Some(TierCpuLoad {
+            observed_millicores: *self.observed.get(index)?,
+            elastic_millicores: *self.elastic.get(index)?,
+            saturated: *self.saturated.get(index)?,
+        })
+    }
+}
+
+impl WorkerLoadSnapshot {
+    fn tier_cpu(&self, tier: PriorityTier) -> Option<TierCpuLoad> {
+        self.higher_tier_cpu.as_ref()?.for_tier(tier)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TierReservation {
+    total: u64,
+    protected: u64,
 }
 
 /// A connected worker generation tracked by [`WorkerRegistry`].
@@ -265,12 +320,11 @@ pub struct Worker {
     pub cache_stats: Option<WorkerCacheStats>,
     /// Last sampled load from this worker.
     pub live_load: Option<WorkerLoadSnapshot>,
-    /// CPU pressure reported by a declined assignment.
-    pub cpu_pressure_hold: bool,
+    /// Highest tier currently blocked by CPU pressure.
+    pub cpu_pressure_hold: Option<PriorityTier>,
     /// CPU dispatched since the latest load sample.
     pub dispatched_since_load_cpu: u64,
-    /// CPU reserved by active attempts with protected reservations.
-    pub guaranteed_cpu_millicores: u64,
+    cpu_reservations: [TierReservation; PriorityTier::DISPATCH_ORDER.len()],
     /// Assignments not yet reflected in a CPU sample.
     pub pending_cpu: std::collections::VecDeque<(u64, u64)>,
     /// Last accepted CPU sample sequence.
@@ -292,6 +346,19 @@ impl Worker {
         }
     }
 
+    fn release_cpu(&mut self, cpu: u64, tier: PriorityTier, guaranteed: bool, assign_seq: u64) {
+        let reserved = &mut self.cpu_reservations[tier.dispatch_index()];
+        reserved.total = reserved.total.saturating_sub(cpu);
+        if guaranteed {
+            reserved.protected = reserved.protected.saturating_sub(cpu);
+        }
+        self.release_pending(assign_seq);
+        self.inflight_attempts = self.inflight_attempts.saturating_sub(1);
+        if tier.is_gate() {
+            self.gate_running = self.gate_running.saturating_sub(1);
+        }
+    }
+
     pub(crate) fn accept_load(&mut self, load: WorkerLoadSnapshot) -> bool {
         if load.sample_seq <= self.last_load_sample_seq {
             return false;
@@ -306,49 +373,90 @@ impl Worker {
                 self.dispatched_since_load_cpu = self.dispatched_since_load_cpu.saturating_sub(cpu);
             }
         }
-        let can_dispatch = !load.cpu_saturated;
-        self.cpu_pressure_hold = load.cpu_saturated;
+        self.cpu_pressure_hold = PriorityTier::DISPATCH_ORDER.into_iter().find(|&tier| {
+            load.tier_cpu(tier)
+                .map_or(load.cpu_saturated, |budget| budget.saturated)
+        });
         self.live_load = Some(load);
-        can_dispatch
+        !self.is_cpu_blocked(PriorityTier::Gate)
+    }
+
+    /// Returns whether pressure blocks this tier while another attempt is computing.
+    #[must_use]
+    pub fn is_cpu_blocked(&self, tier: PriorityTier) -> bool {
+        self.inflight_attempts > 0 && self.cpu_pressure_hold.is_some_and(|held| tier <= held)
+    }
+
+    pub(crate) fn hold_cpu(&mut self, tier: PriorityTier) {
+        self.cpu_pressure_hold = Some(self.cpu_pressure_hold.map_or(tier, |held| held.max(tier)));
+    }
+
+    fn cpu_reserved_at_or_above(&self, tier: PriorityTier) -> TierReservation {
+        self.cpu_reservations[..=tier.dispatch_index()].iter().fold(
+            TierReservation::default(),
+            |sum, tier| TierReservation {
+                total: sum.total.saturating_add(tier.total),
+                protected: sum.protected.saturating_add(tier.protected),
+            },
+        )
+    }
+
+    /// CPU reserved by active attempts with protected reservations across all tiers.
+    #[must_use]
+    pub fn guaranteed_cpu_millicores(&self) -> u64 {
+        self.cpu_reserved_at_or_above(PriorityTier::Background)
+            .protected
     }
 
     /// Returns CPU available to a new assignment, including measured slack in elastic reservations.
     #[must_use]
-    pub fn effective_cpu_free(&self) -> u64 {
+    pub fn effective_cpu_free(&self, tier: PriorityTier) -> u64 {
         let physical = self.ledger.capacity().cpu_millicores;
         let physical_free = self.ledger.free().cpu_millicores;
         if self.inflight_attempts == 0 {
             return physical_free;
         }
-        let headroom = u64::try_from(
-            u128::from(physical) * u128::from(self.cpu_tuning.headroom_percent) / 100,
-        )
-        .unwrap_or(u64::MAX);
-        let used = self.live_load.map_or(0, |load| {
-            load.observed_cpu_millicores
-                .max(
-                    self.guaranteed_cpu_millicores
-                        .saturating_add(load.non_guaranteed_observed_cpu_millicores),
-                )
-                .saturating_add(self.dispatched_since_load_cpu)
+        if self.is_cpu_blocked(tier) {
+            return 0;
+        }
+        let Some(load) = self.live_load else {
+            return physical_free;
+        };
+        let facts = load.tier_cpu(tier);
+        let reserved =
+            self.cpu_reserved_at_or_above(facts.map_or(PriorityTier::Background, |_| tier));
+        let observed = facts.map_or(load.observed_cpu_millicores, |facts| {
+            facts.observed_millicores
         });
-        let base_free = self.live_load.map_or(physical_free, |_| {
-            physical_free.min(physical.saturating_sub(used))
+        let elastic = facts.map_or(load.non_guaranteed_observed_cpu_millicores, |facts| {
+            facts.elastic_millicores
         });
-        let protected_free = physical.saturating_sub(headroom).saturating_sub(used);
-        let reclaimed = self
-            .live_load
-            .filter(|load| !load.cpu_saturated && !self.cpu_pressure_hold)
-            .map_or(0, |load| {
+        let used = observed
+            .max(reserved.protected.saturating_add(elastic))
+            .saturating_add(self.dispatched_since_load_cpu);
+        let base_free = physical_free.min(physical.saturating_sub(used));
+        let headroom = if used == 0 && observed < load.observed_cpu_millicores {
+            0
+        } else {
+            u64::try_from(u128::from(physical) * u128::from(self.cpu_tuning.headroom_percent) / 100)
+                .unwrap_or(u64::MAX)
+        };
+        let spare = physical.saturating_sub(headroom).saturating_sub(used);
+        let reclaimed = if facts.is_some() {
+            spare
+        } else if load.cpu_saturated {
+            0
+        } else {
+            spare.min(
                 load.reclaimable_cpu_millicores
-                    .saturating_sub(self.dispatched_since_load_cpu)
-                    .min(protected_free)
-            });
+                    .saturating_sub(self.dispatched_since_load_cpu),
+            )
+        };
         let ceiling =
             physical.saturating_mul(u64::from(self.cpu_tuning.max_reclaimed_cpu_ratio.get()));
         base_free
             .max(reclaimed)
-            .min(ceiling.saturating_sub(self.ledger.reserved().cpu_millicores))
+            .min(ceiling.saturating_sub(reserved.total))
     }
 
     /// Returns `true` when the worker's `gang_version` matches the controller's build.
@@ -396,11 +504,11 @@ impl Worker {
     /// Returns `true` when the worker's flags, protocol, disk hold, and slot limit allow
     /// scheduling new work onto it (before checking an operation's fleet/resource fit).
     #[must_use]
-    pub const fn is_available_for_dispatch(&self) -> bool {
+    pub fn is_available_for_dispatch(&self) -> bool {
         !self.drain.blocks_assignment()
             && self.is_compatible()
             && !self.has_disk_hold()
-            && (!self.cpu_pressure_hold || self.inflight_attempts == 0)
+            && !self.is_cpu_blocked(PriorityTier::Gate)
             && self.has_inflight_slot()
     }
 }
@@ -613,9 +721,9 @@ impl WorkerRegistry {
             registered_at: now,
             cache_stats: None,
             live_load: None,
-            cpu_pressure_hold: false,
+            cpu_pressure_hold: None,
             dispatched_since_load_cpu: 0,
-            guaranteed_cpu_millicores: 0,
+            cpu_reservations: [TierReservation::default(); PriorityTier::DISPATCH_ORDER.len()],
             pending_cpu: std::collections::VecDeque::new(),
             last_load_sample_seq: 0,
             cpu_tuning: self.cpu_tuning,
@@ -815,7 +923,7 @@ impl WorkerRegistry {
 
     /// Commits a placement assignment onto `key`: reserves ledger capacity, increments inflight
     /// and optional gate counters, and stamps `last_assigned_seq`.
-    /// `is_gate` controls `QoS` accounting; `guaranteed` protects the new reservation from reuse.
+    /// `tier` controls CPU admission; `guaranteed` protects the reservation within that tier.
     ///
     /// # Errors
     ///
@@ -824,7 +932,7 @@ impl WorkerRegistry {
         &mut self,
         key: WorkerKey,
         reservation: ActionResources,
-        is_gate: bool,
+        tier: PriorityTier,
         guaranteed: bool,
     ) -> Result<(), LedgerError> {
         let seq = self.next_assign_seq;
@@ -833,20 +941,22 @@ impl WorkerRegistry {
         };
         worker
             .ledger
-            .try_reserve_with_cpu_free(reservation, worker.effective_cpu_free())?;
+            .try_reserve_with_cpu_free(reservation, worker.effective_cpu_free(tier))?;
+        let reserved = &mut worker.cpu_reservations[tier.dispatch_index()];
+        reserved.total = reserved.total.saturating_add(reservation.cpu_millicores);
+        if guaranteed {
+            reserved.protected = reserved
+                .protected
+                .saturating_add(reservation.cpu_millicores);
+        }
         worker.dispatched_since_load_cpu = worker
             .dispatched_since_load_cpu
             .saturating_add(reservation.cpu_millicores);
         worker
             .pending_cpu
             .push_back((seq, reservation.cpu_millicores));
-        if guaranteed {
-            worker.guaranteed_cpu_millicores = worker
-                .guaranteed_cpu_millicores
-                .saturating_add(reservation.cpu_millicores);
-        }
         worker.inflight_attempts = worker.inflight_attempts.saturating_add(1);
-        if is_gate {
+        if tier.is_gate() {
             worker.gate_running = worker.gate_running.saturating_add(1);
         }
         worker.last_assigned_seq = seq;
@@ -864,7 +974,7 @@ impl WorkerRegistry {
         &mut self,
         key: WorkerKey,
         reservation: ActionResources,
-        is_gate: bool,
+        tier: PriorityTier,
         guaranteed: bool,
         assign_seq: u64,
     ) -> Result<(), LedgerError> {
@@ -872,16 +982,7 @@ impl WorkerRegistry {
             return Err(LedgerError::Underflow { resource: "worker" });
         };
         worker.ledger.release_compute(reservation)?;
-        if guaranteed {
-            worker.guaranteed_cpu_millicores = worker
-                .guaranteed_cpu_millicores
-                .saturating_sub(reservation.cpu_millicores);
-        }
-        worker.release_pending(assign_seq);
-        worker.inflight_attempts = worker.inflight_attempts.saturating_sub(1);
-        if is_gate {
-            worker.gate_running = worker.gate_running.saturating_sub(1);
-        }
+        worker.release_cpu(reservation.cpu_millicores, tier, guaranteed, assign_seq);
         if worker.is_single_use() {
             worker.flags.set(WorkerFlags::SINGLE_USE_EXHAUSTED, true);
         }
@@ -910,7 +1011,7 @@ impl WorkerRegistry {
         &mut self,
         key: WorkerKey,
         reservation: ActionResources,
-        is_gate: bool,
+        tier: PriorityTier,
         guaranteed: bool,
         assign_seq: u64,
     ) -> Result<(), LedgerError> {
@@ -918,16 +1019,7 @@ impl WorkerRegistry {
             return Err(LedgerError::Underflow { resource: "worker" });
         };
         worker.ledger.release_all(reservation)?;
-        if guaranteed {
-            worker.guaranteed_cpu_millicores = worker
-                .guaranteed_cpu_millicores
-                .saturating_sub(reservation.cpu_millicores);
-        }
-        worker.release_pending(assign_seq);
-        worker.inflight_attempts = worker.inflight_attempts.saturating_sub(1);
-        if is_gate {
-            worker.gate_running = worker.gate_running.saturating_sub(1);
-        }
+        worker.release_cpu(reservation.cpu_millicores, tier, guaranteed, assign_seq);
         Ok(())
     }
 }
@@ -1087,11 +1179,12 @@ mod tests {
             disk: Bytes::gib(5),
         };
         assert!(reg.get(w).expect("w").is_available_for_dispatch());
-        reg.commit_assignment(w, req, true, true).expect("assign");
+        reg.commit_assignment(w, req, PriorityTier::Gate, true)
+            .expect("assign");
         assert!(!reg.get(w).expect("w").has_inflight_slot());
         assert_eq!(reg.get(w).expect("w").gate_running, 1);
 
-        reg.on_attempt_executed(w, req, true, true, 0)
+        reg.on_attempt_executed(w, req, PriorityTier::Gate, true, 0)
             .expect("executed");
         assert_eq!(reg.get(w).expect("w").gate_running, 0);
         assert!(reg.get(w).expect("w").is_single_use_exhausted());

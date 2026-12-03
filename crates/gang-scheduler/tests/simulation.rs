@@ -648,8 +648,8 @@ mod harness {
             }
         }
 
-        // A blocked earlier action may hold one fitting worker out of normal load ranking.
-        // The starvation scenario separately proves that the hold drains exactly one worker.
+        // An earlier action's hold persists until it dispatches or leaves the queue, even
+        // if another worker can now run it. The starvation scenario verifies the exact hold.
         fn may_be_held_for_headroom(&self, worker: WorkerKey, operation: OperationKey) -> bool {
             let op = self
                 .scheduler
@@ -670,8 +670,6 @@ mod harness {
                     && head.reservation.cpu_millicores <= candidate.capacity.cpu_millicores
                     && head.reservation.memory <= candidate.capacity.memory
                     && head.reservation.disk <= candidate.capacity.disk
-                    && expected_best_worker(&self.pre_workers, head.candidates, head.reservation)
-                        .is_none()
             })
         }
 
@@ -1222,7 +1220,7 @@ mod harness {
                         sum_cpu = sum_cpu.saturating_add(att.reservation.cpu_millicores);
                         sum_mem = sum_mem.saturating_add(att.reservation.memory.get());
                         expected_inflight += 1;
-                        if att.is_gate {
+                        if att.tier.is_gate() {
                             expected_gate += 1;
                         }
                     }

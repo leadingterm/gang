@@ -49,6 +49,7 @@ pub fn resource_key(key: &SketchKey) -> RecordKey {
         } => history_id(1, &[target]),
         SketchKey::Mnemonic { mnemonic } => history_id(2, &[mnemonic]),
         SketchKey::Command { digest } => history_id(3, &[digest]),
+        SketchKey::Package { package, mnemonic } => history_id(4, &[package, mnemonic]),
     };
     RecordKey {
         kind: RecordKind::ResourceHistory,
@@ -185,6 +186,8 @@ impl Histories {
         }
         self.resource.clear();
         entries.sort_by_key(|(_, entry)| entry.last_seen_s);
+        self.resource
+            .restore_missing_cpu_fallbacks(&entries, now.as_unix_millis() / 1000);
         let snapshot = Snapshot {
             sampler_generation: SAMPLER_GENERATION,
             written_at_s: 0,
@@ -283,6 +286,41 @@ mod tests {
                 .expected("", "compile", time(86_410)),
             None
         );
+    }
+
+    #[test]
+    fn restore_warms_cpu_siblings_without_recounting_persisted_aggregates() {
+        let mut source = histories(86_400, 8);
+        let target = SketchKey::for_attempt(Some("@repo//pkg:known"), Some("Tlc"), "");
+        source.resource_mut().observe(
+            target.clone(),
+            &Observation {
+                cpu_millicores: Some(3_000),
+                peak_memory_kb: 16_000,
+                now_s: 10,
+                ..Observation::default()
+            },
+        );
+        let mut records = Vec::new();
+        source.snapshot(time(11), &mut records);
+        records.retain(|record| record.key == resource_key(&target));
+        let mut restored = histories(86_400, 8);
+        for now in [12, 13] {
+            restored.restore(time(now), &records).expect("restore");
+            for key in SketchKey::cpu_fallbacks("@repo//pkg:new", "Tlc")
+                .into_iter()
+                .flatten()
+            {
+                let entry = restored
+                    .resource_mut()
+                    .lookup(&key, now)
+                    .expect("sibling history");
+                assert_eq!(entry.current.cpu.total(), 1);
+                assert_eq!(entry.max_cpu_millicores(), 3_000);
+                assert_eq!(entry.memory_samples(), 0);
+            }
+            restored.snapshot(time(now), &mut records);
+        }
     }
 
     #[test]
