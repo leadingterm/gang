@@ -534,7 +534,7 @@ fn build_operation(
     service_domain: Option<&str>,
 ) -> Result<Operation, Status> {
     let exec_stage = match &state.update {
-        OperationUpdate::Queued => execution_stage::Value::Queued,
+        OperationUpdate::Queued | OperationUpdate::Preempted => execution_stage::Value::Queued,
         OperationUpdate::Executing { .. } => execution_stage::Value::Executing,
         OperationUpdate::Completed | OperationUpdate::Failed(_) | OperationUpdate::Cancelled => {
             execution_stage::Value::Completed
@@ -543,7 +543,9 @@ fn build_operation(
     let metadata = build_operation_metadata(exec_stage, action_digest)?;
 
     let (done, result) = match &state.update {
-        OperationUpdate::Queued | OperationUpdate::Executing { .. } => (false, None),
+        OperationUpdate::Queued
+        | OperationUpdate::Preempted
+        | OperationUpdate::Executing { .. } => (false, None),
         OperationUpdate::Completed => {
             let response = ExecuteResponse {
                 result: state.result.clone(),
@@ -617,7 +619,8 @@ fn handoff_unavailable() -> Status {
 }
 
 fn should_release_on_handoff(handoff: Option<&HandOff>, update: &OperationUpdate) -> bool {
-    handoff.is_some_and(HandOff::is_begun) && matches!(update, OperationUpdate::Queued)
+    handoff.is_some_and(HandOff::is_begun)
+        && matches!(update, OperationUpdate::Queued | OperationUpdate::Preempted)
 }
 
 fn operation_stream(
@@ -658,7 +661,10 @@ fn operation_stream(
         loop {
             if should_release_on_handoff(state.handoff.as_ref(), &state.last_state.update) {
                 let current = state.watch.current();
-                if matches!(current.update, OperationUpdate::Queued) {
+                if matches!(
+                    current.update,
+                    OperationUpdate::Queued | OperationUpdate::Preempted
+                ) {
                     state.finished = true;
                     return Some((Err(handoff_unavailable()), state));
                 }
@@ -679,7 +685,7 @@ fn operation_stream(
                     }
                 }, if wait_handoff => {
                     let current = state.watch.current();
-                    if matches!(current.update, OperationUpdate::Queued) {
+                    if matches!(current.update, OperationUpdate::Queued | OperationUpdate::Preempted) {
                         state.finished = true;
                         return Some((Err(handoff_unavailable()), state));
                     }

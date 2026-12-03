@@ -1181,6 +1181,7 @@ mod tests {
                 replacing: false,
             }],
             workers: vec![WorkerState {
+                placement: Default::default(),
                 id: worker.clone(),
                 fleet,
                 environment: Some("host:test".parse()?),
@@ -1524,6 +1525,7 @@ mod tests {
         );
         scheduler.set_snapshot(SchedulerSnapshot {
             workers: vec![WorkerState {
+                placement: Default::default(),
                 id: gang_testkit::worker_on(&instance)?,
                 fleet,
                 environment: Some("host:test".parse()?),
@@ -1578,6 +1580,7 @@ mod tests {
 
     fn worker(id: &str, fleet: &str) -> WorkerState {
         WorkerState {
+            placement: Default::default(),
             id: WorkerId::try_new(id).unwrap(),
             fleet: FleetName::try_new(fleet).unwrap(),
             environment: Some("host:test".parse().unwrap()),

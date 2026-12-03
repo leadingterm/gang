@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
@@ -29,6 +30,7 @@ use crate::attempts::{
     AcceptOutcome, AttemptKey, AttemptUsage, Attempts, CompletedOutcome, CompletedReport,
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport, PublishEvent,
 };
+use crate::backfill::{Backfill, BackfillKind, Release};
 use crate::capacity::{CapacityCatalog, CapacityError};
 use crate::cordons::{Census, CordonError, CordonRegistry};
 use crate::escalation::KillCause;
@@ -37,9 +39,7 @@ use crate::handoff::{ControllerHandOff, HandOffEffects, HandOffError};
 use crate::learned::Learned;
 use crate::listing::fill_actions;
 use crate::operations::{Now, OperationKey, Operations};
-use crate::placement::{
-    PlacedAssignment, place_operation, scan_queue_for_fleet, scan_queue_for_worker,
-};
+use crate::placement::{PlacedAssignment, ScanTarget, place_with_backfill, scan_queue};
 use crate::queue::OperationQueue;
 use crate::sketch::SketchError;
 use crate::snapshot::fill_snapshot;
@@ -213,6 +213,7 @@ pub struct Scheduler {
     profiles: HashMap<OperationKey, ActionProfile>,
     history_operations: HashMap<crate::sketch::SketchKey, BTreeSet<OperationKey>>,
     placement_scratch: Vec<PlacedAssignment>,
+    backfill_scratch: Vec<Release>,
     handoff_scratch: HandOffEffects,
     next_attempt_seq: u64,
 }
@@ -377,7 +378,11 @@ impl Scheduler {
         }
 
         let mut queue = OperationQueue::new(catalog.len())?;
-        queue.set_headroom_tuning(policy.actions.headroom, policy.dispatch_scan_limit);
+        queue.set_headroom_tuning(
+            policy.actions.headroom,
+            policy.dispatch_scan_limit,
+            policy.actions.backfill_cleanup_grace(),
+        );
         let mut workers = WorkerRegistry::from_catalog(catalog)?;
         workers.set_cpu_tuning(policy.actions.cpu);
         let cordons = CordonRegistry::from_catalog(catalog)?;
@@ -397,6 +402,7 @@ impl Scheduler {
             profiles: HashMap::new(),
             history_operations: HashMap::new(),
             placement_scratch: Vec::new(),
+            backfill_scratch: Vec::new(),
             handoff_scratch: HandOffEffects::default(),
             next_attempt_seq: 1,
         };
@@ -726,6 +732,7 @@ impl Scheduler {
             self.cleanup_terminal_publish(&failed);
             self.push_publish(failed, out);
         }
+        Self::report_backfill_requeues(loss.preempted, loss.wasted_cpu, out);
         self.place_requeued(loss.requeued, now, out);
     }
 
@@ -748,6 +755,9 @@ impl Scheduler {
             out.push(Effect::RecordAttempt { operation, attempt });
         }
         let mut affected_workers = Vec::new();
+        if effects.backfill_preemptions != 0 {
+            out.push(Effect::BackfillPreemptions(effects.backfill_preemptions));
+        }
         for kill in effects.kills {
             affected_workers.push(kill.worker);
             out.push(Effect::KillWorker {
@@ -763,6 +773,9 @@ impl Scheduler {
         for worker in effects.timed_out_workers {
             out.push(Effect::CloseWorker { worker });
         }
+        for worker in effects.backfill_fences {
+            self.fence_backfill_worker(now, worker, out);
+        }
         for dropped in effects.dropped_operations {
             self.remove_profile(dropped);
         }
@@ -770,9 +783,43 @@ impl Scheduler {
             self.cleanup_terminal_publish(&publish);
             self.push_publish(publish, out);
         }
+        Self::report_backfill_requeues(effects.backfill_requeued, effects.backfill_wasted_cpu, out);
         self.place_requeued(effects.requeued_operations, now, out);
         for worker in affected_workers {
             self.maybe_rehome_idle(worker, out);
+        }
+    }
+
+    fn fence_backfill_worker(&mut self, now: Now, worker: WorkerKey, out: &mut Effects) {
+        let Some(record) = self.workers.get(worker) else {
+            return;
+        };
+        let fleet = record.fleet_name.clone();
+        let instance = Arc::clone(&record.instance);
+        let generations = self
+            .workers
+            .instance_state(record.fleet, &instance)
+            .map_or_else(|| vec![worker], |state| state.generations.clone());
+        let _ = self.cordons.replace(&fleet, &instance, &mut self.workers);
+        for key in generations {
+            out.push(Effect::CloseWorker { worker: key });
+            self.on_worker_lost(now, key, out);
+        }
+    }
+
+    fn report_backfill_requeues(
+        requeued: impl IntoIterator<Item = OperationKey>,
+        wasted: Duration,
+        out: &mut Effects,
+    ) {
+        if !wasted.is_zero() {
+            out.push(Effect::BackfillWastedCpu(wasted));
+        }
+        for operation in requeued {
+            out.push(Effect::NotifyWatchers {
+                operation,
+                event: OperationUpdate::Preempted,
+            });
         }
     }
 
@@ -1062,12 +1109,17 @@ impl Scheduler {
             DeclineOutcome::Requeued {
                 attempt_key,
                 operation,
+                preempted,
                 ..
             } => {
                 self.timers.disarm_attempt(attempt_key);
                 out.push(Effect::NotifyWatchers {
                     operation,
-                    event: OperationUpdate::Queued,
+                    event: if preempted {
+                        OperationUpdate::Preempted
+                    } else {
+                        OperationUpdate::Queued
+                    },
                 });
                 self.dispatch_pending(now, out);
             }
@@ -1152,9 +1204,15 @@ impl Scheduler {
             self.refresh_live_siblings(&key, now, Some(op_key));
         }
         self.timers.disarm(TimerSubject::Ack(attempt_key));
-        if let Some(deadline) =
-            self.attempts
-                .start_completion_timeout(attempt_key, now, self.policy.completion_timeout)
+        if !self
+            .attempts
+            .get(attempt_key)
+            .is_some_and(crate::Attempt::backfill_preempted)
+            && let Some(deadline) = self.attempts.start_completion_timeout(
+                attempt_key,
+                now,
+                self.policy.completion_timeout,
+            )
         {
             self.timers
                 .arm(TimerSubject::AttemptDeadline(attempt_key), deadline);
@@ -1225,10 +1283,7 @@ impl Scheduler {
                 worker,
                 publish,
             } => {
-                self.timers.disarm_attempt(attempt_key);
-                self.timers.disarm(TimerSubject::ClientLess(operation));
-                self.remove_profile(operation);
-                self.push_publish(publish, out);
+                self.finish_completed_attempt(attempt_key, operation, publish, out);
                 if let (Some(op), Some(worker_id)) = (self.operations.get(operation), worker_id) {
                     out.push(Effect::RecordObservation(CompletedObservation {
                         operation,
@@ -1261,16 +1316,27 @@ impl Scheduler {
                     event: OperationUpdate::Queued,
                 });
             }
+            CompletedOutcome::BackfillPreempted {
+                attempt_key,
+                operation,
+                requeued,
+                wasted_cpu,
+                ..
+            } => {
+                self.timers.disarm_attempt(attempt_key);
+                Self::report_backfill_requeues(
+                    requeued.then_some(operation),
+                    wasted_cpu.unwrap_or_default(),
+                    out,
+                );
+            }
             CompletedOutcome::Failed {
                 attempt_key,
                 operation,
                 publish,
                 ..
             } => {
-                self.timers.disarm_attempt(attempt_key);
-                self.timers.disarm(TimerSubject::ClientLess(operation));
-                self.remove_profile(operation);
-                self.push_publish(publish, out);
+                self.finish_completed_attempt(attempt_key, operation, publish, out);
             }
             CompletedOutcome::ReleasedDiskOnly { attempt_key, .. } => {
                 self.timers.disarm_attempt(attempt_key);
@@ -1280,6 +1346,19 @@ impl Scheduler {
 
         self.dispatch_pending(now, out);
         self.maybe_rehome_idle(worker, out);
+    }
+
+    fn finish_completed_attempt(
+        &mut self,
+        attempt: AttemptKey,
+        operation: OperationKey,
+        publish: PublishEvent,
+        out: &mut Effects,
+    ) {
+        self.timers.disarm_attempt(attempt);
+        self.timers.disarm(TimerSubject::ClientLess(operation));
+        self.remove_profile(operation);
+        self.push_publish(publish, out);
     }
 
     fn place_requeued(&mut self, requeued: Vec<OperationKey>, now: Now, out: &mut Effects) {
@@ -1299,14 +1378,7 @@ impl Scheduler {
         self.queue.advance_headroom(now.tick);
         let mut batch = std::mem::take(&mut self.placement_scratch);
         for fleet in 0..self.queue.fleet_count() {
-            scan_queue_for_fleet(
-                fleet,
-                self.policy.dispatch_scan_limit,
-                &mut self.operations,
-                &mut self.queue,
-                &mut self.workers,
-                &mut batch,
-            );
+            self.scan_placement(now, ScanTarget::Fleet(fleet), &mut batch);
             for assignment in batch.drain(..) {
                 let _ = self.commit_placed_assignment(assignment, now, out);
             }
@@ -1319,11 +1391,19 @@ impl Scheduler {
             return false;
         }
         self.queue.advance_headroom(now.tick);
-        let Some(assignment) = place_operation(
+        let mut backfill = Backfill {
+            now,
+            budget: self.policy.attempt_budget,
+            attempts: &self.attempts,
+            durations: self.learned.histories_mut().durations_mut(),
+            releases: &mut self.backfill_scratch,
+        };
+        let Some(assignment) = place_with_backfill(
             op_key,
             &mut self.operations,
             &mut self.queue,
             &mut self.workers,
+            Some(&mut backfill),
         ) else {
             return false;
         };
@@ -1336,18 +1416,30 @@ impl Scheduler {
         }
         self.queue.advance_headroom(now.tick);
         let mut batch = std::mem::take(&mut self.placement_scratch);
-        scan_queue_for_worker(
-            worker_key,
-            self.policy.dispatch_scan_limit,
-            &mut self.operations,
-            &mut self.queue,
-            &mut self.workers,
-            &mut batch,
-        );
+        self.scan_placement(now, ScanTarget::Worker(worker_key), &mut batch);
         for assignment in batch.drain(..) {
             let _ = self.commit_placed_assignment(assignment, now, out);
         }
         self.placement_scratch = batch;
+    }
+
+    fn scan_placement(&mut self, now: Now, target: ScanTarget, batch: &mut Vec<PlacedAssignment>) {
+        let mut backfill = Backfill {
+            now,
+            budget: self.policy.attempt_budget,
+            attempts: &self.attempts,
+            durations: self.learned.histories_mut().durations_mut(),
+            releases: &mut self.backfill_scratch,
+        };
+        scan_queue(
+            target,
+            self.policy.dispatch_scan_limit,
+            &mut self.operations,
+            &mut self.queue,
+            &mut self.workers,
+            batch,
+            Some(&mut backfill),
+        );
     }
 
     fn commit_placed_assignment(
@@ -1385,6 +1477,13 @@ impl Scheduler {
         let deadline_wall = attempt.deadline_wall;
         self.timers
             .arm_attempt(attempt_key, ack_deadline, attempt_deadline);
+        if let Some(BackfillKind::Speculative { shadow }) = assignment.backfill {
+            self.timers.disarm(TimerSubject::Ack(attempt_key));
+            self.timers.arm(TimerSubject::Backfill(attempt_key), shadow);
+        }
+        if let Some((wait, overrun)) = assignment.backfill_head_timing {
+            out.push(Effect::BackfillHeadStarted { wait, overrun });
+        }
 
         out.push(Effect::AssignWorker {
             worker: assignment.worker,
@@ -1398,6 +1497,7 @@ impl Scheduler {
             reservation: assignment.reservation,
             deadline: attempt_deadline,
             deadline_wall,
+            backfill: assignment.backfill,
         });
         true
     }
@@ -2134,6 +2234,7 @@ mod tests {
 
             let elastic = !has_floor || running_priority == 10;
             let budget = |tier| crate::TierCpuLoad {
+                cpu_psi_percent: None,
                 observed_millicores: if tier > running_priority { 0 } else { 14_900 },
                 saturated: tier <= running_priority,
                 elastic_millicores: if elastic && tier <= running_priority {

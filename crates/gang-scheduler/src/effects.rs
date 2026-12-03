@@ -17,6 +17,8 @@ use crate::workers::WorkerKey;
 pub enum OperationUpdate {
     /// Operation is queued (newly admitted or requeued for retry).
     Queued,
+    /// Operation returned to the queue after a speculative lease was revoked.
+    Preempted,
     /// Worker accepted an attempt and execution is in progress.
     Executing {
         /// Active attempt identifier.
@@ -105,6 +107,8 @@ pub enum Effect {
         deadline: Tick,
         /// Wall-clock execution deadline (`dispatched_at.wall + attempt_budget`).
         deadline_wall: Timestamp,
+        /// Headroom backfill classification, if any.
+        backfill: Option<crate::BackfillKind>,
     },
     /// Ask a worker to terminate an attempt.
     KillWorker {
@@ -153,6 +157,17 @@ pub enum Effect {
         operation: OperationKey,
         /// Redacted attempt facts known to the scheduler.
         attempt: gang_spi::AttemptAttribution,
+    },
+    /// Speculative leases revoked in a timer pass.
+    BackfillPreemptions(u64),
+    /// Measured CPU time of a discarded speculative attempt.
+    BackfillWastedCpu(std::time::Duration),
+    /// Hold fulfillment measured against its fixed shadow.
+    BackfillHeadStarted {
+        /// Queue residence before dispatch.
+        wait: std::time::Duration,
+        /// Time after the shadow (zero for on-time or early dispatch).
+        overrun: std::time::Duration,
     },
 }
 

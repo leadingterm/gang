@@ -104,6 +104,7 @@ pub fn worker_state(
     max_inflight: Option<NonZeroU32>,
 ) -> Result<WorkerState, Box<dyn Error>> {
     Ok(WorkerState {
+        placement: Default::default(),
         id: id.clone(),
         fleet: FleetName::try_new(fleet)?,
         environment: Some("host:test".parse()?),

@@ -41,7 +41,7 @@ use gang_types::{
     OperationId, OperationName, WorkerId,
 };
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Counter, Gauge};
+use opentelemetry::metrics::{Counter, Gauge, Histogram};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::controller::LearnedSlot;
@@ -688,6 +688,13 @@ struct ControllerActor<C> {
     headroom_holds: Counter<u64>,
     headroom_workers: Gauge<u64>,
     headroom_age: Gauge<f64>,
+    pending_actions: Gauge<u64>,
+    pending_count_revision: Option<u64>,
+    backfill_assignments: Counter<u64>,
+    backfill_preemptions: Counter<u64>,
+    backfill_wasted_cpu: Counter<f64>,
+    backfill_head_wait: Histogram<f64>,
+    backfill_head_overrun: Histogram<f64>,
     next_headroom_sample: Option<Tick>,
     effect_scratch: Effects,
     terminal_cleanup: Vec<OperationKey>,
@@ -742,6 +749,29 @@ impl<C: Clock> ControllerActor<C> {
                 .f64_gauge("gang.scheduler.headroom.age")
                 .with_unit("s")
                 .with_description("Time a worker has been held for a queue head")
+                .build(),
+            pending_actions: meter
+                .u64_gauge("gang.scheduler.pending.actions")
+                .with_description("Queued actions by last placement reason and priority tier")
+                .build(),
+            pending_count_revision: None,
+            backfill_assignments: meter
+                .u64_counter("gang.scheduler.backfill.assignments")
+                .build(),
+            backfill_preemptions: meter
+                .u64_counter("gang.scheduler.backfill.preemptions")
+                .build(),
+            backfill_wasted_cpu: meter
+                .f64_counter("gang.scheduler.backfill.wasted_cpu")
+                .with_unit("s")
+                .build(),
+            backfill_head_wait: meter
+                .f64_histogram("gang.scheduler.backfill.head_wait")
+                .with_unit("s")
+                .build(),
+            backfill_head_overrun: meter
+                .f64_histogram("gang.scheduler.backfill.head_overrun")
+                .with_unit("s")
                 .build(),
             next_headroom_sample: None,
             effect_scratch: Effects::with_capacity(64),
@@ -1402,6 +1432,20 @@ impl<C: Clock> ControllerActor<C> {
             self.pending_audit.clear();
         }
         self.effect_scratch = batch;
+        let queue = self.scheduler.queue();
+        let revision = queue.pending_count_revision();
+        if self.pending_count_revision != Some(revision) {
+            self.pending_count_revision = Some(revision);
+            for (tier, reason, count) in queue.pending_counts() {
+                self.pending_actions.record(
+                    count,
+                    &[
+                        KeyValue::new("tier", tier.as_str()),
+                        KeyValue::new("reason", reason),
+                    ],
+                );
+            }
+        }
         let mut changed = false;
         for (tier, events) in self.scheduler.take_headroom_events() {
             for (result, count) in events.counts() {
@@ -1459,8 +1503,17 @@ impl<C: Clock> ControllerActor<C> {
                 assign_seq,
                 reservation,
                 deadline_wall,
+                backfill,
                 ..
             } => {
+                if let Some(fill) = backfill {
+                    let kind = match fill {
+                        gang_scheduler::BackfillKind::Extra => "extra",
+                        gang_scheduler::BackfillKind::Speculative { .. } => "speculative",
+                    };
+                    self.backfill_assignments
+                        .add(1, &[KeyValue::new("kind", kind)]);
+                }
                 if let Some(assign) = self.build_assign(
                     &attempt_id,
                     operation,
@@ -1520,6 +1573,13 @@ impl<C: Clock> ControllerActor<C> {
                 self.record_observation(obs);
             }
             Effect::RecordAttempt { operation, attempt } => self.record_attempt(operation, attempt),
+            Effect::BackfillPreemptions(count) => self.backfill_preemptions.add(count, &[]),
+            Effect::BackfillWastedCpu(cpu) => self.backfill_wasted_cpu.add(cpu.as_secs_f64(), &[]),
+            Effect::BackfillHeadStarted { wait, overrun } => {
+                self.backfill_head_wait.record(wait.as_secs_f64(), &[]);
+                self.backfill_head_overrun
+                    .record(overrun.as_secs_f64(), &[]);
+            }
         }
     }
 

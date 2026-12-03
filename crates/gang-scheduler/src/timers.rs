@@ -10,7 +10,8 @@ use std::time::Duration;
 use gang_clock::Tick;
 
 use crate::attempts::{
-    AckTimeoutOutcome, AttemptDeadlineOutcome, Attempts, KillDirective, PublishEvent,
+    AckTimeoutOutcome, AttemptDeadlineOutcome, Attempts, BackfillRevocation, KillDirective,
+    PublishEvent, WorkerLossOutcome,
 };
 use crate::operations::{ClientLessExpiry, Now, OperationKey, OperationStage, Operations};
 use crate::queue::OperationQueue;
@@ -23,6 +24,8 @@ pub enum TimerKind {
     AckTimeout,
     /// Execution or post-`Executed` completion deadline elapsed.
     AttemptDeadline,
+    /// A speculative backfill lease or its cleanup grace elapsed.
+    Backfill,
     /// Worker exceeded `worker_timeout` without a `KeepAlive` or message.
     WorkerTimeout,
     /// Non-terminal operation had zero watchers for `client_action_timeout`.
@@ -36,6 +39,8 @@ pub enum TimerSubject {
     Ack(crate::attempts::AttemptKey),
     /// Execution or completion deadline for an attempt.
     AttemptDeadline(crate::attempts::AttemptKey),
+    /// Speculative cancellation deadline, rearmed once for cleanup.
+    Backfill(crate::attempts::AttemptKey),
     /// Silence/keepalive timeout for a connected worker.
     Worker(WorkerKey),
     /// Client-less expiry for a zero-watcher operation.
@@ -47,6 +52,7 @@ impl TimerSubject {
         match self {
             Self::Ack(_) => TimerKind::AckTimeout,
             Self::AttemptDeadline(_) => TimerKind::AttemptDeadline,
+            Self::Backfill(_) => TimerKind::Backfill,
             Self::Worker(_) => TimerKind::WorkerTimeout,
             Self::ClientLess(_) => TimerKind::ClientLessTimeout,
         }
@@ -145,10 +151,11 @@ impl TimerQueue {
         self.arm(TimerSubject::AttemptDeadline(attempt_key), attempt_deadline);
     }
 
-    /// Disarms both `Ack` and `AttemptDeadline` timers for `attempt_key`.
+    /// Disarms all timers for a removed attempt.
     pub fn disarm_attempt(&mut self, attempt_key: crate::attempts::AttemptKey) {
         self.disarm(TimerSubject::Ack(attempt_key));
         self.disarm(TimerSubject::AttemptDeadline(attempt_key));
+        self.disarm(TimerSubject::Backfill(attempt_key));
     }
 
     /// Pops the earliest timer whose deadline is `<= now`, or `None` when none are due.
@@ -190,6 +197,10 @@ pub struct TimerEffects {
     pub kills: Vec<KillDirective>,
     /// Workers disconnected due to `worker_timeout`.
     pub timed_out_workers: Vec<WorkerKey>,
+    pub(crate) backfill_fences: Vec<WorkerKey>,
+    pub(crate) backfill_preemptions: u64,
+    pub(crate) backfill_requeued: Vec<OperationKey>,
+    pub(crate) backfill_wasted_cpu: Duration,
     /// Operations requeued due to ack timeout or worker timeout.
     pub requeued_operations: Vec<OperationKey>,
     /// Queued operations dropped due to `client_action_timeout`.
@@ -250,6 +261,16 @@ impl TimerEffects {
             ));
         }
         self.kills.push(kill);
+    }
+
+    fn record_worker_loss(&mut self, loss: WorkerLossOutcome, timers: &mut TimerQueue) {
+        for removed in loss.removed_attempts {
+            timers.disarm_attempt(removed);
+        }
+        self.requeued_operations.extend(loss.requeued);
+        self.backfill_requeued.extend(loss.preempted);
+        self.backfill_wasted_cpu = self.backfill_wasted_cpu.saturating_add(loss.wasted_cpu);
+        self.publish.extend(loss.failed);
     }
 }
 
@@ -324,6 +345,17 @@ pub fn on_timer(
                     }
                 }
             }
+            TimerSubject::Backfill(attempt_key) => {
+                expire_backfill(
+                    attempt_key,
+                    now.tick,
+                    item.deadline + queue.backfill_cleanup_grace(),
+                    timers,
+                    attempts,
+                    operations,
+                    &mut effects,
+                );
+            }
             TimerSubject::Worker(worker_key) => {
                 if let Some(worker) = workers.disconnect(worker_key) {
                     effects
@@ -336,11 +368,7 @@ pub fn on_timer(
                         operations,
                         queue,
                     );
-                    for removed in loss.removed_attempts {
-                        timers.disarm_attempt(removed);
-                    }
-                    effects.requeued_operations.extend(loss.requeued);
-                    effects.publish.extend(loss.failed);
+                    effects.record_worker_loss(loss, timers);
                 }
             }
             TimerSubject::ClientLess(op_key) => {
@@ -368,6 +396,38 @@ fn timer_attribution(
 ) -> Option<(OperationKey, gang_spi::AttemptAttribution)> {
     let worker = workers.get(attempts.get(key)?.worker)?;
     attempts.attribution(key, &worker.id, now.wall, outcome)
+}
+
+fn expire_backfill(
+    key: crate::attempts::AttemptKey,
+    now: Tick,
+    cleanup_at: Tick,
+    timers: &mut TimerQueue,
+    attempts: &mut Attempts,
+    operations: &mut Operations,
+    effects: &mut TimerEffects,
+) {
+    let Some(attempt) = attempts.get(key) else {
+        return;
+    };
+    let worker = attempt.worker;
+    if attempt.backfill_preempted() {
+        effects.backfill_fences.push(worker);
+        return;
+    }
+    let Some(revocation) = attempts.preempt_backfill(key, operations) else {
+        return;
+    };
+    timers.disarm_attempt(key);
+    if cleanup_at <= now {
+        effects.backfill_fences.push(worker);
+    } else {
+        timers.arm(TimerSubject::Backfill(key), cleanup_at);
+    }
+    if let BackfillRevocation::Kill(kill) = revocation {
+        effects.backfill_preemptions += 1;
+        effects.kills.push(kill);
+    }
 }
 
 #[cfg(test)]

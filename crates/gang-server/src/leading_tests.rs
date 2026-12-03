@@ -786,6 +786,7 @@ fn seed_owned_attempt(
         }]);
     handles.scheduler.set_snapshot(SchedulerSnapshot {
         workers: vec![gang_spi::WorkerState {
+            placement: Default::default(),
             id: gang_testkit::worker_id(instance.as_str())?,
             fleet,
             environment: Some("host:test".parse()?),

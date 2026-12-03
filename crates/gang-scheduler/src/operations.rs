@@ -348,6 +348,8 @@ pub struct Operation {
     pub queued_since: Now,
     /// Consumed retry and escalation step counters.
     pub retry_counts: RetryCounts,
+    /// Speculative backfills interrupted before this operation completed.
+    pub(crate) backfill_preemptions: u32,
 }
 
 /// Outcome of admitting an operation through [`Operations::admit`].
@@ -538,6 +540,7 @@ impl Operations {
             client_less_since,
             queued_since: now,
             retry_counts: RetryCounts::default(),
+            backfill_preemptions: 0,
         };
 
         let Some((index, generation)) = self.slab.insert(operation) else {

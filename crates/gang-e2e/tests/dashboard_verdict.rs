@@ -88,6 +88,8 @@ fn fleet(in_service: u32) -> Fleet {
 
 fn worker(phase: Phase) -> Worker {
     Worker {
+        headroom: None,
+        cpu_admission: None,
         name: worker_name(),
         fleet: fleet_name(),
         instance: instance_name(),

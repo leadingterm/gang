@@ -830,6 +830,29 @@ fn fill_workers(
             row.capacity = worker.capacity.map(reservation);
             row.reserved = worker.reserved.map(reservation);
             row.cache = worker.cache.map(worker_cache);
+            row.headroom = worker
+                .placement
+                .headroom
+                .as_ref()
+                .map(|hold| gang_wire::HeadroomHold {
+                    operation: name::of::<name::Actions>(&hold.operation.to_string()),
+                    tier: match hold.tier {
+                        gang_spi::HeadroomTier::Gate => gang_wire::PriorityTier::Gate,
+                        gang_spi::HeadroomTier::Interactive => gang_wire::PriorityTier::Interactive,
+                        gang_spi::HeadroomTier::Background => gang_wire::PriorityTier::Background,
+                    },
+                    age: hold.age,
+                });
+            row.cpu_admission =
+                worker
+                    .placement
+                    .cpu_admission
+                    .as_ref()
+                    .map(|cpu| gang_wire::WorkerCpuAdmission {
+                        gate: cpu_signal(&cpu.gate),
+                        interactive: cpu_signal(&cpu.interactive),
+                        background: cpu_signal(&cpu.background),
+                    });
             row.paused = worker.paused;
             row.launch_time = scratch
                 .launches
@@ -1181,6 +1204,16 @@ fn fill_queued_row(row: &mut QueuedAction, queued: &QueuedActionView, inputs: &I
     row.priority = queued.info.priority;
     row.reservation = Some(reservation(queued.info.reservation));
     row.learned_reservation = queued.info.learned_reservation.map(reservation);
+    row.pending_reason = queued.pending_reason.as_ref().map(|reason| match reason {
+        gang_spi::PendingReason::NoFittingWorker => gang_wire::PendingReason::NoFittingWorker,
+        gang_spi::PendingReason::HeldBy { operation } => gang_wire::PendingReason::HeldBy {
+            operation: name::of::<name::Actions>(&operation.to_string()),
+        },
+        gang_spi::PendingReason::NoTierCredit => gang_wire::PendingReason::NoTierCredit,
+        gang_spi::PendingReason::CpuSaturation => gang_wire::PendingReason::CpuSaturation,
+        gang_spi::PendingReason::Disk => gang_wire::PendingReason::Disk,
+        gang_spi::PendingReason::BeyondScanLimit => gang_wire::PendingReason::BeyondScanLimit,
+    });
     if let Some(refusal) = &queued.refusal {
         let text = row.refusal.get_or_insert_with(String::new);
         text.clear();
@@ -1206,5 +1239,13 @@ fn reservation(resources: ActionResources) -> Reservation {
     Reservation {
         cpu_millicores: resources.cpu_millicores,
         memory: resources.memory.get(),
+    }
+}
+
+fn cpu_signal(signal: &gang_spi::CpuAdmissionSignal) -> gang_wire::CpuAdmissionSignal {
+    gang_wire::CpuAdmissionSignal {
+        observed_millicores: signal.observed_millicores,
+        cpu_psi_percent: signal.cpu_psi_percent,
+        saturated: signal.saturated,
     }
 }

@@ -1334,6 +1334,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
                 observed_millicores: usage,
                 saturated,
                 elastic_millicores: retained.elastic,
+                cpu_psi_percent: Some(tier_psi),
             }
         };
         proto::WorkerLoad {
@@ -2077,6 +2078,7 @@ mod tests {
                 assert_eq!(budget.saturated, blocked);
                 assert_eq!(registry.cpu_is_saturated(Some(incoming)), blocked);
                 assert_eq!(budget.observed_millicores, if blocked { 15_000 } else { 0 });
+                assert_eq!(budget.cpu_psi_percent, Some(if blocked { 20 } else { 0 }));
             }
             probe.set_attempt_cgroup(cgroup, AttemptCgroupSample::default());
             probe.set_cpu_pool(CpuPoolSample {

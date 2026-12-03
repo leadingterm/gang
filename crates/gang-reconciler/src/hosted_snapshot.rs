@@ -112,6 +112,7 @@ mod tests {
 
     fn worker(id: WorkerId, fleet: &str) -> Result<WorkerState, Box<dyn Error>> {
         Ok(WorkerState {
+            placement: Default::default(),
             id,
             fleet: FleetName::try_new(fleet)?,
             environment: Some("host:test".parse()?),

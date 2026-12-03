@@ -15,8 +15,10 @@ use std::cmp::Ordering;
 
 use gang_types::ActionResources;
 
+use crate::backfill::{Backfill, BackfillKind};
 use crate::ledger::WorkerLedger;
 use crate::operations::{Operation, OperationKey, OperationStage, Operations};
+use crate::pending::Block;
 use crate::qos;
 use crate::queue::{HeadroomRelease, OperationQueue, QueueKey};
 use crate::workers::{Worker, WorkerKey, WorkerRegistry};
@@ -38,27 +40,41 @@ pub struct PlacedAssignment {
     pub guaranteed: bool,
     /// Monotonic assignment sequence for this worker.
     pub assign_seq: u64,
+    /// Whether this assignment filled capacity while a headroom hold was active.
+    pub backfill: Option<BackfillKind>,
+    pub(crate) backfill_head_timing: Option<(std::time::Duration, std::time::Duration)>,
 }
 
 /// Returns `true` when `worker` is eligible to execute `op` right now.
 #[must_use]
 pub fn is_eligible(worker: &Worker, op: &Operation) -> bool {
+    check_worker(worker, op).is_ok()
+}
+
+fn check_worker(worker: &Worker, op: &Operation) -> Result<(), Block> {
     let tier = qos::classify(op.priority);
     if worker.drain.blocks_assignment()
         || !worker.is_compatible()
-        || worker.has_disk_hold()
         || worker.is_single_use_exhausted()
-        || worker.is_cpu_blocked(tier)
         || !matches!(op.stage, OperationStage::Queued)
         || !op.candidates.contains(worker.fleet)
     {
-        return false;
+        return Err(Block::NoFittingWorker);
     }
     let free = worker.ledger.free();
-    worker.has_inflight_slot()
-        && op.reservation.memory <= free.memory
-        && op.reservation.disk <= free.disk
-        && op.reservation.cpu_millicores <= worker.effective_cpu_free(tier)
+    if !worker.has_inflight_slot() || op.reservation.memory > free.memory {
+        return Err(Block::NoFittingWorker);
+    }
+    if worker.has_disk_hold() || op.reservation.disk > free.disk {
+        return Err(Block::Disk);
+    }
+    if worker.is_cpu_blocked(tier) {
+        return Err(Block::CpuSaturation);
+    }
+    if op.reservation.cpu_millicores > worker.effective_cpu_free(tier) {
+        return Err(Block::NoFittingWorker);
+    }
+    Ok(())
 }
 
 /// Ranks two eligible workers within the same candidate fleet (smaller = more preferred).
@@ -93,26 +109,29 @@ pub fn compare_workers(left: &Worker, right: &Worker) -> Ordering {
 /// Selects the best eligible worker for `op` across its candidate fleets in preference order.
 #[must_use]
 pub fn select_worker_for_operation(op: &Operation, workers: &WorkerRegistry) -> Option<WorkerKey> {
-    select_worker(op, workers, None)
+    select_worker(op, workers, None).ok()
 }
 
 fn select_worker(
     op: &Operation,
     workers: &WorkerRegistry,
     queued: Option<(&OperationQueue, QueueKey)>,
-) -> Option<WorkerKey> {
+) -> Result<WorkerKey, Block> {
     if !matches!(op.stage, OperationStage::Queued) {
-        return None;
+        return Err(Block::NoFittingWorker);
     }
+    let mut blocked = Block::NoFittingWorker;
     for fleet in op.candidates {
         if queued.is_some_and(|(queue, entry)| !allows_held_dispatch(queue, op, entry, fleet)) {
+            blocked = blocked.prefer(Block::NoTierCredit);
             continue;
         }
-        if let Some(worker) = select_fleet_worker(op, fleet, workers, queued) {
-            return Some(worker);
+        match select_fleet_worker(op, fleet, workers, queued) {
+            Ok(worker) => return Ok(worker),
+            Err(reason) => blocked = blocked.prefer(reason),
         }
     }
-    None
+    Err(blocked)
 }
 
 fn select_worker_up_to_fleet(
@@ -121,22 +140,25 @@ fn select_worker_up_to_fleet(
     workers: &WorkerRegistry,
     queue: &OperationQueue,
     entry: QueueKey,
-) -> Option<WorkerKey> {
+) -> Result<WorkerKey, Block> {
     if !matches!(op.stage, OperationStage::Queued) {
-        return None;
+        return Err(Block::NoFittingWorker);
     }
+    let mut blocked = Block::NoFittingWorker;
     for fleet in op.candidates {
         if fleet > scanned_fleet {
             break;
         }
         if fleet != scanned_fleet && !queue.allows_dispatch_on_fleet(fleet, entry.priority.0) {
+            blocked = blocked.prefer(Block::NoTierCredit);
             continue;
         }
-        if let Some(worker) = select_fleet_worker(op, fleet, workers, Some((queue, entry))) {
-            return Some(worker);
+        match select_fleet_worker(op, fleet, workers, Some((queue, entry))) {
+            Ok(worker) => return Ok(worker),
+            Err(reason) => blocked = blocked.prefer(reason),
         }
     }
-    None
+    Err(blocked)
 }
 
 fn select_fleet_worker(
@@ -144,19 +166,25 @@ fn select_fleet_worker(
     fleet: usize,
     workers: &WorkerRegistry,
     queued: Option<(&OperationQueue, QueueKey)>,
-) -> Option<WorkerKey> {
+) -> Result<WorkerKey, Block> {
     let mut best: Option<(WorkerKey, &Worker, bool)> = None;
+    let mut blocked = Block::NoFittingWorker;
     for &worker_key in workers.fleet_workers(fleet) {
         let Some(worker) = workers.get(worker_key) else {
             continue;
         };
-        if !is_eligible(worker, op) {
+        if let Err(reason) = check_worker(worker, op) {
+            blocked = blocked.prefer(reason);
             continue;
         }
         let held = queued.and_then(|(queue, entry)| other_head(queue, entry, worker_key, fleet));
         if let Some((_, entry)) = queued
-            && held.is_some_and(|head| entry.tier() <= head.tier())
+            && let Some(head) = held.filter(|head| entry.tier() <= head.tier())
         {
+            blocked = blocked.prefer(Block::HeldBy {
+                head,
+                worker: worker_key,
+            });
             continue;
         }
         if best.is_none_or(|(_, current, current_held)| {
@@ -168,7 +196,7 @@ fn select_fleet_worker(
             best = Some((worker_key, worker, held.is_some()));
         }
     }
-    best.map(|(key, _, _)| key)
+    best.map(|(key, _, _)| key).ok_or(blocked)
 }
 
 fn fits_total(worker: &Worker, op: &Operation) -> bool {
@@ -417,17 +445,60 @@ pub fn place_operation(
     queue: &mut OperationQueue,
     workers: &mut WorkerRegistry,
 ) -> Option<PlacedAssignment> {
+    place_with_backfill(op_key, operations, queue, workers, None)
+}
+
+pub(crate) fn place_with_backfill(
+    op_key: OperationKey,
+    operations: &mut Operations,
+    queue: &mut OperationQueue,
+    workers: &mut WorkerRegistry,
+    backfill: Option<&mut Backfill<'_>>,
+) -> Option<PlacedAssignment> {
     refresh_headroom(queue, operations, workers);
     let op = operations.get(op_key)?;
     let entry = QueueKey::new(op.priority, op.seq, op_key);
     for fleet in op.candidates {
         protect_aged_heads(fleet, queue, operations, workers);
     }
-    let Some(worker_key) = select_worker(op, workers, Some((queue, entry))) else {
-        let _ = hold_headroom(entry, op, queue, workers, None);
-        return None;
-    };
-    commit_operation(op_key, worker_key, operations, queue, workers)
+    let selection = select_worker(op, workers, Some((queue, entry)));
+    let (worker_key, fill) =
+        match resolve_backfill(selection, op, operations, queue, workers, backfill) {
+            Ok(worker) => worker,
+            Err(reason) => {
+                queue.record_block(entry, reason);
+                let _ = hold_headroom(entry, op, queue, workers, None);
+                return None;
+            }
+        };
+    let mut assignment = commit_operation(op_key, worker_key, operations, queue, workers)?;
+    assignment.backfill = fill;
+    Some(assignment)
+}
+
+fn resolve_backfill(
+    selection: Result<WorkerKey, Block>,
+    op: &Operation,
+    operations: &Operations,
+    queue: &mut OperationQueue,
+    workers: &WorkerRegistry,
+    backfill: Option<&mut Backfill<'_>>,
+) -> Result<(WorkerKey, Option<BackfillKind>), Block> {
+    match (selection, backfill) {
+        (Ok(worker), Some(_)) => {
+            let fill = workers.get(worker).and_then(|record| {
+                (queue.headroom(record.fleet).is_some()
+                    && !queue
+                        .headrooms(record.fleet)
+                        .any(|(_, held)| held == worker))
+                .then_some(BackfillKind::Extra)
+            });
+            Ok((worker, fill))
+        }
+        (Ok(worker), None) => Ok((worker, None)),
+        (Err(reason), Some(backfill)) => backfill.try_place(reason, op, operations, queue, workers),
+        (Err(reason), None) => Err(reason),
+    }
 }
 
 fn commit_operation(
@@ -445,6 +516,14 @@ fn commit_operation(
     let guaranteed = protects_cpu(op);
     let candidates = op.candidates;
     let entry = QueueKey::new(priority, op.seq, op_key);
+    let fleet = workers.get(worker_key)?.fleet;
+    let backfill_head_timing = queue.backfill_shadow(fleet, entry).map(|shadow| {
+        let now = queue.placement_tick();
+        (
+            now.saturating_duration_since(op.queued_since.tick),
+            now.saturating_duration_since(shadow),
+        )
+    });
 
     if workers
         .commit_assignment(worker_key, reservation, tier, guaranteed)
@@ -452,7 +531,7 @@ fn commit_operation(
     {
         return None;
     }
-    queue.record_dispatch(workers.get(worker_key)?.fleet, priority);
+    queue.record_dispatch(fleet, priority);
     queue.fulfill_headroom(entry, candidates);
     operations.mark_running(op_key, queue);
     let assign_seq = workers.get(worker_key)?.last_assigned_seq;
@@ -465,6 +544,8 @@ fn commit_operation(
         cpu_weight,
         guaranteed,
         assign_seq,
+        backfill: None,
+        backfill_head_timing,
     })
 }
 
@@ -487,10 +568,12 @@ pub fn scan_queue_for_worker(
         queue,
         workers,
         out,
+        None,
     );
 }
 
-pub(crate) fn scan_queue_for_fleet(
+#[cfg(test)]
+fn scan_queue_for_fleet(
     fleet: usize,
     scan_limit: usize,
     operations: &mut Operations,
@@ -505,11 +588,12 @@ pub(crate) fn scan_queue_for_fleet(
         queue,
         workers,
         out,
+        None,
     );
 }
 
 #[derive(Clone, Copy)]
-enum ScanTarget {
+pub(crate) enum ScanTarget {
     Worker(WorkerKey),
     Fleet(usize),
 }
@@ -531,24 +615,24 @@ impl ScanTarget {
         workers: &WorkerRegistry,
         queue: &OperationQueue,
         entry: QueueKey,
-    ) -> Option<WorkerKey> {
+    ) -> Result<WorkerKey, Block> {
         match self {
             Self::Worker(key) => {
-                let worker = workers.get(key)?;
+                let worker = workers.get(key).ok_or(Block::NoFittingWorker)?;
                 let fleet = worker.fleet;
-                if !is_eligible(worker, op) {
-                    return None;
-                }
+                check_worker(worker, op)?;
                 match other_head(queue, entry, key, fleet) {
-                    Some(head) if entry.tier() > head.tier() => {
-                        select_fleet_worker(op, fleet, workers, Some((queue, entry)))
-                            .filter(|&candidate| {
-                                other_head(queue, entry, candidate, fleet).is_none()
-                            })
-                            .or(Some(key))
-                    }
-                    Some(_) => None,
-                    None => Some(key),
+                    Some(head) if entry.tier() > head.tier() => Ok(select_fleet_worker(
+                        op,
+                        fleet,
+                        workers,
+                        Some((queue, entry)),
+                    )
+                    .ok()
+                    .filter(|&candidate| other_head(queue, entry, candidate, fleet).is_none())
+                    .unwrap_or(key)),
+                    Some(head) => Err(Block::HeldBy { head, worker: key }),
+                    None => Ok(key),
                 }
             }
             Self::Fleet(fleet) => select_worker_up_to_fleet(op, fleet, workers, queue, entry),
@@ -571,13 +655,14 @@ impl ScanTarget {
     }
 }
 
-fn scan_queue(
+pub(crate) fn scan_queue(
     target: ScanTarget,
     scan_limit: usize,
     operations: &mut Operations,
     queue: &mut OperationQueue,
     workers: &mut WorkerRegistry,
     out: &mut Vec<PlacedAssignment>,
+    mut backfill: Option<&mut Backfill<'_>>,
 ) {
     out.clear();
     refresh_headroom(queue, operations, workers);
@@ -593,14 +678,17 @@ fn scan_queue(
         if matches!(target, ScanTarget::Worker(key) if key != worker) {
             continue;
         }
-        if !operations.get(head.key).is_some_and(|op| {
-            workers
-                .get(worker)
-                .is_some_and(|worker| is_eligible(worker, op))
-        }) {
+        let worker_check = workers
+            .get(worker)
+            .zip(operations.get(head.key))
+            .ok_or(Block::NoFittingWorker)
+            .and_then(|(worker, op)| check_worker(worker, op));
+        if let Err(reason) = worker_check {
+            queue.record_block(head, reason);
             continue;
         }
         if !queue.allows_dispatch_on_fleet(fleet, head.priority.0) {
+            queue.record_block(head, Block::NoTierCredit);
             target = ScanTarget::Fleet(fleet);
             continue;
         }
@@ -616,21 +704,35 @@ fn scan_queue(
         let Some(op) = operations.get(entry.key) else {
             continue;
         };
-        let Some(worker_key) = target.select_worker(op, workers, queue, entry) else {
-            let seen = &mut saw_feasible[usize::from(entry.tier().is_gate())];
-            if !*seen && hold_headroom(entry, op, queue, workers, Some(fleet)) {
-                *seen = true;
+        let selection = target.select_worker(op, workers, queue, entry);
+        let (worker_key, fill) = match resolve_backfill(
+            selection,
+            op,
+            operations,
+            queue,
+            workers,
+            backfill.as_deref_mut(),
+        ) {
+            Ok(worker) => worker,
+            Err(reason) => {
+                queue.record_block(entry, reason);
+                let seen = &mut saw_feasible[usize::from(entry.tier().is_gate())];
+                if !*seen && hold_headroom(entry, op, queue, workers, Some(fleet)) {
+                    *seen = true;
+                }
+                skipped = skipped.saturating_add(1);
+                if skipped >= scan_limit {
+                    queue.mark_scan_limit(fleet, &previous);
+                    queue.yield_scan(fleet, entry.priority.0);
+                    break;
+                }
+                continue;
             }
-            skipped = skipped.saturating_add(1);
-            if skipped >= scan_limit {
-                queue.yield_scan(fleet, entry.priority.0);
-                break;
-            }
-            continue;
         };
-        if let Some(assignment) =
+        if let Some(mut assignment) =
             commit_operation(entry.key, worker_key, operations, queue, workers)
         {
+            assignment.backfill = fill;
             out.push(assignment);
         }
         if target.is_full(workers) {
@@ -2261,11 +2363,13 @@ mod tests {
             observed_assign_seq: record.last_assigned_seq,
             higher_tier_cpu: Some(HigherTierCpuLoad::new(
                 TierCpuLoad {
+                    cpu_psi_percent: None,
                     observed_millicores: 0,
                     elastic_millicores: 0,
                     saturated: false,
                 },
                 TierCpuLoad {
+                    cpu_psi_percent: None,
                     observed_millicores: 0,
                     elastic_millicores: 0,
                     saturated: false,

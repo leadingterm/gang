@@ -19,7 +19,7 @@
 #[cfg(test)]
 mod harness {
     use std::cmp::Ordering;
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::time::Duration;
@@ -616,8 +616,11 @@ mod harness {
             };
             let assigned = self.effects.iter().find_map(|e| match e {
                 Effect::AssignWorker {
-                    worker, operation, ..
-                } if *operation == op_key => Some(*worker),
+                    worker,
+                    operation,
+                    backfill,
+                    ..
+                } if *operation == op_key => Some((*worker, *backfill)),
                 _ => None,
             });
 
@@ -634,10 +637,37 @@ mod harness {
                         .find_map(|(head, held)| (held == worker).then_some(head))
                 },
             );
+            if let Some((worker, Some(gang_scheduler::BackfillKind::Speculative { shadow }))) =
+                assigned
+            {
+                assert!(
+                    expected.is_none(),
+                    "speculation cannot bypass a regular placement"
+                );
+                assert!(
+                    shadow > self.now().tick,
+                    "a speculative start must precede the shadow"
+                );
+                let fleet = self
+                    .pre_workers
+                    .get(&worker)
+                    .expect("registered worker")
+                    .fleet;
+                assert!(
+                    self.scheduler
+                        .queue()
+                        .headrooms(fleet)
+                        .any(|(head, held)| held == worker && head.key != op_key),
+                    "speculation requires a held worker"
+                );
+                return;
+            }
             assert_eq!(
-                assigned, expected,
+                assigned.map(|(worker, _)| worker),
+                expected,
                 "seed={} step={}: distributed placement for {op_key:?}",
-                self.seed, self.step
+                self.seed,
+                self.step
             );
         }
 
@@ -1038,6 +1068,7 @@ mod harness {
                         reservation,
                         deadline,
                         deadline_wall,
+                        backfill,
                         ..
                     } => {
                         self.verify_assign_effect(
@@ -1049,6 +1080,7 @@ mod harness {
                             reservation,
                             deadline,
                             deadline_wall,
+                            backfill,
                             context,
                             allow_pre_capacity_change,
                         );
@@ -1086,7 +1118,10 @@ mod harness {
                     | Effect::SetWorkerDraining { .. }
                     | Effect::RehomeWorker { .. }
                     | Effect::RecordObservation(_)
-                    | Effect::RecordAttempt { .. } => {}
+                    | Effect::RecordAttempt { .. }
+                    | Effect::BackfillPreemptions(_)
+                    | Effect::BackfillWastedCpu(_)
+                    | Effect::BackfillHeadStarted { .. } => {}
                 }
             }
         }
@@ -1102,6 +1137,7 @@ mod harness {
             reservation: ActionResources,
             deadline: Tick,
             deadline_wall: Timestamp,
+            backfill: Option<gang_scheduler::BackfillKind>,
             context: &str,
             allow_pre_capacity_change: bool,
         ) {
@@ -1132,7 +1168,8 @@ mod harness {
                 assert!(
                     operation == head.key
                         || PriorityTier::from_priority(op.priority)
-                            > PriorityTier::from_priority(head.priority.0),
+                            > PriorityTier::from_priority(head.priority.0)
+                        || matches!(backfill, Some(gang_scheduler::BackfillKind::Speculative { shadow }) if now.tick < shadow && shadow < deadline),
                     "seed={} step={} ({context}): {operation:?} refilled {worker:?} through {head:?}",
                     self.seed,
                     self.step
@@ -1441,20 +1478,45 @@ mod harness {
                 self.view.queued.len() + usize::try_from(self.view.truncated_queued).expect("fits"),
                 total_queued
             );
-            for (listed, entry) in self
-                .view
-                .queued
-                .iter()
-                .zip(self.scheduler.queue().global_iter())
-            {
+            let mut listed = self.view.queued.iter().peekable();
+            let mut tier_seen = [false; 3];
+            let mut skipped_non_head = false;
+            for entry in self.scheduler.queue().global_iter() {
                 let op = self
                     .scheduler
                     .operations()
                     .get(entry.key)
                     .expect("queued op");
-                assert_eq!(listed.info.op, op.name.as_str());
-                assert_eq!(listed.info.priority, op.priority);
+                let in_sample = listed
+                    .peek()
+                    .is_some_and(|row| row.info.op == op.name.as_str());
+                let seen =
+                    &mut tier_seen[PriorityTier::from_priority(op.priority).dispatch_index()];
+                if !*seen {
+                    assert!(
+                        in_sample,
+                        "a sample of three must include every nonempty tier's head"
+                    );
+                    *seen = true;
+                } else if in_sample {
+                    assert!(
+                        !skipped_non_head,
+                        "extra sample slots take the highest ranked remaining work"
+                    );
+                } else {
+                    skipped_non_head = true;
+                }
+                if in_sample {
+                    assert_eq!(
+                        listed.next().expect("matched row").info.priority,
+                        op.priority
+                    );
+                }
             }
+            assert!(
+                listed.next().is_none(),
+                "every sample row belongs to the queue in global order"
+            );
 
             if self.step.is_multiple_of(10) {
                 self.scheduler.actions(
@@ -1885,8 +1947,8 @@ mod harness {
         req
     }
 
-    fn occupied_headroom_fleet() -> (Sim, Vec<(WorkerKey, AttemptId)>) {
-        let catalog = FleetCatalog::try_new(vec![FleetProperties::new(
+    fn headroom_catalog() -> FleetCatalog {
+        FleetCatalog::try_new(vec![FleetProperties::new(
             &FleetName::try_new("workers").expect("fleet"),
             Isa::X86_64,
             &"bwrap",
@@ -1899,7 +1961,11 @@ mod harness {
             &FleetActionPolicy::default(),
             std::iter::empty(),
         )])
-        .expect("catalog");
+        .expect("catalog")
+    }
+
+    fn occupied_headroom_fleet() -> (Sim, Vec<(WorkerKey, AttemptId)>) {
+        let catalog = headroom_catalog();
         let mut policy = sim_policy(92);
         policy.worker_timeout = Duration::from_mins(5);
         policy.attempt_budget = Duration::from_mins(5);
@@ -2153,6 +2219,439 @@ mod harness {
             "headroom drain progress",
             true,
         );
+    }
+
+    fn easy_fixture(learned_short_job: bool) -> (Sim, WorkerKey, OperationKey, AttemptId) {
+        easy_fixture_with_policy(learned_short_job, 200, Duration::from_secs(20))
+    }
+
+    fn easy_fixture_with_policy(
+        learned_short_job: bool,
+        head_priority: i32,
+        completion_timeout: Duration,
+    ) -> (Sim, WorkerKey, OperationKey, AttemptId) {
+        let catalog = headroom_catalog();
+        let mut policy = sim_policy(125);
+        policy.completion_timeout = completion_timeout;
+        policy.worker_timeout = Duration::from_mins(5);
+        policy.attempt_budget = Duration::from_secs(30);
+        policy.dispatch_ack_timeout = Duration::from_mins(5);
+        policy.client_action_timeout = Duration::from_mins(5);
+        let mut learned =
+            Learned::new(&policy.actions, &policy.scaling, catalog.len()).expect("learned");
+        let durations = learned.histories_mut().durations_mut();
+        let wall = Timestamp::from_unix_millis(INITIAL_WALL_MS);
+        durations.record("", "OriginalBlocker", 12_000, wall);
+        durations.record("", "LongBackfill", 20_000, wall);
+        if learned_short_job {
+            durations.record("", "ShortBackfill", 2_000, wall);
+        }
+        let mut sim = Sim::with_learned(125, catalog, policy, learned);
+        let worker = sim
+            .register_new_worker(
+                0,
+                Arc::new(InstanceId::try_new("i-easy").expect("instance")),
+                false,
+                false,
+                None,
+            )
+            .expect("singleton worker");
+        let mut original = headroom_request("operations/original-blocker", 10, 32);
+        original.mnemonic = Some(Mnemonic::try_new("OriginalBlocker").expect("mnemonic"));
+        let blocker = sim.execute_request(original).expect("blocker");
+        let (_, blocker) = running_attempt(&sim, blocker);
+        let head = sim
+            .execute_request(headroom_request("operations/easy-head", head_priority, 60))
+            .expect("held head");
+        assert_eq!(sim.scheduler.queue().headroom(0).expect("hold").0.key, head);
+        (sim, worker, head, blocker)
+    }
+
+    fn submit_backfill(sim: &mut Sim, name: &str, mnemonic: &str, priority: i32) -> OperationKey {
+        let mut request = headroom_request(name, priority, 8);
+        request.mnemonic = Some(Mnemonic::try_new(mnemonic).expect("mnemonic"));
+        sim.effects.clear();
+        sim.scheduler
+            .execute(sim.now(), request, &mut sim.effects)
+            .expect("candidate")
+    }
+
+    #[test]
+    fn easy_backfill_improves_utilization_without_moving_head_start() {
+        let run = |known| {
+            let (mut sim, worker, head, blocker) = easy_fixture(known);
+            let started = sim.tick_ms;
+            let long = submit_backfill(&mut sim, "operations/long", "LongBackfill", 100);
+            assert!(
+                sim.scheduler
+                    .attempts()
+                    .active_for_operation(long)
+                    .is_none()
+            );
+            let mut busy_gib_ms = 0;
+            for (index, priority) in [100, 100, 100, 10].into_iter().enumerate() {
+                let candidate = submit_backfill(
+                    &mut sim,
+                    &format!("operations/short-{index}"),
+                    "ShortBackfill",
+                    priority,
+                );
+                let active = sim
+                    .scheduler
+                    .attempts()
+                    .active_for_operation(candidate)
+                    .is_some();
+                sim.advance_clock(2_000, false);
+                if active {
+                    let (_, attempt) = running_attempt(&sim, candidate);
+                    busy_gib_ms += 8 * 2_000;
+                    release_compute(&mut sim, worker, attempt);
+                }
+            }
+            sim.advance_clock(4_000, false);
+            release_compute(&mut sim, worker, blocker);
+            let active = sim
+                .scheduler
+                .attempts()
+                .active_for_operation(head)
+                .expect("head starts when the original blocker clears");
+            let dispatched = sim
+                .scheduler
+                .attempts()
+                .get(active)
+                .expect("head attempt")
+                .dispatched_at
+                .tick;
+            assert_eq!(
+                dispatched,
+                Tick::from_elapsed(Duration::from_millis(started + 12_000))
+            );
+            busy_gib_ms
+        };
+        assert_eq!(
+            run(false),
+            0,
+            "unknown runtimes preserve the no-backfill baseline"
+        );
+        assert_eq!(
+            run(true),
+            64_000,
+            "four short fills add 64 GiB seconds without delaying the head"
+        );
+    }
+
+    #[test]
+    fn easy_pending_state_identifies_the_holder_and_counts_the_decision() {
+        let (mut sim, worker, _head, _blocker) = easy_fixture(false);
+        submit_backfill(&mut sim, "operations/waits-for-hold", "ShortBackfill", 100);
+        sim.scheduler.actions(
+            ListingLimits {
+                running: 0,
+                queued: 2,
+            },
+            &mut sim.view,
+        );
+        assert!(sim.view.queued.iter().any(|row| {
+            row.info.op == "operations/waits-for-hold" && matches!(
+                &row.pending_reason,
+                Some(gang_spi::PendingReason::HeldBy { operation }) if operation.as_str() == "operations/easy-head"
+            )
+        }));
+        assert!(
+            sim.scheduler
+                .queue()
+                .pending_counts()
+                .any(|(tier, reason, count)| {
+                    tier == PriorityTier::Interactive && reason == "held_by" && count == 1
+                })
+        );
+        sim.advance_clock(1_000, false);
+        let now = sim.now();
+        sim.scheduler.snapshot(now, &mut sim.snap);
+        let worker_id = &sim.scheduler.workers().get(worker).expect("worker").id;
+        let hold = sim
+            .snap
+            .workers
+            .iter()
+            .find(|record| &record.id == worker_id)
+            .and_then(|record| record.placement.headroom.as_ref())
+            .expect("worker reports its hold");
+        assert_eq!(hold.operation.as_str(), "operations/easy-head");
+        assert_eq!(hold.tier, gang_spi::HeadroomTier::Gate);
+        assert_eq!(hold.age, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn easy_backfill_does_not_slide_when_an_attempt_overruns() {
+        let (mut sim, worker, head, blocker) = easy_fixture(true);
+        let short = submit_backfill(&mut sim, "operations/mispredicted", "ShortBackfill", 100);
+        let (_, overrun) = running_attempt(&sim, short);
+        sim.advance_clock(12_000, false);
+        release_compute(&mut sim, worker, blocker);
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(head)
+                .is_none()
+        );
+        let late = submit_backfill(&mut sim, "operations/late", "ShortBackfill", 100);
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(late)
+                .is_none(),
+            "the original reservation cutoff cannot slide"
+        );
+
+        sim.action_timer_sweep();
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { attempt_id, .. } if *attempt_id == overrun)), "the overrun is killed at the original shadow");
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(head)
+                .is_none(),
+            "kill is not cleanup"
+        );
+        sim.advance_clock(2_000, false);
+        let wasted = Duration::from_secs(7);
+        sim.deliver_worker_event(
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id: overrun.clone(),
+                usage: AttemptUsage {
+                    cpu_time: wasted,
+                    ..AttemptUsage::default()
+                },
+                kill: None,
+                side_channel_memory_failure: false,
+                deadline_exceeded: false,
+            }),
+            "speculative cleanup",
+            true,
+        );
+        assert_eq!(
+            running_attempt(&sim, head).0,
+            worker,
+            "the head dispatches as soon as the overrun releases compute"
+        );
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::BackfillHeadStarted { overrun, .. } if *overrun == Duration::from_secs(2))));
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(late)
+                .is_none()
+        );
+        let now = sim.now();
+        sim.scheduler.cancel(now, late, &mut sim.effects);
+        let mut next_blocker = headroom_request("operations/next-blocker", 200, 32);
+        next_blocker.mnemonic = Some(Mnemonic::try_new("OriginalBlocker").expect("mnemonic"));
+        let next_blocker = sim.execute_request(next_blocker).expect("next blocker");
+        assert_eq!(
+            sim.scheduler
+                .queue()
+                .headroom(0)
+                .expect("blocker hold")
+                .0
+                .key,
+            next_blocker
+        );
+        let next_head = sim
+            .execute_request(headroom_request("operations/next-head", 200, 60))
+            .expect("next head");
+
+        sim.deliver_worker_event(
+            worker,
+            WorkerEvent::Completed(WorkerCompleted {
+                attempt_id: overrun,
+                status: CompletionStatus::Ok,
+                execution_timestamps: None,
+            }),
+            "speculative release",
+            true,
+        );
+        assert!(
+            sim.effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::BackfillWastedCpu(cpu) if *cpu == wasted))
+        );
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::NotifyWatchers { operation, event: OperationUpdate::Preempted } if *operation == short)));
+
+        assert_speculation_cap(&mut sim, worker, head, next_blocker, next_head, short);
+    }
+
+    fn assert_speculation_cap(
+        sim: &mut Sim,
+        worker: WorkerKey,
+        head: OperationKey,
+        next_blocker: OperationKey,
+        next_head: OperationKey,
+        short: OperationKey,
+    ) {
+        let (_, head_attempt) = running_attempt(sim, head);
+        release_compute(sim, worker, head_attempt);
+        assert_eq!(running_attempt(sim, next_blocker).0, worker);
+        assert_eq!(
+            sim.scheduler.queue().headroom(0).expect("new hold").0.key,
+            next_head
+        );
+
+        let fresh = submit_backfill(sim, "operations/fresh-fill", "ShortBackfill", 100);
+        assert_eq!(running_attempt(sim, fresh).0, worker);
+        let (_, fresh_attempt) = running_attempt(sim, fresh);
+        release_compute(sim, worker, fresh_attempt);
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(short)
+                .is_none(),
+            "a preempted action cannot take another speculative lease after reaching the cap"
+        );
+    }
+
+    #[test]
+    fn easy_backfill_fences_after_an_earlier_upload_timeout() {
+        let (mut sim, worker, _, _) = easy_fixture_with_policy(true, 200, Duration::from_secs(3));
+        let short = submit_backfill(&mut sim, "operations/upload-stalls", "ShortBackfill", 100);
+        let (_, attempt) = running_attempt(&sim, short);
+        release_compute(&mut sim, worker, attempt.clone());
+        sim.advance_clock(3_000, false);
+        sim.action_timer_sweep();
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { attempt_id, .. } if *attempt_id == attempt)));
+
+        sim.advance_clock(9_000, false);
+        sim.action_timer_sweep();
+        assert!(sim.scheduler.workers().get(worker).is_some());
+        assert!(!sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { attempt_id, .. } if *attempt_id == attempt)));
+
+        let grace = sim.scheduler.policy().actions.backfill_cleanup_grace();
+        sim.advance_clock(
+            u64::try_from(grace.as_millis()).expect("finite grace"),
+            false,
+        );
+        sim.action_timer_sweep();
+        assert!(sim.scheduler.workers().get(worker).is_none());
+    }
+
+    #[test]
+    fn higher_tier_admission_does_not_extend_or_inherit_a_backfill_lease() {
+        let (mut sim, worker, head, blocker) =
+            easy_fixture_with_policy(true, 100, Duration::from_secs(20));
+        let short = submit_backfill(&mut sim, "operations/leased", "ShortBackfill", 10);
+        let (_, leased) = running_attempt(&sim, short);
+        sim.advance_clock(12_000, false);
+        sim.action_timer_sweep();
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { attempt_id, .. } if *attempt_id == leased)));
+
+        let gate = submit_backfill(&mut sim, "operations/ordinary-gate", "UnlearnedGate", 200);
+        let (_, gate_attempt) = running_attempt(&sim, gate);
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::AssignWorker { operation, backfill: None, .. } if *operation == gate)));
+        release_compute(&mut sim, worker, blocker);
+        release_compute(&mut sim, worker, leased);
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(head)
+                .is_none()
+        );
+        release_compute(&mut sim, worker, gate_attempt);
+        assert_eq!(running_attempt(&sim, head).0, worker);
+    }
+
+    #[test]
+    fn speculative_assignments_preserve_the_background_dispatch_bound() {
+        let (mut sim, worker, _, _) = easy_fixture(true);
+        let name = "operations/first-gate-fill";
+        let mut request = headroom_request(name, 200, 28);
+        request.mnemonic = Some(Mnemonic::try_new("ShortBackfill").expect("mnemonic"));
+        let first = sim.execute_request(request).expect("first fill");
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::AssignWorker { operation, backfill: Some(gang_scheduler::BackfillKind::Speculative { .. }), .. } if *operation == first)));
+        let background = submit_backfill(&mut sim, "operations/credited-bg", "ShortBackfill", 10);
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(background)
+                .is_none()
+        );
+        for (priority, count) in [(200, 16), (100, 6)] {
+            for index in 0..count {
+                submit_backfill(
+                    &mut sim,
+                    &format!("operations/credited-{priority}-{index}"),
+                    "ShortBackfill",
+                    priority,
+                );
+            }
+        }
+        let mut running = VecDeque::from([running_attempt(&sim, first).1]);
+        let mut assignments = 0;
+        while let Some(attempt) = running.pop_front() {
+            release_compute(&mut sim, worker, attempt);
+            for effect in &sim.effects {
+                let Effect::AssignWorker {
+                    operation,
+                    attempt_id,
+                    backfill,
+                    ..
+                } = effect
+                else {
+                    continue;
+                };
+                assert!(matches!(
+                    backfill,
+                    Some(gang_scheduler::BackfillKind::Speculative { .. })
+                ));
+                if *operation == background {
+                    assert!(
+                        assignments > 0,
+                        "use the weighted quantum before Background"
+                    );
+                    return;
+                }
+                assignments += 1;
+                assert!(
+                    assignments <= 13,
+                    "Background waited past the weighted bound"
+                );
+                running.push_back(attempt_id.clone());
+            }
+        }
+        panic!("credited Background never dispatched while backfill was active");
+    }
+
+    #[test]
+    fn easy_backfill_fences_a_connected_worker_that_never_cleans_up() {
+        let (mut sim, worker, head, blocker) = easy_fixture(true);
+        let short = submit_backfill(&mut sim, "operations/never-finishes", "ShortBackfill", 100);
+        let (_, overrun) = running_attempt(&sim, short);
+        sim.advance_clock(12_000, false);
+        release_compute(&mut sim, worker, blocker);
+        sim.action_timer_sweep();
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { attempt_id, .. } if *attempt_id == overrun)));
+        let grace = sim.scheduler.policy().actions.backfill_cleanup_grace();
+        sim.advance_clock(
+            u64::try_from(grace.as_millis()).expect("finite grace") - 1,
+            false,
+        );
+        sim.action_timer_sweep();
+        assert!(sim.scheduler.workers().get(worker).is_some());
+        sim.advance_clock(1, false);
+        sim.action_timer_sweep();
+        assert!(
+            sim.effects.iter().any(
+                |effect| matches!(effect, Effect::CloseWorker { worker: key } if *key == worker)
+            )
+        );
+        assert!(sim.scheduler.workers().get(worker).is_none());
+        let replacement = sim
+            .register_new_worker(
+                0,
+                Arc::new(InstanceId::try_new("i-easy-replacement").expect("instance")),
+                false,
+                false,
+                None,
+            )
+            .expect("replacement");
+        assert_eq!(running_attempt(&sim, head).0, replacement);
     }
 
     #[test]

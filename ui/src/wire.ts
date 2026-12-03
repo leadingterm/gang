@@ -299,6 +299,20 @@ limit: number,
  */
 refused: number, };
 
+export type CpuAdmissionSignal = { 
+/**
+ * Observed CPU consumption in millicores.
+ */
+observedMillicores: number, 
+/**
+ * CPU pressure stall percentage, when available.
+ */
+cpuPsiPercent?: number, 
+/**
+ * Whether CPU admission is saturated.
+ */
+saturated: boolean, };
+
 export type Delta = { 
 /**
  * The sequence number this delta moves the state to.
@@ -634,6 +648,20 @@ totals: WorkerCache, };
 
 export type Frame = { "event": "snapshot", "data": State } | { "event": "delta", "data": Delta } | { "event": "tick", "data": Tick } | { "event": "closed", "data": Closed };
 
+export type HeadroomHold = { 
+/**
+ * Operation for which capacity is held.
+ */
+operation: string, 
+/**
+ * Priority tier of the operation.
+ */
+tier: PriorityTier, 
+/**
+ * Time since the hold began.
+ */
+age: Duration, };
+
 export type InfrastructurePhase = "REPLACING" | "REPLACEMENT";
 
 export type InfrastructureReason = "SPOT_REBALANCE" | "SPOT_INTERRUPTION";
@@ -841,6 +869,12 @@ skipped?: number, };
 
 export type PassState = "OK" | "SKIPPED";
 
+export type PendingReason = { "kind": "NO_FITTING_WORKER" } | { "kind": "HELD_BY", 
+/**
+ * Operation holding capacity.
+ */
+operation: string, } | { "kind": "NO_TIER_CREDIT" } | { "kind": "CPU_SATURATION" } | { "kind": "DISK" } | { "kind": "BEYOND_SCAN_LIMIT" };
+
 export type Permission = "state.read" | "principals.read" | "events.read" | "builds.read" | "principals.revoke";
 
 export type Phase = "BUSY" | "IDLE" | "DRAINING";
@@ -903,6 +937,8 @@ lastSeenTime: Timestamp,
  */
 revokeTime?: Timestamp, };
 
+export type PriorityTier = "GATE" | "INTERACTIVE" | "BACKGROUND";
+
 export type Queue = { 
 /**
  * Total queued actions in the latest scheduler observation.
@@ -962,7 +998,11 @@ reservation?: Reservation,
 /**
  * Learned pre-fit resources, when CPU or memory exceeded the fitted reservation.
  */
-learnedReservation?: Reservation, };
+learnedReservation?: Reservation, 
+/**
+ * Why the action remains pending, when reported.
+ */
+pendingReason?: PendingReason, };
 
 export type Recent = { 
 /**
@@ -1496,7 +1536,15 @@ launchTime: Timestamp,
  * The phases this server saw the worker in within the recent window, oldest first; the last
  * is the current phase, starting at `phase_time`. Before the first, the phase is not recorded.
  */
-phases?: Array<PhaseSpan>, };
+phases?: Array<PhaseSpan>, 
+/**
+ * Capacity held for an operation, when present.
+ */
+headroom?: HeadroomHold, 
+/**
+ * CPU admission observations, when available.
+ */
+cpuAdmission?: WorkerCpuAdmission, };
 
 export type WorkerCache = { 
 /**
@@ -1541,6 +1589,20 @@ draining: number,
  * In-service instances with no connected worker.
  */
 unconnected: number, };
+
+export type WorkerCpuAdmission = { 
+/**
+ * Gate tier signal.
+ */
+gate: CpuAdmissionSignal, 
+/**
+ * Interactive tier signal.
+ */
+interactive: CpuAdmissionSignal, 
+/**
+ * Background tier signal.
+ */
+background: CpuAdmissionSignal, };
 
 export const PATHS = {
   getServer: "/v1/server",

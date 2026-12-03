@@ -1065,6 +1065,7 @@ fn at(millis: u64) -> Timestamp {
 /// The `index`th action queued while the supply is held.
 fn queued_action(index: usize) -> QueuedAction {
     QueuedAction {
+        pending_reason: None,
         name: format!("actions/queued-{index}"),
         digest: format!("{index:064x}/1"),
         target: "//:sim".to_owned(),
@@ -1256,6 +1257,8 @@ impl Simulation {
     /// The row of the worker of instance `number` of `fleet`, in `phase`.
     fn worker_row(fleet: &SimFleet, number: u32, phase: Phase) -> Result<Worker> {
         Ok(Worker {
+            headroom: None,
+            cpu_admission: None,
             name: worker_name(number)?,
             fleet: fleet_name(fleet.name)?,
             instance: instance_name(number)?,

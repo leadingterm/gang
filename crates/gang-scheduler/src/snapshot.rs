@@ -6,8 +6,11 @@
 
 use std::time::Duration;
 
-use gang_clock::Timestamp;
-use gang_spi::{ExecutingDemand, QueuedDemand, SchedulerSnapshot, WorkerState};
+use gang_clock::{Tick, Timestamp};
+use gang_spi::{
+    CpuAdmissionSignal, ExecutingDemand, HeadroomHold, HeadroomTier, QueuedDemand,
+    SchedulerSnapshot, WorkerCpuAdmission, WorkerPlacement, WorkerState,
+};
 use gang_types::{Mnemonic, TargetLabel};
 
 use crate::attempts::{AttemptPhase, Attempts};
@@ -15,9 +18,10 @@ use crate::capacity::CapacityCatalog;
 use crate::cordons::CordonRegistry;
 use crate::durations::ActionDurations;
 use crate::operations::{Now, Operation, OperationStage, Operations};
+use crate::qos::PriorityTier;
 use crate::queue::OperationQueue;
 use crate::rates::SourceRates;
-use crate::workers::WorkerRegistry;
+use crate::workers::{Worker, WorkerKey, WorkerRegistry};
 
 /// Projects current scheduler domain state into `into`, clearing and reusing its buffers (`§5.9`).
 ///
@@ -49,7 +53,7 @@ pub fn fill_snapshot(
     capacity.fleet_capacity(&mut into.fleet_capacity);
 
     into.workers.clear();
-    for (_, worker) in workers.workers_sorted() {
+    for (key, worker) in workers.workers_sorted() {
         into.workers.push(WorkerState {
             id: worker.id.clone(),
             fleet: worker.fleet_name.clone(),
@@ -64,6 +68,7 @@ pub fn fill_snapshot(
             draining: worker.drain.is_draining(),
             paused: worker.drain.is_paused() || worker.has_disk_hold(),
             last_seen: worker.last_seen.wall,
+            placement: worker_placement(key, worker, queue, operations, now.tick),
         });
     }
 
@@ -158,6 +163,53 @@ pub fn project_snapshot(
         &mut snapshot,
     );
     snapshot
+}
+
+fn worker_placement(
+    key: WorkerKey,
+    worker: &Worker,
+    queue: &OperationQueue,
+    operations: &Operations,
+    now: Tick,
+) -> WorkerPlacement {
+    let headroom = queue
+        .headrooms(worker.fleet)
+        .find(|(_, held)| *held == key)
+        .and_then(|(entry, _)| {
+            let tier = entry.tier();
+            Some(HeadroomHold {
+                operation: operations.get(entry.key)?.name.clone(),
+                tier: match tier {
+                    PriorityTier::Gate => HeadroomTier::Gate,
+                    PriorityTier::Interactive => HeadroomTier::Interactive,
+                    PriorityTier::Background => HeadroomTier::Background,
+                },
+                age: queue.headroom_age(worker.fleet, tier, now)?,
+            })
+        });
+    let cpu_admission = worker.live_load.map(|load| {
+        let signal = |tier| {
+            let facts = load.tier_cpu(tier);
+            CpuAdmissionSignal {
+                observed_millicores: facts.map_or(load.observed_cpu_millicores, |facts| {
+                    facts.observed_millicores
+                }),
+                cpu_psi_percent: facts.map_or(Some(load.cpu_psi_percent), |facts| {
+                    facts.cpu_psi_percent.map(u32::from)
+                }),
+                saturated: worker.is_cpu_blocked(tier),
+            }
+        };
+        WorkerCpuAdmission {
+            gate: signal(PriorityTier::Gate),
+            interactive: signal(PriorityTier::Interactive),
+            background: signal(PriorityTier::Background),
+        }
+    });
+    WorkerPlacement {
+        headroom,
+        cpu_admission,
+    }
 }
 
 fn expected_duration(

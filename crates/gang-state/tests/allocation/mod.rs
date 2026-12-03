@@ -235,6 +235,7 @@ fn actions_sample() -> Result<ActionsSample, Box<dyn Error>> {
     let mut queued = Vec::new();
     for index in 0..QUEUED {
         queued.push(QueuedActionView {
+            pending_reason: None,
             info: ActionInfo {
                 op: format!("ops/queued-{index}"),
                 digest: format!("{index:064x}/{}", 20 + index),

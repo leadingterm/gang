@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use gang_clock::{Clock, Tick, Timestamp};
 use gang_types::{
     ActionEnvironment, ActionResources, BuildId, Bytes, FleetCatalog, FleetName, FleetProperties,
-    FleetSet, InstanceId, NonZeroDuration, OperationId, Refusal, Resources, SourceId, Url,
+    FleetSet, InstanceId, NonZeroDuration, OperationId, OperationName, Refusal, Resources, SourceId, Url,
     WorkerId, WorkerLifetime,
 };
 
@@ -358,6 +358,59 @@ impl WorkerProtocol {
     }
 }
 
+/// Placement diagnostics for a worker.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkerPlacement {
+    /// Capacity held for an operation.
+    pub headroom: Option<HeadroomHold>,
+    /// CPU admission observations by tier.
+    pub cpu_admission: Option<WorkerCpuAdmission>,
+}
+
+/// Capacity held for an operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadroomHold {
+    /// Operation holding capacity.
+    pub operation: OperationName,
+    /// Priority tier of the operation.
+    pub tier: HeadroomTier,
+    /// Time since the hold began.
+    pub age: Duration,
+}
+
+/// Priority tier of a headroom hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadroomTier {
+    /// Gate work.
+    Gate,
+    /// Interactive work.
+    Interactive,
+    /// Background work.
+    Background,
+}
+
+/// CPU admission observations for each tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerCpuAdmission {
+    /// Gate tier signal.
+    pub gate: CpuAdmissionSignal,
+    /// Interactive tier signal.
+    pub interactive: CpuAdmissionSignal,
+    /// Background tier signal.
+    pub background: CpuAdmissionSignal,
+}
+
+/// CPU pressure observed for a tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuAdmissionSignal {
+    /// Observed CPU consumption in millicores.
+    pub observed_millicores: u64,
+    /// CPU pressure stall percentage, when available.
+    pub cpu_psi_percent: Option<u32>,
+    /// Whether CPU admission is saturated.
+    pub saturated: bool,
+}
+
 /// A connected worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerState {
@@ -386,6 +439,8 @@ pub struct WorkerState {
     /// Whether the scheduler has paused the worker. Not the same as draining, which a drain
     /// request sets.
     pub paused: bool,
+    /// Placement diagnostics reported by the scheduler.
+    pub placement: WorkerPlacement,
     /// When the worker last spoke to the scheduler.
     pub last_seen: Timestamp,
 }
@@ -479,6 +534,26 @@ pub struct RunningActionView {
     pub started: Timestamp,
 }
 
+/// Why an action remains pending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingReason {
+    /// No worker fits the action.
+    NoFittingWorker,
+    /// Capacity is held for another operation.
+    HeldBy {
+        /// Operation holding capacity.
+        operation: OperationName,
+    },
+    /// The tier has no admission credit.
+    NoTierCredit,
+    /// CPU admission is saturated.
+    CpuSaturation,
+    /// Disk capacity prevents placement.
+    Disk,
+    /// The action is beyond the scan limit.
+    BeyondScanLimit,
+}
+
 /// An action waiting for a worker, with the metadata [`SchedulerPort::actions`] reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedActionView {
@@ -490,6 +565,8 @@ pub struct QueuedActionView {
     pub candidates: FleetSet,
     /// Why no fleet accepts the action; set exactly when `candidates` is empty.
     pub refusal: Option<Refusal>,
+    /// Why the action remains pending, when reported.
+    pub pending_reason: Option<PendingReason>,
 }
 
 /// A byte stream the controller serves one HTTP/2 connection on: an accepted socket, a TLS

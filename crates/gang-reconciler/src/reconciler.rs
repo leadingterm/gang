@@ -1213,6 +1213,7 @@ mod tests {
         });
         let mut snapshot = gang_spi::SchedulerSnapshot {
             workers: vec![WorkerState {
+                placement: Default::default(),
                 id: worker_id(instance.as_str())?,
                 environment: Some(policy.action_environment.clone()),
                 fleet: policy.name,
@@ -1568,6 +1569,7 @@ mod tests {
     fn hosted_counts_running_across_partially_draining_connections() -> TestResult {
         let workers = [
             WorkerState {
+                placement: Default::default(),
                 id: worker_id("i-0abc123")?,
                 fleet: gang_types::FleetName::try_new("workers")?,
                 environment: None,
@@ -1583,6 +1585,7 @@ mod tests {
                 last_seen: Timestamp::default(),
             },
             WorkerState {
+                placement: Default::default(),
                 id: worker_id("i-0abc124")?,
                 fleet: gang_types::FleetName::try_new("workers")?,
                 environment: None,

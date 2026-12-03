@@ -423,6 +423,49 @@ fn reservation_fields_round_trip_absent_zero_and_learned() -> Result<(), Box<dyn
 }
 
 #[test]
+fn admission_diagnostics_round_trip_and_default_absent() -> Result<(), Box<dyn Error>> {
+    let worker = gang_wire::Worker::default();
+    let mut worker_json = serde_json::to_value(&worker)?;
+    assert!(worker_json.get("headroom").is_none());
+    assert!(worker_json.get("cpuAdmission").is_none());
+    assert_eq!(
+        serde_json::from_value::<gang_wire::Worker>(worker_json.clone())?,
+        worker
+    );
+    worker_json["headroom"] = serde_json::json!({
+        "operation": "actions/op-1", "tier": "INTERACTIVE", "age": "1.500s"
+    });
+    worker_json["cpuAdmission"] = serde_json::json!({
+        "gate": {"observedMillicores": 1200, "cpuPsiPercent": 30, "saturated": true},
+        "interactive": {"observedMillicores": 900, "saturated": false},
+        "background": {"observedMillicores": 500, "saturated": false}
+    });
+    let parsed: gang_wire::Worker = serde_json::from_value(worker_json.clone())?;
+    assert_eq!(serde_json::to_value(parsed)?, worker_json);
+
+    let action = gang_wire::QueuedAction::default();
+    let mut action_json = serde_json::to_value(&action)?;
+    assert!(action_json.get("pendingReason").is_none());
+    assert_eq!(
+        serde_json::from_value::<gang_wire::QueuedAction>(action_json.clone())?,
+        action
+    );
+    for reason in [
+        serde_json::json!({"kind": "NO_FITTING_WORKER"}),
+        serde_json::json!({"kind": "HELD_BY", "operation": "actions/op-1"}),
+        serde_json::json!({"kind": "NO_TIER_CREDIT"}),
+        serde_json::json!({"kind": "CPU_SATURATION"}),
+        serde_json::json!({"kind": "DISK"}),
+        serde_json::json!({"kind": "BEYOND_SCAN_LIMIT"}),
+    ] {
+        action_json["pendingReason"] = reason;
+        let parsed: gang_wire::QueuedAction = serde_json::from_value(action_json.clone())?;
+        assert_eq!(serde_json::to_value(parsed)?, action_json);
+    }
+    Ok(())
+}
+
+#[test]
 fn launch_failed_and_withdrawn_changes_round_trip_exact_json() -> Result<(), Box<dyn Error>> {
     for (change, expected) in [
         (

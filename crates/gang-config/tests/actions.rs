@@ -1,5 +1,7 @@
 //! Parsing action policy and rejecting invalid action settings.
 
+use std::time::Duration;
+
 use gang_config::{ActionsConfig, DiskEnforcement, MemoryEnforcement};
 
 #[test]
@@ -34,6 +36,32 @@ percentile_cap = 60
             toml::from_str::<ActionsConfig>(text).is_err(),
             "accepted {text}"
         );
+    }
+}
+
+#[test]
+fn backfill_headroom_settings_are_positive_and_defaulted() {
+    let defaults: ActionsConfig = toml::from_str("").expect("defaults");
+    assert_eq!(defaults.headroom.max_backfill_preemptions.get(), 1);
+    assert_eq!(
+        defaults.headroom.backfill_cleanup_grace.get(),
+        Duration::from_secs(15)
+    );
+
+    let configured: ActionsConfig =
+        toml::from_str("[headroom]\nmax_backfill_preemptions = 3\nbackfill_cleanup_grace = '7s'")
+            .expect("configured headroom");
+    assert_eq!(configured.headroom.max_backfill_preemptions.get(), 3);
+    assert_eq!(
+        configured.headroom.backfill_cleanup_grace.get(),
+        Duration::from_secs(7)
+    );
+    for text in [
+        "[headroom]\nmax_backfill_preemptions = 0",
+        "[headroom]\nbackfill_cleanup_grace = '0s'",
+        "[headroom]\nunknown = 1",
+    ] {
+        assert!(toml::from_str::<ActionsConfig>(text).is_err(), "{text}");
     }
 }
 
@@ -344,6 +372,18 @@ transport = "plaintext"
 [authentication.clients.none]
 [authentication.workers.none]
 "#;
+
+#[test]
+fn backfill_cleanup_grace_preserves_existing_worker_kill_grace() {
+    let text = format!("{CONFIG}\n[actions]\nkill_grace = '30s'\n");
+    let config = text
+        .parse::<gang_config::GangConfig<Plugins>>()
+        .expect("legacy config");
+    assert_eq!(
+        config.actions.backfill_cleanup_grace(),
+        Duration::from_secs(45)
+    );
+}
 
 #[test]
 fn cpu_policy_rejects_invalid_watermarks() {
