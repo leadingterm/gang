@@ -1452,6 +1452,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStream for ByteStreamService<C,
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1473,9 +1474,9 @@ mod tests {
     use gang_types::{Digest, NonZeroBytes};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
-    use tonic::Code;
     use tonic::transport::server::TcpIncoming;
     use tonic::transport::{Channel, Endpoint};
+    use tonic::{Code, Status};
 
     use super::{ByteStreamConfig, ByteStreamService};
     use crate::reapi_cas::InflightBlobBudget;
@@ -1793,6 +1794,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compressed_read_offsets_are_uncompressed() {
+        let store = Arc::new(MemoryContentStore::new());
+        let payload = Bytes::from(b"0123456789abcdefghijklmnopqrstuvwxyz".repeat(4096));
+        let digest = store.insert(payload.clone());
+        let (channel, _, handle) = spawn_service(store, 65536, 65536).await;
+        let mut client = ByteStreamClient::new(channel);
+
+        for offset in [0, 17, 65536, payload.len() - 1, payload.len()] {
+            let wire = collect_compressed_read(&mut client, compressed_read(digest, offset, 0))
+                .await
+                .unwrap_or_else(|error| panic!("read at {offset}: {error}"));
+            let suffix = &payload[offset..];
+            let decoded = decompress_zstd_bounded(Digest::from_bytes(suffix), &wire)
+                .unwrap_or_else(|error| panic!("decode fresh frame at {offset}: {error}"));
+            assert_eq!(&decoded[..], suffix, "uncompressed offset {offset}");
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn compressed_read_rejects_limits_and_offsets_past_end() {
+        let store = Arc::new(MemoryContentStore::new());
+        let digest = store.insert(Bytes::from_static(b"this is a compressed read"));
+        let (channel, _, handle) = spawn_service(store, 65536, 65536).await;
+        let mut client = ByteStreamClient::new(channel);
+
+        for digest in [digest, Digest::EMPTY] {
+            for limit in [10, -1] {
+                let error = collect_compressed_read(&mut client, compressed_read(digest, 0, limit))
+                    .await
+                    .expect_err("compressed reads must reject nonzero limits");
+                assert_eq!(
+                    error.code(),
+                    Code::InvalidArgument,
+                    "{digest}, limit {limit}"
+                );
+            }
+            let size = usize::try_from(digest.size()).expect("size");
+            let error = collect_compressed_read(&mut client, compressed_read(digest, size + 1, 0))
+                .await
+                .expect_err("compressed reads must reject offsets beyond decoded size");
+            assert_eq!(error.code(), Code::OutOfRange, "{digest}");
+        }
+
+        let wire = collect_compressed_read(&mut client, compressed_read(Digest::EMPTY, 0, 0))
+            .await
+            .expect("read empty blob");
+        assert!(
+            decompress_zstd_bounded(Digest::EMPTY, &wire)
+                .expect("decode empty frame")
+                .is_empty()
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn compressed_read_resumes_multiple_times() {
+        let store = Arc::new(MemoryContentStore::new());
+        let payload = Bytes::from_static(
+            b"This is a test message that should survive multiple interrupted and resumed downloads",
+        );
+        let digest = store.insert(payload.clone());
+        let (channel, _, handle) = spawn_service(store, 65536, 65536).await;
+        let mut client = ByteStreamClient::new(channel);
+
+        let mut downloaded = Vec::new();
+        for offsets in [0, 13, 47, payload.len()].windows(2) {
+            let offset = offsets[0];
+            let wire = collect_compressed_read(&mut client, compressed_read(digest, offset, 0))
+                .await
+                .expect("read compressed suffix");
+            let decoded = zstd::stream::decode_all(&wire[..]).expect("decode fresh frame");
+            let consumed = offsets[1] - offset;
+            assert!(decoded.len() >= consumed);
+            downloaded.extend_from_slice(&decoded[..consumed]);
+        }
+        assert_eq!(downloaded.len(), payload.len());
+        assert_eq!(Digest::from_bytes(&downloaded), digest);
+        assert_eq!(&downloaded[..], &payload[..]);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupted_compressed_read_resumes_over_grpc() {
+        let store = Arc::new(MemoryContentStore::new());
+        let payload = Bytes::from(b"0123456789abcdefghijklmnopqrstuvwxyz".repeat(16 * 1024));
+        let digest = store.insert(payload.clone());
+        let (channel, _, handle) = spawn_service(store, 65536, 64).await;
+        let mut client = ByteStreamClient::new(channel);
+
+        let mut first = client
+            .read(compressed_read(digest, 0, 0))
+            .await
+            .expect("initial read")
+            .into_inner();
+        let mut decoder = zstd::stream::write::Decoder::new(Vec::new()).expect("initial decoder");
+        while decoder.get_ref().is_empty() {
+            let frame = first.message().await.expect("frame").expect("progress");
+            decoder.write_all(&frame.data).expect("decode prefix");
+        }
+        drop(first);
+        let mut downloaded = decoder.into_inner();
+        let offset = downloaded.len();
+        assert!(offset < payload.len(), "the first attempt must be partial");
+        assert_eq!(&downloaded[..], &payload[..offset]);
+
+        let wire = collect_compressed_read(&mut client, compressed_read(digest, offset, 0))
+            .await
+            .expect("resume at the number of decoded bytes");
+        downloaded.extend(zstd::stream::decode_all(&wire[..]).expect("decode resumed frame"));
+        assert_eq!(&downloaded[..], &payload[..]);
+
+        handle.abort();
+    }
+
+    fn compressed_read(digest: Digest, offset: usize, limit: i64) -> ReadRequest {
+        ReadRequest {
+            resource_name: ResourceName::blob("", Compression::Zstd, digest)
+                .expect("name")
+                .to_string(),
+            read_offset: i64::try_from(offset).expect("offset"),
+            read_limit: limit,
+        }
+    }
+
+    async fn collect_compressed_read(
+        client: &mut ByteStreamClient<Channel>,
+        request: ReadRequest,
+    ) -> Result<Vec<u8>, Status> {
+        let mut stream = client.read(request).await?.into_inner();
+        let mut compressed = Vec::new();
+        while let Some(frame) = stream.message().await? {
+            compressed.extend_from_slice(&frame.data);
+        }
+        Ok(compressed)
+    }
+
+    #[tokio::test]
     async fn write_raw_zstd_resumable_and_rejects_bomb_and_bad_offsets() {
         let store = Arc::new(MemoryContentStore::new());
         let (channel, _budget, handle) = spawn_service(Arc::clone(&store), 4096, 64).await;
@@ -1978,29 +2120,76 @@ mod tests {
             .await
             .expect("re-query settled prefix")
             .into_inner();
-        client
-            .write(futures::stream::iter([WriteRequest {
-                resource_name: name.clone(),
-                write_offset: settled.committed_size,
-                finish_write: true,
-                data: upload_bytes(compression, payload.slice(12..)),
-            }]))
-            .await
-            .expect("retry at settled offset");
+        finish_resumed_upload(
+            &mut client,
+            name,
+            compression,
+            settled.committed_size,
+            payload.slice(12..),
+        )
+        .await;
         assert_eq!(store.get_bytes(digest), Some(payload));
+        handle.abort();
+    }
+
+    async fn finish_resumed_upload(
+        client: &mut ByteStreamClient<Channel>,
+        name: String,
+        compression: Compression,
+        offset: i64,
+        suffix: Bytes,
+    ) {
+        let decoded_size = offset + i64::try_from(suffix.len()).expect("suffix length");
+        let wire = upload_bytes(compression, suffix);
+        let split = wire.len() / 2;
+        let next_offset = offset + i64::try_from(split).expect("wire chunk length");
+        let final_offset = offset + i64::try_from(wire.len()).expect("wire length");
+        let response = client
+            .write(futures::stream::iter([
+                WriteRequest {
+                    resource_name: name.clone(),
+                    write_offset: offset,
+                    finish_write: false,
+                    data: wire.slice(..split),
+                },
+                WriteRequest {
+                    resource_name: String::new(),
+                    write_offset: next_offset,
+                    finish_write: true,
+                    data: wire.slice(split..),
+                },
+            ]))
+            .await
+            .expect("retry at settled offset")
+            .into_inner();
+        assert_eq!(response.committed_size, final_offset);
         let complete = client
             .query_write_status(QueryWriteStatusRequest {
-                resource_name: name,
+                resource_name: name.clone(),
             })
             .await
             .expect("committed blob")
             .into_inner();
         assert!(complete.complete);
+        assert_eq!(complete.committed_size, decoded_size);
+        let deduplicated = client
+            .write(futures::stream::iter([WriteRequest {
+                resource_name: name,
+                write_offset: 0,
+                finish_write: false,
+                data: Bytes::new(),
+            }]))
+            .await
+            .expect("write already committed")
+            .into_inner();
         assert_eq!(
-            complete.committed_size,
-            i64::try_from(digest.size()).expect("size")
+            deduplicated.committed_size,
+            if compression == Compression::Zstd {
+                -1
+            } else {
+                complete.committed_size
+            }
         );
-        handle.abort();
     }
 
     #[tokio::test]
