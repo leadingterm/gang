@@ -291,9 +291,9 @@ pub(crate) fn lookup_bounded_history(
         let Some(mut entry) = sketch.lookup(&key, now_s) else {
             continue;
         };
-        has_exact_history = true;
         entry.clamp_memory_ceiling(bounds.memory_ceiling_kb);
         let shaped = sketch.shape(&entry);
+        has_exact_history |= !shaped.is_empty();
         if cpu == 0 {
             cpu = shaped.cpu_count;
         }
@@ -943,6 +943,35 @@ mod tests {
             );
             assert_eq!(capped.cpu_millicores, 8_000);
         }
+    }
+
+    #[test]
+    fn empty_exact_history_uses_cold_defaults() {
+        let mut sketch = test_sketch();
+        assert!(sketch.observe(
+            SketchKey::for_attempt(Some("//pkg:cell"), Some("Tlc"), ""),
+            &Observation {
+                now_s: 10,
+                ..Observation::default()
+            },
+        ));
+        let estimate = lookup_learned_or_cold_start(
+            &mut sketch,
+            Some("//pkg:cell"),
+            Some("Tlc"),
+            "",
+            11,
+            &ColdStartTuning::default(),
+            ClientFloors::default(),
+        );
+        assert_eq!(
+            estimate,
+            ActionResources {
+                cpu_millicores: 250,
+                memory: Bytes::gib(4),
+                disk: Bytes::gib(4),
+            }
+        );
     }
 
     #[test]
