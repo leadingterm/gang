@@ -1036,6 +1036,13 @@ impl CapacityFailure {
     }
 }
 
+pub(super) const fn worker_failure_rpc_code(code: WorkerFailureCode) -> i32 {
+    match code {
+        WorkerFailureCode::DiskShortage => RpcCode::ResourceExhausted as i32,
+        WorkerFailureCode::Retryable(code) | WorkerFailureCode::Permanent(code) => code,
+    }
+}
+
 pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
     let code = match RpcCode::try_from(status.code) {
         Ok(RpcCode::Ok) | Err(_) => {

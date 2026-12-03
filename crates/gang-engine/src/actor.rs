@@ -29,7 +29,7 @@ use gang_scheduler::{
     AdmissionError, AdmissionRequest, AdmitError, CapacityError, Census, CompletedObservation,
     CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError,
     KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason, Scheduler,
-    SketchError, WorkerCompleted, WorkerEvent, WorkerFailureCode, WorkerKey, WorkerRegistration,
+    SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
@@ -49,6 +49,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::controller::LearnedSlot;
 use crate::handoff::HandOff;
 use crate::retention::RetainedOperations;
+use crate::worker_service::worker_failure_rpc_code;
 
 /// Default bounded capacity of each actor inbox (`control_rx`, `worker_rx`, `client_rx`).
 pub const DEFAULT_SCHEDULER_QUEUE_DEPTH: NonZeroUsize =
@@ -2239,10 +2240,7 @@ fn completion_outcome(
         }
         CompletionStatus::ScratchQuota(_) => return AttemptOutcome::ResourceLimit,
         CompletionStatus::Failed(failure) | CompletionStatus::MissingBlobs { failure, .. } => {
-            match failure.code {
-                WorkerFailureCode::ResourceExhausted => RpcCode::ResourceExhausted as i32,
-                WorkerFailureCode::Retryable(code) | WorkerFailureCode::Permanent(code) => code,
-            }
+            worker_failure_rpc_code(failure.code)
         }
     };
     match RpcCode::try_from(code).unwrap_or(RpcCode::Unknown) {
@@ -2272,7 +2270,7 @@ mod tests {
 
     use super::*;
     use gang_clock::TestClock;
-    use gang_scheduler::{Learned, SchedulerPolicy};
+    use gang_scheduler::{Learned, SchedulerPolicy, WorkerFailure, WorkerFailureCode};
     use gang_types::{
         Digest, FleetActionPolicy, FleetCatalog, FleetName, FleetProperties, Isa, Resources,
         SourceId, property,
@@ -3234,6 +3232,25 @@ mod tests {
         assert_eq!(kill.attempt, first_id.as_str());
         assert_eq!(kill.reason(), proto::KillReason::DeadlineExceeded);
         assert_eq!(attribution(&actor, watch.name()), Some(&before));
+    }
+
+    #[test]
+    fn capacity_failures_keep_their_wire_code_in_attribution() {
+        let exhausted = RpcCode::ResourceExhausted as i32;
+        for code in [
+            WorkerFailureCode::DiskShortage,
+            WorkerFailureCode::Retryable(exhausted),
+        ] {
+            let status = CompletionStatus::Failed(WorkerFailure {
+                code,
+                message: String::new(),
+                details: Vec::new(),
+            });
+            assert_eq!(
+                completion_outcome(&status, None),
+                AttemptOutcome::Infrastructure(exhausted)
+            );
+        }
     }
 
     #[test]
