@@ -3,7 +3,9 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use gang_types::{Bytes, NonZeroBytes, NonZeroDuration, Percent, TrustDomain};
+use gang_types::{
+    BoundedDuration, Bytes, NANOS_PER_MILLI, NonZeroBytes, NonZeroDuration, Percent, TrustDomain,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::ca_pin_setting::CaPinSetting;
@@ -182,8 +184,32 @@ impl Default for LeadershipConfig {
     }
 }
 
-/// Maximum concurrent public cache RPCs by default.
-pub const DEFAULT_MAX_CONCURRENT_CACHE_RPCS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1023);
+/// Time a public cache RPC may wait for admission, in whole milliseconds from 1 to 1,000.
+pub type CacheAdmissionWait = BoundedDuration<NANOS_PER_MILLI, 1, 1000>;
+
+/// Public cache RPC policy from `[server.cache_admission]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CacheAdmissionConfig {
+    /// Optional concurrency override for unary cache RPCs, including CAS batches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_unary_rpcs: Option<NonZeroUsize>,
+    /// Optional concurrency override for `ByteStream` transfers and CAS `GetTree`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_streaming_rpcs: Option<NonZeroUsize>,
+    /// Maximum wait for a permit in a saturated class. Defaults to 50 milliseconds.
+    pub wait_timeout: CacheAdmissionWait,
+}
+
+impl Default for CacheAdmissionConfig {
+    fn default() -> Self {
+        Self {
+            max_unary_rpcs: None,
+            max_streaming_rpcs: None,
+            wait_timeout: CacheAdmissionWait::from_units(50),
+        }
+    }
+}
 
 /// Services provided by one server process.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,9 +233,8 @@ pub struct ServerConfig {
     pub role: ServerRole,
     /// Dedicated control-plane threads; omitted selects one below four CPUs, two otherwise.
     pub control_plane_threads: Option<NonZeroUsize>,
-    /// Concurrent public CAS, `ActionCache` and `ByteStream` RPCs, including response streams.
-    /// Defaults to 1,024; excess requests receive `RESOURCE_EXHAUSTED`.
-    pub max_concurrent_cache_rpcs: NonZeroUsize,
+    /// Admission policy for public cache RPCs. Omitted concurrency limits scale with the byte budget.
+    pub cache_admission: CacheAdmissionConfig,
     /// Whether Gang terminates TLS, and under which trust domain. Defaults to `tls`, which
     /// requires `trust_domain`. `mtls` workers require `tls`.
     pub transport: Transport,
@@ -302,7 +327,7 @@ struct RawServer {
     role: ServerRole,
     #[serde(skip_serializing_if = "Option::is_none")]
     control_plane_threads: Option<NonZeroUsize>,
-    max_concurrent_cache_rpcs: NonZeroUsize,
+    cache_admission: CacheAdmissionConfig,
     transport: ServerTransport,
     #[serde(skip_serializing_if = "Option::is_none")]
     trust_domain: Option<TrustDomain>,
@@ -347,7 +372,7 @@ impl Default for RawServer {
         Self {
             role: ServerRole::default(),
             control_plane_threads: None,
-            max_concurrent_cache_rpcs: DEFAULT_MAX_CONCURRENT_CACHE_RPCS,
+            cache_admission: CacheAdmissionConfig::default(),
             transport: ServerTransport::default(),
             trust_domain: None,
             certificate_ttl: DEFAULT_CERTIFICATE_TTL,
@@ -437,7 +462,7 @@ impl TryFrom<RawServer> for ServerConfig {
         Ok(Self {
             role: raw.role,
             control_plane_threads: raw.control_plane_threads,
-            max_concurrent_cache_rpcs: raw.max_concurrent_cache_rpcs,
+            cache_admission: raw.cache_admission,
             transport,
             certificate_ttl: raw.certificate_ttl,
             reissue_at_percent: raw.reissue_at_percent,
@@ -484,7 +509,7 @@ impl From<ServerConfig> for RawServer {
         Self {
             role: config.role,
             control_plane_threads: config.control_plane_threads,
-            max_concurrent_cache_rpcs: config.max_concurrent_cache_rpcs,
+            cache_admission: config.cache_admission,
             transport,
             trust_domain,
             certificate_ttl: config.certificate_ttl,
@@ -535,14 +560,13 @@ mod tests {
         let defaults: ServerConfig = toml::from_str("transport = 'plaintext'")?;
         assert_eq!(defaults.role, ServerRole::Combined);
         assert_eq!(defaults.control_plane_threads, None);
-        assert_eq!(defaults.max_concurrent_cache_rpcs.get(), 1024);
         for (name, role) in [
             ("combined", ServerRole::Combined),
             ("scheduler", ServerRole::Scheduler),
             ("cache_proxy", ServerRole::CacheProxy),
         ] {
             let config: ServerConfig = toml::from_str(&format!(
-                "transport = 'plaintext'\nrole = '{name}'\ncontrol_plane_threads = 1\nmax_concurrent_cache_rpcs = 3"
+                "transport = 'plaintext'\nrole = '{name}'\ncontrol_plane_threads = 1"
             ))?;
             assert_eq!(config.role, role);
             assert_eq!(
@@ -551,22 +575,71 @@ mod tests {
                     .map(std::num::NonZeroUsize::get),
                 Some(1)
             );
-            assert_eq!(config.max_concurrent_cache_rpcs.get(), 3);
             assert_eq!(
                 toml::from_str::<ServerConfig>(&toml::to_string(&config)?)?,
                 config
             );
         }
-        for value in [
-            "role = 'worker'",
-            "control_plane_threads = 0",
-            "max_concurrent_cache_rpcs = 0",
-        ] {
+        for value in ["role = 'worker'", "control_plane_threads = 0"] {
             assert!(
                 toml::from_str::<ServerConfig>(&format!("transport = 'plaintext'\n{value}"))
                     .is_err()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn public_cache_admission_round_trips_and_rejects_invalid_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let defaults: ServerConfig = toml::from_str("transport = 'plaintext'")?;
+        assert_eq!(defaults.cache_admission.max_unary_rpcs, None);
+        assert_eq!(defaults.cache_admission.max_streaming_rpcs, None);
+        assert_eq!(defaults.cache_admission.wait_timeout.as_units(), 50);
+
+        let config: ServerConfig = toml::from_str(
+            "transport = 'plaintext'\n[cache_admission]\nmax_unary_rpcs = 3\nmax_streaming_rpcs = 5\nwait_timeout = '12ms'",
+        )?;
+        assert_eq!(
+            config
+                .cache_admission
+                .max_unary_rpcs
+                .map(std::num::NonZeroUsize::get),
+            Some(3)
+        );
+        assert_eq!(
+            config
+                .cache_admission
+                .max_streaming_rpcs
+                .map(std::num::NonZeroUsize::get),
+            Some(5)
+        );
+        assert_eq!(config.cache_admission.wait_timeout.as_units(), 12);
+        assert_eq!(
+            toml::from_str::<ServerConfig>(&toml::to_string(&config)?)?,
+            config
+        );
+
+        for value in [
+            "max_unary_rpcs = 0",
+            "max_streaming_rpcs = 0",
+            "wait_timeout = '0ms'",
+            "wait_timeout = '1001ms'",
+        ] {
+            assert!(
+                toml::from_str::<ServerConfig>(&format!(
+                    "transport = 'plaintext'\n[cache_admission]\n{value}"
+                ))
+                .is_err(),
+                "accepted {value}"
+            );
+        }
+        assert!(
+            toml::from_str::<ServerConfig>(
+                "transport = 'plaintext'\nmax_concurrent_cache_rpcs = 3"
+            )
+            .is_err()
+        );
         Ok(())
     }
 

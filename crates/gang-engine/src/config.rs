@@ -3,7 +3,8 @@
 use std::num::NonZeroUsize;
 
 use gang_config::{
-    DEFAULT_WORKER_TIMEOUT, Http2Config, OpenFileLimit, ServerConfig, WholeSeconds, WorkerConfig,
+    CacheAdmissionConfig, DEFAULT_WORKER_TIMEOUT, Http2Config, OpenFileLimit, ServerConfig,
+    WholeSeconds, WorkerConfig,
 };
 use gang_types::{Bytes, NonZeroBytes, NonZeroDuration, Url};
 
@@ -28,7 +29,7 @@ const DEFAULT_READ_CHUNK: NonZeroBytes = NonZeroBytes::kib(64);
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, gang_spi::PortFailure)]
 pub enum EngineConfigError {
     /// The configured RPC budget exceeds Tokio's supported semaphore capacity.
-    #[error("max_concurrent_cache_rpcs exceeds the runtime semaphore capacity")]
+    #[error("a [server.cache_admission] RPC limit exceeds the runtime semaphore capacity")]
     #[failure(config)]
     CacheRpcLimit,
 
@@ -65,8 +66,8 @@ pub enum EngineConfigError {
 pub struct EngineConfig {
     /// Services exposed on the public listener.
     pub role: gang_config::ServerRole,
-    /// Maximum concurrent public cache RPCs, including streamed responses.
-    pub max_concurrent_cache_rpcs: NonZeroUsize,
+    /// Public cache RPC limits and permit wait policy.
+    pub cache_admission: CacheAdmissionConfig,
     /// The URL workers dial to reach the controller, resolved before construction.
     pub worker_endpoint: Option<Url>,
     /// The process open-file limit.
@@ -101,7 +102,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             role: gang_config::ServerRole::Combined,
-            max_concurrent_cache_rpcs: gang_config::DEFAULT_MAX_CONCURRENT_CACHE_RPCS,
+            cache_admission: CacheAdmissionConfig::default(),
             worker_endpoint: None,
             max_open_files: OpenFileLimit::default(),
             worker_timeout: DEFAULT_WORKER_TIMEOUT,
@@ -135,7 +136,7 @@ impl EngineConfig {
     pub fn for_server(server: &ServerConfig) -> Self {
         Self {
             role: server.role,
-            max_concurrent_cache_rpcs: server.max_concurrent_cache_rpcs,
+            cache_admission: server.cache_admission,
             worker_endpoint: None,
             max_open_files: server.max_open_files,
             worker_timeout: server.worker_timeout,
@@ -168,10 +169,11 @@ impl EngineConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`EngineConfigError::EndpointScheme`] or [`EngineConfigError::EndpointHost`] if
-    /// `worker_endpoint` is set to an invalid dial target.
+    /// Returns an error if the public cache limits exceed runtime capacity or the worker
+    /// endpoint is set to an invalid dial target.
     pub fn validate(&self) -> Result<(), EngineConfigError> {
-        if self.max_concurrent_cache_rpcs.get() > tokio::sync::Semaphore::MAX_PERMITS {
+        let cache_limits = self.cache_rpc_limits();
+        if cache_limits.unary.max(cache_limits.streaming) > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(EngineConfigError::CacheRpcLimit);
         }
         if let Some(url) = &self.worker_endpoint {
@@ -188,6 +190,26 @@ impl EngineConfig {
         Ok(())
     }
 
+    pub(crate) fn cache_rpc_limits(&self) -> CacheRpcLimits {
+        let budget = self.max_inflight_blob_bytes.get().get();
+        let limit = |configured: Option<NonZeroUsize>, bytes_per_rpc: u64| {
+            configured.map_or_else(
+                || usize::try_from((budget / bytes_per_rpc).max(1)).unwrap_or(usize::MAX),
+                NonZeroUsize::get,
+            )
+        };
+        CacheRpcLimits {
+            unary: limit(
+                self.cache_admission.max_unary_rpcs,
+                self.http2.max_message_size.get().get(),
+            ),
+            streaming: limit(
+                self.cache_admission.max_streaming_rpcs,
+                self.read_chunk.get().get().saturating_mul(8),
+            ),
+        }
+    }
+
     /// Validates the config and extracts the required `worker_endpoint`.
     pub(crate) fn resolve_worker_endpoint(&self) -> Result<Url, EngineConfigError> {
         self.validate()?;
@@ -195,6 +217,11 @@ impl EngineConfig {
             .clone()
             .ok_or(EngineConfigError::WorkerEndpointUnresolved)
     }
+}
+
+pub(crate) struct CacheRpcLimits {
+    pub(crate) unary: usize,
+    pub(crate) streaming: usize,
 }
 
 #[cfg(test)]
@@ -224,6 +251,25 @@ mod tests {
     }
 
     #[test]
+    fn public_cache_limits_scale_independently_and_can_be_overridden() {
+        let mut config = EngineConfig::default();
+        let limits = config.cache_rpc_limits();
+        assert_eq!((limits.unary, limits.streaming), (256, 2048));
+        config.max_inflight_blob_bytes = NonZeroBytes::mib(512);
+        config.read_chunk = NonZeroBytes::kib(128);
+        let limits = config.cache_rpc_limits();
+        assert_eq!((limits.unary, limits.streaming), (128, 512));
+        config.cache_admission.max_unary_rpcs = Some(NonZeroUsize::MIN);
+        config.max_inflight_blob_bytes = NonZeroBytes::kib(4);
+        assert_eq!(config.cache_rpc_limits().streaming, 1);
+        assert_eq!(config.cache_rpc_limits().unary, 1);
+        config.cache_admission.max_streaming_rpcs = NonZeroUsize::new(17);
+        assert_eq!(config.cache_rpc_limits().streaming, 17);
+        config.cache_admission.max_streaming_rpcs = NonZeroUsize::new(usize::MAX);
+        assert_eq!(config.validate(), Err(EngineConfigError::CacheRpcLimit));
+    }
+
+    #[test]
     fn controller_copies_controller_and_native_server_settings() -> TestResult {
         let mut server = gang_testkit::STANDARD_GANG_TOML
             .parse::<gang_config::GangConfig<gang_testkit::OpaquePlugins>>()?
@@ -238,6 +284,7 @@ mod tests {
         server.dispatch_scan_limit = NonZeroUsize::new(1024).ok_or("nonzero")?;
         server.assign_inline_max = Bytes::new(0);
         server.max_inflight_blob_bytes = NonZeroBytes::gib(2);
+        server.cache_admission.max_unary_rpcs = NonZeroUsize::new(7);
         server.read_chunk = NonZeroBytes::kib(128);
         server.request_timeout = NonZeroDuration::from_secs(7);
         server.http2.max_message_size = NonZeroBytes::mib(8);
@@ -258,6 +305,7 @@ mod tests {
             server.max_inflight_blob_bytes
         );
         assert_eq!(config.read_chunk, server.read_chunk);
+        assert_eq!(config.cache_admission, server.cache_admission);
         assert_eq!(config.http2, server.http2);
         assert_eq!(config.request_timeout, Some(server.request_timeout));
         assert_eq!(config.worker, WorkerConfig::default());
