@@ -176,5 +176,6 @@ pub use server_config::{
     WorkerLifecycleConfig,
 };
 pub use worker_config::{
-    DescriptorsPerLease, DescriptorsPerLeaseError, WorkerConfig, WorkerVfsConfig,
+    DescriptorsPerLease, DescriptorsPerLeaseError, WorkerConfig, WorkerRuntimeConfig,
+    WorkerVfsConfig,
 };

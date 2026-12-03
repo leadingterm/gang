@@ -70,6 +70,14 @@ pub(crate) enum MainError {
         source: gang_config::ConfigError,
     },
 
+    /// Lazy input trees require a cgroup to enforce the per-action PID ceiling.
+    #[error("lazy input trees require cgroup limits in `{}`", path.display())]
+    #[fix("configure [limits.cgroup]; leave max_pids at its default or set it positive")]
+    LazyInputTreesRequireCgroup {
+        /// The configuration file that selected lazy input trees.
+        path: PathBuf,
+    },
+
     /// The database section could not be parsed.
     #[error("invalid database configuration `{}`", path.display())]
     DatabaseConfig {

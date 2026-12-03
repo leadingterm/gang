@@ -622,9 +622,17 @@ fn spawn_worker_with_input(
     input_trees: gang_config::InputTrees,
 ) -> JoinHandle<Result<(), PortError>> {
     tokio::spawn(async move {
+        #[cfg(target_os = "linux")]
+        let memory_pool = if input_trees == gang_config::InputTrees::Lazy {
+            Some(vfs_action_pool(&entrypoint).await?)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let memory_pool = None;
         let spec = WorkerSpec {
             actions,
-            memory_pool: None,
+            memory_pool,
             instance,
             properties,
             lifetime: WorkerLifetime::LongLived,
@@ -4330,6 +4338,72 @@ async fn bwrap_new_session_memory_is_enforced_via_report_pid_without_cgroups() -
 }
 
 #[cfg(target_os = "linux")]
+fn vfs_worker_config() -> gang_config::WorkerConfig {
+    let mut worker = gang_config::WorkerConfig::default();
+    worker.runtime.worker_threads =
+        NonZeroUsize::new(tokio::runtime::Handle::current().metrics().num_workers());
+    worker
+}
+
+#[cfg(target_os = "linux")]
+fn assert_vfs_worker_task_ceiling() -> TestResult {
+    let config = vfs_worker_config();
+    let workers = config
+        .runtime
+        .worker_threads
+        .ok_or("missing runtime thread count")?
+        .get();
+    let worker = gang_os::cgroup::of_process(std::process::id())?.ok_or("missing worker cgroup")?;
+    let ceiling: usize = std::fs::read_to_string(worker.join("pids.max"))?
+        .trim()
+        .parse()?;
+    let peak: usize = std::fs::read_to_string(worker.join("pids.peak"))?
+        .trim()
+        .parse()?;
+    let guardian_and_waiter = 3;
+    let helpers_per_attempt = 6 + 2 + 1;
+    assert_eq!(
+        ceiling,
+        1 + workers
+            + config.runtime.max_blocking_threads.get()
+            + config.graveyard_workers.get()
+            + guardian_and_waiter
+            + WORKER_VCPUS as usize * helpers_per_attempt
+    );
+    assert!(
+        peak < ceiling,
+        "probe hit the task ceiling: peak {peak}, ceiling {ceiling}"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn vfs_action_pool(entrypoint: &Path) -> Result<gang_spi::ActionMemoryPool, PortError> {
+    use gang_spi::ActionLimitsPort as _;
+
+    type Sandbox = gang_config::SandboxFile<gang_main::plugins::Plugins>;
+    let config_path = Sandbox::beside(entrypoint);
+    let config: Sandbox = std::fs::read_to_string(&config_path)
+        .map_err(PortError::backend)?
+        .parse()
+        .map_err(PortError::backend)?;
+    let limits = config
+        .limits
+        .ok_or_else(|| PortError::backend("missing VFS fixture cgroup limits"))?;
+    let plugin = gang_main::plugins::Limits::build(
+        limits,
+        &gang_spi::PluginContext {
+            config_path: &config_path,
+        },
+    )
+    .map_err(|error| error.source)?;
+    plugin
+        .prepare(Bytes::new(0))
+        .await?
+        .ok_or_else(|| PortError::backend("missing VFS fixture action pool"))
+}
+
+#[cfg(target_os = "linux")]
 struct VfsFixture {
     scratch: tempfile::TempDir,
     probe: Vec<u8>,
@@ -4380,7 +4454,10 @@ impl VfsFixture {
         let bin = scratch.path().join("bin");
         std::fs::create_dir(&bin)?;
         let entrypoint = bin.join("gang-exec");
-        std::os::unix::fs::symlink(gang, &entrypoint)?;
+        std::os::unix::fs::symlink(&gang, &entrypoint)?;
+        for helper in [gang_spi::JOIN_LINK_NAME, gang_spi::GUARD_LINK_NAME] {
+            std::os::unix::fs::symlink(&gang, bin.join(helper))?;
+        }
         let mut bwrap_config = toml::Table::new();
         bwrap_config.insert(
             "root".into(),
@@ -4399,7 +4476,8 @@ impl VfsFixture {
         );
         config.insert("selected".into(), toml::Value::String("bwrap".into()));
         config.insert("sandbox".into(), toml::Value::Table(sandboxes));
-        let sandbox = toml::to_string(&config)?;
+        let mut sandbox = toml::to_string(&config)?;
+        sandbox.push_str("\n[limits.cgroup]\ndelegation = 'trusted'\n");
         let _: gang_config::SandboxFile<gang_main::plugins::Plugins> = sandbox.parse()?;
         std::fs::write(
             gang_config::SandboxFile::<gang_main::plugins::Plugins>::beside(&entrypoint),
@@ -4461,7 +4539,7 @@ async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
         });
         let mut harness = Harness::start_with_content(
             vec![fleet.clone()], TestGate::allow(), Vec::new(),
-            gang_config::ActionsConfig::default(), gang_config::WorkerConfig::default(), store,
+            gang_config::ActionsConfig::default(), vfs_worker_config(), store,
         ).await?;
         let (stop, receiver) = oneshot::channel();
         let task = spawn_worker_with_input(
@@ -4471,6 +4549,7 @@ async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
         harness.workers.push(RunningWorker { stop, task });
         let startup = vfs_resources::next(&mut resource_events, Phase::Start).await?;
         assert_eq!(startup, Resources::default(), "fresh worker already owns resources");
+        assert_vfs_worker_task_ceiling()?;
         let channel = public_channel(harness.public_port).await?;
         let mountinfo = std::fs::read("/proc/self/mountinfo")?;
         let first = build_vfs_vm_action(&probe, rootfs_id, "first-marker", &work, &fast, false)?;

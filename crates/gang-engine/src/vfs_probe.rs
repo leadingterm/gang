@@ -12,18 +12,21 @@ use futures::stream::{FuturesUnordered, StreamExt as _};
 use gang_clock::{Clock, Tick};
 use gang_reapi::build::bazel::remote::execution::v2 as reapi;
 use gang_reapi::leadingterm::gang::worker::v1::KillReason;
+use gang_spi::ActionMemoryPool;
 use gang_types::{AttemptId, Digest, property};
 use prost::Message as _;
 use rustix::fs::{self as fd_fs, MemfdFlags, Mode, OFlags, SealFlags};
 use tokio_util::sync::CancellationToken;
 
 use crate::vfs_attempt::{StartedMount, spawn_supervisor};
+use crate::vfs_broker::AttemptLeases;
 use crate::vfs_manifest;
 use crate::vfs_message::{Message, MountSettings, Phase};
 use crate::vfs_socket::PacketSocket;
 use crate::worker::WorkerRuntimeSpec;
+use crate::worker_graveyard::Graveyard;
 use crate::worker_runner::{
-    DEFAULT_MAX_OUTPUT_BYTES, RunSpec, SideChannelInputs, run_attempt_in_mount,
+    DEFAULT_MAX_OUTPUT_BYTES, MountedLaunch, RunSpec, SideChannelInputs, run_attempt_in_mount,
 };
 use crate::worker_sampling::kill_channel;
 
@@ -191,7 +194,10 @@ async fn respond(
                         }
                         leases.push(lease(reply, script));
                     }
-                    (Message::Finished { .. }, None) if finishing => finished = true,
+                    (Message::Finished { shed_requests: 0, .. }, None) if finishing => finished = true,
+                    (Message::Finished { shed_requests, .. }, None) if finishing => {
+                        return Err(io::Error::other(format!("VFS startup probe shed {shed_requests} requests")));
+                    }
                     (Message::Fault { phase: fault, errno }, None) => {
                         let cause = if errno == 0 { io::Error::other("unspecified supervisor error") } else { io::Error::from_raw_os_error(errno) };
                         return Err(io::Error::new(cause.kind(), RemoteFault { phase: fault, source: cause }));
@@ -225,10 +231,12 @@ fn check_output(root: &OwnedFd) -> io::Result<()> {
 
 async fn execute<K: Clock>(
     started: StartedMount,
+    admission: AttemptLeases,
     spec: &RunSpec,
     script: &OwnedFd,
     clock: &K,
     deadline: Tick,
+    cleanup: (&Graveyard, &ActionMemoryPool),
 ) -> io::Result<()> {
     let StartedMount {
         mut child,
@@ -242,8 +250,18 @@ async fn execute<K: Clock>(
         let responder = respond(&port, script, Digest::from_bytes(SCRIPT), &finish);
         tokio::pin!(responder);
         let execution = {
-            let runner =
-                run_attempt_in_mount(spec, clock, None, waiter, kill.clone(), pidfd.as_fd(), None);
+            let runner = run_attempt_in_mount(
+                spec,
+                clock,
+                None,
+                waiter,
+                kill.clone(),
+                MountedLaunch {
+                    supervisor: pidfd.as_fd(),
+                    admission,
+                },
+                Some(cleanup),
+            );
             tokio::pin!(runner);
             tokio::select! {
                 result = &mut runner => result.map_err(|error| phase("bwrap/execute", io::Error::other(error))),
@@ -316,7 +334,12 @@ async fn execute<K: Clock>(
     Ok(())
 }
 
-pub(crate) async fn probe_worker<K: Clock>(spec: &WorkerRuntimeSpec, clock: &K) -> io::Result<()> {
+pub(crate) async fn probe_worker<K: Clock>(
+    spec: &WorkerRuntimeSpec,
+    clock: &K,
+    cleanup: (&Graveyard, &ActionMemoryPool),
+    admission: AttemptLeases,
+) -> io::Result<()> {
     if rustix::process::geteuid().is_root() || rustix::process::getuid().is_root() {
         return Err(phase(
             "isolation",
@@ -333,11 +356,11 @@ pub(crate) async fn probe_worker<K: Clock>(spec: &WorkerRuntimeSpec, clock: &K) 
         .parent()
         .ok_or_else(|| io::Error::other("missing scratch root"))?
         .to_path_buf();
-    let settings = MountSettings::new(&spec.worker.vfs, PROBE_TREE_NODES);
+    let settings = MountSettings::new(&spec.worker.vfs, PROBE_TREE_NODES, admission.caller_tasks());
     let manifest = manifest(Digest::from_bytes(SCRIPT), settings.manifest_entries())
         .map_err(|error| phase("manifest", error))?;
     let script = script_fd().map_err(|error| phase("sealed executable", error))?;
-    let starting = spawn_supervisor(&spec.entrypoint, &attempt_dir.0)
+    let starting = spawn_supervisor(&spec.entrypoint, &attempt_dir.0, admission.clone())
         .map_err(|error| phase("mount namespace supervisor", error))?;
     let startup = clock
         .timeout_at(deadline, starting.ready(manifest, settings))
@@ -378,7 +401,7 @@ pub(crate) async fn probe_worker<K: Clock>(spec: &WorkerRuntimeSpec, clock: &K) 
         kill_grace: spec.actions.kill_grace,
         max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
     };
-    let result = execute(started, &run, &script, clock, deadline).await;
+    let result = execute(started, admission, &run, &script, clock, deadline, cleanup).await;
     let cleanup = gang_os::fs::remove_dir_optional(&attempt_dir.0)
         .map_err(|error| phase("attempt cleanup", io::Error::other(error)));
     match (result, cleanup) {

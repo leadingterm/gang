@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use gang_config::SandboxFile;
-use gang_spi::{GUARD_READY, PluginContext};
+use gang_spi::{GUARD_READY, GUARD_RUNTIME_TASKS, PluginContext};
 
 use crate::errors::Result;
 use crate::plugins::{Limits, Plugins};
@@ -31,7 +31,12 @@ pub(crate) fn run(entrypoint: &Path, worker: u32, pool: &Path) -> Result<ExitCod
                 .write_all(&[GUARD_READY])
                 .and_then(|()| stdout.flush());
         }
-        crate::runtime::block_on(gang_exec::guard(&limits, worker, pool, exited.exited()))?;
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(GUARD_RUNTIME_TASKS - 1)
+            .enable_all()
+            .build()
+            .map_err(crate::errors::MainError::Runtime)?
+            .block_on(gang_exec::guard(&limits, worker, pool, exited.exited()))?;
     }
     Ok(ExitCode::SUCCESS)
 }

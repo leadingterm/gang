@@ -4,7 +4,7 @@ use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -36,6 +36,7 @@ pub(crate) struct DemandStats {
     pub(crate) read_bytes: u64,
     pub(crate) demand_nodes: u64,
     pub(crate) executable_acquisitions: u64,
+    pub(crate) shed_requests: u64,
 }
 
 pub(crate) struct TransferControls<K> {
@@ -48,16 +49,23 @@ pub(crate) struct TransferControls<K> {
 pub(crate) struct LeaseTransfers {
     downloads: Semaphore,
     slots: LeaseSlots,
+    caller_tasks: NonZeroUsize,
     outstanding: AtomicU64,
     lease_attempts: NonZeroU32,
     lease_retry_base: NonZeroDuration,
 }
 
 impl LeaseTransfers {
-    pub(crate) fn new(concurrency: usize, slots: LeaseSlots, config: &WorkerVfsConfig) -> Self {
+    pub(crate) fn new(
+        concurrency: usize,
+        slots: LeaseSlots,
+        config: &WorkerVfsConfig,
+        caller_tasks: NonZeroUsize,
+    ) -> Self {
         Self {
             downloads: Semaphore::const_new(concurrency),
             slots,
+            caller_tasks,
             outstanding: AtomicU64::new(0),
             lease_attempts: config.lease_attempts,
             lease_retry_base: config.lease_retry_base,
@@ -70,7 +78,7 @@ impl LeaseTransfers {
 
     pub(crate) fn admit(self: &Arc<Self>) -> Option<AttemptLeases> {
         Some(AttemptLeases {
-            slice: self.slots.admit()?,
+            slice: Arc::new(self.slots.admit()?),
             transfers: Arc::clone(self),
         })
     }
@@ -88,9 +96,20 @@ impl LeaseTransfers {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct AttemptLeases {
     transfers: Arc<LeaseTransfers>,
-    slice: LeaseSlice,
+    slice: Arc<LeaseSlice>,
+}
+
+impl AttemptLeases {
+    pub(crate) fn caller_tasks(&self) -> NonZeroUsize {
+        self.transfers.caller_tasks
+    }
+
+    pub(crate) fn stop_admitting(&self) {
+        self.transfers.slots.stop_admitting();
+    }
 }
 
 struct TrackedLease<'a> {
@@ -156,8 +175,8 @@ where
                                 job.await
                             });
                         }
-                        (Message::Finished { read_bytes, demand_nodes, executable_acquisitions }, None) if finishing => {
-                            stats = Some(DemandStats { read_bytes, demand_nodes, executable_acquisitions });
+                        (Message::Finished { read_bytes, demand_nodes, executable_acquisitions, shed_requests }, None) if finishing => {
+                            stats = Some(DemandStats { read_bytes, demand_nodes, executable_acquisitions, shed_requests });
                         }
                         (Message::Fault { phase, errno }, None) => {
                             return Err(io::Error::other(format!("VFS peer fault in {phase:?}: errno {errno}")));
@@ -315,7 +334,7 @@ mod tests {
             ..WorkerVfsConfig::default()
         };
         let slots = LeaseSlots::new(Some(72), &config, 1_000, WorkerLifetime::LongLived)?;
-        Ok(LeaseTransfers::new(1, slots, &config))
+        Ok(LeaseTransfers::new(1, slots, &config, NonZeroUsize::MIN))
     }
 
     #[tokio::test]

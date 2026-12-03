@@ -642,6 +642,21 @@ async fn enter_before_prepare_fails_and_creates_nothing() {
 }
 
 #[tokio::test]
+async fn prepare_restores_unlimited_worker_tasks_after_a_lazy_run() {
+    let controller = controller(delegated());
+    controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    controller.fs.write(&worker(), "pids.max", "700").unwrap();
+    let pool = controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    assert_eq!(
+        trimmed(&controller.fs, &worker(), "pids.max").as_deref(),
+        Some("max")
+    );
+    let scopes = pool.task_scopes.unwrap();
+    assert_eq!(scopes.worker_leaf, controller.fs.absolute(&worker()));
+    assert_eq!(scopes.action_tasks.get(), 4096);
+}
+
+#[tokio::test]
 async fn enter_failing_to_apply_limits_leaves_published_scope_for_reaping() {
     let controller = controller(delegated().reject_writes_of("pids.max"));
     controller

@@ -18,7 +18,7 @@ use std::time::Duration;
 use gang_clock::Clock;
 use gang_spi::{
     ACTION_CGROUP_ROOT, ACTION_POOL_PREFIX, ActionLimits, ActionMemoryPool, ActionScope,
-    ActionUsage,
+    ActionTaskScopes, ActionUsage,
 };
 use gang_types::{Bytes, CpuWeight, NonZeroBytes};
 
@@ -136,6 +136,9 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
         self.create_if_missing(&worker)?;
         self.move_here(&worker)?;
         self.write(subtree, SUBTREE_CONTROL, ENABLE_CONTROLLERS)?;
+        if self.read(&worker, PIDS_MAX)?.trim() != "max" {
+            self.write(&worker, PIDS_MAX, "max")?;
+        }
         self.create_if_missing(&action_root)?;
         self.write(&action_root, SUBTREE_CONTROL, ENABLE_CONTROLLERS)?;
         for stale in self.children(&action_root)? {
@@ -199,6 +202,11 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
                 .get()
                 .min(self.config.removal_timeout),
             removal_poll: self.config.removal_poll_interval,
+            task_scopes: Some(ActionTaskScopes {
+                worker_leaf: self.fs.absolute(&worker),
+                worker_helpers: crate::cgroup::GUARDIAN_TASKS,
+                action_tasks: self.config.max_pids,
+            }),
         })
     }
 

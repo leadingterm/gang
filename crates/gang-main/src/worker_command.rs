@@ -1,11 +1,12 @@
 //! `gang worker`: composes one worker from the configured plugins and runs it until shutdown.
 
+use std::num::NonZeroUsize;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use gang_client::ClientOptions;
 use gang_clock::{Clock, SystemClock};
-use gang_config::{GangConfig, WorkerConfig};
+use gang_config::{GangConfig, InputTrees, WorkerConfig};
 use gang_engine::{Engine, EngineConfig};
 use gang_spi::{ActionIsolationPort, PluginContext, SchedulerPort};
 use gang_types::{AuthenticationSettings, ProviderName, Url};
@@ -37,10 +38,23 @@ impl WorkerDeployment for GangWorker {
 /// Runs `gang worker` with the configuration and endpoint flags in `args` until shutdown.
 pub(crate) fn run(args: WorkerArgs, out: &Output) -> Result<ExitCode> {
     logging::init(out.stderr_ansi())?;
-    let loaded = LoadedConfig::load_for_startup(&args.config)?;
+    let mut loaded = LoadedConfig::load_for_startup(&args.config)?;
+    if loaded.config.execution.input_trees == InputTrees::Lazy {
+        loaded
+            .config
+            .worker
+            .runtime
+            .worker_threads
+            .get_or_insert_with(|| {
+                std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+            });
+    }
     let metrics = loaded.config.metrics.clone();
     logging::with_metrics(logging::MetricsRole::Worker, &metrics, || {
-        runtime::block_on(serve(loaded, args.endpoint, args.worker_endpoint))
+        runtime::block_on_worker(
+            loaded.config.worker.runtime,
+            serve(loaded, args.endpoint, args.worker_endpoint),
+        )
     })
 }
 

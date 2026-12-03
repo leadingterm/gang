@@ -126,6 +126,14 @@ pub enum WorkerError {
     #[error("invalid worker configuration: {0}")]
     #[failure(config)]
     Config(String),
+    /// Lazy execution was requested without prepared kernel task bounds.
+    #[error("lazy input trees require enforced [limits.cgroup] task scopes")]
+    #[failure(config)]
+    MissingMountTaskScopes,
+    /// The prepared worker task scope could not enforce the configured runtime budget.
+    #[error("cannot enforce lazy worker task budget: {0}")]
+    #[failure(config)]
+    MountTaskBudget(#[source] std::io::Error),
     /// Controller session failed fatally (for example certificate or principal revocation).
     #[error(transparent)]
     #[failure(transparent)]
@@ -587,9 +595,6 @@ where
         .map_err(|err| WorkerError::Config(format!("work cleanup task failed: {err}")))??;
 
     verify_input_sandbox(spec)?;
-    #[cfg(target_os = "linux")]
-    let lazy_transfers = prepare_lazy_mode(spec, clock).await?;
-
     let graveyard_pending = Arc::new(GraveyardPending::new());
     let sampling = SamplingRegistry::new(spec.actions.cpu, spec.actions.memory, spec.actions.disk);
     let graveyard = Graveyard::open(
@@ -602,6 +607,9 @@ where
             .map_or_else(Default::default, |pool| pool.cleanup),
     )
     .await?;
+
+    #[cfg(target_os = "linux")]
+    let lazy_transfers = prepare_lazy_mode(spec, clock, &graveyard).await?;
 
     let disk_reservations = ScratchLedger::new(spec.work_directory.clone())
         .with_scratch_wait(clock.clone(), spec.worker.scratch_wait.get());
@@ -703,6 +711,7 @@ fn verify_input_sandbox(spec: &WorkerRuntimeSpec) -> Result<(), WorkerError> {
 async fn prepare_lazy_mode<K: Clock>(
     spec: &WorkerRuntimeSpec,
     clock: &K,
+    graveyard: &Graveyard,
 ) -> Result<Option<Arc<LeaseTransfers>>, WorkerError> {
     if spec.input_trees != gang_config::InputTrees::Lazy {
         return Ok(None);
@@ -711,14 +720,30 @@ async fn prepare_lazy_mode<K: Clock>(
     let soft_limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
     let leases = worker_lease_slots(spec, soft_limit)
         .map_err(|error| WorkerError::Config(format!("lazy input descriptor budget: {error}")))?;
-    crate::vfs_probe::probe_worker(spec, clock)
-        .await
-        .map_err(|error| WorkerError::Config(format!("lazy input probe failed: {error}")))?;
-    Ok(Some(Arc::new(LeaseTransfers::new(
+    let pool = spec
+        .memory_pool
+        .as_ref()
+        .ok_or(WorkerError::MissingMountTaskScopes)?;
+    let scopes = pool
+        .task_scopes
+        .as_ref()
+        .ok_or(WorkerError::MissingMountTaskScopes)?;
+    let caller_tasks =
+        crate::vfs_capacity::enforce_tasks(&spec.worker, scopes, leases.max_inflight())
+            .map_err(|error| WorkerError::MountTaskBudget(std::io::Error::other(error)))?;
+    let transfers = Arc::new(LeaseTransfers::new(
         spec.worker.download_concurrency.get(),
         leases,
         vfs,
-    ))))
+        caller_tasks,
+    ));
+    let probe = transfers
+        .admit()
+        .ok_or_else(|| WorkerError::Config("no lazy input slot for startup probe".into()))?;
+    crate::vfs_probe::probe_worker(spec, clock, (graveyard, pool), probe)
+        .await
+        .map_err(|error| WorkerError::Config(format!("lazy input probe failed: {error}")))?;
+    Ok(Some(transfers))
 }
 
 #[cfg(target_os = "linux")]
@@ -1215,13 +1240,22 @@ where
             .mount
             .pidfd()
             .ok_or_else(|| rpc_status(rpc_proto::Code::Unavailable, "input mount unavailable"))?;
+        let admission = lazy.mount.admission().ok_or_else(|| {
+            rpc_status(
+                rpc_proto::Code::Unavailable,
+                "input mount admission unavailable",
+            )
+        })?;
         let runner = crate::worker_runner::run_attempt_in_mount(
             spec,
             &runtime.clock,
             Some(&runtime.sampling),
             kill.clone(),
             trigger.clone(),
-            supervisor,
+            crate::worker_runner::MountedLaunch {
+                supervisor,
+                admission,
+            },
             cgroup_cleanup,
         );
         tokio::pin!(runner);
@@ -1752,6 +1786,7 @@ where
         .saturating_duration_since(drain_start);
     tracing::info!(%attempt, read_bytes = stats.read_bytes, demand_nodes = stats.demand_nodes,
         executable_acquisitions = stats.executable_acquisitions,
+        shed_requests = stats.shed_requests,
         drain_millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         "lazy input demand");
     if let Some(reason) = kill.reason() {
@@ -3005,6 +3040,7 @@ pub(crate) mod tests {
             },
             completion_drain: Duration::ZERO,
             removal_poll: gang_types::NonZeroDuration::from_millis(1),
+            task_scopes: None,
         })
     }
 

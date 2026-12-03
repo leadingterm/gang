@@ -362,7 +362,16 @@ impl Cgroupfs for TestTree {
         if file == EVENTS {
             return self.events(cgroup);
         }
-        fs::read_to_string(self.absolute(cgroup).join(file))
+        match fs::read_to_string(self.absolute(cgroup).join(file)) {
+            Err(error)
+                if file == PIDS_MAX
+                    && error.kind() == io::ErrorKind::NotFound
+                    && self.has_file(cgroup, file) =>
+            {
+                Ok("max\n".to_owned())
+            }
+            result => result,
+        }
     }
 
     fn write(&self, cgroup: &Path, file: &str, value: &str) -> io::Result<()> {

@@ -37,6 +37,15 @@ pub const GUARD_LINK_NAME: &str = "gang-guard";
 /// The guardian writes this byte after it can observe worker death.
 pub const GUARD_READY: u8 = 1;
 
+/// Maximum tasks in one worker guardian, including the blocking pidfd wait.
+pub const GUARD_RUNTIME_TASKS: usize = 2;
+
+/// Maximum tasks in one action wrapper, including its blocking resolver.
+pub const EXEC_RUNTIME_TASKS: usize = 2;
+
+/// Tasks created by the launcher before it joins the action cgroup.
+pub const JOIN_RUNTIME_TASKS: usize = 1;
+
 /// The name of the link to the `gang` binary, beside `gang exec`'s entrypoint and sandbox file,
 /// through which a command starts inside an action's limits scope:
 /// `gang-join <scope> <program> [<argument>...]` joins the scope, then executes the program in
@@ -117,6 +126,19 @@ pub struct ActionMemoryPool {
     pub completion_drain: Duration,
     /// Delay between synchronous removal probes.
     pub removal_poll: NonZeroDuration,
+    /// Process scopes, when the limits adapter actually installs `pids.max` on action scopes.
+    pub task_scopes: Option<ActionTaskScopes>,
+}
+
+/// The two cgroup scopes whose tasks can access one action mount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionTaskScopes {
+    /// The worker leaf, including trusted launcher, supervisor and guardian processes.
+    pub worker_leaf: PathBuf,
+    /// Its fixed task allowance for helpers owned by the limits adapter.
+    pub worker_helpers: usize,
+    /// The enforced task ceiling on each action cgroup.
+    pub action_tasks: NonZeroU32,
 }
 
 /// Delay between cgroup reclaim attempts, in whole milliseconds from 1 ms to 60 s.

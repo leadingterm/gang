@@ -7,7 +7,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use gang_cas::{DiskCas, Tiered};
@@ -25,15 +25,104 @@ use crate::vfs_message::{Message, MountSettings, Phase};
 use crate::vfs_socket::PacketSocket;
 
 pub(crate) struct StartedMount {
-    pub(crate) child: Child,
+    pub(crate) child: SupervisorChild,
     pub(crate) pidfd: OwnedFd,
     pub(crate) root: OwnedFd,
     pub(crate) port: PacketSocket,
 }
 
 pub(crate) struct StartingMount {
-    child: Child,
+    child: SupervisorChild,
     port: PacketSocket,
+}
+
+pub(crate) struct SupervisorChild {
+    child: Child,
+    admission: Option<AttemptLeases>,
+}
+
+impl SupervisorChild {
+    pub(crate) fn start_kill(&mut self) -> io::Result<()> {
+        self.child.start_kill()
+    }
+
+    pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait().await?;
+        drop(self.admission.take());
+        Ok(status)
+    }
+}
+
+impl Drop for SupervisorChild {
+    fn drop(&mut self) {
+        if let Some(admission) = &self.admission {
+            tracing::error!("stopping lazy admissions: VFS supervisor was not reaped");
+            admission.stop_admitting();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+
+    use gang_config::WorkerVfsConfig;
+    use gang_types::{WorkerLifetime, property};
+
+    use super::*;
+    use crate::vfs_broker::LeaseTransfers;
+    use crate::vfs_capacity::LeaseSlots;
+
+    #[test]
+    #[ignore = "subprocess for the admission lifetime test"]
+    fn supervised_child() {
+        let mut byte = [0_u8];
+        let _ = io::stdin().read(&mut byte);
+    }
+
+    #[tokio::test]
+    async fn broker_exit_does_not_release_admission_before_supervisor_reap() {
+        let config = WorkerVfsConfig::default();
+        let slots = LeaseSlots::new(
+            None,
+            &config,
+            property::MILLICORES_PER_CORE,
+            WorkerLifetime::SingleUse,
+        )
+        .unwrap();
+        let transfers = Arc::new(LeaseTransfers::new(
+            1,
+            slots,
+            &config,
+            std::num::NonZeroUsize::MIN,
+        ));
+        let broker_admission = transfers.admit().unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "vfs_attempt::tests::supervised_child",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut supervisor = SupervisorChild {
+            child,
+            admission: Some(broker_admission.clone()),
+        };
+        drop(broker_admission);
+        assert!(transfers.admit().is_none());
+        supervisor.start_kill().unwrap();
+        assert!(transfers.admit().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(5), supervisor.wait())
+            .await
+            .expect("supervisor was not reaped")
+            .unwrap();
+        assert!(transfers.admit().is_some());
+    }
 }
 
 pub(crate) struct ReadyMount {
@@ -63,7 +152,11 @@ impl std::error::Error for SupervisorFault {
     }
 }
 
-pub(crate) fn spawn_supervisor(entrypoint: &Path, attempt_dir: &Path) -> io::Result<StartingMount> {
+pub(crate) fn spawn_supervisor(
+    entrypoint: &Path,
+    attempt_dir: &Path,
+    admission: AttemptLeases,
+) -> io::Result<StartingMount> {
     if !entrypoint.is_absolute() || !attempt_dir.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -85,7 +178,13 @@ pub(crate) fn spawn_supervisor(entrypoint: &Path, attempt_dir: &Path) -> io::Res
         .kill_on_drop(true);
     let child = command.spawn()?;
     drop(command);
-    Ok(StartingMount { child, port })
+    Ok(StartingMount {
+        child: SupervisorChild {
+            child,
+            admission: Some(admission),
+        },
+        port,
+    })
 }
 
 impl StartingMount {
@@ -95,6 +194,7 @@ impl StartingMount {
         settings: MountSettings,
     ) -> io::Result<ReadyMount> {
         let pid = self
+            .child
             .child
             .id()
             .and_then(|id| i32::try_from(id).ok())
@@ -154,7 +254,7 @@ impl StartingMount {
 }
 
 struct SupervisorGuard {
-    child: Option<Child>,
+    child: Option<SupervisorChild>,
     broker: Option<JoinHandle<io::Result<DemandStats>>>,
     stop: CancellationToken,
 }
@@ -176,6 +276,10 @@ pub(crate) struct MountAttempt {
 }
 
 impl MountAttempt {
+    pub(crate) fn admission(&self) -> Option<AttemptLeases> {
+        self.guard.child.as_ref()?.admission.clone()
+    }
+
     pub(crate) fn new<F, S, K>(
         started: StartedMount,
         tiered: Tiered<F, S>,

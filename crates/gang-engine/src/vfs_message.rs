@@ -25,14 +25,20 @@ pub(crate) struct MountSettings {
     pub(crate) requests: NonZeroUsize,
     pub(crate) input_tree_nodes: NonZeroUsize,
     pub(crate) handle_memory: NonZeroBytes,
+    pub(crate) caller_tasks: NonZeroUsize,
 }
 
 impl MountSettings {
-    pub(crate) fn new(config: &WorkerVfsConfig, input_tree_nodes: NonZeroUsize) -> Self {
+    pub(crate) fn new(
+        config: &WorkerVfsConfig,
+        input_tree_nodes: NonZeroUsize,
+        caller_tasks: NonZeroUsize,
+    ) -> Self {
         Self {
             requests: config.max_requests,
             input_tree_nodes,
             handle_memory: config.handle_memory,
+            caller_tasks,
         }
     }
 
@@ -58,6 +64,7 @@ pub(crate) enum Message {
         read_bytes: u64,
         demand_nodes: u64,
         executable_acquisitions: u64,
+        shed_requests: u64,
     },
     Fault {
         phase: Phase,
@@ -75,6 +82,7 @@ impl Message {
                 bytes[16..24]
                     .copy_from_slice(&(settings.input_tree_nodes.get() as u64).to_le_bytes());
                 bytes[24..32].copy_from_slice(&settings.handle_memory.as_u64().to_le_bytes());
+                bytes[32..40].copy_from_slice(&(settings.caller_tasks.get() as u64).to_le_bytes());
                 1
             }
             Self::Ready => 2,
@@ -93,10 +101,12 @@ impl Message {
                 read_bytes,
                 demand_nodes,
                 executable_acquisitions,
+                shed_requests,
             } => {
                 bytes[8..16].copy_from_slice(&read_bytes.to_le_bytes());
                 bytes[16..24].copy_from_slice(&demand_nodes.to_le_bytes());
                 bytes[24..32].copy_from_slice(&executable_acquisitions.to_le_bytes());
+                bytes[32..40].copy_from_slice(&shed_requests.to_le_bytes());
                 9
             }
             Self::Fault { phase, errno } => {
@@ -139,6 +149,7 @@ impl Message {
                     input_tree_nodes: read_count(16)?,
                     handle_memory: NonZeroBytes::new(Bytes::new(read_u64(24)))
                         .ok_or_else(invalid)?,
+                    caller_tasks: read_count(32)?,
                 })
             }
             2 => Self::Ready,
@@ -164,6 +175,7 @@ impl Message {
                 read_bytes: read_u64(8),
                 demand_nodes: read_u64(16),
                 executable_acquisitions: read_u64(24),
+                shed_requests: read_u64(32),
             },
             10 => {
                 let phase = match bytes[2] {
@@ -235,6 +247,7 @@ mod tests {
         requests: NonZeroUsize::new(4).unwrap(),
         input_tree_nodes: NonZeroUsize::new(9).unwrap(),
         handle_memory: NonZeroBytes::mib(16),
+        caller_tasks: NonZeroUsize::new(12).unwrap(),
     };
 
     #[test]
@@ -259,6 +272,7 @@ mod tests {
                 read_bytes: 1,
                 demand_nodes: 2,
                 executable_acquisitions: u64::MAX,
+                shed_requests: 0x0123_4567_89ab_cdef,
             },
         ];
         for phase in [
@@ -297,8 +311,9 @@ mod tests {
         mount[8..16].copy_from_slice(&4_u64.to_le_bytes());
         mount[16..24].copy_from_slice(&9_u64.to_le_bytes());
         mount[24..32].copy_from_slice(&MOUNT.handle_memory.as_u64().to_le_bytes());
+        mount[32..40].copy_from_slice(&12_u64.to_le_bytes());
         assert_eq!(Message::Manifest(MOUNT).encode(), mount);
-        for field in [8, 16, 24] {
+        for field in [8, 16, 24, 32] {
             let mut invalid = mount;
             invalid[field..field + 8].fill(0);
             assert!(Message::decode(&invalid).is_err());
@@ -322,11 +337,13 @@ mod tests {
         expected[8..16].copy_from_slice(&1_u64.to_le_bytes());
         expected[16..24].copy_from_slice(&2_u64.to_le_bytes());
         expected[24..32].copy_from_slice(&3_u64.to_le_bytes());
+        expected[32..40].copy_from_slice(&4_u64.to_le_bytes());
         assert_eq!(
             Message::Finished {
                 read_bytes: 1,
                 demand_nodes: 2,
-                executable_acquisitions: 3
+                executable_acquisitions: 3,
+                shed_requests: 4,
             }
             .encode(),
             expected
@@ -371,9 +388,10 @@ mod tests {
                     read_bytes: 1,
                     demand_nodes: 2,
                     executable_acquisitions: 3,
+                    shed_requests: 4,
                 }
                 .encode(),
-                32,
+                40,
                 1,
             ),
         ] {
@@ -403,6 +421,7 @@ mod tests {
                 read_bytes: 0,
                 demand_nodes: 0,
                 executable_acquisitions: 0,
+                shed_requests: 0,
             },
             Message::Fault {
                 phase: Phase::Serve,

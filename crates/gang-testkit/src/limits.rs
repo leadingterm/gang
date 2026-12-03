@@ -261,6 +261,7 @@ mod tests {
             cleanup: gang_spi::CgroupCleanup::default(),
             completion_drain: Duration::from_secs(1),
             removal_poll: gang_types::NonZeroDuration::from_millis(10),
+            task_scopes: None,
         };
         let limits = RecordingLimits::new(&CallLog::default()).with_memory_pool(pool.clone());
         assert_eq!(ready(limits.prepare(Bytes::new(12345)))?, Some(pool));
