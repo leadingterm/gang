@@ -32,6 +32,15 @@ pub enum CgroupError {
         /// The cgroup that was expected to be the worker leaf.
         cgroup: PathBuf,
     },
+    /// The requested pool is not owned by the expected worker incarnation.
+    #[error("cgroup {} is not the expected worker's action pool", pool.display())]
+    ForeignPool {
+        /// The rejected cgroup path.
+        pool: PathBuf,
+    },
+    /// The worker did not provide a pool for the attempt.
+    #[error("action pool is missing from the worker side channel")]
+    MissingPool,
     /// The cgroup does not enable a controller that the limits need.
     #[error("cgroup {} lacks the {controller} controller", cgroup.display())]
     MissingController {

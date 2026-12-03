@@ -14,7 +14,7 @@ use crate::PathIo;
 /// Root of the unified cgroup v2 hierarchy.
 const UNIFIED_ROOT: &str = "/sys/fs/cgroup";
 
-/// The outcome of [`kill_and_remove`].
+/// The outcome of removing a cgroup tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Removal {
@@ -49,8 +49,8 @@ fn unified_path(text: &str) -> Option<&str> {
     text.lines().find_map(|line| line.strip_prefix("0::"))
 }
 
-/// Kills every process of the cgroup tree at `dir`. After a successful kill, gives exit work
-/// gate CPU weight on a best-effort basis.
+/// Kills every process of the cgroup tree at `dir`. After a successful kill, raises its CPU
+/// weight to at least gate weight on a best-effort basis.
 ///
 /// # Errors
 ///
@@ -58,7 +58,23 @@ fn unified_path(text: &str) -> Option<&str> {
 pub fn kill(dir: &Path) -> Result<(), PathIo> {
     let kill_file = dir.join("cgroup.kill");
     write_control(&kill_file, "1").map_err(PathIo::at("kill cgroup", &kill_file))?;
-    let _ = write_control(&dir.join("cpu.weight"), &CpuWeight::GATE.to_string());
+    if let Err(error) = boost(dir) {
+        tracing::warn!(cgroup = %dir.display(), %error, "cannot boost killed scope CPU weight");
+    }
+    Ok(())
+}
+
+fn boost(dir: &Path) -> io::Result<()> {
+    let path = dir.join("cpu.weight");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let weight: CpuWeight = text.trim().parse().map_err(io::Error::other)?;
+    if weight < CpuWeight::GATE {
+        write_control(&path, &CpuWeight::GATE.to_string())?;
+    }
     Ok(())
 }
 
@@ -84,11 +100,17 @@ pub fn kill_and_remove(dir: &Path) -> Result<Removal, PathIo> {
     {
         return Err(error);
     }
-    remove_tree(dir)
+    remove_empty(dir)
 }
 
-/// Removes child directories before their parent, stopping when a directory is busy.
-fn remove_tree(dir: &Path) -> Result<Removal, PathIo> {
+/// Removes child cgroups before their parent without submitting a kill. The kernel rejects
+/// removal of a populated cgroup; this returns [`Removal::Busy`] in that case.
+///
+/// # Errors
+///
+/// Returns an error when enumeration or removal fails for reasons other than absence or a
+/// busy cgroup.
+pub fn remove_empty(dir: &Path) -> Result<Removal, PathIo> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Removal::Absent),
@@ -102,7 +124,7 @@ fn remove_tree(dir: &Path) -> Result<Removal, PathIo> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(PathIo::new("read cgroup", &path, error)),
         };
-        if file_type.is_dir() && remove_tree(&path)? == Removal::Busy {
+        if file_type.is_dir() && remove_empty(&path)? == Removal::Busy {
             return Ok(Removal::Busy);
         }
     }
@@ -128,6 +150,19 @@ mod tests {
         let _ = kill_and_remove(scope.path());
         assert_eq!(std::fs::read_to_string(kill)?, "1");
         assert_eq!(std::fs::read_to_string(weight)?, "1000");
+        Ok(())
+    }
+
+    #[test]
+    fn kill_preserves_weight_above_gate() -> gang_testkit::TestResult {
+        let scope = tempfile::tempdir()?;
+        let kill_file = scope.path().join("cgroup.kill");
+        let weight = scope.path().join("cpu.weight");
+        std::fs::write(&kill_file, "0")?;
+        std::fs::write(&weight, "4000")?;
+        kill(scope.path())?;
+        assert_eq!(std::fs::read_to_string(kill_file)?, "1");
+        assert_eq!(std::fs::read_to_string(weight)?, "4000");
         Ok(())
     }
 

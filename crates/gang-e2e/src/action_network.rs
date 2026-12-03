@@ -13,14 +13,31 @@ mod linux {
     use tokio::process::{Child, Command};
 
     use gang_main::plugins::Plugins;
-    use gang_spi::{ActionLimitsPort, Plugin, PluginContext};
+    use gang_os::fs::{PRIVATE_FILE, ensure_private_dir};
+    use gang_spi::{
+        ActionLimitsPort, CGROUP_POOL_FILE, Plugin, PluginContext, SIDE_CHANNEL_FILE_ENV,
+    };
     use gang_types::Bytes;
 
     type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
-    fn start(root: &Path, name: &str, network: bool, mode: &str, address: &str) -> Result<Child> {
-        let work = root.join("work").join(name).join("work");
+    fn start(
+        root: &Path,
+        pool: &Path,
+        name: &str,
+        network: bool,
+        mode: &str,
+        address: &str,
+    ) -> Result<Child> {
+        let action_root = root.join("work");
+        let work = action_root.join(name).join("work");
         fs::create_dir_all(&work)?;
+        let channel = action_root.join(gang_engine::SIDE_CHANNELS_DIR).join(name);
+        ensure_private_dir(&channel)?.write_atomic(
+            CGROUP_POOL_FILE,
+            pool.as_os_str().as_encoded_bytes(),
+            PRIVATE_FILE,
+        )?;
         let mut command = Command::new(root.join("gang-exec"));
         command
             .current_dir(&work)
@@ -30,6 +47,7 @@ mod linux {
             .arg(address)
             .env_clear()
             .env("GANG_MEMORY_KB", "65536")
+            .env(SIDE_CHANNEL_FILE_ENV, channel.join("report"))
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         if network {
@@ -59,12 +77,13 @@ mod linux {
         Ok(())
     }
 
-    async fn check_granted_termination(root: &Path) -> Result<()> {
+    async fn check_granted_termination(root: &Path, pool: &Path) -> Result<()> {
         let work = root.join("work/granted-termination/work");
         fs::create_dir_all(&work)?;
         let listener = UnixListener::bind(work.join("control.sock"))?;
         let mut child = start(
             root,
+            pool,
             "granted-termination",
             true,
             "termination",
@@ -103,10 +122,6 @@ mod linux {
                 config_path: &config_path,
             },
         )?;
-        cgroup
-            .prepare(Bytes::new(128 * 1024 * 1024))
-            .await?
-            .ok_or("missing action pool")?;
         let text = format!(
             "work_directory = \"{}\"\nselected = \"bwrap\"\ncontroller_endpoints = [\"http://127.0.0.1:50051\", \"grpc://127.0.0.1:9090\"]\n[actions]\ngrants = [\"network\"]\n[sandbox.bwrap]\nroot = \"{}\"\nprogram = \"{}\"\n[sandbox.bwrap.egress]\nprogram = \"{}\"\n[execution.egress]\nprotected_networks = [\"10.0.0.0/8\", \"11.0.0.1/32\", \"169.254.0.0/16\", \"2001:db8::/32\"]\ndns_servers = [\"1.1.1.1\"]\n[limits.cgroup]\n",
             root.join("work").display(),
@@ -116,6 +131,11 @@ mod linux {
         );
         let _: gang_config::SandboxFile<Plugins> = text.parse()?;
         fs::write(&config_path, &text)?;
+        let pool = cgroup
+            .prepare(Bytes::new(128 * 1024 * 1024))
+            .await?
+            .ok_or("missing action pool")?;
+        let pool = pool.cgroup.as_path();
         for pass in 0..2 {
             for (name, network, address, expected) in [
                 ("public-granted", true, "11.0.0.2", true),
@@ -124,7 +144,11 @@ mod linux {
                 ("imds-offline", false, "169.254.169.254", false),
             ] {
                 let name = format!("{name}-{pass}");
-                wait(start(&root, &name, network, "connect", address)?, expected).await?;
+                wait(
+                    start(&root, pool, &name, network, "connect", address)?,
+                    expected,
+                )
+                .await?;
                 if !root.join("work").join(&name).join("work/started").exists() {
                     return Err(format!("{name}: payload did not execute").into());
                 }
@@ -142,8 +166,8 @@ mod linux {
         }
         let first = UnixListener::bind(dirs[0].join("control.sock"))?;
         let second = UnixListener::bind(dirs[1].join("control.sock"))?;
-        let a = start(&root, "parallel-a", true, "barrier", "127.0.0.1")?;
-        let b = start(&root, "parallel-b", true, "barrier", "127.0.0.1")?;
+        let a = start(&root, pool, "parallel-a", true, "barrier", "127.0.0.1")?;
+        let b = start(&root, pool, "parallel-b", true, "barrier", "127.0.0.1")?;
         let ((mut a_control, _), (mut b_control, _)) =
             tokio::time::timeout(Duration::from_secs(30), async {
                 tokio::try_join!(first.accept(), second.accept())
@@ -162,18 +186,23 @@ mod linux {
         .await??;
         wait(a, true).await?;
         wait(b, true).await?;
-        check_granted_termination(&root).await?;
-        check_prerequisites(&root, &config_path, &text).await?;
+        check_granted_termination(&root, pool).await?;
+        check_prerequisites(&root, pool, &config_path, &text).await?;
         fs::write(root.join("all-done"), b"done")?;
         Ok(())
     }
 
-    async fn check_prerequisites(root: &Path, config_path: &Path, text: &str) -> Result<()> {
+    async fn check_prerequisites(
+        root: &Path,
+        pool: &Path,
+        config_path: &Path,
+        text: &str,
+    ) -> Result<()> {
         fs::write(
             config_path,
             text.replace("127.0.0.1:50051", "deadline.invalid:50051"),
         )?;
-        let child = start(root, "stalled-host-dns", true, "connect", "11.0.0.2")?;
+        let child = start(root, pool, "stalled-host-dns", true, "connect", "11.0.0.2")?;
         // Reap gang-exec itself, including runtime shutdown with a blocked DNS lookup.
         tokio::time::timeout(Duration::from_secs(15), wait(child, false)).await??;
         if root.join("work/stalled-host-dns/work/started").exists() {
@@ -185,7 +214,14 @@ mod linux {
             text.replace("127.0.0.1:50051", "localhost:50052"),
         )?;
         wait(
-            start(root, "protected-override", true, "connect", "11.0.0.2")?,
+            start(
+                root,
+                pool,
+                "protected-override",
+                true,
+                "connect",
+                "11.0.0.2",
+            )?,
             true,
         )
         .await?;
@@ -197,7 +233,14 @@ mod linux {
             text.replace("127.0.0.1:50051", "1.1.1.2:50051"),
         )?;
         wait(
-            start(root, "unprotected-override", true, "connect", "11.0.0.2")?,
+            start(
+                root,
+                pool,
+                "unprotected-override",
+                true,
+                "connect",
+                "11.0.0.2",
+            )?,
             false,
         )
         .await?;
@@ -206,12 +249,20 @@ mod linux {
         }
         fs::write(config_path, text)?;
         fs::write(config_path, text.replace("[limits.cgroup]\n", ""))?;
-        wait(start(root, "no-scope", true, "connect", "11.0.0.2")?, false).await?;
+        wait(
+            start(root, pool, "no-scope", true, "connect", "11.0.0.2")?,
+            false,
+        )
+        .await?;
         if root.join("work/no-scope/work/started").exists() {
             return Err("no-scope payload executed".into());
         }
         fs::write(config_path, text.replace("1.1.1.1", "8.8.8.8"))?;
-        wait(start(root, "mismatch", true, "connect", "11.0.0.2")?, false).await?;
+        wait(
+            start(root, pool, "mismatch", true, "connect", "11.0.0.2")?,
+            false,
+        )
+        .await?;
         if root.join("work/mismatch/work/started").exists() {
             return Err("mismatched-policy payload executed".into());
         }
@@ -220,7 +271,7 @@ mod linux {
         fs::write(root.join("remove-stamp"), b"ready")?;
         signal(&listener).await?;
         wait(
-            start(root, "missing-stamp", true, "connect", "11.0.0.2")?,
+            start(root, pool, "missing-stamp", true, "connect", "11.0.0.2")?,
             false,
         )
         .await?;
@@ -228,7 +279,7 @@ mod linux {
             return Err("missing-stamp payload executed".into());
         }
         wait(
-            start(root, "offline-no-stamp", false, "connect", "11.0.0.2")?,
+            start(root, pool, "offline-no-stamp", false, "connect", "11.0.0.2")?,
             false,
         )
         .await?;

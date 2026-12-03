@@ -4,7 +4,9 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gang_types::{BoundedDuration, Bytes, CpuWeight, NANOS_PER_MILLI, NonZeroBytes};
+use gang_types::{
+    BoundedDuration, Bytes, CpuWeight, NANOS_PER_MILLI, NonZeroBytes, NonZeroDuration,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{PortError, port};
@@ -20,8 +22,20 @@ pub const MEMORY_KB_ENV: &str = "GANG_MEMORY_KB";
 /// Worker-provided side-channel path, withheld from the action.
 pub const SIDE_CHANNEL_FILE_ENV: &str = "GANG_SIDE_CHANNEL_FILE";
 
-/// The name of the link to the `gang` binary that guards abandoned action scopes.
+/// The worker's action pool path, in the protected attempt side channel.
+pub const CGROUP_POOL_FILE: &str = "cgroup_pool";
+
+/// Stable delegated cgroup root under which action pools live, including for host egress policy.
+pub const ACTION_CGROUP_ROOT: &str = "actions";
+
+/// Prefix of a pool owned by one worker incarnation under the action root.
+pub const ACTION_POOL_PREFIX: &str = "actions-";
+
+/// The argv0 basename for the worker's cgroup guardian.
 pub const GUARD_LINK_NAME: &str = "gang-guard";
+
+/// The guardian writes this byte after it can observe worker death.
+pub const GUARD_READY: u8 = 1;
 
 /// The name of the link to the `gang` binary, beside `gang exec`'s entrypoint and sandbox file,
 /// through which a command starts inside an action's limits scope:
@@ -60,33 +74,34 @@ pub trait ActionLimitsPort: Send + Sync {
     /// Creates a scope for one action and applies `limits` to it. The caller never enters the
     /// scope: the sandbox starts its first process through the scope's
     /// [`ActionScope::launcher`], so the kernel killing the scope (for example on an
-    /// out-of-memory event) can never end the caller. The returned `Scope` is the only handle to
-    /// the scope: `leave` consumes it.
+    /// out-of-memory event) can never end the caller. When using `pool`, `publish` must succeed
+    /// before the scope is made: after publication the worker owns teardown, even if `enter`
+    /// fails or the wrapper dies.
     ///
     /// # Errors
     ///
-    /// [`PortError`] when the scope cannot be created or limited.
-    async fn enter(&self, limits: &ActionLimits) -> Result<Self::Scope, PortError>;
+    /// [`PortError`] when the scope cannot be published, created or limited.
+    async fn enter(
+        &self,
+        limits: &ActionLimits,
+        pool: Option<&std::path::Path>,
+        publish: impl FnOnce(&std::path::Path) -> std::io::Result<()> + Send,
+    ) -> Result<Self::Scope, PortError>;
 
-    /// Reads what the action used, terminates remaining processes, and begins reclaiming its
-    /// scope. Once termination is submitted, final reclamation may be deferred to the reaper.
-    /// Consumes the scope returned by [`ActionLimitsPort::enter`].
+    /// Reads what the action used. The worker reaps the scope after the wrapper exits.
     ///
     /// # Errors
     ///
-    /// [`PortError`] when usage cannot be read, termination cannot be submitted, or the scope
-    /// cannot be reclaimed for a reason other than pending kernel teardown.
+    /// [`PortError`] when usage cannot be read.
     async fn leave(&self, scope: Self::Scope) -> Result<ActionUsage, PortError>;
 
-    /// Ends processes in scopes created by `creator` whose recorded creator has gone, waits until
-    /// each scope is empty, and removes it. A zombie or a process with a different start time
-    /// counts as gone. `gang-guard` calls this after the `gang exec` it watches exits, including
-    /// when it was killed with `SIGKILL`. Each wait is bounded by the configured removal timeout.
+    /// Kills and removes `pool` after the guardian has observed its owner `worker` exit.
+    /// A missing pool is already reclaimed. The wait is bounded by the removal timeout.
     ///
     /// # Errors
     ///
     /// [`PortError`] when a scope cannot be read, killed, or removed, or processes remain after the wait.
-    async fn reap_abandoned(&self, creator: u32) -> Result<(), PortError>;
+    async fn reap_worker(&self, worker: u32, pool: &std::path::Path) -> Result<(), PortError>;
 }
 
 /// The worker-wide kernel memory backstop for action scopes.
@@ -98,6 +113,10 @@ pub struct ActionMemoryPool {
     pub capacity: NonZeroBytes,
     /// Policy for reclaiming action scopes that did not drain before completion.
     pub cleanup: CgroupCleanup,
+    /// Maximum time to wait before deferring regular attempt cleanup.
+    pub completion_drain: Duration,
+    /// Delay between synchronous removal probes.
+    pub removal_poll: NonZeroDuration,
 }
 
 /// Delay between cgroup reclaim attempts, in whole milliseconds from 1 ms to 60 s.
@@ -115,12 +134,14 @@ pub struct CgroupCleanup {
     pub cordon_limit: NonZeroU16,
 }
 
+const DEFAULT_CGROUP_CORDON_LIMIT: NonZeroU16 = NonZeroU16::MIN.saturating_add(3);
+
 impl Default for CgroupCleanup {
     fn default() -> Self {
         Self {
             retry_interval: CgroupRetryInterval::from_units(250),
             max_retries: 40,
-            cordon_limit: NonZeroU16::new(4).unwrap_or(NonZeroU16::MIN),
+            cordon_limit: DEFAULT_CGROUP_CORDON_LIMIT,
         }
     }
 }

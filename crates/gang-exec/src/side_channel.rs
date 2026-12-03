@@ -8,7 +8,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use gang_spi::{
-    ActionUsage, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS, OVERLAY_WORK_DIR, SIDE_CHANNEL_FILE_ENV,
+    ActionUsage, CGROUP_POOL_FILE, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS, OVERLAY_WORK_DIR,
+    SIDE_CHANNEL_FILE_ENV,
 };
 use gang_types::CpuWeight;
 use rustix::fs;
@@ -50,6 +51,8 @@ pub(crate) struct SideChannelInputs {
     pub ephemeral_dirs: Vec<PathBuf>,
     /// Optional `cgroup` v2 `cpu.weight` for the action's scope.
     pub cpu_weight: Option<CpuWeight>,
+    /// Worker-owned cgroup pool.
+    pub cgroup_pool: Option<PathBuf>,
 }
 
 /// Reads optional worker inputs from the protected directory when `GANG_SIDE_CHANNEL_FILE`
@@ -70,7 +73,28 @@ pub(crate) fn read_inputs(
         read_only_trees,
         ephemeral_dirs,
         cpu_weight,
+        cgroup_pool: read_cgroup_pool(&dir)?,
     })
+}
+
+fn read_cgroup_pool(dir: &OwnedFd) -> Result<Option<PathBuf>, SideChannelError> {
+    let Some(bytes) = read_optional_file(dir, CGROUP_POOL_FILE, 4096)? else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(OsStr::from_bytes(&bytes));
+    if !valid_absolute_path(&path) {
+        return Err(SideChannelError::InvalidCgroupPool { path });
+    }
+    Ok(Some(path))
+}
+
+fn valid_absolute_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    bytes.first() == Some(&b'/')
+        && bytes.len() > 1
+        && bytes[1..]
+            .split(|byte| *byte == b'/')
+            .all(|part| !part.is_empty() && part != b"." && part != b".." && !part.contains(&0))
 }
 
 fn read_ephemeral_dirs(dir: &OwnedFd, action: &Path) -> Result<Vec<PathBuf>, SideChannelError> {
@@ -311,32 +335,37 @@ pub(crate) fn publish_pid(environment: &[(OsString, OsString)], action: &Path, p
     }
 }
 
-/// Publishes the scope before the sandbox starts, when a side channel is available.
+/// Publishes the scope before the sandbox starts.
 pub(crate) fn publish_cgroup(
     environment: &[(OsString, OsString)],
     action: &Path,
-    cgroup: Option<PathBuf>,
-) {
-    let Some(cgroup) = cgroup else { return };
-    let Some(path) = channel_path(environment) else {
-        return;
-    };
-    let result = if cgroup.is_absolute() {
-        write_file(
-            action,
-            path,
-            "report.cgroup",
-            cgroup.as_os_str().as_encoded_bytes(),
-        )
-    } else {
-        Err(io::Error::new(
+    cgroup: &Path,
+) -> io::Result<()> {
+    if !valid_absolute_path(cgroup) {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cgroup path is not absolute",
-        ))
-    };
-    if let Err(error) = result {
-        tracing::warn!(%error, "cannot write action cgroup side channel");
+            "invalid cgroup path",
+        ));
     }
+    let path = channel_path(environment).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "missing action side channel")
+    })?;
+    write_file(
+        action,
+        path,
+        "report.cgroup.tmp",
+        cgroup.as_os_str().as_bytes(),
+    )?;
+    let dir = open_channel_dir(action, path)?;
+    let result = fs::linkat(
+        &dir,
+        "report.cgroup.tmp",
+        &dir,
+        "report.cgroup",
+        fs::AtFlags::empty(),
+    );
+    let _ = fs::unlinkat(&dir, "report.cgroup.tmp", fs::AtFlags::empty());
+    result.map_err(Into::into)
 }
 
 /// Reports measured kernel usage without changing the action's exit status.
@@ -406,7 +435,11 @@ fn write_file(action: &Path, path: &Path, name: &str, contents: &[u8]) -> io::Re
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )?;
-    File::from(file).write_all(contents)
+    if let Err(error) = File::from(file).write_all(contents) {
+        let _ = fs::unlinkat(&dir, name, fs::AtFlags::empty());
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -492,11 +525,46 @@ mod tests {
         let path = dir.join("report");
         let env = [(SIDE_CHANNEL_FILE_ENV.into(), path.into_os_string())];
         let metadata = dir.join("report.cgroup");
-        publish_cgroup(&env, &action, Some("relative".into()));
+        assert!(publish_cgroup(&env, &action, Path::new("relative")).is_err());
         assert!(!metadata.exists());
-        publish_cgroup(&env, &action, Some("/sys/fs/cgroup/actions/9-37-5".into()));
-        publish_cgroup(&env, &action, Some("/sys/fs/cgroup/actions/9-37-6".into()));
+        publish_cgroup(&env, &action, Path::new("/sys/fs/cgroup/actions/9-37-5"))?;
+        assert!(publish_cgroup(&env, &action, Path::new("/sys/fs/cgroup/actions/9-37-6")).is_err());
         assert_eq!(std::fs::read(metadata)?, b"/sys/fs/cgroup/actions/9-37-5");
+        Ok(())
+    }
+
+    #[test]
+    fn reads_and_validates_worker_pool() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let canonical = root.path().canonicalize()?;
+        let action = canonical.join("a17");
+        let dir = canonical.join(".side_channels/a17");
+        std::fs::create_dir_all(&dir)?;
+        let env = [(
+            SIDE_CHANNEL_FILE_ENV.into(),
+            dir.join("report").into_os_string(),
+        )];
+        assert_eq!(read_inputs(&env, &action)?.cgroup_pool, None);
+        std::fs::write(dir.join(CGROUP_POOL_FILE), b"/sys/fs/cgroup/actions-1")?;
+        assert_eq!(
+            read_inputs(&env, &action)?.cgroup_pool.as_deref(),
+            Some(Path::new("/sys/fs/cgroup/actions-1"))
+        );
+        for bad in [
+            b"relative".as_slice(),
+            b"/a/../b",
+            b"/a/./b",
+            b"/a//b",
+            b"/a\0b",
+            b"/",
+        ] {
+            std::fs::write(dir.join(CGROUP_POOL_FILE), bad)?;
+            assert!(matches!(
+                read_inputs(&env, &action),
+                Err(SideChannelError::InvalidCgroupPool { .. })
+            ));
+        }
+        assert!(publish_cgroup(&[], &action, Path::new("/valid")).is_err());
         Ok(())
     }
 

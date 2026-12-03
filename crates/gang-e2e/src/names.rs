@@ -746,7 +746,7 @@ pub mod oom {
     /// The held memory action completes.
     pub const KILLED: &str = "the held memory action completes";
     /// Gang exec removes the action scope.
-    pub const SCOPE_REMOVED: &str = "gang exec removes the held memory action's scope";
+    pub const SCOPE_REMOVED: &str = "the worker removes the held memory action's scope";
     /// The next action succeeds.
     pub const SERVING: &str = "the next action succeeds after the held memory action";
 }
@@ -755,12 +755,11 @@ pub mod oom {
 pub mod stale_scope {
     /// The held action's stray process starts in the action's scope.
     pub const STRAY_STARTED: &str = "the held action's stray process starts in the action's scope";
-    /// The guard, scope and stray are gone after killing `gang exec` with the guard alive.
-    pub const GONE_WITH_LIVE_GUARD: &str =
-        "the guard, scope and stray are gone after killing gang exec with its guard alive";
-    /// The live worker reaps the scope and stray after both `gang exec` and its guard are killed.
+    /// The worker reaps the scope and stray while its guardian remains alive.
     pub const WORKER_REAPS_SCOPE: &str =
-        "the live worker reaps the scope and stray after its gang exec and guard are killed";
+        "the worker reaps the scope and stray while its guardian remains alive";
+    /// The guardian exits after its dead worker's pool is cleaned.
+    pub const GUARD_REAPS_POOL: &str = "the dead worker's guardian exits after its pool is cleaned";
     /// A dead worker's stale scope and stray are gone before its replacement serves; which
     /// component removes them is not part of the promise.
     pub const GONE_BEFORE_REPLACEMENT_SERVES: &str =

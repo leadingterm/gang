@@ -202,14 +202,16 @@ behaviour! {
             /// `NeverStarts`.
             NeverStarts,
         },
-        /// See [`Guard`]. Whether a live guard reaps its killed creator's scope.
+        /// See [`Guard`]. Whether a guardian reaps its dead worker's pool.
         guard: Guard {
             /// `Reaps`.
             Reaps,
             /// `Disabled`.
             Disabled,
+            /// The guardian exits when the wrapper dies.
+            WrapperExit,
         },
-        /// Whether the live worker reaps a guardless scope when `gang exec` dies.
+        /// Whether the live worker reaps a scope when `gang exec` dies.
         worker_reap: Reap {
             /// Reaps at attempt completion.
             Reaps,
@@ -401,12 +403,18 @@ const STRAY_PID: u32 = 500;
 const LATE_STRAY_PID: u32 = 600;
 /// The worker's leaf cgroup.
 const WORKER_LEAF_DIR: &str = "/sim/worker";
-/// The directory of the action scopes beside it.
-const ACTIONS: &str = "/sim/actions";
-/// The worker's delegated subtree, parent of [`WORKER_LEAF_DIR`] and [`ACTIONS`].
+/// The worker's delegated subtree, parent of its leaf and action pool.
 const SUBTREE: &str = "/sim";
+const ACTION_ROOT: &str = "/sim/actions";
+/// The worker incarnation's action pool.
+fn pool(worker: u32) -> PathBuf {
+    PathBuf::from(ACTION_ROOT).join(format!("{}{}-1-0", gang_spi::ACTION_POOL_PREFIX, worker))
+}
+
 /// The scope of `gang exec` [`EXEC`].
-const EXEC_SCOPE: &str = "/sim/actions/200-1-1";
+fn scope(worker: u32) -> PathBuf {
+    pool(worker).join("200-1-1")
+}
 /// The per-action temporary directory of the noop sandbox.
 const TMPDIR: &str = "/sim/scratch/gang-action-1";
 /// The Local Mode instance of the worker.
@@ -594,16 +602,17 @@ impl ExecSim {
     /// Starts `gang exec` with its scope on the current worker.
     fn start_exec(state: &mut State) {
         state.live.exec = true;
+        state.worker_phase = WorkerPhase::Serving;
         state.live.guard = GuardProcess::Running;
-        state.scopes.insert(PathBuf::from(EXEC_SCOPE), state.worker);
+        state.scopes.insert(scope(state.worker), state.worker);
     }
 
     /// Ends `gang exec`; its scope goes unless the behaviour leaves it.
     fn finish(&self, state: &mut State, outcome: BuildOutcome) -> Step {
         state.live.exec = false;
-        state.live.guard = GuardProcess::Gone;
         if self.behaviour.scope_cleanup == ScopeCleanup::Removed {
-            state.scopes.remove(Path::new(EXEC_SCOPE));
+            let current_scope = scope(state.worker);
+            state.scopes.remove(&current_scope);
         }
         Step::Done(outcome)
     }
@@ -737,7 +746,8 @@ impl ExecSim {
                 if state.preempted && behaviour.preemption == Preemption::Stops =>
             {
                 state.live.exec = false;
-                state.scopes.remove(Path::new(EXEC_SCOPE));
+                let current_scope = scope(state.worker);
+                state.scopes.remove(&current_scope);
                 state.worker += 1;
                 if behaviour.requeue == Requeue::Lost {
                     return Step::Done(failed(probe, "(Exit 34)"));
@@ -758,7 +768,8 @@ impl ExecSim {
             (Probe::HeldHog, _) => {
                 state.live.exec = false;
                 if behaviour.oom_scope != OomScope::Left {
-                    state.scopes.remove(Path::new(EXEC_SCOPE));
+                    let current_scope = scope(state.worker);
+                    state.scopes.remove(&current_scope);
                 }
                 state.failing = behaviour.after_oom == AfterOom::Fails;
                 Step::Done(ok())
@@ -1336,7 +1347,9 @@ impl Execution for ExecSim {
         if state.live.guard == GuardProcess::Running || has_held {
             processes.push(Proc {
                 pid: GUARD,
-                role: Role::GangGuard { creator: EXEC },
+                role: Role::GangGuard {
+                    worker: state.worker,
+                },
                 cgroup: leaf(),
                 instance: None,
             });
@@ -1344,7 +1357,7 @@ impl Execution for ExecSim {
         let marked = |pid: u32, marker: &str| Proc {
             pid,
             role: Role::Marked(marker.to_owned()),
-            cgroup: Some(PathBuf::from(EXEC_SCOPE)),
+            cgroup: Some(scope(state.worker)),
             instance: None,
         };
         if state.live.child {
@@ -1371,7 +1384,7 @@ impl Execution for ExecSim {
             return Ok(members);
         }
         let state = self.state.lock();
-        Ok(if cgroup == Path::new(EXEC_SCOPE) && state.live.stray {
+        Ok(if cgroup == scope(state.worker) && state.live.stray {
             vec![STRAY_PID]
         } else {
             Vec::new()
@@ -1379,15 +1392,34 @@ impl Execution for ExecSim {
     }
 
     fn cgroup_children(&self, cgroup: &Path) -> Result<Vec<PathBuf>> {
-        Ok(if cgroup == Path::new(ACTIONS) {
-            self.state.lock().scopes.keys().cloned().collect()
-        } else {
-            Vec::new()
-        })
+        let state = self.state.lock();
+        if cgroup == Path::new(ACTION_ROOT) {
+            let mut pools: Vec<_> = state
+                .scopes
+                .keys()
+                .filter_map(|scope| scope.parent().map(Path::to_path_buf))
+                .collect();
+            pools.push(pool(state.worker));
+            pools.sort();
+            pools.dedup();
+            return Ok(pools);
+        }
+        Ok(state
+            .scopes
+            .keys()
+            .filter(|scope| scope.parent() == Some(cgroup))
+            .cloned()
+            .collect())
     }
 
     fn cgroup_exists(&self, cgroup: &Path) -> Result<bool> {
-        Ok(self.state.lock().scopes.contains_key(cgroup))
+        let state = self.state.lock();
+        Ok(state.scopes.contains_key(cgroup)
+            || state
+                .scopes
+                .keys()
+                .any(|scope| scope.parent() == Some(cgroup))
+            || (cgroup == pool(state.worker) && state.live.guard == GuardProcess::Running))
     }
 
     fn await_cgroup_gone(&self, cgroup: &Path, _timeout: Duration) -> Result<bool> {
@@ -1398,25 +1430,26 @@ impl Execution for ExecSim {
         let mut state = self.state.lock();
         if pid == EXEC {
             state.live.exec = false;
-            if state.live.guard == GuardProcess::Running && self.behaviour.guard == Guard::Reaps {
+            if self.behaviour.guard == Guard::WrapperExit {
                 state.live.guard = GuardProcess::Gone;
-                state.live.stray = false;
-                state.scopes.remove(Path::new(EXEC_SCOPE));
-            } else if state.live.guard == GuardProcess::Gone
-                && state.worker_phase == WorkerPhase::Serving
+            }
+            if state.worker_phase == WorkerPhase::Serving
+                && self.behaviour.worker_reap == Reap::Reaps
             {
                 state.live.stray = false;
-                if self.behaviour.worker_reap == Reap::Reaps {
-                    state.scopes.remove(Path::new(EXEC_SCOPE));
-                }
+                let current_scope = scope(state.worker);
+                state.scopes.remove(&current_scope);
             }
         } else if pid == state.worker {
             state.worker_phase = WorkerPhase::Killed;
-            if self.behaviour.retire == Retire::AtDeath {
-                // Local Mode retires the dead worker's cgroup with `cgroup.kill`.
+            if (state.live.guard == GuardProcess::Running
+                && self.behaviour.guard != Guard::Disabled)
+                || self.behaviour.retire == Retire::AtDeath
+            {
                 let dead = state.worker;
                 state.scopes.retain(|_, owner| *owner != dead);
                 state.live.stray = false;
+                state.live.guard = GuardProcess::Gone;
             }
             state.worker += 1;
         } else if pid == GUARD {
@@ -1618,4 +1651,21 @@ mod disk_refusal_tests {
         );
         Ok(())
     }
+}
+
+#[test]
+fn scope_lookup_uses_the_live_workers_pool() -> Result<()> {
+    let sim = ExecSim::new(&Variant::baseline(Sandbox::Noop), Behaviour::COMPLIANT);
+    {
+        let mut state = sim.state.lock();
+        ExecSim::start_exec(&mut state);
+        state.scopes.insert(scope(WORKER - 1), WORKER - 1);
+    }
+    let wrapper = sim
+        .processes()?
+        .into_iter()
+        .find(|p| p.role == Role::GangExec)
+        .expect("wrapper");
+    assert_eq!(gang_e2e::scope_of(&sim, &wrapper)?, Some(scope(WORKER)));
+    Ok(())
 }

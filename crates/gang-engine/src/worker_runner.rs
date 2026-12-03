@@ -29,8 +29,8 @@ use gang_os::fs::{PRIVATE_FILE, ensure_private_dir, remove_dir_optional};
 use gang_reapi::google::rpc as rpc_proto;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_spi::{
-    CPU_COUNT_ENV, MAX_RO_BINDS, MEMORY_KB_ENV, NETWORK_ENV, OVERLAY_WORK_DIR,
-    SIDE_CHANNEL_FILE_ENV,
+    ActionMemoryPool, CGROUP_POOL_FILE, CPU_COUNT_ENV, MAX_RO_BINDS, MEMORY_KB_ENV, NETWORK_ENV,
+    OVERLAY_WORK_DIR, SIDE_CHANNEL_FILE_ENV,
 };
 use gang_types::NonZeroDuration;
 use gang_types::{AttemptId, CpuWeight, property};
@@ -285,6 +285,15 @@ impl SideChannelDir {
     #[must_use]
     pub fn report_path(&self) -> PathBuf {
         self.dir.join(REPORT_FILE)
+    }
+
+    fn write_cgroup_pool(&self, pool: &Path) -> Result<(), RunnerError> {
+        ensure_private_dir(&self.dir)?.write_atomic(
+            CGROUP_POOL_FILE,
+            pool.as_os_str().as_bytes(),
+            PRIVATE_FILE,
+        )?;
+        Ok(())
     }
 
     /// Reads the validated absolute `cgroup` path from `report.cgroup`, if present.
@@ -647,17 +656,20 @@ impl RunSpec {
 /// # Errors
 ///
 /// Returns [`RunnerError`] if working-directory validation, side-channel creation, process spawn,
-/// or process wait fails.
+/// process wait, or synchronous cgroup reclaim fails.
 pub async fn run_attempt<K: Clock>(
     spec: &RunSpec,
     clock: &K,
     sampler: Option<&SamplingRegistry>,
     kill_waiter: KillWaiter,
     kill_trigger: KillTrigger,
-    cgroup_cleanup: Option<(&Graveyard, &Path)>,
+    cgroup_cleanup: Option<(&Graveyard, &ActionMemoryPool)>,
 ) -> Result<RunOutcome, RunnerError> {
     let dirs = prepare_attempt_dirs(&spec.work_directory, &spec.attempt, &spec.working_directory)?;
     let side_channel = SideChannelDir::create(&dirs.work_root, &spec.attempt, &spec.side_channel)?;
+    if let Some((_, pool)) = cgroup_cleanup {
+        side_channel.write_cgroup_pool(&pool.cgroup)?;
+    }
     publish_ephemeral_dir(
         &dirs.attempt_dir,
         &spec.working_directory,
@@ -747,9 +759,9 @@ pub async fn run_attempt<K: Clock>(
         &spec.attempt,
         tracked,
         kill_reason,
-        ScopeHandoff::for_child(creator, cgroup_cleanup),
+        ScopeHandoff::for_child(creator, cgroup_cleanup, clock),
     )
-    .await;
+    .await?;
 
     Ok(RunOutcome {
         exit_code: exit_code_of(status),
@@ -764,38 +776,49 @@ pub async fn run_attempt<K: Clock>(
 
 struct ScopeHandoff<'a> {
     graveyard: &'a Graveyard,
-    pool: &'a Path,
+    pool: &'a ActionMemoryPool,
     creator: u32,
+    clock: &'a dyn Clock,
 }
 
 impl<'a> ScopeHandoff<'a> {
-    fn for_child(creator: Option<u32>, cleanup: Option<(&'a Graveyard, &'a Path)>) -> Option<Self> {
+    fn for_child(
+        creator: Option<u32>,
+        cleanup: Option<(&'a Graveyard, &'a ActionMemoryPool)>,
+        clock: &'a dyn Clock,
+    ) -> Option<Self> {
         let (graveyard, pool) = cleanup?;
         Some(Self {
             graveyard,
             pool,
             creator: creator?,
+            clock,
         })
     }
 }
 
-fn retire_completed_scope(scope: Option<PathBuf>, cleanup: Option<ScopeHandoff<'_>>) {
+async fn retire_completed_scope(
+    scope: Option<PathBuf>,
+    cleanup: Option<ScopeHandoff<'_>>,
+) -> Result<(), RunnerError> {
     let (
         Some(scope),
         Some(ScopeHandoff {
             graveyard,
             pool,
             creator,
+            clock,
         }),
     ) = (scope, cleanup)
     else {
-        return;
+        return Ok(());
     };
     if !scope_belongs_to(&scope, creator) {
         tracing::warn!(cgroup = %scope.display(), wrapper_pid = creator, "skip action scope reclaim: unexpected creator");
-        return;
+        return Ok(());
     }
-    graveyard.retire_cgroup(pool, scope);
+    graveyard.retire_cgroup(pool, scope, clock).await?;
+    Ok(())
 }
 
 fn scope_belongs_to(scope: &Path, creator: u32) -> bool {
@@ -824,7 +847,7 @@ async fn collect_final_usage(
     tracked: Option<TrackedAttemptGuard>,
     mut kill_reason: Option<proto::KillReason>,
     retirement: Option<ScopeHandoff<'_>>,
-) -> (AttemptUsage, Option<proto::KillReason>) {
+) -> Result<(AttemptUsage, Option<proto::KillReason>), RunnerError> {
     let reported_scope = side_channel.read_cgroup_path();
     let sampled_scope = if reported_scope.is_none() {
         sampler.and_then(|registry| registry.cgroup_path(attempt))
@@ -835,7 +858,7 @@ async fn collect_final_usage(
         .as_deref()
         .or(sampled_scope.as_deref())
         .map(read_cgroup_sample);
-    retire_completed_scope(reported_scope, retirement);
+    retire_completed_scope(reported_scope, retirement).await?;
     let report = side_channel.read_report();
 
     let mut usage = tracked.map_or_else(AttemptUsage::default, TrackedAttemptGuard::finish);
@@ -883,7 +906,7 @@ async fn collect_final_usage(
             "failed to clean up attempt side-channel directory"
         );
     }
-    (usage, kill_reason)
+    Ok((usage, kill_reason))
 }
 
 #[allow(deprecated)]
@@ -1102,9 +1125,6 @@ async fn supervise_child<K: Clock>(
                 entrypoint: spec.entrypoint.clone(),
                 source,
             })?;
-            if let Some(cgroup) = side_channel.read_cgroup_path() {
-                let _ = gang_os::cgroup::kill(&cgroup);
-            }
             return Ok((status, kill_waiter.reason()));
         }
         reason = kill_waiter.wait() => reason,
@@ -1139,10 +1159,6 @@ async fn escalate_kill<K: Clock>(
         tracing::warn!(%error, "failed to send SIGTERM to action process group");
     }
     if let Ok(waited) = clock.timeout(kill_grace, child.wait()).await {
-        // Sweep any SIGTERM-ignoring descendants that outlived the exiting leader.
-        if let Some(cgroup) = side_channel.read_cgroup_path() {
-            let _ = gang_os::cgroup::kill(&cgroup);
-        }
         if let Some(group) = group {
             let _ = group.kill();
         }

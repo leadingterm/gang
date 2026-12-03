@@ -1,5 +1,5 @@
 {
-  "checksum": "541b67e040d46145bdd4edcc6d6a5baf4359f92cdfaa4316d374732cf4b1269d",
+  "checksum": "baeb0bc88e8ede50efaaf4bfb6e5156f4fcc1859f8af7f9c73dcf5f2e89a61d9",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -11923,6 +11923,10 @@
             {
               "id": "tokio 1.54.1",
               "target": "tokio"
+            },
+            {
+              "id": "tracing 0.1.44",
+              "target": "tracing"
             }
           ],
           "selects": {}
