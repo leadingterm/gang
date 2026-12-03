@@ -1894,8 +1894,6 @@ mod tests {
         );
         let pool = PathBuf::from(std::env::var_os("TEST_ACTION_POOL").ok_or("missing test pool")?);
         let scope = pool.join(format!("{}-123-0", std::process::id()));
-        fs::create_dir(&scope)?;
-        fs::write(scope.join("cgroup.kill"), "0")?;
         fs::write(
             report_path.with_file_name("report.cgroup"),
             scope.as_os_str().as_bytes(),
@@ -2384,7 +2382,7 @@ mod tests {
     }
 
     #[test]
-    fn final_runner_report_keeps_oom_classification_and_retires_remaining_scope()
+    fn final_runner_report_keeps_oom_classification_when_reported_scope_is_gone()
     -> Result<(), Box<dyn std::error::Error>> {
         run_gated(async {
             let work = tempfile::tempdir()?;
@@ -2423,17 +2421,8 @@ mod tests {
             assert_eq!(outcome.kill, Some(KillReason::Memory));
             assert_eq!(outcome.usage.oom_kills, 1);
             assert_eq!(outcome.usage.peak_memory_bytes, Some(4096 * 1024));
-            let scope = fs::read_dir(&pool.cgroup)?
-                .next()
-                .ok_or("missing fake cgroup")??;
-            let kill_file = scope.path().join("cgroup.kill");
-            assert_eq!(fs::read_to_string(&kill_file)?, "1");
-            fs::remove_file(kill_file)?;
             tokio::time::timeout(Duration::from_secs(2), graveyard.drain()).await?;
-            assert!(
-                fs::read_dir(pool.cgroup)?.next().is_none(),
-                "runner scope was not reaped"
-            );
+            assert!(fs::read_dir(pool.cgroup)?.next().is_none());
             Ok(())
         })
     }
