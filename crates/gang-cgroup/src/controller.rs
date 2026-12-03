@@ -171,6 +171,12 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
                 MEMORY_SWAP_MAX,
                 &self.config.swap_max.get().to_string(),
             )?;
+        } else {
+            tracing::warn!(
+                pool = %actions.display(),
+                swap_max_bytes = self.config.swap_max.get(),
+                "kernel does not expose cgroup swap accounting; pool swap limit is not enforced"
+            );
         }
         let capacity_text = self.read(&actions, MEMORY_MAX)?;
         let capacity = capacity_text

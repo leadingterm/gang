@@ -234,6 +234,31 @@ async fn prepare_is_repeatable_from_worker_leaf() {
 }
 
 #[tokio::test]
+async fn prepare_clears_a_previous_workers_swap_limit_from_the_stable_root() {
+    let tree = delegated();
+    tree.mkdir_all(&action_root());
+    let controller = controller(tree);
+    controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    assert_eq!(
+        trimmed(&controller.fs, &action_root(), "memory.swap.max").as_deref(),
+        Some("max")
+    );
+    controller
+        .fs
+        .write(&action_root(), "memory.swap.max", "0")
+        .unwrap();
+    controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    assert_eq!(
+        trimmed(&controller.fs, &action_root(), "memory.swap.max").as_deref(),
+        Some("max")
+    );
+    assert_eq!(
+        trimmed(&controller.fs, &actions(), "memory.swap.max").as_deref(),
+        Some("0")
+    );
+}
+
+#[tokio::test]
 async fn prepare_fails_without_moving_when_subtree_lacks_a_controller() {
     let controller = controller(TestTree::new(SUBTREE, &["cpu", "memory", "io"]));
 
@@ -580,7 +605,7 @@ async fn prepare_applies_swap_to_the_pool_not_the_action_scope() {
 #[tokio::test]
 async fn prepare_without_swap_accounting_still_applies_the_pool_limit() {
     let controller = controller(delegated().without_kernel_file("memory.swap.max"));
-    controller
+    let pool = controller
         .prepare(Bytes::new(RESERVE))
         .await
         .expect("prepare");
@@ -590,6 +615,10 @@ async fn prepare_without_swap_accounting_still_applies_the_pool_limit() {
         trimmed(&controller.fs, &actions(), "memory.max").as_deref(),
         Some("max")
     );
+    let scope = controller
+        .enter(&limits(Some(2), Some(1 << 30)), &pool.cgroup, |_| Ok(()))
+        .expect("an action can start without swap accounting");
+    assert!(controller.fs.exists(&scope_path(&scope)));
 }
 
 #[tokio::test]
