@@ -1,0 +1,21 @@
+--- a/toolchain/private/repositories.bzl
++++ b/toolchain/private/repositories.bzl
+@@ -33,7 +33,4 @@
+ def _zig_sdk_repository_impl(repository_ctx):
+-    _os = transform_os_name(repository_ctx.os.name)
+-    _arch = transform_arch_name(repository_ctx.os.arch)
+-
+     _toolchain_type = """
+ package(
+     default_visibility = ["//visibility:public"],
+@@ -81,9 +78,4 @@
+-    # Remove the HOST to not duplicate Zig HOST toolchains (@zig_config)
+-    exec_platforms = dict(repository_ctx.attr.exec_platforms)
+-    exec_archs = exec_platforms.get(_os, list())
+-    exec_platforms[_os] = [a for a in exec_archs if a != _arch]
+-
+-    for os, archs in exec_platforms.items():
++    for os, archs in repository_ctx.attr.exec_platforms.items():
+         for arch in archs:
+             _os = transform_os_name(os)
+             _arch = transform_arch_name(arch)

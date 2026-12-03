@@ -1,6 +1,38 @@
-load("//bazel/opentofu:defs.bzl", "opentofu_toolchain_file")
+load(":compile.bzl", "opentofu_compile")
+load(":defs.bzl", "opentofu_runtime", "opentofu_toolchain_file")
 
 exports_files(["defs.bzl"])
+
+toolchain_type(
+    name = "toolchain_type",
+    visibility = ["//visibility:public"],
+)
+
+toolchain(
+    name = "toolchain",
+    toolchain = ":runtime",
+    toolchain_type = ":toolchain_type",
+)
+
+opentofu_runtime(
+    name = "runtime",
+    mirror = select({
+        "//bazel/platforms:linux_arm64": "@tofu_providers_linux_arm64//:mirror",
+        "//bazel/platforms:linux_x86_64": "@tofu_providers_linux_x86_64//:mirror",
+        "//bazel/platforms:macos_arm64": "@tofu_providers_darwin_arm64//:mirror",
+    }),
+    tofu = ":tofu_binary",
+)
+
+opentofu_compile(
+    name = "tofu_binary",
+    sdk = select({
+        "//bazel/platforms:linux_arm64": "@opentofu_go_linux_arm64//file:go.tar.gz",
+        "//bazel/platforms:linux_x86_64": "@opentofu_go_linux_x86_64//file:go.tar.gz",
+        "//bazel/platforms:macos_arm64": "@opentofu_go_darwin_arm64//file:go.tar.gz",
+    }),
+    source = "@opentofu_source//:source.tar",
+)
 
 opentofu_toolchain_file(
     name = "tofu",
