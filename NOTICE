@@ -16,6 +16,10 @@ are from bazelbuild/remote-apis (https://github.com/bazelbuild/remote-apis,
 commit e0c0554bfc8a37abf336c3e78070684367738e1d), licensed under the Apache
 License, Version 2.0.
 
+Unshipped build and test tooling includes the Chromium Debian runtime (including
+LGPL libraries and MPL-2.0 NSS/NSPR) and patched OpenTofu (MPL-2.0) with its
+vendored Go modules. These tools are not part of published Gang artifacts.
+
 The vendored Google API, ByteStream, LongRunning, and RPC protobuf definitions
 under `third_party/remote-apis/google/` are from googleapis/googleapis
 (https://github.com/googleapis/googleapis, commit

@@ -50,33 +50,35 @@ def _source_impl(ctx):
         fail("OpenTofu dependency resolution modified a pinned module manifest")
     ctx.delete("_go_cache")
     ctx.delete("_go_modules")
-    ctx.delete("_go_sdk")
-    tar = ctx.which("tar")
-    if tar == None:
-        fail("GNU tar is required to package OpenTofu; use the pinned devShell")
-    ctx.file("source.tar", "", executable = False)
-    archive = ctx.execute([
-        tar,
-        "--sort=name",
-        "--format=gnu",
-        "--mtime=@0",
-        "--owner=0",
-        "--group=0",
-        "--numeric-owner",
-        "--mode=u+rwX,go=rX",
-        "--exclude=./source.tar",
-        "-cf",
-        "source.tar",
-        ".",
-    ], environment = {"LC_ALL": "C"})
+    archive = ctx.execute(
+        [go, "run", str(ctx.path(ctx.attr._archive))],
+        timeout = 600,
+        environment = {
+            "GO111MODULE": "off",
+            "GOENV": "off",
+            "GOWORK": "off",
+            "GOFLAGS": "",
+            "GOTOOLCHAIN": "local",
+            "CGO_ENABLED": "0",
+            "GOPROXY": "off",
+            "GOSUMDB": "off",
+            "GOROOT": str(go.dirname.dirname),
+            "GOCACHE": str(ctx.path("_go_cache")),
+            "GOPATH": str(ctx.path("_go_path")),
+        },
+    )
     if archive.return_code:
         fail("could not package verified OpenTofu sources: " + archive.stderr)
+    ctx.delete("_go_cache")
+    ctx.delete("_go_sdk")
+    ctx.delete("_go_path")
     ctx.file("BUILD.bazel", 'exports_files(["source.tar"])\n')
     return ctx.repo_metadata(reproducible = True)
 
 opentofu_source = repository_rule(
     implementation = _source_impl,
     attrs = {
+        "_archive": attr.label(default = Label("//bazel/opentofu:archive.go"), allow_single_file = True),
         "version": attr.string(mandatory = True),
         "sha256": attr.string(mandatory = True),
         "patch": attr.label(allow_single_file = True, mandatory = True),
