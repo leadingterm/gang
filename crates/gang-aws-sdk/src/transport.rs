@@ -175,19 +175,25 @@ mod tests {
 
     use super::OwnedConnector;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Operation {
+        Call,
+        Poll,
+    }
+
     #[derive(Debug)]
     struct RecordingConnector {
         inner: SharedHttpConnector,
-        events: mpsc::Sender<(bool, Id)>,
+        events: mpsc::Sender<(Operation, Id)>,
     }
 
     impl HttpConnector for RecordingConnector {
         fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-            let _ = self.events.send((false, Handle::current().id()));
+            let _ = self.events.send((Operation::Call, Handle::current().id()));
             let mut response = self.inner.call(request);
             let events = self.events.clone();
             HttpConnectorFuture::new(future::poll_fn(move |context| {
-                let _ = events.send((true, Handle::current().id()));
+                let _ = events.send((Operation::Poll, Handle::current().id()));
                 Pin::new(&mut response).poll(context)
             }))
         }
@@ -217,7 +223,7 @@ mod tests {
                 ),
                 events,
             }),
-            owner: data.handle().clone(),
+            owner: control.handle().clone(),
         };
         control.block_on(async {
             tokio::time::timeout(Duration::from_secs(15), async {
@@ -251,11 +257,11 @@ mod tests {
         })?;
         let events: Vec<_> = recorded.try_iter().collect();
         assert!(
-            events.iter().any(|(poll, _)| !poll),
+            events.iter().any(|(operation, _)| *operation == Operation::Call),
             "missing connector call"
         );
         assert!(
-            events.iter().any(|(poll, _)| *poll),
+            events.iter().any(|(operation, _)| *operation == Operation::Poll),
             "missing connector poll"
         );
         assert!(
