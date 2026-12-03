@@ -380,11 +380,11 @@ fleet(w) ∈ op.candidates && inflight < max_inflight && fits(op.reservation, w.
   last considered, so filling `w` respects preference.
 - **Anti-starvation headroom holds:** Operation-driven and worker-driven placement both respect
   per-fleet, per-tier holds for blocked queue heads; see SPECIFICATION §3.2 for eligibility,
-  queue aging, and expiry.
+  queue aging, and release reasons.
 
 Each assignment reserves on the ledger, creates an `Attempt` (`Offered`), arms `ack_deadline`,
 emits `Assign`, removes the operation from all indices, and stamps `w.last_assigned_seq`.
-`[actions.headroom]` configures queue aging and the non-Gate hold renewal interval.
+`[actions.headroom]` configures the queue-aging wait.
 
 ### 5.5 Attempt lifecycle
 

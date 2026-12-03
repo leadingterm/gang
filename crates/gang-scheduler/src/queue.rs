@@ -5,10 +5,11 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use gang_clock::Tick;
 use gang_config::HeadroomTuning;
-use gang_types::{ActionResources, FleetCountError, FleetSet, MAX_FLEETS};
+use gang_types::{FleetCountError, FleetSet, MAX_FLEETS};
 
 use crate::operations::OperationKey;
 use crate::qos::PriorityTier;
@@ -195,8 +196,7 @@ impl QueueKey {
 struct HeadroomHold {
     head: QueueKey,
     worker: WorkerKey,
-    expires: Option<Tick>,
-    least_shortfall: ActionResources,
+    started_at: Tick,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -210,8 +210,6 @@ struct HeadroomSlot {
 pub struct HeadroomEvents {
     /// Holds installed on a worker.
     pub started: u64,
-    /// Stalled intervals that expired and renewed without releasing the worker.
-    pub expired: u64,
     /// Holds released by dispatch of their head.
     pub dispatched: u64,
     /// Holds whose action left the queue or was reindexed.
@@ -227,10 +225,9 @@ pub struct HeadroomEvents {
 impl HeadroomEvents {
     /// All transition counters and their metric labels.
     #[must_use]
-    pub const fn counts(self) -> [(&'static str, u64); 7] {
+    pub const fn counts(self) -> [(&'static str, u64); 6] {
         [
             ("started", self.started),
-            ("expired", self.expired),
             ("dispatched", self.dispatched),
             ("removed", self.removed),
             ("ineligible", self.ineligible),
@@ -436,6 +433,13 @@ impl OperationQueue {
         Some((hold.head, hold.worker))
     }
 
+    /// Monotonic age of the current hold for this fleet and tier, if present.
+    #[must_use]
+    pub fn headroom_age(&self, fleet: usize, tier: PriorityTier, now: Tick) -> Option<Duration> {
+        let hold = self.by_fleet.get(fleet)?.headroom[tier.dispatch_index()].hold?;
+        Some(now.saturating_duration_since(hold.started_at))
+    }
+
     pub(crate) fn clear_headroom(
         &mut self,
         fleet: usize,
@@ -476,7 +480,7 @@ impl OperationQueue {
         self.by_fleet
             .iter()
             .flat_map(|fleet| &fleet.headroom)
-            .filter_map(|slot| slot.hold.and_then(|hold| hold.expires).or(slot.check_at))
+            .filter_map(|slot| slot.check_at)
             .min()
     }
 
@@ -488,39 +492,6 @@ impl OperationQueue {
 
     pub(crate) fn advance_headroom(&mut self, now: Tick) {
         self.headroom_now = self.headroom_now.max(now);
-    }
-
-    pub(crate) fn observe_drain(
-        &mut self,
-        fleet: usize,
-        tier: PriorityTier,
-        shortfall: ActionResources,
-    ) {
-        let Some(hold) = self
-            .by_fleet
-            .get_mut(fleet)
-            .and_then(|index| index.headroom[tier.dispatch_index()].hold.as_mut())
-        else {
-            return;
-        };
-        let Some(expires) = hold.expires else {
-            return;
-        };
-        let least = &mut hold.least_shortfall;
-        let improved = shortfall.cpu_millicores < least.cpu_millicores
-            || shortfall.memory < least.memory
-            || shortfall.disk < least.disk;
-        if improved || expires <= self.headroom_now {
-            hold.expires = Some(self.headroom_now + self.headroom_tuning.max_hold.get());
-        }
-        if improved {
-            least.cpu_millicores = least.cpu_millicores.min(shortfall.cpu_millicores);
-            least.memory = least.memory.min(shortfall.memory);
-            least.disk = least.disk.min(shortfall.disk);
-        } else if expires <= self.headroom_now {
-            let renewals = &mut self.headroom_events[tier.dispatch_index()].expired;
-            *renewals = renewals.saturating_add(1);
-        }
     }
 
     pub(crate) fn aging_candidates(
@@ -596,13 +567,7 @@ impl OperationQueue {
     }
 
     /// Installs a headroom hold without renewing an existing one.
-    pub(crate) fn hold_headroom(
-        &mut self,
-        fleet: usize,
-        entry: QueueKey,
-        worker: WorkerKey,
-        shortfall: ActionResources,
-    ) {
+    pub(crate) fn hold_headroom(&mut self, fleet: usize, entry: QueueKey, worker: WorkerKey) {
         let Some(index) = self.by_fleet.get_mut(fleet) else {
             return;
         };
@@ -611,13 +576,10 @@ impl OperationQueue {
         if slot.hold.is_some() {
             return;
         }
-        let expires = (!entry.tier().is_gate())
-            .then(|| self.headroom_now + self.headroom_tuning.max_hold.get());
         slot.hold = Some(HeadroomHold {
             head: entry,
             worker,
-            expires,
-            least_shortfall: shortfall,
+            started_at: self.headroom_now,
         });
         slot.check_at = None;
         let events = &mut self.headroom_events[tier];

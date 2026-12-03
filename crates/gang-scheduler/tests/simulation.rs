@@ -628,14 +628,12 @@ mod harness {
                 &self.pre_workers,
                 op.candidates,
                 op.reservation,
+                entry,
                 |fleet, worker| {
-                    self.scheduler.queue().headrooms(fleet).any(|(head, held)| {
-                        if held != worker {
-                            return false;
-                        }
-                        let held_tier = PriorityTier::from_priority(head.priority.0);
-                        head != entry && PriorityTier::from_priority(op.priority) <= held_tier
-                    })
+                    self.scheduler
+                        .queue()
+                        .headrooms(fleet)
+                        .find_map(|(head, held)| (held == worker).then_some(head))
                 },
             );
             assert_eq!(
@@ -1699,12 +1697,20 @@ mod harness {
         pre: &HashMap<WorkerKey, WorkerPreState>,
         candidates: FleetSet,
         reservation: ActionResources,
-        held: impl Fn(usize, WorkerKey) -> bool,
+        entry: QueueKey,
+        held: impl Fn(usize, WorkerKey) -> Option<QueueKey>,
     ) -> Option<WorkerKey> {
         for fleet in candidates {
-            let mut best: Option<(WorkerKey, &WorkerPreState)> = None;
+            let mut best: Option<(WorkerKey, &WorkerPreState, bool)> = None;
             for (&key, state) in pre {
-                if state.fleet != fleet || !state.available || held(fleet, key) {
+                if state.fleet != fleet || !state.available {
+                    continue;
+                }
+                let other = held(fleet, key).filter(|&head| head != entry);
+                if other.is_some_and(|head| {
+                    PriorityTier::from_priority(entry.priority.0)
+                        <= PriorityTier::from_priority(head.priority.0)
+                }) {
                     continue;
                 }
                 if reservation.cpu_millicores > state.free.cpu_millicores
@@ -1714,24 +1720,29 @@ mod harness {
                     continue;
                 }
                 match best {
-                    None => best = Some((key, state)),
-                    Some((_, cur)) => {
-                        let ord = cmp_reserved_cpu_fraction(
-                            state.reserved_cpu,
-                            state.capacity_cpu,
-                            cur.reserved_cpu,
-                            cur.capacity_cpu,
-                        )
-                        .then_with(|| state.gate_running.cmp(&cur.gate_running))
-                        .then_with(|| state.last_assigned_seq.cmp(&cur.last_assigned_seq))
-                        .then_with(|| state.id.cmp(&cur.id));
+                    None => best = Some((key, state, other.is_some())),
+                    Some((_, cur, current_held)) => {
+                        let ord = other
+                            .is_some()
+                            .cmp(&current_held)
+                            .then_with(|| {
+                                cmp_reserved_cpu_fraction(
+                                    state.reserved_cpu,
+                                    state.capacity_cpu,
+                                    cur.reserved_cpu,
+                                    cur.capacity_cpu,
+                                )
+                            })
+                            .then_with(|| state.gate_running.cmp(&cur.gate_running))
+                            .then_with(|| state.last_assigned_seq.cmp(&cur.last_assigned_seq))
+                            .then_with(|| state.id.cmp(&cur.id));
                         if ord == Ordering::Less {
-                            best = Some((key, state));
+                            best = Some((key, state, other.is_some()));
                         }
                     }
                 }
             }
-            if let Some((winner, _)) = best {
+            if let Some((winner, _, _)) = best {
                 return Some(winner);
             }
         }
@@ -2055,7 +2066,7 @@ mod harness {
     }
 
     #[test]
-    fn aged_hold_renews_in_place_without_losing_partial_drain() {
+    fn aged_hold_stays_pinned_through_long_drain() {
         let (mut sim, blockers) = occupied_headroom_fleet();
         sim.execute_request(headroom_request("operations/gate", 200, 60))
             .expect("gate");
@@ -2095,32 +2106,25 @@ mod harness {
         release_compute(&mut sim, held, short);
         sim.advance_clock(10_000, false);
         sim.action_timer_sweep();
-        let expired = |sim: &mut Sim| {
-            sim.scheduler
-                .take_headroom_events()
-                .find(|(tier, _)| *tier == PriorityTier::Interactive)
-                .expect("tier")
-                .1
-                .expired
-        };
-        assert_eq!(
-            expired(&mut sim),
-            0,
-            "partial progress postponed expiration"
-        );
         assert_eq!(pinned(&sim), Some(held));
 
         sim.advance_clock(110_000, false);
         sim.action_timer_sweep();
-        assert_eq!(expired(&mut sim), 1, "stationary drain renewed in place");
         assert_eq!(pinned(&sim), Some(held));
+        assert_eq!(
+            sim.scheduler
+                .queue()
+                .headroom_age(0, PriorityTier::Interactive, sim.now().tick),
+            Some(Duration::from_secs(230)),
+            "the pinned hold retains its original age through partial drain"
+        );
         let refill = sim
             .execute_request(headroom_request("operations/new-refill", 199, 16))
             .expect("refill");
         assert_ne!(
             running_attempt(&sim, refill).0,
             held,
-            "renewal did not allow refill"
+            "a long drain did not allow refill"
         );
         sim.advance_clock(1_000, false);
         release_compute(&mut sim, held, long);
@@ -2156,10 +2160,87 @@ mod harness {
     }
 
     #[test]
+    fn headroom_ranks_drain_last_under_gate_stream() {
+        let (mut sim, blockers) = occupied_headroom_fleet();
+        let head = sim
+            .execute_request(headroom_request("operations/interactive-drain", 100, 60))
+            .expect("interactive");
+        let (_, pinned) = sim.scheduler.queue().headroom(0).expect("interactive hold");
+        for index in 0..8 {
+            sim.advance_clock(1_000, false);
+            let gate = sim
+                .execute_request(headroom_request(
+                    &format!("operations/gate-{index}"),
+                    200,
+                    6,
+                ))
+                .expect("incoming gate");
+            let (worker, attempt) = running_attempt(&sim, gate);
+            if worker != pinned {
+                release_compute(&mut sim, worker, attempt);
+            }
+        }
+        let (_, blocker) = blockers
+            .into_iter()
+            .find(|(worker, _)| *worker == pinned)
+            .expect("blocker");
+        release_compute(&mut sim, pinned, blocker);
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(head)
+                .is_some(),
+            "gate arrivals prevented the pinned head dispatching when its original blocker cleared at 8s"
+        );
+        sim.run_to_quiescence();
+    }
+
+    fn verify_bounded_drain_under_randomized_gate_backfill(seed: u64) {
+        let mut rng = Rng::from_seed(seed);
+        let (mut sim, blockers) = occupied_headroom_fleet();
+        let head = sim
+            .execute_request(headroom_request("operations/soak-drain", 100, 60))
+            .expect("interactive head");
+        let (_, pinned) = sim.scheduler.queue().headroom(0).expect("pinned worker");
+        let mut gates = Vec::new();
+        let horizon = rng.range_u64(130_000, 240_000);
+        while sim.tick_ms < horizon {
+            let elapsed = rng.range_u64(4_000, 12_000).min(horizon - sim.tick_ms);
+            sim.advance_clock(elapsed, false);
+            if gates.len() == 3 {
+                let (worker, attempt) = gates.remove(rng.range(3));
+                release_compute(&mut sim, worker, attempt);
+            }
+            let gate = sim
+                .execute_request(headroom_request(
+                    &format!("operations/soak-gate-{}", sim.tick_ms),
+                    200,
+                    rng.range_u64(4, 8),
+                ))
+                .expect("gate arrival");
+            gates.push(running_attempt(&sim, gate));
+            sim.action_timer_sweep();
+        }
+        let (_, blocker) = blockers
+            .into_iter()
+            .find(|(worker, _)| *worker == pinned)
+            .expect("pinned worker's original blocker");
+        release_compute(&mut sim, pinned, blocker);
+        assert_eq!(
+            sim.scheduler.operations().get(head).expect("head").stage,
+            OperationStage::Running,
+            "seed={seed}: a viable, entitled head must dispatch when its original blocker clears at {horizon}ms"
+        );
+        assert_eq!(running_attempt(&sim, head).0, pinned);
+        sim.run_to_quiescence();
+    }
+
+    #[test]
     fn randomized_multi_fleet_soak_preserves_all_invariants_and_quiesces() {
         let mut totals = SimMetrics::default();
 
         for seed in 1_u64..=20 {
+            verify_bounded_drain_under_randomized_gate_backfill(seed);
             let catalog = multi_fleet_catalog();
             let policy = sim_policy(seed);
             let mut sim = Sim::new(seed, catalog, policy);

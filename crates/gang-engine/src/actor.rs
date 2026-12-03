@@ -665,6 +665,7 @@ struct ControllerActor<C> {
     effects: Effects,
     headroom_holds: Counter<u64>,
     headroom_workers: Gauge<u64>,
+    headroom_age: Gauge<f64>,
     effect_scratch: Effects,
     terminal_cleanup: Vec<OperationKey>,
     terminal_operations: HashMap<OperationName, RetainedOperation>,
@@ -709,6 +710,11 @@ impl<C: Clock> ControllerActor<C> {
                 .u64_gauge("gang.scheduler.headroom.held_workers")
                 .with_description("Workers held for queue heads by fleet and priority tier")
                 .build(),
+            headroom_age: meter
+                .f64_gauge("gang.scheduler.headroom.age")
+                .with_unit("s")
+                .with_description("Time a worker has been held for a queue head")
+                .build(),
             effect_scratch: Effects::with_capacity(64),
             terminal_cleanup: Vec::new(),
             terminal_operations: HashMap::new(),
@@ -727,7 +733,7 @@ impl<C: Clock> ControllerActor<C> {
     }
 
     async fn run_loop(&mut self) {
-        self.record_headroom_workers();
+        self.record_headroom_workers(self.now().tick);
         while !(self.control_closed && self.worker_closed && self.client_closed) {
             if self.run_iteration().await {
                 break;
@@ -824,6 +830,7 @@ impl<C: Clock> ControllerActor<C> {
             ControlMsg::Snapshot { mut into, reply } => {
                 self.advance_due_timers(now);
                 self.scheduler.snapshot(now, &mut into);
+                self.record_headroom_workers(now.tick);
                 let _ = reply.send(into);
             }
             ControlMsg::Actions {
@@ -1208,11 +1215,11 @@ impl<C: Clock> ControllerActor<C> {
             }
         }
         if changed {
-            self.record_headroom_workers();
+            self.record_headroom_workers(now.tick);
         }
     }
 
-    fn record_headroom_workers(&self) {
+    fn record_headroom_workers(&self, now: Tick) {
         for (index, fleet) in self
             .scheduler
             .capacity()
@@ -1221,22 +1228,16 @@ impl<C: Clock> ControllerActor<C> {
             .iter()
             .enumerate()
         {
-            let mut held = [0; gang_scheduler::PriorityTier::DISPATCH_ORDER.len()];
-            for (head, _) in self.scheduler.queue().headrooms(index) {
-                let tier = gang_scheduler::PriorityTier::from_priority(head.priority.0);
-                held[tier.dispatch_index()] = 1;
-            }
-            for (tier, count) in gang_scheduler::PriorityTier::DISPATCH_ORDER
-                .into_iter()
-                .zip(held)
-            {
-                self.headroom_workers.record(
-                    count,
-                    &[
-                        KeyValue::new("fleet", fleet.name().to_owned()),
-                        KeyValue::new("tier", tier.as_str()),
-                    ],
-                );
+            for tier in gang_scheduler::PriorityTier::DISPATCH_ORDER {
+                let age = self.scheduler.queue().headroom_age(index, tier, now);
+                let labels = [
+                    KeyValue::new("fleet", fleet.name().to_owned()),
+                    KeyValue::new("tier", tier.as_str()),
+                ];
+                self.headroom_workers
+                    .record(u64::from(age.is_some()), &labels);
+                self.headroom_age
+                    .record(age.unwrap_or_default().as_secs_f64(), &labels);
             }
         }
     }

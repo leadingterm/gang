@@ -94,15 +94,12 @@ impl<'de> Deserialize<'de> for SiblingHistoryTuning {
 pub struct HeadroomTuning {
     /// Minimum queue age for per-tier protection.
     pub wait: NonZeroDuration,
-    /// No-progress interval before a non-Gate hold renews on the same worker.
-    pub max_hold: NonZeroDuration,
 }
 
 impl Default for HeadroomTuning {
     fn default() -> Self {
         Self {
             wait: NonZeroDuration::from_secs(30),
-            max_hold: NonZeroDuration::from_secs(120),
         }
     }
 }
@@ -181,11 +178,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headroom_tuning_requires_positive_typed_durations() {
+    fn headroom_tuning_requires_a_positive_wait() {
         let parsed: ActionsConfig =
-            toml::from_str("[headroom]\nwait = '5s'\nmax_hold = '1m'").expect("headroom config");
+            toml::from_str("[headroom]\nwait = '5s'").expect("headroom config");
         assert_eq!(parsed.headroom.wait, NonZeroDuration::from_secs(5));
-        assert_eq!(parsed.headroom.max_hold, NonZeroDuration::from_secs(60));
-        assert!(toml::from_str::<ActionsConfig>("[headroom]\nmax_hold = '0s'").is_err());
+        assert!(toml::from_str::<ActionsConfig>("[headroom]\nwait = '0s'").is_err());
+        assert!(toml::from_str::<ActionsConfig>("[headroom]\nmax_hold = '1m'").is_err());
     }
 }
