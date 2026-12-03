@@ -17,6 +17,9 @@ pub enum GenerationCase {
 ///
 /// # Errors
 /// Returns an error from the provider observation.
+///
+/// # Panics
+/// Panics when an observation does not match the generation contract.
 pub fn assert_generation_contract(
     mut observe: impl FnMut(GenerationCase) -> TestResult<InstanceGeneration>,
 ) -> TestResult {
