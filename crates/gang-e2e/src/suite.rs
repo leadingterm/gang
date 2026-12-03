@@ -789,8 +789,7 @@ fn fhs_tools_checks(ctx: &RunContext<'_>) -> Vec<Check> {
     }
 }
 
-/// The verdicts of the input integrity scenario, on one deployment that breaks input links, one
-/// that keeps them, and one that overlays a cached input subtree under `bwrap`.
+/// Input integrity with both values of the legacy setting, and with a `bwrap` tree overlay.
 fn input_integrity_checks(ctx: &RunContext<'_>) -> Vec<Check> {
     let mut checks = Vec::new();
     for (label, links) in [("break", InputLinks::Break), ("keep", InputLinks::Keep)] {
@@ -802,7 +801,7 @@ fn input_integrity_checks(ctx: &RunContext<'_>) -> Vec<Check> {
             format_args!("{} {label}", Scenario::InputIntegrity),
             || {
                 let stack = Stack::create(ctx.inputs, &variant, Transport::Tls, ctx.issuer)?;
-                input_integrity(&stack, &variant)
+                input_integrity(&stack)
             },
         ));
     }

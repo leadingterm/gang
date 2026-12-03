@@ -102,6 +102,19 @@ pub(crate) struct PurgeGuard<Key: Copy + Eq + Hash> {
     start_generation: u64,
 }
 
+impl<Key: Copy + Eq + Hash> Clone for PurgeGuard<Key> {
+    fn clone(&self) -> Self {
+        if let Some(entry) = self.fence.state.lock().active.get_mut(&self.key) {
+            entry.active += 1;
+        }
+        Self {
+            fence: Arc::clone(&self.fence),
+            key: self.key,
+            start_generation: self.start_generation,
+        }
+    }
+}
+
 impl<Key: Copy + Eq + Hash> PurgeGuard<Key> {
     /// Returns the purge generation if `self.key` was purged after this guard was created.
     ///

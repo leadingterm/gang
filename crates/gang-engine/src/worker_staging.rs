@@ -4,7 +4,7 @@
 //! or breadth-first `Tiered` reads through a byte-bounded LRU [`DirectoryCache`]), selects up to
 //! [`MAX_RO_BINDS`] eligible non-overlapping read-only input subtrees from [`TreeCache`], fetches
 //! remaining input blobs with bounded concurrency, materializes files via
-//! [`DiskCas::hardlink_or_reflink_to`] (or [`Tiered::fetch_direct_to`] on bypass), creates
+//! [`Tiered::materialize_input`] (or [`Tiered::fetch_direct_to`] on bypass), creates
 //! `<work>/<attempt_id>/work/<cwd>` and `<work>/<attempt_id>/tmp`, and retains [`TreeLease`] and
 //! [`CasPin`] guards inside [`StagedAttempt`] until execution completes.
 
@@ -656,7 +656,7 @@ where
             .map(|bound| bound.target.clone())
             .collect();
 
-        materialize_workspace(
+        let mut owned_inputs = materialize_workspace(
             &work_dir,
             &working_dir,
             &tmp_dir,
@@ -666,7 +666,7 @@ where
             &unbound_files,
             &unbound_symlinks,
             owned.keys().copied().collect(),
-            tiered.disk(),
+            tiered.clone(),
             blocking,
             #[cfg(test)]
             before_materialize,
@@ -677,15 +677,17 @@ where
             return Err(StagingError::Cancelled);
         }
 
-        let owned_inputs = stream_bypassed_files(
-            &unbound_files,
-            &owned,
-            &work_dir,
-            tiered,
-            config.download_concurrency,
-            blocking,
-        )
-        .await?;
+        owned_inputs.extend(
+            stream_bypassed_files(
+                &unbound_files,
+                &owned,
+                &work_dir,
+                tiered,
+                config.download_concurrency,
+                blocking,
+            )
+            .await?,
+        );
 
         Ok(StagedAttempt {
             attempt_id,
@@ -1744,7 +1746,7 @@ fn output_parent_dirs(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn materialize_workspace(
+async fn materialize_workspace<F, S>(
     work_dir: &Path,
     working_dir: &Path,
     tmp_dir: &Path,
@@ -1754,10 +1756,14 @@ async fn materialize_workspace(
     unbound_files: &[InputFile],
     unbound_symlinks: &[InputSymlink],
     bypassed: HashSet<CacheKey>,
-    disk: &DiskCas,
+    tiered: Tiered<F, S>,
     blocking: Option<&BlockingScope>,
     #[cfg(test)] before_materialize: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<(), StagingError> {
+) -> Result<Vec<OwnedInput>, StagingError>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
     let work_dir = work_dir.to_path_buf();
     let working_dir = working_dir.to_path_buf();
     let tmp_dir = tmp_dir.to_path_buf();
@@ -1766,9 +1772,7 @@ async fn materialize_workspace(
     let output_parents = output_parents.to_vec();
     let files = unbound_files.to_vec();
     let symlinks = unbound_symlinks.to_vec();
-    let disk = disk.clone();
-
-    let run_materialize = move |cancelled: &AtomicBool| -> Result<(), StagingError> {
+    let run_materialize = move |cancelled: &AtomicBool| -> Result<Vec<OwnedInput>, StagingError> {
         #[cfg(test)]
         if let Some(hook) = before_materialize {
             hook();
@@ -1791,6 +1795,7 @@ async fn materialize_workspace(
             create_dir(parent)?;
         }
 
+        let mut owned = Vec::new();
         for file in &files {
             check_cancelled(cancelled)?;
             let key = CacheKey::new(file.digest, BlobMode::from_executable(file.executable));
@@ -1798,13 +1803,15 @@ async fn materialize_workspace(
                 continue;
             }
             let dest = work_dir.join(&file.rel_path);
-            let linked = disk.hardlink_or_reflink_to(file.digest, file.executable, &dest)?;
-            if !linked {
+            let Some(input) =
+                tiered.materialize_input(file.digest, &dest, file.executable, cancelled)?
+            else {
                 return Err(StagingError::MissingBlobs {
                     kind: "input file",
                     digests: vec![file.digest],
                 });
-            }
+            };
+            owned.push(input);
         }
 
         for sym in &symlinks {
@@ -1817,22 +1824,20 @@ async fn materialize_workspace(
                 .map_err(|source| StagingError::Io { path: dest, source })?;
         }
 
-        Ok(())
+        Ok(owned)
     };
 
     if let Some(scope) = blocking {
         scope.run(run_materialize).await.map_err(|err| {
             PortError::backend(format!("staging materialization task failed: {err}"))
-        })??;
+        })?
     } else {
         tokio::task::spawn_blocking(move || run_materialize(&AtomicBool::new(false)))
             .await
             .map_err(|err| {
                 PortError::backend(format!("staging materialization task failed: {err}"))
-            })??;
+            })?
     }
-
-    Ok(())
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), StagingError> {

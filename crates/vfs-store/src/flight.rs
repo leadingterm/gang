@@ -223,21 +223,27 @@ where
     where
         Run: Future<Output = Value> + Send + 'static,
     {
-        match self.join_if(key, all_jobs, scope, || true, run) {
+        match self.join_if(
+            key,
+            all_jobs,
+            scope,
+            || true,
+            |jobs| async move { run(jobs).await },
+        ) {
             Some(joined) => joined,
             None => unreachable!("unconditional predicate always allows flight creation"),
         }
     }
 
     /// Joins an existing open flight for `key`, or creates a new one if `allow_create()` returns
-    /// `true` under the shard lock. `run` is never invoked while holding the shard lock.
+    /// `true` under the shard lock. Only the future constructor runs under that lock.
     pub(crate) fn join_if<Run>(
         &self,
         key: Key,
         all_jobs: &Arc<BlockingJobs>,
         scope: WorkScope,
         allow_create: impl FnOnce() -> bool,
-        run: impl FnOnce(Arc<BlockingJobs>) -> Run + Send + 'static,
+        make_work: impl FnOnce(Arc<BlockingJobs>) -> Run,
     ) -> Option<(Waiter<Key, Value>, bool)>
     where
         Run: Future<Output = Value> + Send + 'static,
@@ -274,14 +280,14 @@ where
         }));
         let jobs = all_jobs.child();
         let work_state = Arc::clone(&state);
-        let work_jobs = Arc::clone(&jobs);
+        let work = make_work(Arc::clone(&jobs));
         let active = Arc::new(Flight {
             key: key.clone(),
             index: Arc::downgrade(shard),
             state,
             jobs,
             work: async move {
-                let value = run(work_jobs).await;
+                let value = work.await;
                 work_state.lock().completed = true;
                 Arc::new(value)
             }

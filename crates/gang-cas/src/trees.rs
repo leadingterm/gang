@@ -1136,11 +1136,7 @@ fn build_and_publish_tree(
             let cas_blob = blob_path(cas.root(), CacheKey::new(file.digest, mode));
             match fs::hard_link(&cas_blob, &dest) {
                 Ok(()) => {}
-                Err(error) if is_link_fallback_errno(&error) => {
-                    if !cas.hardlink_or_reflink_to(file.digest, file.executable, &dest)? {
-                        return Err(PortError::NotFound(gang_spi::Subject::Blob(file.digest)));
-                    }
-                }
+                Err(error) if is_link_fallback_errno(&error) => return Ok(false),
                 Err(error) if error.kind() == io::ErrorKind::NotFound && !cas_blob.exists() => {
                     return Err(PortError::NotFound(gang_spi::Subject::Blob(file.digest)));
                 }

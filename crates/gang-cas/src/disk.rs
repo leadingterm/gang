@@ -14,9 +14,11 @@ use gang_spi::WorkerCacheStats;
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
 use gang_types::Digest;
 use rustix::fs::{FlockOperation, flock};
-use vfs_store::{BlockingScope, Capacity, ObjectStream, Quota, ResidentAdmissionMetrics, Store};
+use vfs_store::{
+    BlockingScope, Capacity, ObjectStream, OwnedCharge, Quota, ResidentAdmissionMetrics, Store,
+};
 
-use crate::layout::{self, GangLayout, blob_path, create_empty_file, hardlink_or_reflink_file};
+use crate::layout::{self, GangLayout};
 use crate::lru::{BlobMode, CacheKey, PinKind, ShardedLru};
 use crate::pins::CasPin;
 use crate::scratch::ScratchLedger;
@@ -38,6 +40,14 @@ impl<Q: Quota> Quota for ErasedQuota<Q> {
         self.0
             .reserve(bytes)
             .map(|charge| Box::new(charge) as Charge)
+    }
+
+    fn space_changed(&self) -> Option<&tokio::sync::Notify> {
+        self.0.space_changed()
+    }
+
+    fn scratch_deadline(&self) -> futures::future::BoxFuture<'_, ()> {
+        self.0.scratch_deadline()
     }
 }
 
@@ -257,7 +267,7 @@ impl DiskCas {
             .run(move |_| disk.inner.verified.open_local(key))
             .await
             .map_err(PortError::backend)?
-            .map_err(|error| map_store_error(digest, Arc::new(error)))?;
+            .map_err(|error| map_store_error(digest, error))?;
         Ok(self.pin_attempt(digest, executable))
     }
 
@@ -352,7 +362,7 @@ impl DiskCas {
             .verified
             .write_resident(key, stream, scope)
             .await
-            .map_err(|error| map_store_error(digest, Arc::new(error)))?;
+            .map_err(|error| map_store_error(digest, error))?;
         Ok(if admitted {
             WriteOutcome::Cached
         } else {
@@ -360,49 +370,20 @@ impl DiskCas {
         })
     }
 
-    /// Stages `(digest, executable)` at `dest` by reflinking (`ioctl_ficlone` on Linux /
-    /// `fclonefileat` on macOS) or hard-linking from `DiskCas`.
-    ///
-    /// Returns `Ok(true)` if materialized, or `Ok(false)` if the blob is absent from `DiskCas`.
-    /// Only the requested mode is materialized.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError`] if filesystem materialization fails.
-    pub fn hardlink_or_reflink_to(
+    pub(crate) fn materialize_input<Q: Quota>(
         &self,
         digest: Digest,
         executable: bool,
         dest: &Path,
-    ) -> Result<bool, PortError> {
-        let mode = BlobMode::from_executable(executable);
-        if digest.is_empty() {
-            create_empty_file(dest, mode).map_err(PortError::backend)?;
-            self.inner.stats.record_local_read(0);
-            return Ok(true);
-        }
-
-        let key = CacheKey::new(digest, mode);
-        let _pin = if let Some(pin) = self.inner.verified.pin_verified(key) {
-            pin
-        } else {
-            self.inner
-                .verified
-                .open_local(key)
-                .map_err(|error| map_store_error(digest, Arc::new(error)))?;
-            let Some(pin) = self.inner.verified.pin_verified(key) else {
-                return Ok(false);
-            };
-            pin
-        };
-        match hardlink_or_reflink_file(&blob_path(&self.inner.root, key), dest, mode) {
-            Ok(()) => {
-                self.inner.stats.record_local_read(digest.size());
-                Ok(true)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(PortError::backend(error)),
-        }
+        quota: &Q,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<OwnedCharge<Q::Charge>>, PortError> {
+        let key = CacheKey::new(digest, BlobMode::from_executable(executable));
+        self.inner
+            .verified
+            .materialize_resident(key, dest, quota, cancelled)
+            .map(|file| file.map(vfs_store::OwnedFile::adopt))
+            .map_err(|error| map_store_error(digest, error))
     }
 
     pub(crate) async fn read_mode(
@@ -422,7 +403,7 @@ impl DiskCas {
         let opened = tokio::task::spawn_blocking(move || owner.inner.verified.open_local(key))
             .await
             .map_err(PortError::backend)?
-            .map_err(|error| map_store_error(digest, Arc::new(error)))?;
+            .map_err(|error| map_store_error(digest, error))?;
         let Some(mut file) = opened else {
             return Ok(None);
         };
@@ -1061,7 +1042,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hardlink_or_reflink_stages_plain_and_executable() -> TestResult {
+    async fn staged_plain_and_executable_files_have_private_inodes() -> TestResult {
         let dir = TempDir::new()?;
         let cas = DiskCas::open(
             dir.path().join("cas"),
@@ -1076,22 +1057,29 @@ mod tests {
 
         let plain_dest = dir.path().join("work/plain");
         let exec_dest = dir.path().join("work/exec");
-        let empty_dest = dir.path().join("work/empty");
+        let reservation = cas.scratch().try_admit(0).map_err(|_| "no scratch space")?;
+        let quota = reservation.quota();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
 
-        assert!(cas.hardlink_or_reflink_to(digest, false, &plain_dest)?);
-        assert!(!cas.hardlink_or_reflink_to(digest, true, &exec_dest)?);
+        let _plain = cas
+            .materialize_input(digest, false, &plain_dest, &quota, &cancelled)?
+            .ok_or("missing plain blob")?;
+        assert!(
+            cas.materialize_input(digest, true, &exec_dest, &quota, &cancelled)?
+                .is_none()
+        );
         cas.write_with_mode(
             digest,
             BlobStream::from_bytes(Bytes::from_static(payload)),
             true,
         )
         .await?;
-        assert!(cas.hardlink_or_reflink_to(digest, true, &exec_dest)?);
-        assert!(cas.hardlink_or_reflink_to(Digest::EMPTY, false, &empty_dest)?);
+        let _exec = cas
+            .materialize_input(digest, true, &exec_dest, &quota, &cancelled)?
+            .ok_or("missing executable blob")?;
 
         assert_eq!(fs::read(&plain_dest)?, payload);
         assert_eq!(fs::read(&exec_dest)?, payload);
-        assert!(fs::read(&empty_dest)?.is_empty());
         assert_eq!(
             fs::metadata(&plain_dest)?.permissions().mode() & 0o777,
             0o444
@@ -1100,6 +1088,16 @@ mod tests {
             fs::metadata(&exec_dest)?.permissions().mode() & 0o777,
             0o555
         );
+        fs::set_permissions(&plain_dest, fs::Permissions::from_mode(0o600))?;
+        fs::write(&plain_dest, b"modified by action")?;
+        let source = blob_path(cas.root(), CacheKey::new(digest, BlobMode::Plain));
+        assert_eq!(fs::metadata(&source)?.permissions().mode() & 0o777, 0o444);
+        assert_eq!(fs::read(&source)?, payload);
+        let next = dir.path().join("next/plain");
+        let _next = cas
+            .materialize_input(digest, false, &next, &quota, &cancelled)?
+            .ok_or("missing plain blob on second attempt")?;
+        assert_eq!(fs::read(next)?, payload);
         Ok(())
     }
 

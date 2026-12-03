@@ -152,6 +152,12 @@ pub enum ConfigError {
         /// The sandbox the fleet names.
         key: String,
     },
+    /// A non-local fleet would run actions without host isolation.
+    #[error("fleet `{0}` uses the noop sandbox outside loopback-only Local Mode")]
+    #[fix(
+        "select sandbox = \"bwrap\" for this fleet; noop is for trusted, loopback-only Local Mode"
+    )]
+    NoopFleetRequiresLocal(FleetName),
     /// A provisioner rejects a combination of fleets.
     #[error("{0}")]
     #[fix("rename or reconfigure the fleets the message names")]

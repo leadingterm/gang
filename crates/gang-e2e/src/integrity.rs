@@ -14,7 +14,7 @@ use crate::verdict;
 /// # Errors
 ///
 /// When the server cannot be started, Bazel cannot be run, or a probe report cannot be read.
-pub fn input_integrity<S: System>(system: &S, variant: &Variant) -> Result<Vec<Check>> {
+pub fn input_integrity<S: System>(system: &S) -> Result<Vec<Check>> {
     system.start_server()?;
     let outcome = system.build(&[Probe::Victim])?;
     let mut checks = Vec::new();
@@ -38,7 +38,7 @@ pub fn input_integrity<S: System>(system: &S, variant: &Variant) -> Result<Vec<C
     let poison = PoisonReport::try_from(&system.report(Probe::Poison)?)?;
     checks.push(verdict::poison_attempted(&poison));
     let victim = VictimReport::try_from(&system.report(Probe::Victim)?)?;
-    checks.push(verdict::input_integrity(variant.input_links, &victim));
+    checks.push(verdict::input_integrity(&victim));
     Ok(checks)
 }
 

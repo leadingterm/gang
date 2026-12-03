@@ -7,7 +7,7 @@ use gang_config::{Document, GangConfig};
 
 use crate::errors::{MainError, Result};
 use crate::local_record::ServerDirectory;
-use crate::plugins::{Plugins, local_state_dir};
+use crate::plugins::{Plugins, ProvisionerConfig, SandboxKey, local_state_dir};
 use crate::workspace;
 
 /// A validated `gang.toml` and the absolute path it was read from.
@@ -59,10 +59,25 @@ impl LoadedConfig {
                     path: absolute.clone(),
                     source,
                 })?;
-        Ok(Self {
-            path: absolute,
-            config,
-        })
+        Self::validated(absolute, config)
+    }
+
+    fn validated(path: PathBuf, config: GangConfig<Plugins>) -> Result<Self> {
+        let trusted_local = matches!(config.provisioner, ProvisionerConfig::Local(_))
+            && config.listen.ip().is_loopback()
+            && config.worker_listen.ip().is_loopback();
+        if !trusted_local
+            && let Some(fleet) = config
+                .fleets
+                .iter()
+                .find(|fleet| matches!(fleet.sandbox, SandboxKey::Noop))
+        {
+            return Err(MainError::ParseConfig {
+                path,
+                source: gang_config::ConfigError::NoopFleetRequiresLocal(fleet.policy.name.clone()),
+            });
+        }
+        Ok(Self { path, config })
     }
 
     /// Reads and validates the local configuration selected by `explicit` or by the workspace,
@@ -102,10 +117,7 @@ impl LoadedConfig {
                 path: absolute.clone(),
                 source,
             })?;
-        let loaded = Self {
-            path: absolute,
-            config,
-        };
+        let loaded = Self::validated(absolute, config)?;
         let directory = loaded.local_directory()?;
         Ok((loaded, document, directory))
     }
@@ -294,6 +306,33 @@ required_claims = {}
         let loaded = LoadedConfig::load(&path).expect("valid configuration loads");
 
         assert_eq!(loaded.path, path);
+    }
+
+    #[test]
+    fn noop_requires_local_provisioning_and_loopback_listeners() {
+        use gang_types::Fix as _;
+
+        let path = PathBuf::from("gang.toml");
+        let local = VALID_LOCAL_CONFIG.replace("sandbox = \"bwrap\"", "sandbox = \"noop\"");
+        assert!(LoadedConfig::parse(path.clone(), &local).is_ok());
+        let public = local.replace("listen = \"127.0.0.1:9443\"", "listen = \"0.0.0.0:9443\"");
+        let aws = local
+            .replace(
+                "[provisioner.local]\nstate_dir = \"/tmp/gang-local\"\nmock_imds_listen = \"127.0.0.1:16925\"",
+                "[fleets.options]\ncapacity = \"spot\"\n\n[provisioner.aws]\nregion = \"us-east-1\"\nscratch_mount_point = \"/mnt/scratch\"",
+            );
+        for nonlocal in [public, aws] {
+            let Err(MainError::ParseConfig { source, .. }) =
+                LoadedConfig::parse(path.clone(), &nonlocal)
+            else {
+                panic!("non-local noop fleet was not rejected during configuration load");
+            };
+            assert!(
+                matches!(source, gang_config::ConfigError::NoopFleetRequiresLocal(ref fleet) if fleet.as_str() == "local-worker-x86-64"),
+                "{source:?}"
+            );
+            assert!(source.fix().is_some());
+        }
     }
 
     #[test]

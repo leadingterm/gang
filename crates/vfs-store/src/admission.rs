@@ -1,8 +1,8 @@
 //! Resident space held by transfers before they publish to the cache index.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
@@ -10,10 +10,11 @@ use crate::lru::IndexKey;
 
 #[derive(Debug, Default)]
 struct Counts {
-    reserved: AtomicU64,
+    stores: Mutex<Vec<Weak<AtomicU64>>>,
     oversized: AtomicU64,
     resident_full: AtomicU64,
     scratch_full: AtomicU64,
+    upload_scratch_full: AtomicU64,
     key_reserved: AtomicU64,
 }
 
@@ -30,8 +31,10 @@ pub struct ResidentAdmissionStats {
     pub oversized: u64,
     /// Objects refused because resident pins or other reservations occupied the space.
     pub resident_full: u64,
-    /// Objects refused by the physical scratch quota.
+    /// Fetches refused after waiting for physical scratch space.
     pub scratch_full: u64,
+    /// Uploads refused immediately by the physical scratch quota.
+    pub upload_scratch_full: u64,
     /// Uploads refused because the same key already has a resident reservation.
     pub key_reserved: u64,
 }
@@ -41,16 +44,28 @@ impl ResidentAdmissionMetrics {
     #[must_use]
     pub fn sample(&self) -> ResidentAdmissionStats {
         ResidentAdmissionStats {
-            reserved_bytes: self.reserved_bytes(),
+            reserved_bytes: self
+                .0
+                .stores
+                .lock()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|store| store.load(Ordering::Relaxed))
+                .fold(0, u64::saturating_add),
             oversized: self.0.oversized.load(Ordering::Relaxed),
             resident_full: self.0.resident_full.load(Ordering::Relaxed),
             scratch_full: self.0.scratch_full.load(Ordering::Relaxed),
+            upload_scratch_full: self.0.upload_scratch_full.load(Ordering::Relaxed),
             key_reserved: self.0.key_reserved.load(Ordering::Relaxed),
         }
     }
 
-    fn reserved_bytes(&self) -> u64 {
-        self.0.reserved.load(Ordering::Relaxed)
+    fn register_store(&self) -> Arc<AtomicU64> {
+        let reserved = Arc::new(AtomicU64::new(0));
+        let mut stores = self.0.stores.lock();
+        stores.retain(|store| store.strong_count() != 0);
+        stores.push(Arc::downgrade(&reserved));
+        reserved
     }
 
     pub(crate) fn oversized(&self) {
@@ -65,6 +80,10 @@ impl ResidentAdmissionMetrics {
         self.0.scratch_full.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn upload_scratch_full(&self) {
+        self.0.upload_scratch_full.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn key_reserved(&self) {
         self.0.key_reserved.fetch_add(1, Ordering::Relaxed);
     }
@@ -77,19 +96,19 @@ struct Reserved {
 
 pub(crate) struct Admission<Key: IndexKey> {
     by_key: HashMap<Key, Reserved>,
-    metrics: ResidentAdmissionMetrics,
+    reserved: Arc<AtomicU64>,
 }
 
 impl<Key: IndexKey> Admission<Key> {
-    pub(crate) fn new(metrics: ResidentAdmissionMetrics) -> Self {
+    pub(crate) fn new(metrics: &ResidentAdmissionMetrics) -> Self {
         Self {
             by_key: HashMap::new(),
-            metrics,
+            reserved: metrics.register_store(),
         }
     }
 
     pub(crate) fn reserved_bytes(&self) -> u64 {
-        self.metrics.reserved_bytes()
+        self.reserved.load(Ordering::Relaxed)
     }
 
     pub(crate) fn contains(&self, key: &Key) -> bool {
@@ -108,7 +127,7 @@ impl<Key: IndexKey> Admission<Key> {
                 bytes: 0,
             });
             entry.bytes += bytes;
-            self.metrics.0.reserved.fetch_add(bytes, Ordering::Relaxed);
+            self.reserved.fetch_add(bytes, Ordering::Relaxed);
             Arc::clone(&entry.revoked)
         });
         ResidentReservation {
@@ -122,10 +141,7 @@ impl<Key: IndexKey> Admission<Key> {
     pub(crate) fn revoke(&mut self, key: Key) {
         if let Some(entry) = self.by_key.remove(&key) {
             entry.revoked.store(true, Ordering::Release);
-            self.metrics
-                .0
-                .reserved
-                .fetch_sub(entry.bytes, Ordering::Relaxed);
+            self.reserved.fetch_sub(entry.bytes, Ordering::Relaxed);
         }
     }
 
@@ -137,7 +153,7 @@ impl<Key: IndexKey> Admission<Key> {
             return;
         }
         entry.bytes -= bytes;
-        self.metrics.0.reserved.fetch_sub(bytes, Ordering::Relaxed);
+        self.reserved.fetch_sub(bytes, Ordering::Relaxed);
         if entry.bytes == 0 {
             self.by_key.remove(&key);
         }

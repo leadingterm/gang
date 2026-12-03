@@ -293,6 +293,7 @@ pub(crate) fn register_admission_metrics() -> ResidentAdmissionMetrics {
                 ("resident_full", stats.resident_full),
                 ("key_reserved", stats.key_reserved),
                 ("scratch_full", stats.scratch_full),
+                ("upload_scratch_full", stats.upload_scratch_full),
             ] {
                 observer.observe(count, &[KeyValue::new("reason", reason)]);
             }
@@ -519,7 +520,8 @@ where
     )
     .await?;
 
-    let disk_reservations = ScratchLedger::new(spec.work_directory.clone());
+    let disk_reservations = ScratchLedger::new(spec.work_directory.clone())
+        .with_scratch_wait(clock.clone(), spec.worker.scratch_wait.get());
     let disk_cas = DiskCas::open_with_admission_metrics(
         &spec.fast_cas_directory,
         spec.fast_cas_budget.get(),

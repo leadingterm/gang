@@ -227,7 +227,7 @@ fn fhs_tools_checks(behaviour: Behaviour) -> gang_e2e::Result<Vec<Check>> {
 /// says.
 fn integrity_checks(behaviour: Behaviour) -> gang_e2e::Result<Vec<Check>> {
     let variant = baseline(Sandbox::Bwrap);
-    input_integrity(&Simulation::new(&variant, behaviour), &variant)
+    input_integrity(&Simulation::new(&variant, behaviour))
 }
 
 /// The verdicts of the restart scenario against a simulation that behaves as `behaviour` says and
@@ -487,7 +487,7 @@ fn integrity_is_compliant_under_break_and_keep() {
             ..baseline(Sandbox::Bwrap)
         };
         let system = Simulation::new(&variant, Behaviour::COMPLIANT);
-        assert_compliant(&input_integrity(&system, &variant).expect("the integrity scenario runs"));
+        assert_compliant(&input_integrity(&system).expect("the integrity scenario runs"));
     }
 }
 

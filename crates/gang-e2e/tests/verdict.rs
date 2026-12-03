@@ -440,28 +440,15 @@ fn remote_execution_failure_quotes_only_the_last_lines_of_the_build_output() {
 }
 
 #[test]
-fn input_integrity_break_passes_when_the_later_action_sees_no_change() {
-    let check = verdict::input_integrity(InputLinks::Break, &VictimReport { poisoned: false });
+fn input_integrity_passes_when_the_later_action_sees_no_change() {
+    let check = verdict::input_integrity(&VictimReport { poisoned: false });
     assert_eq!(check.name, names::integrity::NO_ALTERATION);
     assert!(check.is_passed());
 }
 
 #[test]
-fn input_integrity_break_fails_when_the_later_action_sees_the_change() {
-    let check = verdict::input_integrity(InputLinks::Break, &VictimReport { poisoned: true });
-    assert!(check.is_failure());
-}
-
-#[test]
-fn input_integrity_keep_passes_when_the_control_is_poisoned() {
-    let check = verdict::input_integrity(InputLinks::Keep, &VictimReport { poisoned: true });
-    assert_eq!(check.name, names::integrity::KEEP_CONTROL);
-    assert!(check.is_passed());
-}
-
-#[test]
-fn input_integrity_keep_fails_when_the_control_is_not_poisoned() {
-    let check = verdict::input_integrity(InputLinks::Keep, &VictimReport { poisoned: false });
+fn input_integrity_fails_when_the_later_action_sees_the_change() {
+    let check = verdict::input_integrity(&VictimReport { poisoned: true });
     assert!(check.is_failure());
 }
 

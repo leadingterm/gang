@@ -1,7 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures::future::BoxFuture;
+use gang_clock::Clock;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use vfs_store::{Capacity, QuotaCharge};
 
 type FreeBytes = dyn Fn(&Path) -> Option<u64> + Send + Sync;
@@ -10,6 +14,7 @@ struct Ledger {
     root: PathBuf,
     free_bytes: Box<FreeBytes>,
     state: Mutex<LedgerState>,
+    changed: Notify,
 }
 
 #[derive(Default)]
@@ -25,6 +30,7 @@ struct LedgerState {
 #[derive(Clone)]
 pub struct ScratchLedger {
     ledger: Arc<Ledger>,
+    wait: Option<(Arc<dyn Clock>, Duration)>,
 }
 
 impl ScratchLedger {
@@ -47,8 +53,17 @@ impl ScratchLedger {
                 root,
                 free_bytes: Box::new(free_bytes),
                 state: Mutex::new(LedgerState::default()),
+                changed: Notify::new(),
             }),
+            wait: None,
         }
+    }
+
+    /// Sets the download wait bound and its time source for quotas issued by this ledger.
+    #[must_use]
+    pub fn with_scratch_wait(mut self, clock: impl Clock + 'static, timeout: Duration) -> Self {
+        self.wait = Some((Arc::new(clock), timeout));
+        self
     }
 
     /// Admits an attempt against unused and pending promises and store pending bytes.
@@ -88,7 +103,7 @@ impl ScratchLedger {
     #[must_use]
     pub fn store_quota(&self) -> StoreQuota {
         StoreQuota {
-            ledger: Arc::clone(&self.ledger),
+            scratch: self.clone(),
         }
     }
 
@@ -153,6 +168,7 @@ impl Drop for AttemptReservation {
         state.closed = true;
         self.attempt.ledger.state.lock().attempt_promised -= state.unused;
         state.unused = 0;
+        self.attempt.ledger.changed.notify_waiters();
     }
 }
 
@@ -252,6 +268,7 @@ impl Drop for ScratchCharge {
         let mut state = self.attempt.state.lock();
         if self.allocated {
             state.owned -= self.bytes;
+            self.attempt.ledger.changed.notify_waiters();
             return;
         }
         state.pending -= self.bytes;
@@ -262,6 +279,7 @@ impl Drop for ScratchCharge {
         } else {
             state.unused += self.bytes;
         }
+        self.attempt.ledger.changed.notify_waiters();
     }
 }
 
@@ -283,7 +301,7 @@ pub struct ScratchUsage {
 /// Cloneable quota for shared-store allocations independent of attempts.
 #[derive(Clone)]
 pub struct StoreQuota {
-    ledger: Arc<Ledger>,
+    scratch: ScratchLedger,
 }
 
 impl vfs_store::Quota for StoreQuota {
@@ -291,8 +309,9 @@ impl vfs_store::Quota for StoreQuota {
 
     fn reserve(&self, bytes: u64) -> Result<StoreCharge, Capacity> {
         let fail = || Capacity::Volume { requested: bytes };
-        let free = (self.ledger.free_bytes)(&self.ledger.root).unwrap_or(0);
-        let mut state = self.ledger.state.lock();
+        let ledger = &self.scratch.ledger;
+        let free = (ledger.free_bytes)(&ledger.root).unwrap_or(0);
+        let mut state = ledger.state.lock();
         let physical_pending = state
             .attempt_pending
             .checked_add(state.store_pending)
@@ -306,10 +325,24 @@ impl vfs_store::Quota for StoreQuota {
         state.store_pending = pending;
         state.store_peak = state.store_peak.max(used);
         Ok(StoreCharge {
-            ledger: Arc::clone(&self.ledger),
+            ledger: Arc::clone(ledger),
             bytes,
             allocated: false,
         })
+    }
+
+    fn space_changed(&self) -> Option<&Notify> {
+        self.scratch
+            .wait
+            .as_ref()
+            .map(|_| &self.scratch.ledger.changed)
+    }
+
+    fn scratch_deadline(&self) -> BoxFuture<'_, ()> {
+        self.scratch.wait.as_ref().map_or_else(
+            || Box::pin(std::future::ready(())) as BoxFuture<'_, ()>,
+            |(clock, timeout)| Box::pin(clock.sleep(*timeout)),
+        )
     }
 }
 
@@ -340,6 +373,7 @@ impl Drop for StoreCharge {
         } else {
             state.store_pending -= self.bytes;
         }
+        self.ledger.changed.notify_waiters();
     }
 }
 

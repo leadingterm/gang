@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionConfig {
-    /// Whether action inputs stay hard links to the cached files. Defaults to `keep`.
+    /// Whether `gang exec` detaches preexisting hard links. Worker-staged inputs are private.
     #[serde(default)]
     pub input_links: InputLinks,
     /// How read-only input trees are staged into an action directory. Defaults to `bind`.
@@ -17,11 +17,11 @@ pub struct ExecutionConfig {
     pub egress: Option<gang_types::PublicEgressPolicy>,
 }
 
-/// Whether `gang exec` leaves an action's inputs hard-linked to the cached files.
+/// How `gang exec` treats preexisting hard links in its action directory.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputLinks {
-    /// Inputs stay hard links to the cached files from the worker cache.
+    /// Do not walk the action directory to detach hard links.
     #[default]
     Keep,
     /// Every hard-linked input is replaced by a reflink or copy before the action runs.
@@ -35,7 +35,7 @@ pub enum InputTrees {
     /// Read-only input trees are bind-mounted when the sandbox supports read-only binds.
     #[default]
     Bind,
-    /// Input trees are hard-linked into the action directory with no tree cache.
+    /// Stage private action files without binding cached input trees.
     Link,
 }
 

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 /// Number of independent LRU shards, keyed by the first nibble of the key shard byte.
 pub const SHARD_COUNT: usize = 16;
@@ -353,6 +354,7 @@ pub struct ShardedLru<Key: IndexKey> {
     evictions: AtomicU64,
     evicted_bytes: AtomicU64,
     entry_count: AtomicU64,
+    evictable: Notify,
 }
 
 impl<Key: IndexKey> Default for ShardedLru<Key> {
@@ -375,6 +377,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
             entry_count: AtomicU64::new(0),
+            evictable: Notify::new(),
         }
     }
 
@@ -772,8 +775,13 @@ impl<Key: IndexKey> ShardedLru<Key> {
                     });
             node.stamp = stamp;
             shard.link_front(idx);
+            self.evictable.notify_waiters();
         }
         true
+    }
+
+    pub(crate) const fn evictable(&self) -> &Notify {
+        &self.evictable
     }
 
     /// Evicts unpinned entries in global LRU order until `size_bytes <= target_bytes` or no

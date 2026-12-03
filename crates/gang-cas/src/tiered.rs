@@ -106,7 +106,7 @@ impl std::error::Error for SharedPortError {
 
 /// The scratch charge backing a verified file adopted into an eager attempt directory.
 pub struct OwnedInput {
-    _charge: OwnedCharge<Charge>,
+    _charge: Option<OwnedCharge<Charge>>,
 }
 
 impl fmt::Debug for OwnedInput {
@@ -395,9 +395,36 @@ where
         Ok(owned
             .into_iter()
             .map(|file| OwnedInput {
-                _charge: file.adopt(),
+                _charge: Some(file.adopt()),
             })
             .collect())
+    }
+
+    /// Stages a resident object into a private action inode without fetching it again.
+    /// Returns `None` if the object is absent from the resident cache.
+    ///
+    /// # Errors
+    /// Returns storage, capacity, or cancellation errors.
+    pub fn materialize_input(
+        &self,
+        digest: Digest,
+        destination: &Path,
+        executable: bool,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<OwnedInput>, PortError> {
+        if digest.is_empty() {
+            crate::layout::create_empty_file(destination, BlobMode::from_executable(executable))
+                .map_err(PortError::backend)?;
+            self.disk().stats().record_local_read(0);
+            return Ok(Some(OwnedInput { _charge: None }));
+        }
+        self.disk()
+            .materialize_input(digest, executable, destination, self.attempt()?, cancelled)
+            .map(|charge| {
+                charge.map(|charge| OwnedInput {
+                    _charge: Some(charge),
+                })
+            })
     }
 
     async fn acquire_resident(&self, key: CacheKey) -> Result<Option<FileLease>, PortError> {
@@ -554,12 +581,9 @@ where
     }
 }
 
-pub(crate) fn map_store_error(
-    digest: Digest,
-    error: Arc<StoreError<SharedPortError>>,
-) -> PortError {
-    match error.as_ref() {
-        StoreError::Upstream(source) => source.clone().into_port_error(),
+pub(crate) fn map_store_error(digest: Digest, error: StoreError<SharedPortError>) -> PortError {
+    match error {
+        StoreError::Upstream(source) => (*source).clone().into_port_error(),
         StoreError::Missing => PortError::NotFound(gang_spi::Subject::Blob(digest)),
         StoreError::Corrupt => PortError::rejected(Rejection::DigestMismatch, error),
         // Non-retryable at the worker/VFS boundary (`ViewError::Denied`); if a future Gang
@@ -568,14 +592,14 @@ pub(crate) fn map_store_error(
         StoreError::Interrupted => PortError::unavailable(error),
         StoreError::Capacity(Capacity::Reservation { required }) => PortError::rejected(
             Rejection::AttemptScratchQuota {
-                required_bytes: *required,
+                required_bytes: required,
             },
             error,
         ),
         StoreError::Capacity(Capacity::Volume { .. }) => {
             PortError::rejected(Rejection::ResourceExhausted, error)
         }
-        StoreError::Io(cause) if cause.kind() == io::ErrorKind::StorageFull => {
+        StoreError::Io(ref cause) if cause.kind() == io::ErrorKind::StorageFull => {
             PortError::rejected(Rejection::ResourceExhausted, error)
         }
         StoreError::Io(_) => PortError::backend(error),
@@ -859,7 +883,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::{FetchOutcome, ReadStats, TestQuota, Tiered};
-    use crate::disk::DiskCas;
+    use crate::disk::{DiskCas, WriteOutcome};
 
     struct TempDir {
         directory: tempfile::TempDir,
@@ -1513,7 +1537,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_flight_fetch_adopts_a_concurrently_published_residency() -> TestResult {
+    async fn same_key_upload_leaves_an_in_flight_fetch_to_publish() -> TestResult {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             use vfs_mount::ContentLease as _;
 
@@ -1534,21 +1558,26 @@ mod tests {
                 result = &mut fetch => panic!("fetch escaped gate: {result:?}"),
             }
             assert_eq!(ledger.store_usage().promised, digest.size());
-            disk.write_with_mode(
-                digest,
-                BlobStream::from_bytes(Bytes::from_static(data)),
-                false,
-            )
-            .await?;
+            assert_eq!(
+                disk.write_with_mode(
+                    digest,
+                    BlobStream::from_bytes(Bytes::from_static(data)),
+                    false,
+                )
+                .await?,
+                WriteOutcome::Bypassed
+            );
+            assert_eq!(disk.resident_admission_metrics().sample().key_reserved, 1);
             let path = crate::blob_path(
                 disk.root(),
                 crate::CacheKey::new(digest, crate::BlobMode::Plain),
             );
-            let published = fs::metadata(path)?.ino();
+            assert!(!path.exists());
             release.notify_one();
 
             let lease = fetch.await?;
             assert!(lease.is_resident());
+            let published = fs::metadata(path)?.ino();
             assert_eq!(
                 fs::File::from(lease.fd().try_clone_to_owned()?)
                     .metadata()?
@@ -1556,6 +1585,7 @@ mod tests {
                 published
             );
             assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+            drop(lease);
             assert_eq!(
                 ledger.store_usage().promised + ledger.store_usage().owned,
                 0
@@ -1693,10 +1723,8 @@ mod tests {
     #[test]
     fn purged_store_error_maps_to_non_retryable_policy_denied() {
         let digest = Digest::from_bytes(b"purged");
-        let purged = super::map_store_error(
-            digest,
-            Arc::new(vfs_store::StoreError::Purged { generation: 42 }),
-        );
+        let purged =
+            super::map_store_error(digest, vfs_store::StoreError::Purged { generation: 42 });
         assert!(matches!(
             purged,
             PortError::Rejected {
@@ -1704,8 +1732,7 @@ mod tests {
                 ..
             }
         ));
-        let interrupted =
-            super::map_store_error(digest, Arc::new(vfs_store::StoreError::Interrupted));
+        let interrupted = super::map_store_error(digest, vfs_store::StoreError::Interrupted);
         assert!(matches!(interrupted, PortError::Unavailable { .. }));
     }
 }
