@@ -14,11 +14,11 @@ sh_test(
     srcs = ["reviewed-plan_test.sh"],
     data = [
         "reviewed-plan.sh",
-        "@import_test_tools//:jq",
+        "//bazel/test_bins:jq",
     ],
     env = {
         "REVIEWED_PLAN": "$(rootpath reviewed-plan.sh)",
-        "REVIEWED_JQ": "$(rootpath @import_test_tools//:jq)",
+        "REVIEWED_JQ": "$(rootpath //bazel/test_bins:jq)",
     },
 )
 
@@ -29,11 +29,11 @@ sh_test(
     srcs = ["publish-amis_test.sh"],
     data = [
         "publish-amis.sh",
-        "@import_test_tools//:jq",
+        "//bazel/test_bins:jq",
     ],
     env = {
         "PUBLISH_AMIS": "$(rootpath publish-amis.sh)",
-        "PUBLISH_JQ": "$(rootpath @import_test_tools//:jq)",
+        "PUBLISH_JQ": "$(rootpath //bazel/test_bins:jq)",
     },
 )
 
@@ -44,12 +44,13 @@ sh_test(
     srcs = ["import-image_test.sh"],
     data = [
         "import-image.sh",
-        "@import_test_tools//:jq",
-        "@import_test_tools//:zstd",
+        "//bazel/test_bins:jq",
+        "//bazel/test_bins:zstd",
     ],
     env = {
         "IMPORT_IMAGE": "$(rootpath import-image.sh)",
-        "IMPORT_JQ": "$(rootpath @import_test_tools//:jq)",
+        "IMPORT_JQ": "$(rootpath //bazel/test_bins:jq)",
+        "IMPORT_ZSTD": "$(rootpath //bazel/test_bins:zstd)",
     },
 )
 
@@ -60,10 +61,10 @@ sh_test(
     srcs = ["verify-deployment_test.sh"],
     data = [
         "verify-deployment.sh",
-        "@import_test_tools//:jq",
+        "//bazel/test_bins:jq",
     ],
     env = {
         "VERIFY_DEPLOYMENT": "$(rootpath verify-deployment.sh)",
-        "VERIFY_JQ": "$(rootpath @import_test_tools//:jq)",
+        "VERIFY_JQ": "$(rootpath //bazel/test_bins:jq)",
     },
 )

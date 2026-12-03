@@ -1,0 +1,29 @@
+load(":exec_tool.bzl", "exec_tool")
+
+exports_files([
+    "exec_tool.bzl",
+    "zstd.BUILD",
+])
+
+alias(
+    name = "jq_binary",
+    actual = select({
+        "//bazel/platforms:linux_arm64": "@jq_linux_arm64//file:jq",
+        "//bazel/platforms:linux_x86_64": "@jq_linux_x86_64//file:jq",
+        "//bazel/platforms:macos_arm64": "@jq_macos_arm64//file:jq",
+    }),
+)
+
+exec_tool(
+    name = "jq",
+    testonly = True,
+    tool = ":jq_binary",
+    visibility = ["//infra/scripts:__pkg__"],
+)
+
+exec_tool(
+    name = "zstd",
+    testonly = True,
+    tool = "@zstd_test_source//:zstd",
+    visibility = ["//infra/scripts:__pkg__"],
+)
