@@ -250,7 +250,7 @@ async fn enters_starts_waits_and_leaves_in_order() -> Result<(), Box<dyn Error>>
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| {
+            publish_cgroup: |_: &Path| {
                 log.record("publish_cgroup");
                 Ok(())
             },
@@ -300,7 +300,7 @@ async fn failed_publication_prevents_sandbox_start() -> Result<(), Box<dyn Error
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| {
+            publish_cgroup: |_: &Path| {
                 log.record("publish_cgroup");
                 Err(io::Error::other("publication failed"))
             },
@@ -330,7 +330,7 @@ async fn without_limits_neither_enters_nor_leaves() -> Result<(), Box<dyn Error>
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || {
                 log.record("leave_action_group");
@@ -372,7 +372,7 @@ async fn leave_action_group_failure_drops_action_and_leaves_scope() -> Result<()
                 &action,
                 &mut no_terminations(),
                 ExecutionHooks {
-                    publish_cgroup: |_| Ok(()),
+                    publish_cgroup: |_: &Path| Ok(()),
                     publish_pid: |_| {},
                     leave_action_group: || {
                         log.record("leave_action_group");
@@ -428,7 +428,7 @@ async fn pending_termination_prevents_start_with_and_without_limits() -> Result<
                 &action,
                 &mut receiver,
                 ExecutionHooks {
-                    publish_cgroup: |_| Ok(()),
+                    publish_cgroup: |_: &Path| Ok(()),
                     publish_pid: |_| {},
                     leave_action_group: || {
                         log.record("leave_action_group");
@@ -480,7 +480,7 @@ async fn termination_during_startup_drops_start_and_leaves_scope() -> Result<(),
                 &action,
                 &mut terminations,
                 ExecutionHooks {
-                    publish_cgroup: |_| Ok(()),
+                    publish_cgroup: |_: &Path| Ok(()),
                     publish_pid: |_| {},
                     leave_action_group: || {
                         log.record("leave_action_group");
@@ -551,7 +551,7 @@ async fn signal_error_during_startup_drops_start_and_preserves_usage() -> Result
                 &action,
                 &mut terminations,
                 ExecutionHooks {
-                    publish_cgroup: |_| Ok(()),
+                    publish_cgroup: |_: &Path| Ok(()),
                     publish_pid: |_| {},
                     leave_action_group: || {
                         log.record("leave_action_group");
@@ -609,7 +609,7 @@ async fn signal_stream_error_prevents_start_and_leaves_scope() -> Result<(), Box
             &action,
             &mut terminations,
             ExecutionHooks {
-                publish_cgroup: |_| Ok(()),
+                publish_cgroup: |_: &Path| Ok(()),
                 publish_pid: |_| {},
                 leave_action_group: || {
                     log.record("leave_action_group");
@@ -656,7 +656,7 @@ async fn an_action_in_its_own_group_keeps_gang_exec_in_the_action_group()
             &action,
             &mut terminations,
             ExecutionHooks {
-                publish_cgroup: |_| Ok(()),
+                publish_cgroup: |_: &Path| Ok(()),
                 publish_pid: |_| {},
                 leave_action_group: || {
                     log.record("leave_action_group");
@@ -694,7 +694,7 @@ async fn leaves_the_scope_when_the_sandbox_fails_to_start() -> Result<(), Box<dy
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -731,7 +731,7 @@ async fn a_failing_wait_while_limits_are_active_is_a_sandbox_error_and_the_scope
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -774,7 +774,7 @@ async fn leave_failure_after_success_is_a_limits_error() -> Result<(), Box<dyn E
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -817,7 +817,7 @@ async fn sandbox_error_wins_over_leave_error() -> Result<(), Box<dyn Error>> {
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -851,7 +851,7 @@ async fn enter_failure_never_starts_the_sandbox() -> Result<(), Box<dyn Error>> 
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -891,7 +891,7 @@ async fn break_leaves_one_link_per_file_before_the_sandbox_starts() -> Result<()
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -921,7 +921,7 @@ async fn breaks_links_under_the_action_directory_outside_the_working_directory()
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -957,7 +957,7 @@ async fn keep_leaves_hard_links_in_place() -> Result<(), Box<dyn Error>> {
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -988,7 +988,7 @@ async fn break_failure_never_starts_the_sandbox() -> Result<(), Box<dyn Error>> 
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -1030,7 +1030,7 @@ async fn a_termination_while_waiting_is_relayed_and_the_action_outcome_is_report
         &action,
         &mut terminations,
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -1066,7 +1066,7 @@ async fn a_relayed_termination_still_leaves_the_limits_scope() -> Result<(), Box
         &action,
         &mut terminations,
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -1098,7 +1098,7 @@ async fn the_action_starts_through_the_scope_launcher() -> Result<(), Box<dyn Er
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
@@ -1126,7 +1126,7 @@ async fn without_limits_the_action_starts_without_a_launcher() -> Result<(), Box
         &action,
         &mut no_terminations(),
         ExecutionHooks {
-            publish_cgroup: |_| Ok(()),
+            publish_cgroup: |_: &Path| Ok(()),
             publish_pid: |_| {},
             leave_action_group: || Ok(()),
             cleanup_action_group: || Ok(()),
