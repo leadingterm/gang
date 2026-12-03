@@ -31,8 +31,7 @@ use gang_reapi::google::longrunning::{
 use gang_reapi::google::rpc::{Code as RpcCode, ErrorInfo, Status as RpcStatus};
 use gang_reapi::to_proto;
 use gang_scheduler::{
-    AdmissionError, AdmissionRequest, ExecuteError, OperationUpdate, TerminalFailure,
-    WorkerFailure, WorkerFailureCode,
+    AdmissionError, AdmissionRequest, ExecuteError, OperationUpdate, TerminalFailure, WorkerFailure,
 };
 use gang_spi::{ActionStore, Authenticated, BlobStream, ByteRange, ContentStore, Origin};
 use gang_types::{
@@ -48,6 +47,7 @@ use crate::controller::{ControllerExecuteError, ControllerHandle};
 use crate::handoff::HandOff;
 use crate::observer::{ENDUSER_ID, origin as build_origin};
 use crate::reapi_cas::{map_port_error, parse_proto_digest, validate_sha256_function};
+use crate::worker_service::worker_failure_rpc_code;
 
 /// Default interval between keepalive `Operation` frames on an idle stream.
 const DEFAULT_KEEPALIVE_INTERVAL: NonZeroDuration = NonZeroDuration::from_secs(30);
@@ -442,10 +442,7 @@ fn terminal_failure_status(failure: &TerminalFailure, service_domain: Option<&st
 }
 
 fn worker_failure_status(failure: &WorkerFailure, service_domain: Option<&str>) -> RpcStatus {
-    let code = match failure.code {
-        WorkerFailureCode::DiskShortage => RpcCode::ResourceExhausted as i32,
-        WorkerFailureCode::Retryable(code) | WorkerFailureCode::Permanent(code) => code,
-    };
+    let code = worker_failure_rpc_code(failure.code);
     let mut details: Vec<_> = failure
         .details
         .iter()
