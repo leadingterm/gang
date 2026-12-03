@@ -1,6 +1,6 @@
 {pkgs}: let
   inherit (pkgs) lib;
-  rootPackages = ["bash" "coreutils" "findutils" "grep" "sed" "gawk" "diffutils" "tar" "gzip" "zip" "unzip" "patch" "bzip2" "xz-utils"];
+  rootPackages = ["bash" "coreutils" "findutils" "grep" "sed" "gawk" "diffutils" "tar" "gzip" "zip" "unzip" "patch" "bzip2" "xz-utils" "file" "libmagic-mgc"];
   tree = arch: let
     debs = lib.flatten (import (./. + "/debs-${arch}.nix") {inherit (pkgs) fetchurl;});
   in

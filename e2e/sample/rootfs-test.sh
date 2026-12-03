@@ -16,5 +16,6 @@ PATH=/bin:/usr/bin /bin/bash -c 'set -eu; command -v bash >/dev/null; command -v
 env -u PATH /bin/bash -c 'set -eu; [ "$(printf ok)" = ok ]'
 "$TEST_SRCDIR/$TEST_WORKSPACE/action-environment-probe" --gang-e2e-action-environment-probe roots
 if SSL_CERT_FILE=/missing-ca-file SSL_CERT_DIR=/missing-ca-dir "$TEST_SRCDIR/$TEST_WORKSPACE/action-environment-probe" --gang-e2e-action-environment-probe roots; then exit 1; fi
-# Exercise Bazel test-setup's undeclared-output zip handling.
+# Exercise Bazel test-setup's undeclared-output manifest with a type from libmagic's database.
 printf 'rootfs\n' > "$TEST_UNDECLARED_OUTPUTS_DIR/rootfs.txt"
+printf '%s' 'R0lGODlhAQABAIAAAAAAAP///yH5BAAAAAAALAAAAAABAAEAAAIBRAA7' | base64 -d > "$TEST_UNDECLARED_OUTPUTS_DIR/rootfs.gif"
