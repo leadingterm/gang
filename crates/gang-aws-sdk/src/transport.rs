@@ -248,7 +248,9 @@ mod tests {
                 });
                 let mut request = HttpRequest::new(SdkBody::empty());
                 request.set_uri(format!("http://{address}/"))?;
-                let response = data.spawn(async move { connector.call(request).await }).await??;
+                let response = data
+                    .spawn(async move { connector.call(request).await })
+                    .await??;
                 assert_eq!(response.status().as_u16(), 200);
                 server.await??;
                 Ok::<(), Box<dyn Error>>(())
@@ -257,11 +259,15 @@ mod tests {
         })?;
         let events: Vec<_> = recorded.try_iter().collect();
         assert!(
-            events.iter().any(|(operation, _)| *operation == Operation::Call),
+            events
+                .iter()
+                .any(|(operation, _)| *operation == Operation::Call),
             "missing connector call"
         );
         assert!(
-            events.iter().any(|(operation, _)| *operation == Operation::Poll),
+            events
+                .iter()
+                .any(|(operation, _)| *operation == Operation::Poll),
             "missing connector poll"
         );
         assert!(
