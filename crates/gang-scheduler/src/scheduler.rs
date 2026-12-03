@@ -1417,7 +1417,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::attempts::{KillReason, TerminalFailure};
+    use crate::attempts::{KillReason, TerminalFailure, WorkerFailure, WorkerFailureCode};
     use crate::escalation::{EscalationFailureReason, KillResource};
     use crate::handoff::RehomeReason;
     use crate::operations::OperationStage;
@@ -2624,9 +2624,11 @@ mod tests {
                 worker,
                 WorkerEvent::Completed(WorkerCompleted {
                     attempt_id,
-                    status: CompletionStatus::Failed {
+                    status: CompletionStatus::Failed(WorkerFailure {
+                        code: WorkerFailureCode::Unavailable,
                         message: "execution failed".to_owned(),
-                    },
+                        details: Vec::new(),
+                    }),
                     execution_timestamps: None,
                 }),
                 &mut out,

@@ -28,10 +28,11 @@ use gang_reapi::google::longrunning::{
     CancelOperationRequest, DeleteOperationRequest, GetOperationRequest, ListOperationsRequest,
     ListOperationsResponse, Operation, WaitOperationRequest, operation,
 };
-use gang_reapi::google::rpc::{Code as RpcCode, Status as RpcStatus};
+use gang_reapi::google::rpc::{Code as RpcCode, ErrorInfo, Status as RpcStatus};
 use gang_reapi::to_proto;
 use gang_scheduler::{
     AdmissionError, AdmissionRequest, ExecuteError, OperationUpdate, TerminalFailure,
+    WorkerFailure, WorkerFailureCode,
 };
 use gang_spi::{ActionStore, Authenticated, BlobStream, ByteRange, ContentStore, Origin};
 use gang_types::{
@@ -458,45 +459,59 @@ fn ok_rpc_status() -> RpcStatus {
     }
 }
 
-fn terminal_failure_message(failure: &TerminalFailure) -> String {
-    match failure {
-        TerminalFailure::MissingBlobs { message, .. } => message.clone(),
-        TerminalFailure::DeadlineExceeded { operation } => {
-            format!("action {operation} exceeded execution deadline")
-        }
-        TerminalFailure::Escalation(esc) => esc.to_string(),
-        TerminalFailure::GenericRetriesExhausted {
-            operation,
-            attempts,
-            message,
-        } => {
-            format!("action {operation} failed after {attempts} attempts: {message}")
-        }
-        TerminalFailure::WorkerLossExhausted { operation, losses } => {
-            format!("action {operation} lost {losses} workers before completion")
-        }
-    }
-}
-
 fn terminal_failure_status(failure: &TerminalFailure) -> RpcStatus {
-    if let TerminalFailure::MissingBlobs {
-        digests, message, ..
-    } = failure
-    {
-        return gang_reapi::missing_blobs_rpc_status(digests, message.clone());
-    }
-    let code = match failure {
-        TerminalFailure::DeadlineExceeded { .. } => RpcCode::DeadlineExceeded,
-        TerminalFailure::MissingBlobs { .. } | TerminalFailure::Escalation(_) => {
-            RpcCode::FailedPrecondition
+    let (code, message) = match failure {
+        TerminalFailure::Worker(failure) | TerminalFailure::MissingBlobs { failure, .. } => {
+            return worker_failure_status(failure);
         }
-        TerminalFailure::GenericRetriesExhausted { .. } => RpcCode::Internal,
-        TerminalFailure::WorkerLossExhausted { .. } => RpcCode::Unavailable,
+        TerminalFailure::DeadlineExceeded { operation } => (
+            RpcCode::DeadlineExceeded,
+            format!("action {operation} exceeded execution deadline"),
+        ),
+        TerminalFailure::Escalation(esc) => (RpcCode::FailedPrecondition, esc.to_string()),
+        TerminalFailure::WorkerLossExhausted { operation, losses } => (
+            RpcCode::Unavailable,
+            format!("action {operation} lost {losses} workers before completion"),
+        ),
     };
     RpcStatus {
         code: code as i32,
-        message: terminal_failure_message(failure),
+        message,
         details: Vec::new(),
+    }
+}
+
+fn worker_failure_status(failure: &WorkerFailure) -> RpcStatus {
+    let code = match failure.code {
+        WorkerFailureCode::Unavailable => RpcCode::Unavailable as i32,
+        WorkerFailureCode::Other(code) => code,
+    };
+    let mut details: Vec<_> = failure
+        .details
+        .iter()
+        .map(|detail| prost_types::Any {
+            type_url: detail.type_url.clone(),
+            value: detail.value.clone(),
+        })
+        .collect();
+    if !details
+        .iter()
+        .any(|detail| detail.type_url.ends_with("/google.rpc.ErrorInfo"))
+    {
+        let code = RpcCode::try_from(code).unwrap_or(RpcCode::Unknown);
+        details.push(pack_any(
+            "type.googleapis.com/google.rpc.ErrorInfo",
+            &ErrorInfo {
+                reason: format!("WORKER_{}", code.as_str_name()),
+                domain: "leadingterm.gang".to_owned(),
+                ..ErrorInfo::default()
+            },
+        ));
+    }
+    RpcStatus {
+        code,
+        message: failure.message.clone(),
+        details,
     }
 }
 
@@ -571,7 +586,7 @@ fn build_operation(
             let response = ExecuteResponse {
                 result: state.result.clone(),
                 cached_result: false,
-                status: Some(state.status.clone().unwrap_or_else(ok_rpc_status)),
+                status: Some(ok_rpc_status()),
                 ..Default::default()
             };
             (
@@ -583,11 +598,12 @@ fn build_operation(
             )
         }
         OperationUpdate::Failed(failure) => {
+            let status = terminal_failure_status(failure);
             let response = ExecuteResponse {
                 result: state.result.clone(),
                 cached_result: false,
-                status: Some(terminal_failure_status(failure)),
-                message: terminal_failure_message(failure),
+                message: status.message.clone(),
+                status: Some(status),
                 ..Default::default()
             };
             (
@@ -993,7 +1009,7 @@ mod tests {
         CancelOperationRequest, DeleteOperationRequest, GetOperationRequest, ListOperationsRequest,
         WaitOperationRequest, operation,
     };
-    use gang_reapi::google::rpc::Code as RpcCode;
+    use gang_reapi::google::rpc::{Code as RpcCode, ErrorInfo, RetryInfo, Status as RpcStatus};
     use gang_reapi::leadingterm::gang::worker::v1 as proto;
     use gang_reapi::to_proto;
     use gang_scheduler::{
@@ -1019,6 +1035,7 @@ mod tests {
         ActorConfig, CompletionPayload, ControllerRuntime, RegisteredWorker, WorkerOutbound,
     };
     use crate::controller::{ControllerHandle, LearnedSlot, spawn_controller};
+    use crate::worker_service::decode_worker_status;
 
     fn test_catalog() -> FleetCatalog {
         let fleet = FleetProperties::new(
@@ -1236,7 +1253,6 @@ mod tests {
                 }),
                 CompletionPayload {
                     result: Some(result),
-                    status: None,
                     exit_code: 0,
                     error: false,
                 },
@@ -1245,7 +1261,7 @@ mod tests {
             .expect("completed");
     }
 
-    async fn assert_disconnected_terminal(completion: Result<ActionResult, &str>) {
+    async fn assert_disconnected_terminal(completion: Result<ActionResult, RpcStatus>) {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
         let h = setup_service(&clock, None);
         let mut worker = h
@@ -1279,7 +1295,7 @@ mod tests {
             .expect("watch")
             .expect("operation");
         watch.close().await;
-        let attempts = complete_disconnected(&h, &clock, &mut worker, &completion).await;
+        complete_disconnected(&h, &clock, &mut worker, &completion).await;
         let response = terminal_replays(&h, &name, digest).await;
         match completion {
             Ok(mut expected) => {
@@ -1294,18 +1310,8 @@ mod tests {
                 assert_eq!(response.result, Some(expected));
                 assert_eq!(response.status, Some(super::ok_rpc_status()));
             }
-            Err(message) => {
-                assert_eq!(
-                    response.status,
-                    Some(gang_reapi::google::rpc::Status {
-                        code: RpcCode::Internal as i32,
-                        message: format!(
-                            "action {name} failed after {} attempts: {message}",
-                            attempts - 1
-                        ),
-                        details: Vec::new(),
-                    })
-                );
+            Err(status) => {
+                assert_eq!(response.status, Some(status));
                 assert!(response.result.is_none());
             }
         }
@@ -1317,14 +1323,15 @@ mod tests {
         h: &TestHarness,
         clock: &TestClock,
         worker: &mut RegisteredWorker,
-        completion: &Result<ActionResult, &str>,
-    ) -> u32 {
-        let attempts = if completion.is_ok() {
-            1
-        } else {
+        completion: &Result<ActionResult, RpcStatus>,
+    ) {
+        let attempts = if matches!(completion, Err(status) if status.code == RpcCode::Unavailable as i32)
+        {
             test_policy().actions.max_job_retries.get() + 1
+        } else {
+            1
         };
-        for _ in 0..attempts {
+        for attempt in 1..=attempts {
             let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
                 panic!("expected assignment");
             };
@@ -1353,9 +1360,13 @@ mod tests {
                 .expect("executed");
             let status = match completion {
                 Ok(_) => CompletionStatus::Ok,
-                Err(message) => CompletionStatus::Failed {
-                    message: (*message).to_owned(),
-                },
+                Err(status) if attempt < attempts => decode_worker_status(RpcStatus {
+                    code: status.code,
+                    message: "earlier transient failure".to_owned(),
+                    details: Vec::new(),
+                })
+                .expect("retryable status"),
+                Err(status) => decode_worker_status(status.clone()).expect("terminal status"),
             };
             h.controller
                 .worker_event_with_completion(
@@ -1367,7 +1378,6 @@ mod tests {
                     }),
                     CompletionPayload {
                         result: completion.as_ref().ok().cloned(),
-                        status: None,
                         exit_code: 7,
                         error: completion.is_err(),
                     },
@@ -1381,7 +1391,10 @@ mod tests {
             .register_worker(worker_reg("i-barrier", 10))
             .await
             .expect("barrier");
-        attempts
+        assert!(
+            worker.outbound.try_recv().is_err(),
+            "unexpected extra assignment"
+        );
     }
 
     async fn terminal_replays(h: &TestHarness, name: &str, digest: Digest) -> ExecuteResponse {
@@ -1432,8 +1445,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn disconnected_execute_retains_exact_failure() {
-        assert_disconnected_terminal(Err("upload failed permanently")).await;
+    async fn disconnected_execute_retains_unavailable_after_retries() {
+        let mut status = worker_error(RpcCode::Unavailable);
+        status.details.push(super::pack_any(
+            "type.googleapis.com/google.rpc.RetryInfo",
+            &RetryInfo {
+                retry_delay: Some(prost_types::Duration {
+                    seconds: 2,
+                    nanos: 0,
+                }),
+            },
+        ));
+        assert_disconnected_terminal(Err(status)).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn disconnected_execute_does_not_retry_data_loss_or_capacity() {
+        for code in [
+            RpcCode::DataLoss,
+            RpcCode::ResourceExhausted,
+            RpcCode::FailedPrecondition,
+        ] {
+            assert_disconnected_terminal(Err(worker_error(code))).await;
+        }
+    }
+
+    fn worker_error(code: RpcCode) -> RpcStatus {
+        RpcStatus {
+            code: code as i32,
+            message: "worker could not complete the attempt".to_owned(),
+            details: vec![super::pack_any(
+                "type.googleapis.com/google.rpc.ErrorInfo",
+                &ErrorInfo {
+                    reason: "ATTEMPT_FAILED".to_owned(),
+                    domain: "gang".to_owned(),
+                    ..ErrorInfo::default()
+                },
+            )],
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1722,15 +1771,15 @@ mod tests {
                 worker.key,
                 WorkerEvent::Completed(WorkerCompleted {
                     attempt_id,
-                    status: CompletionStatus::MissingBlobs {
-                        digests: vec![missing],
-                        message: "missing".to_owned(),
-                    },
+                    status: decode_worker_status(gang_reapi::missing_blobs_rpc_status(
+                        &[missing],
+                        "missing",
+                    ))
+                    .expect("missing status"),
                     execution_timestamps: None,
                 }),
                 CompletionPayload {
                     result: None,
-                    status: None,
                     exit_code: 0,
                     error: true,
                 },
@@ -1747,6 +1796,15 @@ mod tests {
         let status = response.status.expect("status");
         assert_eq!(status.code, RpcCode::FailedPrecondition as i32);
         assert_eq!(gang_reapi::extract_missing_blobs(&status), vec![missing]);
+        assert_eq!(status.message, "missing");
+        let error_info = status
+            .details
+            .iter()
+            .find(|detail| detail.type_url == "type.googleapis.com/google.rpc.ErrorInfo")
+            .expect("ErrorInfo");
+        let error_info = ErrorInfo::decode(error_info.value.as_slice()).expect("decode ErrorInfo");
+        assert_eq!(error_info.reason, "WORKER_FAILED_PRECONDITION");
+        assert_eq!(error_info.domain, "leadingterm.gang");
         assert!(worker.outbound.try_recv().is_err());
         h.controller.shutdown().await.expect("shutdown");
         h.task.await.expect("actor joined");

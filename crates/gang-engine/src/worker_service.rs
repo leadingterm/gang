@@ -26,6 +26,7 @@ use std::time::Duration;
 use futures::stream::{self, BoxStream};
 use gang_clock::{Clock, SystemClock, Timestamp};
 use gang_reapi::build::bazel::remote::execution::v2::ActionResult;
+use gang_reapi::google::rpc::{Code as RpcCode, Status as RpcStatus};
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::completed::Outcome as CompletedOutcome;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
@@ -35,7 +36,8 @@ use gang_reapi::leadingterm::gang::worker::v1::worker_service_server::{
 };
 use gang_scheduler::{
     AttemptUsage, CompletionStatus, DeclineReason, KillCause, RegisterError, RegistrationError,
-    WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey, WorkerRegistration,
+    WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
+    WorkerFailureDetail, WorkerKey, WorkerRegistration,
 };
 use gang_spi::WorkerCacheStats;
 use gang_types::{
@@ -851,7 +853,6 @@ fn parse_completed_frame(
             };
             let payload = CompletionPayload {
                 result: Some(action_result),
-                status: None,
                 exit_code,
                 error,
             };
@@ -860,35 +861,49 @@ fn parse_completed_frame(
         CompletedOutcome::Status(rpc_status) => {
             let execution_timestamps = meta.and_then(|m| m.timestamps);
             let exit_code = meta.map_or(0, |m| m.exit_code);
-            let message = if rpc_status.message.is_empty() {
-                format!(
-                    "worker completed attempt with status code {}",
-                    rpc_status.code
-                )
-            } else {
-                rpc_status.message.clone()
-            };
             let worker_completed = WorkerCompleted {
                 attempt_id,
-                status: {
-                    let digests = gang_reapi::extract_missing_blobs(&rpc_status);
-                    if digests.is_empty() {
-                        CompletionStatus::Failed { message }
-                    } else {
-                        CompletionStatus::MissingBlobs { digests, message }
-                    }
-                },
+                status: decode_worker_status(rpc_status).map_err(InboundError::Protocol)?,
                 execution_timestamps,
             };
             let payload = CompletionPayload {
                 result: None,
-                status: Some(rpc_status),
                 exit_code,
                 error: true,
             };
             Ok((worker_completed, payload))
         }
     }
+}
+
+pub(super) fn decode_worker_status(status: RpcStatus) -> Result<CompletionStatus, Status> {
+    let code = match RpcCode::try_from(status.code) {
+        Ok(RpcCode::Unavailable) => WorkerFailureCode::Unavailable,
+        Ok(RpcCode::Ok) | Err(_) => {
+            return Err(Status::invalid_argument(
+                "Completed status must have a non-OK RPC code",
+            ));
+        }
+        Ok(_) => WorkerFailureCode::Other(status.code),
+    };
+    let digests = gang_reapi::extract_missing_blobs(&status);
+    let failure = WorkerFailure {
+        code,
+        message: status.message,
+        details: status
+            .details
+            .into_iter()
+            .map(|detail| WorkerFailureDetail {
+                type_url: detail.type_url,
+                value: detail.value,
+            })
+            .collect(),
+    };
+    Ok(if digests.is_empty() {
+        CompletionStatus::Failed(failure)
+    } else {
+        CompletionStatus::MissingBlobs { digests, failure }
+    })
 }
 
 fn action_result_timestamps(result: &ActionResult) -> Option<(Timestamp, Timestamp)> {
@@ -1142,10 +1157,11 @@ mod tests {
         let completed = |attempt_id, digest| {
             WorkerEvent::Completed(WorkerCompleted {
                 attempt_id,
-                status: CompletionStatus::MissingBlobs {
-                    digests: vec![digest],
-                    message: "missing".to_owned(),
-                },
+                status: decode_worker_status(gang_reapi::missing_blobs_rpc_status(
+                    &[digest],
+                    "missing",
+                ))
+                .expect("missing blob status"),
                 execution_timestamps: None,
             })
         };
@@ -1339,7 +1355,53 @@ mod tests {
             outcome: Some(CompletedOutcome::Status(status)),
         };
         let (completed, _) = parse_completed_frame(frame, &mut HashMap::new()).expect("frame");
-        assert!(matches!(completed.status, CompletionStatus::Failed { .. }));
+        assert!(matches!(completed.status, CompletionStatus::Failed(_)));
+    }
+
+    #[test]
+    fn worker_completion_frame_preserves_unavailable_and_opaque_details() {
+        let frame = proto::Completed {
+            input_fetch: None,
+            attempt: AttemptId::from_random_bytes([34; 16]).to_string(),
+            outcome: Some(CompletedOutcome::Status(RpcStatus {
+                code: RpcCode::Unavailable as i32,
+                message: "upstream unavailable".to_owned(),
+                details: vec![prost_types::Any {
+                    type_url: "type.googleapis.com/example.WorkerDetail".to_owned(),
+                    value: vec![0x0a, 0x00],
+                }],
+            })),
+        };
+        let (completed, _) = parse_completed_frame(frame, &mut HashMap::new()).expect("frame");
+        assert_eq!(
+            completed.status,
+            CompletionStatus::Failed(WorkerFailure {
+                code: WorkerFailureCode::Unavailable,
+                message: "upstream unavailable".to_owned(),
+                details: vec![WorkerFailureDetail {
+                    type_url: "type.googleapis.com/example.WorkerDetail".to_owned(),
+                    value: vec![0x0a, 0x00],
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn completed_status_cannot_claim_success_or_an_unknown_code() {
+        for code in [RpcCode::Ok as i32, i32::MAX] {
+            let frame = proto::Completed {
+                input_fetch: None,
+                attempt: AttemptId::from_random_bytes([35; 16]).to_string(),
+                outcome: Some(CompletedOutcome::Status(RpcStatus {
+                    code,
+                    ..RpcStatus::default()
+                })),
+            };
+            assert!(matches!(
+                parse_completed_frame(frame, &mut HashMap::new()),
+                Err(InboundError::Protocol(status)) if status.code() == Code::InvalidArgument
+            ));
+        }
     }
 
     #[test]
@@ -1696,7 +1758,6 @@ mod tests {
         let terminal = wait_terminal(watch).await?;
         assert_eq!(terminal.update, OperationUpdate::Completed);
         assert_eq!(terminal.result, Some(expected_result));
-        assert_eq!(terminal.status, None);
         Ok(())
     }
 

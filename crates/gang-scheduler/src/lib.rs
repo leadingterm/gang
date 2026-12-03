@@ -40,7 +40,8 @@ pub use attempts::{
     AcceptOutcome, AckTimeoutOutcome, Attempt, AttemptDeadlineOutcome, AttemptKey, AttemptPhase,
     AttemptUsage, AttemptUsageUpdate, Attempts, CancelOutcome, CompletedOutcome, CompletedReport,
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport,
-    KillDirective, KillReason, PublishEvent, TerminalFailure, WorkerLossOutcome,
+    KillDirective, KillReason, PublishEvent, TerminalFailure, WorkerFailure, WorkerFailureCode,
+    WorkerFailureDetail, WorkerLossOutcome,
 };
 pub use capacity::{CapacityCatalog, CapacityError, FleetCapacity};
 pub use cordons::{Census, CordonError, CordonRegistry};

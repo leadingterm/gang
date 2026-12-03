@@ -31,7 +31,8 @@ mod harness {
         DeclineReason, Effect, Effects, ExecuteError, KillCause, Learned, Now, OperationKey,
         OperationStage, OperationUpdate, QueueKey, RegisterError, RehomeReason, RetryCounts,
         Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted, WorkerEvent, WorkerExecuted,
-        WorkerKey, WorkerRegistration, cmp_reserved_cpu_fraction, weight_for_reservation,
+        WorkerFailure, WorkerFailureCode, WorkerKey, WorkerRegistration, cmp_reserved_cpu_fraction,
+        weight_for_reservation,
     };
     use gang_spi::{
         ActionsView, ControllerDrain, LearnedHistory, ListingLimits, SchedulerSnapshot,
@@ -781,9 +782,11 @@ mod harness {
             let (worker, attempt_id, start_wall) = executed[self.rng.range(executed.len())].clone();
             let status = if self.rng.chance(1, 6) {
                 self.metrics.completed_fail += 1;
-                CompletionStatus::Failed {
+                CompletionStatus::Failed(WorkerFailure {
+                    code: WorkerFailureCode::Unavailable,
                     message: "simulated transient upload error".to_owned(),
-                }
+                    details: Vec::new(),
+                })
             } else {
                 self.metrics.completed_ok += 1;
                 CompletionStatus::Ok

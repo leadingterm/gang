@@ -398,7 +398,7 @@ There is no placement configuration knob.
 | ack timeout | worker-loss for this attempt (worker-loss budget); `Kill` sent best-effort |
 | `Executed { usage, kill }` | release CPU and memory (processes are gone); keep disk until `Completed`; record sketch sample; classify kill → escalation (§5.7) |
 | `Completed { result }` | release disk; `Publish(Completed)`; completion, duration and rate updates; `Observe` |
-| `Completed { status }` non-OK, not a resource kill | generic retry (`max_job_retries`) or terminal |
+| `Completed { status }` non-OK, not a resource kill | release reservations and apply the worker completion failure policy (SPEC §3.2) |
 | `attempt_deadline` passes | `Kill(DeadlineExceeded)`; terminal `DEADLINE_EXCEEDED`, no requeue (fork `0e75592a`); reservation released when the worker reports `Executed` or is lost |
 | worker disconnect / `worker_timeout` | every attempt requeued at original `seq` with the worker-loss budget (`max_worker_loss_retries`) and any promoted priority/weight |
 | no watcher for `client_action_timeout` | queued: drop; running: `Kill(Cancelled)`, terminal |
