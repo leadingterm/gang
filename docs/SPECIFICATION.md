@@ -1426,7 +1426,7 @@ streams and put events, scoped to its own group's streams. It cannot create grou
 put metric data.
 
 Fluent Bit retries independently of Gang, with a persistent journal cursor and a
-64 MiB per-output filesystem limit. At the limit it drops the oldest queued chunks and
+64 MB per-output filesystem limit. At the limit it drops the oldest queued chunks and
 counts their records in `fluentbit_output_dropped_records_total` (`127.0.0.1:2020/api/v1/metrics/prometheus`
 on the host). Delivery is best effort; instance termination can lose an unsent batch.
 Operators can read journals centrally after replacing instances with the new image and launch
