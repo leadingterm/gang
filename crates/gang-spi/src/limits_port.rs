@@ -1,10 +1,11 @@
 //! Action limits: the platform properties an action requests and the environment variables the worker exports them to.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gang_types::{Bytes, CpuWeight, NonZeroBytes};
+use gang_types::{BoundedDuration, Bytes, CpuWeight, NANOS_PER_MILLI, NonZeroBytes};
+use serde::{Deserialize, Serialize};
 
 use crate::{PortError, port};
 
@@ -95,6 +96,33 @@ pub struct ActionMemoryPool {
     pub cgroup: PathBuf,
     /// Actual kernel-enforced capacity after page rounding.
     pub capacity: NonZeroBytes,
+    /// Policy for reclaiming action scopes that did not drain before completion.
+    pub cleanup: CgroupCleanup,
+}
+
+/// Delay between cgroup reclaim attempts, in whole milliseconds from 1 ms to 60 s.
+pub type CgroupRetryInterval = BoundedDuration<NANOS_PER_MILLI, 1, 60_000>;
+
+/// Worker policy for deferred reclamation of action scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CgroupCleanup {
+    /// Delay between retries. Defaults to 250ms.
+    pub retry_interval: CgroupRetryInterval,
+    /// Retries after the initial removal attempt. Defaults to 40; zero disables retries.
+    pub max_retries: u16,
+    /// Distinct exhausted scopes still present before the worker cordons. Defaults to four.
+    pub cordon_limit: NonZeroU16,
+}
+
+impl Default for CgroupCleanup {
+    fn default() -> Self {
+        Self {
+            retry_interval: CgroupRetryInterval::from_units(250),
+            max_retries: 40,
+            cordon_limit: NonZeroU16::new(4).unwrap_or(NonZeroU16::MIN),
+        }
+    }
 }
 
 /// What an action reserves. `None`: the action did not request it.

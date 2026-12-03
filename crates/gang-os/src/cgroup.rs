@@ -18,8 +18,10 @@ const UNIFIED_ROOT: &str = "/sys/fs/cgroup";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Removal {
-    /// The tree is gone (or never existed).
+    /// This operation removed the root of the tree.
     Removed,
+    /// The root was already gone, including when another reaper removed it first.
+    Absent,
     /// A directory of the tree still holds processes: they were sent SIGKILL and the kernel has
     /// not finished reaping them. Call again later.
     Busy,
@@ -68,7 +70,7 @@ fn write_control(path: &Path, value: &str) -> io::Result<()> {
 }
 
 /// Kills and boosts the cgroup tree at `dir`, then removes its directories, deepest first.
-/// A missing tree counts as removed.
+/// A missing tree returns [`Removal::Absent`].
 ///
 /// On kernels without `cgroup.kill`, removal is still attempted, but processes are not killed.
 ///
@@ -89,7 +91,7 @@ pub fn kill_and_remove(dir: &Path) -> Result<Removal, PathIo> {
 fn remove_tree(dir: &Path) -> Result<Removal, PathIo> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Removal::Removed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Removal::Absent),
         Err(error) => return Err(PathIo::new("read cgroup", dir, error)),
     };
     for entry in entries {
@@ -106,7 +108,7 @@ fn remove_tree(dir: &Path) -> Result<Removal, PathIo> {
     }
     match fs::remove_dir(dir) {
         Ok(()) => Ok(Removal::Removed),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Removal::Removed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Removal::Absent),
         Err(error) if error.kind() == io::ErrorKind::ResourceBusy => Ok(Removal::Busy),
         Err(error) => Err(PathIo::new("remove cgroup", dir, error)),
     }
@@ -153,11 +155,11 @@ mod tests {
     }
 
     #[test]
-    fn missing_tree_is_removed() -> Result<(), Box<dyn std::error::Error>> {
+    fn missing_tree_is_not_attributed_to_this_reaper() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         assert_eq!(
             kill_and_remove(&dir.path().join("missing"))?,
-            Removal::Removed
+            Removal::Absent
         );
         Ok(())
     }

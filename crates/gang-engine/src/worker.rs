@@ -463,6 +463,9 @@ where
         spec.worker.graveyard_workers,
         Arc::clone(&graveyard_pending),
         Some(sampling.clone()),
+        spec.memory_pool
+            .as_ref()
+            .map_or_else(Default::default, |pool| pool.cleanup),
     )
     .await?;
 

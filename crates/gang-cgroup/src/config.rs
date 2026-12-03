@@ -3,6 +3,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use gang_spi::CgroupCleanup;
 use gang_types::{AbsolutePathBuf, BoundedDuration, Bytes, NANOS_PER_MILLI, NonZeroDuration};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -115,6 +116,8 @@ pub struct CgroupConfig {
     /// Grace to empty an action scope before upload, also capped by `removal_timeout`.
     /// Defaults to 150ms.
     pub completion_drain_timeout: CompletionDrain,
+    /// Policy for the worker graveyard, independent of startup and guardian reaping.
+    pub cleanup: CgroupCleanup,
     /// How `prepare` checks that the worker's cgroup subtree is delegated to it. Defaults to
     /// `systemd_marker`, which requires systemd's delegate marker on the cgroup directory.
     pub delegation: Delegation,
@@ -132,6 +135,7 @@ impl Default for CgroupConfig {
             removal_timeout: DEFAULT_REMOVAL_TIMEOUT,
             removal_poll_interval: DEFAULT_REMOVAL_POLL_INTERVAL,
             completion_drain_timeout: DEFAULT_COMPLETION_DRAIN,
+            cleanup: CgroupCleanup::default(),
             delegation: Delegation::SystemdMarker,
             cgroup_root: AbsolutePathBuf::rooted(DEFAULT_CGROUP_ROOT),
         }
@@ -140,10 +144,12 @@ impl Default for CgroupConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU16;
     use std::num::NonZeroU32;
     use std::path::Path;
     use std::time::Duration;
 
+    use gang_spi::{CgroupCleanup, CgroupRetryInterval};
     use gang_types::{AbsolutePathBuf, Bytes, NonZeroDuration};
 
     use super::{CgroupConfig, CompletionDrain, CpuPeriod, Delegation};
@@ -157,6 +163,10 @@ removal_poll_interval = "20ms"
 completion_drain_timeout = "120ms"
 delegation = "trusted"
 cgroup_root = "/var/lib/gang/cgroup"
+[cleanup]
+retry_interval = "100ms"
+max_retries = 5
+cordon_limit = 2
 "#;
 
     fn custom() -> CgroupConfig {
@@ -167,6 +177,11 @@ cgroup_root = "/var/lib/gang/cgroup"
             removal_timeout: Duration::from_secs(3),
             removal_poll_interval: NonZeroDuration::from_millis(20),
             completion_drain_timeout: CompletionDrain::from_units(120),
+            cleanup: CgroupCleanup {
+                retry_interval: CgroupRetryInterval::from_units(100),
+                max_retries: 5,
+                cordon_limit: NonZeroU16::new(2).unwrap(),
+            },
             delegation: Delegation::Trusted,
             cgroup_root: AbsolutePathBuf::try_new("/var/lib/gang/cgroup")
                 .expect("the test cgroup root is absolute"),
@@ -247,6 +262,16 @@ cgroup_root = "/var/lib/gang/cgroup"
     #[test]
     fn rejects_an_unbounded_completion_drain() {
         assert!(toml::from_str::<CgroupConfig>(r#"completion_drain_timeout = "201ms""#).is_err());
+    }
+
+    #[test]
+    fn cleanup_requires_positive_interval_and_cordon_limit() {
+        for input in [
+            "[cleanup]\nretry_interval = \"0ms\"",
+            "[cleanup]\ncordon_limit = 0",
+        ] {
+            assert!(toml::from_str::<CgroupConfig>(input).is_err(), "{input}");
+        }
     }
 
     #[test]

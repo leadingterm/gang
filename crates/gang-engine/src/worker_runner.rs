@@ -791,9 +791,11 @@ fn retire_completed_scope(scope: Option<PathBuf>, cleanup: Option<ScopeHandoff<'
     else {
         return;
     };
-    if scope_belongs_to(&scope, creator) {
-        graveyard.retire_cgroup(pool, scope);
+    if !scope_belongs_to(&scope, creator) {
+        tracing::warn!(cgroup = %scope.display(), wrapper_pid = creator, "skip action scope reclaim: unexpected creator");
+        return;
     }
+    graveyard.retire_cgroup(pool, scope);
 }
 
 fn scope_belongs_to(scope: &Path, creator: u32) -> bool {
@@ -2252,6 +2254,7 @@ mod tests {
                 NonZeroUsize::MIN,
                 Arc::new(GraveyardPending::new()),
                 None,
+                gang_spi::CgroupCleanup::default(),
             )
             .await?;
             let mut spec = child_spec(&canonical_work, "oom-report", REPORT_WRITER_CHILD)?;

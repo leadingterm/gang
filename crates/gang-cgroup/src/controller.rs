@@ -173,6 +173,7 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
         Ok(ActionMemoryPool {
             cgroup: self.fs.absolute(&actions),
             capacity,
+            cleanup: self.config.cleanup,
         })
     }
 

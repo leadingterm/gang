@@ -347,6 +347,7 @@ async fn memory_pool_and_actions_reach_the_scheduler() {
     let pool = ActionMemoryPool {
         cgroup: PathBuf::from("/test/action-pool"),
         capacity: NonZeroBytes::gib(8),
+        cleanup: gang_spi::CgroupCleanup::default(),
     };
     let limits = harness.limits.clone().with_memory_pool(pool.clone());
     gang_worker::run(
@@ -390,6 +391,7 @@ async fn measured_pool_smaller_than_estimate_enrolls_and_preserves_action_ceilin
     let pool = ActionMemoryPool {
         cgroup: PathBuf::from("/test/action-pool"),
         capacity: NonZeroBytes::mib(62_229),
+        cleanup: gang_spi::CgroupCleanup::default(),
     };
     let limits = harness.limits.clone().with_memory_pool(pool.clone());
     gang_worker::run(
@@ -430,6 +432,7 @@ async fn pool_below_configured_minimum_prevents_enrollment_and_registration() {
     let pool = ActionMemoryPool {
         cgroup: PathBuf::from("/test/action-pool"),
         capacity: NonZeroBytes::mib(4),
+        cleanup: gang_spi::CgroupCleanup::default(),
     };
     let limits = harness.limits.clone().with_memory_pool(pool);
     let error = gang_worker::run(
@@ -462,6 +465,7 @@ async fn pool_at_configured_minimum_enrolls_and_advertises_capacity() {
     let pool = ActionMemoryPool {
         cgroup: PathBuf::from("/test/action-pool"),
         capacity: NonZeroBytes::mib(8),
+        cleanup: gang_spi::CgroupCleanup::default(),
     };
     let limits = harness.limits.clone().with_memory_pool(pool);
     gang_worker::run(
@@ -488,6 +492,7 @@ async fn one_byte_pool_prevents_enrollment_and_registration() {
     let pool = ActionMemoryPool {
         cgroup: PathBuf::from("/test/action-pool"),
         capacity: NonZeroBytes::new(Bytes::new(1)).expect("one byte is nonzero"),
+        cleanup: gang_spi::CgroupCleanup::default(),
     };
     let limits = harness.limits.clone().with_memory_pool(pool);
     let error = gang_worker::run(
