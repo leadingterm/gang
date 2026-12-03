@@ -62,6 +62,7 @@ struct State {
     deaths_after_kill: u32,
     /// Files whose every write fails with `PermissionDenied`.
     rejected_writes: BTreeSet<String>,
+    discarded_writes: BTreeSet<String>,
     /// Interface files the kernel does not provide: newly created cgroups are not seeded with
     /// them, and gated ones are absent.
     unseeded: BTreeSet<String>,
@@ -191,6 +192,11 @@ impl TestTree {
     /// Makes every write to `file` fail with `PermissionDenied`.
     pub(crate) fn reject_writes_of(self, file: &str) -> Self {
         self.state.lock().rejected_writes.insert(file.to_owned());
+        self
+    }
+
+    pub(crate) fn discard_writes_of(self, file: &str) -> Self {
+        self.state.lock().discarded_writes.insert(file.to_owned());
         self
     }
 
@@ -396,6 +402,9 @@ impl Cgroupfs for TestTree {
         }
         if !dir.is_dir() {
             return Err(io::ErrorKind::NotFound.into());
+        }
+        if state.discarded_writes.contains(file) {
+            return Ok(());
         }
         match file {
             PROCS => state.member = cgroup.to_path_buf(),

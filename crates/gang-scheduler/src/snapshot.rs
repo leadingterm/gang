@@ -130,7 +130,7 @@ fn fill_workers(
             current_build: worker.is_current_build(),
             protocol: worker.protocol,
             running_actions: worker.inflight_attempts,
-            max_inflight_actions: worker.max_inflight,
+            max_inflight_actions: worker.slot_ceiling(),
             capacity: Some(worker.ledger.capacity()),
             reserved: Some(worker.ledger.reserved()),
             cache: worker.cache_stats,

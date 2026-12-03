@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -44,7 +44,12 @@ impl Plugin for Cgroup {
         let join = context.config_path.with_file_name(gang_spi::JOIN_LINK_NAME);
         let guard_timeout = config.guardian_ready_timeout.get();
         Ok(Self {
-            controller: Controller::new(Kernel::new(root), SystemClock::new(), config, join),
+            controller: Controller::new(
+                Arc::new(Kernel::new(root)),
+                SystemClock::new(),
+                config,
+                join,
+            ),
             guard: context.config_path.with_file_name(GUARD_LINK_NAME),
             guard_timeout,
         })

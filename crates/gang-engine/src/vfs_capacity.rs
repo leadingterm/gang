@@ -50,12 +50,19 @@ pub(crate) fn enforce_tasks(
     config: &WorkerConfig,
     scopes: &ActionTaskScopes,
     admissions: u32,
+    dedicated_tasks: usize,
 ) -> Result<NonZeroUsize, TaskBudgetError> {
     let workers = declared_workers(
         config.runtime.worker_threads,
         tokio::runtime::Handle::current().metrics().num_workers(),
     )?;
-    let ceiling = worker_ceiling(config, workers, admissions, scopes.worker_helpers)?;
+    let ceiling = worker_ceiling(
+        config,
+        workers,
+        admissions,
+        scopes.worker_helpers,
+        dedicated_tasks,
+    )?;
     scopes
         .enforce_worker_tasks(ceiling)
         .map_err(TaskBudgetError::Enforce)?;
@@ -80,10 +87,12 @@ fn worker_ceiling(
     workers: NonZeroUsize,
     admissions: u32,
     limits_helpers: usize,
+    dedicated_tasks: usize,
 ) -> Result<NonZeroU32, TaskBudgetError> {
     (admissions as usize)
         .checked_mul(TASKS_PER_ATTEMPT)
         .and_then(|count| count.checked_add(WORKER_MAIN_TASK))
+        .and_then(|count| count.checked_add(dedicated_tasks))
         .and_then(|count| count.checked_add(limits_helpers))
         .and_then(|count| count.checked_add(workers.get()))
         .and_then(|count| count.checked_add(config.runtime.max_blocking_threads.get()))
@@ -186,9 +195,9 @@ mod tests {
         config.graveyard_workers = NonZeroUsize::new(2).unwrap();
         let workers = NonZeroUsize::new(4).unwrap();
         let action = NonZeroU32::new(32).unwrap();
-        let probe = worker_ceiling(&config, workers, 1, 3)?;
-        assert_eq!(probe.get(), 1 + 4 + 8 + 2 + 3 + 6 + 2 + 1);
-        let two_attempts = worker_ceiling(&config, workers, 2, 3)?;
+        let probe = worker_ceiling(&config, workers, 1, 3, 1)?;
+        assert_eq!(probe.get(), 1 + 1 + 4 + 8 + 2 + 3 + 6 + 2 + 1);
+        let two_attempts = worker_ceiling(&config, workers, 2, 3, 1)?;
         assert_eq!(two_attempts.get() - probe.get(), 6 + 2 + 1);
         assert_eq!(
             caller_tasks(two_attempts, action)?.get(),

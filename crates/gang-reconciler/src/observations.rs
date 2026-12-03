@@ -316,8 +316,6 @@ impl Observations {
 mod tests {
     use std::time::Duration;
 
-    use std::num::NonZeroU32;
-
     use gang_clock::{Tick, Timestamp};
     use gang_spi::WorkerState;
     use gang_testkit::{TestResult, worker_id};
@@ -341,7 +339,7 @@ mod tests {
             fleet: FleetName::try_new("aarch64-fleet")?,
             environment: Some("host:test".parse()?),
             running_actions,
-            max_inflight_actions: NonZeroU32::new(4),
+            max_inflight_actions: Some(4),
             capacity: None,
             reserved: None,
             cache: None,
