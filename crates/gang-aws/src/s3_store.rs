@@ -6489,7 +6489,11 @@ mod tests {
                 Method::PUT if query == "x-id=PutObject" => {
                     insert_expiration_header(response.headers_mut(), Some(expiration));
                 }
-                _ => panic!("unexpected S3 request: {} {}", request.method(), request.uri()),
+                _ => panic!(
+                    "unexpected S3 request: {} {}",
+                    request.method(),
+                    request.uri()
+                ),
             }
             response
         });
