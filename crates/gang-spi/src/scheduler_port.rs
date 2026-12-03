@@ -15,8 +15,8 @@ use tokio::sync::oneshot;
 use gang_clock::{Clock, Tick, Timestamp};
 use gang_types::{
     ActionEnvironment, ActionResources, BuildId, Bytes, FleetCatalog, FleetName, FleetProperties,
-    FleetSet, InstanceId, NonZeroDuration, OperationId, OperationName, Refusal, Resources, SourceId, Url,
-    WorkerId, WorkerLifetime,
+    FleetSet, InstanceId, NonZeroDuration, OperationId, OperationName, Refusal, Resources,
+    SourceId, Url, WorkerId, WorkerLifetime,
 };
 
 use crate::{

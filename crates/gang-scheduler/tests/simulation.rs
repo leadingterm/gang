@@ -942,6 +942,15 @@ mod harness {
             self.check_invariants("watch_unwatch_cancel");
         }
 
+        fn cancel_operation(&mut self, operation: OperationKey) {
+            self.capture_pre_workers();
+            self.effects.clear();
+            self.scheduler
+                .cancel(self.now(), operation, &mut self.effects);
+            self.verify_effects("cancel_operation", false);
+            self.check_invariants("cancel_operation");
+        }
+
         fn action_cordon_or_retain(&mut self) {
             self.capture_pre_workers();
             let now = self.now();
@@ -2334,10 +2343,20 @@ mod harness {
         (sim, worker, head, blocker)
     }
 
-    fn submit_backfill(sim: &mut Sim, name: &str, mnemonic: &str, priority: i32) -> OperationKey {
-        let mut request = headroom_request(name, priority, 8);
+    fn backfill_request(
+        name: &str,
+        mnemonic: &str,
+        priority: i32,
+        memory_gib: u64,
+    ) -> AdmissionRequest {
+        let mut request = headroom_request(name, priority, memory_gib);
         request.target = Some(TargetLabel::try_new("//easy:cell").expect("target"));
         request.mnemonic = Some(Mnemonic::try_new(mnemonic).expect("mnemonic"));
+        request
+    }
+
+    fn submit_backfill(sim: &mut Sim, name: &str, mnemonic: &str, priority: i32) -> OperationKey {
+        let request = backfill_request(name, mnemonic, priority, 8);
         let eligible_holder = sim
             .scheduler
             .queue()
@@ -2369,7 +2388,7 @@ mod harness {
         let (mut sim, _, head, _) = easy_fixture(true);
         let short = submit_backfill(&mut sim, "operations/released-lease", "ShortBackfill", 100);
         let old = lease(&sim, short).expect("speculative assignment");
-        sim.scheduler.cancel(sim.now(), head, &mut sim.effects);
+        sim.cancel_operation(head);
         assert!(sim.scheduler.queue().headroom(0).is_none());
         assert!(lease(&sim, short).is_none());
         sim.advance_to_tick(old.shadow);
@@ -2417,7 +2436,7 @@ mod harness {
     fn the_last_completed_lease_allows_a_fresh_shadow() {
         let (mut sim, worker, head, _) =
             easy_fixture_with_policy(true, 100, Duration::from_secs(20));
-        let first = submit_backfill(&mut sim, "operations/first-lease", "ShortBackfill", 10);
+        let first = submit_backfill(&mut sim, "operations/first-lease", "ShortBackfill", 100);
         let old = lease(&sim, first).expect("first lease");
         let (_, attempt_id) = running_attempt(&sim, first);
         sim.advance_clock(1_000, false);
@@ -2436,7 +2455,7 @@ mod harness {
             "first lease completed",
             true,
         );
-        let second = submit_backfill(&mut sim, "operations/new-shadow", "ShortBackfill", 10);
+        let second = submit_backfill(&mut sim, "operations/new-shadow", "ShortBackfill", 100);
         let next = lease(&sim, second).expect("fresh projection");
         assert_eq!(next.holder, head);
         assert_eq!(next.shadow, old.shadow + Duration::from_secs(1));
@@ -2671,8 +2690,7 @@ mod harness {
                 .active_for_operation(late)
                 .is_none()
         );
-        let now = sim.now();
-        sim.scheduler.cancel(now, late, &mut sim.effects);
+        sim.cancel_operation(late);
         let mut next_blocker = headroom_request("operations/next-blocker", 200, 32);
         next_blocker.mnemonic = Some(Mnemonic::try_new("OriginalBlocker").expect("mnemonic"));
         let next_blocker = sim.execute_request(next_blocker).expect("next blocker");
@@ -2826,8 +2844,7 @@ mod harness {
     fn speculative_assignments_preserve_the_background_dispatch_bound() {
         let (mut sim, worker, _, _) = easy_fixture(true);
         let name = "operations/first-gate-fill";
-        let mut request = headroom_request(name, 200, 28);
-        request.mnemonic = Some(Mnemonic::try_new("ShortBackfill").expect("mnemonic"));
+        let request = backfill_request(name, "ShortBackfill", 200, 28);
         let first = sim.execute_request(request).expect("first fill");
         assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::AssignWorker { operation, backfill: Some(gang_scheduler::BackfillKind::Speculative { .. }), .. } if *operation == first)));
         let background = submit_backfill(&mut sim, "operations/credited-bg", "ShortBackfill", 10);

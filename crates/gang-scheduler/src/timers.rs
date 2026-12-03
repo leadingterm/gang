@@ -264,7 +264,12 @@ impl TimerEffects {
         self.kills.push(kill);
     }
 
-    fn record_ack_timeout(&mut self, timers: &mut TimerQueue, outcome: AckTimeoutOutcome, attribution: Option<(OperationKey, gang_spi::AttemptAttribution)>) {
+    fn record_ack_timeout(
+        &mut self,
+        timers: &mut TimerQueue,
+        outcome: AckTimeoutOutcome,
+        attribution: Option<(OperationKey, gang_spi::AttemptAttribution)>,
+    ) {
         if let AckTimeoutOutcome::TimedOut {
             attempt_key,
             operation,
@@ -320,7 +325,15 @@ pub fn on_timer(
     for item in due {
         match item.subject {
             TimerSubject::Ack(attempt_key) => expire_ack(
-                attempt_key, now, max_worker_loss_retries, timers, attempts, operations, queue, workers, &mut effects,
+                attempt_key,
+                now,
+                max_worker_loss_retries,
+                timers,
+                attempts,
+                operations,
+                queue,
+                workers,
+                &mut effects,
             ),
             TimerSubject::AttemptDeadline(attempt_key) => {
                 if let AttemptDeadlineOutcome::Expired { kill, publish, .. } =
@@ -355,14 +368,21 @@ pub fn on_timer(
                 let Some(worker) = workers.disconnect(worker_key) else {
                     continue;
                 };
-                effects.finished_attempts.extend(attempts.lost_attributions(worker_key, &worker.id, now.wall));
+                effects
+                    .finished_attempts
+                    .extend(attempts.lost_attributions(worker_key, &worker.id, now.wall));
                 let loss =
                     attempts.on_worker_lost(worker_key, max_worker_loss_retries, operations, queue);
                 effects.timed_out_workers.push(worker_key);
                 effects.record_worker_loss(loss, timers);
             }
             TimerSubject::ClientLess(op_key) => {
-                if let Some(expired) = operations.try_expire_client_less(op_key, now.tick, client_action_timeout, queue) {
+                if let Some(expired) = operations.try_expire_client_less(
+                    op_key,
+                    now.tick,
+                    client_action_timeout,
+                    queue,
+                ) {
                     effects.record_client_less_expiry(&expired, timers, attempts, workers, now);
                 }
             }
@@ -415,8 +435,20 @@ fn expire_ack(
         );
         return;
     }
-    let attribution = timer_attribution(attempts, workers, attempt_key, now, gang_spi::AttemptOutcome::AckTimeout);
-    let outcome = attempts.on_ack_timeout(attempt_key, max_worker_loss_retries, operations, queue, workers);
+    let attribution = timer_attribution(
+        attempts,
+        workers,
+        attempt_key,
+        now,
+        gang_spi::AttemptOutcome::AckTimeout,
+    );
+    let outcome = attempts.on_ack_timeout(
+        attempt_key,
+        max_worker_loss_retries,
+        operations,
+        queue,
+        workers,
+    );
     effects.record_ack_timeout(timers, outcome, attribution);
 }
 
