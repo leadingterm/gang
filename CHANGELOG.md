@@ -24,6 +24,7 @@ This file is the historical archive. New release notes come from [change fragmen
 
 ### Fixed
 
+- Age blocked queue heads at every priority tier so that a stream of smaller elastic work cannot continually refill the worker they need. Holds expire, leaving other workers available for backfill.
 - Plot only complete steps for dashboard count and rate series, while preserving live gauge values and distinguishing the in-progress control-pass step.
 - Show executing counts without slot denominators and display worker reservations against scheduler admission capacity, preserving unknown values.
 - Show per-fleet instance lifecycle history with historical desired and maximum reference lines, leaving unavailable observations as gaps.

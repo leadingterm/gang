@@ -88,6 +88,25 @@ impl<'de> Deserialize<'de> for SiblingHistoryTuning {
     }
 }
 
+/// Aging policy for blocked queue heads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HeadroomTuning {
+    /// Minimum queue age for per-tier protection; also the refill window after expiry.
+    pub wait: NonZeroDuration,
+    /// Maximum time a hold lasts before this fleet and tier reopen for backfill.
+    pub max_hold: NonZeroDuration,
+}
+
+impl Default for HeadroomTuning {
+    fn default() -> Self {
+        Self {
+            wait: NonZeroDuration::from_secs(30),
+            max_hold: NonZeroDuration::from_secs(120),
+        }
+    }
+}
+
 /// Policy shared by action scheduling and worker enforcement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -129,6 +148,8 @@ pub struct ActionsConfig {
     pub disk: DiskTuning,
     /// Initial reservation for unmeasured actions; enabled by default.
     pub cold_start: ColdStartTuning,
+    /// Bounded headroom holds for starved queue heads.
+    pub headroom: HeadroomTuning,
 }
 impl Default for ActionsConfig {
     fn default() -> Self {
@@ -150,6 +171,21 @@ impl Default for ActionsConfig {
             memory: MemoryTuning::default(),
             disk: DiskTuning::default(),
             cold_start: ColdStartTuning::default(),
+            headroom: HeadroomTuning::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headroom_tuning_requires_positive_typed_durations() {
+        let parsed: ActionsConfig =
+            toml::from_str("[headroom]\nwait = '5s'\nmax_hold = '1m'").expect("headroom config");
+        assert_eq!(parsed.headroom.wait, NonZeroDuration::from_secs(5));
+        assert_eq!(parsed.headroom.max_hold, NonZeroDuration::from_secs(60));
+        assert!(toml::from_str::<ActionsConfig>("[headroom]\nmax_hold = '0s'").is_err());
     }
 }

@@ -378,15 +378,13 @@ fleet(w) ∈ op.candidates && inflight < max_inflight && fits(op.reservation, w.
   operation that fits until `w` is full or `dispatch_scan_limit` non-fitting entries have been
   skipped. Every operation in `queue[f]` is waiting because no eligible worker existed when it was
   last considered, so filling `w` respects preference.
-- **Anti-starvation headroom hold:** When the highest-priority queued operation for a fleet fits
-  an empty eligible worker (`op.reservation ≤ w.capacity`) but currently cannot fit any worker's
-  free capacity, the scheduler pins a single eligible worker in that fleet to drain (refusing
-  smaller operations on that held worker across both operation-driven and worker-driven placement)
-  until the large operation is placed or leaves the queue.
+- **Anti-starvation headroom holds:** Operation-driven and worker-driven placement both respect
+  per-fleet, per-tier holds for blocked queue heads; see SPECIFICATION §3.2 for eligibility,
+  queue aging, and expiry.
 
 Each assignment reserves on the ledger, creates an `Attempt` (`Offered`), arms `ack_deadline`,
 emits `Assign`, removes the operation from all indices, and stamps `w.last_assigned_seq`.
-There is no placement configuration knob.
+`[actions.headroom]` configures queue aging and hold duration.
 
 ### 5.5 Attempt lifecycle
 

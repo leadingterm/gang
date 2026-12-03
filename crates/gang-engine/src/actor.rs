@@ -39,6 +39,8 @@ use gang_types::{
     ActionResources, AttemptId, Bytes, CpuWeight, Identity, InstanceId, NonZeroDuration,
     OperationName, WorkerId,
 };
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::controller::LearnedSlot;
@@ -661,6 +663,7 @@ struct ControllerActor<C> {
     op_watches: HashMap<OperationKey, watch::Sender<OperationWatchState>>,
     op_meta: HashMap<OperationKey, OperationShellMeta>,
     effects: Effects,
+    headroom_holds: Counter<u64>,
     effect_scratch: Effects,
     terminal_cleanup: Vec<OperationKey>,
     terminal_operations: HashMap<OperationName, RetainedOperation>,
@@ -696,6 +699,10 @@ impl<C: Clock> ControllerActor<C> {
             op_watches: HashMap::new(),
             op_meta: HashMap::new(),
             effects: Effects::with_capacity(64),
+            headroom_holds: opentelemetry::global::meter("gang.scheduler")
+                .u64_counter("gang.scheduler.headroom.holds")
+                .with_description("Worker headroom hold transitions")
+                .build(),
             effect_scratch: Effects::with_capacity(64),
             terminal_cleanup: Vec::new(),
             terminal_operations: HashMap::new(),
@@ -1179,6 +1186,22 @@ impl<C: Clock> ControllerActor<C> {
             self.pending_audit.clear();
         }
         self.effect_scratch = batch;
+        for (tier, events) in self.scheduler.take_headroom_events() {
+            for (result, count) in [
+                ("started", events.started),
+                ("expired", events.expired),
+                ("dispatched", events.dispatched),
+            ] {
+                if count != 0 {
+                    let tier = tier.as_str();
+                    self.headroom_holds.add(
+                        count,
+                        &[KeyValue::new("tier", tier), KeyValue::new("result", result)],
+                    );
+                    tracing::info!(target: "gang::scheduler::headroom", tier, result, count, "headroom hold transitions");
+                }
+            }
+        }
     }
 
     fn apply_effect(&mut self, now: Now, effect: Effect) {
