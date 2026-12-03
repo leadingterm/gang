@@ -22,8 +22,8 @@ mod linux {
     use gang_main::plugins::Plugins;
     use gang_os::fs::{PRIVATE_FILE, ensure_private_dir};
     use gang_spi::{
-        ActionLimitsPort, ActionMemoryPool, CGROUP_POOL_FILE, Plugin, PluginContext,
-        SIDE_CHANNEL_FILE_ENV,
+        ActionLimitsPort, ActionMemoryPool, CGROUP_POOL_FILE, EXEC_LINK_NAME, GUARD_LINK_NAME,
+        JOIN_LINK_NAME, Plugin, PluginContext, SIDE_CHANNEL_FILE_ENV,
     };
     use gang_types::{AttemptId, Bytes, NonZeroDuration};
 
@@ -46,7 +46,7 @@ mod linux {
             pool.as_os_str().as_encoded_bytes(),
             PRIVATE_FILE,
         )?;
-        let mut command = Command::new(root.join("gang-exec"));
+        let mut command = Command::new(root.join(EXEC_LINK_NAME));
         command
             .current_dir(&work)
             .process_group(0)
@@ -109,19 +109,21 @@ mod linux {
         Ok(())
     }
 
+    fn install_entrypoints(directory: &Path) -> Result<PathBuf> {
+        let executable = std::env::var_os("GANG").ok_or("GANG is not set")?;
+        for name in [EXEC_LINK_NAME, JOIN_LINK_NAME, GUARD_LINK_NAME] {
+            symlink(&executable, directory.join(name))?;
+        }
+        Ok(directory.join(EXEC_LINK_NAME))
+    }
+
     pub async fn run() -> Result<()> {
         let root = PathBuf::from("/var/lib/gang-home/network-test");
         if root.exists() {
             fs::remove_dir_all(&root)?;
         }
         fs::create_dir_all(root.join("work"))?;
-        for name in ["gang-exec", "gang-join", "gang-guard"] {
-            let path = root.join(name);
-            if path.exists() {
-                fs::remove_file(&path)?;
-            }
-            symlink(std::env::var("GANG")?, path)?;
-        }
+        install_entrypoints(&root)?;
         let config = gang_cgroup::CgroupConfig::default();
         let config_path = root.join("sandbox.toml");
         let cgroup = gang_cgroup::Cgroup::build(
@@ -214,8 +216,7 @@ mod linux {
         let fixture = root.join("noop");
         let work_directory = fixture.join("work");
         fs::create_dir_all(&work_directory)?;
-        let entrypoint = fixture.join("gang-exec");
-        symlink(std::env::var("GANG")?, &entrypoint)?;
+        let entrypoint = install_entrypoints(&fixture)?;
         fs::write(
             gang_config::SandboxFile::<Plugins>::beside(&entrypoint),
             format!(
