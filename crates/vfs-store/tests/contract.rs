@@ -268,19 +268,30 @@ async fn failed_physical_reclaim_preserves_other_warm_objects() {
                 cached: alias.clone(),
                 charges: TestQuota::new(100),
             };
-            let store = TestStore::open(File::open(root.path()).unwrap(), Layout, 120, quota)
-                .unwrap();
+            let store =
+                TestStore::open(File::open(root.path()).unwrap(), Layout, 120, quota).unwrap();
             for key in [CACHED, FIRST, SECOND] {
                 assert!(store.write_resident(key, upload(key), None).await.unwrap());
             }
+            let _pins = [
+                store.pin_verified(FIRST).unwrap(),
+                store.pin_verified(SECOND).unwrap(),
+            ];
             std::fs::hard_link(root.path().join("shard").join(CACHED.name), &alias).unwrap();
             let source = Source(Arc::new(ScriptedSource::new([(INPUT, good(INPUT))])));
             let scope = WorkScope::default();
-            if resident_only {
-                assert!(store.acquire_resident(INPUT, source.clone(), &scope).await.unwrap().is_none());
+            let error = if resident_only {
+                store
+                    .acquire_resident(INPUT, source.clone(), &scope)
+                    .await
+                    .unwrap_err()
             } else {
-                assert!(matches!(store.acquire(INPUT, source.clone(), &scope).await, Err(error) if matches!(&*error, StoreError::Capacity(_))));
-            }
+                store
+                    .acquire(INPUT, source.clone(), &scope)
+                    .await
+                    .unwrap_err()
+            };
+            assert!(matches!(&*error, StoreError::Capacity(_)));
             assert_eq!(source.0.gets(&INPUT), 0);
             let admission = store.resident_admission_metrics().sample();
             assert_eq!(admission.scratch_full, 1);
@@ -406,7 +417,7 @@ async fn lazy_fallback_coalesces_without_taking_a_reserved_slot() {
         }
         let transient = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
         assert!(!transient.is_resident());
-        assert_eq!(contents(&transient, FIRST.bytes).unwrap().nlink(), 0);
+        assert_eq!(contents(&transient, FIRST.bytes).unwrap().nlink(), 1);
         let again = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
         gate.release();
         let pinned = slower.await.unwrap();
@@ -455,13 +466,13 @@ async fn missing_corrupt_short_and_quota_exhausted_fail_without_a_file() {
             TestQuota::new(2),
         )
         .unwrap();
-        assert!(
-            rejected_store
+        assert!(matches!(
+            *rejected_store
                 .acquire_resident(FIRST, source.clone(), &scope)
                 .await
-                .unwrap()
-                .is_none()
-        );
+                .unwrap_err(),
+            StoreError::Capacity(Capacity::Volume { requested: 5 })
+        ));
         let rejected = rejected_store
             .acquire(FIRST, source.clone(), &scope)
             .await
@@ -718,7 +729,7 @@ const OVERSIZED: Key = Key {
 };
 
 #[tokio::test]
-async fn unlinked_lease_remains_coalescible_when_capacity_returns() {
+async fn transient_lease_remains_coalescible_when_capacity_returns() {
     tokio::time::timeout(DEADLINE, async {
         let (_root, source, store, quota) =
             open_store([(FIRST, good(FIRST)), (SECOND, good(SECOND))], 6).unwrap();
@@ -837,14 +848,15 @@ async fn oversized_owned_file_holds_one_charge_until_adopted_charge_drops() {
             0
         );
         assert_eq!(store.pinned_bytes(), 0);
-        assert_eq!(store_quota.used(), 0);
-        assert_eq!(owned_quota.used(), 128);
-        assert_eq!(owned_quota.allocations(), 1);
+        assert_eq!(store_quota.used(), 128);
+        assert_eq!(store_quota.allocations(), 1);
+        assert_eq!(owned_quota.used(), 0);
+        assert_eq!(owned_quota.allocations(), 0);
         let charge = owned.adopt();
-        assert_eq!(owned_quota.used(), 128);
+        assert_eq!(store_quota.used(), 128);
         std::fs::remove_file(&destination).unwrap();
         drop(charge);
-        assert_eq!(owned_quota.used(), 0);
+        assert_eq!(store_quota.used(), 0);
     })
     .await
     .unwrap();
@@ -868,13 +880,13 @@ async fn unaccepted_owned_publication_unlinks_before_releasing_its_charge() {
             )
             .await
             .unwrap();
-        assert_eq!(store_quota.used(), 0);
-        assert_eq!(owned_quota.used(), 128);
+        assert_eq!(store_quota.used(), 128);
+        assert_eq!(owned_quota.used(), 0);
         assert!(destination.exists());
         drop(owned);
         assert!(!destination.exists());
-        assert_eq!(owned_quota.used(), 0);
-        assert_eq!(owned_quota.allocations(), 1);
+        assert_eq!(store_quota.used(), 0);
+        assert_eq!(store_quota.allocations(), 1);
         assert_eq!(source.0.gets(&OVERSIZED), 1);
     })
     .await
@@ -882,9 +894,9 @@ async fn unaccepted_owned_publication_unlinks_before_releasing_its_charge() {
 }
 
 #[tokio::test]
-async fn oversized_owned_requests_do_not_join_lazy_or_each_other() {
+async fn oversized_owned_requests_join_lazy_and_share_its_physical_charge() {
     tokio::time::timeout(DEADLINE, async {
-        let (root, source, store, quota) = open_store([(OVERSIZED, good(OVERSIZED)), (OVERSIZED, good(OVERSIZED)), (OVERSIZED, good(OVERSIZED))], 16).unwrap();
+        let (root, source, store, quota) = open_store([(OVERSIZED, good(OVERSIZED))], 16).unwrap();
         let scope = WorkScope::default();
         let lazy_quota = quota;
         let first_quota = TestQuota::new(128);
@@ -894,18 +906,11 @@ async fn oversized_owned_requests_do_not_join_lazy_or_each_other() {
         let lazy_gate = source.0.gate_next(OVERSIZED);
         let mut lazy = Box::pin(store.acquire(OVERSIZED, source.clone(), &scope));
         tokio::select! { () = lazy_gate.entered() => {}, _ = &mut lazy => panic!("lazy GET escaped gate") }
-        assert!(store.acquire_resident(OVERSIZED, source.clone(), &scope).await.unwrap().is_none());
-        let first_gate = source.0.gate_next(OVERSIZED);
         let mut first = Box::pin(store.fetch_owned(OVERSIZED, &first_path, first_quota.clone(), source.clone(), &scope));
-        tokio::select! { () = first_gate.entered() => {}, _ = &mut first => panic!("first GET escaped gate") }
-        assert!(store.acquire_resident(OVERSIZED, source.clone(), &scope).await.unwrap().is_none());
-        let second_gate = source.0.gate_next(OVERSIZED);
         let mut second = Box::pin(store.fetch_owned(OVERSIZED, &second_path, second_quota.clone(), source.clone(), &scope));
-        tokio::select! { () = second_gate.entered() => {}, _ = &mut second => panic!("second GET escaped gate") }
-        assert_eq!(source.0.gets(&OVERSIZED), 3);
-        assert_eq!((lazy_quota.used(), first_quota.used(), second_quota.used()), (128, 128, 128));
-        first_gate.release();
-        second_gate.release();
+        assert!(poll!(&mut first).is_pending());
+        assert!(poll!(&mut second).is_pending());
+        assert_eq!((lazy_quota.used(), first_quota.used(), second_quota.used()), (128, 0, 0));
         lazy_gate.release();
         let (lazy, first, second) = tokio::join!(lazy, first, second);
         let lazy = lazy.unwrap();
@@ -914,14 +919,15 @@ async fn oversized_owned_requests_do_not_join_lazy_or_each_other() {
         let lazy_metadata = contents(&lazy, OVERSIZED.bytes).unwrap();
         let first_metadata = std::fs::metadata(&first_path).unwrap();
         let second_metadata = std::fs::metadata(&second_path).unwrap();
-        assert_eq!(lazy_metadata.nlink(), 0);
-        assert_ne!(first_metadata.ino(), second_metadata.ino());
-        assert_ne!(first_metadata.ino(), lazy_metadata.ino());
-        assert_ne!(second_metadata.ino(), lazy_metadata.ino());
+        assert_eq!(source.0.gets(&OVERSIZED), 1);
+        assert_eq!(lazy_metadata.nlink(), 3);
+        assert_eq!(first_metadata.ino(), lazy_metadata.ino());
+        assert_eq!(second_metadata.ino(), lazy_metadata.ino());
         assert_eq!(std::fs::read(&first_path).unwrap(), OVERSIZED.bytes);
         assert_eq!(std::fs::read(&second_path).unwrap(), OVERSIZED.bytes);
         assert_eq!(store.pinned_bytes(), 0);
         drop(lazy);
+        assert_eq!(lazy_quota.used(), 128);
         drop(first);
         drop(second);
         store.drain().await;
@@ -1159,7 +1165,7 @@ async fn purge_poisons_inflight_and_retained_transients_without_breaking_open_fd
         let pre_purge = store.acquire(SECOND, source.clone(), &scope).await.unwrap();
         assert!(!pre_purge.is_resident());
         let pre_meta = contents(&pre_purge, SECOND.bytes).unwrap();
-        assert_eq!(pre_meta.nlink(), 0);
+        assert_eq!(pre_meta.nlink(), 1);
 
         assert_eq!(store.purge(SECOND).unwrap(), 2);
         // Existing open FD remains readable.
@@ -1291,7 +1297,7 @@ async fn purge_fences_fetch_owned_before_adopt() {
         let store = Store::open(
             File::open(root.path()).unwrap(),
             layout.clone(),
-            64,
+            0,
             TestQuota::new(256),
         )
         .unwrap();
@@ -1300,7 +1306,8 @@ async fn purge_fences_fetch_owned_before_adopt() {
         let scope = WorkScope::default();
         let destination = root.path().join("owned/target");
 
-        // Pause `fetch_owned` in `file_policy`, immediately before `staging.adopt`.
+        let _lease = store.acquire(FIRST, source.clone(), &scope).await.unwrap();
+        // The verified backing is already available; pause the destination link itself.
         let (entered, resume) = layout.gate_next(FIRST);
         let mut owned = Box::pin(store.fetch_owned(
             FIRST,
@@ -1315,10 +1322,8 @@ async fn purge_fences_fetch_owned_before_adopt() {
         }
         assert_eq!(store.purge(FIRST).unwrap(), 1);
         resume.send(()).unwrap();
-        assert!(matches!(
-            owned.await,
-            Err(StoreError::Purged { generation: 1 })
-        ));
+        assert!(matches!(owned.await, Err(error) if matches!(*error, StoreError::Purged { generation: 1 })));
+        assert_eq!(source.0.gets(&FIRST), 1);
         store.drain().await;
         assert!(!destination.exists());
         assert_eq!(

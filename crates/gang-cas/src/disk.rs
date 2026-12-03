@@ -94,6 +94,25 @@ impl DiskCas {
         budget_bytes: u64,
         ledger: ScratchLedger,
     ) -> Result<Self, PortError> {
+        Self::open_with_admission_metrics(
+            root,
+            budget_bytes,
+            ledger,
+            ResidentAdmissionMetrics::default(),
+        )
+        .await
+    }
+
+    /// Opens the cache with admission counters shared across sequential worker generations.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if `root` cannot be scanned or created.
+    pub async fn open_with_admission_metrics(
+        root: impl AsRef<Path>,
+        budget_bytes: u64,
+        ledger: ScratchLedger,
+        metrics: ResidentAdmissionMetrics,
+    ) -> Result<Self, PortError> {
         let quota = ledger.store_quota();
         let root_path = root.as_ref().to_path_buf();
         let (root_path, lru, verified) = tokio::task::spawn_blocking(move || {
@@ -106,12 +125,13 @@ impl DiskCas {
                 lru.insert_with_stamp(entry.key, entry.size, entry.stamp);
             }
             lru.rebuild_startup_order();
-            let verified = Store::open_indexed(
+            let verified = Store::open_indexed_with_metrics(
                 directory,
                 GangLayout,
                 budget_bytes,
                 Arc::clone(&lru),
                 ErasedQuota(quota),
+                metrics,
             )?;
             Ok::<_, io::Error>((root_path, lru, verified))
         })

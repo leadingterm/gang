@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use tonic::transport::Channel;
 
-use vfs_store::BlockingScope;
+use vfs_store::{BlockingScope, FileLease};
 
 /// Maximum REAPI directory tree nesting depth accepted during staging.
 const MAX_TREE_DEPTH: usize = 256;
@@ -645,8 +645,10 @@ where
         let (unbound_files, unbound_dirs, unbound_symlinks) =
             partition_unbound(inventory, &bound_prefixes);
 
-        let (blob_pins, bypassed_keys) =
-            fetch_unbound_blobs(&unbound_files, tiered, config.download_concurrency).await?;
+        let FetchedBlobs {
+            pins: blob_pins,
+            owned,
+        } = fetch_unbound_blobs(&unbound_files, tiered, config.download_concurrency).await?;
 
         let output_parents = output_parent_dirs(&working_dir, &command)?;
         let mount_points: Vec<PathBuf> = read_only_trees
@@ -663,7 +665,7 @@ where
             &output_parents,
             &unbound_files,
             &unbound_symlinks,
-            &bypassed_keys,
+            owned.keys().copied().collect(),
             tiered.disk(),
             blocking,
             #[cfg(test)]
@@ -677,7 +679,7 @@ where
 
         let owned_inputs = stream_bypassed_files(
             &unbound_files,
-            &bypassed_keys,
+            &owned,
             &work_dir,
             tiered,
             config.download_concurrency,
@@ -1641,11 +1643,16 @@ fn is_under_any(path: &Path, prefixes: &[PathBuf]) -> bool {
     prefixes.iter().any(|prefix| path.starts_with(prefix))
 }
 
+struct FetchedBlobs {
+    pins: Vec<CasPin>,
+    owned: HashMap<CacheKey, Option<FileLease>>,
+}
+
 async fn fetch_unbound_blobs<F, S>(
     files: &[InputFile],
     tiered: &Tiered<F, S>,
     concurrency: NonZeroUsize,
-) -> Result<(Vec<CasPin>, HashSet<CacheKey>), StagingError>
+) -> Result<FetchedBlobs, StagingError>
 where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
     S: ContentStore,
@@ -1673,7 +1680,7 @@ where
             .await;
 
     let mut pins = Vec::new();
-    let mut bypassed = HashSet::new();
+    let mut owned = HashMap::new();
     let mut missing = Vec::new();
     for item in results {
         let (key, outcome) = item?;
@@ -1681,7 +1688,10 @@ where
             FetchOutcome::Empty => {}
             FetchOutcome::Cached(pin) => pins.push(pin),
             FetchOutcome::Bypassed => {
-                bypassed.insert(key);
+                let _ = owned.insert(key, None);
+            }
+            FetchOutcome::Transient(lease) => {
+                let _ = owned.insert(key, Some(lease));
             }
             FetchOutcome::Missing => {
                 record_missing(&mut missing, key.digest);
@@ -1695,7 +1705,7 @@ where
             digests: missing,
         });
     }
-    Ok((pins, bypassed))
+    Ok(FetchedBlobs { pins, owned })
 }
 
 fn record_missing(missing: &mut Vec<Digest>, digest: Digest) {
@@ -1743,7 +1753,7 @@ async fn materialize_workspace(
     output_parents: &[PathBuf],
     unbound_files: &[InputFile],
     unbound_symlinks: &[InputSymlink],
-    bypassed_keys: &HashSet<CacheKey>,
+    bypassed: HashSet<CacheKey>,
     disk: &DiskCas,
     blocking: Option<&BlockingScope>,
     #[cfg(test)] before_materialize: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1756,7 +1766,6 @@ async fn materialize_workspace(
     let output_parents = output_parents.to_vec();
     let files = unbound_files.to_vec();
     let symlinks = unbound_symlinks.to_vec();
-    let bypassed = bypassed_keys.clone();
     let disk = disk.clone();
 
     let run_materialize = move |cancelled: &AtomicBool| -> Result<(), StagingError> {
@@ -1843,7 +1852,7 @@ fn create_dir(path: &Path) -> Result<(), StagingError> {
 
 async fn stream_bypassed_files<F, S>(
     files: &[InputFile],
-    bypassed_keys: &HashSet<CacheKey>,
+    owned: &HashMap<CacheKey, Option<FileLease>>,
     work_dir: &Path,
     tiered: &Tiered<F, S>,
     concurrency: NonZeroUsize,
@@ -1853,40 +1862,44 @@ where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
     S: ContentStore,
 {
-    if bypassed_keys.is_empty() {
+    if owned.is_empty() {
         return Ok(Vec::new());
     }
     if blocking.is_some_and(BlockingScope::is_cancelled) {
         return Err(StagingError::Cancelled);
     }
 
-    let direct_jobs: Vec<(Digest, bool, PathBuf)> = files
-        .iter()
-        .filter_map(|file| {
-            let key = CacheKey::new(file.digest, BlobMode::from_executable(file.executable));
-            if !file.digest.is_empty() && bypassed_keys.contains(&key) {
-                Some((file.digest, file.executable, work_dir.join(&file.rel_path)))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut destinations: HashMap<CacheKey, Vec<PathBuf>> = HashMap::with_capacity(owned.len());
+    for file in files {
+        let key = CacheKey::new(file.digest, BlobMode::from_executable(file.executable));
+        if owned.contains_key(&key) {
+            destinations
+                .entry(key)
+                .or_default()
+                .push(work_dir.join(&file.rel_path));
+        }
+    }
 
-    let results: Vec<Result<OwnedInput, StagingError>> = futures::stream::iter(direct_jobs)
-        .map(|(digest, executable, dest)| async move {
-            tiered
-                .fetch_direct_to(digest, &dest, executable)
-                .await?
-                .ok_or_else(|| StagingError::MissingBlobs {
+    let results: Vec<_> = futures::stream::iter(destinations)
+        .map(|(key, paths)| async move {
+            match tiered
+                .fetch_direct_to_many(key.digest, paths, key.mode.is_executable())
+                .await
+            {
+                Ok(files) => Ok(files),
+                Err(PortError::NotFound(_)) => Err(StagingError::MissingBlobs {
                     kind: "input file",
-                    digests: vec![digest],
-                })
+                    digests: vec![key.digest],
+                }),
+                Err(error) => Err(error.into()),
+            }
         })
         .buffer_unordered(concurrency.get())
         .collect()
         .await;
 
-    results.into_iter().collect()
+    let batches: Vec<_> = results.into_iter().collect::<Result<_, _>>()?;
+    Ok(batches.into_iter().flatten().collect())
 }
 
 #[cfg(test)]

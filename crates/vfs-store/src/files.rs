@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs::{File, FileTimes};
 use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -266,6 +267,23 @@ impl Files {
         staging.link(&shard, Path::new(&*path.file))
     }
 
+    pub(crate) fn link_resident(
+        &self,
+        path: &ObjectPath,
+        directory: &File,
+        name: &Path,
+    ) -> io::Result<()> {
+        let shard = File::from(openat(&self.root, &*path.shard, DIRECTORY, Mode::empty())?);
+        self.check_shard(&shard)?;
+        Ok(linkat(
+            &shard,
+            &*path.file,
+            directory,
+            name,
+            AtFlags::empty(),
+        )?)
+    }
+
     pub(crate) fn finish(&self, staging: &Staging<'_>, policy: FilePolicy) -> io::Result<File> {
         staging.set_policy(policy, self.group)?;
         let file = staging.open_read_only()?;
@@ -397,10 +415,58 @@ pub(crate) struct Staging<'directory> {
     unlinked: bool,
 }
 
+pub(crate) struct TempName {
+    files: Arc<Files>,
+    name: String,
+}
+
+impl TempName {
+    pub(crate) fn link(&self, directory: &File, name: &Path) -> io::Result<()> {
+        Ok(linkat(
+            &self.files.temp,
+            &*self.name,
+            directory,
+            name,
+            AtFlags::empty(),
+        )?)
+    }
+}
+
+impl Drop for TempName {
+    fn drop(&mut self) {
+        let _ = unlinkat(&self.files.temp, &*self.name, AtFlags::empty());
+    }
+}
+
+/// Keeps a copied allocation or a shared hard-link backing charged until the owned file retires.
+pub struct OwnedCharge<Charge> {
+    _allocation: OwnedAllocation<Charge>,
+}
+
+enum OwnedAllocation<Charge> {
+    Copy { _charge: Charge },
+    Link { _backing: Arc<dyn Send + Sync> },
+}
+
+impl<Charge> OwnedCharge<Charge> {
+    pub(crate) fn copied(charge: Charge) -> Self {
+        Self {
+            _allocation: OwnedAllocation::Copy { _charge: charge },
+        }
+    }
+
+    pub(crate) fn linked(backing: Arc<dyn Send + Sync>) -> Self {
+        Self {
+            _allocation: OwnedAllocation::Link { _backing: backing },
+        }
+    }
+}
+
 /// A newly published owned file not yet accepted by its caller.
 pub struct OwnedFile<Charge> {
     cleanup: OwnedName,
     charge: Charge,
+    supplied_source: bool,
 }
 
 struct OwnedName {
@@ -418,7 +484,19 @@ impl<Charge> OwnedFile<Charge> {
                 armed: true,
             },
             charge,
+            supplied_source: false,
         }
+    }
+
+    pub(crate) fn with_source(mut self, supplied_source: bool) -> Self {
+        self.supplied_source = supplied_source;
+        self
+    }
+
+    /// Reports whether this waiter supplied the source used to fetch the object.
+    #[must_use]
+    pub const fn supplied_source(&self) -> bool {
+        self.supplied_source
     }
 
     /// Accepts the file and passes responsibility for its lifetime and quota to the caller.
@@ -475,7 +553,7 @@ impl Staging<'_> {
         Ok(file)
     }
 
-    fn link(&self, directory: &File, name: &Path) -> io::Result<()> {
+    pub(crate) fn link(&self, directory: &File, name: &Path) -> io::Result<()> {
         linkat(
             self.directory,
             &*self.name,
@@ -486,10 +564,12 @@ impl Staging<'_> {
         Ok(())
     }
 
-    pub(crate) fn adopt(mut self, name: &Path) -> io::Result<()> {
-        renameat(self.directory, &*self.name, self.directory, name)?;
+    pub(crate) fn retain(mut self, files: Arc<Files>) -> TempName {
         self.unlinked = true;
-        Ok(())
+        TempName {
+            files,
+            name: std::mem::take(&mut self.name),
+        }
     }
 
     pub(crate) fn unlink(mut self) -> io::Result<()> {

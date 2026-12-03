@@ -16,7 +16,9 @@ mod store;
 pub use admission::{ResidentAdmissionMetrics, ResidentAdmissionStats};
 pub use directory::{DirectoryCache, DirectoryError};
 pub use errors::{Capacity, StoreError};
-pub use files::{FilePolicy, GroupId, ObjectPath, OwnedFile, PartitionLayout, UnixMode};
+pub use files::{
+    FilePolicy, GroupId, ObjectPath, OwnedCharge, OwnedFile, PartitionLayout, UnixMode,
+};
 pub use flight::Flights;
 pub use jobs::{BlockingScope, WorkScope};
 pub use lease::{FileLease, FilePin};

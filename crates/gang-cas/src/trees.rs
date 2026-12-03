@@ -492,7 +492,7 @@ impl TreeCache {
     /// Like [`Self::get_or_materialize`], but fetches any file blobs missing from [`DiskCas`]
     /// through `tiered` first, with at most `concurrency` file fetches in flight.
     ///
-    /// Returns `Ok(None)` if any file in the subtree bypasses [`DiskCas`] (`FetchOutcome::Bypassed`)
+    /// Returns `Ok(None)` if any file in the subtree cannot be retained in [`DiskCas`]
     /// or if cache caps cannot be satisfied without evicting leased trees.
     ///
     /// # Errors
@@ -618,7 +618,7 @@ where
         match outcome? {
             FetchOutcome::Empty => {}
             FetchOutcome::Cached(pin) => pins.push(pin),
-            FetchOutcome::Bypassed => return Ok(None),
+            FetchOutcome::Bypassed | FetchOutcome::Transient(_) => return Ok(None),
             FetchOutcome::Missing => {
                 return Err(PortError::NotFound(gang_spi::Subject::Blob(digest)));
             }

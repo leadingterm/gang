@@ -10,8 +10,8 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -260,6 +260,7 @@ pub struct Engine {
     learned: LearnedSlot,
     live: Arc<Mutex<Option<LiveController>>>,
     active: Arc<AtomicBool>,
+    admission_metrics: OnceLock<vfs_store::ResidentAdmissionMetrics>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -332,6 +333,7 @@ impl Engine {
             learned: LearnedSlot::empty(),
             live: Arc::new(Mutex::new(None)),
             active: Arc::new(AtomicBool::new(false)),
+            admission_metrics: OnceLock::new(),
         })
     }
 
@@ -781,6 +783,10 @@ impl SchedulerPort for Engine {
             work_directory: spec.work_directory.clone(),
             fast_cas_directory: spec.fast_cas_directory.clone(),
             fast_cas_budget: spec.fast_cas_budget,
+            admission_metrics: self
+                .admission_metrics
+                .get_or_init(crate::worker::register_admission_metrics)
+                .clone(),
             trees_directory: spec.trees_directory.clone(),
             entrypoint: spec.entrypoint.clone(),
             instance_name: String::new(),
@@ -1687,6 +1693,7 @@ mod tests {
             work_directory: root.join("work"),
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(16),
+            admission_metrics: vfs_store::ResidentAdmissionMetrics::default(),
             trees_directory: None,
             entrypoint: std::env::current_exe()?,
             instance_name: String::new(),
@@ -2096,6 +2103,7 @@ mod tests {
             work_directory: root.join("work"),
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(32),
+            admission_metrics: vfs_store::ResidentAdmissionMetrics::default(),
             trees_directory: None,
             entrypoint: std::env::current_exe()?,
             instance_name: String::new(),

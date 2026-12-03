@@ -65,6 +65,13 @@ impl<Key: Eq + Hash, Value> Waiter<Key, Value> {
         Arc::clone(&self.flight)
     }
 
+    pub(crate) fn close_completed(&self) {
+        let mut state = self.flight.state.lock();
+        if state.completed && state.status == FlightStatus::Open {
+            state.status = FlightStatus::Closed;
+        }
+    }
+
     /// Returns the purge generation if this flight was poisoned by a purge.
     pub(crate) fn poisoned_generation(&self) -> Option<u64> {
         match self.flight.state.lock().status {
@@ -171,9 +178,9 @@ where
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn join_existing(&self, key: &Key, scope: WorkScope) -> Option<Waiter<Key, Value>> {
-        let shard = self.shard(key);
-        let flight = shard.lock().get(key).and_then(Weak::upgrade)?;
+        let flight = self.shard(key).lock().get(key).and_then(Weak::upgrade)?;
         let mut state = flight.state.lock();
         if state.status != FlightStatus::Open {
             return None;

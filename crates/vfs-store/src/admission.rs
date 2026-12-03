@@ -14,6 +14,7 @@ struct Counts {
     oversized: AtomicU64,
     resident_full: AtomicU64,
     scratch_full: AtomicU64,
+    key_reserved: AtomicU64,
 }
 
 /// Read-only handle to resident admission accounting, independent of the store lifetime.
@@ -31,6 +32,8 @@ pub struct ResidentAdmissionStats {
     pub resident_full: u64,
     /// Objects refused by the physical scratch quota.
     pub scratch_full: u64,
+    /// Uploads refused because the same key already has a resident reservation.
+    pub key_reserved: u64,
 }
 
 impl ResidentAdmissionMetrics {
@@ -42,6 +45,7 @@ impl ResidentAdmissionMetrics {
             oversized: self.0.oversized.load(Ordering::Relaxed),
             resident_full: self.0.resident_full.load(Ordering::Relaxed),
             scratch_full: self.0.scratch_full.load(Ordering::Relaxed),
+            key_reserved: self.0.key_reserved.load(Ordering::Relaxed),
         }
     }
 
@@ -60,6 +64,10 @@ impl ResidentAdmissionMetrics {
     pub(crate) fn scratch_full(&self) {
         self.0.scratch_full.fetch_add(1, Ordering::Relaxed);
     }
+
+    pub(crate) fn key_reserved(&self) {
+        self.0.key_reserved.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 struct Reserved {
@@ -69,14 +77,14 @@ struct Reserved {
 
 pub(crate) struct Admission<Key: IndexKey> {
     by_key: HashMap<Key, Reserved>,
-    pub(crate) metrics: ResidentAdmissionMetrics,
+    metrics: ResidentAdmissionMetrics,
 }
 
 impl<Key: IndexKey> Admission<Key> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(metrics: ResidentAdmissionMetrics) -> Self {
         Self {
             by_key: HashMap::new(),
-            metrics: ResidentAdmissionMetrics::default(),
+            metrics,
         }
     }
 
@@ -84,9 +92,13 @@ impl<Key: IndexKey> Admission<Key> {
         self.metrics.reserved_bytes()
     }
 
+    pub(crate) fn contains(&self, key: &Key) -> bool {
+        self.by_key.contains_key(key)
+    }
+
     pub(crate) fn reserve(
         &mut self,
-        publication: &Arc<Mutex<Self>>,
+        admission: &Arc<Mutex<Self>>,
         key: Key,
         bytes: u64,
     ) -> ResidentReservation<Key> {
@@ -100,7 +112,7 @@ impl<Key: IndexKey> Admission<Key> {
             Arc::clone(&entry.revoked)
         });
         ResidentReservation {
-            publication: Arc::clone(publication),
+            admission: Arc::clone(admission),
             key,
             revoked,
             bytes,
@@ -133,16 +145,16 @@ impl<Key: IndexKey> Admission<Key> {
 }
 
 pub(crate) struct ResidentReservation<Key: IndexKey> {
-    publication: Arc<Mutex<Admission<Key>>>,
+    admission: Arc<Mutex<Admission<Key>>>,
     key: Key,
     revoked: Option<Arc<AtomicBool>>,
     bytes: u64,
 }
 
 impl<Key: IndexKey> ResidentReservation<Key> {
-    pub(crate) fn release(&mut self, publication: &mut Admission<Key>) {
+    pub(crate) fn release(&mut self, admission: &mut Admission<Key>) {
         if let Some(revoked) = self.revoked.take() {
-            publication.release(self.key, &revoked, self.bytes);
+            admission.release(self.key, &revoked, self.bytes);
         }
     }
 }
@@ -152,7 +164,9 @@ impl<Key: IndexKey> Drop for ResidentReservation<Key> {
         if let Some(revoked) = self.revoked.take()
             && !revoked.load(Ordering::Acquire)
         {
-            self.publication.lock().release(self.key, &revoked, self.bytes);
+            self.admission
+                .lock()
+                .release(self.key, &revoked, self.bytes);
         }
     }
 }
