@@ -176,7 +176,7 @@ pub fn upgrade_fixture(
     let work = tempfile::tempdir()?;
     crate::contract::stage(&source, work.path())?;
     let root = work.path().join("infra/terraform/modules/deployment");
-    let ecs = stage_upgrade_test(&root, &test)?;
+    let ecs = stage_upgrade_test(&root, &test, &work.path().join("Cargo.toml"))?;
     let local = fs::read_to_string(work.path().join("configs/gang.local.toml"))?;
     let _: toml::Value = toml::from_str(&local)?;
     let command = || {
@@ -250,7 +250,7 @@ pub fn upgrade_fixture(
     Ok(())
 }
 
-fn stage_upgrade_test(root: &Path, test: &Path) -> Result<bool> {
+fn stage_upgrade_test(root: &Path, test: &Path, manifest: &Path) -> Result<bool> {
     fs::create_dir_all(root.join("tests"))?;
     let mut test_content = fs::read_to_string(test)?;
     let variables = fs::read_to_string(root.join("variables.tf"))?;
@@ -260,10 +260,8 @@ fn stage_upgrade_test(root: &Path, test: &Path) -> Result<bool> {
             "# CONTROLLER_INSTANCE_TYPE",
             "controller_instance_type = \"t4g.large\"",
         );
-        test_content = test_content.replace(
-            "# CONTROLLER_ECS_INPUTS",
-            "controller_image_digest = \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  controller_stop_timeout_seconds = 2460",
-        );
+        test_content =
+            test_content.replace("# CONTROLLER_ECS_INPUTS", &controller_ecs_inputs(manifest)?);
         test_content = test_content.replace(
             "# CONTROLLER_ECS_OVERRIDES",
             r#"override_data {
@@ -340,6 +338,20 @@ override_resource {
 }"#);
     fs::write(root.join(TEST), &test_content)?;
     Ok(ecs)
+}
+
+fn controller_ecs_inputs(manifest: &Path) -> Result<String> {
+    let manifest: toml::Value = toml::from_str(&fs::read_to_string(manifest)?)?;
+    let version = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("package"))
+        .and_then(|package| package.get("version"))
+        .and_then(toml::Value::as_str)
+        .ok_or("missing staged Cargo.toml workspace package version")?;
+    let release_tag = serde_json::to_string(&format!("v{version}"))?;
+    Ok(format!(
+        "release_tag = {release_tag}\n  controller_image_digest = \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  controller_stop_timeout_seconds = 2460"
+    ))
 }
 
 // This isolated baseline is new-source infrastructure without ECS resources,
@@ -2004,6 +2016,34 @@ mod tests {
     );
 
     const GANG: &str = "endpoint = \"https://gang.example.com\"\nworker_endpoint = \"grpcs://gang.example.com:9090\"";
+
+    #[test]
+    fn ecs_upgrade_stages_the_source_release_for_both_suites() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().join("deployment");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("variables.tf"),
+            "variable \"controller_image_digest\" {}",
+        )
+        .unwrap();
+        let manifest = work.path().join("Cargo.toml");
+        fs::write(&manifest, "[workspace.package]\nversion = '0.3.9'\n").unwrap();
+        let template = work.path().join("template.tftest.hcl");
+        fs::write(
+            &template,
+            "variables {\n  # CONTROLLER_ECS_INPUTS\n}\nrun \"seed\" {}\n",
+        )
+        .unwrap();
+
+        assert!(stage_upgrade_test(&root, &template, &manifest).unwrap());
+        for suite in [TEST, MIGRATION_TEST] {
+            let staged = fs::read_to_string(root.join(suite)).unwrap();
+            assert!(
+                staged.contains("release_tag = \"v0.3.9\"\n  controller_image_digest = \"sha256:")
+            );
+        }
+    }
 
     fn plan(gang: &str) -> Value {
         let listener = |name: &str, port: u16, protocol: &str| {

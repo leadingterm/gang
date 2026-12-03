@@ -166,6 +166,11 @@ run "plans_the_example_deployment" {
   }
 
   assert {
+    condition     = can(regex("(?m)^ +release_tag += \"v[0-9]+\\.[0-9]+\\.[0-9]+\"$", file("${path.module}/main.tf")))
+    error_message = "The example caller must explicitly pin the release of its controller image."
+  }
+
+  assert {
     condition     = strcontains(output.gang.gang_toml, "[[server.roles]]")
     error_message = "gang.toml must carry the administrator role from extra_config_toml."
   }
