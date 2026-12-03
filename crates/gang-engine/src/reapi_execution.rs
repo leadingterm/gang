@@ -635,8 +635,7 @@ fn handoff_unavailable() -> Status {
 }
 
 fn should_release_on_handoff(handoff: Option<&HandOff>, update: &OperationUpdate) -> bool {
-    handoff.is_some_and(HandOff::is_begun)
-        && matches!(update, OperationUpdate::Queued | OperationUpdate::Preempted)
+    handoff.is_some_and(HandOff::is_begun) && update.enters_queue()
 }
 
 fn operation_stream(
@@ -671,10 +670,7 @@ fn operation_stream(
         loop {
             if should_release_on_handoff(state.handoff.as_ref(), &state.last_state.update) {
                 let current = state.watch.current();
-                if matches!(
-                    current.update,
-                    OperationUpdate::Queued | OperationUpdate::Preempted
-                ) {
+                if current.update.enters_queue() {
                     state.finished = true;
                     return Some((Err(handoff_unavailable()), state));
                 }
@@ -693,7 +689,7 @@ fn operation_stream(
                     }
                 }, if wait_handoff => {
                     let current = state.watch.current();
-                    if matches!(current.update, OperationUpdate::Queued | OperationUpdate::Preempted) {
+                    if current.update.enters_queue() {
                         state.finished = true;
                         return Some((Err(handoff_unavailable()), state));
                     }

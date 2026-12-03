@@ -1737,7 +1737,7 @@ impl<C: Clock> ControllerActor<C> {
                 }
             }
         } else if let Some(tx) = self.op_watches.get(&operation) {
-            if matches!(event, OperationUpdate::Queued)
+            if event.enters_queue()
                 && let Some(meta) = self.op_meta.get_mut(&operation)
             {
                 meta.last_queued_at = now.wall;
@@ -1978,6 +1978,10 @@ mod tests {
         name: &str,
         priority: i32,
     ) -> Result<OperationWatch, ExecuteError> {
+        submit(actor, execute_spec(name, priority))
+    }
+
+    fn execute_spec(name: &str, priority: i32) -> ExecuteSpec {
         let request = AdmissionRequest {
             name: test_operation_name(name),
             action_digest: Digest::from_bytes(name.as_bytes()),
@@ -1999,6 +2003,13 @@ mod tests {
             action: RawBytes::from_static(b"action"),
             command: RawBytes::from_static(b"command"),
         });
+        spec
+    }
+
+    fn submit(
+        actor: &mut ControllerActor<TestClock>,
+        spec: ExecuteSpec,
+    ) -> Result<OperationWatch, ExecuteError> {
         let (reply, mut receiver) = oneshot::channel();
         actor.handle_client_msg(ClientMsg::Execute {
             spec: Box::new(spec),
@@ -2284,6 +2295,136 @@ mod tests {
             idle.as_mut().poll(&mut context).is_pending(),
             "no metric wake after the fleet loses its last hold"
         );
+    }
+
+    #[test]
+    fn attribution_starts_the_next_queue_phase_at_preemption_requeue() {
+        let (mut actor, _control_tx, _worker_tx) = actor_with_policy(SchedulerPolicy {
+            worker_timeout: Duration::from_mins(1),
+            ..SchedulerPolicy::default()
+        });
+        let mut worker = register_worker(&mut actor, 1);
+        seed_backfill_durations(&mut actor);
+
+        let mut blocker = execute_spec("operations/blocker", 10);
+        blocker.request.mnemonic = Some(gang_types::Mnemonic::try_new("Blocker").unwrap());
+        let blocker = submit(&mut actor, blocker).expect("blocker admitted");
+        let blocker_id = accept_assignment(&mut actor, &mut worker);
+        let mut head = execute_spec("operations/head", 200);
+        head.request.platform_properties.insert(
+            property::MEMORY_KB.to_owned(),
+            (8 * 1024 * 1024).to_string(),
+        );
+        let head = submit(&mut actor, head).expect("head admitted");
+        assert_eq!(head.current().update, OperationUpdate::Queued);
+        let mut fill = execute_spec("operations/fill", 100);
+        fill.request.target = Some(gang_types::TargetLabel::try_new("//test:fill").unwrap());
+        fill.request.mnemonic = Some(gang_types::Mnemonic::try_new("Fill").unwrap());
+        let fill = submit(&mut actor, fill).expect("fill admitted");
+        let first_id = accept_assignment(&mut actor, &mut worker);
+
+        actor.clock.advance(Duration::from_secs(12));
+        actor.advance_due_timers(actor.now());
+        let WorkerOutbound::Kill(kill) = worker.outbound.try_recv().expect("lease revocation")
+        else {
+            panic!("expected lease revocation");
+        };
+        assert_eq!(kill.attempt, first_id.as_str());
+        actor.clock.advance(Duration::from_secs(2));
+        let requeued_at = actor.now().wall;
+        complete_attempt(
+            &mut actor,
+            worker.key,
+            first_id.clone(),
+            CompletionStatus::Failed(gang_scheduler::WorkerFailure {
+                code: WorkerFailureCode::Permanent(RpcCode::Cancelled as i32),
+                message: String::new(),
+                details: Vec::new(),
+            }),
+        );
+        assert_eq!(fill.current().update, OperationUpdate::Preempted);
+
+        complete_attempt(&mut actor, worker.key, blocker_id, CompletionStatus::Ok);
+        assert_eq!(blocker.current().update, OperationUpdate::Completed);
+        let head_id = accept_assignment(&mut actor, &mut worker);
+        actor.clock.advance(Duration::from_secs(3));
+        let dispatched_at = actor.now().wall;
+        complete_attempt(&mut actor, worker.key, head_id, CompletionStatus::Ok);
+        let retry_id = accept_assignment(&mut actor, &mut worker);
+        assert_ne!(retry_id, first_id);
+        actor.clock.advance(Duration::from_secs(1));
+        let finished_at = actor.now().wall;
+        complete_attempt(
+            &mut actor,
+            worker.key,
+            retry_id.clone(),
+            CompletionStatus::Ok,
+        );
+
+        let attempts = &attribution(&actor, fill.name())
+            .expect("attribution")
+            .attempts;
+        assert_eq!(attempts.len(), 2);
+        let retry = &attempts[1];
+        assert_eq!(retry.id, retry_id);
+        assert_eq!(
+            retry.times.queued,
+            Phase::reported(requeued_at, dispatched_at),
+            "retry queue phase starts at preemption requeue"
+        );
+        assert_eq!(retry.times.whole, Phase::reported(requeued_at, finished_at));
+    }
+
+    fn seed_backfill_durations(actor: &mut ControllerActor<TestClock>) {
+        let now = actor.now().wall;
+        let policy = actor.scheduler.policy();
+        let mut learned = Learned::new(&policy.actions, &policy.scaling, 1).expect("learned");
+        let durations = learned.histories_mut().durations_mut();
+        durations.record("", "Blocker", 12_000, now);
+        for _ in 0..policy.actions.headroom.min_backfill_samples.get() {
+            durations.record("//test:fill", "Fill", 2_000, now);
+        }
+        let mut history = Vec::new();
+        learned.snapshot(now, &mut history);
+        actor
+            .scheduler
+            .restore_learned_history(now, &history)
+            .expect("history");
+    }
+
+    fn accept_assignment(
+        actor: &mut ControllerActor<TestClock>,
+        worker: &mut RegisteredWorker,
+    ) -> AttemptId {
+        let WorkerOutbound::Assign(assign) = worker.outbound.try_recv().expect("assignment") else {
+            panic!("expected assignment");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt id");
+        actor.handle_worker_msg(WorkerMsg::Event {
+            worker: worker.key,
+            event: WorkerEvent::Accept {
+                attempt_id: attempt_id.clone(),
+            },
+            completion: None,
+        });
+        attempt_id
+    }
+
+    fn complete_attempt(
+        actor: &mut ControllerActor<TestClock>,
+        worker: WorkerKey,
+        attempt_id: AttemptId,
+        status: CompletionStatus,
+    ) {
+        actor.handle_worker_msg(WorkerMsg::Event {
+            worker,
+            event: WorkerEvent::Completed(WorkerCompleted {
+                attempt_id,
+                status,
+                execution_timestamps: None,
+            }),
+            completion: None,
+        });
     }
 
     #[test]

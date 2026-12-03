@@ -35,6 +35,12 @@ pub enum OperationUpdate {
 }
 
 impl OperationUpdate {
+    /// Returns whether this update marks entry into the queue.
+    #[must_use]
+    pub const fn enters_queue(&self) -> bool {
+        matches!(self, Self::Queued | Self::Preempted)
+    }
+
     /// Converts a [`PublishEvent`] into `(OperationKey, OperationUpdate)`.
     #[must_use]
     pub(crate) fn from_publish(event: PublishEvent) -> (OperationKey, Self) {
