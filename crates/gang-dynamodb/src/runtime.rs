@@ -55,8 +55,12 @@ async fn exercise(control: Handle, data: Handle) -> TestResult {
     let public = public_listener(Arc::clone(&database), &data, now).await?;
     // These real HTTP requests execute Host::observe's repository operation on the data runtime.
     // They are the first calls on `database`, so they establish its shared SDK pooled socket.
+    let (arrival, release) = fake.hold_next_request();
+    let first = tokio::spawn(observe(public.address));
+    arrival.await?;
     observe(public.address).await?;
-    observe(public.address).await?;
+    let _ = release.send(());
+    first.await??;
     assert_eq!(
         fake.connections() - before,
         1,

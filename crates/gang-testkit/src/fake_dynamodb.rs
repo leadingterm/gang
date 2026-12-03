@@ -79,6 +79,19 @@ impl FakeDynamoDb {
         self.connections.load(AtomicOrdering::Relaxed)
     }
 
+    /// Holds the next request until released, reporting when it arrives.
+    pub fn hold_next_request(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, arrival) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        self.state.lock().hold = Some((entered, released));
+        (arrival, release)
+    }
+
     /// Enables or disables HTTP 500 responses for all requests.
     pub fn set_unavailable(&self, unavailable: bool) {
         self.state.lock().unavailable = unavailable;
@@ -134,6 +147,7 @@ impl Drop for FakeDynamoDb {
 
 #[derive(Default)]
 struct StateData {
+    hold: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     db: Database,
     unavailable: bool,
     requests: u64,
@@ -148,6 +162,11 @@ async fn serve(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
+    let hold = state.lock().hold.take();
+    if let Some((entered, released)) = hold {
+        let _ = entered.send(());
+        let _ = released.await;
+    }
     let mut state = state.lock();
     state.requests = state.requests.saturating_add(1);
     if state
