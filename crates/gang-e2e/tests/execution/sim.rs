@@ -889,6 +889,8 @@ impl ExecSim {
     fn enrolled_worker() -> Worker {
         let at = gang_clock::Timestamp::from_unix_millis(0);
         Worker {
+            headroom: None,
+            cpu_admission: None,
             name: "workers/local-1".to_owned(),
             fleet: "fleets/local-worker-x86-64".to_owned(),
             instance: "instances/local-1".to_owned(),

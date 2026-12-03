@@ -938,6 +938,7 @@ mod tests {
 
     fn worker(policy: &FleetPolicy, instance: &str, running: u32, cap: u32) -> WorkerState {
         WorkerState {
+            placement: gang_spi::WorkerPlacement::default(),
             id: gang_testkit::worker_id(instance).expect("valid worker id"),
             fleet: policy.name.clone(),
             environment: Some(policy.action_environment.clone()),

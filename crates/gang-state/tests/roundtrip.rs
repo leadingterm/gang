@@ -177,6 +177,8 @@ fn cache_delta_replaces_the_whole_part() -> Result<(), Box<dyn Error>> {
 
 fn worker(slot: usize, phase: Phase, running: u32) -> Result<Worker, Box<dyn Error>> {
     Ok(Worker {
+        headroom: None,
+        cpu_admission: None,
         name: worker_name(slot)?,
         fleet: fleet_name("alpha")?,
         instance: instance_name(slot % INSTANCES)?,
@@ -224,6 +226,7 @@ fn running(slot: usize, priority: i32) -> Result<RunningAction, Box<dyn Error>> 
 
 fn queued(op: &str) -> Result<QueuedAction, Box<dyn Error>> {
     Ok(QueuedAction {
+        pending_reason: None,
         name: name::of::<name::Actions>(&op.to_owned()),
         digest: "ab/3".to_owned(),
         target: "//pkg:queued".to_owned(),

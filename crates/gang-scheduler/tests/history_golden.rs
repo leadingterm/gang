@@ -1,7 +1,7 @@
 //! Golden-fixture tests proving byte-for-byte parity with the `NativeLink` v1 learned-history
 //! wire format, `SHA-256` keys, and shaped resource/duration reservations.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_clock::Timestamp;
@@ -164,6 +164,12 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
             .expected("//app:bin", "CppCompile", now),
         Some(Duration::from_millis(1_200))
     );
+    assert_eq!(
+        median
+            .durations_mut()
+            .p99("//app:bin", "CppCompile", now, NonZeroU32::MIN),
+        None
+    );
 
     let mut reencoded = Vec::new();
     median.snapshot(now, &mut reencoded);
@@ -236,8 +242,20 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
             .iter()
             .find(|r| r.key == expected.key)
             .expect("fresh record matches golden key");
-        assert_eq!(actual.body, expected.body);
+        if expected.key.kind != RecordKind::DurationHistory {
+            assert_eq!(actual.body, expected.body);
+        }
     }
+    let mut restored_fresh = make_histories(50);
+    restored_fresh
+        .restore(now, &fresh_records)
+        .expect("extended duration history restores");
+    assert_eq!(
+        restored_fresh
+            .durations_mut()
+            .p99("//app:bin", "CppCompile", now, NonZeroU32::MIN),
+        Some(Duration::from_millis(2_047))
+    );
 
     let mut p95 = make_histories(95);
     p95.restore(now, &golden).expect("p95 restore");

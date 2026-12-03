@@ -236,6 +236,8 @@ pub struct TierCpuLoad {
     pub saturated: bool,
     /// Measured CPU use by unprotected attempts at or above this tier.
     pub elastic_millicores: u64,
+    /// CPU pressure after discounting lower-tier work, when available.
+    pub cpu_psi_percent: Option<u8>,
 }
 
 /// CPU admission facts for Gate and Interactive, kept inline in worker heartbeat messages.
@@ -244,6 +246,7 @@ pub struct HigherTierCpuLoad {
     observed: [u64; 2],
     elastic: [u64; 2],
     saturated: [bool; 2],
+    cpu_psi_percent: [Option<u8>; 2],
 }
 
 impl HigherTierCpuLoad {
@@ -254,6 +257,7 @@ impl HigherTierCpuLoad {
             observed: [gate.observed_millicores, interactive.observed_millicores],
             elastic: [gate.elastic_millicores, interactive.elastic_millicores],
             saturated: [gate.saturated, interactive.saturated],
+            cpu_psi_percent: [gate.cpu_psi_percent, interactive.cpu_psi_percent],
         }
     }
 
@@ -263,12 +267,13 @@ impl HigherTierCpuLoad {
             observed_millicores: *self.observed.get(index)?,
             elastic_millicores: *self.elastic.get(index)?,
             saturated: *self.saturated.get(index)?,
+            cpu_psi_percent: *self.cpu_psi_percent.get(index)?,
         })
     }
 }
 
 impl WorkerLoadSnapshot {
-    fn tier_cpu(&self, tier: PriorityTier) -> Option<TierCpuLoad> {
+    pub(crate) fn tier_cpu(&self, tier: PriorityTier) -> Option<TierCpuLoad> {
         self.higher_tier_cpu.as_ref()?.for_tier(tier)
     }
 }

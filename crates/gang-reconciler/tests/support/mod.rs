@@ -287,6 +287,7 @@ impl Harness {
                     .is_some_and(|pass| pass.policy.name == fleet)
         });
         self.snapshot.workers.push(WorkerState {
+            placement: gang_spi::WorkerPlacement::default(),
             id: worker_id(instance)?,
             environment: Some(
                 self.passes

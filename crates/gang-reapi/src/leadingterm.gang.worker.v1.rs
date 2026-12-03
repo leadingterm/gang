@@ -228,6 +228,9 @@ pub struct TierCpuLoad {
     /// Measured CPU use of unprotected attempts at or above this tier.
     #[prost(uint64, tag = "3")]
     pub elastic_millicores: u64,
+    /// CPU pressure after discounting lower-tier work, if available.
+    #[prost(uint32, optional, tag = "4")]
+    pub cpu_psi_percent: ::core::option::Option<u32>,
 }
 /// Live lower-bound measurements for an active attempt.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

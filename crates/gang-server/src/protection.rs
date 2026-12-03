@@ -637,6 +637,7 @@ mod tests {
                 .await?;
             if reconnect {
                 snapshot.workers.push(gang_spi::WorkerState {
+                    placement: gang_spi::WorkerPlacement::default(),
                     id: worker_on(&drain.workers[0].instance)?,
                     fleet: drain.workers[0].fleet.clone(),
                     environment: Some(fleets[0].policy.action_environment.clone()),

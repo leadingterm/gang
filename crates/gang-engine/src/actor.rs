@@ -41,7 +41,7 @@ use gang_types::{
     OperationId, OperationName, WorkerId,
 };
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Counter, Gauge};
+use opentelemetry::metrics::{Counter, Gauge, Histogram};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::controller::LearnedSlot;
@@ -688,6 +688,14 @@ struct ControllerActor<C> {
     headroom_holds: Counter<u64>,
     headroom_workers: Gauge<u64>,
     headroom_age: Gauge<f64>,
+    pending_actions: Gauge<u64>,
+    pending_count_revision: Option<u64>,
+    backfill_assignments: Counter<u64>,
+    backfill_preemptions: Counter<u64>,
+    backfill_fence_refused: Counter<u64>,
+    backfill_wasted_cpu: Counter<f64>,
+    backfill_head_wait: Histogram<f64>,
+    backfill_head_overrun: Histogram<f64>,
     next_headroom_sample: Option<Tick>,
     effect_scratch: Effects,
     terminal_cleanup: Vec<OperationKey>,
@@ -742,6 +750,32 @@ impl<C: Clock> ControllerActor<C> {
                 .f64_gauge("gang.scheduler.headroom.age")
                 .with_unit("s")
                 .with_description("Time a worker has been held for a queue head")
+                .build(),
+            pending_actions: meter
+                .u64_gauge("gang.scheduler.pending.actions")
+                .with_description("Queued actions by last placement reason and priority tier")
+                .build(),
+            pending_count_revision: None,
+            backfill_assignments: meter
+                .u64_counter("gang.scheduler.backfill.assignments")
+                .build(),
+            backfill_preemptions: meter
+                .u64_counter("gang.scheduler.backfill.preemptions")
+                .build(),
+            backfill_fence_refused: meter
+                .u64_counter("gang.scheduler.backfill.fence_refused")
+                .build(),
+            backfill_wasted_cpu: meter
+                .f64_counter("gang.scheduler.backfill.wasted_cpu")
+                .with_unit("s")
+                .build(),
+            backfill_head_wait: meter
+                .f64_histogram("gang.scheduler.backfill.head_wait")
+                .with_unit("s")
+                .build(),
+            backfill_head_overrun: meter
+                .f64_histogram("gang.scheduler.backfill.head_overrun")
+                .with_unit("s")
                 .build(),
             next_headroom_sample: None,
             effect_scratch: Effects::with_capacity(64),
@@ -1402,6 +1436,20 @@ impl<C: Clock> ControllerActor<C> {
             self.pending_audit.clear();
         }
         self.effect_scratch = batch;
+        let queue = self.scheduler.queue();
+        let revision = queue.pending_count_revision();
+        if self.pending_count_revision != Some(revision) {
+            self.pending_count_revision = Some(revision);
+            for (tier, reason, count) in queue.pending_counts() {
+                self.pending_actions.record(
+                    count,
+                    &[
+                        KeyValue::new("tier", tier.as_str()),
+                        KeyValue::new("reason", reason),
+                    ],
+                );
+            }
+        }
         let mut changed = false;
         for (tier, events) in self.scheduler.take_headroom_events() {
             for (result, count) in events.counts() {
@@ -1459,8 +1507,12 @@ impl<C: Clock> ControllerActor<C> {
                 assign_seq,
                 reservation,
                 deadline_wall,
+                backfill,
                 ..
             } => {
+                if let Some(fill) = backfill {
+                    self.record_backfill_assignment(fill);
+                }
                 if let Some(assign) = self.build_assign(
                     &attempt_id,
                     operation,
@@ -1516,11 +1568,31 @@ impl<C: Clock> ControllerActor<C> {
             Effect::AuditGateTier(audit) => {
                 self.emit_gate_tier_audit(audit);
             }
-            Effect::RecordObservation(obs) => {
-                self.record_observation(obs);
-            }
+            Effect::RecordObservation(obs) => self.record_observation(obs),
             Effect::RecordAttempt { operation, attempt } => self.record_attempt(operation, attempt),
+            Effect::BackfillPreemptions { reason, count } => self
+                .backfill_preemptions
+                .add(count, &[KeyValue::new("reason", reason.as_str())]),
+            Effect::BackfillFenceRefused { worker, error } => {
+                self.backfill_fence_refused.add(1, &[]);
+                tracing::error!(?worker, %error, "registered worker's fleet missing from replacement cordons; closing worker after speculative cleanup timeout");
+            }
+            Effect::BackfillWastedCpu(cpu) => self.backfill_wasted_cpu.add(cpu.as_secs_f64(), &[]),
+            Effect::BackfillHeadStarted { wait, overrun } => {
+                self.backfill_head_wait.record(wait.as_secs_f64(), &[]);
+                self.backfill_head_overrun
+                    .record(overrun.as_secs_f64(), &[]);
+            }
         }
+    }
+
+    fn record_backfill_assignment(&self, fill: gang_scheduler::BackfillKind) {
+        let kind = match fill {
+            gang_scheduler::BackfillKind::Extra => "extra",
+            gang_scheduler::BackfillKind::Speculative { .. } => "speculative",
+        };
+        self.backfill_assignments
+            .add(1, &[KeyValue::new("kind", kind)]);
     }
 
     fn build_assign(
@@ -1665,7 +1737,7 @@ impl<C: Clock> ControllerActor<C> {
                 }
             }
         } else if let Some(tx) = self.op_watches.get(&operation) {
-            if matches!(event, OperationUpdate::Queued)
+            if event.enters_queue()
                 && let Some(meta) = self.op_meta.get_mut(&operation)
             {
                 meta.last_queued_at = now.wall;
@@ -1906,6 +1978,10 @@ mod tests {
         name: &str,
         priority: i32,
     ) -> Result<OperationWatch, ExecuteError> {
+        submit(actor, execute_spec(name, priority))
+    }
+
+    fn execute_spec(name: &str, priority: i32) -> ExecuteSpec {
         let request = AdmissionRequest {
             name: test_operation_name(name),
             action_digest: Digest::from_bytes(name.as_bytes()),
@@ -1927,6 +2003,13 @@ mod tests {
             action: RawBytes::from_static(b"action"),
             command: RawBytes::from_static(b"command"),
         });
+        spec
+    }
+
+    fn submit(
+        actor: &mut ControllerActor<TestClock>,
+        spec: ExecuteSpec,
+    ) -> Result<OperationWatch, ExecuteError> {
         let (reply, mut receiver) = oneshot::channel();
         actor.handle_client_msg(ClientMsg::Execute {
             spec: Box::new(spec),
@@ -2212,6 +2295,136 @@ mod tests {
             idle.as_mut().poll(&mut context).is_pending(),
             "no metric wake after the fleet loses its last hold"
         );
+    }
+
+    #[test]
+    fn attribution_starts_the_next_queue_phase_at_preemption_requeue() {
+        let (mut actor, _control_tx, _worker_tx) = actor_with_policy(SchedulerPolicy {
+            worker_timeout: Duration::from_mins(1),
+            ..SchedulerPolicy::default()
+        });
+        let mut worker = register_worker(&mut actor, 1);
+        seed_backfill_durations(&mut actor);
+
+        let mut blocker = execute_spec("operations/blocker", 10);
+        blocker.request.mnemonic = Some(gang_types::Mnemonic::try_new("Blocker").unwrap());
+        let blocker = submit(&mut actor, blocker).expect("blocker admitted");
+        let blocker_id = accept_assignment(&mut actor, &mut worker);
+        let mut head = execute_spec("operations/head", 200);
+        head.request.platform_properties.insert(
+            property::MEMORY_KB.to_owned(),
+            (8 * 1024 * 1024).to_string(),
+        );
+        let head = submit(&mut actor, head).expect("head admitted");
+        assert_eq!(head.current().update, OperationUpdate::Queued);
+        let mut fill = execute_spec("operations/fill", 100);
+        fill.request.target = Some(gang_types::TargetLabel::try_new("//test:fill").unwrap());
+        fill.request.mnemonic = Some(gang_types::Mnemonic::try_new("Fill").unwrap());
+        let fill = submit(&mut actor, fill).expect("fill admitted");
+        let first_id = accept_assignment(&mut actor, &mut worker);
+
+        actor.clock.advance(Duration::from_secs(12));
+        actor.advance_due_timers(actor.now());
+        let WorkerOutbound::Kill(kill) = worker.outbound.try_recv().expect("lease revocation")
+        else {
+            panic!("expected lease revocation");
+        };
+        assert_eq!(kill.attempt, first_id.as_str());
+        actor.clock.advance(Duration::from_secs(2));
+        let requeued_at = actor.now().wall;
+        complete_attempt(
+            &mut actor,
+            worker.key,
+            first_id.clone(),
+            CompletionStatus::Failed(gang_scheduler::WorkerFailure {
+                code: WorkerFailureCode::Permanent(RpcCode::Cancelled as i32),
+                message: String::new(),
+                details: Vec::new(),
+            }),
+        );
+        assert_eq!(fill.current().update, OperationUpdate::Preempted);
+
+        complete_attempt(&mut actor, worker.key, blocker_id, CompletionStatus::Ok);
+        assert_eq!(blocker.current().update, OperationUpdate::Completed);
+        let head_id = accept_assignment(&mut actor, &mut worker);
+        actor.clock.advance(Duration::from_secs(3));
+        let dispatched_at = actor.now().wall;
+        complete_attempt(&mut actor, worker.key, head_id, CompletionStatus::Ok);
+        let retry_id = accept_assignment(&mut actor, &mut worker);
+        assert_ne!(retry_id, first_id);
+        actor.clock.advance(Duration::from_secs(1));
+        let finished_at = actor.now().wall;
+        complete_attempt(
+            &mut actor,
+            worker.key,
+            retry_id.clone(),
+            CompletionStatus::Ok,
+        );
+
+        let attempts = &attribution(&actor, fill.name())
+            .expect("attribution")
+            .attempts;
+        assert_eq!(attempts.len(), 2);
+        let retry = &attempts[1];
+        assert_eq!(retry.id, retry_id);
+        assert_eq!(
+            retry.times.queued,
+            Phase::reported(requeued_at, dispatched_at),
+            "retry queue phase starts at preemption requeue"
+        );
+        assert_eq!(retry.times.whole, Phase::reported(requeued_at, finished_at));
+    }
+
+    fn seed_backfill_durations(actor: &mut ControllerActor<TestClock>) {
+        let now = actor.now().wall;
+        let policy = actor.scheduler.policy();
+        let mut learned = Learned::new(&policy.actions, &policy.scaling, 1).expect("learned");
+        let durations = learned.histories_mut().durations_mut();
+        durations.record("", "Blocker", 12_000, now);
+        for _ in 0..policy.actions.headroom.min_backfill_samples.get() {
+            durations.record("//test:fill", "Fill", 2_000, now);
+        }
+        let mut history = Vec::new();
+        learned.snapshot(now, &mut history);
+        actor
+            .scheduler
+            .restore_learned_history(now, &history)
+            .expect("history");
+    }
+
+    fn accept_assignment(
+        actor: &mut ControllerActor<TestClock>,
+        worker: &mut RegisteredWorker,
+    ) -> AttemptId {
+        let WorkerOutbound::Assign(assign) = worker.outbound.try_recv().expect("assignment") else {
+            panic!("expected assignment");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt id");
+        actor.handle_worker_msg(WorkerMsg::Event {
+            worker: worker.key,
+            event: WorkerEvent::Accept {
+                attempt_id: attempt_id.clone(),
+            },
+            completion: None,
+        });
+        attempt_id
+    }
+
+    fn complete_attempt(
+        actor: &mut ControllerActor<TestClock>,
+        worker: WorkerKey,
+        attempt_id: AttemptId,
+        status: CompletionStatus,
+    ) {
+        actor.handle_worker_msg(WorkerMsg::Event {
+            worker,
+            event: WorkerEvent::Completed(WorkerCompleted {
+                attempt_id,
+                status,
+                execution_timestamps: None,
+            }),
+            completion: None,
+        });
     }
 
     #[test]

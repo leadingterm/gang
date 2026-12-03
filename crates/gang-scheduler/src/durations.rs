@@ -1,10 +1,10 @@
-//! Learned action duration averages with bounded `LRU` eviction and v1 JSON persistence.
+//! Learned action durations with bounded `LRU` eviction and JSON persistence.
 //!
-//! Produces v1 records and keys without a `serde_json` dependency.
+//! Produces records and keys without a `serde_json` dependency.
 
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_clock::Timestamp;
@@ -90,15 +90,19 @@ impl<'a> Borrow<dyn KeyView + 'a> for Key {
 struct Half {
     sum_ms: u64,
     count: u32,
+    histogram: [u32; 32],
 }
 
 impl Half {
-    fn record(&mut self, slot_ms: u64) {
-        if let (Some(sum_ms), Some(count)) =
-            (self.sum_ms.checked_add(slot_ms), self.count.checked_add(1))
-        {
+    fn record(&mut self, execution_ms: u64, slot_ms: u64) {
+        if let (Some(sum_ms), Some(count)) = (
+            self.sum_ms.checked_add(execution_ms),
+            self.count.checked_add(1),
+        ) {
             self.sum_ms = sum_ms;
             self.count = count;
+            let bucket = slot_ms.checked_ilog2().unwrap_or(0).min(31) as usize;
+            self.histogram[bucket] += 1;
         }
     }
 }
@@ -140,9 +144,41 @@ impl Entry {
         let mean = u64::try_from(sum / u128::from(count)).unwrap_or(u64::MAX);
         Some(Duration::from_millis(mean))
     }
+
+    fn p99(&self, min_samples: NonZeroU32) -> Option<Duration> {
+        let count: u64 = self
+            .current
+            .histogram
+            .iter()
+            .chain(&self.previous.histogram)
+            .map(|&value| u64::from(value))
+            .sum();
+        if count < u64::from(min_samples.get()) {
+            return None;
+        }
+        let rank = (99 * count).div_ceil(100);
+        let mut seen = 0_u64;
+        for (index, (&current, &previous)) in self
+            .current
+            .histogram
+            .iter()
+            .zip(&self.previous.histogram)
+            .enumerate()
+        {
+            seen += u64::from(current) + u64::from(previous);
+            if seen >= rank {
+                return Some(if index == 31 {
+                    Duration::MAX
+                } else {
+                    Duration::from_millis((2_u64 << index) - 1)
+                });
+            }
+        }
+        None
+    }
 }
 
-/// Bounded two-half-window mean execution duration estimator keyed by `(mnemonic, target)` and
+/// Bounded two-half-window execution duration estimator keyed by `(mnemonic, target)` and
 /// `mnemonic` fallback.
 #[derive(Debug, Clone)]
 pub struct ActionDurations {
@@ -162,6 +198,17 @@ impl ActionDurations {
 
     /// Records a completed action duration `slot_ms` at `now`. Empty `mnemonic` is ignored.
     pub fn record(&mut self, target: &str, mnemonic: &str, slot_ms: u64, now: Timestamp) {
+        self.record_attempt(target, mnemonic, slot_ms, slot_ms, now);
+    }
+
+    pub(crate) fn record_attempt(
+        &mut self,
+        target: &str,
+        mnemonic: &str,
+        execution_ms: u64,
+        slot_ms: u64,
+        now: Timestamp,
+    ) {
         if mnemonic.is_empty() {
             return;
         }
@@ -169,6 +216,7 @@ impl ActionDurations {
         if !target.is_empty() {
             self.record_key(
                 KeyParts::Target { mnemonic, target },
+                execution_ms,
                 slot_ms,
                 period,
                 now.as_unix_millis(),
@@ -176,23 +224,31 @@ impl ActionDurations {
         }
         self.record_key(
             KeyParts::Mnemonic(mnemonic),
+            execution_ms,
             slot_ms,
             period,
             now.as_unix_millis(),
         );
     }
 
-    fn record_key(&mut self, parts: KeyParts<'_>, slot_ms: u64, period: u64, now_ms: u64) {
+    fn record_key(
+        &mut self,
+        parts: KeyParts<'_>,
+        execution_ms: u64,
+        slot_ms: u64,
+        period: u64,
+        now_ms: u64,
+    ) {
         let query: &dyn KeyView = &parts;
         if let Some(entry) = self.entries.get_mut(query) {
             entry.settle(period);
             entry.last_seen_ms = now_ms;
-            entry.current.record(slot_ms);
+            entry.current.record(execution_ms, slot_ms);
             return;
         }
         let mut entry = Entry::new(period);
         entry.last_seen_ms = now_ms;
-        entry.current.record(slot_ms);
+        entry.current.record(execution_ms, slot_ms);
         let owned = match parts {
             KeyParts::Target { mnemonic, target } => Key::Target {
                 mnemonic: mnemonic.to_owned(),
@@ -226,7 +282,28 @@ impl ActionDurations {
         entry.expected()
     }
 
-    /// Appends live v1 duration records into `into`, oldest (`LRU`) first.
+    /// Returns a conservative p99 bucket bound from sufficient exact target samples.
+    ///
+    /// Mean-only history does not contribute samples. Performs no allocations.
+    pub fn p99(
+        &mut self,
+        target: &str,
+        mnemonic: &str,
+        now: Timestamp,
+        min_samples: NonZeroU32,
+    ) -> Option<Duration> {
+        if mnemonic.is_empty() || target.is_empty() {
+            return None;
+        }
+        let period = now.as_unix_millis() / self.half_window_ms;
+        let parts = KeyParts::Target { mnemonic, target };
+        let query: &dyn KeyView = &parts;
+        let entry = self.entries.get_mut(query)?;
+        entry.settle(period);
+        entry.p99(min_samples)
+    }
+
+    /// Appends live duration records into `into`, oldest (`LRU`) first.
     pub fn snapshot(&self, now: Timestamp, into: &mut Vec<LearnedHistory>) {
         let window_ms = self.half_window_ms * 2;
         for (key, entry) in self.entries.iter_rev() {
@@ -236,8 +313,7 @@ impl ActionDurations {
             if expires <= now.as_unix_millis() || settled.expected().is_none() {
                 continue;
             }
-            let body =
-                encode_stored_duration(FORMAT_VERSION, SAMPLER_GENERATION, window_ms, key, entry);
+            let body = encode_stored_duration(SAMPLER_GENERATION, window_ms, key, entry);
             into.push(LearnedHistory {
                 key: key.record_key(),
                 body,
@@ -341,8 +417,25 @@ fn push_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&buf[i..]);
 }
 
+fn push_half(out: &mut Vec<u8>, half: &Half) {
+    out.extend_from_slice(br#"{"sum_ms":"#);
+    push_u64(out, half.sum_ms);
+    out.extend_from_slice(br#","count":"#);
+    push_u64(out, u64::from(half.count));
+    if half.histogram.iter().any(|&count| count != 0) {
+        out.extend_from_slice(br#","histogram":["#);
+        for (index, count) in half.histogram.iter().enumerate() {
+            if index != 0 {
+                out.push(b',');
+            }
+            push_u64(out, u64::from(*count));
+        }
+        out.push(b']');
+    }
+    out.push(b'}');
+}
+
 fn encode_stored_duration(
-    version: u32,
     sampler_generation: u32,
     window_ms: u64,
     key: &Key,
@@ -350,7 +443,7 @@ fn encode_stored_duration(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(br#"{"version":"#);
-    push_u64(&mut out, u64::from(version));
+    push_u64(&mut out, u64::from(FORMAT_VERSION));
     out.extend_from_slice(br#","sampler_generation":"#);
     push_u64(&mut out, u64::from(sampler_generation));
     out.extend_from_slice(br#","window_ms":"#);
@@ -371,15 +464,11 @@ fn encode_stored_duration(
     }
     out.extend_from_slice(br#"},"entry":{"period":"#);
     push_u64(&mut out, entry.period);
-    out.extend_from_slice(br#","current":{"sum_ms":"#);
-    push_u64(&mut out, entry.current.sum_ms);
-    out.extend_from_slice(br#","count":"#);
-    push_u64(&mut out, u64::from(entry.current.count));
-    out.extend_from_slice(br#"},"previous":{"sum_ms":"#);
-    push_u64(&mut out, entry.previous.sum_ms);
-    out.extend_from_slice(br#","count":"#);
-    push_u64(&mut out, u64::from(entry.previous.count));
-    out.extend_from_slice(br#"},"last_seen_ms":"#);
+    out.extend_from_slice(br#","current":"#);
+    push_half(&mut out, &entry.current);
+    out.extend_from_slice(br#","previous":"#);
+    push_half(&mut out, &entry.previous);
+    out.extend_from_slice(br#","last_seen_ms":"#);
     push_u64(&mut out, entry.last_seen_ms);
     out.extend_from_slice(b"}}");
     out
@@ -404,8 +493,9 @@ fn decode_stored_duration(bytes: &[u8]) -> Option<StoredDuration> {
     if p.at != bytes.len() {
         return None;
     }
+    let version = version?;
     Some(StoredDuration {
-        version: version?,
+        version,
         sampler_generation: sampler_generation?,
         window_ms: window_ms?,
         key: key?,
@@ -447,14 +537,22 @@ fn parse_key(p: &mut JsonParser<'_>) -> Option<Key> {
 fn parse_half(p: &mut JsonParser<'_>) -> Option<Half> {
     let mut sum_ms = None;
     let mut count = None;
+    let mut histogram = None;
     p.object(|field, p| match field.as_str() {
         "sum_ms" => set_once(&mut sum_ms, p.u64()?),
         "count" => set_once(&mut count, p.u32()?),
+        "histogram" => set_once(&mut histogram, p.histogram()?),
         _ => p.skip_value(),
     })?;
+    let count = count?;
+    let histogram = histogram.unwrap_or_default();
+    if histogram.iter().map(|&n| u64::from(n)).sum::<u64>() > u64::from(count) {
+        return None;
+    }
     Some(Half {
         sum_ms: sum_ms?,
-        count: count?,
+        count,
+        histogram,
     })
 }
 
@@ -492,6 +590,19 @@ struct JsonParser<'a> {
 }
 
 impl JsonParser<'_> {
+    fn histogram(&mut self) -> Option<[u32; 32]> {
+        self.expect_byte(b'[')?;
+        let mut bins = [0; 32];
+        for (index, bin) in bins.iter_mut().enumerate() {
+            if index != 0 {
+                self.expect_byte(b',')?;
+            }
+            *bin = self.u32()?;
+        }
+        self.expect_byte(b']')?;
+        Some(bins)
+    }
+
     fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.at) {
             if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
@@ -721,6 +832,113 @@ mod tests {
     }
 
     #[test]
+    fn percentile_uses_nearest_rank_and_bucket_upper_bounds() {
+        let mut h = history(4);
+        for _ in 0..99 {
+            h.record("a", "m", 10, at(0));
+        }
+        h.record("a", "m", 1_000, at(0));
+        assert_eq!(h.expected("a", "m", at(0)), Some(Duration::from_millis(19)));
+        assert_eq!(
+            h.p99("a", "m", at(0), NonZeroU32::MIN),
+            Some(Duration::from_millis(15))
+        );
+        h.record("a", "m", 1_000, at(0));
+        assert_eq!(
+            h.p99("a", "m", at(0), NonZeroU32::MIN),
+            Some(Duration::from_millis(1_023))
+        );
+        h.record("a", "huge", 1_u64 << 31, at(0));
+        assert_eq!(
+            h.p99("a", "huge", at(0), NonZeroU32::MIN),
+            Some(Duration::MAX)
+        );
+    }
+
+    #[test]
+    fn percentile_requires_enough_unexpired_exact_samples() {
+        let mut h = history(4);
+        let minimum = NonZeroU32::new(5).unwrap();
+        for _ in 0..4 {
+            h.record("a", "m", 10, at(0));
+            h.record("b", "m", 100, at(HALF_DAY));
+        }
+        assert_eq!(h.p99("a", "m", at(HALF_DAY), minimum), None);
+        assert_eq!(h.p99("", "m", at(HALF_DAY), minimum), None);
+        h.record("a", "m", 10, at(0));
+        assert_eq!(
+            h.p99("a", "m", at(HALF_DAY), minimum),
+            Some(Duration::from_millis(15))
+        );
+        assert_eq!(h.p99("a", "m", at(2 * HALF_DAY), minimum), None);
+    }
+
+    #[test]
+    fn legacy_mean_and_optional_percentile_round_trip() {
+        let mut source = history(4);
+        source.record("a", "m", 42, at(1));
+        let mut records = Vec::new();
+        source.snapshot(at(2), &mut records);
+        let mut restored = history(4);
+        restored.restore(at(2), &records);
+        assert_eq!(
+            restored.p99("a", "m", at(2), NonZeroU32::MIN),
+            Some(Duration::from_millis(63))
+        );
+
+        for record in &mut records {
+            let key = decode_stored_duration(&record.body)
+                .expect("valid snapshot")
+                .key;
+            let entry = Entry {
+                period: 0,
+                current: Half {
+                    sum_ms: 42,
+                    count: 1,
+                    ..Half::default()
+                },
+                previous: Half::default(),
+                last_seen_ms: 1,
+            };
+            record.body = encode_stored_duration(SAMPLER_GENERATION, 2 * HALF_DAY, &key, &entry);
+        }
+        restored.restore(at(2), &records);
+        assert_eq!(
+            restored.expected("a", "m", at(2)),
+            Some(Duration::from_millis(42))
+        );
+        assert_eq!(restored.p99("a", "m", at(2), NonZeroU32::MIN), None);
+        records.retain(|record| {
+            matches!(
+                decode_stored_duration(&record.body).unwrap().key,
+                Key::Target { .. }
+            )
+        });
+        restored.restore(at(2), &records);
+        restored.record("", "m", 100, at(2));
+        assert_eq!(restored.p99("a", "m", at(2), NonZeroU32::MIN), None);
+    }
+
+    #[test]
+    fn optional_histogram_rejects_excess_counts() {
+        let mut source = history(2);
+        source.record("", "m", 0, at(1));
+        let mut records = Vec::new();
+        source.snapshot(at(2), &mut records);
+        let body = std::str::from_utf8(&records[0].body).expect("utf8");
+        let excess = body.replacen("\"histogram\":[1,", "\"histogram\":[2,", 1);
+        let missing = body.replacen("\"histogram\":[1,", "\"unknown\":[1,", 1);
+        assert!(decode_stored_duration(excess.as_bytes()).is_none());
+        assert!(
+            decode_stored_duration(missing.as_bytes())
+                .expect("older readers ignore histogram")
+                .entry
+                .p99(NonZeroU32::MIN)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn persisted_durations_keep_age_caps_and_compatible_configuration() {
         let mut source = history(2);
         source.record("", "old", 10, at(1));
@@ -766,6 +984,16 @@ mod tests {
         let mut records = Vec::new();
         h.snapshot(at(2_000), &mut records);
         assert_eq!(records.len(), 2);
+        for record in &mut records {
+            let mut stored = decode_stored_duration(&record.body).expect("valid snapshot");
+            stored.entry.current.histogram = [0; 32];
+            record.body = encode_stored_duration(
+                stored.sampler_generation,
+                stored.window_ms,
+                &stored.key,
+                &stored.entry,
+            );
+        }
 
         let expected_mnemonic = concat!(
             r#"{"version":1,"sampler_generation":2,"window_ms":86400000,"#,
@@ -945,28 +1173,33 @@ mod tests {
         let mut half = Half {
             sum_ms: u64::MAX,
             count: 1,
+            ..Half::default()
         };
-        half.record(1);
+        half.record(1, 1);
         assert_eq!((half.sum_ms, half.count), (u64::MAX, 1));
         half = Half {
             sum_ms: 0,
             count: u32::MAX,
+            ..Half::default()
         };
-        half.record(1);
+        half.record(1, 1);
         assert_eq!((half.sum_ms, half.count), (0, u32::MAX));
         let mut entry = Entry::new(0);
         entry.current = Half {
             sum_ms: u64::MAX,
             count: 1,
+            ..Half::default()
         };
         entry.previous = Half {
             sum_ms: u64::MAX,
             count: 1,
+            ..Half::default()
         };
         assert_eq!(entry.expected(), Some(Duration::from_millis(u64::MAX)));
         entry.current = Half {
             sum_ms: u64::MAX,
             count: u32::MAX,
+            ..Half::default()
         };
         entry.previous = entry.current;
         assert_eq!(

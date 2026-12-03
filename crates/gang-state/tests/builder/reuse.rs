@@ -107,6 +107,7 @@ fn running(
 /// A queued action since `queued_since` milliseconds, with candidate fleets `fleets`.
 fn waiting(op: &str, queued_since: u64, priority: i32, fleets: &[usize]) -> QueuedActionView {
     QueuedActionView {
+        pending_reason: None,
         info: ActionInfo {
             op: op.to_owned(),
             digest: format!("d/{op}"),
@@ -643,5 +644,77 @@ fn a_pass_without_a_sample_after_a_sample_round_trips_through_diff_and_apply() -
         aligned.update_time = first.update_time;
         assert_eq!(aligned, first);
     }
+    Ok(())
+}
+
+#[test]
+fn placement_diagnostics_project_and_clear_on_reuse() -> TestResult {
+    let mut world = World::default();
+    push_fleet(&mut world, "alpha", vec![], 1, vec![])?;
+    worker(&mut world, 1, "alpha", 0, false)?;
+    let operation = gang_types::OperationName::try_new("op-held")?;
+    let signal = gang_spi::CpuAdmissionSignal {
+        observed_millicores: 1234,
+        cpu_psi_percent: Some(17),
+        saturated: true,
+    };
+    world.snapshot.workers[0].placement = gang_spi::WorkerPlacement {
+        headroom: Some(gang_spi::HeadroomHold {
+            operation: operation.clone(),
+            tier: gang_spi::HeadroomTier::Interactive,
+            age: Duration::from_millis(250),
+        }),
+        cpu_admission: Some(gang_spi::WorkerCpuAdmission {
+            gate: signal.clone(),
+            interactive: signal.clone(),
+            background: signal,
+        }),
+    };
+    let mut queued = waiting("op-q", 500, 0, &[0]);
+    queued.pending_reason = Some(gang_spi::PendingReason::HeldBy { operation });
+    world.actions = Some(sample(1_000, vec![], vec![queued]));
+    let mut builder = Builder::new(config(), gang_state::CacheBaseline::default());
+    let mut frame = blank();
+    let prev = blank();
+    fill_into(&mut builder, &mut frame, &prev, 1, &world, 1_000, ok(0))?;
+    let worker = &frame.workers[0];
+    assert_eq!(
+        worker.headroom,
+        Some(gang_wire::HeadroomHold {
+            operation: "actions/op-held".to_owned(),
+            tier: gang_wire::PriorityTier::Interactive,
+            age: Duration::from_millis(250),
+        })
+    );
+    let admission = worker.cpu_admission.as_ref().expect("CPU admission");
+    for signal in [
+        &admission.gate,
+        &admission.interactive,
+        &admission.background,
+    ] {
+        assert_eq!(
+            (
+                signal.observed_millicores,
+                signal.cpu_psi_percent,
+                signal.saturated
+            ),
+            (1234, Some(17), true)
+        );
+    }
+    assert_eq!(
+        frame.actions.as_ref().expect("actions").queued[0].pending_reason,
+        Some(gang_wire::PendingReason::HeldBy {
+            operation: "actions/op-held".to_owned(),
+        })
+    );
+    world.snapshot.workers[0].placement = gang_spi::WorkerPlacement::default();
+    world.actions.as_mut().expect("sample").view.queued[0].pending_reason = None;
+    fill_into(&mut builder, &mut frame, &prev, 2, &world, 2_000, ok(0))?;
+    assert_eq!(frame.workers[0].headroom, None);
+    assert_eq!(frame.workers[0].cpu_admission, None);
+    assert_eq!(
+        frame.actions.as_ref().expect("actions").queued[0].pending_reason,
+        None
+    );
     Ok(())
 }

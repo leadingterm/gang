@@ -585,6 +585,10 @@ fn worker_load(load: proto::WorkerLoad) -> gang_scheduler::WorkerLoadSnapshot {
         observed_millicores: load.observed_millicores,
         saturated: load.saturated,
         elastic_millicores: load.elastic_millicores,
+        cpu_psi_percent: load
+            .cpu_psi_percent
+            .filter(|&percent| percent <= 100)
+            .and_then(|percent| u8::try_from(percent).ok()),
     };
     gang_scheduler::WorkerLoadSnapshot {
         observed_cpu_millicores: load.observed_cpu_millicores,
@@ -1023,6 +1027,35 @@ fn duration_to_proto(duration: Duration) -> prost_types::Duration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_load_keeps_zero_tier_pressure_and_drops_invalid_percentages() {
+        let sample = super::worker_load(proto::WorkerLoad {
+            gate_cpu: Some(proto::TierCpuLoad {
+                cpu_psi_percent: Some(0),
+                ..proto::TierCpuLoad::default()
+            }),
+            interactive_cpu: Some(proto::TierCpuLoad {
+                cpu_psi_percent: Some(101),
+                ..proto::TierCpuLoad::default()
+            }),
+            ..proto::WorkerLoad::default()
+        });
+        let gate = gang_scheduler::TierCpuLoad {
+            observed_millicores: 0,
+            saturated: false,
+            elastic_millicores: 0,
+            cpu_psi_percent: Some(0),
+        };
+        let interactive = gang_scheduler::TierCpuLoad {
+            cpu_psi_percent: None,
+            ..gate
+        };
+        assert_eq!(
+            sample.higher_tier_cpu,
+            Some(gang_scheduler::HigherTierCpuLoad::new(gate, interactive))
+        );
+    }
+
     #[test]
     fn keepalive_interval_is_bounded_by_two_seconds_and_worker_timeout() {
         use super::WorkerServiceConfig;

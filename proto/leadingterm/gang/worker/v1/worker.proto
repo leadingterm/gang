@@ -171,6 +171,8 @@ message TierCpuLoad {
   bool saturated = 2;
   // Measured CPU use of unprotected attempts at or above this tier.
   uint64 elastic_millicores = 3;
+  // CPU pressure after discounting lower-tier work, if available.
+  optional uint32 cpu_psi_percent = 4;
 }
 
 // Live lower-bound measurements for an active attempt.

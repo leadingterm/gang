@@ -348,6 +348,9 @@ pub struct Operation {
     pub queued_since: Now,
     /// Consumed retry and escalation step counters.
     pub retry_counts: RetryCounts,
+    /// Speculative backfills interrupted before this operation completed.
+    pub(crate) backfill_preemptions: u32,
+    pub(crate) pending_block: Option<crate::pending::PendingBlock>,
 }
 
 /// Outcome of admitting an operation through [`Operations::admit`].
@@ -538,6 +541,8 @@ impl Operations {
             client_less_since,
             queued_since: now,
             retry_counts: RetryCounts::default(),
+            backfill_preemptions: 0,
+            pending_block: None,
         };
 
         let Some((index, generation)) = self.slab.insert(operation) else {
@@ -577,6 +582,7 @@ impl Operations {
         let mut promoted = false;
         if incoming_priority > op.priority {
             let old_priority = op.priority;
+            queue.clear_block(op);
             op.priority = incoming_priority;
             op.cpu_weight =
                 qos::weight_for_reservation(incoming_priority, op.reservation.cpu_millicores);
@@ -695,6 +701,7 @@ impl Operations {
             return false;
         }
         queue.dequeue(key, op.candidates, op.priority, op.seq);
+        queue.clear_block(op);
         op.stage = OperationStage::Running;
         true
     }
@@ -708,6 +715,7 @@ impl Operations {
         if op.stage != OperationStage::Running {
             return false;
         }
+        queue.clear_block(op);
         op.stage = OperationStage::Queued;
         queue.enqueue(key, op.candidates, op.priority, op.seq);
         true
@@ -725,6 +733,7 @@ impl Operations {
         if op.stage == OperationStage::Queued {
             queue.dequeue(key, op.candidates, op.priority, op.seq);
         }
+        queue.clear_block(op);
         op.stage = OperationStage::Completed;
         op.client_less_since = None;
         self.remove_dedup_for(key);
@@ -746,6 +755,7 @@ impl Operations {
         if previous == OperationStage::Queued {
             queue.dequeue(key, op.candidates, op.priority, op.seq);
         }
+        queue.clear_block(op);
         op.stage = OperationStage::Cancelled;
         op.client_less_since = None;
         self.remove_dedup_for(key);
@@ -773,7 +783,8 @@ impl Operations {
 
     /// Removes `key` from all indices and the slab.
     pub fn remove(&mut self, key: OperationKey, queue: &mut OperationQueue) -> Option<Operation> {
-        let op = self.slab.remove(key.index, key.generation)?;
+        let mut op = self.slab.remove(key.index, key.generation)?;
+        queue.clear_block(&mut op);
         if op.stage == OperationStage::Queued {
             queue.dequeue(key, op.candidates, op.priority, op.seq);
         }
@@ -923,6 +934,59 @@ mod tests {
             learned_reservation: None,
             initial_watchers: 1,
         }
+    }
+
+    #[test]
+    fn a_new_scan_invalidates_all_unvisited_reasons_in_its_fleet() {
+        use crate::pending::Block;
+        use crate::qos::PriorityTier;
+        use crate::queue::QueueKey;
+
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(2).expect("queue");
+        let entries = [0, 0, 0, 1].map(|fleet| {
+            let name = format!("operations/scan-{}", ops.len());
+            let mut spec = new_op(&name, name.as_bytes(), 200);
+            spec.candidates = FleetSet::try_from_indices([fleet]).unwrap();
+            let AdmitOutcome::Inserted { key, seq, .. } = ops.admit(spec, now(0), &mut queue)
+            else {
+                panic!("operation should enter the queue");
+            };
+            let entry = QueueKey::new(200, seq, key);
+            queue.record_block(&mut ops, entry, Some(fleet), Block::Disk);
+            entry
+        });
+
+        queue.begin_scan(0);
+        queue.record_block(&mut ops, entries[0], Some(0), Block::CpuSaturation);
+
+        let reason = |entry: QueueKey| queue.pending_block(ops.get(entry.key).unwrap());
+        assert_eq!(
+            entries.map(reason),
+            [
+                Some(Block::CpuSaturation),
+                Some(Block::BeyondScanLimit),
+                Some(Block::BeyondScanLimit),
+                Some(Block::Disk)
+            ]
+        );
+        let counts: Vec<_> = queue
+            .pending_counts()
+            .filter(|(_, _, count)| *count > 0)
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                (PriorityTier::Gate, "disk", 1),
+                (PriorityTier::Gate, "cpu_saturation", 1),
+                (PriorityTier::Gate, "beyond_scan_limit", 2)
+            ]
+        );
+        for entry in entries {
+            assert!(ops.mark_running(entry.key, &mut queue));
+            assert_eq!(queue.pending_block(ops.get(entry.key).unwrap()), None);
+        }
+        assert!(queue.pending_counts().all(|(_, _, count)| count == 0));
     }
 
     #[test]

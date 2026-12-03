@@ -10,6 +10,7 @@
 
 mod admission;
 mod attempts;
+mod backfill;
 mod capacity;
 mod cordons;
 mod durations;
@@ -22,6 +23,7 @@ mod learned;
 mod ledger;
 mod listing;
 mod operations;
+mod pending;
 mod placement;
 mod pressure;
 mod qos;
@@ -43,6 +45,7 @@ pub use attempts::{
     KillDirective, KillReason, PublishEvent, TerminalFailure, WorkerFailure, WorkerFailureCode,
     WorkerFailureDetail, WorkerLossOutcome,
 };
+pub use backfill::{BackfillKind, BackfillLease, BackfillStop};
 pub use capacity::{CapacityCatalog, CapacityError, FleetCapacity};
 pub use cordons::{Census, CordonError, CordonRegistry};
 pub use durations::ActionDurations;

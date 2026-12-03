@@ -107,6 +107,7 @@ fn queued_action(
     candidates: FleetSet,
 ) -> QueuedActionView {
     QueuedActionView {
+        pending_reason: None,
         info,
         queued_since,
         candidates,

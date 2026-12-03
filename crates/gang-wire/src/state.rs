@@ -13,6 +13,18 @@ use serde::{Deserialize, Serialize};
 use crate::{Build, Event, Isa};
 
 wire_enum! {
+    /// Scheduling priority tier.
+    pub enum PriorityTier {
+        /// Gate work.
+        Gate = "GATE",
+        /// Interactive work.
+        Interactive = "INTERACTIVE",
+        /// Background work.
+        Background = "BACKGROUND",
+    }
+}
+
+wire_enum! {
     /// Why a scheduling pass was skipped.
     pub enum SkipReason {
         /// The scheduler could not be reached.
@@ -941,6 +953,47 @@ pub struct Reservation {
     pub memory: u64,
 }
 
+/// Capacity held for an operation awaiting placement.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadroomHold {
+    /// Operation for which capacity is held.
+    pub operation: String,
+    /// Priority tier of the operation.
+    pub tier: PriorityTier,
+    /// Time since the hold began.
+    #[serde(with = "crate::duration")]
+    #[ts(type = "Duration")]
+    pub age: Duration,
+}
+
+/// CPU pressure observed for a priority tier.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct CpuAdmissionSignal {
+    /// Observed CPU consumption in millicores.
+    #[ts(type = "number")]
+    pub observed_millicores: u64,
+    /// CPU pressure stall percentage, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_psi_percent: Option<u32>,
+    /// Whether CPU admission is saturated.
+    pub saturated: bool,
+}
+
+/// CPU admission signals by priority tier.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerCpuAdmission {
+    /// Gate tier signal.
+    pub gate: CpuAdmissionSignal,
+    /// Interactive tier signal.
+    pub interactive: CpuAdmissionSignal,
+    /// Background tier signal.
+    pub background: CpuAdmissionSignal,
+}
+
 /// A connected worker, named `workers/{worker}`.
 #[derive(
     gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS,
@@ -991,6 +1044,12 @@ pub struct Worker {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<PhaseSpan>>", optional)]
     pub phases: Vec<PhaseSpan>,
+    /// Capacity held for an operation, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headroom: Option<HeadroomHold>,
+    /// CPU admission observations, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_admission: Option<WorkerCpuAdmission>,
 }
 
 /// An instance without a connected worker, named `instances/{instance}`.
@@ -1100,6 +1159,27 @@ pub struct RunningAction {
     pub learned_reservation: Option<Reservation>,
 }
 
+/// Why an action remains pending.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PendingReason {
+    /// No worker fits the action.
+    NoFittingWorker,
+    /// Capacity is held for another operation.
+    HeldBy {
+        /// Operation holding capacity.
+        operation: String,
+    },
+    /// The tier has no admission credit.
+    NoTierCredit,
+    /// CPU admission is saturated.
+    CpuSaturation,
+    /// Disk capacity prevents placement.
+    Disk,
+    /// The action is beyond the scan limit.
+    BeyondScanLimit,
+}
+
 /// An action that waits for a worker, named `actions/{op}`.
 #[derive(
     gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS,
@@ -1137,6 +1217,9 @@ pub struct QueuedAction {
     /// Learned pre-fit resources, when CPU or memory exceeded the fitted reservation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned_reservation: Option<Reservation>,
+    /// Why the action remains pending, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reason: Option<PendingReason>,
 }
 
 /// A resource that carries its resource name.

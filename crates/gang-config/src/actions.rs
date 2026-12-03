@@ -1,6 +1,7 @@
 //! Action scheduling, history, and resource policy.
 
 use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
+use std::time::Duration;
 
 use gang_types::{
     BoundedBytes, BoundedDuration, EnvironmentName, HeadroomPercent, NANOS_PER_SECOND,
@@ -94,12 +95,21 @@ impl<'de> Deserialize<'de> for SiblingHistoryTuning {
 pub struct HeadroomTuning {
     /// Minimum queue age for per-tier protection.
     pub wait: NonZeroDuration,
+    /// Maximum speculative preemptions per action. Default: 1.
+    pub max_backfill_preemptions: NonZeroU32,
+    /// Minimum completed samples for an exact target's backfill p99. Default: 5.
+    pub min_backfill_samples: NonZeroU32,
+    /// Cleanup time after `actions.kill_grace`. Default: `15s`.
+    pub backfill_cleanup_grace: NonZeroDuration,
 }
 
 impl Default for HeadroomTuning {
     fn default() -> Self {
         Self {
             wait: NonZeroDuration::from_secs(30),
+            max_backfill_preemptions: NonZeroU32::MIN,
+            min_backfill_samples: NonZeroU32::MIN.saturating_add(4),
+            backfill_cleanup_grace: NonZeroDuration::from_secs(15),
         }
     }
 }
@@ -150,6 +160,16 @@ pub struct ActionsConfig {
     /// Bounded headroom holds for starved queue heads.
     pub headroom: HeadroomTuning,
 }
+impl ActionsConfig {
+    /// Total time from speculative preemption to fencing an unresponsive worker.
+    #[must_use]
+    pub fn backfill_cleanup_grace(&self) -> Duration {
+        self.kill_grace
+            .get()
+            .saturating_add(self.headroom.backfill_cleanup_grace.get())
+    }
+}
+
 impl Default for ActionsConfig {
     fn default() -> Self {
         Self {

@@ -18,6 +18,7 @@ const LIMITS: ListingLimits = ListingLimits {
 
 fn queued(op: &str) -> QueuedActionView {
     QueuedActionView {
+        pending_reason: None,
         info: ActionInfo {
             op: op.to_owned(),
             digest: format!("{op}/1"),

@@ -8,7 +8,9 @@ use gang_types::Refusal;
 
 use crate::attempts::{AttemptPhase, Attempts};
 use crate::operations::{Operation, OperationStage, Operations};
+use crate::qos::PriorityTier;
 use crate::queue::OperationQueue;
+use crate::queue::QueueKey;
 use crate::workers::WorkerRegistry;
 
 /// Projects running and queued actions into `into`, bounded by `limits` and reusing `into`'s
@@ -58,13 +60,30 @@ pub fn fill_actions(
             started,
         });
     }
+    fill_queued_actions(limits.queued, operations, queue, into);
+}
 
-    for entry in queue.global_iter().take(limits.queued) {
+fn fill_queued_actions(
+    limit: usize,
+    operations: &Operations,
+    queue: &OperationQueue,
+    into: &mut ActionsView,
+) {
+    let mut heads = PriorityTier::DISPATCH_ORDER.map(|tier| queue.global_tier_head(tier));
+    let mut remaining_heads = 0;
+    for head in &mut heads {
+        if remaining_heads == limit {
+            *head = None;
+        } else if head.is_some() {
+            remaining_heads += 1;
+        }
+    }
+    let mut push_entry = |entry: QueueKey| {
         let Some(op) = operations.get(entry.key) else {
-            continue;
+            return;
         };
         if op.stage != OperationStage::Queued {
-            continue;
+            return;
         }
         let refusal = op.candidates.is_empty().then_some(Refusal::Combination);
         into.queued.push(QueuedActionView {
@@ -72,7 +91,25 @@ pub fn fill_actions(
             queued_since: op.queued_since.wall,
             candidates: op.candidates,
             refusal,
+            pending_reason: queue
+                .pending_block(op)
+                .and_then(|block| block.reason(operations)),
         });
+    };
+    let mut remaining = limit;
+    for entry in queue.global_iter().take(limit) {
+        let head = &mut heads[entry.tier().dispatch_index()];
+        if *head == Some(entry) {
+            *head = None;
+            remaining_heads -= 1;
+        } else if remaining == remaining_heads {
+            break;
+        }
+        push_entry(entry);
+        remaining -= 1;
+    }
+    for entry in heads.into_iter().flatten() {
+        push_entry(entry);
     }
     into.truncated_queued =
         u64::try_from(queue.len().saturating_sub(into.queued.len())).unwrap_or(u64::MAX);
@@ -288,6 +325,6 @@ mod tests {
         assert_eq!(view.queued[0].info.priority, 250);
         assert_eq!(view.queued[0].queued_since, now(7).wall);
         assert!(view.queued[0].refusal.is_none());
-        assert_eq!(view.queued[1].info.op, "operations/q-gate-new");
+        assert_eq!(view.queued[1].info.op, "operations/q-low");
     }
 }
