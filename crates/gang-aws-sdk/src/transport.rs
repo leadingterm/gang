@@ -156,3 +156,112 @@ impl HttpConnector for ForeignRuntime {
         HttpConnectorFuture::ready(Err(ConnectorError::user(Box::new(Self))))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::future::{self, Future};
+    use std::pin::Pin;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use aws_smithy_runtime_api::client::http::{
+        HttpConnector, HttpConnectorFuture, SharedHttpConnector,
+    };
+    use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+    use aws_smithy_types::body::SdkBody;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::runtime::{Handle, Id};
+
+    use super::OwnedConnector;
+
+    #[derive(Debug)]
+    struct RecordingConnector {
+        inner: SharedHttpConnector,
+        events: mpsc::Sender<(bool, Id)>,
+    }
+
+    impl HttpConnector for RecordingConnector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let _ = self.events.send((false, Handle::current().id()));
+            let mut response = self.inner.call(request);
+            let events = self.events.clone();
+            HttpConnectorFuture::new(future::poll_fn(move |context| {
+                let _ = events.send((true, Handle::current().id()));
+                Pin::new(&mut response).poll(context)
+            }))
+        }
+    }
+
+    #[test]
+    fn connector_call_and_polls_use_owner_runtime() -> Result<(), Box<dyn Error>> {
+        let control = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let data = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let control_id = control.handle().id();
+        let data_id = data.handle().id();
+        let (events, recorded) = mpsc::channel();
+        let connector = OwnedConnector {
+            inner: SharedHttpConnector::new(RecordingConnector {
+                inner: SharedHttpConnector::new(
+                    aws_smithy_http_client::Connector::builder()
+                        .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
+                            aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
+                        ))
+                        .build(),
+                ),
+                events,
+            }),
+            owner: data.handle().clone(),
+        };
+        control.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let address = listener.local_addr()?;
+                let server = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await?;
+                    let mut request = [0; 1024];
+                    let mut used = 0;
+                    loop {
+                        let read = socket.read(&mut request[used..]).await?;
+                        assert!(read > 0, "expected a complete HTTP request");
+                        used += read;
+                        if request[..used].ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                        assert!(used < request.len(), "HTTP request exceeded the buffer");
+                    }
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                });
+                let mut request = HttpRequest::new(SdkBody::empty());
+                request.set_uri(format!("http://{address}/"))?;
+                data.spawn(async move { connector.call(request).await }).await??;
+                server.await??;
+                Ok::<(), Box<dyn Error>>(())
+            })
+            .await?
+        })?;
+        let events: Vec<_> = recorded.try_iter().collect();
+        assert!(
+            events.iter().any(|(poll, _)| !poll),
+            "missing connector call"
+        );
+        assert!(
+            events.iter().any(|(poll, _)| *poll),
+            "missing connector poll"
+        );
+        assert!(
+            events.iter().all(|(_, id)| *id == control_id),
+            "connector call or poll did not run on the control runtime: {events:?}"
+        );
+        assert!(events.iter().all(|(_, id)| *id != data_id));
+        Ok(())
+    }
+}
