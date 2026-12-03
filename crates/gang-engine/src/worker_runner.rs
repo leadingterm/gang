@@ -848,8 +848,7 @@ impl WrapperGuard<'_> {
             if let Err(error) = child.wait().await
                 && error.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error())
             {
-                tracing::warn!(wrapper_pid = creator, %error, "cannot wait for aborted wrapper");
-                return;
+                tracing::warn!(wrapper_pid = creator, %error, "cannot confirm aborted wrapper exit; reclaiming its published scope");
             }
             let handoff = ScopeHandoff {
                 graveyard: &graveyard,
