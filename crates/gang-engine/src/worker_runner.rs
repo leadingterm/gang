@@ -159,6 +159,9 @@ pub enum RunnerError {
         #[source]
         source: io::Error,
     },
+    /// The mounted action's process group could not be confirmed gone before output collection.
+    #[error("mounted action group is still retiring")]
+    RetiringGroup,
 }
 
 /// Encodes `entries` into the exact `NUL`-delimited `<source>\0<target>\0` format parsed by
@@ -888,13 +891,7 @@ async fn finish_wrapper<K: Clock>(
     };
     #[cfg(target_os = "linux")]
     if !wrapper.admission.finish().await {
-        return Err(RunnerError::Wait {
-            entrypoint: spec.entrypoint.clone(),
-            source: io::Error::new(
-                io::ErrorKind::TimedOut,
-                "mounted action group is still retiring",
-            ),
-        });
+        return Err(RunnerError::RetiringGroup);
     }
     retirement_result?;
     Ok(WrapperOutput {
@@ -1056,10 +1053,14 @@ impl WrapperGuard<'_> {
             let poll = lease.reap_poll();
             return Some(
                 lease.detach_helper(crate::StuckHelper::Wrapper, async move {
-                    if !already_reaped {
+                    let confirmed = already_reaped
+                        || crate::vfs_retirement::wait_child_exit(&mut child)
+                            .await
+                            .is_ok();
+                    retire_aborted_scope(&handoff, &side_channel);
+                    if !confirmed {
                         crate::vfs_retirement::reap_child(&mut child, clock.as_ref(), poll).await;
                     }
-                    retire_aborted_scope(&handoff, &side_channel);
                     wait_wrapper_group(admission.group, clock.as_ref(), poll).await;
                 }),
             );

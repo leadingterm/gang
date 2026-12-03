@@ -74,13 +74,13 @@ fn default_poll_interval() -> Duration {
     CgroupConfig::default().removal_poll_interval.get()
 }
 
-fn controller(tree: TestTree) -> TestController {
+fn controller(tree: impl Into<Arc<TestTree>>) -> TestController {
     controller_with(tree, CgroupConfig::default())
 }
 
-fn controller_with(tree: TestTree, config: CgroupConfig) -> TestController {
+fn controller_with(tree: impl Into<Arc<TestTree>>, config: CgroupConfig) -> TestController {
     Controller::new(
-        tree,
+        tree.into(),
         Arc::new(TestClock::default()),
         config,
         PathBuf::from(JOIN),
@@ -659,6 +659,23 @@ async fn prepare_restores_unlimited_worker_tasks_after_a_lazy_run() {
 }
 
 #[tokio::test]
+async fn task_ceiling_rejects_a_write_that_does_not_take_effect() {
+    let controller = controller(delegated().discard_writes_of("pids.max"));
+    let pool = controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    let scopes = pool.task_scopes.unwrap();
+    let error = scopes
+        .enforce_worker_tasks(NonZeroU32::new(700).unwrap())
+        .unwrap_err();
+    let gang_spi::PortError::Backend(source) = error else {
+        panic!("{error:?}")
+    };
+    assert!(matches!(
+        source.downcast_ref::<CgroupError>(),
+        Some(CgroupError::WorkerTaskReadback { ceiling: 700 })
+    ));
+}
+
+#[tokio::test]
 async fn task_ceiling_rejects_a_tighter_ancestor_or_too_many_live_tasks() {
     let controller = controller(delegated());
     let pool = controller.prepare(Bytes::new(RESERVE)).await.unwrap();
@@ -693,8 +710,8 @@ async fn task_ceiling_rejects_a_tighter_ancestor_or_too_many_live_tasks() {
         })
     ));
     assert_eq!(
-        trimmed(&controller.fs, &worker(), "pids.max").as_deref(),
-        Some("max")
+        controller.fs.read(&worker(), "pids.max").unwrap().trim(),
+        "max"
     );
     std::fs::write(live, "700").unwrap();
     scopes.enforce_worker_tasks(limit).unwrap();

@@ -1,4 +1,4 @@
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -534,7 +534,7 @@ fn idle_worker(instance: &InstanceId, last_seen: Timestamp) -> TestResult<Worker
         fleet: fleet_name(),
         environment: Some("host:test".parse().expect("valid test environment")),
         running_actions: 0,
-        max_inflight_actions: NonZeroU32::new(4),
+        max_inflight_actions: Some(4),
         capacity: None,
         reserved: None,
         cache: None,

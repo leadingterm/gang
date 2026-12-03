@@ -68,14 +68,14 @@ impl Retirements {
                 .await
                 .is_err()
             {
+                opentelemetry::global::meter("gang.worker.vfs")
+                    .u64_counter("gang.worker.vfs.helper_reap_timeouts")
+                    .build()
+                    .add(
+                        1,
+                        &[opentelemetry::KeyValue::new("helper", helper.to_string())],
+                    );
                 if state.stuck.set(helper).is_ok() {
-                    opentelemetry::global::meter("gang")
-                        .u64_counter("gang.worker.vfs.helper_reap_timeouts")
-                        .build()
-                        .add(
-                            1,
-                            &[opentelemetry::KeyValue::new("helper", helper.to_string())],
-                        );
                     state.cordon.cancel();
                 }
                 wait.await;
@@ -115,17 +115,18 @@ pub(crate) async fn reap_child(
     clock: &dyn Clock,
     poll: Duration,
 ) {
-    loop {
-        match child.wait().await {
-            Ok(_) => return,
-            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => {
-                return;
-            }
-            Err(error) => {
-                tracing::debug!(%error, "retrying wait for retired VFS helper");
-                clock.sleep(poll).await;
-            }
+    while let Err(error) = wait_child_exit(child).await {
+        tracing::debug!(%error, "retrying wait for retired VFS helper");
+        clock.sleep(poll).await;
+    }
+}
+
+pub(crate) async fn wait_child_exit(child: &mut tokio::process::Child) -> std::io::Result<()> {
+    match child.wait().await {
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => {
+            Ok(())
         }
+        result => result.map(|_| ()),
     }
 }
 

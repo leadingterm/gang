@@ -48,7 +48,8 @@ pub(crate) fn enforce(
         return Err(CgroupError::LiveWorkerTasks { current, ceiling });
     }
     write(fs, leaf, &ceiling.to_string())?;
-    if parse_count(PIDS_MAX, read(fs, leaf, PIDS_MAX)?)? != u64::from(ceiling) {
+    let actual = read(fs, leaf, PIDS_MAX)?;
+    if actual.trim() == "max" || parse_count(PIDS_MAX, actual)? != u64::from(ceiling) {
         return Err(CgroupError::WorkerTaskReadback { ceiling });
     }
     Ok(())

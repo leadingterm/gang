@@ -499,7 +499,7 @@ impl Worker {
 
     /// Returns `true` when the worker has an available concurrent attempt slot.
     #[must_use]
-    pub const fn has_inflight_slot(&self) -> bool {
+    pub fn has_inflight_slot(&self) -> bool {
         if self.is_single_use() && (self.is_single_use_exhausted() || self.inflight_attempts > 0) {
             return false;
         }
@@ -509,7 +509,7 @@ impl Worker {
         }
     }
 
-    fn slot_ceiling(&self) -> Option<u32> {
+    pub(crate) fn slot_ceiling(&self) -> Option<u32> {
         self.max_inflight.map(|limit| {
             self.effective_max_inflight
                 .unwrap_or(limit.get())

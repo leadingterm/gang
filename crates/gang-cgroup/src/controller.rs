@@ -86,9 +86,9 @@ impl<F: Cgroupfs + 'static, C: Clock> Controller<F, C> {
     /// Arranges the actions on `fs`, waits on `clock`, and takes its limits from `config`.
     /// `join` is the absolute path of the `gang-join` link that starts each action's processes
     /// inside its scope.
-    pub(crate) fn new(fs: F, clock: C, config: CgroupConfig, join: PathBuf) -> Self {
+    pub(crate) fn new(fs: Arc<F>, clock: C, config: CgroupConfig, join: PathBuf) -> Self {
         Self {
-            fs: Arc::new(fs),
+            fs,
             clock,
             config,
             join,

@@ -144,9 +144,7 @@ impl Backfill<'_> {
         let capacity = worker.ledger.capacity();
         let mut inflight = worker.inflight_attempts;
         let fits = |reserved: ActionResources, inflight| {
-            worker
-                .max_inflight
-                .is_none_or(|limit| inflight < limit.get())
+            worker.slot_ceiling().is_none_or(|limit| inflight < limit)
                 && head.reservation.cpu_millicores
                     <= capacity
                         .cpu_millicores

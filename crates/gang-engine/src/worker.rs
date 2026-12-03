@@ -83,6 +83,8 @@ pub struct WorkerRuntimeSpec {
     pub input_trees: gang_config::InputTrees,
     /// Worker-local tuning (concurrency, batch limits, cache budgets, graveyard pool size).
     pub worker: WorkerConfig,
+    /// Dedicated threads started by the worker host outside the runtime.
+    pub dedicated_tasks: usize,
     /// Action memory pool `cgroup`, when kernel limits are active.
     pub memory_pool: Option<ActionMemoryPool>,
     /// Physical instance hosting this worker.
@@ -728,9 +730,13 @@ async fn prepare_lazy_mode<K: Clock + Clone + 'static>(
         .task_scopes
         .as_ref()
         .ok_or(WorkerError::MissingMountTaskScopes)?;
-    let caller_tasks =
-        crate::vfs_capacity::enforce_tasks(&spec.worker, scopes, leases.max_inflight())
-            .map_err(WorkerError::MountTaskBudget)?;
+    let caller_tasks = crate::vfs_capacity::enforce_tasks(
+        &spec.worker,
+        scopes,
+        leases.max_inflight(),
+        spec.dedicated_tasks,
+    )
+    .map_err(WorkerError::MountTaskBudget)?;
     let transfers = Arc::new(LeaseTransfers::new(
         spec.worker.download_concurrency.get(),
         leases,
@@ -2144,9 +2150,10 @@ fn runner_error_status(error: &RunnerError) -> rpc_proto::Status {
         RunnerError::TooManyReadOnlyTrees { .. }
         | RunnerError::InvalidReadOnlyTree { .. }
         | RunnerError::InvalidWorkingDirectory { .. } => rpc_proto::Code::InvalidArgument,
-        RunnerError::Io(_) | RunnerError::Spawn { .. } | RunnerError::Wait { .. } => {
-            rpc_proto::Code::Unavailable
-        }
+        RunnerError::Io(_)
+        | RunnerError::Spawn { .. }
+        | RunnerError::Wait { .. }
+        | RunnerError::RetiringGroup => rpc_proto::Code::Unavailable,
     };
     rpc_status(code, gang_types::error_chain(error).to_string())
 }
@@ -2316,6 +2323,7 @@ pub(crate) mod tests {
                 entrypoint: "/test/gang-exec".into(),
                 source: std::io::ErrorKind::Interrupted.into(),
             },
+            RunnerError::RetiringGroup,
         ];
         for error in &errors {
             assert_eq!(
@@ -2553,6 +2561,7 @@ pub(crate) mod tests {
         Ok(WorkerRuntimeSpec {
             actions: Arc::new(ActionsConfig::default()),
             worker,
+            dedicated_tasks: 0,
             memory_pool: None,
             instance: InstanceId::try_new("inst-e5")?,
             properties,

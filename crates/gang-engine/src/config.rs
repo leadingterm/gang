@@ -121,6 +121,8 @@ pub struct EngineConfig {
     pub request_timeout: Option<NonZeroDuration>,
     /// Worker connection and execution settings.
     pub worker: WorkerConfig,
+    /// Worker threads started by the host outside the engine's runtime and helper pools.
+    pub worker_dedicated_tasks: usize,
 }
 
 impl Default for EngineConfig {
@@ -143,6 +145,7 @@ impl Default for EngineConfig {
             http2: Http2Config::default(),
             request_timeout: None,
             worker: WorkerConfig::default(),
+            worker_dedicated_tasks: 0,
         }
     }
 }
@@ -185,6 +188,7 @@ impl EngineConfig {
             http2: server.http2.clone(),
             request_timeout: Some(server.request_timeout),
             worker: WorkerConfig::default(),
+            worker_dedicated_tasks: 0,
         }
     }
 

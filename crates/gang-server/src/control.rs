@@ -1050,7 +1050,6 @@ mod tests {
     use futures::poll;
     use gang_reconciler::{NeedCause, ScaleDecision};
     use gang_spi::{FleetInstance, FleetSupply, InstanceCordon, SchedulerSnapshot, WorkerState};
-    use std::num::NonZeroU32;
 
     type TestControl<'a> = ControlLoop<
         'a,
@@ -1157,7 +1156,7 @@ mod tests {
             fleet,
             environment: Some("host:test".parse()?),
             running_actions: 0,
-            max_inflight_actions: NonZeroU32::new(4),
+            max_inflight_actions: Some(4),
             capacity: None,
             reserved: None,
             cache: None,
@@ -1538,7 +1537,7 @@ mod tests {
                 fleet,
                 environment: Some("host:test".parse()?),
                 running_actions: 0,
-                max_inflight_actions: NonZeroU32::new(4),
+                max_inflight_actions: Some(4),
                 capacity: None,
                 reserved: None,
                 cache: None,
@@ -1593,7 +1592,7 @@ mod tests {
             fleet: FleetName::try_new(fleet).unwrap(),
             environment: Some("host:test".parse().unwrap()),
             running_actions: 0,
-            max_inflight_actions: NonZeroU32::new(1),
+            max_inflight_actions: Some(1),
             capacity: None,
             reserved: None,
             cache: None,

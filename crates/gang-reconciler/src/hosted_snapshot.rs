@@ -93,7 +93,6 @@ fn key(worker: &WorkerState) -> (Option<&str>, &FleetName) {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::num::NonZeroU32;
 
     use gang_clock::Timestamp;
     use gang_spi::{SchedulerSnapshot, WorkerState};
@@ -117,7 +116,7 @@ mod tests {
             fleet: FleetName::try_new(fleet)?,
             environment: Some("host:test".parse()?),
             running_actions: 0,
-            max_inflight_actions: NonZeroU32::new(4),
+            max_inflight_actions: Some(4),
             capacity: None,
             reserved: None,
             cache: None,

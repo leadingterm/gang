@@ -18,6 +18,7 @@ use crate::errors::{MainError, Result};
 pub(crate) const LOG_ENV: &str = "GANG_LOG";
 /// Filter directive used when `LOG_ENV` is unset or invalid.
 const DEFAULT_DIRECTIVE: &str = "info";
+pub(crate) const METRICS_READER_TASKS: usize = 1;
 
 #[derive(Clone, Copy)]
 pub(crate) enum MetricsRole {

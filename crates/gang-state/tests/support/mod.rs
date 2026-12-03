@@ -109,7 +109,7 @@ pub fn worker_state(
         fleet: FleetName::try_new(fleet)?,
         environment: Some("host:test".parse()?),
         running_actions: running,
-        max_inflight_actions: max_inflight,
+        max_inflight_actions: max_inflight.map(NonZeroU32::get),
         capacity: None,
         reserved: None,
         cache: None,
