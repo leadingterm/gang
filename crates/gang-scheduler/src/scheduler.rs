@@ -1126,10 +1126,12 @@ impl Scheduler {
         let Some(attempt_key) = self.owns_attempt(worker, &completed.attempt_id) else {
             return;
         };
-        let started_at = self
-            .attempts
-            .get(attempt_key)
-            .map_or(now.wall, |a| a.accepted_at.unwrap_or(a.dispatched_at).wall);
+        let Some(attempt) = self.attempts.get(attempt_key) else {
+            return;
+        };
+        let started_at = attempt.accepted_at.unwrap_or(attempt.dispatched_at).wall;
+        let fallback = fallback_profile();
+        let profile = self.profiles.get(&attempt.operation).unwrap_or(&fallback);
         let worker_id = self.workers.get(worker).map(|w| w.id.clone());
 
         let (durations, rates) = self.learned.durations_and_rates_mut();
@@ -1138,9 +1140,11 @@ impl Scheduler {
                 attempt_id: &completed.attempt_id,
                 now,
                 status: completed.status,
+                profile,
                 execution_timestamps: completed.execution_timestamps,
             },
             &self.policy.actions,
+            &self.capacity,
             &mut self.operations,
             &mut self.queue,
             &mut self.workers,
@@ -1180,6 +1184,10 @@ impl Scheduler {
                 attempt_key,
                 operation,
                 ..
+            }
+            | CompletedOutcome::EscalatedRequeue {
+                attempt_key,
+                operation,
             } => {
                 self.timers.disarm_attempt(attempt_key);
                 out.push(Effect::NotifyWatchers {

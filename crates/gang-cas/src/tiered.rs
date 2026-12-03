@@ -544,7 +544,15 @@ pub(crate) fn map_store_error(
         StoreError::Missing => PortError::NotFound(gang_spi::Subject::Blob(digest)),
         StoreError::Corrupt => PortError::rejected(Rejection::DigestMismatch, error),
         StoreError::Interrupted => PortError::unavailable(error),
-        StoreError::Capacity(_) => PortError::rejected(Rejection::ResourceExhausted, error),
+        StoreError::Capacity(Capacity::Reservation { required }) => PortError::rejected(
+            Rejection::AttemptScratchQuota {
+                required_bytes: *required,
+            },
+            error,
+        ),
+        StoreError::Capacity(Capacity::Volume { .. }) => {
+            PortError::rejected(Rejection::ResourceExhausted, error)
+        }
         StoreError::Io(cause) if cause.kind() == io::ErrorKind::StorageFull => {
             PortError::rejected(Rejection::ResourceExhausted, error)
         }

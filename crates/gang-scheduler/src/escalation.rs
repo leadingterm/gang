@@ -24,7 +24,7 @@ use crate::operations::RetryCounts;
 pub enum KillResource {
     /// Memory OOM, pressure, soft ceiling, or side-channel memory failure.
     Memory,
-    /// Disk pressure or soft disk ceiling kill.
+    /// Disk pressure, a soft disk ceiling kill, or denied scratch growth.
     Disk,
 }
 
@@ -50,6 +50,8 @@ pub enum KillCause {
     SideChannelMemory,
     /// Worker filesystem disk pressure kill.
     DiskPressure,
+    /// An attempt could not grow its private scratch reservation.
+    ScratchQuota,
     /// Worker soft disk ceiling breach kill (always terminal; never requeues).
     SoftDisk,
 }
@@ -62,7 +64,7 @@ impl KillCause {
             Self::Oom | Self::MemoryPressure | Self::SoftMemory | Self::SideChannelMemory => {
                 KillResource::Memory
             }
-            Self::DiskPressure | Self::SoftDisk => KillResource::Disk,
+            Self::DiskPressure | Self::ScratchQuota | Self::SoftDisk => KillResource::Disk,
         }
     }
 
@@ -139,7 +141,7 @@ impl fmt::Display for EscalationFailureReason {
 /// Single terminal failure emitted when a resource kill cannot be escalated further (`§5.7`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error(
-    "action {action} failed due to {resource} kill ({reason}; measured_peak_kb={peak}, capacity_kb={capacity_kb})",
+    "action {action} failed to fit {resource} ({reason}; peak_or_required_kb={peak}, capacity_kb={capacity_kb})",
     peak = format_peak(*measured_peak_kb)
 )]
 pub struct EscalationFailure {
@@ -149,7 +151,7 @@ pub struct EscalationFailure {
     pub resource: KillResource,
     /// Specific kill cause.
     pub cause: KillCause,
-    /// Measured peak usage in `KiB`, if reported.
+    /// Measured peak or scratch allocation demand in `KiB`, if reported.
     pub measured_peak_kb: Option<u64>,
     /// Largest eligible effective ceiling in `KiB` (or `0` if no eligible fleet exists).
     pub capacity_kb: u64,
@@ -184,7 +186,7 @@ pub struct EscalationInput<'a> {
     pub action: &'a OperationName,
     /// Classified resource kill cause.
     pub cause: KillCause,
-    /// Measured peak memory (when `cause` is memory) or disk (when `cause` is disk) in `KiB`.
+    /// Measured peak memory or disk, or scratch allocation demand, in `KiB`.
     pub measured_peak_kb: Option<u64>,
     /// Current reservation held by the killed attempt.
     pub current_reservation: ActionResources,

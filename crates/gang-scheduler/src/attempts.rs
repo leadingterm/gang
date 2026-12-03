@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
 use gang_config::ActionsConfig;
-use gang_types::{ActionResources, AttemptId, Bytes, Digest, OperationName};
+use gang_types::{ActionResources, AttemptId, Bytes, Digest, NonZeroBytes, OperationName};
 
 use crate::admission::ActionProfile;
 use crate::capacity::CapacityCatalog;
@@ -230,6 +230,8 @@ pub struct WorkerFailure {
 pub enum CompletionStatus {
     /// Action execution and output upload succeeded (`REAPI` status `OK`).
     Ok,
+    /// The attempt could not grow its private scratch reservation.
+    ScratchQuota(NonZeroBytes),
     /// Required CAS blobs are absent; retrying the worker cannot repair them.
     MissingBlobs {
         /// Absent blobs.
@@ -250,6 +252,8 @@ pub struct CompletedReport<'a> {
     pub now: Now,
     /// Execution completion status.
     pub status: CompletionStatus,
+    /// Admission profile holding the original resource floors.
+    pub profile: &'a ActionProfile,
     /// Worker-reported `(execution_started_at, execution_completed_at)` timestamps for duration and
     /// rate observation (`None` when timestamps were omitted or invalid).
     pub execution_timestamps: Option<(Timestamp, Timestamp)>,
@@ -435,6 +439,13 @@ pub enum CompletedOutcome {
         worker: WorkerKey,
         /// Updated generic retry count.
         retries_used: u32,
+    },
+    /// The attempt requeued with increased scratch under the disk escalation budget.
+    EscalatedRequeue {
+        /// Removed attempt key.
+        attempt_key: AttemptKey,
+        /// Requeued operation key.
+        operation: OperationKey,
     },
     /// A non-retryable completion or expired retry budget terminated the operation.
     Failed {
@@ -882,15 +893,26 @@ impl Attempts {
             candidates,
             retry_counts,
         };
-        apply_escalation_decision(
-            key,
+        match apply_escalation(
             operation,
-            worker,
-            cause,
             evaluate_escalation(&input, actions, capacity),
             operations,
             queue,
-        )
+        ) {
+            Ok(next_reservation) => ExecutedOutcome::EscalatedRequeue {
+                attempt_key: key,
+                operation,
+                worker,
+                cause,
+                next_reservation,
+            },
+            Err(publish) => ExecutedOutcome::Failed {
+                attempt_key: key,
+                operation,
+                worker,
+                publish,
+            },
+        }
     }
 
     fn mark_phase_executed(
@@ -931,7 +953,7 @@ impl Attempts {
     }
 
     /// Handles worker `Completed` report: releases disk on the worker ledger, updates completion
-    /// counter, duration/rate estimators, and applies `max_job_retries` to retryable completions.
+    /// counter, duration/rate estimators, and applies retry or escalation policy to failures.
     #[allow(
         clippy::too_many_arguments,
         reason = "pure completion requires explicit domain registries and estimators"
@@ -940,6 +962,7 @@ impl Attempts {
         &mut self,
         report: CompletedReport<'_>,
         actions: &ActionsConfig,
+        capacity: &CapacityCatalog,
         operations: &mut Operations,
         queue: &mut OperationQueue,
         workers: &mut WorkerRegistry,
@@ -1007,6 +1030,28 @@ impl Attempts {
                         operation: attempt.operation,
                     },
                 }
+            }
+            CompletionStatus::ScratchQuota(required) => {
+                let Some(op) = operations.get(attempt.operation) else {
+                    return CompletedOutcome::Ignored;
+                };
+                let input = EscalationInput {
+                    action: &op.name,
+                    cause: KillCause::ScratchQuota,
+                    measured_peak_kb: Some(required.as_u64().div_ceil(1024)),
+                    current_reservation: attempt.reservation,
+                    cpu_before_memory_fit: report.profile.cpu_before_memory_fit,
+                    floors: report.profile.floors,
+                    candidates: op.candidates,
+                    retry_counts: op.retry_counts,
+                };
+                apply_scratch_escalation(
+                    key,
+                    &attempt,
+                    evaluate_escalation(&input, actions, capacity),
+                    operations,
+                    queue,
+                )
             }
             CompletionStatus::Failed(failure) => {
                 if failure.code == WorkerFailureCode::ResourceExhausted {
@@ -1387,15 +1432,12 @@ fn record_executed_observation(
     );
 }
 
-fn apply_escalation_decision(
-    attempt_key: AttemptKey,
+fn apply_escalation(
     operation: OperationKey,
-    worker: WorkerKey,
-    cause: KillCause,
     decision: EscalationDecision,
     operations: &mut Operations,
     queue: &mut OperationQueue,
-) -> ExecutedOutcome {
+) -> Result<ActionResources, PublishEvent> {
     match decision {
         EscalationDecision::Retry {
             next_reservation,
@@ -1417,26 +1459,37 @@ fn apply_escalation_decision(
                 }
             }
             operations.requeue(operation, queue);
-            ExecutedOutcome::EscalatedRequeue {
-                attempt_key,
-                operation,
-                worker,
-                cause,
-                next_reservation,
-            }
+            Ok(next_reservation)
         }
         EscalationDecision::Fail(failure) => {
             operations.complete(operation, queue);
-            ExecutedOutcome::Failed {
-                attempt_key,
+            Err(PublishEvent::Failed {
                 operation,
-                worker,
-                publish: PublishEvent::Failed {
-                    operation,
-                    failure: TerminalFailure::Escalation(failure),
-                },
-            }
+                failure: TerminalFailure::Escalation(failure),
+            })
         }
+    }
+}
+
+fn apply_scratch_escalation(
+    attempt_key: AttemptKey,
+    attempt: &Attempt,
+    decision: EscalationDecision,
+    operations: &mut Operations,
+    queue: &mut OperationQueue,
+) -> CompletedOutcome {
+    let operation = attempt.operation;
+    match apply_escalation(operation, decision, operations, queue) {
+        Ok(_) => CompletedOutcome::EscalatedRequeue {
+            attempt_key,
+            operation,
+        },
+        Err(publish) => CompletedOutcome::Failed {
+            attempt_key,
+            operation,
+            worker: attempt.worker,
+            publish,
+        },
     }
 }
 
@@ -1802,11 +1855,12 @@ mod tests {
         }
     }
 
-    fn complete_failed_attempt(
+    fn complete_attempt(
         env: &mut TestEnv,
         op: OperationKey,
         seed: u8,
-        failure: &WorkerFailure,
+        profile: &ActionProfile,
+        status: CompletionStatus,
     ) -> CompletedOutcome {
         let assigned =
             place_operation(op, &mut env.ops, &mut env.queue, &mut env.workers).expect("place");
@@ -1827,16 +1881,79 @@ mod tests {
             CompletedReport {
                 attempt_id: &id,
                 now: now(dispatch_time + 2),
-                status: CompletionStatus::Failed(failure.clone()),
+                status,
+                profile,
                 execution_timestamps: None,
             },
             &env.actions,
+            &env.cap,
             &mut env.ops,
             &mut env.queue,
             &mut env.workers,
             &mut env.durations,
             &mut env.rates,
         )
+    }
+
+    #[test]
+    fn scratch_quota_grows_the_next_reservation_even_after_generic_budget_is_spent() {
+        use crate::escalation::EscalationFailureReason;
+
+        let mut env = setup_env();
+        env.actions.max_job_retries = NonZeroU32::MIN;
+        env.actions.disk.max_steps = NonZeroU32::MIN;
+        let (op, profile) = admit_test_op(
+            &mut env.ops,
+            &mut env.queue,
+            "operations/scratch-growth",
+            100,
+            ActionResources {
+                cpu_millicores: 1_000,
+                memory: Bytes::gib(1),
+                disk: Bytes::gib(1),
+            },
+        );
+        let _ = complete_attempt(
+            &mut env,
+            op,
+            2,
+            &profile,
+            CompletionStatus::Failed(test_failure(WorkerFailureCode::Retryable(14), "transient")),
+        );
+        let outcome = complete_attempt(
+            &mut env,
+            op,
+            5,
+            &profile,
+            CompletionStatus::ScratchQuota(NonZeroBytes::gib(6)),
+        );
+        assert!(matches!(outcome, CompletedOutcome::EscalatedRequeue { .. }));
+        let retried = env.ops.get(op).expect("operation");
+        assert!(retried.reservation.disk >= Bytes::gib(6));
+        assert_eq!(retried.retry_counts.generic, 1);
+        assert_eq!(retried.retry_counts.disk_steps, 1);
+        assert!(!env.workers.get(env.worker).unwrap().has_disk_hold());
+        let exhausted = complete_attempt(
+            &mut env,
+            op,
+            8,
+            &profile,
+            CompletionStatus::ScratchQuota(NonZeroBytes::gib(12)),
+        );
+        assert!(matches!(
+            exhausted,
+            CompletedOutcome::Failed {
+                publish: PublishEvent::Failed {
+                    failure: TerminalFailure::Escalation(EscalationFailure {
+                        cause: KillCause::ScratchQuota,
+                        reason: EscalationFailureReason::StepBudgetExhausted,
+                        ..
+                    }),
+                    ..
+                },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1852,7 +1969,7 @@ mod tests {
         ] {
             let mut env = setup_env();
             env.actions.max_job_retries = NonZeroU32::MIN;
-            let (op, _) = admit_test_op(
+            let (op, profile) = admit_test_op(
                 &mut env.ops,
                 &mut env.queue,
                 "operations/worker-failure",
@@ -1864,7 +1981,13 @@ mod tests {
                 },
             );
             let status = test_failure(code, "first failure");
-            let first = complete_failed_attempt(&mut env, op, 2, &status);
+            let first = complete_attempt(
+                &mut env,
+                op,
+                2,
+                &profile,
+                CompletionStatus::Failed(status.clone()),
+            );
             let permanent = matches!(code, WorkerFailureCode::Permanent(_));
             let (expected, terminal, retries) = if permanent {
                 (status, first, 0)
@@ -1888,7 +2011,13 @@ mod tests {
                     );
                 }
                 let last = test_failure(code, "last failure");
-                let terminal = complete_failed_attempt(&mut env, op, 5, &last);
+                let terminal = complete_attempt(
+                    &mut env,
+                    op,
+                    5,
+                    &profile,
+                    CompletionStatus::Failed(last.clone()),
+                );
                 (last, terminal, 1)
             };
             assert!(
@@ -1911,7 +2040,7 @@ mod tests {
             memory: Bytes::gib(4),
             disk: Bytes::gib(8),
         };
-        let (op, _) = admit_test_op(
+        let (op, profile) = admit_test_op(
             &mut env.ops,
             &mut env.queue,
             "operations/missing",
@@ -1940,9 +2069,11 @@ mod tests {
                     digests: vec![digest],
                     failure: test_failure(WorkerFailureCode::Permanent(9), "missing"),
                 },
+                profile: &profile,
                 execution_timestamps: None,
             },
             &env.actions,
+            &env.cap,
             &mut env.ops,
             &mut env.queue,
             &mut env.workers,
@@ -2036,9 +2167,11 @@ mod tests {
                     WorkerFailureCode::Retryable(4),
                     "timed out",
                 )),
+                profile: &profile,
                 execution_timestamps: None,
             },
             &env.actions,
+            &env.cap,
             &mut env.ops,
             &mut env.queue,
             &mut env.workers,
@@ -2132,12 +2265,14 @@ mod tests {
                 attempt_id: &aid,
                 now: now(12),
                 status: CompletionStatus::Ok,
+                profile: &profile,
                 execution_timestamps: Some((
                     Timestamp::from_unix_millis(3_000),
                     Timestamp::from_unix_millis(9_000),
                 )),
             },
             &env.actions,
+            &env.cap,
             &mut env.ops,
             &mut env.queue,
             &mut env.workers,
@@ -2156,7 +2291,10 @@ mod tests {
             env.workers.get(env.worker).expect("w").ledger.reserved(),
             ActionResources::default()
         );
-        let wall = Timestamp::from_unix_millis(12_000);
+        assert_success_estimators(&mut env, Timestamp::from_unix_millis(12_000));
+    }
+
+    fn assert_success_estimators(env: &mut TestEnv, wall: Timestamp) {
         assert_eq!(
             env.durations.expected("//pkg:target", "Rustc", wall),
             Some(Duration::from_secs(6))
@@ -2178,11 +2316,7 @@ mod tests {
         let mut attempts = Attempts::new();
         let mut sk = sketch();
         let actions = ActionsConfig::default();
-        let mut durations = ActionDurations::new(
-            std::num::NonZeroUsize::new(16).expect("16"),
-            HistoryWindow::from_units(1),
-        );
-        let mut rates = SourceRates::new(&gang_config::ScalingConfig::default(), 1).expect("rates");
+        let (mut durations, mut rates) = estimators();
 
         let res = ActionResources {
             cpu_millicores: 2_000,
@@ -2261,9 +2395,11 @@ mod tests {
                 attempt_id: &aid1,
                 now: now(7),
                 status: CompletionStatus::Failed(failure),
+                profile: &profile,
                 execution_timestamps: None,
             },
             &actions,
+            &cap,
             &mut ops,
             &mut queue,
             &mut workers,

@@ -289,7 +289,7 @@ pub(crate) fn map_port_error(error: &PortError) -> Status {
             ..
         } => Status::out_of_range(error.to_string()),
         PortError::Rejected {
-            reason: Rejection::ResourceExhausted,
+            reason: Rejection::ResourceExhausted | Rejection::AttemptScratchQuota { .. },
             ..
         } => Status::resource_exhausted(error.to_string()),
         PortError::Rejected {
@@ -319,7 +319,7 @@ pub(crate) fn port_error_to_rpc_status(error: &PortError) -> RpcStatus {
             ..
         } => RpcCode::OutOfRange,
         PortError::Rejected {
-            reason: Rejection::ResourceExhausted,
+            reason: Rejection::ResourceExhausted | Rejection::AttemptScratchQuota { .. },
             ..
         } => RpcCode::ResourceExhausted,
         PortError::Rejected {

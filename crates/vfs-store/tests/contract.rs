@@ -149,7 +149,7 @@ impl Quota for TestQuota {
                 _held: held,
                 allocated: Arc::clone(&self.1),
             })
-            .ok_or(Capacity { requested: bytes })
+            .ok_or(Capacity::Volume { requested: bytes })
     }
 }
 
@@ -204,10 +204,10 @@ impl Quota for VolumeQuota {
         let cached = match self.cached.metadata() {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(_) => return Err(Capacity { requested: bytes }),
+            Err(_) => return Err(Capacity::Volume { requested: bytes }),
         };
         if bytes > 100_u64.saturating_sub(cached.saturating_add(self.charges.used())) {
-            return Err(Capacity { requested: bytes });
+            return Err(Capacity::Volume { requested: bytes });
         }
         self.charges.reserve(bytes)
     }
@@ -230,7 +230,7 @@ async fn reclaims_unpinned_storage_before_refusing_resident_or_transient_load() 
             };
             assert_eq!(
                 quota.reserve(key.byte_len()).err(),
-                Some(Capacity {
+                Some(Capacity::Volume {
                     requested: key.byte_len()
                 })
             );
@@ -462,7 +462,7 @@ async fn missing_corrupt_short_and_quota_exhausted_fail_without_a_file() {
             .unwrap_err();
         assert!(matches!(
             *rejected,
-            StoreError::Capacity(Capacity { requested: 5 })
+            StoreError::Capacity(Capacity::Volume { requested: 5 })
         ));
         assert_eq!(source.0.gets(&FIRST), 0);
         let missing = store

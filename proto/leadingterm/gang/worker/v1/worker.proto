@@ -106,6 +106,12 @@ message Completed {
   }
 }
 
+// Internal detail attached to RESOURCE_EXHAUSTED when a private scratch reservation cannot grow.
+message AttemptScratchQuota {
+  // Total live scratch bytes needed to satisfy the failed allocation.
+  uint64 required_bytes = 1;
+}
+
 // Input blob reads attributed to this attempt. Shared reads belong to the initiating attempt;
 // resident cached-tree leases require no blob reads. Bytes are logical sizes, not wire bytes.
 message InputFetchStats {
