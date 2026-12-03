@@ -2311,9 +2311,10 @@ mod tests {
         let blocker = submit(&mut actor, blocker).expect("blocker admitted");
         let blocker_id = accept_assignment(&mut actor, &mut worker);
         let mut head = execute_spec("operations/head", 200);
-        head.request
-            .platform_properties
-            .insert(property::MEMORY_KB.to_owned(), (8 * 1024 * 1024).to_string());
+        head.request.platform_properties.insert(
+            property::MEMORY_KB.to_owned(),
+            (8 * 1024 * 1024).to_string(),
+        );
         let head = submit(&mut actor, head).expect("head admitted");
         assert_eq!(head.current().update, OperationUpdate::Queued);
         let mut fill = execute_spec("operations/fill", 100);
@@ -2324,7 +2325,8 @@ mod tests {
 
         actor.clock.advance(Duration::from_secs(12));
         actor.advance_due_timers(actor.now());
-        let WorkerOutbound::Kill(kill) = worker.outbound.try_recv().expect("lease revocation") else {
+        let WorkerOutbound::Kill(kill) = worker.outbound.try_recv().expect("lease revocation")
+        else {
             panic!("expected lease revocation");
         };
         assert_eq!(kill.attempt, first_id.as_str());
@@ -2359,7 +2361,9 @@ mod tests {
             CompletionStatus::Ok,
         );
 
-        let attempts = &attribution(&actor, fill.name()).expect("attribution").attempts;
+        let attempts = &attribution(&actor, fill.name())
+            .expect("attribution")
+            .attempts;
         assert_eq!(attempts.len(), 2);
         let retry = &attempts[1];
         assert_eq!(retry.id, retry_id);
