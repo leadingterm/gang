@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::io::{self, Write};
 
 use gang_aws::EmfExporter;
-use gang_config::MetricsInterval;
+use gang_config::MetricsConfig;
 use opentelemetry::{KeyValue, global};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 
@@ -27,20 +27,20 @@ pub(crate) enum MetricsRole {
 
 pub(crate) fn with_metrics<T>(
     role: MetricsRole,
-    interval: MetricsInterval,
+    config: &MetricsConfig,
     run: impl FnOnce() -> T,
 ) -> T {
-    run_with_metrics(role, interval, io::stderr(), run)
+    run_with_metrics(role, config, io::stderr(), run)
 }
 
 fn run_with_metrics<T>(
     role: MetricsRole,
-    interval: MetricsInterval,
+    config: &MetricsConfig,
     writer: impl Write + Send + 'static,
     run: impl FnOnce() -> T,
 ) -> T {
-    let reader = PeriodicReader::builder(EmfExporter::new(writer))
-        .with_interval(interval.get())
+    let reader = PeriodicReader::builder(EmfExporter::new(config.namespace.as_str(), writer))
+        .with_interval(config.interval.get())
         .build();
     let provider = SdkMeterProvider::builder().with_reader(reader).build();
     global::set_meter_provider(provider.clone());
@@ -143,26 +143,22 @@ mod tests {
 
     #[test]
     fn global_meter_is_live_and_each_process_flushes_its_own_counts_on_exit() {
+        let config = toml::from_str("interval = '1h'\nnamespace = 'Gang/startup-test'").unwrap();
         for (role, expected_role) in [
             (MetricsRole::Server, "server"),
             (MetricsRole::Worker, "worker"),
         ] {
             let sink = SharedBuffer::default();
-            run_with_metrics(
-                role,
-                gang_config::MetricsInterval::from_units(3600),
-                sink.clone(),
-                || {
-                    let counter = opentelemetry::global::meter("gang.startup_test")
-                        .u64_counter("gang.startup_test.events")
-                        .build();
-                    counter.add(2, &[]);
-                    assert!(
-                        sink.contents().is_empty(),
-                        "periodic export has not run yet"
-                    );
-                },
-            );
+            run_with_metrics(role, &config, sink.clone(), || {
+                let counter = opentelemetry::global::meter("gang.startup_test")
+                    .u64_counter("gang.startup_test.events")
+                    .build();
+                counter.add(2, &[]);
+                assert!(
+                    sink.contents().is_empty(),
+                    "periodic export has not run yet"
+                );
+            });
             let output = sink.contents();
             let records: Vec<serde_json::Value> = output
                 .lines()
@@ -178,10 +174,11 @@ mod tests {
                 *start,
                 serde_json::json!({
                     "_aws": {"Timestamp": timestamp, "CloudWatchMetrics": [{
-                        "Namespace": "Gang", "Dimensions": [["role"]], "Metrics": [
+                        "Namespace": "Gang/startup-test", "Dimensions": [["role"]], "Metrics": [
                             {"Name": "gang.process.starts", "Unit": "Count", "StorageResolution": 1}
                         ]
                     }]},
+                    "aggregation": "counter",
                     "role": expected_role,
                     "gang.process.starts": 1,
                 })

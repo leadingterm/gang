@@ -6,7 +6,7 @@ locals {
 
 data "aws_iam_policy_document" "this" {
   dynamic "statement" {
-    for_each = local.instance_shape ? [aws_cloudwatch_log_group.controller[0].arn] : []
+    for_each = local.instance_shape ? [aws_cloudwatch_log_group.controller.arn] : []
     content {
       sid       = "WriteControllerLogs"
       effect    = "Allow"

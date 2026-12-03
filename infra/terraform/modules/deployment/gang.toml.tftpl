@@ -8,6 +8,10 @@ health_listen = ${jsonencode("0.0.0.0:${health_port}")}
 worker_listen = ${jsonencode("0.0.0.0:${worker_port}")}
 worker_endpoint = ${jsonencode(worker_endpoint)}
 endpoint = ${jsonencode(endpoint)}
+
+[metrics]
+namespace = ${jsonencode("Gang/${deployment}")}
+interval = ${jsonencode("${gang_settings.metrics_interval_seconds}s")}
 %{ for f in fleets }
 
 [[fleets]]

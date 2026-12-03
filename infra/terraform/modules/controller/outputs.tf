@@ -1,6 +1,6 @@
 output "log_group_name" {
   description = "CloudWatch Logs group receiving the controller logs."
-  value       = aws_cloudwatch_log_group.controller[0].name
+  value       = aws_cloudwatch_log_group.controller.name
 }
 
 output "instance_id" {

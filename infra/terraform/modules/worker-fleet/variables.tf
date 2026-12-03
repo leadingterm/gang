@@ -22,8 +22,8 @@ variable "logs" {
   }
 
   validation {
-    condition     = var.logs.retention_days > 0 && floor(var.logs.retention_days) == var.logs.retention_days
-    error_message = "logs.retention_days must be a positive whole number of days supported by CloudWatch Logs."
+    condition     = contains([1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653], var.logs.retention_days)
+    error_message = "logs.retention_days must be one of the CloudWatch Logs retention periods."
   }
 }
 

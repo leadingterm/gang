@@ -222,7 +222,9 @@ mod tests {
     use gang_config::CacheAdmissionConfig;
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::error::OTelSdkResult;
-    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+    use opentelemetry_sdk::metrics::data::{
+        AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics,
+    };
     use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
     use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
     use parking_lot::Mutex;
@@ -290,7 +292,7 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_reader(
                 PeriodicReader::builder(metrics.clone())
-                    .with_interval(Duration::from_secs(3600))
+                    .with_interval(Duration::from_hours(1))
                     .build(),
             )
             .build();
@@ -353,7 +355,7 @@ mod tests {
     impl PushMetricExporter for Samples {
         fn export(&self, metrics: &ResourceMetrics) -> impl Future<Output = OTelSdkResult> + Send {
             let mut samples = self.0.lock();
-            for metric in metrics.scope_metrics().flat_map(|scope| scope.metrics()) {
+            for metric in metrics.scope_metrics().flat_map(ScopeMetrics::metrics) {
                 let value = match metric.data() {
                     AggregatedMetrics::U64(MetricData::Gauge(gauge)) => gauge
                         .data_points()

@@ -5,9 +5,6 @@
 }: let
   settings = pkgs.writeText "gang-journal-logs.conf" ''
     [SERVICE]
-        HTTP_Server On
-        HTTP_Listen 127.0.0.1
-        HTTP_Port 2020
         storage.path ''${STATE_DIRECTORY}/queue
         storage.max_chunks_up 32
         storage.backlog.mem_limit 16M
@@ -19,16 +16,37 @@
         DB ''${STATE_DIRECTORY}/journal.db
         storage.type filesystem
 
+    [INPUT]
+        Name fluentbit_metrics
+        Tag gang.shipper
+        scrape_interval 60
+        scrape_on_start On
+        storage.type filesystem
+
     [OUTPUT]
         Name cloudwatch_logs
+        Alias gang-journal
         Match gang.journal
         region ''${AWS_REGION}
         log_group_name ''${GANG_LOG_GROUP}
         log_stream_name ''${GANG_LOG_STREAM}
         log_key MESSAGE
+        log_format json/emf
         auto_create_group Off
         Retry_Limit no_limits
         storage.total_limit_size 64M
+
+    [OUTPUT]
+        Name cloudwatch_logs
+        Alias gang-shipper
+        Match gang.shipper
+        region ''${AWS_REGION}
+        log_group_name ''${GANG_LOG_GROUP}
+        log_stream_name ''${GANG_LOG_STREAM}
+        log_format json/emf
+        auto_create_group Off
+        Retry_Limit no_limits
+        storage.total_limit_size 4M
   '';
   ship = pkgs.writeShellApplication {
     name = "gang-journal-logs";
@@ -69,6 +87,12 @@
       SupplementaryGroups = ["systemd-journal"];
       StateDirectory = "${unit}-logs";
       StateDirectoryMode = "0700";
+      MemoryMax = "128M";
+      CPUWeight = "idle";
+      IOSchedulingClass = "idle";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
       Restart = "on-failure";
       RestartSec = 30;
       ExecStart = lib.getExe ship;

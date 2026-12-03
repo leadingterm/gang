@@ -96,7 +96,7 @@ pub struct GangConfig<P: PluginSet, F = Fleets<P>> {
     #[serde(default)]
     pub builds: BuildsConfig,
     /// Export settings shared by controller and worker processes.
-    #[serde(default, skip_serializing_if = "MetricsConfig::is_default")]
+    #[serde(default)]
     pub metrics: MetricsConfig,
 
     /// The provisioner plugin: the worker fleets' instances.

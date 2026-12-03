@@ -523,9 +523,10 @@ variable "scratch_mount_point" {
 
 variable "gang_settings" {
   type = object({
-    poll_interval         = optional(string, "2s")
-    client_action_timeout = optional(string, "2m")
-    input_links           = optional(string, "break")
+    poll_interval            = optional(string, "2s")
+    client_action_timeout    = optional(string, "2m")
+    metrics_interval_seconds = optional(number, 10)
+    input_links              = optional(string, "break")
     cpu = optional(object({
       headroom_percent              = optional(number)
       saturate_utilization_percent  = optional(number)
@@ -543,9 +544,15 @@ variable "gang_settings" {
   description = <<-EOT
     Gang settings owned by the generated tables. poll_interval controls reconciliation and dashboard
     observation cadence; client_action_timeout bounds client action waits. The deployment supplies
-    2s and 2m. input_links defaults to break rather than gang's keep to protect the CAS.
+    2s and 2m. metrics_interval_seconds controls EMF collection (10s by default).
+    input_links defaults to break rather than gang's keep to protect the CAS.
     Each value must satisfy gang's own rule; the validations repeat it for plan-time feedback.
   EOT
+
+  validation {
+    condition     = var.gang_settings.metrics_interval_seconds >= 1 && var.gang_settings.metrics_interval_seconds <= 3600 && floor(var.gang_settings.metrics_interval_seconds) == var.gang_settings.metrics_interval_seconds
+    error_message = "gang_settings.metrics_interval_seconds must be a whole number from 1 to 3600."
+  }
 
   validation {
     condition = var.gang_settings.cpu == null ? true : alltrue([
@@ -637,7 +644,9 @@ variable "extra_config_toml" {
     TOML tables, not a string: JSON-encoding it would quote it. It must consist of complete [table] sections (developer
     and CI identity providers, tunables), never bare top-level keys: a key there would join the last table. TOML tables
     already opened by this module cannot be reopened here, even for settings omitted from the template such as
-    [database.sqlite].busy_timeout and [authentication.workers.mtls].certificate_ttl. The module always opens
+    [database.sqlite].busy_timeout and [authentication.workers.mtls].certificate_ttl. The module owns
+    [metrics]: use gang_settings.metrics_interval_seconds to change the interval; the deployment name sets the namespace.
+    The module always opens
     [server.http2] and owns max_connections. Unexposed settings such as receive_window retain their runtime defaults.
     For load-balanced shared databases, the
     module also opens [server.proxy_protocol], so it cannot be reopened here; header_timeout, max_pending_headers, and

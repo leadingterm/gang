@@ -720,12 +720,12 @@ run "standalone_controller_logs_are_scoped_to_its_group" {
   }
 
   override_resource {
-    target = aws_cloudwatch_log_group.controller[0]
+    target = aws_cloudwatch_log_group.controller
     values = { arn = "arn:aws:logs:eu-north-1:000000000000:log-group:/example/controller" }
   }
 
   assert {
-    condition     = output.log_group_name == "/example/controller" && aws_cloudwatch_log_group.controller[0].retention_in_days == 14
+    condition     = output.log_group_name == "/example/controller" && aws_cloudwatch_log_group.controller.retention_in_days == 14
     error_message = "The standalone controller must own its configured log group and retention."
   }
 
@@ -743,4 +743,14 @@ run "standalone_controller_logs_are_scoped_to_its_group" {
     ]) == 1
     error_message = "The standalone controller role may create streams and put events only in its own group."
   }
+}
+
+run "unsupported_log_retention_fails" {
+  command = plan
+
+  variables {
+    logs = { retention_days = 2 }
+  }
+
+  expect_failures = [var.logs]
 }

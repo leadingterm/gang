@@ -1148,15 +1148,20 @@ When `health_listen` is configured, every controller binds the plaintext health 
 meter provider before creating instruments. `[metrics] interval` is a whole-second duration
 from `1s` to `1h`, default `10s`. The periodic reader collects on a separate thread and
 collects once more after a graceful service exit. A forced process kill does not flush.
+`[metrics] namespace` defaults to `Gang` for unmanaged configurations. The AWS deployment
+module sets it to `Gang/<deployment>` and exposes the interval as `gang_settings.metrics_interval_seconds`.
+Use distinct namespaces for deployments in the same AWS account and region.
 Each series is written as a raw CloudWatch Embedded Metric Format (EMF) JSON line to stderr,
-independently of `GANG_LOG`. Counters and histograms export deltas since the preceding
-collection (or since process start for the first sample). Gauges report the last value
-observed in the interval; cache admission gauges sample both pools on every collection.
-An absent counter or histogram sample is not a zero gauge sample.
+independently of `GANG_LOG`. Monotonic delta sums and histograms report changes since the
+preceding collection (or since process start for the first sample). Gauges report the last
+value observed in the interval; non-monotonic and cumulative sums are also gauge samples.
+Cache admission gauges sample both pools on every collection. An absent headroom gauge
+sample is missing data, not zero.
 
 | Metric | Type | Unit | Labels | Meaning |
 | --- | --- | --- | --- | --- |
 | `gang.process.starts` | Counter | Count | `role` | Process starts after config validation, before initialization; `server` or `worker`. Not a readiness signal. |
+| `gang.metrics.export.dropped` | Counter | Count | `reason` | Series rejected by the exporter: `invalid_dimensions`, `invalid_value`, or `unsupported_aggregation`. |
 | `gang.scheduler.headroom.holds` | Counter | Count | `tier`, `result` | Headroom hold transitions, by priority tier and transition outcome. |
 | `gang.scheduler.headroom.held_workers` | Gauge | Count | `fleet`, `tier` | Workers pinned to a queue head; zero or one per fleet and tier. |
 | `gang.scheduler.headroom.age` | Gauge | Seconds | `fleet`, `tier` | Age of a fleet and tier's active hold, or zero when none is held. |
@@ -1167,19 +1172,20 @@ An absent counter or histogram sample is not a zero gauge sample.
 | `gang.cache.admission.rejected` | Counter | Count | `class` | Refusals because the queue was full or the wait expired. |
 | `gang.cache.admission.hold` | Histogram | Milliseconds | `class` | Time from admission until the response releases its slot, including on cancellation. |
 
-The exporter preserves only bounded dimensions (configured fleet names and fixed
-enumerations); it does not export series with per-worker or per-operation IDs. A histogram
-publishes four metrics under the same dimensions: `.count`, `.sum`, `.min`, and `.max`,
-because EMF cannot encode an aggregate histogram as a single metric. Its log record also
-includes `histogram.upper_bounds` and `histogram.counts` (disjoint inclusive millisecond
-buckets at 1, 5, 10, 25, 50, 100, 250, 500, 1000 and 5000, then an overflow bucket for cache
-admission). It does not synthesize individual observations or CloudWatch percentiles.
+The exporter accepts bounded dimensions only (configured fleet names and fixed
+enumerations); it does not export series with per-worker or per-operation IDs. If the SDK
+combines series at its cardinality limit, the combined series has only `overflow=true`.
+The exporter counts rejected series and warns once per instrument per process.
+A histogram exports one metric, with an ADOT-compatible `Values`/`Counts` value set and
+`Min`, `Max`, `Sum`, and `Count`. The values are the upper bounds of the occupied buckets
+(the observed maximum for the overflow bucket). Cache hold bounds are 1, 5, 10, 25, 50,
+100, 250, 500, 1000, and 5000 milliseconds. Percentiles are bucket-based estimates, not
+percentiles of the individual observations.
 
-In **CloudWatch → Metrics → Gang**, choose the metric's exact dimension set. Use **Sum**
-for counters, **Maximum** for peak and headroom gauges, and **Sum** for histogram `.sum`
-and `.count`; divide those sums for a mean. Use **Minimum** on `.min` and **Maximum** on
-`.max`. Select the deployment's [log groups](#84-nixos-images) in Logs Insights to isolate
-its records when other deployments share the same region and metric dimensions. For example:
+In **CloudWatch → Metrics → Gang/&lt;deployment&gt;**, choose the metric's exact dimension set.
+Use **Sum** for counters, **Maximum** for peak and headroom gauges, and **p95** or **p99**
+for latency histograms. Select the deployment's [log groups](#84-nixos-images) in Logs
+Insights to query the source records. For example:
 
 ```text
 filter ispresent(`gang.cache.admission.rejected`)
@@ -1425,10 +1431,13 @@ stream; the instance ID is not a metric dimension. Only the role that ships logs
 streams and put events, scoped to its own group's streams. It cannot create groups or
 put metric data.
 
-Fluent Bit retries independently of Gang, with a persistent journal cursor and a
-64 MB per-output filesystem limit. At the limit it drops the oldest queued chunks and
-counts their records in `fluentbit_output_dropped_records_total` (`127.0.0.1:2020/api/v1/metrics/prometheus`
-on the host). Delivery is best effort; instance termination can lose an unsent batch.
+Fluent Bit retries independently of Gang, with a persistent journal cursor and separate
+filesystem limits of 64 MB for journals and 4 MB for diagnostics. At the limit it drops
+the oldest queued chunks and counts their records in `fluentbit_output_dropped_records_total`.
+The shipper sends its counters to the same log group each minute; in Logs Insights, filter
+on `ispresent(fluentbit_output_dropped_records_total) and name = "gang-journal"` and read
+the cumulative count by `@logStream` (it resets on shipper restart). Delivery is best effort;
+instance termination can lose an unsent batch.
 Operators can read journals centrally after replacing instances with the new image and launch
 configuration. Unmanaged hosts emit the same EMF lines locally and provide their own shipping.
 

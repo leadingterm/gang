@@ -1447,3 +1447,13 @@ run "worker_logs_are_scoped_to_the_managed_group" {
     error_message = "The worker role may create streams and put events only in the configured group's own streams."
   }
 }
+
+run "unsupported_log_retention_fails" {
+  command = plan
+
+  variables {
+    logs = { retention_days = 2 }
+  }
+
+  expect_failures = [var.logs]
+}

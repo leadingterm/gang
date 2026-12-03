@@ -176,7 +176,7 @@ data "aws_iam_policy_document" "execution" {
   statement {
     sid       = "WriteControllerLogs"
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
-    resources = ["${aws_cloudwatch_log_group.controller[0].arn}:log-stream:*"]
+    resources = ["${aws_cloudwatch_log_group.controller.arn}:log-stream:*"]
   }
 }
 
@@ -426,7 +426,7 @@ resource "aws_ecs_task_definition" "controller" {
     logConfiguration = {
       logDriver = "awslogs"
       options = {
-        awslogs-group         = aws_cloudwatch_log_group.controller[0].name
+        awslogs-group         = aws_cloudwatch_log_group.controller.name
         awslogs-region        = data.aws_region.this.region
         awslogs-stream-prefix = "controller"
       }

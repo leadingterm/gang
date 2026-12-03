@@ -121,6 +121,7 @@ locals {
   gang_toml = templatefile("${path.module}/gang.toml.tftpl", {
     default_isa   = var.default_isa
     gang_settings = var.gang_settings
+    deployment    = var.name
     fleets = [for fleet in var.fleets : merge(fleet, {
       action_environment  = local.node_action_environments[fleet.name]
       memory_per_instance = "${min([for type in fleet.instance_types : data.aws_ec2_instance_type.worker[type].memory_size]...)}MiB"

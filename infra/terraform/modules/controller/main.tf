@@ -44,9 +44,12 @@ data "aws_ec2_instance_type" "this" {
   instance_type = var.instance_type
 }
 
-# Preserve the existing indexed address for ECS deployments.
+moved {
+  from = aws_cloudwatch_log_group.controller[0]
+  to   = aws_cloudwatch_log_group.controller
+}
+
 resource "aws_cloudwatch_log_group" "controller" {
-  count             = 1
   name              = local.log_group_name
   retention_in_days = var.logs.retention_days
   tags              = var.tags
@@ -65,7 +68,7 @@ resource "aws_instance" "this" {
   user_data = join("\n", concat(
     ["controller ${var.config_parameter_reference} state=${local.state_device}"],
     [for file, parameter in var.secret_parameters : "${file}=${parameter}"],
-    ["# gang-log-group=${aws_cloudwatch_log_group.controller[0].name}"],
+    ["# gang-log-group=${aws_cloudwatch_log_group.controller.name}"],
   ))
   user_data_replace_on_change = true
 

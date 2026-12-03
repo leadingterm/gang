@@ -430,6 +430,30 @@ run "deployment_rejects_shared_controller_and_worker_log_group" {
   expect_failures = [output.controller_log_group_name]
 }
 
+run "deployment_renders_metric_settings" {
+  command = plan
+
+  variables {
+    name          = "test-deployment"
+    gang_settings = { metrics_interval_seconds = 32 }
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "[metrics]\nnamespace = \"Gang/test-deployment\"\ninterval = \"32s\"")
+    error_message = "The shared Gang config must select this deployment's metric namespace and interval."
+  }
+}
+
+run "deployment_rejects_fractional_metric_interval" {
+  command = plan
+
+  variables {
+    gang_settings = { metrics_interval_seconds = 1.5 }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
 run "network_grant_requires_egress" {
   command = plan
   variables {
