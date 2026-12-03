@@ -1895,6 +1895,7 @@ mod tests {
         let pool = PathBuf::from(std::env::var_os("TEST_ACTION_POOL").ok_or("missing test pool")?);
         let scope = pool.join(format!("{}-123-0", std::process::id()));
         fs::create_dir(&scope)?;
+        fs::write(scope.join("cgroup.kill"), "0")?;
         fs::write(
             report_path.with_file_name("report.cgroup"),
             scope.as_os_str().as_bytes(),
@@ -2388,19 +2389,27 @@ mod tests {
         run_gated(async {
             let work = tempfile::tempdir()?;
             let canonical_work = work.path().canonicalize()?;
-            let pool = canonical_work.join("actions");
-            fs::create_dir(&pool)?;
+            let pool = ActionMemoryPool {
+                cgroup: canonical_work.join("actions"),
+                capacity: NonZeroBytes::gib(1),
+                cleanup: gang_spi::CgroupCleanup::default(),
+                completion_drain: Duration::ZERO,
+                removal_poll: NonZeroDuration::from_millis(1),
+            };
+            fs::create_dir(&pool.cgroup)?;
             let graveyard = Graveyard::open(
                 &canonical_work,
                 NonZeroUsize::MIN,
                 Arc::new(GraveyardPending::new()),
                 None,
-                gang_spi::CgroupCleanup::default(),
+                pool.cleanup,
             )
             .await?;
             let mut spec = child_spec(&canonical_work, "oom-report", REPORT_WRITER_CHILD)?;
-            spec.environment
-                .push(("TEST_ACTION_POOL".into(), pool.clone().into_os_string()));
+            spec.environment.push((
+                "TEST_ACTION_POOL".into(),
+                pool.cgroup.clone().into_os_string(),
+            ));
             let (tx, rx) = kill_channel();
             let outcome = run_attempt(
                 &spec,
@@ -2414,9 +2423,15 @@ mod tests {
             assert_eq!(outcome.kill, Some(KillReason::Memory));
             assert_eq!(outcome.usage.oom_kills, 1);
             assert_eq!(outcome.usage.peak_memory_bytes, Some(4096 * 1024));
+            let scope = fs::read_dir(&pool.cgroup)?
+                .next()
+                .ok_or("missing fake cgroup")??;
+            let kill_file = scope.path().join("cgroup.kill");
+            assert_eq!(fs::read_to_string(&kill_file)?, "1");
+            fs::remove_file(kill_file)?;
             tokio::time::timeout(Duration::from_secs(2), graveyard.drain()).await?;
             assert!(
-                fs::read_dir(pool)?.next().is_none(),
+                fs::read_dir(pool.cgroup)?.next().is_none(),
                 "runner scope was not reaped"
             );
             Ok(())

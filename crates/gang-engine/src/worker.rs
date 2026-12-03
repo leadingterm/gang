@@ -2337,7 +2337,8 @@ pub(crate) mod tests {
             fs::write(scope.join("still-busy"), b"unreclaimable")?;
             assert!(
                 graveyard
-                    .retire_cgroup(&action_pool, scope, &SystemClock::new())
+                    .begin_cgroup_retirement(&action_pool, scope)
+                    .finish(&SystemClock::new())
                     .await
                     .is_err()
             );
