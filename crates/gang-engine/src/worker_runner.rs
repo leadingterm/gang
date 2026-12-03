@@ -984,7 +984,7 @@ impl WrapperGuard<'_> {
                         || crate::vfs_retirement::wait_child_exit(&mut child)
                             .await
                             .is_ok();
-                    retire_aborted_scope(&handoff, &side_channel);
+                    retire_aborted_scope(handoff.as_ref(), &side_channel);
                     if !confirmed {
                         crate::vfs_retirement::reap_child(&mut child, clock.as_ref(), poll).await;
                     }
@@ -996,14 +996,14 @@ impl WrapperGuard<'_> {
             if !already_reaped && let Err(error) = child.wait().await
                 && error.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error()) {
                 tracing::warn!(%error, "cannot confirm aborted wrapper exit; reclaiming its published scope");
-            };
-            retire_aborted_scope(&handoff, &side_channel);
+            }
+            retire_aborted_scope(handoff.as_ref(), &side_channel);
         }))
     }
 }
 
 fn retire_aborted_scope(
-    handoff: &Option<(Graveyard, ActionMemoryPool, u32)>,
+    handoff: Option<&(Graveyard, ActionMemoryPool, u32)>,
     side_channel: &SideChannelDir,
 ) {
     if let Some((graveyard, pool, creator)) = handoff {
