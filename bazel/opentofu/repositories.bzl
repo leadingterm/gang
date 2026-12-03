@@ -1,5 +1,25 @@
 """Fetch the patched source and its verified modules, and the provider mirror."""
 
+def _fetch_module_proxy(ctx):
+    pins = json.decode(ctx.read(ctx.attr.modules))
+    if not pins:
+        fail("the OpenTofu module lock is empty")
+    downloads = []
+    for path, sha256 in sorted(pins.items()):
+        if any([part in ["", ".", ".."] for part in path.split("/")]) or "/@v/" not in path:
+            fail("invalid OpenTofu module proxy path: " + path)
+        if len(sha256) != 64:
+            fail("missing SHA-256 for OpenTofu module proxy file: " + path)
+        downloads.append(ctx.download(
+            url = "https://proxy.golang.org/" + path,
+            output = "_go_proxy/" + path,
+            sha256 = sha256,
+            block = False,
+        ))
+    for download in downloads:
+        download.wait()
+    return "file://" + str(ctx.path("_go_proxy")).replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+
 def _source_impl(ctx):
     module = "github.com/opentofu/opentofu"
     version = "v" + ctx.attr.version
@@ -23,6 +43,7 @@ def _source_impl(ctx):
         stripPrefix = "go",
     )
     go = ctx.path("_go_sdk/bin/go")
+    proxy = _fetch_module_proxy(ctx)
     progress = ctx.execute(
         [go, "mod", "vendor"],
         timeout = 600,
@@ -34,12 +55,12 @@ def _source_impl(ctx):
             "GOMAXPROCS": "2",
             "GOCACHE": str(ctx.path("_go_cache")),
             "GOMODCACHE": str(ctx.path("_go_modules")),
-            "GOPROXY": "https://proxy.golang.org",
+            "GOPROXY": proxy,
             "GONOSUMDB": "",
             "GONOPROXY": "",
             "GOINSECURE": "",
             "GOPRIVATE": "",
-            "GOSUMDB": "sum.golang.org",
+            "GOSUMDB": "off",
             "GOVCS": "*:off",
             "GOROOT": str(go.dirname.dirname),
         },
@@ -50,6 +71,7 @@ def _source_impl(ctx):
         fail("OpenTofu dependency resolution modified a pinned module manifest")
     ctx.delete("_go_cache")
     ctx.delete("_go_modules")
+    ctx.delete("_go_proxy")
     archive = ctx.execute(
         [go, "run", str(ctx.path(ctx.attr._archive))],
         timeout = 600,
@@ -79,6 +101,7 @@ opentofu_source = repository_rule(
     implementation = _source_impl,
     attrs = {
         "_archive": attr.label(default = Label("//bazel/opentofu:archive.go"), allow_single_file = True),
+        "modules": attr.label(allow_single_file = True, mandatory = True),
         "version": attr.string(mandatory = True),
         "sha256": attr.string(mandatory = True),
         "patch": attr.label(allow_single_file = True, mandatory = True),
