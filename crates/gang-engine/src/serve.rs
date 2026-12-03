@@ -411,8 +411,9 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_listener_closes_before_connections_drain() -> TestResult {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await?);
         let address = listener.local_addr()?;
+        let original_listener = Arc::downgrade(&listener);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let connections = stream::unfold(listener, |listener| async move {
             let (connection, _) = listener.accept().await.ok()?;
@@ -469,10 +470,10 @@ mod tests {
         stop.send(()).map_err(|()| "listener stopped early")?;
         endings.recv().await.ok_or("serve stopped early")?;
         assert!(!task.is_finished(), "connection should still be draining");
-        let error = tokio::net::TcpStream::connect(address)
-            .await
-            .expect_err("listener still bound");
-        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(
+            original_listener.upgrade().is_none(),
+            "intake still owns the listener after reporting shutdown"
+        );
         task.abort();
         Ok(())
     }
