@@ -111,7 +111,10 @@ impl Plugin for Local {
         let program = std::env::current_exe().map_err(LocalError::CurrentExecutable)?;
         let launch = LaunchSpec {
             program,
-            config_path: context.config_path.to_path_buf(),
+            config_path: config.worker_config.map_or_else(
+                || context.config_path.to_path_buf(),
+                gang_types::AbsolutePathBuf::into_path_buf,
+            ),
             launcher: config
                 .worker_launcher
                 .argv()
@@ -188,6 +191,7 @@ impl Local {
         let imds = self
             .blocking(move |state| {
                 state.layout()?;
+                state.fleet.prepare_launch();
                 state.imds()
             })
             .await?;

@@ -3,18 +3,20 @@
 //! in memory until a launch succeeds or the request is met.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use gang_clock::Clock;
-use gang_spi::{Deadline, FleetInstance, FleetSupply, LaunchFailure};
+use gang_spi::{Deadline, FleetInstance, FleetSupply, InstanceGeneration, LaunchFailure};
 use gang_types::{Fleet, FleetName, InstanceId, InstanceLifecycle, NonZeroDuration};
 use parking_lot::Mutex;
 
 use crate::LocalFleetOptions;
 use crate::errors::LocalError;
+use crate::generation::{FileDigest, LaunchGeneration};
 use crate::layout::StateLayout;
 use crate::processes::{
     FleetProcesses, Processes, WorkerCommand, WorkerEndpoints, exit_reason, failure_record,
@@ -38,6 +40,10 @@ pub(crate) struct LocalFleet<P: Processes, C: Clock> {
     records: RecordStore,
     layout: StateLayout,
     launch: LaunchSpec,
+    artifact: FileDigest,
+    config: FileDigest,
+    #[cfg(target_os = "linux")]
+    legacy_artifact: FileDigest,
     /// The server endpoints every worker launched after attach is started with; set at most once.
     endpoints: OnceLock<WorkerEndpoints>,
     processes: FleetProcesses<P>,
@@ -65,6 +71,10 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
             records: RecordStore::new(layout.clone()),
             layout,
             launch,
+            artifact: FileDigest::default(),
+            config: FileDigest::default(),
+            #[cfg(target_os = "linux")]
+            legacy_artifact: FileDigest::default(),
             endpoints: OnceLock::new(),
             processes: FleetProcesses::new(processes),
             clock,
@@ -72,6 +82,42 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
             terminate_grace,
             launch_failures: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn launch_generation(&self) -> Option<LaunchGeneration> {
+        let config = self.config.at(&self.launch.config_path)?;
+        let artifact = self.artifact.at(&self.launch.program)?;
+        Some(LaunchGeneration { artifact, config })
+    }
+
+    pub(crate) fn prepare_launch(&self) {
+        let _ = self.launch_generation();
+    }
+
+    fn instance_generation(
+        &self,
+        record: &InstanceRecord,
+        desired: &OnceCell<Option<LaunchGeneration>>,
+    ) -> InstanceGeneration {
+        let Some(desired) = *desired.get_or_init(|| self.launch_generation()) else {
+            return InstanceGeneration::Unknown;
+        };
+        if let Some(launched) = record.generation {
+            return if launched == desired {
+                InstanceGeneration::Current
+            } else {
+                InstanceGeneration::Stale
+            };
+        }
+        #[cfg(target_os = "linux")]
+        if record.pid.is_some_and(|pid| {
+            self.legacy_artifact
+                .legacy_worker(pid, &self.layout.lock_path(&record.id))
+                .is_some_and(|artifact| artifact != desired.artifact)
+        }) {
+            return InstanceGeneration::Stale;
+        }
+        InstanceGeneration::Unknown
     }
 
     /// Records the endpoints for launched workers; equal retries are accepted.
@@ -106,13 +152,16 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
         into.events.clear();
         into.instances.clear();
         into.exits.clear();
+        let desired = OnceCell::new();
         for record in self.records.records()? {
             let record = record?;
-            if record.fleet == *fleet.name
-                && gang_os::FileLock::is_held(&self.layout.lock_path(&record.id))?
-            {
+            if record.fleet != *fleet.name {
+                continue;
+            }
+            let lock = self.layout.lock_path(&record.id);
+            if gang_os::FileLock::is_held(&lock)? {
                 into.instances.push(FleetInstance {
-                    generation: gang_spi::InstanceGeneration::Unknown,
+                    generation: self.instance_generation(&record, &desired),
                     lifecycle: if record.is_terminating() {
                         InstanceLifecycle::Terminating
                     } else {
@@ -423,6 +472,7 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
             fleet: fleet.name.clone(),
             isa: fleet.isa,
             pid: None,
+            generation: self.launch_generation(),
             launch_cgroup: self.processes.server_cgroup()?,
             launched_at: self.clock.wall(),
             exited_at: None,
@@ -467,6 +517,7 @@ mod tests {
     use gang_clock::{Clock, TestClock, Timestamp};
     use gang_os::FileLock;
     use gang_spi::{FleetInstance, FleetSupply, InstanceExit};
+    use gang_testkit::{GenerationCase, assert_generation_contract};
     use gang_types::{
         Bytes, Fleet, FleetName, InstanceId, InstanceLifecycle, Isa, NonZeroDuration, Resources,
         Url,
@@ -3402,6 +3453,99 @@ mod tests {
             1,
             "reading the supply launched a worker"
         );
+    }
+
+    #[test]
+    fn supply_tracks_generation_across_controller_restarts() -> gang_testkit::TestResult {
+        let _gate = gang_testkit::fork_gate::lock_user();
+        let dir = TempDir::new()?;
+        let layout = layout_in(dir.path());
+        let processes = FakeProcesses::new();
+        let clock = clock();
+        let config = dir.path().join("worker.toml");
+        let previous = dir.path().join("gang-previous");
+        let candidate = dir.path().join("gang-candidate");
+        std::fs::write(&config, b"worker config")?;
+        std::fs::write(&previous, b"previous worker artifact")?;
+        std::fs::write(&candidate, b"candidate worker artifact")?;
+        let manager = |program: PathBuf| {
+            LocalFleet::new(
+                layout.clone(),
+                LaunchSpec {
+                    program,
+                    config_path: config.clone(),
+                    launcher: Vec::new(),
+                },
+                processes.clone(),
+                &clock,
+                RELAUNCH_BACKOFF,
+                TERMINATE_GRACE,
+            )
+        };
+        let name = fleet_name("local");
+        let fleet = fleet_view(&name, Isa::X86_64);
+        let original = manager(previous.clone());
+        original.set_desired_capacity(deadline().deadline(), fleet, 1)?;
+        original.converge(deadline().deadline(), fleet)?;
+        let same_release = manager(previous);
+        let next_release = manager(candidate);
+        let instance = id("local-1");
+        assert_generation_contract(|case| {
+            let manager = match case {
+                GenerationCase::Current | GenerationCase::Missing => &same_release,
+                GenerationCase::Previous => &next_release,
+            };
+            if matches!(case, GenerationCase::Missing) {
+                let mut record = manager.records().read(&instance)?.ok_or("missing worker")?;
+                record.generation = None;
+                let scope = deadline();
+                let mutation = manager.records().mutation(scope.deadline())?;
+                manager.records().write(&mutation, &record)?;
+            }
+            let supply = supply_of(manager, fleet);
+            assert_eq!(supply.instances.len(), 1);
+            assert_eq!(supply.instances[0].id, instance);
+            Ok(supply.instances[0].generation)
+        })?;
+        assert_eq!(processes.launched(), 1, "supply must not launch a worker");
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_config_at_the_same_path_changes_desired_generation() -> gang_testkit::TestResult {
+        let _gate = gang_testkit::fork_gate::lock_user();
+        let dir = TempDir::new()?;
+        let layout = layout_in(dir.path());
+        let program = dir.path().join("gang");
+        let config_path = dir.path().join("worker.toml");
+        let replacement = dir.path().join("worker-next.toml");
+        std::fs::write(&program, b"worker executable")?;
+        std::fs::write(&config_path, b"config a")?;
+        std::fs::write(&replacement, b"config b")?;
+        let clock = clock();
+        let manager = LocalFleet::new(
+            layout,
+            LaunchSpec {
+                program,
+                config_path: config_path.clone(),
+                launcher: Vec::new(),
+            },
+            FakeProcesses::new(),
+            &clock,
+            RELAUNCH_BACKOFF,
+            TERMINATE_GRACE,
+        );
+        let name = fleet_name("local");
+        let fleet = fleet_view(&name, Isa::X86_64);
+        manager.set_desired_capacity(deadline().deadline(), fleet, 1)?;
+        manager.converge(deadline().deadline(), fleet)?;
+        let observed = || supply_of(&manager, fleet).instances[0].generation;
+        assert_eq!(observed(), gang_spi::InstanceGeneration::Current);
+        std::fs::rename(replacement, &config_path)?;
+        assert_eq!(observed(), gang_spi::InstanceGeneration::Stale);
+        std::fs::remove_file(config_path)?;
+        assert_eq!(observed(), gang_spi::InstanceGeneration::Unknown);
+        Ok(())
     }
 
     /// Reading the supply kills no terminating worker, even past its grace.

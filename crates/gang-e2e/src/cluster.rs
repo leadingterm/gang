@@ -551,8 +551,14 @@ impl<'a> Cluster<'a> {
         Ok(())
     }
 
-    pub(crate) fn apply_release(&self, fixture: &ReleaseFixture) -> Result<()> {
-        self.set_release_policies(fixture)
+    pub(crate) fn apply_release(
+        &self,
+        binary: &Path,
+        fixture: &ReleaseFixture,
+        timeout: Duration,
+    ) -> Result<usize> {
+        self.set_release_policies(fixture)?;
+        self.start_controller_inner(binary, Some(fixture), timeout)
     }
 
     pub(crate) fn wait_for_controller_serve(&self, index: usize) -> Result<()> {
@@ -1101,16 +1107,7 @@ impl<'a> Cluster<'a> {
         binary: &Path,
         fixture: &ReleaseFixture,
     ) -> Result<usize> {
-        self.start_controller_release_within(binary, fixture, self.stack.settings().startup_timeout)
-    }
-
-    pub(crate) fn start_controller_release_within(
-        &self,
-        binary: &Path,
-        fixture: &ReleaseFixture,
-        timeout: Duration,
-    ) -> Result<usize> {
-        self.start_controller_inner(binary, Some(fixture), timeout)
+        self.start_controller_inner(binary, Some(fixture), self.stack.settings().startup_timeout)
     }
 
     fn start_controller_inner(
@@ -1533,6 +1530,13 @@ impl<'a> Cluster<'a> {
         doc["database"] =
             toml::from_str(&database_config).map_err(crate::template::template_error)?;
         doc["cache"] = toml::from_str(&format!("[s3]\nregion = \"{REGION}\"\nbucket = \"{BUCKET}\"\nforce_path_style = true\nendpoint = \"{}\"\n", self.s3.endpoint())).map_err(crate::template::template_error)?;
+        let worker_config = self.stack.placement().root().join("controller-0.toml");
+        if config != worker_config {
+            let path = worker_config
+                .to_str()
+                .ok_or_else(|| E2eError::system("worker configuration path is not UTF-8"))?;
+            doc["provisioner"]["local"]["worker_config"] = toml::Value::String(path.to_owned());
+        }
         let rendered = toml::to_string(&doc).map_err(crate::template::template_error)?;
         fs::write(config, rendered)
             .map_err(E2eError::io(format!("writing {}", config.display())))?;

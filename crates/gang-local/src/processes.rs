@@ -570,6 +570,7 @@ mod tests {
                 fleet: FleetName::try_new("workers-x86")?,
                 isa: Isa::X86_64,
                 pid: None,
+                generation: None,
                 launch_cgroup: None,
                 launched_at: Timestamp::from_unix_millis(1_000),
                 exited_at: None,

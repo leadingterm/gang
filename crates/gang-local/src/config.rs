@@ -17,6 +17,10 @@ pub struct LocalConfig {
     /// Bound on each mock IMDS request made by a worker. Default `5s`.
     #[serde(default = "default_imds_request_timeout")]
     pub imds_request_timeout: NonZeroDuration,
+    /// Absolute path of the launch configuration shared by controllers of this generation.
+    /// Defaults to the controller's configuration file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_config: Option<AbsolutePathBuf>,
     /// How long the fleet waits before it launches replacements after a worker died within this
     /// long of its launch; stops a worker that crashes at start from being relaunched on every
     /// pass. Default `30s`.

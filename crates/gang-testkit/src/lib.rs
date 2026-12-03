@@ -51,6 +51,7 @@ mod fake_dynamodb;
 /// Deterministic fencing permissions for tests.
 pub mod fence;
 pub mod fork_gate;
+mod generation;
 mod jwt;
 /// Shared contract checks for leader lease implementations.
 pub mod lease_contract;
@@ -88,6 +89,7 @@ pub use child_test::ChildTest;
 pub use database_contract::Fixture;
 pub use errors::assert_sources_not_repeated;
 pub use fake_dynamodb::{FakeDynamoDb, FakeDynamoError};
+pub use generation::{GenerationCase, assert_generation_contract};
 pub use jwt::generate_es256_key;
 pub use limits::{LimitsStep, RecordedScope, RecordingLimits};
 pub use park::{must_ready, park_then_signal, ready_now};

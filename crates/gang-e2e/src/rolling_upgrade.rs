@@ -542,7 +542,6 @@ fn handoff<K: Fn(Option<&str>) -> Result<()>>(
     monitor: &RunningMonitor<'_>,
     hold: &Hold<'_, K>,
 ) -> Result<(usize, Retirement, PromotionTiming, DrainWitness)> {
-    cluster.apply_release(&releases.candidate)?;
     if !cluster.controller_is_leader(0)? {
         return Err(E2eError::system(
             "original controller lost leadership before deployment",
@@ -550,11 +549,7 @@ fn handoff<K: Fn(Option<&str>) -> Result<()>>(
     }
     let startup = cluster.stack().settings().startup_timeout;
     let startup_started = Instant::now();
-    let next = cluster.start_controller_release_within(
-        releases.candidate_binary,
-        &releases.candidate,
-        startup,
-    )?;
+    let next = cluster.apply_release(releases.candidate_binary, &releases.candidate, startup)?;
     if releases.mode == Refresh::ConfigOnly {
         assert_installed_transition(cluster, next, releases)?;
     }

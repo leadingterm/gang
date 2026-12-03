@@ -326,6 +326,7 @@ mod tests {
                     fleet: FleetName::try_new("workers-arm")?,
                     isa: Isa::Aarch64,
                     pid: Some(1),
+                    generation: None,
                     launch_cgroup: None,
                     launched_at: Timestamp::from_unix_millis(NOW_MILLIS),
                     exited_at: None,
