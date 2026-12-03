@@ -87,6 +87,7 @@ workspace_rust_source_set(
         "crates/gang-ui",
         "crates/gang-wire",
         "crates/gang-worker",
+        "crates/vfs-fuse",
         "crates/vfs-mount",
         "crates/vfs-store",
         "crates/vfs-testkit",
