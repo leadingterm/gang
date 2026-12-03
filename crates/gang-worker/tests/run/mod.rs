@@ -140,6 +140,7 @@ async fn wrong_image_is_rejected_before_enrollment_and_registration() {
                     .parse()
                     .expect("valid E2 identity"),
                 supports_tree_cache: false,
+                supports_lazy_inputs: false,
             })
         },
         future::pending(),
@@ -195,6 +196,7 @@ async fn selected_root_is_pinned_before_identity_and_serialization() {
                     .parse()
                     .expect("valid identity"),
                 supports_tree_cache: false,
+                supports_lazy_inputs: false,
             })
         },
         future::pending(),
@@ -1758,6 +1760,35 @@ async fn trees_directory_requires_read_only_binds_and_input_trees_bind() {
         let layout = Layout::new(&harness.volume);
         let expected = expect_trees.then(|| layout.trees_directory());
         assert_eq!(spec.trees_directory, expected);
+    }
+}
+
+#[tokio::test]
+async fn lazy_inputs_require_sandbox_support_and_reach_scheduler() {
+    for supported in [false, true] {
+        let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
+        harness.scheduler.set_behaviour(Behaviour::Finish);
+        let mut settings = harness.settings();
+        settings.execution.input_trees = gang_config::InputTrees::Lazy;
+        let result = gang_worker::run(
+            harness.parts(false),
+            settings,
+            harness.build_limits(),
+            harness.build_sandbox_capabilities(true, supported),
+            future::pending(),
+        )
+        .await;
+        if supported {
+            result.expect("supported sandbox registers");
+            let spec = only_spec(&harness);
+            assert_eq!(spec.input_trees, gang_config::InputTrees::Lazy);
+            assert!(spec.trees_directory.is_none());
+        } else {
+            assert!(
+                matches!(result, Err(WorkerError::Config(ref message)) if message == "lazy input trees require Linux bubblewrap")
+            );
+            assert!(harness.scheduler.specs().is_empty());
+        }
     }
 }
 

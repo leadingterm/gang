@@ -7,7 +7,7 @@ use futures::{Stream, StreamExt};
 use gang_config::InputLinks;
 use gang_spi::{
     ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, ActionLimits,
-    ActionLimitsPort, ActionScope, ActionUsage, SandboxedAction, Termination,
+    ActionLimitsPort, ActionScope, ActionUsage, SandboxedAction, Termination, Workspace,
 };
 
 use crate::{ExecError, break_hard_links};
@@ -110,8 +110,8 @@ where
     G: FnOnce() -> io::Result<()>,
     D: FnOnce() -> io::Result<()>,
 {
-    if matches!(input_links, InputLinks::Break) {
-        break_hard_links(action.spec.action_directory).map_err(ExecError::from)?;
+    if let (InputLinks::Break, Workspace::Eager(attempt)) = (input_links, action.spec.workspace) {
+        break_hard_links(attempt.root).map_err(ExecError::from)?;
     }
     let ExecutionHooks {
         publish_cgroup,

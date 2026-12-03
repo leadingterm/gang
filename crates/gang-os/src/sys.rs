@@ -1,6 +1,6 @@
 #![expect(
     unsafe_code,
-    reason = "signal masks, mkfifo, kqueue and physical memory queries require unsafe calls"
+    reason = "signal masks, namespaces, mkfifo, kqueue and physical memory queries require unsafe calls"
 )]
 
 use std::ffi::CStr;
@@ -11,6 +11,115 @@ use std::ptr;
 
 use tokio::io::Interest;
 use unix_ready::AsyncDescriptor;
+
+/// Arms parent-death SIGKILL and checks that the expected parent survived setup.
+///
+/// # Errors
+/// Returns the kernel error, or `ESRCH` if the parent changed before the check.
+#[cfg(target_os = "linux")]
+pub fn arm_parent_death(expected: rustix::process::Pid) -> io::Result<()> {
+    rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;
+    if rustix::process::getppid() != Some(expected) {
+        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    Ok(())
+}
+
+/// Prevents a child command from inheriting descriptors other than standard streams.
+/// If the kernel cannot set the close-on-exec flags, spawning the command fails.
+#[cfg(target_os = "linux")]
+pub fn restrict_inherited_fds(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    // SAFETY: The child hook uses only raw syscalls; its descriptors remain open until exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Creates private user, mount and network namespaces for a mount supervisor.
+///
+/// Call before creating runtime threads. The caller must terminate on error: failure
+/// after unsharing can leave the process in partially configured namespaces.
+///
+/// # Errors
+/// Rejects root or mismatched real and effective IDs, and returns errors from
+/// namespace creation, ID mapping, or making the mount tree private.
+#[cfg(target_os = "linux")]
+pub fn isolate_mount_supervisor() -> io::Result<()> {
+    use rustix::process::{getegid, geteuid, getgid, getuid};
+
+    let uid = getuid();
+    let gid = getgid();
+    if uid.is_root() || uid != geteuid() || gid != getegid() {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    // SAFETY: These flags do not unshare memory, file descriptors, or signal
+    // handlers; the kernel rejects user namespace unshare in a multithreaded process.
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWNET) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    std::fs::write(
+        "/proc/self/uid_map",
+        format!("{} {} 1\n", uid.as_raw(), uid.as_raw()),
+    )?;
+    std::fs::write("/proc/self/setgroups", "deny")?;
+    std::fs::write(
+        "/proc/self/gid_map",
+        format!("{} {} 1\n", gid.as_raw(), gid.as_raw()),
+    )?;
+    // SAFETY: The target is a valid NUL-terminated path, and null source,
+    // filesystem, and data pointers are valid for a propagation change.
+    if unsafe {
+        libc::mount(
+            ptr::null(),
+            c"/".as_ptr(),
+            ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            ptr::null(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically joins a supervisor's user and mount namespaces through its pidfd.
+///
+/// The network namespace is not joined. Call before creating runtime threads.
+///
+/// # Errors
+/// Returns the kernel error if the descriptor is not a usable pidfd, the target
+/// has exited, permissions are insufficient, or namespace joining is disallowed.
+#[cfg(target_os = "linux")]
+pub fn enter_attempt_mounts(supervisor: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: supervisor remains open for the call; the flags select only the
+    // target process's user and mount namespaces in one pidfd setns operation.
+    if unsafe {
+        libc::setns(
+            supervisor.as_raw_fd(),
+            libc::CLONE_NEWUSER | libc::CLONE_NEWNS,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Returns the operating system's reported physical memory in bytes.
 ///

@@ -34,7 +34,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   def no_continue:
     require((."continue-on-error" == null or ."continue-on-error" == false) and .permissions == null
       and all(.steps[]?; ."continue-on-error" == null or ."continue-on-error" == false); "critical work must not continue on error or override permissions");
-  ["nix-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "linux-arm64-bundle", "linux-arm64-checks", "cross-build", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-v035-upgrade"] as $critical
+  ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "linux-arm64-bundle", "linux-arm64-checks", "cross-build", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-v035-upgrade"] as $critical
   | $ci[0] as $c | $pr[0] as $p
   | $c | require((.on | keys) == ["merge_group"] and .on.merge_group.types == ["checks_requested"]; "CI must trigger only for requested merge groups")
   | require(.permissions == {"contents":"read"}; "CI permissions must be read-only")
@@ -47,12 +47,17 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
       | require(all(.steps[]?; .if == null or (.uses == "./.github/actions/save-bazel-cache" and .if == "always() && job.status == '\''success'\''") or (.with.name == "bazel-metrics-x86-bundle" and .if == "always()")); "critical steps must not skip")
       | no_continue)
   | reduce ($critical - ["nix-vm", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-v035-upgrade"])[] as $id (.; $jobs[$id] | require(deps == []; "unexpected dependency for " + $id))
+  | $jobs["vfs-linux-vm"]
+  | require(."runs-on" == $jobs["nix-vm"]."runs-on" and ."timeout-minutes" == 60 and .strategy == null; "VFS VM must use the bounded x86 KVM runner")
+  | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with == {"kvm":"true"})] | length == 1; "VFS VM must enable KVM")
+  | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with == {"cache-job":"linux-x86_64", "restore-only":"true"})] | length == 1; "VFS VM must restore the x86 cache")
+  | require([.steps[]? | select(.run == "bazel test --config=local --test_env=VFS_NIX=\"$(command -v nix)\" //e2e:vfs_linux_vm" and ."timeout-minutes" == 55 and .shell == null and .env == null)] | length == 1; "VFS VM must run the local Bazel test in the default devshell")
   | $jobs["nix-vm"] | require(deps == ["linux-arm64-bundle", "linux-x86_64-bundle"]; "Nix VM checks must depend on both bundles")
   | require(.strategy == {"fail-fast":false,"matrix":{"shard":[1,2,3,4]}}; "Nix VM checks must run all four shards")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel")] | length == 0; "Nix VM checks must reuse binaries")
   | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm") | .env] == [{"GANG_X86_64_BINARY":"${{ runner.temp }}/gang-x86_64/gang-x86_64-unknown-linux-musl", "GANG_ACTION_NETWORK_BINARY":"${{ runner.temp }}/action-network/action_network", "GANG_CONTROLLER_BINARY":"${{ runner.temp }}/controller-arm64/gang-aarch64-unknown-linux-musl", "NIX_VM_SHARD":"${{ matrix.shard }}/${{ strategy.job-total }}", "NIX_CHECK_RESULTS":"${{ runner.temp }}/nix-check-results"}]; "Nix VM inputs must use same-run artifacts and all shards")
   | require([.steps[]? | select(.uses == "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333") | .with] | sort_by(.name) == ([{"name":"gang-x86_64-unknown-linux-musl","path":"${{ runner.temp }}/gang-x86_64"},{"name":"action-network-x86_64","path":"${{ runner.temp }}/action-network"},{"name":"gang-aarch64-unknown-linux-musl","path":"${{ runner.temp }}/controller-arm64"}] | sort_by(.name)); "Nix VM artifacts must be downloaded")
-  | reduce ["nix-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-v035-upgrade"][] as $id (.;
+  | reduce ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "e2e-gate-1-shards", "e2e-gate-2-shards", "e2e-v035-upgrade"][] as $id (.;
       $jobs[$id] | require((."runs-on" | strings | contains("linux-x64") and contains("ubuntu-24.04")); "x86 job must use x86 runners"))
   | $jobs["nix-vm"] | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm")] | length == 1; "Nix VM checks must run")
   | $jobs["cross-build"] | require([.steps[]? | select(.run? | strings | contains("bazel build") and contains("--platforms=@zig_sdk//libc_aware/platform:linux_amd64_musl") and contains("//:gang"))] | length == 1; "ARM-to-x86 cross-build must run")
@@ -61,7 +66,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | $jobs["linux-x86_64-shards"] | require([.steps[]? | select(.name == "Test" and (.run | contains("bazel test") and contains("--target_pattern_file=\"$RUNNER_TEMP/targets\"")))] | length == 1; "x86 shard tests must execute selected targets")
   | $jobs["release-validation"]
   | require(.steps[0].env.NEEDS_RESULTS == "${{ join(needs.*.result, '\'' '\'') }}"; "release validation must receive every dependency result")
-  | require(deps == ($critical | sort); "release validation must directly depend on all ten critical jobs")
+  | require(deps == ($critical | sort); "release validation must directly depend on all critical jobs")
   | require(scope == "always() && github.event_name == '\''merge_group'\''"; "release validation must always run on merge groups")
   | no_continue
   | require((.steps | length) == 1 and .steps[0].if == null and .steps[0].shell == "bash" and (.steps[0].run | type) == "string"; "release validation must have one unconditional Bash result-checking step")
@@ -115,14 +120,14 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
 ' >/dev/null
 # Exercise the workflow's actual release result check, not a copy of its logic.
 jq -r '.jobs["release-validation"].steps[0].run' "$scratch/ci.json" >"$scratch/release.sh"
-good="success success success success success success success success success success"
+good="success success success success success success success success success success success"
 if ! NEEDS_RESULTS="$good" bash --noprofile --norc -e -u -o pipefail "$scratch/release.sh"; then
   echo "release validation rejects successful jobs" >&2
   exit 1
 fi
-for ((i = 0; i < 10; i++)); do
+for ((i = 0; i < 11; i++)); do
   for bad in failure cancelled skipped missing; do
-    results=(success success success success success success success success success success)
+    results=(success success success success success success success success success success success)
     if [[ $bad == missing ]]; then
       unset 'results[i]'
     else

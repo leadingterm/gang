@@ -26,7 +26,7 @@ use std::time::Duration;
 use futures::stream::{self, BoxStream};
 use gang_clock::{Clock, SystemClock, Timestamp};
 use gang_reapi::build::bazel::remote::execution::v2::ActionResult;
-use gang_reapi::google::rpc::{Code as RpcCode, Status as RpcStatus};
+use gang_reapi::google::rpc::{Code as RpcCode, ErrorInfo, Status as RpcStatus};
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::completed::Outcome as CompletedOutcome;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
@@ -613,6 +613,10 @@ fn parse_reported_completion(
     worker_id: &WorkerId,
 ) -> Result<(WorkerCompleted, CompletionPayload), InboundError> {
     let input_fetch = completed.input_fetch;
+    let completion_code = match completed.outcome.as_ref() {
+        Some(CompletedOutcome::Status(status)) => status.code,
+        _ => RpcCode::Ok as i32,
+    };
     let mut parsed = parse_completed_frame(completed, executed_meta)?;
     if let Some(stats) = input_fetch {
         let remote_source = proto::InputFetchSource::try_from(stats.remote_source)
@@ -626,6 +630,8 @@ fn parse_reported_completion(
             remote_blobs = stats.remote_blobs,
             remote_bytes = stats.remote_bytes,
             remote_source,
+            completion_code,
+            executed_exit_code = parsed.0.execution_timestamps.map(|_| parsed.1.exit_code),
             "worker input hydration finished"
         );
         parsed.1.input_fetch = Some(InputHydration {
@@ -903,6 +909,53 @@ fn parse_completed_frame(
 
 pub(super) const ATTEMPT_SCRATCH_QUOTA_TYPE: &str =
     "type.googleapis.com/leadingterm.gang.worker.v1.AttemptScratchQuota";
+const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const WORKER_ERROR_DOMAIN: &str = "gang.worker";
+
+#[derive(Clone, Copy)]
+pub(super) enum CapacityFailure {
+    DiskShortage,
+    #[cfg(any(target_os = "linux", test))]
+    VfsLeaseBudget,
+}
+
+impl CapacityFailure {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::DiskShortage => "DISK_SHORTAGE",
+            #[cfg(any(target_os = "linux", test))]
+            Self::VfsLeaseBudget => "VFS_LEASE_BUDGET",
+        }
+    }
+
+    pub(super) fn status(self) -> RpcStatus {
+        let message = match self {
+            Self::DiskShortage => "worker scratch volume is out of space",
+            #[cfg(any(target_os = "linux", test))]
+            Self::VfsLeaseBudget => "attempt VFS lease budget exhausted",
+        };
+        RpcStatus {
+            code: RpcCode::ResourceExhausted as i32,
+            message: message.to_owned(),
+            details: vec![prost_types::Any {
+                type_url: ERROR_INFO_TYPE.to_owned(),
+                value: ErrorInfo {
+                    reason: self.reason().to_owned(),
+                    domain: WORKER_ERROR_DOMAIN.to_owned(),
+                    ..ErrorInfo::default()
+                }
+                .encode_to_vec(),
+            }],
+        }
+    }
+
+    fn matches(self, detail: &prost_types::Any) -> bool {
+        detail.type_url == ERROR_INFO_TYPE
+            && ErrorInfo::decode(detail.value.as_slice()).is_ok_and(|info| {
+                info.domain == WORKER_ERROR_DOMAIN && info.reason == self.reason()
+            })
+    }
+}
 
 pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
     let code = match RpcCode::try_from(status.code) {
@@ -929,7 +982,14 @@ pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
     let digests = gang_reapi::extract_missing_blobs(&status);
     let failure = WorkerFailure {
         code: match code {
-            RpcCode::ResourceExhausted => WorkerFailureCode::ResourceExhausted,
+            RpcCode::ResourceExhausted
+                if status
+                    .details
+                    .iter()
+                    .any(|detail| CapacityFailure::DiskShortage.matches(detail)) =>
+            {
+                WorkerFailureCode::DiskShortage
+            }
             RpcCode::InvalidArgument
             | RpcCode::FailedPrecondition
             | RpcCode::DataLoss
@@ -1468,6 +1528,41 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn only_recognized_disk_error_info_triggers_disk_shortage() {
+        let disk = CapacityFailure::DiskShortage.status();
+        let mut malformed = disk.clone();
+        malformed.details[0].value = vec![0xff];
+        let mut foreign = disk.clone();
+        foreign.details[0].value = ErrorInfo {
+            domain: "other.worker".to_owned(),
+            reason: "DISK_SHORTAGE".to_owned(),
+            ..ErrorInfo::default()
+        }
+        .encode_to_vec();
+        let mut untyped = disk.clone();
+        untyped.details.clear();
+
+        for status in [
+            malformed,
+            foreign,
+            untyped,
+            CapacityFailure::VfsLeaseBudget.status(),
+        ] {
+            let CompletionStatus::Failed(failure) = decode_worker_status(status) else {
+                panic!("capacity failure must not succeed");
+            };
+            assert_eq!(
+                failure.code,
+                WorkerFailureCode::Retryable(RpcCode::ResourceExhausted as i32)
+            );
+        }
+        let CompletionStatus::Failed(failure) = decode_worker_status(disk) else {
+            panic!("local disk shortage must not succeed");
+        };
+        assert_eq!(failure.code, WorkerFailureCode::DiskShortage);
     }
 
     #[test]

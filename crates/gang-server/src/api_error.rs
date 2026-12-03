@@ -93,7 +93,10 @@ pub(crate) fn port_status(error: &PortError) -> Status {
         // credential is not mounted: either would be a bug of the server.
         PortError::NotFound(_)
         | PortError::Rejected {
-            reason: Rejection::ResourceExhausted | Rejection::AttemptScratchQuota { .. },
+            reason:
+                Rejection::ResourceExhausted
+                | Rejection::DiskShortage
+                | Rejection::AttemptScratchQuota { .. },
             ..
         }
         | PortError::Unsupported { .. }

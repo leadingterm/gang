@@ -100,6 +100,10 @@ pub(crate) fn parse(args: &[OsString]) -> std::result::Result<Parsed, clap::Erro
 /// exits with failure, except the local worker bootstrap, which writes a plain line instead.
 #[must_use]
 pub fn run(args: &[OsString]) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = crate::vfs_command::dispatch(args) {
+        return code;
+    }
     if let Some(call) = multicall(args) {
         let subject = call.subject();
         let result = match call {

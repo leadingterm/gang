@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gang_spi::{
     ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, NetworkAccess, PortError,
-    SandboxedAction,
+    SandboxedAction, Workspace,
 };
 use gang_types::ActionEnvironment;
 use parking_lot::Mutex;
@@ -124,7 +124,11 @@ impl ActionIsolationPort for ScriptedSandbox {
                 .chain(spec.command.args().iter().cloned())
                 .collect(),
             environment: spec.environment.to_vec(),
-            action_directory: spec.action_directory.to_path_buf(),
+            action_directory: match spec.workspace {
+                Workspace::Eager(attempt) => attempt.root,
+                Workspace::Mounted(work) => work.root,
+            }
+            .to_path_buf(),
             working_directory: spec.working_directory.to_path_buf(),
             read_only_trees: spec
                 .read_only_trees
@@ -168,7 +172,7 @@ mod tests {
 
     use gang_spi::{
         ActionCommand, ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort,
-        NetworkAccess, PortError, SandboxedAction,
+        EagerAttempt, MountedWork, NetworkAccess, PortError, SandboxedAction, Workspace,
     };
 
     use super::{ScriptedSandbox, StartedAction};
@@ -193,7 +197,9 @@ mod tests {
         Ok(ready(sandbox.start(&ActionExecutionSpec {
             command: ActionCommand::from_argv(&sample_argv()).ok_or("empty argv")?,
             environment: &sample_environment(),
-            action_directory: Path::new("/work"),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: Path::new("/work"),
+            }),
             working_directory: Path::new("/work"),
             read_only_trees: &[],
             ephemeral_dirs: &[],
@@ -269,7 +275,9 @@ mod tests {
         let action = ActionExecutionSpec {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             environment: &environment,
-            action_directory: Path::new("/work"),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: Path::new("/work"),
+            }),
             working_directory: Path::new("/work"),
             read_only_trees: &[],
             ephemeral_dirs: &[],
@@ -305,6 +313,30 @@ mod tests {
                 launcher: Vec::new(),
             }]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn records_mounted_workspace_root() -> TestResult {
+        let sandbox =
+            ScriptedSandbox::try_exiting(&CallLog::default(), ActionExecutionOutcome::Exited(0))?;
+        let argv = sample_argv();
+        let spec = ActionExecutionSpec {
+            command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
+            environment: &[],
+            workspace: Workspace::Mounted(MountedWork {
+                root: Path::new("/mounted"),
+                tmp: Path::new("/tmp/action"),
+            }),
+            working_directory: Path::new("/mounted"),
+            read_only_trees: &[],
+            ephemeral_dirs: &[],
+            network: NetworkAccess::Offline,
+            memory_cgroup: None,
+            launcher: &[],
+        };
+        let _action = ready(sandbox.start(&spec))?;
+        assert_eq!(sandbox.started()[0].action_directory, Path::new("/mounted"));
         Ok(())
     }
 }

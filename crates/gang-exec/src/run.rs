@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use gang_config::{PluginSet, SandboxFile};
 use gang_spi::{
-    ActionCommand, ActionExecutionSpec, ActionIsolationPort, ActionLimitsPort, NetworkAccess,
-    ReadOnlyTree, SIDE_CHANNEL_FILE_ENV,
+    ActionCommand, ActionExecutionSpec, ActionIsolationPort, ActionLimitsPort, EagerAttempt,
+    MountedWork, NetworkAccess, ReadOnlyTree, SIDE_CHANNEL_FILE_ENV, Workspace,
 };
 use gang_spi::{PluginContext, PortError};
 use gang_types::{Capability, NetworkRequest};
@@ -56,6 +56,46 @@ where
     S: ActionIsolationPort,
     L: ActionLimitsPort,
 {
+    run_process::<P, S, L>(entrypoint, argv, build_sandbox, build_limits, Mode::Eager)
+}
+
+/// Runs an action after its VFS mounts have been entered.
+///
+/// # Errors
+///
+/// Returns [`ExecError`] if preparing or running the action fails.
+pub fn run_in_mounted_work<P, S, L>(
+    entrypoint: &Path,
+    argv: &[OsString],
+    build_sandbox: impl FnOnce(P::SandboxKey, P::Sandbox, &PluginContext<'_>) -> Result<S, PortError>,
+    build_limits: impl FnOnce(P::Limits, &PluginContext<'_>) -> Result<L, PortError>,
+) -> Result<ExitCode, ExecError>
+where
+    P: PluginSet,
+    S: ActionIsolationPort,
+    L: ActionLimitsPort,
+{
+    run_process::<P, S, L>(entrypoint, argv, build_sandbox, build_limits, Mode::Mounted)
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Eager,
+    Mounted,
+}
+
+fn run_process<P, S, L>(
+    entrypoint: &Path,
+    argv: &[OsString],
+    build_sandbox: impl FnOnce(P::SandboxKey, P::Sandbox, &PluginContext<'_>) -> Result<S, PortError>,
+    build_limits: impl FnOnce(P::Limits, &PluginContext<'_>) -> Result<L, PortError>,
+    mode: Mode,
+) -> Result<ExitCode, ExecError>
+where
+    P: PluginSet,
+    S: ActionIsolationPort,
+    L: ActionLimitsPort,
+{
     let environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let working_directory = std::env::current_dir().map_err(ExecError::WorkingDirectory)?;
     run_inner::<P, S, L>(
@@ -67,6 +107,7 @@ where
         },
         build_sandbox,
         build_limits,
+        mode,
         gang_os::join_parent_group,
         |action_dir| gang_os::DescendantTracker::start(action_dir, None).map(Some),
     )
@@ -111,6 +152,7 @@ where
         invocation,
         build_sandbox,
         build_limits,
+        Mode::Eager,
         leave_action_group,
         |_| Ok(None),
     )
@@ -145,6 +187,7 @@ fn run_inner<P, S, L>(
     invocation: &Invocation<'_>,
     build_sandbox: impl FnOnce(P::SandboxKey, P::Sandbox, &PluginContext<'_>) -> Result<S, PortError>,
     build_limits: impl FnOnce(P::Limits, &PluginContext<'_>) -> Result<L, PortError>,
+    mode: Mode,
     leave_action_group: impl FnOnce() -> io::Result<()>,
     start_tracker: impl FnOnce(&Path) -> io::Result<Option<gang_os::DescendantTracker>>,
 ) -> Result<ExitCode, ExecError>
@@ -204,16 +247,32 @@ where
         .iter()
         .map(PathBuf::as_path)
         .collect();
+    let work = directory.path.join("work");
+    let tmp = directory.path.join("tmp");
+    let workspace = match mode {
+        Mode::Eager => Workspace::Eager(EagerAttempt {
+            root: &directory.path,
+        }),
+        Mode::Mounted => Workspace::Mounted(MountedWork {
+            root: &work,
+            tmp: &tmp,
+        }),
+    };
+    // Mounted work supplies its own inputs and scratch; eager-only mounts must not be applied.
+    let (read_only_trees, ephemeral_dirs) = match mode {
+        Mode::Eager => (read_only_trees.as_slice(), ephemeral_dirs.as_slice()),
+        Mode::Mounted => (&[][..], &[][..]),
+    };
     let mut action_limits = properties.limits;
     action_limits.cpu_weight = side_channel_inputs.cpu_weight;
 
     let action = Action {
         spec: ActionExecutionSpec {
             command,
-            read_only_trees: &read_only_trees,
-            ephemeral_dirs: &ephemeral_dirs,
+            read_only_trees,
+            ephemeral_dirs,
             environment: &environment,
-            action_directory: &directory.path,
+            workspace,
             working_directory: &directory.working_directory,
             network,
             memory_cgroup: None,
@@ -227,10 +286,19 @@ where
         limits.as_ref(),
         file.execution.input_links,
         &action,
-        invocation.environment,
+        Accounting {
+            action_dir: &directory.path,
+            environment: invocation.environment,
+        },
         leave_action_group,
         tracker.as_mut(),
     )
+}
+
+#[derive(Clone, Copy)]
+struct Accounting<'a> {
+    action_dir: &'a Path,
+    environment: &'a [(OsString, OsString)],
 }
 
 fn run_action<S: ActionIsolationPort, L: ActionLimitsPort>(
@@ -238,11 +306,14 @@ fn run_action<S: ActionIsolationPort, L: ActionLimitsPort>(
     limits: Option<&L>,
     input_links: gang_config::InputLinks,
     action: &Action<'_>,
-    environment: &[(OsString, OsString)],
+    accounting: Accounting<'_>,
     leave_action_group: impl FnOnce() -> io::Result<()>,
     tracker: Option<&mut gang_os::DescendantTracker>,
 ) -> Result<ExitCode, ExecError> {
-    let action_dir = action.spec.action_directory;
+    let Accounting {
+        action_dir,
+        environment,
+    } = accounting;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

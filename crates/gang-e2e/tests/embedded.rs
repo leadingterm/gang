@@ -135,7 +135,62 @@ const LARGE_MEMORY: u64 = 16 * GIB;
 
 /// In-memory [`ContentStore`] reporting live byte usage against [`FAST_CAS_BUDGET`].
 #[derive(Debug, Clone, Default)]
-struct TrackedContentStore(MemoryContentStore);
+struct TrackedContentStore {
+    inner: MemoryContentStore,
+    #[cfg(target_os = "linux")]
+    fault: Option<Arc<VfsFault>>,
+    #[cfg(target_os = "linux")]
+    concurrent_reads: Option<Arc<VfsOverlap>>,
+    #[cfg(target_os = "linux")]
+    pressure: Option<Arc<VfsPressure>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct VfsOverlap {
+    markers: [gang_types::Digest; 2],
+    both_reading: tokio::sync::Barrier,
+    inherited: [gang_types::Digest; 3],
+    inherited_reads: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct VfsFault {
+    digest: gang_types::Digest,
+    requested: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    cancelled: tokio::sync::Notify,
+}
+
+#[cfg(target_os = "linux")]
+struct BlockedRead<'a>(Option<&'a tokio::sync::Notify>);
+
+#[cfg(target_os = "linux")]
+impl Drop for BlockedRead<'_> {
+    fn drop(&mut self) {
+        if let Some(cancelled) = self.0 {
+            cancelled.notify_one();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const PRESSURE_FILES: u16 = 2048;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct VfsPressure {
+    digests: std::collections::HashSet<gang_types::Digest>,
+    reads: std::sync::atomic::AtomicUsize,
+    requested: tokio::sync::Notify,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(target_os = "linux")]
+mod vfs;
+#[cfg(target_os = "linux")]
+use vfs::{lifecycle as vfs_lifecycle, resources as vfs_resources, status as vfs_status};
 
 impl ContentStore for TrackedContentStore {
     async fn find_missing(
@@ -143,7 +198,7 @@ impl ContentStore for TrackedContentStore {
         digests: &[gang_types::Digest],
         missing: &mut Vec<gang_types::Digest>,
     ) -> Result<(), PortError> {
-        self.0.find_missing(digests, missing).await
+        self.inner.find_missing(digests, missing).await
     }
 
     async fn read(
@@ -151,15 +206,55 @@ impl ContentStore for TrackedContentStore {
         digest: gang_types::Digest,
         range: ByteRange,
     ) -> Result<Option<BlobStream>, PortError> {
-        self.0.read(digest, range).await
+        #[cfg(target_os = "linux")]
+        if let Some(overlap) = &self.concurrent_reads {
+            if overlap.inherited.contains(&digest) {
+                overlap
+                    .inherited_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if overlap.markers.contains(&digest) {
+                overlap.both_reading.wait().await;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(fault) = &self.fault
+            && fault.digest == digest
+        {
+            let mut blocked = BlockedRead(Some(&fault.cancelled));
+            fault.requested.notify_one();
+            fault.release.notified().await;
+            blocked.0 = None;
+            let corrupt = bytes::Bytes::from(vec![
+                0;
+                usize::try_from(digest.size())
+                    .map_err(PortError::backend)?
+            ]);
+            return Ok(Some(BlobStream::from_bytes(corrupt)));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pressure) = &self.pressure
+            && pressure.digests.contains(&digest)
+        {
+            pressure
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            pressure.requested.notify_one();
+            let _ = pressure
+                .release
+                .subscribe()
+                .wait_for(|released| *released)
+                .await;
+        }
+        self.inner.read(digest, range).await
     }
 
     async fn write(&self, digest: gang_types::Digest, body: BlobStream) -> Result<(), PortError> {
-        self.0.write(digest, body).await
+        self.inner.write(digest, body).await
     }
 
     fn usage(&self) -> Option<EngineStore> {
-        Some(self.0.engine_store(FAST_CAS_BUDGET, 0))
+        Some(self.inner.engine_store(FAST_CAS_BUDGET, 0))
     }
 }
 
@@ -410,6 +505,7 @@ fn spawn_controller(
     public_gate: TestGate,
     public_peers: Vec<Peer>,
     observations: ObservationSink,
+    content: Arc<TrackedContentStore>,
 ) -> (
     JoinHandle<Result<(), PortError>>,
     oneshot::Receiver<()>,
@@ -446,8 +542,9 @@ fn spawn_controller(
             },
             api: TestApi,
         };
-        SchedulerPort::run_controller(plugin.as_ref(), &spec, connections, memory_stores(), ready)
-            .await
+        let mut stores = memory_stores();
+        stores.content = content;
+        SchedulerPort::run_controller(plugin.as_ref(), &spec, connections, stores, ready).await
     });
     (controller, serving_rx, readiness)
 }
@@ -499,6 +596,29 @@ fn spawn_worker(
     properties: FleetProperties,
     stop: oneshot::Receiver<()>,
 ) -> JoinHandle<Result<(), PortError>> {
+    spawn_worker_with_input(
+        plugin,
+        actions,
+        instance,
+        paths,
+        entrypoint,
+        properties,
+        stop,
+        gang_config::InputTrees::Bind,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_worker_with_input(
+    plugin: Arc<Engine>,
+    actions: Arc<gang_config::ActionsConfig>,
+    instance: InstanceId,
+    paths: WorkerPaths,
+    entrypoint: PathBuf,
+    properties: FleetProperties,
+    stop: oneshot::Receiver<()>,
+    input_trees: gang_config::InputTrees,
+) -> JoinHandle<Result<(), PortError>> {
     tokio::spawn(async move {
         let spec = WorkerSpec {
             actions,
@@ -509,6 +629,7 @@ fn spawn_worker(
             work_directory: paths.work,
             fast_cas_directory: paths.fast,
             fast_cas_budget: Bytes::new(FAST_CAS_BUDGET),
+            input_trees,
             trees_directory: None,
             entrypoint,
         };
@@ -577,6 +698,25 @@ impl Harness {
         actions: gang_config::ActionsConfig,
         worker_config: gang_config::WorkerConfig,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::start_with_content(
+            fleets,
+            public_gate,
+            public_peers,
+            actions,
+            worker_config,
+            Arc::new(TrackedContentStore::default()),
+        )
+        .await
+    }
+
+    async fn start_with_content(
+        fleets: Vec<FleetProperties>,
+        public_gate: TestGate,
+        public_peers: Vec<Peer>,
+        actions: gang_config::ActionsConfig,
+        worker_config: gang_config::WorkerConfig,
+        content: Arc<TrackedContentStore>,
+    ) -> Result<Self, Box<dyn Error>> {
         let public = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let worker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let public_port = public.local_addr()?.port();
@@ -600,6 +740,7 @@ impl Harness {
             public_gate,
             public_peers,
             observations.clone(),
+            content,
         );
         readiness
             .await
@@ -787,6 +928,7 @@ async fn a_worker_whose_certificate_is_revoked_ends_instead_of_reconnecting() ->
         work_directory: paths.work,
         fast_cas_directory: paths.fast,
         fast_cas_budget: Bytes::new(FAST_CAS_BUDGET),
+        input_trees: gang_config::InputTrees::Bind,
         trees_directory: None,
         entrypoint: std::env::current_exe()?,
     };
@@ -4156,4 +4298,548 @@ async fn bwrap_new_session_memory_is_enforced_via_report_pid_without_cgroups() -
         Ok::<(), Box<dyn Error>>(())
     })
     .await?
+}
+
+#[cfg(target_os = "linux")]
+struct VfsFixture {
+    scratch: tempfile::TempDir,
+    probe: Vec<u8>,
+    rootfs_id: String,
+    paths: WorkerPaths,
+    work: PathBuf,
+    fast: PathBuf,
+    entrypoint: PathBuf,
+    fleet: FleetProperties,
+}
+
+#[cfg(target_os = "linux")]
+fn vfs_fleet(rootfs_id: &str) -> Result<FleetProperties, Box<dyn Error>> {
+    Ok(FleetProperties::new(
+        &FleetName::try_new(DEFAULT_FLEET)?,
+        Isa::X86_64,
+        &SANDBOX,
+        &rootfs_id.parse()?,
+        Resources {
+            vcpus: WORKER_VCPUS,
+            memory: Bytes::new(WORKER_MEMORY),
+            disk: Bytes::new(FLEET_DISK),
+        },
+        &gang_types::FleetActionPolicy::default(),
+        [],
+    ))
+}
+
+#[cfg(target_os = "linux")]
+impl VfsFixture {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let env_path = |name: &str| -> Result<PathBuf, Box<dyn Error>> {
+            let path = std::env::var_os(name).ok_or_else(|| format!("missing {name}"))?;
+            Ok(std::fs::canonicalize(path)?)
+        };
+        let gang = env_path("VFS_GANG")?;
+        let probe = std::fs::read(env_path("VFS_PROBE")?)?;
+        let rootfs = env_path("VFS_ROOTFS")?;
+        let bwrap = env_path("VFS_BWRAP")?;
+        let rootfs_id = std::fs::read_to_string(rootfs.join("identity"))?
+            .trim()
+            .to_owned();
+        let scratch = tempfile::tempdir()?;
+        let paths = WorkerPaths::new(scratch.path(), "worker");
+        paths.prepare()?;
+        let work = std::fs::canonicalize(&paths.work)?;
+        let fast = std::fs::canonicalize(&paths.fast)?;
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        let entrypoint = bin.join("gang-exec");
+        std::os::unix::fs::symlink(gang, &entrypoint)?;
+        let mut bwrap_config = toml::Table::new();
+        bwrap_config.insert(
+            "root".into(),
+            toml::Value::String(rootfs.to_string_lossy().into_owned()),
+        );
+        bwrap_config.insert(
+            "program".into(),
+            toml::Value::String(bwrap.to_string_lossy().into_owned()),
+        );
+        let mut sandboxes = toml::Table::new();
+        sandboxes.insert("bwrap".into(), toml::Value::Table(bwrap_config));
+        let mut config = toml::Table::new();
+        config.insert(
+            "work_directory".into(),
+            toml::Value::String(work.to_string_lossy().into_owned()),
+        );
+        config.insert("selected".into(), toml::Value::String("bwrap".into()));
+        config.insert("sandbox".into(), toml::Value::Table(sandboxes));
+        let sandbox = toml::to_string(&config)?;
+        let _: gang_config::SandboxFile<gang_main::plugins::Plugins> = sandbox.parse()?;
+        std::fs::write(
+            gang_config::SandboxFile::<gang_main::plugins::Plugins>::beside(&entrypoint),
+            sandbox,
+        )?;
+        let fleet = vfs_fleet(&rootfs_id)?;
+        Ok(Self {
+            scratch,
+            probe,
+            rootfs_id,
+            paths,
+            work,
+            fast,
+            entrypoint,
+            fleet,
+        })
+    }
+}
+
+/// Exercises lazy input mounts through the real worker and sandbox in the privileged VM.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the VFS VM and VFS_GANG, VFS_PROBE, VFS_ROOTFS, VFS_BWRAP"]
+async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
+    tokio::time::timeout(Duration::from_mins(3), async {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vfs_resources::{Phase, ResourceProof, Resources};
+
+        let (mut receipts, mut resource_events) = vfs_status::subscribe()?;
+        let fixture = VfsFixture::new()?;
+        let VfsFixture { scratch: _scratch, probe, rootfs_id, paths, work, fast, entrypoint, fleet } = fixture;
+        let rootfs_id = rootfs_id.as_str();
+        let fault_bytes = b"vfs unique fault payload";
+        let fault = Arc::new(VfsFault {
+            digest: gang_types::Digest::from_bytes(fault_bytes),
+            requested: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(),
+            cancelled: tokio::sync::Notify::new(),
+        });
+        let inherited = [b"inherited:first-marker".as_slice(), b"inherited:second-marker".as_slice(), b"nonempty".as_slice()];
+        let overlap = Arc::new(VfsOverlap {
+            markers: [b"first-marker".as_slice(), b"second-marker".as_slice()].map(gang_types::Digest::from_bytes),
+            both_reading: tokio::sync::Barrier::new(2),
+            inherited: inherited.map(gang_types::Digest::from_bytes),
+            inherited_reads: AtomicUsize::new(0),
+        });
+        let pressure = Arc::new(VfsPressure {
+            digests: (0..PRESSURE_FILES)
+                .map(|index| gang_types::Digest::from_bytes(&index.to_le_bytes()))
+                .collect(),
+            reads: AtomicUsize::new(0),
+            requested: tokio::sync::Notify::new(),
+            release: tokio::sync::watch::Sender::new(false),
+        });
+        let store = Arc::new(TrackedContentStore {
+            inner: MemoryContentStore::default(),
+            fault: Some(Arc::clone(&fault)),
+            concurrent_reads: Some(Arc::clone(&overlap)),
+            pressure: Some(Arc::clone(&pressure)),
+        });
+        let mut harness = Harness::start_with_content(
+            vec![fleet.clone()], TestGate::allow(), Vec::new(),
+            gang_config::ActionsConfig::default(), gang_config::WorkerConfig::default(), store,
+        ).await?;
+        let (stop, receiver) = oneshot::channel();
+        let task = spawn_worker_with_input(
+            Arc::clone(&harness.plugin), Arc::clone(&harness.actions), InstanceId::try_new(WORKER_INSTANCE)?,
+            paths, entrypoint, fleet, receiver, gang_config::InputTrees::Lazy,
+        );
+        harness.workers.push(RunningWorker { stop, task });
+        let startup = vfs_resources::next(&mut resource_events, Phase::Start).await?;
+        assert_eq!(startup, Resources::default(), "fresh worker already owns resources");
+        let channel = public_channel(harness.public_port).await?;
+        let mountinfo = std::fs::read("/proc/self/mountinfo")?;
+        let first = build_vfs_vm_action(&probe, rootfs_id, "first-marker", &work, &fast, false)?;
+        let second = build_vfs_vm_action(&probe, rootfs_id, "second-marker", &work, &fast, false)?;
+        upload_blobs(&channel, first.blobs).await?;
+        upload_blobs(&channel, second.blobs).await?;
+        let (first_result, second_result) = tokio::join!(run_action(&channel, &first.digest), run_action(&channel, &second.digest));
+        assert_eq!(overlap.inherited_reads.load(Ordering::Relaxed), 0, "upload read unchanged input content");
+        let baseline = vfs_resources::after_overlap(&mut resource_events, startup).await?;
+        assert!(baseline.store_owned_bytes > 0, "warm cache did not retain resident content");
+        let mut resources = ResourceProof { events: &mut resource_events, baseline };
+        let worker_descriptors = vfs_resources::descriptor_count(std::process::id())?;
+        let warm = run_action(&channel, &first.digest).await?;
+        assert_eq!(warm.result.as_ref().map(|result| result.exit_code), Some(0), "warm execution: {warm:?}");
+        resources.settled().await?;
+        assert_eq!(vfs_resources::descriptor_count(std::process::id())?, worker_descriptors, "warm execution left worker descriptors open");
+        assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
+        assert_eq!(overlap.inherited_reads.load(Ordering::Relaxed), 0, "warm upload read unchanged input content");
+        for (digest, marker, response) in [(&first.digest, "first-marker", first_result?), (&second.digest, "second-marker", second_result?)] {
+            assert_vfs_outputs(&channel, digest, marker, response).await?;
+        }
+        let action = build_vfs_vm_action(&probe, rootfs_id, "fault", &work, &fast, true)?;
+        upload_blobs(&channel, action.blobs).await?;
+        let execution = run_action(&channel, &action.digest);
+        tokio::pin!(execution);
+        let attempt_count = harness.actions.max_job_retries.get() + 1;
+        tokio::select! {
+            () = fault.requested.notified() => {},
+            result = &mut execution => return Err(format!("fault read was not reached: {result:?}").into()),
+        }
+        assert_caught_eio(&work, &fault).await?;
+        resources.settled().await?;
+        let response = execution.await?;
+        assert!(response.result.is_none(), "fault published a result: {response:?}");
+        assert_eq!(response.status.as_ref().map(|s| s.code), Some(Code::DataLoss as i32), "{response:?}");
+        vfs_status::assert_codes(&mut receipts, Code::DataLoss, 1, Some(0))?;
+        assert!(matches!(cached_result(&channel, &action.digest).await, Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(|status| status.code() == Code::NotFound)));
+        assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
+        vfs_lifecycle::run(&channel, &work, &fault, &mut receipts, &mut resources, attempt_count, [
+            build_vfs_vm_action(&probe, rootfs_id, "supervisor-kill", &work, &fast, true)?,
+            build_vfs_vm_action(&probe, rootfs_id, "cancel-operation", &work, &fast, true)?,
+        ]).await?;
+        assert_vfs_pressure(&channel, &work, &pressure, &mut resources, build_vfs_pressure_action(&probe, rootfs_id)?).await?;
+        assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
+        Ok::<(), Box<dyn Error>>(())
+    }).await??;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_vfs_outputs(
+    channel: &Channel,
+    action: &Digest,
+    marker: &str,
+    response: ExecuteResponse,
+) -> TestResult {
+    assert_eq!(
+        response.status.as_ref().map_or(0, |status| status.code),
+        0,
+        "{response:?}"
+    );
+    let result = response.result.ok_or("missing action result")?;
+    assert_eq!(result.exit_code, 0, "{result:?}");
+    let inherited = format!("inherited:{marker}");
+    for (name, bytes) in [
+        ("renamed", b"lower!".as_slice()),
+        ("inherited", inherited.as_bytes()),
+        ("empty", b"".as_slice()),
+    ] {
+        let file = result
+            .output_files
+            .iter()
+            .find(|file| file.path == name)
+            .ok_or_else(|| format!("missing {name}"))?;
+        let digest = file.digest.clone().ok_or("missing digest")?;
+        assert_eq!(digest, digest_of(bytes)?);
+        assert_eq!(read_blob(channel, digest).await?, bytes);
+    }
+    assert!(
+        !result
+            .output_files
+            .iter()
+            .any(|file| file.path == "whiteout")
+    );
+    for (name, bytes) in [
+        ("directory", marker.as_bytes()),
+        ("input-dir", b"nonempty".as_slice()),
+    ] {
+        let output = result
+            .output_directories
+            .iter()
+            .find(|dir| dir.path == name)
+            .ok_or_else(|| format!("missing {name}"))?;
+        let tree = Tree::decode(
+            read_blob(
+                channel,
+                output.tree_digest.clone().ok_or("missing tree digest")?,
+            )
+            .await?
+            .as_slice(),
+        )?;
+        let root = tree.root.ok_or("missing tree root")?;
+        let [child] = root.files.as_slice() else {
+            return Err(format!("unexpected files in {name}: {:?}", root.files).into());
+        };
+        assert_eq!(child.name, "child");
+        assert_eq!(child.digest.as_ref(), Some(&digest_of(bytes)?));
+    }
+    assert_eq!(cached_result(channel, action).await?.exit_code, 0);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn active_attempt_tmp(work: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let attempts: Vec<_> = std::fs::read_dir(work)?
+        .map(|entry| entry.map(|entry| entry.path().join("tmp")))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect();
+    let [attempt] = attempts.as_slice() else {
+        return Err(format!("expected one active attempt: {attempts:?}").into());
+    };
+    Ok(attempt.clone())
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_caught_eio(work: &Path, fault: &VfsFault) -> TestResult {
+    use tokio::io::AsyncWriteExt as _;
+
+    let socket = active_attempt_tmp(work)?.join("vfs-proof.sock");
+    let listener = tokio::net::UnixListener::bind(&socket)?;
+    fault.release.notify_one();
+    let (mut stream, _) = listener.accept().await?;
+    let mut proof = [0_u8; 10];
+    stream.read_exact(&mut proof).await?;
+    assert_eq!(&proof, b"caught EIO");
+    stream.write_all(b"x").await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_vfs_pressure(
+    channel: &Channel,
+    work: &Path,
+    pressure: &VfsPressure,
+    resources: &mut vfs_resources::ResourceProof<'_>,
+    action: TestAction,
+) -> TestResult {
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt as _;
+    use vfs_resources::{Phase, Resources, descriptor_count};
+
+    upload_blobs(channel, action.blobs).await?;
+    let worker = std::process::id();
+    let worker_baseline = descriptor_count(worker)?;
+    let execution = run_action(channel, &action.digest);
+    tokio::pin!(execution);
+    tokio::select! {
+        () = pressure.requested.notified() => {},
+        result = &mut execution => return Err(format!("mmap pressure did not reach a cold read: {result:?}").into()),
+    }
+    let supervisor = vfs_lifecycle::supervisor(work)?
+        .as_raw_nonzero()
+        .get()
+        .cast_unsigned();
+    let listener =
+        tokio::net::UnixListener::bind(active_attempt_tmp(work)?.join("vfs-pressure.sock"))?;
+    pressure.release.send_replace(true);
+    let (mut stream, _) = tokio::select! {
+        result = listener.accept() => result?,
+        result = &mut execution => return Err(format!("mmap pressure ended before reporting success: {result:?}").into()),
+    };
+    let mut proof = [0_u8; 6];
+    stream.read_exact(&mut proof).await?;
+    assert_eq!(&proof, b"mapped");
+    assert_eq!(
+        pressure.reads.load(Ordering::Relaxed),
+        usize::from(PRESSURE_FILES),
+        "expected one cold fetch per mapped file"
+    );
+    let lease_descriptors = 2 * usize::from(PRESSURE_FILES);
+    let worker_peak = descriptor_count(worker)?
+        .checked_sub(worker_baseline)
+        .ok_or("worker descriptor count fell during mmap pressure")?;
+    let supervisor_peak = descriptor_count(supervisor)?;
+    assert!(
+        (lease_descriptors..=lease_descriptors + 64).contains(&worker_peak)
+            && (lease_descriptors..=lease_descriptors + 64).contains(&supervisor_peak),
+        "4096 live mappings should use about {lease_descriptors} lease descriptors per process; worker delta {worker_peak}, supervisor {supervisor_peak}"
+    );
+    drop(listener);
+    stream.write_all(b"x").await?;
+    drop(stream);
+    let response = execution.await?;
+    assert_eq!(
+        response.result.as_ref().map(|result| result.exit_code),
+        Some(0),
+        "mmap pressure: {response:?}"
+    );
+    let settled = vfs_resources::next(resources.events, Phase::Settled).await?;
+    settled.assert_released(Resources {
+        store_owned_bytes: resources.baseline.store_owned_bytes + u64::from(PRESSURE_FILES) * 2,
+        ..resources.baseline
+    });
+    assert_eq!(
+        descriptor_count(worker)?,
+        worker_baseline,
+        "mmap pressure leaked worker descriptors"
+    );
+    assert!(
+        !Path::new(&format!("/proc/{supervisor}/fd")).exists(),
+        "mmap pressure supervisor was not reaped"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn build_vfs_pressure_action(probe: &[u8], rootfs_id: &str) -> Result<TestAction, Box<dyn Error>> {
+    let mut blobs = Vec::new();
+    let mut files = Vec::new();
+    for index in 0..PRESSURE_FILES {
+        let body = index.to_le_bytes();
+        let digest = digest_of(&body)?;
+        blobs.push((digest.clone(), body.to_vec()));
+        files.push(FileNode {
+            name: format!("mmap-{index:04}"),
+            digest: Some(digest),
+            ..Default::default()
+        });
+    }
+    let probe_digest = digest_of(probe)?;
+    files.push(FileNode {
+        name: "probe".into(),
+        digest: Some(probe_digest.clone()),
+        is_executable: true,
+        ..Default::default()
+    });
+    blobs.push((probe_digest, probe.to_vec()));
+    let root = Directory {
+        files,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let root_digest = digest_of(&root)?;
+    blobs.push((root_digest.clone(), root));
+    finish_vfs_action(
+        blobs,
+        root_digest,
+        rootfs_id,
+        &Command {
+            arguments: vec!["./probe".into(), "pressure".into()],
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn build_vfs_vm_action(
+    probe: &[u8],
+    rootfs_id: &str,
+    marker: &str,
+    work: &Path,
+    fast: &Path,
+    fault: bool,
+) -> Result<TestAction, Box<dyn Error>> {
+    use gang_reapi::build::bazel::remote::execution::v2::DirectoryNode;
+    let mut blobs = Vec::new();
+    let mut files = Vec::new();
+    let inherited = format!("inherited:{marker}");
+    for (name, data, executable) in [
+        ("copyup", b"lower".as_slice(), false),
+        ("fault", b"vfs unique fault payload".as_slice(), false),
+        ("inherited", inherited.as_bytes(), false),
+        ("marker", marker.as_bytes(), false),
+        ("probe", probe, true),
+        ("whiteout", b"remove".as_slice(), false),
+    ] {
+        let digest = digest_of(data)?;
+        blobs.push((digest.clone(), data.to_vec()));
+        files.push(FileNode {
+            name: name.into(),
+            digest: Some(digest),
+            is_executable: executable,
+            ..Default::default()
+        });
+    }
+    let nested_data = b"nonempty";
+    let nested_digest = digest_of(nested_data)?;
+    blobs.push((nested_digest.clone(), nested_data.to_vec()));
+    let nested = Directory {
+        files: vec![FileNode {
+            name: "child".into(),
+            digest: Some(nested_digest),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let empty = Directory::default();
+    let mut directories = Vec::new();
+    for (name, directory) in [("directory", empty), ("input-dir", nested)] {
+        let data = directory.encode_to_vec();
+        let digest = digest_of(&data)?;
+        blobs.push((digest.clone(), data));
+        directories.push(DirectoryNode {
+            name: name.into(),
+            digest: Some(digest),
+        });
+    }
+    let root = Directory {
+        files,
+        directories,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let root_digest = digest_of(&root)?;
+    blobs.push((root_digest.clone(), root));
+    finish_vfs_vm_action(blobs, root_digest, rootfs_id, marker, work, fast, fault)
+}
+
+#[cfg(target_os = "linux")]
+fn finish_vfs_vm_action(
+    blobs: Vec<(Digest, Vec<u8>)>,
+    root_digest: Digest,
+    rootfs_id: &str,
+    marker: &str,
+    work: &Path,
+    fast: &Path,
+    fault: bool,
+) -> Result<TestAction, Box<dyn Error>> {
+    let arguments = if fault {
+        vec!["./probe".into(), "fault".into()]
+    } else {
+        vec![
+            "./probe".into(),
+            "normal".into(),
+            marker.into(),
+            work.to_string_lossy().into_owned(),
+            fast.to_string_lossy().into_owned(),
+        ]
+    };
+    finish_vfs_action(
+        blobs,
+        root_digest,
+        rootfs_id,
+        &Command {
+            arguments,
+            output_paths: vec![
+                "directory".into(),
+                "empty".into(),
+                "inherited".into(),
+                "input-dir".into(),
+                "renamed".into(),
+                "whiteout".into(),
+            ],
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn vfs_action_platform(rootfs_id: &str) -> Platform {
+    Platform {
+        properties: vec![
+            platform::Property {
+                name: "ISA".into(),
+                value: "x86-64".into(),
+            },
+            platform::Property {
+                name: "cpu_count".into(),
+                value: "1".into(),
+            },
+            platform::Property {
+                name: gang_types::property::ACTION_ENVIRONMENT.into(),
+                value: rootfs_id.into(),
+            },
+        ],
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finish_vfs_action(
+    mut blobs: Vec<(Digest, Vec<u8>)>,
+    root_digest: Digest,
+    rootfs_id: &str,
+    command: &Command,
+) -> Result<TestAction, Box<dyn Error>> {
+    let command_bytes = command.encode_to_vec();
+    let command_digest = digest_of(&command_bytes)?;
+    blobs.push((command_digest.clone(), command_bytes));
+    let action = Action {
+        command_digest: Some(command_digest),
+        input_root_digest: Some(root_digest),
+        platform: Some(vfs_action_platform(rootfs_id)),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let digest = digest_of(&action)?;
+    blobs.push((digest.clone(), action));
+    Ok(TestAction { digest, blobs })
 }

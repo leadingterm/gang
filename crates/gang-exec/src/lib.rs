@@ -39,4 +39,4 @@ pub use execute::{Action, ExecFailure, Execution, ExecutionHooks, execute, exit_
 pub use guard::guard;
 pub use input_links::break_hard_links;
 pub use properties::ActionProperties;
-pub use run::{Invocation, read_sandbox_file, run, run_with};
+pub use run::{Invocation, read_sandbox_file, run, run_in_mounted_work, run_with};

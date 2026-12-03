@@ -174,4 +174,6 @@ pub use server_config::{
     CacheAdmissionConfig, CacheAdmissionWait, DEFAULT_REQUEST_TIMEOUT, DEFAULT_WORKER_TIMEOUT,
     EndpointTrust, LeadershipConfig, ServerConfig, ServerRole, ServerTransport, Transport,
 };
-pub use worker_config::WorkerConfig;
+pub use worker_config::{
+    DescriptorsPerLease, DescriptorsPerLeaseError, WorkerConfig, WorkerVfsConfig,
+};

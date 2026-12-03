@@ -867,6 +867,8 @@ pub enum StoreAccess {
 pub struct WorkerSpec {
     /// Shared action scheduling and enforcement policy.
     pub actions: Arc<gang_config::ActionsConfig>,
+    /// How input trees are staged.
+    pub input_trees: gang_config::InputTrees,
     /// The worker's action cgroup pool, if supported.
     pub memory_pool: Option<ActionMemoryPool>,
     /// The instance the worker runs on; the plugin names the worker with

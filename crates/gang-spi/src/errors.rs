@@ -128,6 +128,9 @@ pub enum Rejection {
     /// The backend does not have sufficient storage capacity to admit the request.
     #[error("the backend storage capacity is exhausted")]
     ResourceExhausted,
+    /// The local worker cannot allocate space on its disk volume.
+    #[error("the local worker disk has insufficient space")]
+    DiskShortage,
     /// An attempt could not increase its own scratch reservation.
     #[error("the attempt needs {required_bytes} bytes of scratch")]
     AttemptScratchQuota {

@@ -11056,6 +11056,14 @@
             {
               "id": "tower 0.5.3",
               "target": "tower"
+            },
+            {
+              "id": "tracing 0.1.44",
+              "target": "tracing"
+            },
+            {
+              "id": "tracing-subscriber 0.3.23",
+              "target": "tracing_subscriber"
             }
           ],
           "selects": {}
@@ -24032,12 +24040,14 @@
             "default",
             "event",
             "fs",
+            "mount",
             "net",
             "process",
             "pty",
             "std",
             "stdio",
-            "termios"
+            "termios",
+            "thread"
           ],
           "selects": {}
         },

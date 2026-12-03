@@ -14,7 +14,8 @@ use gang_config::InputLinks;
 use gang_exec::{Action, ExecError, ExecFailure, ExecutionHooks, execute, exit_status};
 use gang_spi::{
     ActionCommand, ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, ActionLimits,
-    ActionLimitsPort, ActionScope, NetworkAccess, PortError, SandboxedAction, Termination,
+    ActionLimitsPort, ActionScope, EagerAttempt, MountedWork, NetworkAccess, PortError,
+    SandboxedAction, Termination, Workspace,
 };
 use gang_testkit::{CallLog, LimitsStep, RecordingLimits, ScriptedSandbox};
 use gang_types::{Bytes, NonZeroBytes};
@@ -86,7 +87,9 @@ fn action<'a>(
             ephemeral_dirs: &[],
             command: ActionCommand::from_argv(argv).ok_or("empty argv")?,
             environment: &[],
-            action_directory,
+            workspace: Workspace::Eager(EagerAttempt {
+                root: action_directory,
+            }),
             working_directory,
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -901,6 +904,44 @@ async fn break_leaves_one_link_per_file_before_the_sandbox_starts() -> Result<()
 
     assert_eq!(outcome.outcome, ActionExecutionOutcome::Exited(0));
     assert_eq!(*sandbox.counts.lock(), vec![1, 1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mounted_work_does_not_break_hard_links() -> Result<(), Box<dyn Error>> {
+    let log = CallLog::default();
+    let sandbox = LinkCounting::new(ScriptedSandbox::try_exiting(
+        &log,
+        ActionExecutionOutcome::Exited(0),
+    )?);
+    let argv = [OsString::from("cmd")];
+    let directory = tempfile::tempdir()?;
+    let first = directory.path().join("first");
+    std::fs::write(&first, b"shared")?;
+    std::fs::hard_link(&first, directory.path().join("second"))?;
+    let mut action = action(&argv, directory.path(), directory.path())?;
+    action.spec.workspace = Workspace::Mounted(MountedWork {
+        root: directory.path(),
+        tmp: directory.path(),
+    });
+
+    let outcome = execute::<LinkCounting, RecordingLimits, _, _, _, _>(
+        &sandbox,
+        None,
+        InputLinks::Break,
+        &action,
+        &mut no_terminations(),
+        ExecutionHooks {
+            publish_cgroup: |_| {},
+            publish_pid: |_| {},
+            leave_action_group: || Ok(()),
+            cleanup_action_group: || Ok(()),
+        },
+    )
+    .await?;
+
+    assert_eq!(outcome.outcome, ActionExecutionOutcome::Exited(0));
+    assert_eq!(*sandbox.counts.lock(), vec![2, 2]);
     Ok(())
 }
 

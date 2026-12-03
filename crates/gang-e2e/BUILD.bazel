@@ -2,6 +2,13 @@ load("//bazel/opentofu:defs.bzl", "upgrade_fixture")
 load("//bazel/rust:defs.bzl", "workspace_rust_binary", "workspace_rust_library")
 load(":bundle.bzl", "e2e_bundle")
 
+filegroup(
+    name = "vfs_vm_embedded_tests",
+    testonly = True,
+    srcs = [":gang_e2e_integration_tests_tests/embedded_test"],
+    visibility = ["//e2e:__pkg__"],
+)
+
 # The Bazel the harness drives: pinned in MODULE.bazel, one binary per host platform.
 alias(
     name = "bazel",
@@ -98,7 +105,7 @@ workspace_rust_library(
             "tests/fixtures/**",
         ],
         allow_empty = True,
-    ) + ["//:e2e/sample/BUILD.bazel"],
+    ) + ["//e2e:sample/BUILD.bazel"],
     test_env = {
         "FAKE_BWRAP": "$(rootpath //crates/gang-bwrap:fake_bwrap)",
         "GANG_E2E_GANG": "$(rootpath //crates/gang-main:gang)",

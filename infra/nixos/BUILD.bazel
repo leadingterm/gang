@@ -3,3 +3,15 @@ exports_files(
     ["rds-ca-bundle.pem"],
     visibility = ["//crates/gang-postgres:__pkg__"],
 )
+
+filegroup(
+    name = "vfs_vm_sources",
+    srcs = [
+        "action-rootfs/debs-aarch64.nix",
+        "action-rootfs/debs-x86_64.nix",
+        "action-rootfs/default.nix",
+        "vfs-linux-vm.nix",
+        "vfs-space.nix",
+    ],
+    visibility = ["//e2e:__pkg__"],
+)
