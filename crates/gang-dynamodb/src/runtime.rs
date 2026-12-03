@@ -54,13 +54,22 @@ async fn exercise(control: Handle, data: Handle) -> TestResult {
     let database = database(&fake, control, now)?;
     database.ensure_schema().await?;
     let public = public_listener(Arc::clone(&database), &data, now).await?;
-    // These real HTTP requests execute Host::observe's repository operation on the data runtime.
-    // They are the first calls on `database`, so they establish its shared SDK pooled socket.
+    // Hold public metadata's connection while renewal runs with the data runtime stalled.
     let (arrival, release) = fake.hold_next_request();
     let first = observe(public.address);
     let second = async {
-        arrival.await?;
-        observe(public.address).await?;
+        let public_peer = arrival.await?;
+        let peers_before_renewal = fake.connection_peers();
+        let before_renewal = fake.connections();
+        renew_while_stalled(&database, &data, &lease, now).await?;
+        let connections = fake.connections() - before_renewal;
+        assert!(
+            connections >= 1,
+            "expected renewal to open a connection while public traffic was pending, got {connections}"
+        );
+        let renewal_peer = fake.last_request_peer().ok_or("missing renewal peer")?;
+        assert_ne!(renewal_peer, public_peer);
+        assert!(!peers_before_renewal.contains(&renewal_peer));
         let _ = release.send(());
         Ok::<(), Box<dyn std::error::Error>>(())
     };
