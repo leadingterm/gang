@@ -757,7 +757,7 @@ mod tests {
         let result = run(
             parts,
             test_settings(dir.path()),
-            |_| Ok(RecordingLimits::new(&gang_testkit::CallLog::default())),
+            |_, _| Ok(RecordingLimits::new(&gang_testkit::CallLog::default())),
             |_, _| {
                 Ok(SandboxInfo {
                     environment: "host:test".parse().expect("env"),
