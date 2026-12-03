@@ -432,7 +432,7 @@ impl Worker {
             facts.elastic_millicores
         });
         let used = observed
-            .max(reserved.protected.saturating_add(elastic))
+            .max(self.guaranteed_cpu_millicores().saturating_add(elastic))
             .saturating_add(self.dispatched_since_load_cpu);
         let base_free = physical_free.min(physical.saturating_sub(used));
         let headroom = if used == 0 && observed < load.observed_cpu_millicores {

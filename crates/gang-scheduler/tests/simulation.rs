@@ -184,7 +184,6 @@ mod harness {
         fleet: usize,
         available: bool,
         free: ActionResources,
-        capacity: ActionResources,
         reserved_cpu: u64,
         capacity_cpu: u64,
         gate_running: u32,
@@ -339,7 +338,6 @@ mod harness {
                         fleet: worker.fleet,
                         available: worker.is_available_for_dispatch(),
                         free: worker.ledger.free(),
-                        capacity: worker.ledger.capacity(),
                         reserved_cpu: worker.ledger.reserved().cpu_millicores,
                         capacity_cpu: worker.ledger.capacity().cpu_millicores,
                         gate_running: worker.gate_running,
@@ -612,65 +610,28 @@ mod harness {
             };
             let assigned = self.effects.iter().find_map(|e| match e {
                 Effect::AssignWorker {
-                    worker,
-                    operation,
-                    reservation,
-                    ..
-                } if *operation == op_key => Some((*worker, *reservation)),
+                    worker, operation, ..
+                } if *operation == op_key => Some(*worker),
                 _ => None,
             });
 
-            let expected = expected_best_worker(&self.pre_workers, op.candidates, op.reservation);
-            match (assigned, expected) {
-                (Some((actual, _)), Some(exp)) => {
-                    assert!(
-                        actual == exp || self.may_be_held_for_headroom(exp, op_key),
-                        "seed={} step={}: distributed placement picked {actual:?}, expected {exp:?}",
-                        self.seed,
-                        self.step
-                    );
-                }
-                (Some((actual, _)), None) => {
-                    panic!(
-                        "seed={} step={}: assigned {actual:?} when no pre-step worker was eligible",
-                        self.seed, self.step
-                    );
-                }
-                (None, Some(exp)) => {
-                    assert!(
-                        self.may_be_held_for_headroom(exp, op_key),
-                        "seed={} step={}: op {op_key:?} remained queued despite eligible worker {exp:?}",
-                        self.seed,
-                        self.step
-                    );
-                }
-                (None, None) => {}
-            }
-        }
-
-        // An earlier action's hold persists until it dispatches or leaves the queue, even
-        // if another worker can now run it. The starvation scenario verifies the exact hold.
-        fn may_be_held_for_headroom(&self, worker: WorkerKey, operation: OperationKey) -> bool {
-            let op = self
-                .scheduler
-                .operations()
-                .get(operation)
-                .expect("operation");
-            let candidate = &self.pre_workers[&worker];
-            self.scheduler.queue().global_iter().any(|entry| {
-                if entry >= QueueKey::new(op.priority, op.seq, operation) {
-                    return false;
-                }
-                let head = self
-                    .scheduler
-                    .operations()
-                    .get(entry.key)
-                    .expect("queued head");
-                head.candidates.contains(candidate.fleet)
-                    && head.reservation.cpu_millicores <= candidate.capacity.cpu_millicores
-                    && head.reservation.memory <= candidate.capacity.memory
-                    && head.reservation.disk <= candidate.capacity.disk
-            })
+            let entry = QueueKey::new(op.priority, op.seq, op_key);
+            let expected = expected_best_worker(
+                &self.pre_workers,
+                op.candidates,
+                op.reservation,
+                |fleet, worker| {
+                    self.scheduler
+                        .queue()
+                        .headroom(fleet)
+                        .is_some_and(|(head, held)| head < entry && held == worker)
+                },
+            );
+            assert_eq!(
+                assigned, expected,
+                "seed={} step={}: distributed placement for {op_key:?}",
+                self.seed, self.step
+            );
         }
 
         fn step_random(&mut self) {
@@ -1708,11 +1669,12 @@ mod harness {
         pre: &HashMap<WorkerKey, WorkerPreState>,
         candidates: FleetSet,
         reservation: ActionResources,
+        held: impl Fn(usize, WorkerKey) -> bool,
     ) -> Option<WorkerKey> {
         for fleet in candidates {
             let mut best: Option<(WorkerKey, &WorkerPreState)> = None;
             for (&key, state) in pre {
-                if state.fleet != fleet || !state.available {
+                if state.fleet != fleet || !state.available || held(fleet, key) {
                     continue;
                 }
                 if reservation.cpu_millicores > state.free.cpu_millicores

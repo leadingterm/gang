@@ -167,11 +167,7 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
 
     let mut reencoded = Vec::new();
     median.snapshot(now, &mut reencoded);
-    assert_eq!(
-        reencoded.len(),
-        golden.len() + 2,
-        "restore adds two CPU rollups"
-    );
+    assert_eq!(reencoded.len(), golden.len());
     for expected in &golden {
         let actual = reencoded
             .iter()

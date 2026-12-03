@@ -49,8 +49,6 @@ pub fn resource_key(key: &SketchKey) -> RecordKey {
         } => history_id(1, &[target]),
         SketchKey::Mnemonic { mnemonic } => history_id(2, &[mnemonic]),
         SketchKey::Command { digest } => history_id(3, &[digest]),
-        SketchKey::Package { package, mnemonic } => history_id(4, &[package, mnemonic]),
-        SketchKey::MnemonicCpu { mnemonic } => history_id(5, &[mnemonic]),
     };
     RecordKey {
         kind: RecordKind::ResourceHistory,
@@ -187,8 +185,6 @@ impl Histories {
         }
         self.resource.clear();
         entries.sort_by_key(|(_, entry)| entry.last_seen_s);
-        self.resource
-            .restore_missing_cpu_fallbacks(&entries, now.as_unix_millis() / 1000);
         let snapshot = Snapshot {
             sampler_generation: SAMPLER_GENERATION,
             written_at_s: 0,
@@ -290,55 +286,42 @@ mod tests {
     }
 
     #[test]
-    fn restore_warms_cpu_siblings_without_recounting_persisted_aggregates() {
+    fn restoring_named_history_never_persists_derived_cpu_entries() {
         let mut source = histories(86_400, 8);
-        let target = SketchKey::for_attempt(Some("@repo//pkg:known"), Some("Tlc"), "");
-        let exact_mnemonic = SketchKey::for_attempt(None, Some("Tlc"), "");
-        source.resource_mut().observe(
-            target.clone(),
-            &Observation {
-                cpu_millicores: Some(3_000),
-                peak_memory_kb: 16_000,
-                now_s: 10,
-                ..Observation::default()
-            },
-        );
-        source.resource_mut().observe(
-            exact_mnemonic.clone(),
-            &Observation {
-                cpu_millicores: Some(1_000),
-                peak_memory_kb: 8_000,
-                now_s: 10,
-                ..Observation::default()
-            },
-        );
+        for index in 0..5 {
+            source.resource_mut().observe(
+                SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
+                &Observation {
+                    cpu_millicores: Some(8_000),
+                    now_s: 10,
+                    ..Observation::default()
+                },
+            );
+        }
         let mut records = Vec::new();
         source.snapshot(time(11), &mut records);
-        records.retain(|record| {
-            record.key == resource_key(&target) || record.key == resource_key(&exact_mnemonic)
-        });
+        assert_eq!(records.len(), 5);
         let mut restored = histories(86_400, 8);
         for now in [12, 13] {
             restored.restore(time(now), &records).expect("restore");
-            let exact = restored
-                .resource_mut()
-                .lookup(&exact_mnemonic, now)
-                .expect("exact mnemonic history");
-            assert_eq!(exact.max_cpu_millicores(), 1_000);
-            assert_eq!(exact.memory_samples(), 1);
-            for key in SketchKey::cpu_fallbacks("@repo//pkg:new", "Tlc")
-                .into_iter()
-                .flatten()
-            {
-                let entry = restored
-                    .resource_mut()
-                    .lookup(&key, now)
-                    .expect("sibling history");
-                assert_eq!(entry.current.cpu.total(), 1);
-                assert_eq!(entry.max_cpu_millicores(), 3_000);
-                assert_eq!(entry.memory_samples(), 0);
-            }
+            assert_eq!(
+                restored.resource().sibling_cpu("//other:new", "Tlc", now),
+                Some(8_000)
+            );
+            let targetless = crate::fitting::lookup_learned_or_cold_start(
+                restored.resource_mut(),
+                None,
+                Some("Tlc"),
+                "",
+                now,
+                &gang_config::ColdStartTuning::default(),
+                crate::fitting::ClientFloors::default(),
+            );
+            assert_eq!(targetless.cpu_millicores, 250);
+            assert_eq!(targetless.memory, gang_types::Bytes::gib(4));
+            assert_eq!(targetless.disk, gang_types::Bytes::gib(4));
             restored.snapshot(time(now), &mut records);
+            assert_eq!(records.len(), 5);
         }
     }
 

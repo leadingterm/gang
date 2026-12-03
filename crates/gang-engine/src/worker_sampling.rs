@@ -777,6 +777,7 @@ struct TrackedAttempt {
     last_reported_memory_bytes: u64,
     last_working_set_bytes: u64,
     cpu_previous: Option<(Tick, Duration)>,
+    cpu_interval: Option<(Tick, Tick, u64)>,
     cpu_first: Option<(Tick, Duration)>,
     sustained_cpu_millicores: u64,
     observed_cpu_millicores: u64,
@@ -796,6 +797,8 @@ struct TierUsage {
     guaranteed: u64,
     elastic: u64,
     psi: Option<u32>,
+    discountable: u64,
+    undiscounted_psi: Option<u32>,
 }
 
 impl TierUsage {
@@ -805,6 +808,8 @@ impl TierUsage {
             guaranteed: self.guaranteed.saturating_add(other.guaranteed),
             elastic: self.elastic.saturating_add(other.elastic),
             psi: self.psi.max(other.psi),
+            discountable: self.discountable.saturating_add(other.discountable),
+            undiscounted_psi: self.undiscounted_psi.max(other.undiscounted_psi),
         }
     }
 }
@@ -921,7 +926,7 @@ impl SamplingRegistry {
         updates
     }
 
-    fn cpu_totals(&self) -> [TierUsage; 3] {
+    fn cpu_totals(&self, interval: (Tick, Tick)) -> [TierUsage; 3] {
         let state = self.state.lock();
         let mut tiers = [TierUsage::default(); 3];
         for attempt in &state.attempts {
@@ -938,6 +943,16 @@ impl SamplingRegistry {
                 usage.elastic = usage
                     .elastic
                     .saturating_add(attempt.observed_cpu_millicores);
+            }
+            let discount = attempt
+                .cpu_interval
+                .filter(|(start, end, _)| !attempt.guaranteed && (*start, *end) == interval)
+                .map_or(0, |(_, _, instant)| {
+                    instant.min(attempt.observed_cpu_millicores)
+                });
+            usage.discountable = usage.discountable.saturating_add(discount);
+            if discount == 0 {
+                usage.undiscounted_psi = usage.undiscounted_psi.max(attempt.cpu_psi_percent);
             }
         }
         tiers
@@ -1010,6 +1025,7 @@ impl SamplingRegistry {
             last_reported_memory_bytes: registration.reserved_memory_bytes,
             last_working_set_bytes: 0,
             cpu_previous: None,
+            cpu_interval: None,
             cpu_first: None,
             sustained_cpu_millicores: 0,
             observed_cpu_millicores: 0,
@@ -1251,7 +1267,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
             .unwrap_or(0);
         let psi = cpu_psi_percent(psi_delta, elapsed);
         self.cpu_sample_seq = self.cpu_sample_seq.saturating_add(1);
-        let load = self.cpu_admission_load(observed, psi, observed_assign_seq);
+        let load = self.cpu_admission_load(observed, psi, observed_assign_seq, (previous_at, now));
         self.cpu_load = Some(load);
         let mut state = self.registry.state.lock();
         if state.session_generation == session_generation {
@@ -1264,12 +1280,13 @@ impl<P: SampleProbe> WorkerSampler<P> {
         observed: u64,
         psi: u32,
         observed_assign_seq: u64,
+        interval: (Tick, Tick),
     ) -> proto::WorkerLoad {
         let physical = self.config.physical_cpu_millicores;
         let cpu = &self.config.cpu;
         let headroom = u64::try_from(u128::from(physical) * u128::from(cpu.headroom_percent) / 100)
             .unwrap_or(u64::MAX);
-        let tiers = self.registry.cpu_totals();
+        let tiers = self.registry.cpu_totals(interval);
         let totals = tiers
             .into_iter()
             .fold(TierUsage::default(), TierUsage::merge);
@@ -1287,15 +1304,19 @@ impl<P: SampleProbe> WorkerSampler<P> {
                 .iter()
                 .copied()
                 .fold(TierUsage::default(), TierUsage::merge);
-            let reclaimed = lower
+            let lower = lower
                 .iter()
-                .map(|usage| usage.observed)
-                .fold(0_u64, u64::saturating_add);
-            let usage = observed.saturating_sub(reclaimed).max(retained.observed);
-            let tier_psi = match (reclaimed, retained.psi) {
+                .copied()
+                .fold(TierUsage::default(), TierUsage::merge);
+            let reclaimed = lower.discountable;
+            let retained_observed = retained
+                .observed
+                .saturating_add(lower.observed.saturating_sub(reclaimed));
+            let usage = observed.saturating_sub(reclaimed).max(retained_observed);
+            let tier_psi = match (reclaimed, retained.psi.max(lower.undiscounted_psi)) {
                 (0, _) => psi,
                 (_, Some(retained_psi)) => psi.min(retained_psi),
-                (_, None) if retained.observed == 0 => 0,
+                (_, None) if retained_observed == 0 => 0,
                 (_, None) => psi,
             };
             let saturated = cpu_saturated(
@@ -1401,6 +1422,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
             }
             let instant =
                 u64::try_from(delta.as_micros().saturating_mul(1000) / elapsed).unwrap_or(u64::MAX);
+            entry.cpu_interval = Some((previous_at, now, instant));
             let old = entry.observed_cpu_millicores;
             entry.observed_cpu_millicores = if instant >= old {
                 instant
@@ -2003,7 +2025,8 @@ mod tests {
     #[test]
     fn saturated_cpu_load_only_blocks_priorities_at_or_below_the_burn()
     -> Result<(), Box<dyn std::error::Error>> {
-        for running_priority in [10, 100, 200] {
+        for (running_priority, guaranteed) in [(10, false), (100, false), (100, true), (200, false)]
+        {
             let probe = FakeProbe::default();
             let mut config = base_config();
             config.physical_cpu_millicores = 16_000;
@@ -2015,7 +2038,7 @@ mod tests {
                 attempt_dir: PathBuf::from("/work/running"),
                 side_channel_dir: PathBuf::from("/side/running"),
                 reserved_cpu_millicores: 250,
-                guaranteed: false,
+                guaranteed,
                 priority: Some(running_priority),
                 reserved_memory_bytes: 0,
                 reserved_disk_bytes: 0,
@@ -2046,11 +2069,24 @@ mod tests {
             );
             for (incoming, budget) in [(200, load.gate_cpu), (100, load.interactive_cpu)] {
                 let budget = budget.expect("tier budget");
-                let blocked = incoming <= running_priority;
+                let blocked = guaranteed || incoming <= running_priority;
                 assert_eq!(budget.saturated, blocked);
                 assert_eq!(registry.cpu_is_saturated(Some(incoming)), blocked);
                 assert_eq!(budget.observed_millicores, if blocked { 15_000 } else { 0 });
             }
+            probe.set_attempt_cgroup(cgroup, AttemptCgroupSample::default());
+            probe.set_cpu_pool(CpuPoolSample {
+                usage_usec: Some(30_000_000),
+                psi_total_usec: Some(400_000),
+            });
+            sampler.sample_cpu(t(2_000));
+            let gate = registry
+                .cpu_load()
+                .expect("load")
+                .gate_cpu
+                .expect("gate load");
+            assert_eq!(gate.observed_millicores, 15_000, "missing attempt sample");
+            assert!(gate.saturated, "stale use must not discount pool pressure");
         }
         Ok(())
     }
