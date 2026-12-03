@@ -182,7 +182,7 @@ pub struct SessionOutbound {
 }
 
 impl SessionOutbound {
-    const fn new(sender: mpsc::Sender<proto::WorkerMessage>) -> Self {
+    pub(crate) const fn new(sender: mpsc::Sender<proto::WorkerMessage>) -> Self {
         Self { sender }
     }
 

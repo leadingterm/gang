@@ -114,6 +114,10 @@ pub enum WorkerError {
     #[error(transparent)]
     #[failure(backend)]
     Graveyard(#[from] GraveyardError),
+    /// Too many unreclaimed action cgroups; the worker drained its accepted work and stopped.
+    #[error("worker drained after action cgroup reclamation exhausted its retry budget")]
+    #[failure(backend)]
+    CgroupCleanupExhausted,
     /// Opening or operating [`DiskCas`] or [`TreeCache`] failed.
     #[error("local cache failure: {0}")]
     #[failure(transparent)]
@@ -615,8 +619,14 @@ where
                 let _ = outbound.going_away().await;
             }
         }
-        if (cleanup_draining || (single_use && single_use_claimed)) && attempt_tasks.is_empty() {
-            break;
+        if attempt_tasks.is_empty() {
+            if cleanup_draining {
+                fatal_error = Some(WorkerError::CgroupCleanupExhausted);
+                break;
+            }
+            if single_use && single_use_claimed {
+                break;
+            }
         }
 
         tokio::select! {
@@ -709,10 +719,7 @@ where
                             || runtime.graveyard.cgroup_cordon_required()
                             || (single_use && single_use_claimed);
                         if draining {
-                            let free = free_work_bytes(&runtime.spec.work_directory);
-                            let _ = outbound
-                                .decline(&assign.attempt, proto::DeclineReason::Draining, free)
-                                .await;
+                            decline_draining(&outbound, &assign.attempt, &runtime.spec.work_directory).await;
                             continue;
                         }
                         let saturated = runtime.sampling.cpu_is_saturated(assign.priority);
@@ -746,6 +753,11 @@ where
                                 continue;
                             }
                         };
+                        if runtime.graveyard.cgroup_cordon_required() {
+                            drop(reservation);
+                            decline_draining(&outbound, &assign.attempt, &runtime.spec.work_directory).await;
+                            continue;
+                        }
                         if outbound.accept(&assign.attempt).await.is_err() {
                             drop(reservation);
                             continue;
@@ -802,6 +814,16 @@ where
         return Err(err);
     }
     Ok(())
+}
+
+async fn decline_draining(outbound: &SessionOutbound, attempt: &str, work_directory: &Path) {
+    let _ = outbound
+        .decline(
+            attempt,
+            proto::DeclineReason::Draining,
+            free_work_bytes(work_directory),
+        )
+        .await;
 }
 
 async fn drain_attempts(tasks: &mut JoinSet<()>) {
@@ -1872,10 +1894,10 @@ pub(crate) mod tests {
         Ok((session, reg))
     }
 
-    async fn expect_accept_executed_completed(
+    async fn expect_accept_and_executed(
         rx: &mut mpsc::Receiver<proto::WorkerMessage>,
         attempt_id: &str,
-    ) -> TestResult<reapi::ActionResult> {
+    ) -> TestResult {
         let WorkerKind::Accept(accept) = next_non_keepalive(rx).await? else {
             return Err("expected Accept".into());
         };
@@ -1887,7 +1909,14 @@ pub(crate) mod tests {
         assert_eq!(executed.attempt, attempt_id);
         assert_eq!(executed.exit_code, 0);
         assert!(executed.kill.is_none());
+        Ok(())
+    }
 
+    async fn expect_accept_executed_completed(
+        rx: &mut mpsc::Receiver<proto::WorkerMessage>,
+        attempt_id: &str,
+    ) -> TestResult<reapi::ActionResult> {
+        expect_accept_and_executed(rx, attempt_id).await?;
         let WorkerKind::Completed(completed) = next_non_keepalive(rx).await? else {
             return Err("expected Completed".into());
         };
@@ -1927,6 +1956,7 @@ pub(crate) mod tests {
         inner: MemoryContentStore,
         entered: Notify,
         cancelled: Notify,
+        release: Notify,
     }
 
     struct UploadCancellation<'a>(&'a Notify);
@@ -1960,9 +1990,8 @@ pub(crate) mod tests {
             }
             let _cancel = UploadCancellation(&self.cancelled);
             self.entered.notify_one();
-            std::future::pending::<()>().await;
-            drop(body);
-            Ok(())
+            self.release.notified().await;
+            self.inner.write(digest, body).await
         }
 
         fn usage(&self) -> Option<EngineStore> {
@@ -2064,6 +2093,150 @@ pub(crate) mod tests {
             executing_attempts,
             active_kills,
         })
+    }
+
+    #[test]
+    fn cleanup_cordon_declines_new_work_and_exits_after_active_attempt() -> TestResult {
+        run_gated(async {
+            let tmp = TempDir::new()?;
+            let root = tmp.path().canonicalize()?;
+            let pool = root.join("actions");
+            fs::create_dir(&pool)?;
+            let mut spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
+            spec.memory_pool = Some(ActionMemoryPool {
+                cgroup: pool.clone(),
+                capacity: NonZeroBytes::gib(1),
+                cleanup: gang_spi::CgroupCleanup {
+                    max_retries: 0,
+                    cordon_limit: std::num::NonZeroU16::MIN,
+                    ..gang_spi::CgroupCleanup::default()
+                },
+            });
+            let content = Arc::new(BlockedOutputStore::default());
+            let (digest, action, command) = seed_action_in_store(
+                &content.inner,
+                WRITE_OUTPUT_CHILD,
+                Vec::new(),
+                vec!["result.txt".to_owned()],
+                Vec::new(),
+            )
+            .await?;
+            let prepared = prepare_worker_runtime(
+                &spec,
+                WorkerStores::Direct {
+                    content: Arc::clone(&content),
+                    actions: Arc::new(MemoryActionStore::new()),
+                },
+                &SystemClock::new(),
+            )
+            .await?;
+            let graveyard = prepared.runtime.graveyard.clone();
+            let (events, events_rx) = mpsc::channel(8);
+            let worker = tokio::spawn(drive_with_test_sessions(prepared, events_rx));
+            let mut old_rx =
+                register_test_session(&events, "inst-e5-00000000-0000-4000-8000-000000000024")
+                    .await?;
+            let attempt = "00000000-0000-4000-8000-000000000890";
+            let assign = |attempt| -> TestResult<SessionEvent> {
+                let frame = assign_frame(
+                    attempt,
+                    digest,
+                    Some(action.clone()),
+                    Some(command.clone()),
+                    128,
+                )?;
+                let Some(ControllerKind::Assign(assign)) = frame.kind else {
+                    return Err("expected assignment".into());
+                };
+                Ok(SessionEvent::Assign(Box::new(assign)))
+            };
+            events.send(assign(attempt)?).await?;
+            expect_accept_and_executed(&mut old_rx, attempt).await?;
+            tokio::time::timeout(Duration::from_secs(5), content.entered.notified()).await?;
+
+            let scope = pool.join("123-456-0");
+            fs::create_dir(&scope)?;
+            fs::write(scope.join("still-busy"), b"unreclaimable")?;
+            graveyard.retire_cgroup(&pool, scope);
+            assert!(matches!(
+                next_non_keepalive(&mut old_rx).await?,
+                WorkerKind::GoingAway(_)
+            ));
+
+            let mut new_rx =
+                register_test_session(&events, "inst-e5-00000000-0000-4000-8000-000000000025")
+                    .await?;
+            assert!(matches!(
+                next_non_keepalive(&mut new_rx).await?,
+                WorkerKind::GoingAway(_)
+            ));
+            let rejected = "00000000-0000-4000-8000-000000000891";
+            events.send(assign(rejected)?).await?;
+            let WorkerKind::Decline(decline) = next_non_keepalive(&mut new_rx).await? else {
+                return Err("expected decline while cordoned".into());
+            };
+            assert_eq!(decline.attempt, rejected);
+            assert_eq!(decline.reason, i32::from(proto::DeclineReason::Draining));
+            assert!(!worker.is_finished());
+
+            content.release.notify_one();
+            let WorkerKind::Completed(completed) = next_non_keepalive(&mut old_rx).await? else {
+                return Err("the original attempt did not finish".into());
+            };
+            assert_eq!(completed.attempt, attempt);
+            assert!(matches!(
+                completed.outcome,
+                Some(proto::completed::Outcome::Result(_))
+            ));
+            let result = tokio::time::timeout(Duration::from_secs(5), worker).await??;
+            assert!(
+                matches!(result, Err(WorkerError::CgroupCleanupExhausted)),
+                "{result:?}"
+            );
+            Ok(())
+        })
+    }
+
+    async fn drive_with_test_sessions(
+        prepared: PreparedWorker<BlockedOutputStore, MemoryActionStore, SystemClock>,
+        events_rx: mpsc::Receiver<SessionEvent>,
+    ) -> Result<(), WorkerError> {
+        let session_stop = Arc::new(Notify::new());
+        let sampler_stop = Arc::new(Notify::new());
+        let session_wait = Arc::clone(&session_stop);
+        let sampler_wait = Arc::clone(&sampler_stop);
+        let session = AbortOnDrop(tokio::spawn(async move {
+            session_wait.notified().await;
+            Ok(())
+        }));
+        let sampler = AbortOnDrop(tokio::spawn(async move { sampler_wait.notified().await }));
+        drive_worker_loop(
+            &prepared.runtime,
+            events_rx,
+            &session_stop,
+            session,
+            &sampler_stop,
+            sampler,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    async fn register_test_session(
+        events: &mpsc::Sender<SessionEvent>,
+        worker_id: &str,
+    ) -> TestResult<mpsc::Receiver<proto::WorkerMessage>> {
+        let (outbound, inbound) = mpsc::channel(8);
+        let worker_id = WorkerId::try_new(worker_id)?;
+        events
+            .send(SessionEvent::Registered {
+                generation_id: worker_id.clone(),
+                worker_id,
+                outbound: SessionOutbound::new(outbound),
+                keepalive_interval: Duration::from_secs(1),
+            })
+            .await?;
+        Ok(inbound)
     }
 
     #[test]
