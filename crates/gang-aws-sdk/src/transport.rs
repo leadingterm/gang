@@ -214,16 +214,14 @@ mod tests {
         let control_id = control.handle().id();
         let data_id = data.handle().id();
         let (events, recorded) = mpsc::channel();
-        let sdk = SharedHttpConnector::new(
-            aws_smithy_http_client::Connector::builder()
-                .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
-                    aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
-                ))
-                .build(),
-        );
-        let inner = http_client_fn(move |_, _| {
+        let sdk = aws_smithy_http_client::Builder::new()
+            .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
+                aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
+            ))
+            .build_https();
+        let inner = http_client_fn(move |settings, components| {
             SharedHttpConnector::new(RecordingConnector {
-                inner: sdk.clone(),
+                inner: sdk.http_connector(settings, components),
                 events: events.clone(),
             })
         });
@@ -231,7 +229,10 @@ mod tests {
             inner,
             owner: data.handle().clone(),
         };
-        let components = RuntimeComponentsBuilder::for_tests().build()?;
+        let mut components = RuntimeComponentsBuilder::for_tests();
+        components.set_time_source(None);
+        components.set_sleep_impl(None);
+        let components = components.build()?;
         let connector =
             client.http_connector(&HttpConnectorSettings::builder().build(), &components);
         control.block_on(async {
