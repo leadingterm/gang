@@ -65,6 +65,7 @@ pub(crate) fn listen() -> io::Result<impl Stream<Item = io::Result<Termination>>
 mod tests {
     use std::error::Error;
     use std::ffi::OsString;
+    use std::path::Path;
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -135,6 +136,7 @@ mod tests {
                             cpu_count: None,
                             memory: None,
                         },
+                        cgroup_pool: None,
                     };
                     let mut terminations = listen()?;
                     signal_hook::low_level::raise(signal)?;
@@ -145,7 +147,7 @@ mod tests {
                         &action,
                         &mut terminations,
                         execute::ExecutionHooks {
-                            publish_cgroup: |_| {},
+                            publish_cgroup: |_: &Path| Ok(()),
                             publish_pid: |_| {},
                             leave_action_group: || Ok(()),
                             cleanup_action_group: || Ok(()),

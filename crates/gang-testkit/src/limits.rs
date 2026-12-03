@@ -1,7 +1,8 @@
 //! A recording action-limits double: it logs every call, fails one chosen step, and reports what it was asked.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ pub enum LimitsStep {
     Enter,
     /// [`ActionLimitsPort::leave`].
     Leave,
-    /// [`ActionLimitsPort::reap_abandoned`].
+    /// [`ActionLimitsPort::reap_worker`].
     Reap,
 }
 
@@ -141,7 +142,7 @@ impl RecordingLimits {
         self.record.lock().observed.clone()
     }
 
-    /// The creator pid of each `reap_abandoned` call, including failed calls.
+    /// The creator pid of each `reap_worker` call, including failed calls.
     #[must_use]
     pub fn reaped(&self) -> Vec<u32> {
         self.record.lock().reaped.clone()
@@ -170,10 +171,18 @@ impl ActionLimitsPort for RecordingLimits {
         Ok(self.memory_pool.clone())
     }
 
-    async fn enter(&self, limits: &ActionLimits) -> Result<RecordedScope, PortError> {
+    async fn enter(
+        &self,
+        limits: &ActionLimits,
+        pool: Option<&Path>,
+        publish: impl FnOnce(&Path) -> io::Result<()> + Send,
+    ) -> Result<RecordedScope, PortError> {
         self.log.record("limits.enter");
         self.record.lock().entered.push(*limits);
         self.outcome(LimitsStep::Enter)?;
+        if pool.is_some() {
+            publish(Path::new(DEFAULT_SCOPE_DIR)).map_err(PortError::backend)?;
+        }
         Ok(RecordedScope {
             launcher: self.launcher.clone(),
         })
@@ -189,8 +198,8 @@ impl ActionLimitsPort for RecordingLimits {
         })
     }
 
-    async fn reap_abandoned(&self, creator: u32) -> Result<(), PortError> {
-        self.log.record("limits.reap_abandoned");
+    async fn reap_worker(&self, creator: u32, _pool: &Path) -> Result<(), PortError> {
+        self.log.record("limits.reap_worker");
         self.record.lock().reaped.push(creator);
         self.outcome(LimitsStep::Reap)
     }
@@ -200,6 +209,7 @@ impl ActionLimitsPort for RecordingLimits {
 mod tests {
     use std::ffi::OsString;
     use std::num::NonZeroU32;
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -223,7 +233,12 @@ mod tests {
     /// Runs the three steps in lifecycle order and reports which of them succeeded.
     async fn run_lifecycle(limits: &RecordingLimits) -> Vec<bool> {
         let mut outcomes = vec![limits.prepare(Bytes::new(12345)).await.is_ok()];
-        outcomes.push(limits.enter(&sample_limits(2, 1024)).await.is_ok());
+        outcomes.push(
+            limits
+                .enter(&sample_limits(2, 1024), None, |_| Ok(()))
+                .await
+                .is_ok(),
+        );
         outcomes.push(limits.leave(RecordedScope::default()).await.is_ok());
         outcomes
     }
@@ -244,6 +259,8 @@ mod tests {
             cgroup: "/test/actions".into(),
             capacity: NonZeroBytes::new(Bytes::new(7_654_321)).expect("nonzero capacity"),
             cleanup: gang_spi::CgroupCleanup::default(),
+            completion_drain: Duration::from_secs(1),
+            removal_poll: gang_types::NonZeroDuration::from_millis(10),
         };
         let limits = RecordingLimits::new(&CallLog::default()).with_memory_pool(pool.clone());
         assert_eq!(ready(limits.prepare(Bytes::new(12345)))?, Some(pool));
@@ -279,8 +296,8 @@ mod tests {
         let first = sample_limits(1, 1024);
         let second = sample_limits(4, 4096);
 
-        ready(limits.enter(&first))?;
-        ready(limits.enter(&second))?;
+        ready(limits.enter(&first, None, |_| Ok(())))?;
+        ready(limits.enter(&second, None, |_| Ok(())))?;
 
         assert_eq!(limits.entered(), [first, second]);
         Ok(())
@@ -290,13 +307,10 @@ mod tests {
     fn reap_calls_are_logged_and_counted_across_clones_even_on_failure() {
         let log = CallLog::default();
         let limits = RecordingLimits::new(&log).failing(LimitsStep::Reap);
-        assert!(ready(limits.clone().reap_abandoned(10)).is_err());
-        assert!(ready(limits.reap_abandoned(20)).is_err());
+        assert!(ready(limits.clone().reap_worker(10, Path::new("/pool"))).is_err());
+        assert!(ready(limits.reap_worker(20, Path::new("/pool"))).is_err());
         assert_eq!(limits.reaped(), [10, 20]);
-        assert_eq!(
-            log.calls(),
-            ["limits.reap_abandoned", "limits.reap_abandoned"]
-        );
+        assert_eq!(log.calls(), ["limits.reap_worker", "limits.reap_worker"]);
     }
 
     #[test]
@@ -304,7 +318,7 @@ mod tests {
         let log = CallLog::default();
         let limits = RecordingLimits::new(&log);
 
-        let scope = ready(limits.enter(&sample_limits(1, 1024)))?;
+        let scope = ready(limits.enter(&sample_limits(1, 1024), None, |_| Ok(())))?;
 
         assert_eq!(
             scope.launcher(),

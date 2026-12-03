@@ -1,23 +1,25 @@
 //! The cgroup v2 protocol: how the worker and its actions are arranged under the delegated subtree.
 //!
 //! Under the subtree `S` the worker was started in, the worker lives in the leaf `S/worker` and
-//! every action in `S/actions/<pid>-<starttime>-<serial>`. cgroup v2 allows processes only in
+//! every action in a pool named for the worker's incarnation under `S/actions`. cgroup v2 allows processes only in
 //! leaves, so the worker must leave `S` before controllers can be enabled for `S`'s children.
 //!
 //! An action runs in three steps. [`Controller::enter`] creates its scope and applies the limits;
 //! the caller never enters the scope, so a kernel OOM kill of the scope never ends the caller. The
 //! sandbox then starts its first process through the launcher, the `gang-join` trampoline, which
-//! moves itself into the scope before it executes anything. [`Controller::leave`] reads the usage,
-//! kills the scope and briefly waits for removal. Remaining kernel teardown is reaped
-//! after the executor reports its result.
+//! moves itself into the scope before it executes anything. [`Controller::leave`] reads usage;
+//! the worker has owned reclamation since scope publication, which precedes creation.
 use std::ffi::{OsStr, OsString};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gang_clock::Clock;
-use gang_spi::{ActionLimits, ActionMemoryPool, ActionScope, ActionUsage};
+use gang_spi::{
+    ACTION_CGROUP_ROOT, ACTION_POOL_PREFIX, ActionLimits, ActionMemoryPool, ActionScope,
+    ActionUsage,
+};
 use gang_types::{Bytes, CpuWeight, NonZeroBytes};
 
 use crate::config::{CgroupConfig, Delegation};
@@ -32,8 +34,6 @@ use crate::parse;
 
 /// The leaf the worker moves into.
 const WORKER_LEAF: &str = "worker";
-/// The cgroup that holds one child per running action.
-const ACTIONS_DIR: &str = "actions";
 /// The controllers the limits need; each must be delegated to the worker's subtree.
 const REQUIRED_CONTROLLERS: [&str; 3] = ["cpu", "memory", "pids"];
 /// The `subtree_control` value enabling every controller in [`REQUIRED_CONTROLLERS`].
@@ -130,14 +130,30 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
         }
 
         let worker = subtree.join(WORKER_LEAF);
-        let actions = subtree.join(ACTIONS_DIR);
+        let owner = self.current_creator()?;
+        let action_root = subtree.join(ACTION_CGROUP_ROOT);
+        let actions = action_root.join(pool_name(owner));
         self.create_if_missing(&worker)?;
-        self.create_if_missing(&actions)?;
         self.move_here(&worker)?;
         self.write(subtree, SUBTREE_CONTROL, ENABLE_CONTROLLERS)?;
+        self.create_if_missing(&action_root)?;
+        self.write(&action_root, SUBTREE_CONTROL, ENABLE_CONTROLLERS)?;
+        for stale in self.children(&action_root)? {
+            if stale == actions {
+                continue;
+            }
+            if let Some(owner) = pool_owner(&stale).or_else(|| parse::scope_creator(&stale)) {
+                if self.fs.process_start(owner.pid) == Some(owner.start) {
+                    return Err(CgroupError::ForeignPool { pool: stale });
+                }
+                self.dispose(&stale).await?;
+            }
+        }
+        self.remove_legacy_pool_limits(&action_root)?;
+        self.create_if_missing(&actions)?;
         let sibling_weight = CpuWeight::WORKER.get().to_string();
         self.write(&worker, CPU_WEIGHT, &sibling_weight)?;
-        self.write(&actions, CPU_WEIGHT, &sibling_weight)?;
+        self.write(&action_root, CPU_WEIGHT, &sibling_weight)?;
         self.write(&actions, SUBTREE_CONTROL, ENABLE_CONTROLLERS)?;
 
         if !self.fs.has_file(&actions, KILL) {
@@ -155,6 +171,12 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
                 MEMORY_SWAP_MAX,
                 &self.config.swap_max.get().to_string(),
             )?;
+        } else {
+            tracing::warn!(
+                pool = %actions.display(),
+                swap_max_bytes = self.config.swap_max.get(),
+                "kernel does not expose cgroup swap accounting; pool swap limit is not enforced"
+            );
         }
         let capacity_text = self.read(&actions, MEMORY_MAX)?;
         let capacity = capacity_text
@@ -167,14 +189,27 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
                 content: capacity_text,
             })?;
 
-        for stale in self.children(&actions)? {
-            self.dispose(&stale).await?;
-        }
         Ok(ActionMemoryPool {
             cgroup: self.fs.absolute(&actions),
             capacity,
             cleanup: self.config.cleanup,
+            completion_drain: self
+                .config
+                .completion_drain_timeout
+                .get()
+                .min(self.config.removal_timeout),
+            removal_poll: self.config.removal_poll_interval,
         })
+    }
+
+    fn remove_legacy_pool_limits(&self, action_root: &Path) -> Result<(), CgroupError> {
+        for file in [MEMORY_MAX, MEMORY_SWAP_MAX] {
+            if self.fs.has_file(action_root, file) && self.read(action_root, file)?.trim() != "max"
+            {
+                self.write(action_root, file, "max")?;
+            }
+        }
+        Ok(())
     }
 
     fn effective_memory(&self, subtree: &Path) -> Result<u64, CgroupError> {
@@ -221,34 +256,27 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
         Ok(effective)
     }
 
-    /// Sweeps abandoned scopes, creates the action's scope and applies `requested` to it. The
+    /// Publishes and creates the action's scope, then applies `requested` to it. The
     /// calling process stays where it is: the sandbox's first process joins the scope through the
     /// launcher, so the kernel killing the scope never ends the caller.
-    pub(crate) fn enter(&self, requested: &ActionLimits) -> Result<CgroupScope, CgroupError> {
-        let own = self.own_cgroup()?;
-        let subtree = worker_subtree(&own).ok_or_else(|| CgroupError::NotPrepared {
-            cgroup: own.clone(),
-        })?;
-        delegated(subtree)?;
-
-        let actions = subtree.join(ACTIONS_DIR);
-        self.sweep(&actions);
-        let pid = std::process::id();
-        let start = self
-            .fs
-            .process_start(pid)
-            .ok_or(CgroupError::ProcessStart { pid })?;
-        let creator = parse::Creator { pid, start };
+    pub(crate) fn enter(
+        &self,
+        requested: &ActionLimits,
+        pool: &Path,
+        publish: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<CgroupScope, CgroupError> {
+        let (actions, _) = self.pool(pool)?;
+        let creator = self.current_creator()?;
         let cgroup = actions.join(parse::scope_name(creator, self.next_serial()));
+        if self.fs.has_file(&cgroup, KILL) {
+            return Err(CgroupError::io(&cgroup)(ErrorKind::AlreadyExists.into()));
+        }
+        let memory_cgroup = self.fs.absolute(&cgroup);
+        publish(&memory_cgroup).map_err(CgroupError::io(&memory_cgroup))?;
         self.fs.create(&cgroup).map_err(CgroupError::io(&cgroup))?;
 
         let limits = KernelLimits::new(&self.config, requested);
-        if let Err(error) = self.apply(&cgroup, &limits) {
-            // The scope holds no process yet; the failure to report is the one from `apply`.
-            self.fs.remove(&cgroup).ok();
-            return Err(error);
-        }
-        let memory_cgroup = self.fs.absolute(&cgroup);
+        self.apply(&cgroup, &limits)?;
         let launcher: Box<[OsString]> = [
             self.join.clone().into_os_string(),
             memory_cgroup.clone().into_os_string(),
@@ -261,39 +289,46 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
         })
     }
 
-    /// Reads the action's usage, kills the scope, and gives the kernel a brief window to empty it.
-    pub(crate) async fn leave(&self, scope: CgroupScope) -> Result<ActionUsage, CgroupError> {
-        let cgroup = scope.cgroup;
-        let usage = self.usage(&cgroup);
-        let grace = self
-            .config
-            .completion_drain_timeout
-            .get()
-            .min(self.config.removal_timeout);
-        let disposed = self.retire(&cgroup, grace).await;
-        if let Some(actions) = cgroup.parent() {
-            self.sweep(actions);
-        }
-        let usage = usage?;
-        disposed?;
-        Ok(usage)
+    /// Reads usage without modifying the engine-owned scope.
+    pub(crate) fn leave(&self, scope: &CgroupScope) -> Result<ActionUsage, CgroupError> {
+        self.usage(&scope.cgroup)
     }
 
-    /// Waits for and removes abandoned scopes created by `creator`.
-    pub(crate) async fn reap_abandoned(&self, creator: u32) -> Result<(), CgroupError> {
+    pub(crate) async fn reap_worker(&self, worker: u32, pool: &Path) -> Result<(), CgroupError> {
+        let (cgroup, owner) = self.pool(pool)?;
+        if owner.pid != worker || self.fs.process_start(worker) == Some(owner.start) {
+            return Err(CgroupError::ForeignPool {
+                pool: pool.to_owned(),
+            });
+        }
+        self.dispose(&cgroup).await
+    }
+
+    fn pool(&self, pool: &Path) -> Result<(PathBuf, parse::Creator), CgroupError> {
         let own = self.own_cgroup()?;
         let subtree = worker_subtree(&own).ok_or_else(|| CgroupError::NotPrepared {
             cgroup: own.clone(),
         })?;
         delegated(subtree)?;
-        for child in self.children(&subtree.join(ACTIONS_DIR))? {
-            if parse::scope_creator(&child).is_some_and(|scope| scope.pid == creator)
-                && self.abandoned(&child)
-            {
-                self.dispose(&child).await?;
-            }
+        let owner = pool_owner(pool).ok_or_else(|| CgroupError::ForeignPool {
+            pool: pool.to_owned(),
+        })?;
+        let relative = subtree.join(ACTION_CGROUP_ROOT).join(pool_name(owner));
+        if self.fs.absolute(&relative) != pool {
+            return Err(CgroupError::ForeignPool {
+                pool: pool.to_owned(),
+            });
         }
-        Ok(())
+        Ok((relative, owner))
+    }
+
+    fn current_creator(&self) -> Result<parse::Creator, CgroupError> {
+        let pid = std::process::id();
+        let start = self
+            .fs
+            .process_start(pid)
+            .ok_or(CgroupError::ProcessStart { pid })?;
+        Ok(parse::Creator { pid, start })
     }
 
     fn own_cgroup(&self) -> Result<PathBuf, CgroupError> {
@@ -363,9 +398,9 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
     }
 
     async fn retire(&self, cgroup: &Path, timeout: Duration) -> Result<bool, CgroupError> {
-        self.kill(cgroup)?;
         let deadline = self.clock.monotonic() + timeout;
         loop {
+            self.kill(cgroup)?;
             if self.try_remove_empty(cgroup)? {
                 return Ok(true);
             }
@@ -377,14 +412,6 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
                 .sleep(remaining.min(self.config.removal_poll_interval.get()))
                 .await;
         }
-    }
-
-    /// Kills every process in `cgroup` without waiting. Removes `cgroup` with its descendants
-    /// and returns `true` once it is empty; otherwise returns `false` and leaves it for a later
-    /// sweep.
-    fn discard(&self, cgroup: &Path) -> Result<bool, CgroupError> {
-        self.kill(cgroup)?;
-        self.try_remove_empty(cgroup)
     }
 
     fn try_remove_empty(&self, cgroup: &Path) -> Result<bool, CgroupError> {
@@ -404,12 +431,8 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
     fn kill(&self, cgroup: &Path) -> Result<(), CgroupError> {
         match self.fs.write(cgroup, KILL, "1") {
             Ok(()) => {
-                if let Err(error) = self
-                    .fs
-                    .write(cgroup, CPU_WEIGHT, &CpuWeight::GATE.to_string())
-                    && error.kind() != ErrorKind::NotFound
-                {
-                    tracing::warn!(cgroup = %cgroup.display(), %error, "cannot boost killed scope CPU weight");
+                if let Err(error) = self.boost(cgroup) {
+                    tracing::warn!(cgroup = %cgroup.display(), %error, "cannot boost killed cgroup CPU weight");
                 }
                 Ok(())
             }
@@ -421,6 +444,22 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
             }
             _ => Ok(()),
         }
+    }
+
+    fn boost(&self, cgroup: &Path) -> Result<(), CgroupError> {
+        let text = match self.fs.read(cgroup, CPU_WEIGHT) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(CgroupError::io(&cgroup.join(CPU_WEIGHT))(error)),
+        };
+        let weight: CpuWeight = text.trim().parse().map_err(|_| CgroupError::Malformed {
+            what: CPU_WEIGHT,
+            content: text,
+        })?;
+        if weight < CpuWeight::GATE {
+            self.write(cgroup, CPU_WEIGHT, &CpuWeight::GATE.to_string())?;
+        }
+        Ok(())
     }
 
     /// Whether `cgroup` has no process left. A cgroup that is already gone is empty.
@@ -465,43 +504,6 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
         Ok(())
     }
 
-    /// Kills every process left in the scopes under `actions` whose creator process is gone and
-    /// removes each scope once it is empty. A creator is gone once its pid no longer runs with
-    /// the recorded start time, so a recycled pid never keeps a foreign scope alive. A scope whose
-    /// creator is alive may still be joining, so it is never touched.
-    ///
-    /// Never waits: a scope that does not empty never delays [`Self::enter`] or [`Self::leave`].
-    /// Best effort: such a scope, or one that cannot be removed now, is handled by a later sweep,
-    /// or by the next [`Self::prepare`], which waits and fails.
-    fn sweep(&self, actions: &Path) {
-        let Ok(children) = self.fs.children(actions) else {
-            return;
-        };
-        for child in children {
-            if !self.abandoned(&child) {
-                continue;
-            }
-            // A scope that is still populated or cannot be removed now is handled by a later sweep.
-            match self.discard(&child) {
-                Ok(true) => {}
-                Ok(false) => tracing::warn!(
-                    cgroup = %child.display(),
-                    "an abandoned action scope is still populated; a later sweep removes it"
-                ),
-                Err(error) => tracing::warn!(
-                    error = %gang_types::error_chain(&error),
-                    "cannot remove an abandoned action scope; a later sweep retries"
-                ),
-            }
-        }
-    }
-
-    /// A recognized scope is abandoned when its creator no longer has the recorded start time.
-    fn abandoned(&self, cgroup: &Path) -> bool {
-        parse::scope_creator(cgroup)
-            .is_some_and(|creator| self.fs.process_start(creator.pid) != Some(creator.start))
-    }
-
     fn create_if_missing(&self, cgroup: &Path) -> Result<(), CgroupError> {
         match self.fs.create(cgroup) {
             Err(error) if error.kind() != ErrorKind::AlreadyExists => {
@@ -530,6 +532,19 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
             .write(cgroup, file, value)
             .map_err(CgroupError::io(&cgroup.join(file)))
     }
+}
+
+fn pool_name(owner: parse::Creator) -> String {
+    format!("{ACTION_POOL_PREFIX}{}", parse::scope_name(owner, 0))
+}
+
+fn pool_owner(pool: &Path) -> Option<parse::Creator> {
+    let name = pool
+        .file_name()?
+        .to_str()?
+        .strip_prefix(ACTION_POOL_PREFIX)?;
+    let owner = parse::scope_creator(Path::new(name))?;
+    (pool.file_name()? == OsStr::new(&pool_name(owner))).then_some(owner)
 }
 
 /// The subtree above `cgroup` when `cgroup` is the worker's leaf.

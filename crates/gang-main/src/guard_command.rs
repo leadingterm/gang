@@ -1,17 +1,17 @@
-//! The guardian entrypoint: reap scopes after the action entrypoint that started it exits.
+//! The guardian entrypoint: reap the action pool after the worker that started it dies.
 
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use gang_config::SandboxFile;
-use gang_spi::PluginContext;
+use gang_spi::{GUARD_READY, PluginContext};
 
 use crate::errors::Result;
 use crate::plugins::{Limits, Plugins};
 
-/// Loads the worker's limits plugin and reaps the creator's scopes once the kernel reports that
-/// the creator, this process's parent, has exited.
-pub(crate) fn run(entrypoint: &Path, creator: u32) -> Result<ExitCode> {
+/// Loads the limits plugin and reaps the pool once the kernel reports that its worker has exited.
+pub(crate) fn run(entrypoint: &Path, worker: u32, pool: &Path) -> Result<ExitCode> {
     if !entrypoint.is_absolute() {
         return Err(gang_exec::ExecError::EntrypointNotAbsolute {
             entrypoint: entrypoint.to_path_buf(),
@@ -21,19 +21,24 @@ pub(crate) fn run(entrypoint: &Path, creator: u32) -> Result<ExitCode> {
     let path = SandboxFile::<Plugins>::beside(entrypoint);
     let file = gang_exec::read_sandbox_file::<Plugins>(&path)?;
     if let Some(config) = file.limits {
-        let exited = gang_os::ParentExit::watch(creator).map_err(gang_exec::ExecError::Watch)?;
+        let exited = gang_os::ParentExit::watch(worker).map_err(gang_exec::ExecError::Watch)?;
         let context = PluginContext { config_path: &path };
         let limits = Limits::build(config, &context)
             .map_err(|error| gang_exec::ExecError::Limits(error.source))?;
-        crate::runtime::block_on(async {
-            gang_exec::guard(&limits, creator, exited.exited()).await
-        })?;
+        {
+            let mut stdout = io::stdout().lock();
+            let _ = stdout
+                .write_all(&[GUARD_READY])
+                .and_then(|()| stdout.flush());
+        }
+        crate::runtime::block_on(gang_exec::guard(&limits, worker, pool, exited.exited()))?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::process::ExitCode;
 
     use gang_config::SandboxFile;
@@ -50,7 +55,7 @@ mod tests {
             SandboxFile::<Plugins>::beside(&entrypoint),
             "work_directory = \"/tmp\"\nselected = \"noop\"\n\n[sandbox.noop]\nenvironment = \"host:test\"\n",
         )?;
-        assert_eq!(run(&entrypoint, 42)?, ExitCode::SUCCESS);
+        assert_eq!(run(&entrypoint, 42, Path::new("/pool"))?, ExitCode::SUCCESS);
         Ok(())
     }
 }

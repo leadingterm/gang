@@ -24,7 +24,7 @@
 //!
 //! Multicall rule: `gang-exec` and `gang-join` pass their arguments through unparsed.
 //! `gang-reset` clears the signal mask before executing its command; `gang-guard` watches
-//! an action entrypoint and reaps its abandoned scopes. Other names use the CLI above.
+//! a worker and reaps its abandoned action pool. Other names use the CLI above.
 //!
 //! The command-line grammar is public as [`cli::Cli`] so tools that drive the binary can check the argv they build.
 //!

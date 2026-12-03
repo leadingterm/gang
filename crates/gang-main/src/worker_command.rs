@@ -115,7 +115,7 @@ async fn serve(
     Box::pin(gang_worker::run::<GangWorker, Plugins>(
         parts,
         settings,
-        |config| Limits::build(config, &context).map_err(|error| error.source),
+        |config, context| Limits::build(config, context).map_err(|error| error.source),
         |key, config| {
             let sandbox =
                 Sandbox::build(key, config.clone(), &context).map_err(|error| error.source)?;

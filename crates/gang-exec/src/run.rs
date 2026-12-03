@@ -3,14 +3,13 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 
 use gang_config::{PluginSet, SandboxFile};
 use gang_spi::{
-    ActionCommand, ActionExecutionSpec, ActionIsolationPort, ActionLimitsPort, GUARD_LINK_NAME,
-    NetworkAccess, ReadOnlyTree, SIDE_CHANNEL_FILE_ENV,
+    ActionCommand, ActionExecutionSpec, ActionIsolationPort, ActionLimitsPort, NetworkAccess,
+    ReadOnlyTree, SIDE_CHANNEL_FILE_ENV,
 };
 use gang_spi::{PluginContext, PortError};
 use gang_types::{Capability, NetworkRequest};
@@ -40,10 +39,8 @@ pub struct Invocation<'a> {
 /// Takes the entrypoint, the arguments, the environment and the working directory from the
 /// process, and runs them with [`run_with`].
 ///
-/// The worker signals action process groups and eventually kills `gang exec` itself by PID.
-/// When limits are configured, a guardian in the worker's group reaps scopes after it exits; it
-/// starts with an empty environment and no standard streams, and waits for this process's exit
-/// as the kernel reports it.
+/// The worker signals action process groups, owns the published cgroup, and may kill `gang exec`
+/// itself by PID.
 ///
 /// # Errors
 ///
@@ -71,27 +68,7 @@ where
         build_sandbox,
         build_limits,
         gang_os::join_parent_group,
-        |action_dir, guardian_pid| {
-            gang_os::DescendantTracker::start(action_dir, guardian_pid).map(Some)
-        },
-        || {
-            let group = gang_os::parent_process_group().map_err(ExecError::Guard)?;
-            let executable = std::env::current_exe().map_err(ExecError::Guard)?;
-            // The guardian outlives this process: it must not read the action's untrusted
-            // environment, nor hold open the standard error the worker captures as the action's.
-            // It is this process's child and learns of its exit from the kernel alone.
-            Command::new(executable)
-                .arg0(entrypoint.with_file_name(GUARD_LINK_NAME))
-                .arg(std::process::id().to_string())
-                .env_clear()
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(group)
-                .spawn()
-                .map(|child| Some(child.id()))
-                .map_err(ExecError::Guard)
-        },
+        |action_dir| gang_os::DescendantTracker::start(action_dir, None).map(Some),
     )
 }
 
@@ -135,8 +112,7 @@ where
         build_sandbox,
         build_limits,
         leave_action_group,
-        |_, _| Ok(None),
-        || Ok(None),
+        |_| Ok(None),
     )
 }
 
@@ -164,14 +140,13 @@ fn resolve_network<'a>(
     }
 }
 
-/// Runs an invocation, starting its guardian after the limits plugin is built when configured.
+/// Runs an invocation using the limits and tracker supplied by the caller.
 fn run_inner<P, S, L>(
     invocation: &Invocation<'_>,
     build_sandbox: impl FnOnce(P::SandboxKey, P::Sandbox, &PluginContext<'_>) -> Result<S, PortError>,
     build_limits: impl FnOnce(P::Limits, &PluginContext<'_>) -> Result<L, PortError>,
     leave_action_group: impl FnOnce() -> io::Result<()>,
-    start_tracker: impl FnOnce(&Path, Option<u32>) -> io::Result<Option<gang_os::DescendantTracker>>,
-    start_guardian: impl FnOnce() -> Result<Option<u32>, ExecError>,
+    start_tracker: impl FnOnce(&Path) -> io::Result<Option<gang_os::DescendantTracker>>,
 ) -> Result<ExitCode, ExecError>
 where
     P: PluginSet,
@@ -206,9 +181,7 @@ where
         .map(|config| build_limits(config, &context))
         .transpose()
         .map_err(ExecError::Limits)?;
-    let guardian_pid = limits.is_some().then(start_guardian).transpose()?.flatten();
-    let mut tracker =
-        start_tracker(&directory.path, guardian_pid).map_err(ExecError::CleanupActionGroup)?;
+    let mut tracker = start_tracker(&directory.path).map_err(ExecError::CleanupActionGroup)?;
 
     let environment: Vec<_> = invocation
         .environment
@@ -247,6 +220,7 @@ where
             launcher: &[],
         },
         limits: action_limits,
+        cgroup_pool: side_channel_inputs.cgroup_pool.as_deref(),
     };
     run_action(
         &sandbox,
@@ -282,8 +256,8 @@ fn run_action<S: ActionIsolationPort, L: ActionLimitsPort>(
             action,
             &mut terminations,
             ExecutionHooks {
-                publish_cgroup: |cgroup| {
-                    side_channel::publish_cgroup(environment, action_dir, cgroup);
+                publish_cgroup: |cgroup: &Path| {
+                    side_channel::publish_cgroup(environment, action_dir, cgroup)
                 },
                 publish_pid: |pid| {
                     side_channel::publish_pid(environment, action_dir, pid);

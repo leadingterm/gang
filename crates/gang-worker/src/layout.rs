@@ -7,7 +7,7 @@ use gang_os::fs::{
     PRIVATE_FILE, PUBLIC_FILE, ensure_private_dir, remove_dir_optional, replace_symlink,
     write_atomic,
 };
-use gang_spi::{EXEC_LINK_NAME, JOIN_LINK_NAME};
+use gang_spi::{EXEC_LINK_NAME, GUARD_LINK_NAME, JOIN_LINK_NAME};
 use gang_types::CertificatePem;
 
 use crate::credentials::Credentials;
@@ -86,12 +86,11 @@ impl Layout {
         self.root.join("identity")
     }
 
-    /// Creates the directories, writes the sandbox configuration, and links the entrypoint and
-    /// the join link.
+    /// Creates the directories, writes the sandbox configuration, and links the multicall entrypoints.
     ///
     /// Abandoned work and identity generations from an earlier process are removed, while the
     /// warm fast CAS is retained. The identity and action side-channel directories are private.
-    /// An existing sandbox file, entrypoint link, or join link is replaced.
+    /// An existing sandbox file or multicall entrypoint is replaced.
     ///
     /// # Errors
     ///
@@ -109,6 +108,7 @@ impl Layout {
         write_atomic(&self.sandbox_file(), sandbox_file.as_bytes(), PUBLIC_FILE)?;
         replace_symlink(executable, &self.entrypoint())?;
         replace_symlink(executable, &self.join_link())?;
+        replace_symlink(executable, &self.bin_directory().join(GUARD_LINK_NAME))?;
         Ok(())
     }
 

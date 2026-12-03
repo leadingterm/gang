@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
@@ -337,7 +338,8 @@ impl Cgroupfs for TestTree {
         fs::create_dir(&dir)?;
         let state = self.state.lock();
         let controllers = state.enabled_in(parent_of(cgroup));
-        seed(&dir, &state, &controllers)
+        seed(&dir, &state, &controllers)?;
+        sync_swap_file(&dir, &state, &controllers)
     }
 
     fn remove(&self, cgroup: &Path) -> io::Result<()> {
@@ -380,9 +382,10 @@ impl Cgroupfs for TestTree {
             SUBTREE_CONTROL => write_subtree_control(&dir, cgroup, &mut state, value)?,
             KILL => {
                 let attempts = state.deaths_after_kill;
-                state.killed.insert(cgroup.to_path_buf());
-                let busy = state.busy.entry(cgroup.to_path_buf()).or_insert(0);
-                *busy = (*busy).max(attempts);
+                if state.killed.insert(cgroup.to_path_buf()) {
+                    let busy = state.busy.entry(cgroup.to_path_buf()).or_insert(0);
+                    *busy = (*busy).max(attempts);
+                }
             }
             _ => {
                 if let Some(controller) = gate(file)
@@ -394,6 +397,9 @@ impl Cgroupfs for TestTree {
                     state
                         .memory_max_writes
                         .push((cgroup.to_path_buf(), value.to_owned()));
+                    if value == "max" {
+                        return fs::write(dir.join(file), value);
+                    }
                     let page = state.page_size.unwrap_or(1);
                     let parsed = value
                         .parse::<u64>()
@@ -450,8 +456,34 @@ fn write_subtree_control(
         }
     }
     fs::write(dir.join(SUBTREE_CONTROL), join(&enabled))?;
+    for child in child_directories(dir, cgroup)? {
+        if let Some(name) = child.file_name() {
+            sync_swap_file(&dir.join(name), state, &enabled)?;
+        }
+    }
     state.enabled.insert(cgroup.to_path_buf(), enabled);
     Ok(())
+}
+
+fn sync_swap_file(dir: &Path, state: &State, controllers: &BTreeSet<String>) -> io::Result<()> {
+    let path = dir.join(MEMORY_SWAP_MAX);
+    if controllers.contains(MEMORY) && !state.unseeded.contains(MEMORY_SWAP_MAX) {
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+        {
+            Ok(mut file) => file.write_all(b"max\n"),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
+        }
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Writes the files every new cgroup starts with, minus the ones the tree withholds.

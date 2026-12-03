@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_config::{FleetMember, Fleets, SANDBOX_FILE_NAME, SandboxFile};
-use gang_spi::{ActionMemoryPool, InstanceIdentity, PreemptionNotice, StoreAccess};
+use gang_spi::{
+    ActionMemoryPool, GUARD_LINK_NAME, InstanceIdentity, PreemptionNotice, StoreAccess,
+};
 use gang_testkit::{SandboxKey, TestPlugins};
 use gang_types::{
     Bytes, FleetName, InstanceId, Isa, NonZeroBytes, NonZeroDuration, Percent, WorkerLifetime,
@@ -26,6 +28,16 @@ fn only_spec(harness: &Harness) -> RecordedSpec {
     let mut specs = harness.scheduler.specs();
     assert_eq!(specs.len(), 1, "exactly one worker was started");
     specs.remove(0)
+}
+
+fn action_pool(capacity: NonZeroBytes) -> ActionMemoryPool {
+    ActionMemoryPool {
+        cgroup: PathBuf::from("/test/action-pool"),
+        capacity,
+        cleanup: gang_spi::CgroupCleanup::default(),
+        completion_drain: Duration::from_millis(150),
+        removal_poll: NonZeroDuration::from_millis(10),
+    }
 }
 
 /// Spawns the worker with `settings`, enrolling only when `tls` is set, and lets it run to its
@@ -321,10 +333,21 @@ async fn single_use_worker_takes_one_action_and_run_returns_ok() {
 async fn limits_are_prepared_once_before_the_first_worker_starts() {
     let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
     harness.scheduler.set_behaviour(Behaviour::Finish);
+    let sandbox_file = Layout::new(&harness.volume).sandbox_file();
+    let executable = harness.executable.clone();
+    let build_limits = harness.build_limits();
     let result = gang_worker::run(
         harness.parts(false),
         harness.settings(),
-        harness.build_limits(),
+        |config, context| {
+            assert_eq!(context.config_path, sandbox_file);
+            assert_eq!(
+                fs::read_link(context.config_path.with_file_name(GUARD_LINK_NAME))
+                    .expect("guardian is installed next to the sandbox file"),
+                executable,
+            );
+            build_limits(config, context)
+        },
         harness.build_sandbox(),
         future::pending(),
     )
@@ -344,16 +367,12 @@ async fn memory_pool_and_actions_reach_the_scheduler() {
     harness.scheduler.set_behaviour(Behaviour::Finish);
     let settings = harness.settings();
     let actions = settings.actions.clone();
-    let pool = ActionMemoryPool {
-        cgroup: PathBuf::from("/test/action-pool"),
-        capacity: NonZeroBytes::gib(8),
-        cleanup: gang_spi::CgroupCleanup::default(),
-    };
+    let pool = action_pool(NonZeroBytes::gib(8));
     let limits = harness.limits.clone().with_memory_pool(pool.clone());
     gang_worker::run(
         harness.parts(false),
         settings,
-        move |_| Ok(limits),
+        move |_, _| Ok(limits),
         harness.build_sandbox(),
         future::pending(),
     )
@@ -388,16 +407,12 @@ async fn measured_pool_smaller_than_estimate_enrolls_and_preserves_action_ceilin
         .memory
         .reserve = NonZeroBytes::gib(1);
     // 63,253 MiB measured RAM minus the 1 GiB reserve.
-    let pool = ActionMemoryPool {
-        cgroup: PathBuf::from("/test/action-pool"),
-        capacity: NonZeroBytes::mib(62_229),
-        cleanup: gang_spi::CgroupCleanup::default(),
-    };
+    let pool = action_pool(NonZeroBytes::mib(62_229));
     let limits = harness.limits.clone().with_memory_pool(pool.clone());
     gang_worker::run(
         harness.parts(true),
         settings,
-        move |_| Ok(limits),
+        move |_, _| Ok(limits),
         harness.build_sandbox(),
         future::pending(),
     )
@@ -429,16 +444,12 @@ async fn pool_below_configured_minimum_prevents_enrollment_and_registration() {
     std::sync::Arc::make_mut(&mut settings.actions)
         .memory
         .min_reservation = minimum;
-    let pool = ActionMemoryPool {
-        cgroup: PathBuf::from("/test/action-pool"),
-        capacity: NonZeroBytes::mib(4),
-        cleanup: gang_spi::CgroupCleanup::default(),
-    };
+    let pool = action_pool(NonZeroBytes::mib(4));
     let limits = harness.limits.clone().with_memory_pool(pool);
     let error = gang_worker::run(
         harness.parts(true),
         settings,
-        move |_| Ok(limits),
+        move |_, _| Ok(limits),
         harness.build_sandbox(),
         future::pending(),
     )
@@ -462,16 +473,12 @@ async fn pool_at_configured_minimum_enrolls_and_advertises_capacity() {
     std::sync::Arc::make_mut(&mut settings.actions)
         .memory
         .min_reservation = minimum;
-    let pool = ActionMemoryPool {
-        cgroup: PathBuf::from("/test/action-pool"),
-        capacity: NonZeroBytes::mib(8),
-        cleanup: gang_spi::CgroupCleanup::default(),
-    };
+    let pool = action_pool(NonZeroBytes::mib(8));
     let limits = harness.limits.clone().with_memory_pool(pool);
     gang_worker::run(
         harness.parts(true),
         settings,
-        move |_| Ok(limits),
+        move |_, _| Ok(limits),
         harness.build_sandbox(),
         future::pending(),
     )
@@ -489,16 +496,12 @@ async fn one_byte_pool_prevents_enrollment_and_registration() {
     let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
     let settings = harness.settings();
     let minimum = settings.actions.memory.min_reservation;
-    let pool = ActionMemoryPool {
-        cgroup: PathBuf::from("/test/action-pool"),
-        capacity: NonZeroBytes::new(Bytes::new(1)).expect("one byte is nonzero"),
-        cleanup: gang_spi::CgroupCleanup::default(),
-    };
+    let pool = action_pool(NonZeroBytes::new(Bytes::new(1)).expect("one byte is nonzero"));
     let limits = harness.limits.clone().with_memory_pool(pool);
     let error = gang_worker::run(
         harness.parts(true),
         settings,
-        move |_| Ok(limits),
+        move |_, _| Ok(limits),
         harness.build_sandbox(),
         future::pending(),
     )

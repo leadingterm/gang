@@ -237,7 +237,8 @@ flaw! { contract_oom_scope_left: contract(oom_scope = OomScope::Left) => only [n
 flaw! { contract_oom_scope_unobserved: contract(oom_scope = OomScope::Unobserved) => only [names::oom::KILLED, names::oom::SCOPE_REMOVED] }
 flaw! { contract_after_oom_fails: contract(after_oom = AfterOom::Fails) => only [names::oom::SERVING] }
 flaw! { stale_stray_never_starts: stale(stray = Stray::NeverStarts) => only [names::stale_scope::STRAY_STARTED] }
-flaw! { stale_guard_disabled: stale(guard = Guard::Disabled) => only [names::stale_scope::GONE_WITH_LIVE_GUARD] }
+flaw! { stale_guard_exits_with_wrapper: stale(guard = Guard::WrapperExit) => only [names::stale_scope::WORKER_REAPS_SCOPE] }
+flaw! { stale_guard_disabled: stale(guard = Guard::Disabled) => only [names::stale_scope::GUARD_REAPS_POOL] }
 flaw! { stale_live_worker_leaves_scope: stale(worker_reap = Reap::Leaves) => only [names::stale_scope::WORKER_REAPS_SCOPE] }
 flaw! { stale_freeze_ignored: stale(freeze = Freeze::Ignored) => only [names::stale_scope::GONE_BEFORE_REPLACEMENT_SERVES] }
 flaw! { stale_worker_sweep_keeps: stale(worker_sweep = Sweep::Keeps) => only [names::stale_scope::GONE_BEFORE_REPLACEMENT_SERVES] }

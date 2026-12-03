@@ -221,7 +221,7 @@ pub fn install_host_egress(
     result
 }
 
-/// Verifies the static policy and the action's direct membership before starting pasta.
+/// Verifies the static policy and the action's membership under its cgroup root before starting pasta.
 /// Changed controller endpoints are resolved asynchronously before their addresses are checked.
 ///
 /// # Errors
@@ -244,13 +244,7 @@ pub async fn verify_host_egress(
     if &state.policy != policy || !action_cgroup.is_absolute() {
         return Err(invalid("host egress policy mismatch"));
     }
-    let action = fs::canonicalize(action_cgroup)?;
-    if action != action_cgroup
-        || action.parent() != Some(state.cgroup.as_path())
-        || fs::metadata(&state.cgroup)?.ino() != state.cgroup_id
-    {
-        return Err(invalid("action cgroup does not match host egress policy"));
-    }
+    verify_cgroup(&state.cgroup, state.cgroup_id, action_cgroup)?;
     if state.controller_endpoints != controller_endpoints {
         for endpoint in controller_endpoints {
             let host = endpoint_host(endpoint)?;
@@ -268,9 +262,40 @@ pub async fn verify_host_egress(
     Ok(())
 }
 
+fn verify_cgroup(root: &Path, inode: u64, action: &Path) -> io::Result<()> {
+    if fs::canonicalize(action)? != action
+        || action == root
+        || !action.starts_with(root)
+        || fs::metadata(root)?.ino() != inode
+    {
+        return Err(invalid("action cgroup does not match host egress policy"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egress_accepts_nested_scopes_only_under_the_installed_root() -> io::Result<()> {
+        let tree = tempfile::tempdir()?;
+        let parent = tree.path().canonicalize()?;
+        let root = parent.join("actions");
+        let scope = root.join("actions-16-32-0/24-40-0");
+        let foreign = parent.join("actions-foreign").join("24-40-0");
+        fs::create_dir_all(&scope)?;
+        fs::create_dir_all(&foreign)?;
+        let inode = fs::metadata(&root)?.ino();
+        verify_cgroup(&root, inode, &scope)?;
+        assert!(verify_cgroup(&root, inode, &root).is_err());
+        assert!(verify_cgroup(&root, inode, &foreign).is_err());
+
+        fs::rename(&root, parent.join("old-actions"))?;
+        fs::create_dir_all(&scope)?;
+        assert!(verify_cgroup(&root, inode, &scope).is_err());
+        Ok(())
+    }
 
     #[test]
     fn endpoint_addresses_require_complete_protection() {
