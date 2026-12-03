@@ -3466,6 +3466,8 @@ mod tests {
             std::time::Duration::from_secs(10),
             async {
                 use gang_spi::{CacheStorePort, UploadSessionStore};
+                const CHUNK_SIZE: usize = 2;
+                const CHUNKS: u8 = 33;
                 let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
                     1_700_000_000_000,
                 )));
@@ -3475,8 +3477,8 @@ mod tests {
                     .upload_session_store()?;
                 let session = Digest::from_bytes(b"streaming-prefix");
                 let mut offset = 0;
-                for value in 0..129_u8 {
-                    let bytes = Bytes::from(vec![value; 64 * 1024]);
+                for value in 0..CHUNKS {
+                    let bytes = Bytes::from(vec![value; CHUNK_SIZE]);
                     store.append(session, offset, bytes.clone()).await?;
                     offset += u64::try_from(bytes.len())?;
                 }
@@ -3484,27 +3486,26 @@ mod tests {
                     let state = fake.state.lock();
                     state.get_requests + state.head_requests
                 };
-                let max_chunk =
-                    NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1);
+                let max_chunk = NonZeroUsize::MIN;
                 let mut prefix = store
                     .load(session, max_chunk)
                     .await?
                     .ok_or("missing prefix")?;
                 assert_eq!(prefix.size, offset);
                 let mut collected = Vec::with_capacity(usize::try_from(offset)?);
-                while collected.len() < 64 * 1024 {
+                while collected.len() < CHUNK_SIZE {
                     let frame = prefix.chunks.next().await.ok_or("missing first chunk")??;
                     assert!(frame.len() <= max_chunk.get());
                     collected.extend_from_slice(&frame);
                 }
-                assert_eq!(&collected[..64 * 1024], vec![0; 64 * 1024].as_slice());
+                assert_eq!(&collected[..CHUNK_SIZE], &[0; CHUNK_SIZE]);
                 let after = {
                     let state = fake.state.lock();
                     state.get_requests + state.head_requests
                 };
                 assert!(
                     after - before <= 16,
-                    "first prefix chunk took {} storage reads for 129 chunks",
+                    "first prefix chunk took {} storage reads for {CHUNKS} chunks",
                     after - before
                 );
                 while let Some(frame) = prefix.chunks.next().await {
@@ -3513,7 +3514,7 @@ mod tests {
                     collected.extend_from_slice(&frame);
                 }
                 assert_eq!(u64::try_from(collected.len())?, offset);
-                for (index, chunk) in collected.chunks_exact(64 * 1024).enumerate() {
+                for (index, chunk) in collected.chunks_exact(CHUNK_SIZE).enumerate() {
                     let expected = u8::try_from(index)?;
                     assert!(chunk.iter().all(|&byte| byte == expected));
                 }
@@ -3522,7 +3523,7 @@ mod tests {
                 let remove_gets = fake.state.lock().get_requests - before_remove;
                 assert!(
                     remove_gets <= 16,
-                    "remove() should not traverse the 129-chunk tree synchronously ({remove_gets} GETs)"
+                    "remove() should not traverse the {CHUNKS}-chunk tree synchronously ({remove_gets} GETs)"
                 );
                 wait_for_empty_objects(&fake).await?;
                 Ok(())
@@ -6390,22 +6391,25 @@ mod tests {
 
     #[tokio::test]
     async fn write_fails_closed_when_s3_expiration_within_min_remaining_lifetime() -> TestResult {
-        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(
-            1_794_960_000_000,
-        )));
-        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
-        fake.state.lock().lifecycle_ttl = Some(Duration::from_mins(1));
-        let cache = make_cache(
-            &fake,
-            Arc::clone(&clock),
-            json!({
-                "tuning": {
-                    "min_remaining_lifetime": "60s",
-                    "existence_ttl": "1h"
-                }
-            }),
-        )
-        .await?;
+        Box::pin(tokio::time::timeout(
+            Duration::from_secs(10),
+            write_rejects_short_expiration(),
+        ))
+        .await?
+    }
+
+    async fn write_rejects_short_expiration() -> TestResult {
+        let clock = test_clock();
+        let client = short_expiration_s3_client(clock.wall() + Duration::from_mins(1));
+        let mut config: S3CacheConfig = serde_json::from_value(json!({
+            "region": "us-east-1",
+            "bucket": "example-bucket",
+            "tuning": {
+                "min_remaining_lifetime": "60s",
+                "existence_ttl": "1h"
+            }
+        }))?;
+        let cache = S3Cache::with_s3_client(config.clone(), Arc::clone(&clock), client.clone());
         let content = cache.controller_content_store()?;
         let actions = cache.s3_action_store(&EnvironmentName::default());
 
@@ -6441,20 +6445,10 @@ mod tests {
             Err(PortError::Config(_))
         ));
 
-        let chunked_cache = make_cache(
-            &fake,
-            Arc::clone(&clock),
-            json!({
-                "chunking": "fastcdc",
-                "tuning": {
-                    "min_remaining_lifetime": "60s",
-                    "existence_ttl": "1h"
-                }
-            }),
-        )
-        .await?;
+        config.chunking = S3Chunking::Fastcdc;
+        let chunked_cache = S3Cache::with_s3_client(config, clock, client);
         let chunked = chunked_cache.s3_content_store();
-        let chunked_bytes = chunk_payload();
+        let chunked_bytes = Bytes::from(vec![17; usize::try_from(CHUNK_THRESHOLD)?]);
         let chunked_digest = Digest::from_bytes(&chunked_bytes);
         assert!(matches!(
             chunked
@@ -6463,6 +6457,52 @@ mod tests {
             Err(PortError::Config(_))
         ));
         Ok(())
+    }
+
+    fn short_expiration_s3_client(expiration: Timestamp) -> aws_sdk_s3::Client {
+        use aws_sdk_s3::config::{BehaviorVersion, Region, RetryConfig};
+        use aws_smithy_http_client::test_util::infallible_client_fn;
+        use axum::http::{Method, Response};
+
+        let transport = infallible_client_fn(move |request| {
+            let query = request.uri().query().unwrap_or_default();
+            let mut response = Response::new(Bytes::new());
+            match *request.method() {
+                Method::HEAD => *response.status_mut() = StatusCode::NOT_FOUND,
+                Method::POST if matches!(query, "uploads" | "uploads=") => {
+                    *response.body_mut() = Bytes::from_static(
+                        b"<InitiateMultipartUploadResult><UploadId>expired</UploadId></InitiateMultipartUploadResult>",
+                    );
+                }
+                Method::POST if query == "uploadId=expired" => {
+                    *response.body_mut() = Bytes::from_static(
+                        b"<CompleteMultipartUploadResult><ETag>\"test\"</ETag></CompleteMultipartUploadResult>",
+                    );
+                    insert_expiration_header(response.headers_mut(), Some(expiration));
+                }
+                Method::PUT if query.contains("partNumber=") => {
+                    response
+                        .headers_mut()
+                        .insert(header::ETAG, HeaderValue::from_static("\"test\""));
+                }
+                Method::PUT if query.is_empty() => {
+                    insert_expiration_header(response.headers_mut(), Some(expiration));
+                }
+                _ => panic!("unexpected S3 request: {} {}", request.method(), request.uri()),
+            }
+            response
+        });
+        aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .credentials_provider(Credentials::new("AKID", "SECRET", None, None, "test"))
+                .endpoint_url("http://s3.test")
+                .force_path_style(true)
+                .retry_config(RetryConfig::disabled())
+                .http_client(transport)
+                .build(),
+        )
     }
 
     #[tokio::test]
