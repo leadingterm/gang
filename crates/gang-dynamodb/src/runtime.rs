@@ -56,11 +56,16 @@ async fn exercise(control: Handle, data: Handle) -> TestResult {
     // These real HTTP requests execute Host::observe's repository operation on the data runtime.
     // They are the first calls on `database`, so they establish its shared SDK pooled socket.
     let (arrival, release) = fake.hold_next_request();
-    let first = tokio::spawn(observe(public.address));
-    arrival.await?;
-    observe(public.address).await?;
-    let _ = release.send(());
-    first.await??;
+    let first = observe(public.address);
+    let second = async {
+        arrival.await?;
+        observe(public.address).await?;
+        let _ = release.send(());
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    let (first, second) = tokio::join!(first, second);
+    first?;
+    second?;
     assert_eq!(
         fake.connections() - before,
         1,
