@@ -41,6 +41,8 @@ members = [
     "crates/gang-ui",
     "crates/gang-wire",
     "crates/gang-worker",
+    "crates/unix-ready",
+    "crates/vfs-fuse",
     "crates/vfs-mount",
     "crates/vfs-store",
     "crates/vfs-testkit",
@@ -238,6 +240,7 @@ p256 = { features = [
 parking_lot = "0.12"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2"
+polyfuse-kernel = "0.2.0"
 proc-macro2 = "1.0.106"
 proxy-header = "0.1.3"
 prost = { default-features = false, features = [
@@ -342,6 +345,7 @@ ts-rs = { default-features = false, features = [
 ], version = "12.0.1" }
 tungstenite = { default-features = false, features = ["handshake"], version = "0.30" }
 unicode-width = "0.2"
+unix-ready = { path = "crates/unix-ready" }
 url = { features = [
     "serde",
 ], version = "2.5.8" }
@@ -353,5 +357,6 @@ webpki-roots = "1"
 x509-cert = { features = [
     "pem",
 ], version = "0.3" }
+zerocopy = "0.8.26"
 zeroize = "1"
 zstd = "0.14"

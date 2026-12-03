@@ -1,0 +1,27 @@
+[package]
+name = "vfs-fuse"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+polyfuse-kernel = { workspace = true }
+rustix = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+unix-ready = { workspace = true }
+vfs-mount = { workspace = true }
+vfs-view = { workspace = true }
+zerocopy = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+vfs-testkit = { workspace = true }

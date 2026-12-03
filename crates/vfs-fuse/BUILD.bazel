@@ -1,0 +1,11 @@
+load("//bazel/rust:defs.bzl", "workspace_rust_library")
+
+workspace_rust_library(
+    name = "vfs_fuse",
+    dev_deps = ["//crates/vfs-testkit:vfs_testkit"],
+    deps = [
+        "//crates/unix-ready:unix_ready",
+        "//crates/vfs-mount:vfs_mount",
+        "//crates/vfs-view:vfs_view",
+    ],
+)

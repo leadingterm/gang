@@ -9,6 +9,9 @@ use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::ptr;
 
+use tokio::io::Interest;
+use unix_ready::AsyncDescriptor;
+
 /// Returns the operating system's reported physical memory in bytes.
 ///
 /// # Errors
@@ -60,9 +63,7 @@ pub fn physical_memory() -> io::Result<gang_types::Bytes> {
 }
 
 /// An asynchronously readable owned pipe. Dropping the reader closes its descriptor.
-pub struct PipeReader {
-    fd: tokio::io::unix::AsyncFd<OwnedFd>,
-}
+pub struct PipeReader(AsyncDescriptor);
 
 impl PipeReader {
     /// Configures and registers an owned pipe for asynchronous reads.
@@ -71,12 +72,7 @@ impl PipeReader {
     ///
     /// Returns an I/O error if configuring or registering the descriptor fails.
     pub fn new(fd: OwnedFd) -> io::Result<Self> {
-        let flags = rustix::fs::fcntl_getfl(&fd)?;
-        rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)?;
-        // SAFETY: The owned descriptor remains open and unchanged until AsyncFd deregisters
-        // on drop. It never escapes this type, and neither get_mut nor into_inner is used.
-        let fd = unsafe { tokio::io::unix::AsyncFd::register(fd) }?;
-        Ok(Self { fd })
+        AsyncDescriptor::new(fd).map(Self)
     }
 
     /// Reads into `buffer` without blocking an executor thread.
@@ -90,21 +86,11 @@ impl PipeReader {
         if buffer.is_empty() {
             return Ok(0);
         }
-        loop {
-            let mut ready = match self.fd.readable().await {
-                Ok(ready) => ready,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            };
-            match ready
-                .try_io(|fd| rustix::io::read(fd.get_ref(), &mut *buffer).map_err(io::Error::from))
-            {
-                Ok(Ok(count)) => return Ok(count),
-                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) => {}
-            }
-        }
+        self.0
+            .io(Interest::READABLE, |fd| {
+                rustix::io::read(fd, &mut *buffer).map_err(Into::into)
+            })
+            .await
     }
 }
 

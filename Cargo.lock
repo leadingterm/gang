@@ -2276,6 +2276,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "unix-ready",
 ]
 
 [[package]]
@@ -3778,6 +3779,15 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "polyfuse-kernel"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fcc06bee37fe7e4f2a493d99e61f98ca0ec203416a48d33186bb37e0f8cbcdbb"
+dependencies = [
+ "zerocopy",
+]
 
 [[package]]
 name = "portable-atomic"
@@ -5302,6 +5312,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
+name = "unix-ready"
+version = "0.4.9"
+dependencies = [
+ "rustix",
+ "tokio",
+]
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5368,6 +5386,26 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vfs-fuse"
+version = "0.4.9"
+dependencies = [
+ "bytes",
+ "futures",
+ "parking_lot",
+ "polyfuse-kernel",
+ "rustix",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "unix-ready",
+ "vfs-mount",
+ "vfs-testkit",
+ "vfs-view",
+ "zerocopy",
+]
 
 [[package]]
 name = "vfs-mount"

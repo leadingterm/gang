@@ -14,7 +14,7 @@
    - Rust Edition `2024`, toolchain `1.97.1` pinned through `rules_rust` in `MODULE.bazel`.
    - Single flat `src/*.rs` layer per crate; zero `#[path]` attributes; acyclic intra-crate module DAGs.
    - Pure-exports `src/lib.rs` facades (`//!` docs, inner attributes, `mod` declarations, and `pub use` re-exports only).
-   - `unsafe_code = deny` (expected, with a reason, only in `crates/gang-os/src/sys.rs`) and `missing_docs = deny` live in `[workspace.lints]` of `Cargo.toml`, which every member inherits and Bazel reads per crate through rules_rust's `extract_cargo_lints`; system calls go through safe wrappers (`rustix`).
+   - `unsafe_code = deny` (expected only in the files designated by `# gazelle:arch_unsafe_allowed` in root `BUILD.bazel`, with a reason) and `missing_docs = deny` live in `[workspace.lints]` of `Cargo.toml`, which every member inherits and Bazel reads per crate through rules_rust's `extract_cargo_lints`; system calls go through safe wrappers (`rustix`).
    - `std::rc::Rc`, `std::rc::Weak`, and `std::cell::RefCell` banned; zero `Arc<T>` on domain values; lexical `&mut self` state machines in Ring 2.
    - Strong types for configuration: durations (`"10m"`) parse into `std::time::Duration`, sizes (`"29GiB"`) into `gang_types::Bytes`, and names into newtypes.
    - Configurability: every behavioural tunable (timeouts, intervals, budgets, headroom, retry and refetch limits, grace periods, size caps, feature toggles) is a typed field of its owner's configuration section with a documented default; toggles are enums, not bools; no tunable value is hard-coded.
@@ -50,6 +50,7 @@ Normal and build dependencies on workspace crates must point to a strictly lower
 | `gang-macros` | `0_kernel` | `0` | Proc macros `compose!`, `#[port]` (default bodies, `#[optional]`) and `#[settings]`, and the `FleetOptions`, `Fix` and `PortFailure` derives; no first-party dependency |
 | `gang-types` | `0_kernel` | `1` | Identifiers, `Identity`, `Principal`, `Isa`, `Bytes`, `AuthenticationSettings`, name newtypes; sizes and `10m` durations parse through `QuantityError` |
 | `gang-clock` | `0_kernel` | `2` | Monotonic and wall clock port |
+| `unix-ready` | `0_kernel` | `2` | Product-neutral Tokio readiness for owned Unix descriptors |
 | `gang-wire` | `0_kernel` | `3` | Wire schemas: the certificate, token, revocation and scaling-audit endpoint bodies, and the live state, session, principal and role schemas of the dashboard |
 | `gang-os` | `0_kernel` | `3` | Kernel-ring OS layer (unix): private files and directories, atomic writes, filesystem space, advisory file locks, process-group signalling, logged spawning and shutdown signals; the one `PathIo` error shape |
 | `gang-config` | `1_domain_ports` | `10` | `GangConfig<P: PluginSet>`, fleet policies, listen addresses, `[server]` transport, `[authentication.*]`, `[[server.roles]]`, `[dashboard]` (viewer limits, refresh intervals and the optional `[dashboard.login]`), and the fixed execution section |
@@ -63,6 +64,7 @@ Normal and build dependencies on workspace crates must point to a strictly lower
 | `gang-authn` | `3_driven_adapters` | `30` | Authentication plugins: `token` (`[authentication.clients.token]`: ES256 bearer JWTs minted after an identity-provider proof and verified locally), `mtls` (`[authentication.workers.mtls]`: worker certificates from the CA; `provider` names the accepted proof), and `none`; the per-surface `RequestGate` with the revoked-principal check |
 | `gang-aws` | `3_driven_adapters` | `30` | Provisioner, cache, and signer plugins: `Aws` (`[provisioner.aws]`: EC2 Spot ASG compute, warm pool release, on-demand fallback group, IMDSv2 lifecycle, adoption of the instance-store NVMe scratch volume prepared by `gang-scratch.service` (RAID0, XFS with reflink), STS workload credentials), `S3Cache` (`[cache.s3]`), `KmsSigner` (`[signer.kms]`: KMS CA signing) |
 | `gang-aws-sdk` | `3_driven_adapters` | `29` | AWS SDK plumbing shared by the AWS plugins: the SDK config loader and HTTP client, `Region`, `ClientSettings`, and the mapping of SDK failures to `PortError` |
+| `vfs-fuse` | `3_driven_adapters` | `28` | FUSE adapter for virtual filesystem views |
 | `vfs-store` | `3_driven_adapters` | `28` | Product-neutral verified object storage, scoped flights, eviction, pins and transient storage |
 | `gang-cas` | `3_driven_adapters` | `29` | Local fast CAS (`DiskCas`), single-flight deduplication, tiered fast/slow store, directory tree cache, zstd codec, and controller-backed remote CAS client |
 | `gang-bwrap` | `3_driven_adapters` | `30` | Sandbox plugin: bubblewrap isolation, per-action pasta networking and host action-cgroup egress policy |

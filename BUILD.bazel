@@ -2,6 +2,14 @@ load("@aspect_gazelle_prebuilt//:def.bzl", "aspect_gazelle")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel/rust:defs.bzl", "workspace_rust_source_set")
 
+# gazelle:arch_unsafe_allowed crates/gang-os/src/sys.rs crates/unix-ready/src/descriptor.rs
+# gazelle:arch_dependency_boundary unix-ready gang- nest-
+# gazelle:arch_dependency_boundary vfs-fuse gang- nest-
+# gazelle:arch_dependency_boundary vfs-mount gang- nest-
+# gazelle:arch_dependency_boundary vfs-store gang- nest-
+# gazelle:arch_dependency_boundary vfs-testkit gang- nest-
+# gazelle:arch_dependency_boundary vfs-view gang- nest-
+
 aspect_gazelle(
     name = "gazelle",
     extensions = ["//bazel/gazelle:rust.axl"],
@@ -16,6 +24,7 @@ alias(
 )
 
 exports_files([
+    "BUILD.bazel",
     "Cargo.Bazel.lock",
     "Cargo.lock",
     "Cargo.toml",
@@ -87,6 +96,8 @@ workspace_rust_source_set(
         "crates/gang-ui",
         "crates/gang-wire",
         "crates/gang-worker",
+        "crates/unix-ready",
+        "crates/vfs-fuse",
         "crates/vfs-mount",
         "crates/vfs-store",
         "crates/vfs-testkit",

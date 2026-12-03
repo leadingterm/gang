@@ -180,6 +180,10 @@ def declare(ctx):
 
 aspect.orion_extension(
     id = "rust_package",
+    properties = {
+        "arch_dependency_boundary": aspect.Property("[]string"),
+        "arch_unsafe_allowed": aspect.Property("string"),
+    },
     prepare = prepare,
     declare = declare,
 )
