@@ -242,7 +242,8 @@ mod tests {
                 });
                 let mut request = HttpRequest::new(SdkBody::empty());
                 request.set_uri(format!("http://{address}/"))?;
-                data.spawn(async move { connector.call(request).await }).await??;
+                let response = data.spawn(async move { connector.call(request).await }).await??;
+                assert_eq!(response.status().as_u16(), 200);
                 server.await??;
                 Ok::<(), Box<dyn Error>>(())
             })
