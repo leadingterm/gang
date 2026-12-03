@@ -12,6 +12,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 pub(crate) const REQUEST_CAPACITY: usize = 8192;
 pub(crate) const MAX_READ: u32 = 128 * 1024;
+pub(crate) const MAX_BACKGROUND: u16 = 16;
 
 pub(crate) struct Request<'a> {
     pub(crate) header: fuse_in_header,
@@ -75,7 +76,7 @@ pub(crate) fn init_reply(req: &Request<'_>) -> io::Result<fuse_init_out> {
     Ok(fuse_init_out {
         max_readahead: init.max_readahead.min(MAX_READ),
         flags: init.flags & (FUSE_ASYNC_READ | FUSE_PARALLEL_DIROPS | FUSE_CACHE_SYMLINKS),
-        max_background: 16,
+        max_background: MAX_BACKGROUND,
         congestion_threshold: 12,
         max_write: 4096,
         time_gran: 1,

@@ -610,6 +610,7 @@ mod tests {
             inodes: NonZeroUsize::new(8).unwrap(),
             handles: NonZeroUsize::new(8).unwrap(),
             requests: NonZeroUsize::new(8).unwrap(),
+            caller_tasks: NonZeroUsize::MIN,
         }
     }
     fn request(opcode: u32, body: &[u8]) -> Request<'_> {
