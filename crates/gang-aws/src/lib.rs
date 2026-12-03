@@ -31,6 +31,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod admission;
 mod autoscaling;
 mod cache;
 mod cloudwatch;
@@ -45,8 +46,10 @@ mod group;
 mod identity;
 mod launch_failure;
 mod lifecycle;
+mod mutation;
 mod names;
 mod plugin;
+mod retirement;
 mod s3_chunks;
 mod s3_existence;
 mod s3_store;
@@ -66,6 +69,9 @@ mod fallback_scenarios;
 
 #[cfg(test)]
 mod fleet_harness;
+
+#[cfg(test)]
+mod outcome_scenarios;
 
 #[cfg(test)]
 mod test_support;

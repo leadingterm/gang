@@ -1,6 +1,6 @@
 # ADR-44: One leader schedules and autoscales
 
-Status: Accepted, as amended by ADR-59: planned handoff drains and exits the old process; fresh services require controller admission.
+Status: Accepted, as amended by ADR-59. The AWS fleet mutation fence is partly superseded by [ADR-65](adr-65-fleet-retirement.md): the local lease fences dispatch, not AWS commit.
 
 ## Context
 - The scheduler and worker registry are process-local. Multiple control loops would compete to change fleet capacity.

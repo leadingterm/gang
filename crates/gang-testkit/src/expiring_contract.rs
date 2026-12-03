@@ -984,6 +984,106 @@ pub async fn apply_rejects_invalid_leases<D: ExpiringRecordPort + LeaderLeasePor
     Ok(())
 }
 
+/// Admission and retirement conditions arbitrate atomically in the fenced record store.
+///
+/// # Errors
+/// Returns a database error.
+///
+/// # Panics
+/// Panics if a rejected condition modifies any record or a stale version replaces a tombstone.
+pub async fn apply_conditions_are_atomic<D: ExpiringRecordPort + LeaderLeasePort>(
+    database: &D,
+) -> TestResult {
+    let lease = acquired(database).await?;
+    let worker = key(RecordKind::WorkerLifecycle, 1);
+    let side_effect = key(RecordKind::WorkerLifecycle, 2);
+    let expiry = ts(30_000);
+    let conditional = |expected: Option<u64>, body: &'static [u8]| RecordChange::PutIfVersion {
+        key: worker,
+        expected: expected.map(RecordVersion::new),
+        body,
+        expires_at: expiry,
+    };
+    assert_eq!(
+        database
+            .apply(
+                &lease,
+                RecordBatchSeq::new(1),
+                RecordVersion::new(101),
+                ts(2),
+                &[conditional(None, b"serving")]
+            )
+            .await?,
+        ApplyRecords::Applied,
+    );
+    let competing_recovery = [
+        RecordChange::Put {
+            key: side_effect,
+            body: b"must roll back",
+            expires_at: expiry,
+        },
+        conditional(None, b"retiring"),
+    ];
+    assert_eq!(
+        database
+            .apply(
+                &lease,
+                RecordBatchSeq::new(4),
+                RecordVersion::new(102),
+                ts(3),
+                &competing_recovery
+            )
+            .await?,
+        ApplyRecords::Fenced,
+    );
+    assert_eq!(database.get(&side_effect, ts(3)).await?, None);
+    assert_eq!(
+        database.get(&worker, ts(3)).await?,
+        Some(record(b"serving", 101, 30_000))
+    );
+    assert_eq!(
+        database
+            .apply(
+                &lease,
+                RecordBatchSeq::new(2),
+                RecordVersion::new(103),
+                ts(4),
+                &[conditional(Some(101), b"retiring")]
+            )
+            .await?,
+        ApplyRecords::Applied,
+    );
+    assert_eq!(
+        database
+            .apply(
+                &lease,
+                RecordBatchSeq::new(3),
+                RecordVersion::new(104),
+                ts(5),
+                &[conditional(Some(103), b"removed")]
+            )
+            .await?,
+        ApplyRecords::Applied,
+    );
+    assert_eq!(
+        database
+            .apply(
+                &lease,
+                RecordBatchSeq::new(5),
+                RecordVersion::new(105),
+                ts(6),
+                &[conditional(Some(101), b"retiring")]
+            )
+            .await?,
+        ApplyRecords::Fenced,
+    );
+    assert_eq!(
+        database.get(&worker, ts(6)).await?,
+        Some(record(b"removed", 104, 30_000))
+    );
+    Ok(())
+}
+
 /// Sequences fence out-of-order batches across renewal and reset on a new epoch.
 ///
 /// # Errors

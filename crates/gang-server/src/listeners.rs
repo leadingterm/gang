@@ -147,6 +147,7 @@ impl<L: Listener, S: CertificateSignerPort, C: Clock + 'static> Endpoint<L, S, C
                     connection: Box::new(io),
                     peer: Peer {
                         certificate: None,
+                        instance: None,
                         address: ProxyListener::<L, C>::peer_ip(&addr),
                     },
                 })
@@ -369,12 +370,13 @@ where
     ))
 }
 
-fn to_accepted<IO>(stream: RevocableStream<IO>) -> Accepted
+fn to_accepted<IO>(stream: RevocableStream<tokio_rustls::server::TlsStream<IO>>) -> Accepted
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let peer = Peer {
         certificate: stream.peer_serial().cloned(),
+        instance: stream.peer_leaf_der().and_then(gang_mtls::ec2_instance),
         address: stream.address(),
     };
     Accepted {

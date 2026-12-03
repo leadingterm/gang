@@ -98,6 +98,7 @@ pub async fn client_certificate(
             csr: &csr,
             provider: &provider_name,
             principal: &principal_name,
+            instance: None,
             lifetime: CLIENT_CERTIFICATE_LIFETIME,
         })
         .await

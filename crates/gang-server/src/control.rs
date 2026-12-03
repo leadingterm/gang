@@ -1,6 +1,7 @@
 //! The autoscaler's control loop: each pass snapshots the scheduler and the fleets, reconciles,
 //! and applies the resulting plan through the ports.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -12,16 +13,18 @@ use gang_reconciler::{
     Action, FleetPass, HostedSnapshot, PassTime, Plan, PlanStep, Reconciler, SourceProfiles,
 };
 use gang_spi::{
-    ExpiringRecordPort, Fence, FleetInfrastructureEvent, FleetSupply, InfrastructureEventKind,
-    Insert, LeaseLapsed, PortError, ProvisionerPort, Record, RecordId, RecordKey, RecordKind,
-    RecordVersion, RecordedScalingEvent, RunError, ScalingAuditEvent, ScalingEventKind,
-    SchedulerPort, SchedulerSnapshot, StateRepositoryPort, Subject, WorkerState,
+    ExpiringRecordPort, Fence, FleetInfrastructureEvent, FleetMutationUnsettled, FleetSupply,
+    InfrastructureEventKind, Insert, LeaseLapsed, PortError, ProvisionerPort, Record, RecordId,
+    RecordKey, RecordKind, RecordVersion, RecordedScalingEvent, RemovalCause, RemovalIntent,
+    ScalingAuditEvent, ScalingEventKind, SchedulerPort, SchedulerSnapshot, StateRepositoryPort,
+    Subject, WorkerRetirementPath, WorkerState,
 };
 use gang_state::PassStatus;
 use gang_types::{FleetName, InstanceId, InstanceLifecycle, NonZeroDuration, WorkerId};
 use gang_wire::SkipReason;
 
 use crate::publish::StatePublisher;
+use crate::worker_lifecycle::{Presence, WorkerLifecycle};
 
 /// What one control pass did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +111,10 @@ pub(crate) struct ControlLoop<'a, P: PluginSet, F, S, R, C> {
     repository: &'a R,
     clock: &'a C,
     fence: Fence,
+    lifecycle: Option<(
+        &'a WorkerLifecycle,
+        tokio::sync::watch::Sender<Option<Presence>>,
+    )>,
     /// Receives the state of each pass and of each recorded event, when set.
     publisher: Option<StatePublisher>,
 }
@@ -181,6 +188,7 @@ where
             repository,
             clock,
             fence,
+            lifecycle: None,
             publisher: None,
         }
     }
@@ -189,6 +197,16 @@ where
     #[must_use]
     pub(crate) fn with_publisher(mut self, publisher: StatePublisher) -> Self {
         self.publisher = Some(publisher);
+        self
+    }
+
+    pub(crate) fn with_worker_lifecycle(
+        mut self,
+        lifecycle: &'a WorkerLifecycle,
+        presence: tokio::sync::watch::Sender<Option<Presence>>,
+    ) -> Self {
+        self.configured_fleets = true;
+        self.lifecycle = Some((lifecycle, presence));
         self
     }
 
@@ -255,6 +273,32 @@ where
                 SkipReason::SchedulerUnavailable
             })?;
         self.hosted.replace(&mut self.incoming);
+        if let Some((_, presence)) = &self.lifecycle {
+            let mut live = HashSet::new();
+            for pass in &self.passes {
+                for member in &pass.supply.instances {
+                    if self
+                        .hosted
+                        .workers_on(&pass.policy.name, &member.id)
+                        .next()
+                        .is_some()
+                    {
+                        live.insert((pass.policy.name.clone(), member.id.clone()));
+                    }
+                }
+                live.extend(
+                    pass.handover_protected
+                        .iter()
+                        .cloned()
+                        .map(|id| (pass.policy.name.clone(), id)),
+                );
+            }
+            presence.send_replace(Some(Presence {
+                at: time.now,
+                wall: time.wall,
+                live,
+            }));
+        }
         if self.record_infrastructure(time.wall).await {
             self.record_worker_changes(time.wall).await;
         }
@@ -724,13 +768,9 @@ where
         for (config, pass) in self.configs.iter().zip(self.passes.iter_mut()) {
             let provisioner = self.provisioner;
             let fleet = config.fleet();
-            match self
-                .fence
-                .run(async |held| provisioner.converge(held, fleet).await)
-                .await
-            {
+            match provisioner.reconcile_fleet(&self.fence, fleet).await {
                 Ok(()) => {}
-                Err(error @ RunError::Lapsed(_)) => {
+                Err(PortError::Unavailable(error)) if error.is::<LeaseLapsed>() => {
                     tracing::debug!(fleet = %config.policy.name, %error, "leadership lapsed; skipping pass");
                     self.pass_error.get_or_insert_with(|| {
                         format!("fleet {} converge: {error}", config.policy.name)
@@ -777,17 +817,54 @@ where
     async fn apply_plan(&mut self) -> PassOutcome {
         let mut applied = 0;
         let mut failed = 0;
+        let managed = self.provisioner.requires_retirement_approval();
         for (index, step) in self.plan.steps.iter().enumerate() {
-            match Self::apply(
-                self.provisioner,
-                self.scheduler,
-                &self.configs,
-                step,
-                &self.fence,
-            )
-            .await
+            if managed && let Action::CancelDrain(worker, _) = &step.action {
+                match self.can_cancel_drain(step.fleet, worker).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, %worker, "cannot verify worker can resume admission");
+                        continue;
+                    }
+                }
+            }
+            let result = if let Action::Terminate { instance, mode, .. } = &step.action
+                && managed
             {
+                match self.authorize_retirement(step.fleet, instance, *mode).await {
+                    Ok(ManagedRemoval::Observed) => Ok(()),
+                    Ok(progress) => {
+                        if progress == ManagedRemoval::Authorized
+                            && !self
+                                .pending_terminations
+                                .iter()
+                                .any(|pending| termination_matches(pending, step.fleet, instance))
+                        {
+                            self.pending_terminations.push(step.clone());
+                        }
+                        self.reconciler.forget_order(step.fleet, instance);
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                Self::apply(
+                    self.provisioner,
+                    self.scheduler,
+                    &self.configs,
+                    step,
+                    &self.fence,
+                )
+                .await
+            };
+            match result {
                 Ok(()) => {
+                    tracing::info!(
+                        action = action_label(&step.action),
+                        outcome = "ok",
+                        control_step_outcomes = 1
+                    );
                     if let Action::Terminate { instance, .. } = &step.action {
                         self.pending_terminations
                             .retain(|pending| !termination_matches(pending, step.fleet, instance));
@@ -808,6 +885,7 @@ where
                 Err(PortError::NotFound(Subject::Worker(worker))) => {
                     tracing::debug!(worker = ?worker, "worker not found; skipping drain step");
                 }
+                Err(PortError::Unavailable(error)) if error.is::<FleetMutationUnsettled>() => {}
                 Err(PortError::Unavailable(error))
                     if matches!(
                         &step.action,
@@ -842,7 +920,7 @@ where
                         }
                         self.reconciler.forget_order(step.fleet, instance);
                     }
-                    tracing::warn!(?step, %error, "control step failed");
+                    tracing::warn!(?step, %error, action = action_label(&step.action), outcome = "failed", control_step_outcomes = 1, "control step failed");
                     self.pass_error.get_or_insert_with(|| {
                         format!(
                             "fleet {} {:?}: {error}",
@@ -854,6 +932,114 @@ where
             }
         }
         PassOutcome::Completed { applied, failed }
+    }
+
+    async fn can_cancel_drain(&self, fleet: usize, worker: &WorkerId) -> Result<bool, PortError> {
+        let Some((lifecycle, _)) = self.lifecycle.as_ref() else {
+            return Ok(false);
+        };
+        let pass = &self.passes[fleet];
+        let Some(member) = pass
+            .supply
+            .instances
+            .iter()
+            .find(|member| worker.instance_name() == Some(member.id.as_str()))
+        else {
+            return Ok(false);
+        };
+        if self
+            .pending_terminations
+            .iter()
+            .any(|step| termination_matches(step, fleet, &member.id))
+        {
+            return Ok(false);
+        }
+        let incarnation = gang_spi::FleetIncarnation {
+            fleet: pass.policy.name.clone(),
+            instance: member.id.clone(),
+            launched_at: member.launched_at,
+        };
+        lifecycle.can_resume(self.repository, &incarnation).await
+    }
+
+    async fn authorize_retirement(
+        &self,
+        fleet_index: usize,
+        instance: &InstanceId,
+        mode: gang_spi::TerminationMode,
+    ) -> Result<ManagedRemoval, PortError> {
+        let pass = &self.passes[fleet_index];
+        let Some(member) = pass
+            .supply
+            .instances
+            .iter()
+            .find(|member| &member.id == instance)
+        else {
+            return Ok(ManagedRemoval::Observed);
+        };
+        let Some(worker_index) = self.hosted.workers_on(&pass.policy.name, instance).next() else {
+            return Ok(ManagedRemoval::Pending);
+        };
+        let worker = &self.hosted.snapshot().workers[worker_index];
+        let Some(approval) = self
+            .scheduler
+            .retire_worker(&worker.id, member.launched_at)
+            .await?
+        else {
+            return Ok(ManagedRemoval::Pending);
+        };
+        let fleet = self.configs[fleet_index].fleet();
+        let Some((lifecycle, _)) = &self.lifecycle else {
+            return Err(PortError::Unsupported {
+                operation: "durable worker retirement",
+            });
+        };
+        let member = self
+            .provisioner
+            .verify_retirement(&self.fence, fleet, &approval)
+            .await?;
+        let (mut cause, path) = match approval.path {
+            WorkerRetirementPath::Acknowledged => (RemovalCause::Acknowledged, "ack"),
+            WorkerRetirementPath::Legacy => (RemovalCause::Legacy, "legacy"),
+        };
+        let mode = if let Some(evacuation) = approval.evacuation {
+            if evacuation == gang_spi::WorkerEvacuation::SpotInterruption {
+                cause = RemovalCause::SpotInterruption;
+            }
+            gang_spi::TerminationMode::Replace
+        } else {
+            mode
+        };
+        let intent = RemovalIntent {
+            epoch: approval.epoch,
+            mode,
+            cause,
+        };
+        if !lifecycle
+            .retire(
+                self.repository,
+                member,
+                Some(approval.session_version),
+                intent,
+            )
+            .await?
+        {
+            return Ok(ManagedRemoval::Pending);
+        }
+        if cause == RemovalCause::SpotInterruption {
+            tracing::info!(
+                reason = "spot_interruption",
+                involuntary_worker_losses = 1,
+                "worker retirement committed"
+            );
+        } else {
+            tracing::info!(
+                path,
+                voluntary_retirements = 1,
+                "worker retirement committed"
+            );
+        }
+        Ok(ManagedRemoval::Authorized)
     }
 
     /// Applies one step through the port that owns it.
@@ -877,10 +1063,7 @@ where
         match &step.action {
             Action::ScaleOut { to, .. } | Action::Withdraw { to, .. } => {
                 let fleet = configs[step.fleet].fleet();
-                fence
-                    .run(async |held| provisioner.set_desired_capacity(held, fleet, *to).await)
-                    .await
-                    .map_err(PortError::from)
+                provisioner.reconcile_capacity(fence, fleet, *to).await
             }
             Action::StartDrain { worker, .. } | Action::ReinforceDrain(worker) => {
                 Self::set_draining(scheduler, configs, step.fleet, worker, true).await
@@ -942,6 +1125,25 @@ where
                 Err(event)
             }
         }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ManagedRemoval {
+    Pending,
+    Authorized,
+    Observed,
+}
+
+fn action_label(action: &Action) -> &'static str {
+    match action {
+        Action::ScaleOut { .. } => "scale_out",
+        Action::Withdraw { .. } => "withdraw",
+        Action::StartDrain { .. } => "start_drain",
+        Action::ReinforceDrain(_) => "reinforce_drain",
+        Action::ReplaceInstance(_) => "replace_instance",
+        Action::CancelDrain(..) => "cancel_drain",
+        Action::Terminate { .. } => "terminate",
     }
 }
 

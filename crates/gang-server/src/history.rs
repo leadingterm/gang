@@ -2,14 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use gang_clock::Timestamp;
 use gang_spi::{
     ApplyRecords, ExpiringRecordPort, LearnedHistory, Lease, MAX_RECORD_BODY_BYTES,
-    MAX_RECORD_BODY_BYTES_PER_BATCH, MAX_RECORD_CHANGES, PortError, RecordBatchSeq, RecordChange,
-    RecordId, RecordKey, RecordKind, RecordVersion,
+    MAX_RECORD_BODY_BYTES_PER_BATCH, MAX_RECORD_CHANGES, PortError, RecordChange, RecordId,
+    RecordKey, RecordKind,
 };
 use ring::digest::{Context, SHA256, digest};
+
+use crate::records::RecordOrder;
 
 const BODY_LIMIT: usize = MAX_RECORD_BODY_BYTES;
 const BATCH_LIMIT: usize = MAX_RECORD_CHANGES;
@@ -70,7 +73,7 @@ pub struct LearnedHistoryStore {
     max_record_bytes: NonZeroUsize,
     heads: BTreeMap<RecordKey, Head>,
     cleanup: BTreeSet<RecordKey>,
-    sequence: u64,
+    order: Arc<RecordOrder>,
     uncertain: bool,
     prepared: BTreeMap<RecordKey, ([u8; 32], Timestamp)>,
     preserved: BTreeSet<RecordKey>,
@@ -109,11 +112,15 @@ impl LearnedHistoryStore {
     /// Use exactly one store for each newly acquired lease epoch, including all load retries.
     #[must_use]
     pub fn new(max_record_bytes: NonZeroUsize) -> Self {
+        Self::with_order(max_record_bytes, Arc::new(RecordOrder::default()))
+    }
+
+    pub(crate) fn with_order(max_record_bytes: NonZeroUsize, order: Arc<RecordOrder>) -> Self {
         Self {
             max_record_bytes,
             heads: BTreeMap::new(),
             cleanup: BTreeSet::new(),
-            sequence: 0,
+            order,
             uncertain: false,
             prepared: BTreeMap::new(),
             preserved: BTreeSet::new(),
@@ -128,22 +135,8 @@ impl LearnedHistoryStore {
         now: Timestamp,
         changes: &[RecordChange<'_>],
     ) -> Result<(), HistoryError> {
-        let version = RecordVersion::fresh().map_err(PortError::backend)?;
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or(HistoryError::Malformed)?;
         self.uncertain = true;
-        match repository
-            .apply(
-                lease,
-                RecordBatchSeq::new(self.sequence),
-                version,
-                now,
-                changes,
-            )
-            .await?
-        {
+        match self.order.apply(repository, lease, now, changes).await? {
             ApplyRecords::Applied => {
                 self.uncertain = false;
                 Ok(())
@@ -630,7 +623,10 @@ impl LearnedHistoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gang_spi::{Acquisition, ControllerId, Insert, LeaderLeasePort, Record, Remove, Replace};
+    use gang_spi::{
+        Acquisition, ControllerId, Insert, LeaderLeasePort, Record, RecordBatchSeq, RecordVersion,
+        Remove, Replace,
+    };
     use gang_testkit::FakeRepository;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

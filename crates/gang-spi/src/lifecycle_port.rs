@@ -22,6 +22,14 @@ pub trait NodeLifecyclePort: Send + Sync {
     /// [`PortError`] when the provisioner cannot be asked.
     async fn preemption_notice(&self) -> Result<Option<PreemptionNotice>, PortError>;
 
+    /// Whether the provider recommends replacing the node before a possible interruption.
+    ///
+    /// # Errors
+    /// Returns a provider metadata error.
+    async fn rebalance_recommended(&self) -> Result<bool, PortError> {
+        Ok(false)
+    }
+
     /// Whether the provisioner keeps this node out of service (an instance heading into, or
     /// resting in, a warm pool). A parked node does not enroll or register workers. Callers poll.
     ///
@@ -47,4 +55,13 @@ pub struct InstanceIdentity {
 pub struct PreemptionNotice {
     /// When the provisioner terminates the node.
     pub terminate_at: Timestamp,
+}
+
+/// A worker's local provider signal asking the controller to drain and replace it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerEvacuation {
+    /// A rebalance recommendation without a termination deadline.
+    RebalanceRecommendation,
+    /// The provider has announced a Spot interruption.
+    SpotInterruption,
 }

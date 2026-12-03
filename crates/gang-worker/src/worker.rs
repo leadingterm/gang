@@ -10,8 +10,8 @@ use gang_clock::{Clock, Timestamp};
 use gang_config::{InputTrees, PluginSet, SandboxFile, SandboxSelection, WorkerConfig};
 use gang_spi::{
     ActionLimitsPort, CacheStorePort, ClientTls, NodeLifecyclePort, PluginContext, PortError,
-    ProvisionerPort, SchedulerPort, ScratchVolumePort, StoreAccess, WorkerSpec, WorkerStores,
-    WorkerTls, WorkloadCredentialPort,
+    ProvisionerPort, SchedulerPort, ScratchVolumePort, StoreAccess, WorkerEvacuation, WorkerSpec,
+    WorkerStores, WorkerTls, WorkloadCredentialPort,
 };
 use gang_types::ActionEnvironment;
 
@@ -86,12 +86,14 @@ pub async fn run<D: WorkerDeployment, P: PluginSet>(
         () = requested(shutdown.as_mut()) => return Ok(()),
         () = wait_until_serving(&provisioner, &clock, interval) => {}
     }
-    let (plan, _limits) =
+    let (mut plan, _limits) =
         describe::<D, P>(&provisioner, &cache, settings, build_limits, build_sandbox).await?;
+    let (evacuation, pending_evacuation) = tokio::sync::watch::channel(None);
+    plan.spec.evacuation = Some(pending_evacuation);
     let mut generation = tokio::select! {
         biased;
         () = requested(shutdown.as_mut()) => return Ok(()),
-        () = preemption(&provisioner, &clock, &plan) => return Ok(()),
+        () = preemption(&provisioner, &clock, &plan, &evacuation) => return Ok(()),
         generation = async {
             match &transport {
                 Transport::Plain => Ok::<_, WorkerError>(Generation::Plain),
@@ -126,7 +128,7 @@ pub async fn run<D: WorkerDeployment, P: PluginSet>(
             end = Some(tokio::select! {
                 biased;
                 () = requested(shutdown.as_mut()) => End::Shutdown,
-                () = preemption(&provisioner, &clock, &plan) => End::Preempted,
+                () = preemption(&provisioner, &clock, &plan, &evacuation) => End::Preempted,
                 next = async {
                     match &generation {
                         Generation::Mutual { enroller, current } =>
@@ -301,6 +303,8 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         properties,
         lifetime,
         work_directory: layout.work_directory(),
+        retirement_marker: Some(layout.retirement_marker()),
+        evacuation: None,
         fast_cas_directory: layout.fast_cas_directory(),
         fast_cas_budget,
         trees_directory: bind_trees.then(|| layout.trees_directory()),
@@ -553,6 +557,7 @@ async fn preemption<P: NodeLifecyclePort, C, A>(
     provisioner: &P,
     clock: &impl Clock,
     plan: &Plan<C, A>,
+    evacuation: &tokio::sync::watch::Sender<Option<WorkerEvacuation>>,
 ) {
     let notice = poll_until(
         clock,
@@ -560,13 +565,26 @@ async fn preemption<P: NodeLifecyclePort, C, A>(
         move || async move {
             match provisioner.preemption_notice().await {
                 Ok(Some(notice)) => {
+                    evacuation.send_replace(Some(WorkerEvacuation::SpotInterruption));
                     tracing::info!(
                         terminate_at = notice.terminate_at.as_unix_millis(),
                         "preemption notice received"
                     );
                     Some(notice)
                 }
-                Ok(None) => None,
+                Ok(None) => {
+                    if evacuation.borrow().is_none() {
+                        match provisioner.rebalance_recommended().await {
+                            Ok(true) => {
+                                evacuation.send_replace(Some(WorkerEvacuation::RebalanceRecommendation));
+                                tracing::info!("worker rebalance recommended");
+                            }
+                            Ok(false) => {}
+                            Err(error) => tracing::warn!(%error, "rebalance recommendation check failed"),
+                        }
+                    }
+                    None
+                }
                 Err(error) => {
                     tracing::warn!(error = %gang_types::error_chain(&error), "preemption check failed");
                     None

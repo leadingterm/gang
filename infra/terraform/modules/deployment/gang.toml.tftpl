@@ -165,10 +165,11 @@ providers = ${jsonencode(client_token_providers)}
 
 [authentication.workers.mtls]
 provider = "aws-workers"
+instance_identity = "aws_ec2"
 
 [identity.providers.aws-workers.oidc]
 issuer_url = ${jsonencode(issuer_url)}
 audience = ${jsonencode(workload_token_audience)}
-# The AWS worker identity is the STS subject.
+# The STS subject constrains the role; the nested claim names the EC2 instance.
 principal_claim = "sub"
 required_claims = { sub = ${jsonencode(worker_role_arn)} }${extra_config_toml != "" ? "\n\n${chomp(extra_config_toml)}" : ""}

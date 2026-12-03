@@ -35,7 +35,7 @@ mod token_plugin;
 pub use errors::TokenError;
 pub use key::TokenKey;
 pub(crate) use memo::Memo;
-pub use mtls_plugin::{Mtls, MtlsConfig};
+pub use mtls_plugin::{InstanceIdentity, Mtls, MtlsConfig};
 pub use none_plugin::{Anonymous, NoneConfig, anonymous};
 pub use token::{AUDIENCE, TokenUse, Verified, issuer_of, mint, verify};
 pub use token_plugin::{NoTokenProviders, Token, TokenConfig};

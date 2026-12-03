@@ -2,11 +2,46 @@
 
 use gang_clock::Timestamp;
 use gang_spi::{
-    ExpiringRecordPort, Insert, PortError, RecordId, RecordKey, RecordKind, RecordVersion, Remove,
-    Replace,
+    ApplyRecords, ExpiringRecordPort, Insert, Lease, PortError, RecordBatchSeq, RecordChange,
+    RecordId, RecordKey, RecordKind, RecordVersion, Remove, Replace,
 };
 use ring::digest::{SHA256, digest};
 use serde::{Serialize, de::DeserializeOwned};
+
+/// Serializes all fenced record producers for one lease epoch.
+#[derive(Debug, Default)]
+pub(crate) struct RecordOrder(tokio::sync::Mutex<u64>);
+
+impl RecordOrder {
+    pub(crate) async fn apply<R: ExpiringRecordPort>(
+        &self,
+        repository: &R,
+        lease: &Lease,
+        now: Timestamp,
+        changes: &[RecordChange<'_>],
+    ) -> Result<ApplyRecords, PortError> {
+        let version = RecordVersion::fresh().map_err(PortError::backend)?;
+        self.apply_version(repository, lease, version, now, changes)
+            .await
+    }
+
+    pub(crate) async fn apply_version<R: ExpiringRecordPort>(
+        &self,
+        repository: &R,
+        lease: &Lease,
+        version: RecordVersion,
+        now: Timestamp,
+        changes: &[RecordChange<'_>],
+    ) -> Result<ApplyRecords, PortError> {
+        let mut sequence = self.0.lock().await;
+        *sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| PortError::backend("fenced record sequence exhausted"))?;
+        repository
+            .apply(lease, RecordBatchSeq::new(*sequence), version, now, changes)
+            .await
+    }
+}
 
 /// The key for a secret without storing that secret in the database.
 pub(crate) fn key(kind: RecordKind, secret: &[u8]) -> RecordKey {

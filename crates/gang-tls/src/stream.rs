@@ -84,6 +84,19 @@ impl<S> RevocableStream<S> {
     }
 }
 
+impl<IO> RevocableStream<tokio_rustls::server::TlsStream<IO>> {
+    /// The authenticated peer's leaf certificate from the completed TLS handshake.
+    #[must_use]
+    pub fn peer_leaf_der(&self) -> Option<&[u8]> {
+        self.stream
+            .get_ref()
+            .1
+            .peer_certificates()?
+            .first()
+            .map(AsRef::as_ref)
+    }
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for RevocableStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,

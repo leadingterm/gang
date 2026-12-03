@@ -1,7 +1,35 @@
 //! SPIFFE identifiers for client certificates.
 
-use gang_types::{Principal, ProviderName, TrustDomain};
+use der::Decode;
+use gang_types::{Ec2InstanceArn, Principal, ProviderName, TrustDomain};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use x509_cert::Certificate;
+use x509_cert::ext::pkix::SubjectAltName;
+use x509_cert::ext::pkix::name::GeneralName;
+
+/// Extracts the unique EC2 instance ARN from a verified leaf certificate's URI SANs.
+/// Returns none for malformed certificates or ambiguous instance identities.
+#[must_use]
+pub fn ec2_instance(certificate_der: &[u8]) -> Option<Ec2InstanceArn> {
+    let cert = Certificate::from_der(certificate_der).ok()?;
+    let (_, san) = cert
+        .tbs_certificate()
+        .get_extension::<SubjectAltName>()
+        .ok()??;
+    let mut found = None;
+    for name in san.0 {
+        if let GeneralName::UniformResourceIdentifier(uri) = name {
+            let text = uri.as_str();
+            if text.starts_with("arn:") {
+                let instance = Ec2InstanceArn::try_from(text).ok()?;
+                if found.replace(instance).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    found
+}
 
 /// Every byte except the RFC 3986 unreserved characters, so a principal is always one path segment.
 const PRINCIPAL_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC

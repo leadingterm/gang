@@ -39,10 +39,10 @@ use gang_scheduler::{
     WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
     WorkerFailureDetail, WorkerKey, WorkerRegistration,
 };
-use gang_spi::{InputHydration, InputSource, WorkerCacheStats};
+use gang_spi::{Authenticated, InputHydration, InputSource, PortError, WorkerCacheStats};
 use gang_types::{
-    ActionEnvironment, ActionResources, AttemptId, Bytes, FleetName, InstanceId, NonZeroBytes,
-    NonZeroDuration, WorkerId,
+    ActionEnvironment, ActionResources, AttemptId, Bytes, Ec2InstanceArn, FleetName, InstanceId,
+    NonZeroBytes, NonZeroDuration, WorkerId,
 };
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
@@ -288,6 +288,8 @@ impl WorkerService for WorkerGrpcService {
         &self,
         request: Request<Streaming<proto::WorkerMessage>>,
     ) -> Result<Response<Self::ConnectStream>, Status> {
+        let caller = request.extensions().get::<Authenticated>().cloned();
+        let bound_instance = request.extensions().get::<Ec2InstanceArn>().cloned();
         let mut inbound = request.into_inner();
         let first_frame = self
             .clock
@@ -320,10 +322,12 @@ impl WorkerService for WorkerGrpcService {
             }
         };
 
+        let retirement = register_proto.retirement;
         let registration = parse_register_frame(register_proto)?;
+        let proof = authenticate_instance(caller.as_ref(), bound_instance, &registration.instance)?;
         let registered = self
             .controller
-            .register_worker(registration)
+            .register_session(registration, retirement, proof)
             .await
             .map_err(map_register_error)?;
 
@@ -349,6 +353,7 @@ impl WorkerService for WorkerGrpcService {
             kind: Some(ControllerKind::Registered(proto::Registered {
                 worker_id: registered.worker_id.as_str().to_owned(),
                 keepalive_interval: Some(duration_to_proto(self.config.keepalive_interval.get())),
+                leader_epoch: registered.leader_epoch,
             })),
         };
 
@@ -547,6 +552,15 @@ async fn dispatch_inbound_frame(
                 .map_err(|_| InboundError::ControllerClosed)
         }
         WorkerKind::KeepAlive(keep_alive) => {
+            let evacuation = match keep_alive.evacuation() {
+                proto::EvacuationReason::Unspecified => None,
+                proto::EvacuationReason::RebalanceRecommendation => {
+                    Some(gang_spi::WorkerEvacuation::RebalanceRecommendation)
+                }
+                proto::EvacuationReason::SpotInterruption => {
+                    Some(gang_spi::WorkerEvacuation::SpotInterruption)
+                }
+            };
             let cache = keep_alive.cache.map(cache_stats_from_proto);
             let memory_capacity = keep_alive.memory_capacity.map(Bytes::new);
             let inflight = keep_alive
@@ -560,6 +574,12 @@ async fn dispatch_inbound_frame(
                     })
                 })
                 .collect::<Result<Vec<_>, InboundError>>()?;
+            if let Some(evacuation) = evacuation {
+                controller
+                    .worker_evacuation(worker_key, evacuation)
+                    .await
+                    .map_err(|_| InboundError::ControllerClosed)?;
+            }
             controller
                 .worker_event(
                     worker_key,
@@ -575,6 +595,10 @@ async fn dispatch_inbound_frame(
         }
         WorkerKind::GoingAway(_) => controller
             .worker_event(worker_key, WorkerEvent::GoingAway)
+            .await
+            .map_err(|_| InboundError::ControllerClosed),
+        WorkerKind::Retired(acknowledgment) => controller
+            .worker_retired(worker_key, acknowledgment)
             .await
             .map_err(|_| InboundError::ControllerClosed),
     }
@@ -642,6 +666,39 @@ fn parse_reported_completion(
         });
     }
     Ok(parsed)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("worker certificate does not identify the registered instance")]
+struct WorkerInstanceMismatch;
+
+pub(crate) fn authenticate_instance(
+    caller: Option<&Authenticated>,
+    bound_instance: Option<Ec2InstanceArn>,
+    instance: &InstanceId,
+) -> Result<Option<(Ec2InstanceArn, Timestamp)>, Status> {
+    let Some(caller) = caller else {
+        return Ok(None);
+    };
+    match (bound_instance, caller.valid_until) {
+        (Some(arn), Some(expires)) if arn.instance() == instance => Ok(Some((arn, expires))),
+        (Some(_), _) => {
+            tracing::warn!(
+                worker_instance_mismatches = 1,
+                "worker registration rejected"
+            );
+            Err(Status::permission_denied(
+                WorkerInstanceMismatch.to_string(),
+            ))
+        }
+        (None, _) => {
+            tracing::info!(
+                unbound_worker_sessions = 1,
+                "worker may serve without retirement authority"
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn parse_register_frame(reg: proto::Register) -> Result<WorkerRegistration, Status> {
@@ -716,6 +773,13 @@ fn parse_resources(
 pub(crate) fn map_register_error(err: ControllerRegisterError) -> Status {
     match err {
         ControllerRegisterError::Closed => Status::unavailable("controller is shutting down"),
+        ControllerRegisterError::Admission(PortError::Rejected { .. }) => {
+            Status::permission_denied("worker admission rejected")
+        }
+        ControllerRegisterError::Admission(error) => {
+            tracing::debug!(%error, "worker admission unavailable");
+            Status::unavailable("worker admission unavailable")
+        }
         ControllerRegisterError::Register(RegisterError::HandingOff) => {
             Status::failed_precondition("controller is handing off leadership")
         }
@@ -1589,6 +1653,7 @@ mod tests {
             }),
             max_inflight: 4,
             single_use: false,
+            retirement: false,
             environment: Some(proto::ActionEnvironment {
                 identity: "host:test".to_owned(),
             }),

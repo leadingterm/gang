@@ -17,7 +17,7 @@ use gang_testkit::{FailingSigner, GarbageSigner, TestSigner, WrongKeySigner};
 use gang_types::{CertificateRequestPem, NonZeroDuration, Principal, ProviderName};
 use p256::ecdsa::VerifyingKey;
 use x509_cert::Certificate;
-use x509_cert::der::Decode;
+use x509_cert::der::{Decode, Encode};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{
     AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages,
@@ -102,6 +102,7 @@ async fn issue<S: CertificateSignerPort>(
         csr,
         provider: &provider,
         principal: &principal,
+        instance: None,
         lifetime,
     })
     .await
@@ -248,6 +249,38 @@ async fn client_certificate_carries_spiffe_san_and_usages() {
         ca_cert.tbs_certificate().subject()
     );
     verify_signed_by(&cert, &key);
+}
+
+#[tokio::test]
+async fn instance_binding_is_signed_alongside_the_role_identity() {
+    let (ca, key) = authority().await;
+    let (csr, _) = csr_pem(5, "untrusted-csr-name");
+    let provider = fixtures::provider();
+    let principal = Principal::try_new("arn:aws:iam::123456789012:role/worker").unwrap();
+    let instance = gang_types::Ec2InstanceArn::try_from(
+        "arn:aws:ec2:us-east-1:123456789012:instance/i-1234abcd",
+    )
+    .unwrap();
+    let issued = ca
+        .issue_client(&ClientCertificateRequest {
+            csr: &csr,
+            provider: &provider,
+            principal: &principal,
+            instance: Some(&instance),
+            lifetime: NonZeroDuration::from_hours(1),
+        })
+        .await
+        .unwrap();
+    let cert = parse_certificate(&issued.certificate);
+    verify_signed_by(&cert, &key);
+    assert_eq!(
+        gang_mtls::ec2_instance(&cert.to_der().unwrap()),
+        Some(instance)
+    );
+    let san = extension::<SubjectAltName>(&cert, SUBJECT_ALT_NAME).unwrap();
+    let role_uri = spiffe_id(&fixtures::trust_domain(), &provider, &principal);
+    assert!(san.0.iter().any(|name| matches!(name, GeneralName::UniformResourceIdentifier(uri) if uri.as_str() == role_uri)));
+    assert_eq!(san.0.len(), 2);
 }
 
 #[tokio::test]

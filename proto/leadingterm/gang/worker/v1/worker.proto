@@ -32,6 +32,8 @@ message WorkerMessage {
     KeepAlive keep_alive = 6;
     // Worker stop was requested; controller must not send new assignments.
     GoingAway going_away = 7;
+    // This generation irreversibly stopped admission and finished all attempts.
+    Retirement retired = 8;
   }
 }
 
@@ -55,6 +57,8 @@ message Register {
   bool single_use = 8;
   // Operational action environment served by this worker.
   ActionEnvironment environment = 9;
+  // The worker can durably stop admission and acknowledge irreversible retirement.
+  bool retirement = 10;
 }
 
 // Confirms that the worker has admitted an assigned attempt.
@@ -139,6 +143,8 @@ message KeepAlive {
   optional WorkerLoad load = 3;
   // Material increases in live attempt resource usage.
   repeated AttemptUsageUpdate inflight = 4;
+  // A provider signal requesting that this worker be drained and replaced.
+  EvacuationReason evacuation = 5;
 }
 
 // Worker-wide CPU load derived from consecutive samples.
@@ -202,6 +208,8 @@ message ControllerMessage {
     SetDraining set_draining = 4;
     // Ends this session after attempts finish so the worker redials the new leader.
     Rehome rehome = 5;
+    // Requests irreversible retirement; sent only to a worker that negotiated it.
+    Retirement retire = 6;
   }
 }
 
@@ -211,6 +219,16 @@ message Registered {
   string worker_id = 1;
   // Expected application keepalive interval for this session.
   google.protobuf.Duration keepalive_interval = 2;
+  // Lease epoch of this controller; absent on controllers without retirement support.
+  optional uint64 leader_epoch = 3;
+}
+
+// Correlates a retirement directive and acknowledgement on the same authenticated session.
+message Retirement {
+  // The active lease epoch associated with this session.
+  uint64 epoch = 1;
+  // Provider-observed incarnation of the physical instance registered on this session.
+  google.protobuf.Timestamp incarnation = 2;
 }
 
 // Assigns an operation attempt to execute on the worker.
@@ -328,6 +346,16 @@ enum InputFetchSource {
   INPUT_FETCH_SOURCE_DIRECT = 1;
   // Reads relayed through the controller.
   INPUT_FETCH_SOURCE_CONTROLLER = 2;
+}
+
+// Provider signals requesting evacuation of the worker.
+enum EvacuationReason {
+  // No request to drain and replace the worker.
+  EVACUATION_REASON_UNSPECIFIED = 0;
+  // A provider recommendation issued before interruption is certain.
+  EVACUATION_REASON_REBALANCE_RECOMMENDATION = 1;
+  // The provider has announced a Spot interruption.
+  EVACUATION_REASON_SPOT_INTERRUPTION = 2;
 }
 
 // Reasons a worker declines an `Assign` offer.

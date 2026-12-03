@@ -118,6 +118,11 @@ impl FakeDynamoDb {
         self.state.lock().conflict = Some(((pk.to_owned(), sk.to_owned()), count));
     }
 
+    /// Rejects the next `count` ordinary updates as conflicting with an open transaction.
+    pub fn conflict_updates_on(&self, pk: &str, sk: &str, count: usize) {
+        self.state.lock().update_conflict = Some(((pk.to_owned(), sk.to_owned()), count));
+    }
+
     /// Fails requests after the supplied total count, bounding tests of retry loops.
     pub fn fail_after_requests(&self, count: u64) {
         self.state.lock().request_limit = Some(count);
@@ -142,6 +147,7 @@ struct StateData {
     queries: u64,
     cancellation: Option<Vec<String>>,
     conflict: Option<(Key, usize)>,
+    update_conflict: Option<(Key, usize)>,
     request_limit: Option<u64>,
 }
 
@@ -229,6 +235,22 @@ async fn serve(
         );
     }
     let parsed = serde_json::from_slice::<Value>(&body);
+    if operation == Some(UPDATE_ITEM)
+        && let (Ok(request), Some((wanted, remaining))) = (&parsed, state.update_conflict.as_mut())
+        && *remaining > 0
+        && object(request, "Key")
+            .and_then(key)
+            .is_ok_and(|item| &item == wanted)
+    {
+        *remaining -= 1;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "__type": format!("{ERROR_PREFIX}TransactionConflictException"),
+                "message": "Transaction is ongoing for the item"
+            })),
+        );
+    }
     let (status, response) = match (operation, parsed) {
         (Some(operation), Ok(body)) => state.db.handle(operation, &body),
         _ => (

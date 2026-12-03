@@ -23,6 +23,7 @@ use crate::errors::AwsError;
 const IDENTITY_PATH: &str = "/latest/dynamic/instance-identity/document";
 /// Path of the spot interruption notice; absent (404) until the provisioner announces one.
 const PREEMPTION_PATH: &str = "/latest/meta-data/spot/instance-action";
+const REBALANCE_PATH: &str = "/latest/meta-data/events/recommendations/rebalance";
 /// Path of the target lifecycle state of this instance in its Auto Scaling group; absent (404)
 /// when the instance belongs to no group.
 const TARGET_LIFECYCLE_PATH: &str = "/latest/meta-data/autoscaling/target-lifecycle-state";
@@ -141,6 +142,19 @@ impl Metadata {
         }))
     }
 
+    pub(crate) async fn rebalance_recommended(&self) -> Result<bool, AwsError> {
+        match self.imds.get(REBALANCE_PATH).await {
+            Ok(body) => {
+                let notice: RebalanceNotice = serde_json::from_str(body.as_ref())
+                    .map_err(|_| AwsError::malformed(IMDS_OPERATION, "rebalance recommendation"))?;
+                preemption_time(&notice.notice_time)?;
+                Ok(true)
+            }
+            Err(error) if is_not_found(&error) => Ok(false),
+            Err(error) => Err(imds_error(error)),
+        }
+    }
+
     /// Whether the Auto Scaling group has parked this node in its warm pool: its target lifecycle
     /// state starts with `Warmed:`. A missing value or any other state is not parked.
     pub(crate) async fn parked(&self) -> Result<bool, AwsError> {
@@ -226,6 +240,12 @@ struct ControllerIdentityDocument {
 #[derive(Deserialize)]
 struct SpotInstanceAction {
     time: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RebalanceNotice {
+    notice_time: String,
 }
 
 /// The instruction set of an architecture name from the identity document.

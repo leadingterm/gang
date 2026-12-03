@@ -103,6 +103,14 @@ impl LegacyWorkerService {
         &self,
         request: Request<Streaming<UpdateForScheduler>>,
     ) -> Result<Response<BoxStream<'static, Result<UpdateForWorker, Status>>>, Status> {
+        let caller = request
+            .extensions()
+            .get::<gang_spi::Authenticated>()
+            .cloned();
+        let bound_instance = request
+            .extensions()
+            .get::<gang_types::Ec2InstanceArn>()
+            .cloned();
         let mut inbound = request.into_inner();
         let first = self
             .clock
@@ -117,9 +125,15 @@ impl LegacyWorkerService {
                 "first worker frame must be ConnectWorker",
             ));
         };
+        let registration = parse_registration(connect)?;
+        let proof = crate::worker_service::authenticate_instance(
+            caller.as_ref(),
+            bound_instance,
+            &registration.instance,
+        )?;
         let registered = self
             .controller
-            .register_worker(parse_registration(connect)?)
+            .register_session(registration, false, proof)
             .await
             .map_err(map_register_error)?;
         let loss = Arc::new(WorkerLossGuard::new(
@@ -173,7 +187,11 @@ impl LegacyWorkerService {
                             (initial, outbound, guard, true),
                         ))
                     }
-                    Some(WorkerOutbound::Assign(_) | WorkerOutbound::Kill(_)) => {
+                    Some(
+                        WorkerOutbound::Assign(_)
+                        | WorkerOutbound::Kill(_)
+                        | WorkerOutbound::Retire(_),
+                    ) => {
                         tracing::error!("unexpected directive to stale NativeLink worker");
                         guard.inbound_task.abort();
                         guard.loss.notify_lost().await;

@@ -192,6 +192,7 @@ fn authority_request<'a>(
     AuthorityRequest {
         csr,
         identity,
+        instance: None,
         lifetime: NonZeroDuration::from_mins(1),
     }
 }

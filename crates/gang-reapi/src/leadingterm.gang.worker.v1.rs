@@ -3,7 +3,7 @@
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WorkerMessage {
     /// Payload variant for a worker-to-controller message.
-    #[prost(oneof = "worker_message::Kind", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "worker_message::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub kind: ::core::option::Option<worker_message::Kind>,
 }
 /// Nested message and enum types in `WorkerMessage`.
@@ -32,6 +32,9 @@ pub mod worker_message {
         /// Worker stop was requested; controller must not send new assignments.
         #[prost(message, tag = "7")]
         GoingAway(super::GoingAway),
+        /// This generation irreversibly stopped admission and finished all attempts.
+        #[prost(message, tag = "8")]
+        Retired(super::Retirement),
     }
 }
 /// Registers a worker generation and its effective capacity and environment.
@@ -65,6 +68,9 @@ pub struct Register {
     /// Operational action environment served by this worker.
     #[prost(message, optional, tag = "9")]
     pub environment: ::core::option::Option<ActionEnvironment>,
+    /// The worker can durably stop admission and acknowledge irreversible retirement.
+    #[prost(bool, tag = "10")]
+    pub retirement: bool,
 }
 /// Confirms that the worker has admitted an assigned attempt.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -184,6 +190,9 @@ pub struct KeepAlive {
     /// Material increases in live attempt resource usage.
     #[prost(message, repeated, tag = "4")]
     pub inflight: ::prost::alloc::vec::Vec<AttemptUsageUpdate>,
+    /// A provider signal requesting that this worker be drained and replaced.
+    #[prost(enumeration = "EvacuationReason", tag = "5")]
+    pub evacuation: i32,
 }
 /// Worker-wide CPU load derived from consecutive samples.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -252,7 +261,7 @@ pub struct GoingAway {}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControllerMessage {
     /// Payload variant for a controller-to-worker message.
-    #[prost(oneof = "controller_message::Kind", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "controller_message::Kind", tags = "1, 2, 3, 4, 5, 6")]
     pub kind: ::core::option::Option<controller_message::Kind>,
 }
 /// Nested message and enum types in `ControllerMessage`.
@@ -275,6 +284,9 @@ pub mod controller_message {
         /// Ends this session after attempts finish so the worker redials the new leader.
         #[prost(message, tag = "5")]
         Rehome(super::Rehome),
+        /// Requests irreversible retirement; sent only to a worker that negotiated it.
+        #[prost(message, tag = "6")]
+        Retire(super::Retirement),
     }
 }
 /// Acknowledges worker registration on the controller.
@@ -286,6 +298,19 @@ pub struct Registered {
     /// Expected application keepalive interval for this session.
     #[prost(message, optional, tag = "2")]
     pub keepalive_interval: ::core::option::Option<::prost_types::Duration>,
+    /// Lease epoch of this controller; absent on controllers without retirement support.
+    #[prost(uint64, optional, tag = "3")]
+    pub leader_epoch: ::core::option::Option<u64>,
+}
+/// Correlates a retirement directive and acknowledgement on the same authenticated session.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Retirement {
+    /// The active lease epoch associated with this session.
+    #[prost(uint64, tag = "1")]
+    pub epoch: u64,
+    /// Provider-observed incarnation of the physical instance registered on this session.
+    #[prost(message, optional, tag = "2")]
+    pub incarnation: ::core::option::Option<::prost_types::Timestamp>,
 }
 /// Assigns an operation attempt to execute on the worker.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -464,6 +489,39 @@ impl InputFetchSource {
             "INPUT_FETCH_SOURCE_UNSPECIFIED" => Some(Self::Unspecified),
             "INPUT_FETCH_SOURCE_DIRECT" => Some(Self::Direct),
             "INPUT_FETCH_SOURCE_CONTROLLER" => Some(Self::Controller),
+            _ => None,
+        }
+    }
+}
+/// Provider signals requesting evacuation of the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum EvacuationReason {
+    /// No request to drain and replace the worker.
+    Unspecified = 0,
+    /// A provider recommendation issued before interruption is certain.
+    RebalanceRecommendation = 1,
+    /// The provider has announced a Spot interruption.
+    SpotInterruption = 2,
+}
+impl EvacuationReason {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "EVACUATION_REASON_UNSPECIFIED",
+            Self::RebalanceRecommendation => "EVACUATION_REASON_REBALANCE_RECOMMENDATION",
+            Self::SpotInterruption => "EVACUATION_REASON_SPOT_INTERRUPTION",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "EVACUATION_REASON_UNSPECIFIED" => Some(Self::Unspecified),
+            "EVACUATION_REASON_REBALANCE_RECOMMENDATION" => Some(Self::RebalanceRecommendation),
+            "EVACUATION_REASON_SPOT_INTERRUPTION" => Some(Self::SpotInterruption),
             _ => None,
         }
     }

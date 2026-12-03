@@ -57,6 +57,7 @@ variables {
   worker_fleet_names = [
     "gang-x86-64",
   ]
+  worker_fleet_tag = { key = "gang-fleet", values = ["gang-x86-64"] }
   tags = {
     Project = "gang"
   }
@@ -381,7 +382,7 @@ run "autoscaling_mutations_scoped_to_fleet_names" {
   assert {
     condition = length([
       for s in data.aws_iam_policy_document.this.statement : s
-      if s.sid == "ControlFleetGroups"
+      if s.sid == "ControlFleetGroups" && contains(s.actions, "autoscaling:DetachInstances") && !contains(s.actions, "autoscaling:TerminateInstanceInAutoScalingGroup")
     ]) == 1
     error_message = "Fleet mutation actions must be granted in exactly one statement."
   }
@@ -402,10 +403,37 @@ run "autoscaling_mutations_scoped_to_fleet_names" {
     condition = !anytrue([
       for s in data.aws_iam_policy_document.this.statement :
       contains(s.resources, "*") && anytrue([
-        for a in s.actions : startswith(a, "autoscaling:") && a != "autoscaling:DescribeAutoScalingGroups" && a != "autoscaling:DescribeScalingActivities"
+        for a in s.actions : startswith(a, "autoscaling:") && !contains(["autoscaling:DescribeAutoScalingGroups", "autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeScalingActivities"], a)
       ])
     ])
     error_message = "Autoscaling mutation actions must never apply to a wildcard resource."
+  }
+}
+
+run "worker_retirement_iam_is_scoped" {
+  command = plan
+
+  assert {
+    condition = length([
+      for s in data.aws_iam_policy_document.this.statement : s
+      if contains(s.actions, "ec2:TerminateInstances")
+      && toset(s.resources) == toset(["arn:aws:ec2:eu-north-1:000000000000:instance/*"])
+      && anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "ec2:ResourceTag/gang-fleet" && toset(c.values) == toset(["gang-x86-64"])])
+      && anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "ec2:ResourceTag/gang-retirement" && toset(c.values) == toset(["authorized"])])
+    ]) == 1
+    error_message = "The controller may terminate only marked EC2 workers in its own fleets."
+  }
+
+  assert {
+    condition = length([
+      for s in data.aws_iam_policy_document.this.statement : s
+      if contains(s.actions, "ec2:CreateTags")
+      && toset(s.resources) == toset(["arn:aws:ec2:eu-north-1:000000000000:instance/*"])
+      && anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "ec2:ResourceTag/gang-fleet" && toset(c.values) == toset(["gang-x86-64"])])
+      && anytrue([for c in s.condition : c.test == "ForAllValues:StringEquals" && c.variable == "aws:TagKeys" && toset(c.values) == toset(["gang-retirement"])])
+      && anytrue([for c in s.condition : c.test == "StringEquals" && c.variable == "aws:RequestTag/gang-retirement" && toset(c.values) == toset(["authorized"])])
+    ]) == 1
+    error_message = "The controller may only write retirement tags on workers in its own fleets."
   }
 }
 

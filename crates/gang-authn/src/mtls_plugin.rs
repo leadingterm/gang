@@ -41,12 +41,23 @@ fn default_max_cached_certificates() -> NonZeroUsize {
 pub struct MtlsConfig {
     /// The identity provider whose proofs workers present to obtain a certificate. Required.
     pub provider: ProviderName,
+    /// Optional policy applied to the verified principal during certificate issuance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_identity: Option<InstanceIdentity>,
     /// How long an issued certificate is valid. Default: `1d`.
     #[serde(default = "default_certificate_ttl")]
     pub certificate_ttl: NonZeroDuration,
     /// How many certificate lookups are kept in memory. Default: `4096`.
     #[serde(default = "default_max_cached_certificates")]
     pub max_cached_certificates: NonZeroUsize,
+}
+
+/// Instance identity required for certificate issuance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceIdentity {
+    /// An AWS EC2 instance ARN.
+    AwsEc2,
 }
 
 impl AuthenticationSettings for MtlsConfig {
@@ -168,7 +179,15 @@ impl CredentialLifecyclePort for Mtls {
             )));
         }
         let epoch = host.repository().revocation_epoch().await?;
-        let principal = host.verify(request.provider, request.proof).await?;
+        let (principal, instance) =
+            if self.config.instance_identity == Some(InstanceIdentity::AwsEc2) {
+                let verified = host
+                    .verify_ec2_instance(request.provider, request.proof)
+                    .await?;
+                (verified.principal, Some(verified.instance))
+            } else {
+                (host.verify(request.provider, request.proof).await?, None)
+            };
         let identity = Identity::new(request.provider.clone(), principal);
         // The host's revoked cache may lag another controller; the ledger is authoritative.
         if host
@@ -183,6 +202,7 @@ impl CredentialLifecyclePort for Mtls {
             .issue_certificate(&AuthorityRequest {
                 csr: request.csr,
                 identity: &identity,
+                instance: instance.as_ref(),
                 lifetime: self.config.certificate_ttl,
             })
             .await?;

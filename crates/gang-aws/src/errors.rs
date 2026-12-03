@@ -18,6 +18,26 @@ pub enum AwsError {
     #[error(transparent)]
     #[failure(transparent)]
     LeaseLapsed(#[from] gang_spi::LeaseLapsed),
+    /// The worker certificate, AWS membership and recorded incarnation must all agree.
+    #[error("worker retirement identity does not match provider membership")]
+    RetirementIdentity,
+    /// The provider does not yet show a running instance eligible to serve.
+    #[error("worker is not yet in service in the provider fleet")]
+    #[failure(unavailable)]
+    AdmissionPending,
+    /// A dispatched request may have reached AWS even though its response did not.
+    #[error("{operation} outcome is unknown: {source}")]
+    #[failure(unavailable)]
+    UnknownMutation {
+        /// The operation sent to the provider.
+        operation: &'static str,
+        /// Why it failed to return a definitive outcome.
+        source: gang_spi::BoxedError,
+    },
+    /// The previous write is still within its best-effort reconcile grace.
+    #[error("waiting to reconcile a previous fleet mutation")]
+    #[failure(unavailable)]
+    MutationUnsettled,
     /// The configured auto scaling group does not exist.
     #[error("auto scaling group {0} does not exist")]
     #[failure(config)]

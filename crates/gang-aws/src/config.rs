@@ -23,6 +23,8 @@ pub(crate) const ON_DEMAND_SUFFIX: &str = "-on-demand";
 pub(crate) const DEFAULT_SUPPLY_POLL_INTERVAL: NonZeroDuration = NonZeroDuration::from_secs(1);
 const DEFAULT_AUTOSCALING_REQUEST_INTERVAL: NonZeroDuration = NonZeroDuration::from_millis(500);
 const DEFAULT_ACTIVITY_POLL_INTERVAL: NonZeroDuration = NonZeroDuration::from_secs(60);
+pub(crate) const DEFAULT_MUTATION_DEADLINE: NonZeroDuration = NonZeroDuration::from_secs(5);
+pub(crate) const DEFAULT_MUTATION_GRACE: NonZeroDuration = NonZeroDuration::from_secs(2);
 
 /// Settings for the `Aws` provisioner plugin, read from the `[provisioner.aws]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +50,16 @@ pub struct AwsConfig {
     /// connect, and backoff from one to 20 seconds. See [`ClientSettings`] for each field.
     #[serde(default)]
     pub client: ClientSettings,
+    /// Budget for one fleet mutation dispatch, excluding preliminary observations. Default `5s`.
+    #[serde(default = "default_mutation_deadline")]
+    pub mutation_deadline: NonZeroDuration,
+    /// Best-effort grace before observing an unknown fleet mutation outcome. Default `2s`.
+    #[serde(default = "default_mutation_grace")]
+    pub mutation_grace: NonZeroDuration,
+    /// How long a healthy worker can bootstrap and a successor waits for a first registration.
+    /// Default `90s`.
+    #[serde(default = "default_registration_grace")]
+    pub registration_grace: NonZeroDuration,
     /// Minimum interval between Auto Scaling HTTP attempts, including SDK retries. Default
     /// `500ms`.
     #[serde(default = "default_autoscaling_request_interval")]
@@ -101,6 +113,15 @@ pub struct AwsConfig {
 
 const fn default_autoscaling_request_interval() -> NonZeroDuration {
     DEFAULT_AUTOSCALING_REQUEST_INTERVAL
+}
+const fn default_mutation_deadline() -> NonZeroDuration {
+    DEFAULT_MUTATION_DEADLINE
+}
+const fn default_mutation_grace() -> NonZeroDuration {
+    DEFAULT_MUTATION_GRACE
+}
+const fn default_registration_grace() -> NonZeroDuration {
+    NonZeroDuration::from_secs(90)
 }
 const fn default_supply_poll_interval() -> NonZeroDuration {
     DEFAULT_SUPPLY_POLL_INTERVAL

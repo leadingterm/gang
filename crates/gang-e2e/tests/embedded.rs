@@ -428,6 +428,8 @@ fn spawn_controller(
             actions,
             scaling: Arc::new(gang_config::ScalingConfig::default()),
             control_acquire_timeout: NonZeroDuration::from_secs(1),
+            retirement_fence: None,
+            worker_admission: None,
             clock: Arc::new(gang_clock::SystemClock::new()),
             fleets: &fleets,
             max_workers: 8,
@@ -511,6 +513,8 @@ fn spawn_worker(
             fast_cas_budget: Bytes::new(FAST_CAS_BUDGET),
             trees_directory: None,
             entrypoint,
+            retirement_marker: None,
+            evacuation: None,
         };
         SchedulerPort::run_worker(
             plugin.as_ref(),
@@ -789,6 +793,8 @@ async fn a_worker_whose_certificate_is_revoked_ends_instead_of_reconnecting() ->
         fast_cas_budget: Bytes::new(FAST_CAS_BUDGET),
         trees_directory: None,
         entrypoint: std::env::current_exe()?,
+        retirement_marker: None,
+        evacuation: None,
     };
     let stores = memory_stores();
     let result = tokio::time::timeout(
@@ -911,6 +917,8 @@ async fn a_second_controller_is_refused() -> TestResult {
         actions: Arc::new(gang_config::ActionsConfig::default()),
         scaling: Arc::new(gang_config::ScalingConfig::default()),
         control_acquire_timeout: NonZeroDuration::from_secs(1),
+        retirement_fence: None,
+        worker_admission: None,
         clock: Arc::new(gang_clock::SystemClock::new()),
         fleets: &fleets,
         max_workers: 8,
@@ -941,6 +949,8 @@ async fn one_original_controller_drains_and_fresh_adapters_republish() -> TestRe
         actions: Arc::new(gang_config::ActionsConfig::default()),
         scaling: Arc::new(gang_config::ScalingConfig::default()),
         control_acquire_timeout: NonZeroDuration::from_secs(1),
+        retirement_fence: None,
+        worker_admission: None,
         clock: Arc::new(gang_clock::SystemClock::new()),
         fleets: &fleets,
         max_workers: 8,
@@ -3765,6 +3775,8 @@ async fn learned_history_flushes_after_controller_drain_and_exit() -> TestResult
                 actions: controller_actions,
                 scaling: Arc::new(gang_config::ScalingConfig::default()),
                 control_acquire_timeout: NonZeroDuration::from_secs(1),
+                retirement_fence: None,
+                worker_admission: None,
                 clock: Arc::new(gang_clock::SystemClock::new()),
                 fleets: &fleets,
                 max_workers: 8,

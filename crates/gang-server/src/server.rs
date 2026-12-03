@@ -52,6 +52,7 @@ use crate::revocation_refresh::{
 };
 use crate::security::{Security, TlsIdentity};
 use crate::settings::{LoginSettings, ServerSettings, TransportSettings};
+use crate::worker_lifecycle::{AdmissionGate, WorkerLifecycle};
 
 impl From<&ServerSettings> for HealthLimits {
     fn from(settings: &ServerSettings) -> Self {
@@ -247,6 +248,8 @@ struct LeadContext<'a, D: Deployment> {
     actions: &'a gang_config::ActionsConfig,
     scaling: &'a Arc<gang_config::ScalingConfig>,
     sidecar_retry_interval: NonZeroDuration,
+    record_order: Arc<crate::records::RecordOrder>,
+    worker_lifecycle: Arc<WorkerLifecycle>,
 }
 
 fn controller_leadership<'a, D: Deployment>(
@@ -313,6 +316,7 @@ async fn run_leader<D: Deployment>(
         () = shutdown.clone() => return Ok(()),
         result = context.leadership.acquire(&candidate) => result.map_err(ServerError::CandidateRegistration)?,
     };
+    context.worker_lifecycle.start(lease.clone());
     let mut renewing = lease.clone();
     let result = activate_and_serve(
         context,
@@ -536,7 +540,7 @@ async fn prepare_history<D: Deployment>(
         clock.sleep(context.sidecar_retry_interval.get()).await;
     };
     // No authority or body baseline is retained: only per-key imported fingerprints.
-    let mut store = LearnedHistoryStore::new(limit);
+    let mut store = LearnedHistoryStore::with_order(limit, Arc::clone(&context.record_order));
     let mut records = Vec::new();
     loop {
         let attempt = async {
@@ -717,11 +721,43 @@ async fn lead_work<D: Deployment>(
         )),
         None => control,
     };
+    let start = clock.monotonic() + context.provisioner.takeover_grace();
+    let mut presence = None;
+    let control = if context.provisioner.requires_retirement_approval() {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        presence = Some(receiver);
+        control.with_worker_lifecycle(&context.worker_lifecycle, sender)
+    } else {
+        control
+    };
+    let run_control = async {
+        clock.sleep_until(start).await;
+        control.run().await
+    };
+    let run_lifecycle = async {
+        match presence {
+            Some(presence) => {
+                context
+                    .worker_lifecycle
+                    .run(
+                        context.fleets,
+                        context.provisioner,
+                        &context.core.host.repository,
+                        presence,
+                        context.control_settings.poll_interval,
+                        start,
+                    )
+                    .await
+            }
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         biased;
         () = stop => Ok(()),
         never = sidecar => match never {},
-        never = control.run() => match never {},
+        never = run_control => match never {},
+        never = run_lifecycle => match never {},
         never = dashboard_tasks(context) => match never {},
     }
 }
@@ -982,7 +1018,7 @@ async fn drive_original<D: Deployment>(
 pub struct Server<D: Deployment> {
     data_plane: Option<tokio::runtime::Handle>,
     core: Arc<Core<D>>,
-    provisioner: D::Provisioner,
+    provisioner: Arc<D::Provisioner>,
     fleets: Fleets<D::Plugins>,
     cache: D::Cache,
     scheduler: Arc<D::Scheduler>,
@@ -1096,7 +1132,7 @@ impl<D: Deployment> Server<D> {
         );
         Ok(Self {
             data_plane: None,
-            provisioner: parts.provisioner,
+            provisioner: Arc::new(parts.provisioner),
             fleets: parts.fleets,
             cache: parts.cache,
             scheduler,
@@ -1245,11 +1281,34 @@ impl<D: Deployment> Server<D> {
             Err(error) => tracing::warn!(%error, "cache warmup timed out"),
         }
         let stores = self.cache_stores()?;
+        let leadership = controller_leadership(core, &self.controller, self.leadership.clone());
+        let record_order = Arc::new(crate::records::RecordOrder::default());
+        let worker_lifecycle = Arc::new(WorkerLifecycle::new(
+            Arc::clone(&record_order),
+            leadership.fence().clone(),
+            core.host.clock.clone(),
+        ));
+        let worker_admission = if self.provisioner.requires_retirement_approval() {
+            for config in self.fleets.iter() {
+                self.provisioner
+                    .configure_fleet(config.fleet())
+                    .map_err(ServerError::FleetConfiguration)?;
+            }
+            Some(Arc::new(AdmissionGate::<D> {
+                core: Arc::clone(&self.core),
+                provisioner: Arc::clone(&self.provisioner),
+                lifecycle: Arc::clone(&worker_lifecycle),
+            }) as Arc<dyn gang_spi::WorkerAdmission>)
+        } else {
+            None
+        };
         let spec = ControllerSpec {
             fleets: self.fleets.catalog(),
             max_workers: self.fleets.max_instances(),
             client_action_timeout: self.client_action_timeout.get(),
             control_acquire_timeout: self.control_settings.poll_interval,
+            retirement_fence: Some(leadership.fence().clone()),
+            worker_admission,
             attempt_budget: self.attempt_budget,
             actions: Arc::clone(&self.actions),
             scaling: Arc::clone(&self.scaling),
@@ -1278,7 +1337,6 @@ impl<D: Deployment> Server<D> {
             self.data_plane,
         )
         .await?;
-        let leadership = controller_leadership(core, &self.controller, self.leadership.clone());
         readiness.begin_term(leadership.fence().clone());
         let leading = Leading::default();
         let (stop_sender, stop) = stop_channel();
@@ -1308,6 +1366,8 @@ impl<D: Deployment> Server<D> {
             actions: &self.actions,
             scaling: &self.scaling,
             sidecar_retry_interval: self.leadership.renew_interval,
+            record_order,
+            worker_lifecycle,
         };
         drive_original(
             &context,

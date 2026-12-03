@@ -22,6 +22,7 @@ use gang_cas::{
 use gang_clock::{Clock, Timestamp};
 use gang_config::ActionsConfig;
 use gang_config::WorkerConfig;
+use gang_os::PathIo;
 use gang_reapi::from_proto;
 use gang_reapi::google::rpc as rpc_proto;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
@@ -44,6 +45,7 @@ use vfs_store::{BlockingScope, ResidentAdmissionMetrics};
 
 use crate::reapi_cas::port_error_to_rpc_status;
 use crate::worker_graveyard::{Graveyard, GraveyardError, sweep_work_root};
+use crate::worker_retirement::WorkerRetirement;
 use crate::worker_runner::{
     DEFAULT_MAX_OUTPUT_BYTES, ReadOnlyBind, RunOutcome, RunSpec, RunnerError, SideChannelInputs,
     declared_output_paths, run_attempt, start_orphan_reaper,
@@ -86,6 +88,10 @@ pub struct WorkerRuntimeSpec {
     pub lifetime: WorkerLifetime,
     /// Scratch directory for attempt workspaces (`<work>`), emptied at start and stop.
     pub work_directory: PathBuf,
+    /// Durable worker-owned marker written before acknowledging retirement.
+    pub retirement_marker: Option<PathBuf>,
+    /// Local provider request to evacuate the worker instance.
+    pub evacuation: Option<tokio::sync::watch::Receiver<Option<gang_spi::WorkerEvacuation>>>,
     /// Local fast CAS directory (`<scratch>/cas`).
     pub fast_cas_directory: PathBuf,
     /// Eviction budget in bytes for [`DiskCas`].
@@ -129,6 +135,10 @@ pub enum WorkerError {
     #[error("local cache failure: {0}")]
     #[failure(transparent)]
     Cache(#[from] PortError),
+    /// The durable retirement marker could not be read or persisted.
+    #[error(transparent)]
+    #[failure(backend)]
+    Retirement(#[from] PathIo),
 }
 
 #[derive(Debug)]
@@ -242,14 +252,21 @@ struct WorkerTelemetry {
     disk_cas: DiskCas,
     memory_capacity: Option<u64>,
     sampling: SamplingRegistry,
+    evacuation: Option<tokio::sync::watch::Receiver<Option<gang_spi::WorkerEvacuation>>>,
 }
 
 impl WorkerTelemetry {
-    fn new(disk_cas: &DiskCas, memory_capacity: Option<u64>, sampling: &SamplingRegistry) -> Self {
+    fn new(
+        disk_cas: &DiskCas,
+        memory_capacity: Option<u64>,
+        sampling: &SamplingRegistry,
+        evacuation: Option<tokio::sync::watch::Receiver<Option<gang_spi::WorkerEvacuation>>>,
+    ) -> Self {
         Self {
             disk_cas: disk_cas.clone(),
             memory_capacity,
             sampling: sampling.clone(),
+            evacuation,
         }
     }
 }
@@ -269,6 +286,18 @@ impl TelemetrySource for WorkerTelemetry {
 
     fn inflight(&self) -> Vec<proto::AttemptUsageUpdate> {
         self.sampling.inflight_updates()
+    }
+
+    fn evacuation(&self) -> proto::EvacuationReason {
+        match self.evacuation.as_ref().and_then(|state| *state.borrow()) {
+            Some(gang_spi::WorkerEvacuation::SpotInterruption) => {
+                proto::EvacuationReason::SpotInterruption
+            }
+            Some(gang_spi::WorkerEvacuation::RebalanceRecommendation) => {
+                proto::EvacuationReason::RebalanceRecommendation
+            }
+            None => proto::EvacuationReason::Unspecified,
+        }
     }
 }
 
@@ -580,7 +609,12 @@ where
         SystemProbe::new(Arc::clone(&graveyard_pending)),
     );
 
-    let telemetry = WorkerTelemetry::new(&disk_cas, memory_capacity, &sampling);
+    let telemetry = WorkerTelemetry::new(
+        &disk_cas,
+        memory_capacity,
+        &sampling,
+        spec.evacuation.clone(),
+    );
 
     let runtime = Arc::new(WorkerRuntime {
         spec: spec.clone(),
@@ -651,6 +685,8 @@ where
     let mut current_outbound: Option<SessionOutbound> = None;
     let mut controller_draining = false;
     let mut cleanup_draining = false;
+    let mut retirement = WorkerRetirement::load(runtime.spec.retirement_marker.clone())?;
+    let mut leader_epoch = None;
     let mut single_use_claimed = false;
     let single_use = matches!(runtime.spec.lifetime, WorkerLifetime::SingleUse);
     let mut fatal_error: Option<WorkerError> = None;
@@ -663,6 +699,13 @@ where
             if let Some(outbound) = &current_outbound {
                 let _ = outbound.going_away().await;
             }
+        }
+        if let Some(outbound) = &current_outbound
+            && let Some(retired) = retirement.take_ack(attempt_tasks.is_empty())
+        {
+            let _ = outbound
+                .send(proto::worker_message::Kind::Retired(retired))
+                .await;
         }
         if attempt_tasks.is_empty() {
             if cleanup_draining {
@@ -709,6 +752,7 @@ where
                     SessionEvent::Registered {
                         worker_id,
                         outbound,
+                        leader_epoch: registered_epoch,
                         ..
                     } => {
                         current_worker_id = Some(worker_id);
@@ -717,9 +761,17 @@ where
                         }
                         current_outbound = Some(outbound);
                         controller_draining = false;
+                        leader_epoch = registered_epoch;
                     }
                     SessionEvent::SetDraining(draining) => {
                         controller_draining = draining;
+                    }
+                    SessionEvent::Retire(request) => {
+                        if let Err(error) = retirement.request(leader_epoch, request) {
+                            fatal_error = Some(error.into());
+                            cancel_all_attempts(&runtime.active_kills);
+                            break;
+                        }
                     }
                     SessionEvent::Kill(kill) => {
                         let reason = proto::KillReason::try_from(kill.reason)
@@ -749,6 +801,8 @@ where
                     SessionEvent::Disconnected { ack, .. } => {
                         current_outbound = None;
                         current_worker_id = None;
+                        leader_epoch = None;
+                        retirement.disconnect();
                         cancel_all_attempts(&runtime.active_kills);
                         drain_attempts(&mut attempt_tasks).await;
                         let _ = ack.send(());
@@ -760,8 +814,11 @@ where
                         let Some(worker_id) = current_worker_id.clone() else {
                             continue;
                         };
+                        let evacuating = runtime.spec.evacuation.as_ref().is_some_and(|state| state.borrow().is_some());
                         let draining = controller_draining
                             || runtime.graveyard.cgroup_cordon_required()
+                            || retirement.retiring()
+                            || evacuating
                             || (single_use && single_use_claimed);
                         if draining {
                             decline_draining(&outbound, &assign.attempt, &runtime.spec.work_directory).await;
@@ -1341,6 +1398,7 @@ fn build_session_config(spec: &WorkerRuntimeSpec) -> SessionConfig {
         max_inflight: u32::from(single_use),
         single_use,
         environment,
+        retirement: spec.retirement_marker.is_some(),
     };
 
     let connect_timeout = NonZeroDuration::try_new(spec.worker.connect_timeout.get())
@@ -1923,6 +1981,8 @@ pub(crate) mod tests {
             properties,
             lifetime,
             work_directory: root.join("work"),
+            retirement_marker: None,
+            evacuation: None,
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(32),
             admission_metrics: ResidentAdmissionMetrics::default(),
@@ -1950,6 +2010,7 @@ pub(crate) mod tests {
         proto::ControllerMessage {
             kind: Some(ControllerKind::Registered(proto::Registered {
                 worker_id: worker_id.to_owned(),
+                leader_epoch: None,
                 keepalive_interval: Some(prost_types::Duration {
                     seconds: 30,
                     nanos: 0,

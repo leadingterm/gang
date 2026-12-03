@@ -47,6 +47,10 @@ impl Layout {
         self.root.join("work")
     }
 
+    pub(crate) fn retirement_marker(&self) -> PathBuf {
+        self.bin_directory().join("retired")
+    }
+
     /// Returns the directory of the fast content-addressed store.
     #[must_use]
     pub fn fast_cas_directory(&self) -> PathBuf {

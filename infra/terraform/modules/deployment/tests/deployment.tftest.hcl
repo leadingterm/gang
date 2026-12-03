@@ -692,7 +692,7 @@ run "renders_gang_toml_for_every_fleet" {
   }
 
   assert {
-    condition     = can(regex("(?s)\\[identity\\.providers\\.aws-workers\\.oidc\\][^\\[]*required_claims = \\{ sub = \"arn:aws:iam::000000000000:role/gang-worker\" \\}", output.gang_toml))
+    condition     = strcontains(output.gang_toml, "required_claims = { sub = \"arn:aws:iam::000000000000:role/gang-worker\" }") && strcontains(output.gang_toml, "principal_claim = \"sub\"") && strcontains(output.gang_toml, "[authentication.workers.mtls]\nprovider = \"aws-workers\"\ninstance_identity = \"aws_ec2\"")
     error_message = "The aws-workers OIDC provider must require the worker role ARN as the sub claim."
   }
 

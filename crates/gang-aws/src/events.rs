@@ -51,7 +51,7 @@ impl Managed {
         names.sort_unstable();
         names
     }
-    fn fleet(&self, group: &str) -> Option<String> {
+    pub(crate) fn fleet(&self, group: &str) -> Option<String> {
         self.0.read().get(group).cloned()
     }
 }

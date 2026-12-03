@@ -7,22 +7,63 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ::bytes::Bytes as BodyBytes;
-use futures::stream::BoxStream;
+use futures::{future::BoxFuture, stream::BoxStream};
 use http_body_util::BodyExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::oneshot;
 
 use gang_clock::{Clock, Tick, Timestamp};
 use gang_types::{
-    ActionEnvironment, ActionResources, BuildId, Bytes, FleetCatalog, FleetName, FleetProperties,
-    FleetSet, InstanceId, NonZeroDuration, OperationId, OperationName, Refusal, Resources,
-    SourceId, Url, WorkerId, WorkerLifetime,
+    ActionEnvironment, ActionResources, BuildId, Bytes, Ec2InstanceArn, FleetCatalog, FleetName,
+    FleetProperties, FleetSet, InstanceId, NonZeroDuration, OperationId, OperationName, Refusal,
+    Resources, SourceId, Url, WorkerId, WorkerLifetime,
 };
 
 use crate::{
     ActionMemoryPool, ActionStore, Authenticated, BoxedError, CompletionRates, ContentStore,
-    FleetSupply, ObservationSink, OperationAttribution, Peer, PortError, RecordKey, port,
+    FleetSupply, LeaseEpoch, ObservationSink, OperationAttribution, Peer, PortError, RecordKey,
+    RecordVersion, port,
 };
+
+/// Verifies provider membership and commits the new session before the engine admits work.
+pub trait WorkerAdmission: Send + Sync {
+    /// Returns the durable version of this session's admission.
+    ///
+    /// # Errors
+    /// Returns a provider, fencing, or lifecycle rejection.
+    fn admit<'a>(
+        &'a self,
+        fleet: &'a FleetName,
+        instance: &'a InstanceId,
+        identity: Option<&'a Ec2InstanceArn>,
+    ) -> BoxFuture<'a, Result<RecordVersion, PortError>>;
+}
+
+/// A worker session's authorization for the provisioner to remove that exact member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerRetirementApproval {
+    /// The instance authenticated on the worker stream, including account and region.
+    pub instance: Ec2InstanceArn,
+    /// The provider-observed incarnation echoed by the worker.
+    pub incarnation: Timestamp,
+    /// The lease epoch under which the approval was obtained.
+    pub epoch: LeaseEpoch,
+    /// The worker's proof of retirement.
+    pub path: WorkerRetirementPath,
+    /// The exact durable admission version of the approved session.
+    pub session_version: RecordVersion,
+    /// Provider evacuation signal reported on that same authenticated stream.
+    pub evacuation: Option<crate::WorkerEvacuation>,
+}
+
+/// How a connected worker demonstrated that it stopped serving work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerRetirementPath {
+    /// The worker durably stopped admission and acknowledged finishing all attempts.
+    Acknowledged,
+    /// An older worker drained with no reservations for the full compatibility window.
+    Legacy,
+}
 
 /// The remote execution scheduler Gang scales workers for. The scheduler runs inside the `gang`
 /// process: `gang server` runs the controller and `gang worker` runs a worker, each through the
@@ -111,6 +152,20 @@ pub trait SchedulerPort: Send + Sync {
         fleet: &FleetName,
         instance: &InstanceId,
     ) -> Result<(), PortError>;
+
+    /// Requests or checks retirement of a specific observed worker generation. A pending or
+    /// unauthorized session returns `None`; it does not authorize removal from the fleet.
+    ///
+    /// # Errors
+    /// Returns an error if the scheduler is unavailable.
+    async fn retire_worker(
+        &self,
+        worker: &WorkerId,
+        incarnation: Timestamp,
+    ) -> Result<Option<WorkerRetirementApproval>, PortError> {
+        let _ = (worker, incarnation);
+        Ok(None)
+    }
 
     /// Retains physical intents seen in a complete provider census, allowing `grace` of absence.
     ///
@@ -811,6 +866,10 @@ pub struct ControllerSpec<'a> {
     /// Bound on control lock acquisition and read preparation, derived from the server's poll
     /// cadence. Once a control mutation begins it is not timed out or cancelled by this bound.
     pub control_acquire_timeout: NonZeroDuration,
+    /// Shared validity and epoch for worker retirement, when this engine is part of a lease term.
+    pub retirement_fence: Option<crate::Fence>,
+    /// The worker admission gate of a provider-managed fleet.
+    pub worker_admission: Option<Arc<dyn WorkerAdmission>>,
     /// Every fleet's properties in preference order: what the scheduler declares and how
     /// queued actions are matched.
     pub fleets: &'a FleetCatalog,
@@ -878,6 +937,10 @@ pub struct WorkerSpec {
     pub lifetime: WorkerLifetime,
     /// Where actions are built: one directory per worker. The worker empties it at start.
     pub work_directory: PathBuf,
+    /// Durable retirement marker outside attempt workspaces; absent for workers without retirement.
+    pub retirement_marker: Option<PathBuf>,
+    /// Latest provider evacuation signal, shared across local connection generations.
+    pub evacuation: Option<tokio::sync::watch::Receiver<Option<crate::WorkerEvacuation>>>,
     /// The worker-local fast content-addressable cache directory, under the mounted scratch
     /// volume; one per worker.
     pub fast_cas_directory: PathBuf,

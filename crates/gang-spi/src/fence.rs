@@ -15,7 +15,7 @@ use gang_os::FileLock;
 use gang_types::NonZeroDuration;
 use parking_lot::Mutex;
 
-use crate::PortError;
+use crate::{LeaseEpoch, PortError};
 
 /// The leader lease no longer holds long enough for a fleet change.
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +69,7 @@ struct Call {
 }
 
 struct LeaseState {
+    epoch: Option<LeaseEpoch>,
     until: Option<Tick>,
     revoked: bool,
     work: usize,
@@ -149,6 +150,7 @@ impl Fence {
     pub fn lease(clock: Arc<dyn Clock>, call_timeout: NonZeroDuration) -> (Self, Keeper) {
         let lease = Arc::new(Validity {
             state: Mutex::new(LeaseState {
+                epoch: None,
                 until: None,
                 revoked: false,
                 work: 0,
@@ -187,11 +189,32 @@ impl Fence {
         }
     }
 
+    /// The epoch of the active lease, absent until acquisition or after validity lapses.
+    #[must_use]
+    pub fn active_epoch(&self) -> Option<LeaseEpoch> {
+        let Bound::Lease(lease) = &self.0 else {
+            return None;
+        };
+        let state = lease.state.lock();
+        if state.revoked
+            || !state
+                .until
+                .is_some_and(|until| lease.clock.monotonic() < until)
+        {
+            return None;
+        }
+        state.epoch
+    }
+
     /// Permission for one change that ends within the lease's call timeout from now.
     fn hold(&self) -> Result<Held, LeaseLapsed> {
+        self.hold_for(None)
+    }
+
+    fn hold_for(&self, timeout: Option<NonZeroDuration>) -> Result<Held, LeaseLapsed> {
         let bound = match &self.0 {
             Bound::Lease(lease) => {
-                let at = lease.clock.monotonic() + lease.call_timeout.get();
+                let at = lease.clock.monotonic() + timeout.unwrap_or(lease.call_timeout).get();
                 let holds = lease.holds_at(at);
                 if lease.lapsed.swap(!holds, Ordering::SeqCst) == holds {
                     if holds {
@@ -230,7 +253,29 @@ impl Fence {
         &self,
         call: impl AsyncFnOnce(&Held) -> Result<T, E>,
     ) -> Result<T, RunError<E>> {
-        let held = self.hold()?;
+        self.run_held(self.hold()?, call).await
+    }
+
+    /// Lends permission for a prepared dispatch with its own timeout, rather than the lease's
+    /// default call timeout. The lease must cover the entire dispatch budget at admission.
+    /// With an exclusive lock, the caller remains responsible for bounding the dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::run`], using `timeout` as the dispatch budget.
+    pub async fn run_with_timeout<T, E>(
+        &self,
+        timeout: NonZeroDuration,
+        call: impl AsyncFnOnce(&Held) -> Result<T, E>,
+    ) -> Result<T, RunError<E>> {
+        self.run_held(self.hold_for(Some(timeout))?, call).await
+    }
+
+    async fn run_held<T, E>(
+        &self,
+        held: Held,
+        call: impl AsyncFnOnce(&Held) -> Result<T, E>,
+    ) -> Result<T, RunError<E>> {
         match &held.0.bound {
             Until::Lease { validity, at } => {
                 tokio::select! {
@@ -269,6 +314,21 @@ impl Validity {
 }
 
 impl Keeper {
+    /// Binds the acquired epoch to this term before publishing its validity.
+    pub fn bind_epoch(&self, epoch: LeaseEpoch) {
+        let mut state = self.0.state.lock();
+        if !state.revoked && state.epoch.is_none() {
+            state.epoch = Some(epoch);
+        }
+    }
+
+    /// The confirmed monotonic end of the lease, unless permanently revoked.
+    #[must_use]
+    pub fn valid_until(&self) -> Option<Tick> {
+        let state = self.0.state.lock();
+        state.until.filter(|_| !state.revoked)
+    }
+
     /// Makes the lease valid until `until`, unless it has been revoked.
     pub fn extend_to(&self, until: Tick) {
         let mut state = self.0.state.lock();
@@ -300,6 +360,16 @@ impl Keeper {
 }
 
 impl Held {
+    /// Epoch authorized by this live permission. Exclusive locks have no lease epoch.
+    #[must_use]
+    pub fn active_epoch(&self) -> Option<LeaseEpoch> {
+        self.check().ok()?;
+        match &self.0.bound {
+            Until::Lease { validity, .. } => validity.state.lock().epoch,
+            Until::Exclusive { .. } => None,
+        }
+    }
+
     /// Confirms that the permission still holds; call it before each step that changes
     /// something.
     ///
@@ -660,6 +730,36 @@ mod tests {
             futures::poll!(call.as_mut()),
             Poll::Ready(Err(RunError::Overran(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn prepared_dispatch_uses_its_own_budget_and_requires_full_validity() {
+        let clock = Arc::new(TestClock::default());
+        let (fence, keeper) = Fence::lease(clock.clone(), NonZeroDuration::from_secs(1));
+        let timeout = NonZeroDuration::from_secs(5);
+        keeper.extend_to(clock.monotonic() + Duration::from_secs(8));
+
+        clock.advance(Duration::from_secs(2));
+        let mut call = pin!(fence.run_with_timeout(timeout, async |_| {
+            pending::<Result<(), Infallible>>().await
+        }));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        clock.advance(Duration::from_secs(1));
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        clock.advance(Duration::from_secs(4));
+        assert!(matches!(
+            futures::poll!(call.as_mut()),
+            Poll::Ready(Err(RunError::Overran(_)))
+        ));
+        let invoked = AtomicBool::new(false);
+        let refused = fence
+            .run_with_timeout(timeout, async |_| {
+                invoked.store(true, Ordering::SeqCst);
+                Ok::<_, Infallible>(())
+            })
+            .await;
+        assert!(matches!(refused, Err(RunError::Lapsed(_))));
+        assert!(!invoked.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

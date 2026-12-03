@@ -82,6 +82,7 @@ pub trait ExpiringRecordPort: Send + Sync {
     /// `sequence` is strictly increasing within the lease epoch, starting above zero; shared
     /// stores reject stale or repeated sequences as [`ApplyRecords::Fenced`]. `version` is a
     /// fresh record incarnation for this request, stored on every put for subsequent CAS.
+    /// A failed conditional change rejects the entire batch without advancing the sequence.
     /// Renewal preserves the sequence and a newly acquired epoch resets it. Even an empty batch
     /// checks authority and advances the sequence. Invalid batches fail before any write or
     /// sequence advancement. An exclusive store may instead serialize requests under its
@@ -131,11 +132,13 @@ pub enum RecordKind {
     SourceProfile,
     /// Protection of an old controller's draining physical worker.
     ControllerDrain,
+    /// Admission or retirement of an exact provider worker incarnation.
+    WorkerLifecycle,
 }
 
 impl RecordKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::LoginAttempt,
         Self::DeviceCode,
         Self::UserCode,
@@ -146,6 +149,7 @@ impl RecordKind {
         Self::InfrastructureEvent,
         Self::SourceProfile,
         Self::ControllerDrain,
+        Self::WorkerLifecycle,
     ];
 
     /// The kind's stable name in storage.
@@ -162,6 +166,7 @@ impl RecordKind {
             Self::InfrastructureEvent => "infrastructure-event",
             Self::SourceProfile => "source-profile",
             Self::ControllerDrain => "controller-drain",
+            Self::WorkerLifecycle => "worker-lifecycle",
         }
     }
 }
@@ -248,6 +253,17 @@ pub enum RecordChange<'a> {
         /// Its original expiry.
         expires_at: Timestamp,
     },
+    /// Store a record only if the destination is absent or holds the supplied live version.
+    PutIfVersion {
+        /// The destination record.
+        key: RecordKey,
+        /// The required version, or `None` for physical absence (not merely expiration).
+        expected: Option<RecordVersion>,
+        /// Its opaque encoded payload.
+        body: &'a [u8],
+        /// When the new record expires.
+        expires_at: Timestamp,
+    },
     /// Remove the record, whether live or expired.
     Delete {
         /// The destination record.
@@ -260,7 +276,7 @@ impl RecordChange<'_> {
     #[must_use]
     pub const fn key(self) -> RecordKey {
         match self {
-            Self::Put { key, .. } | Self::Delete { key } => key,
+            Self::Put { key, .. } | Self::PutIfVersion { key, .. } | Self::Delete { key } => key,
         }
     }
 }
@@ -292,7 +308,7 @@ pub fn validate_record_changes(changes: &[RecordChange<'_>]) -> Result<(), Recor
     }
     let mut bytes = 0_usize;
     for (index, change) in changes.iter().enumerate() {
-        if let RecordChange::Put { body, .. } = change {
+        if let RecordChange::Put { body, .. } | RecordChange::PutIfVersion { body, .. } = change {
             if body.len() > MAX_RECORD_BODY_BYTES {
                 return Err(RecordBatchError::BodyTooLarge);
             }
@@ -318,8 +334,8 @@ pub fn validate_record_changes(changes: &[RecordChange<'_>]) -> Result<(), Recor
 pub enum ApplyRecords {
     /// All changes were applied atomically.
     Applied,
-    /// Authority was not live or the batch sequence was stale; nothing was written. This does
-    /// not establish that another leader holds the lease.
+    /// Authority was not live, the batch sequence was stale, or a conditional change did not
+    /// match. Nothing was written; this does not establish that another leader holds the lease.
     Fenced,
 }
 

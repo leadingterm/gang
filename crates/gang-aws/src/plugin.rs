@@ -37,7 +37,7 @@ use gang_spi::{
     PluginContext, PortError, PreemptionNotice, ProvisionerPort, ScratchVolumePort,
     TerminationMode, WorkloadCredentialPort,
 };
-use gang_types::{Fleet, InstanceId, Proof, WorkerLifetime};
+use gang_types::{Ec2InstanceArn, Fleet, FleetName, InstanceId, Proof, WorkerLifetime};
 use tokio::sync::OnceCell;
 
 use crate::config::{AwsConfig, AwsFleetOptions};
@@ -97,7 +97,8 @@ impl Runtime {
                 events,
                 autoscaling.clone(),
             )
-            .with_observation_interval(config.supply_poll_interval.get()),
+            .with_observation_interval(config.supply_poll_interval.get())
+            .with_mutation_timing(config.mutation_deadline, config.mutation_grace),
             metadata: Metadata::new(imds, config.fleet_tag_key.as_str()),
             web_identity: WebIdentity::new(sdk, config),
             #[cfg(test)]
@@ -259,6 +260,28 @@ impl ProvisionerPort for Aws {
         Ok(())
     }
 
+    async fn reconcile_capacity(
+        &self,
+        fence: &gang_spi::Fence,
+        fleet: Fleet<'_, AwsFleetOptions>,
+        desired: u32,
+    ) -> Result<(), PortError> {
+        self.runtime()
+            .await?
+            .fleets
+            .set_desired_capacity(crate::mutation::WriteScope::Prepared(fence), fleet, desired)
+            .await
+            .map_err(|error| match error {
+                AwsError::UnknownMutation { .. } => {
+                    PortError::unavailable(gang_spi::FleetMutationUnsettled(Some(Box::new(error))))
+                }
+                AwsError::MutationUnsettled => {
+                    PortError::unavailable(gang_spi::FleetMutationUnsettled(None))
+                }
+                other => other.into(),
+            })
+    }
+
     async fn terminate(
         &self,
         held: &Held,
@@ -270,6 +293,81 @@ impl ProvisionerPort for Aws {
         runtime
             .fleets
             .terminate(held, fleet, instance, mode)
+            .await?;
+        Ok(())
+    }
+
+    fn requires_retirement_approval(&self) -> bool {
+        true
+    }
+
+    async fn prepare_worker(
+        &self,
+        fence: &gang_spi::Fence,
+        fleet: &FleetName,
+        instance: &InstanceId,
+        identity: Option<&Ec2InstanceArn>,
+    ) -> Result<gang_spi::FleetIncarnation, PortError> {
+        self.runtime()
+            .await?
+            .fleets
+            .admission()
+            .admit(fence, fleet, instance, identity)
+            .await
+            .map_err(|error| match error {
+                AwsError::RetirementIdentity => {
+                    PortError::rejected(gang_spi::Rejection::InvalidProof, error)
+                }
+                error => error.into(),
+            })
+    }
+
+    async fn verify_retirement(
+        &self,
+        fence: &gang_spi::Fence,
+        fleet: Fleet<'_, AwsFleetOptions>,
+        approval: &gang_spi::WorkerRetirementApproval,
+    ) -> Result<gang_spi::FleetIncarnation, PortError> {
+        Ok(self
+            .runtime()
+            .await?
+            .fleets
+            .verify_retirement(fence, fleet, approval)
+            .await?)
+    }
+
+    async fn reconcile_removal(
+        &self,
+        fence: &gang_spi::Fence,
+        fleet: Fleet<'_, AwsFleetOptions>,
+        incarnation: &gang_spi::FleetIncarnation,
+        intent: gang_spi::RemovalIntent,
+    ) -> Result<gang_spi::RemovalProgress, PortError> {
+        Ok(self
+            .runtime()
+            .await?
+            .fleets
+            .reconcile_removal(fence, fleet, incarnation, intent)
+            .await?)
+    }
+
+    fn registration_grace(&self) -> Option<gang_types::NonZeroDuration> {
+        Some(self.config.registration_grace)
+    }
+
+    fn takeover_grace(&self) -> std::time::Duration {
+        self.config.mutation_grace.get()
+    }
+
+    async fn recovery_members(
+        &self,
+        fleet: Fleet<'_, AwsFleetOptions>,
+        into: &mut Vec<gang_spi::RecoveryMember>,
+    ) -> Result<(), PortError> {
+        self.runtime()
+            .await?
+            .fleets
+            .recovery_members(fleet, into)
             .await?;
         Ok(())
     }
@@ -288,6 +386,15 @@ impl NodeLifecyclePort for Aws {
     async fn preemption_notice(&self) -> Result<Option<PreemptionNotice>, PortError> {
         let runtime = self.runtime().await?;
         Ok(runtime.metadata.preemption_notice().await?)
+    }
+
+    async fn rebalance_recommended(&self) -> Result<bool, PortError> {
+        Ok(self
+            .runtime()
+            .await?
+            .metadata
+            .rebalance_recommended()
+            .await?)
     }
 
     async fn parked(&self) -> Result<bool, PortError> {
