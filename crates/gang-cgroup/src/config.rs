@@ -3,7 +3,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use gang_types::{AbsolutePathBuf, Bytes, NonZeroDuration};
+use gang_types::{AbsolutePathBuf, BoundedDuration, Bytes, NANOS_PER_MILLI, NonZeroDuration};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -13,6 +13,7 @@ const DEFAULT_MAX_PIDS: NonZeroU32 = match NonZeroU32::new(4096) {
 };
 const DEFAULT_REMOVAL_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REMOVAL_POLL_INTERVAL: NonZeroDuration = NonZeroDuration::from_millis(10);
+const DEFAULT_COMPLETION_DRAIN: CompletionDrain = CompletionDrain::from_units(150);
 const DEFAULT_SWAP_MAX: Bytes = Bytes::new(0);
 const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
@@ -91,6 +92,9 @@ impl Default for Delegation {
     }
 }
 
+/// Grace to empty an action scope before upload, in whole milliseconds from 1 to 200.
+pub type CompletionDrain = BoundedDuration<NANOS_PER_MILLI, 1, 200>;
+
 /// Configuration of the cgroup v2 limits. Every field is optional and defaults as documented on
 /// the field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +112,9 @@ pub struct CgroupConfig {
     pub removal_timeout: Duration,
     /// Pause between removal attempts. Defaults to 10ms.
     pub removal_poll_interval: NonZeroDuration,
+    /// Grace to empty an action scope before upload, also capped by `removal_timeout`.
+    /// Defaults to 150ms.
+    pub completion_drain_timeout: CompletionDrain,
     /// How `prepare` checks that the worker's cgroup subtree is delegated to it. Defaults to
     /// `systemd_marker`, which requires systemd's delegate marker on the cgroup directory.
     pub delegation: Delegation,
@@ -124,6 +131,7 @@ impl Default for CgroupConfig {
             cpu_period: CpuPeriod::DEFAULT,
             removal_timeout: DEFAULT_REMOVAL_TIMEOUT,
             removal_poll_interval: DEFAULT_REMOVAL_POLL_INTERVAL,
+            completion_drain_timeout: DEFAULT_COMPLETION_DRAIN,
             delegation: Delegation::SystemdMarker,
             cgroup_root: AbsolutePathBuf::rooted(DEFAULT_CGROUP_ROOT),
         }
@@ -138,7 +146,7 @@ mod tests {
 
     use gang_types::{AbsolutePathBuf, Bytes, NonZeroDuration};
 
-    use super::{CgroupConfig, CpuPeriod, Delegation};
+    use super::{CgroupConfig, CompletionDrain, CpuPeriod, Delegation};
 
     const COMPLETE: &str = r#"
 swap_max = "1GiB"
@@ -146,6 +154,7 @@ max_pids = 128
 cpu_period = "50ms"
 removal_timeout = "3s"
 removal_poll_interval = "20ms"
+completion_drain_timeout = "120ms"
 delegation = "trusted"
 cgroup_root = "/var/lib/gang/cgroup"
 "#;
@@ -157,6 +166,7 @@ cgroup_root = "/var/lib/gang/cgroup"
             cpu_period: CpuPeriod::try_new(Duration::from_millis(50)).expect("50ms is in range"),
             removal_timeout: Duration::from_secs(3),
             removal_poll_interval: NonZeroDuration::from_millis(20),
+            completion_drain_timeout: CompletionDrain::from_units(120),
             delegation: Delegation::Trusted,
             cgroup_root: AbsolutePathBuf::try_new("/var/lib/gang/cgroup")
                 .expect("the test cgroup root is absolute"),
@@ -171,6 +181,10 @@ cgroup_root = "/var/lib/gang/cgroup"
         assert_eq!(config.max_pids.get(), 4096);
         assert_eq!(config.cpu_period.get(), Duration::from_millis(100));
         assert_eq!(config.removal_timeout, Duration::from_secs(10));
+        assert_eq!(
+            config.completion_drain_timeout.get(),
+            Duration::from_millis(150)
+        );
         assert_eq!(
             config.removal_poll_interval,
             NonZeroDuration::from_millis(10)
@@ -228,6 +242,11 @@ cgroup_root = "/var/lib/gang/cgroup"
         let error = toml::from_str::<CgroupConfig>("max_pids = 0\n")
             .expect_err("zero max_pids is rejected");
         assert!(error.to_string().contains("max_pids"));
+    }
+
+    #[test]
+    fn rejects_an_unbounded_completion_drain() {
+        assert!(toml::from_str::<CgroupConfig>(r#"completion_drain_timeout = "201ms""#).is_err());
     }
 
     #[test]

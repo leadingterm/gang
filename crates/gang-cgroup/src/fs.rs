@@ -29,8 +29,6 @@ pub(crate) const PROCS: &str = "cgroup.procs";
 pub(crate) const KILL: &str = "cgroup.kill";
 /// Interface file holding the memory limit of the cgroup.
 pub(crate) const MEMORY_MAX: &str = "memory.max";
-/// Interface file holding the threshold for memory reclaim and throttling.
-pub(crate) const MEMORY_HIGH: &str = "memory.high";
 /// Interface file holding the swap limit of the cgroup.
 pub(crate) const MEMORY_SWAP_MAX: &str = "memory.swap.max";
 /// Interface file that makes the OOM killer act on the whole cgroup.

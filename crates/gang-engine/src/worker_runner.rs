@@ -12,9 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::hash::BuildHasher;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
@@ -1101,7 +1101,7 @@ async fn supervise_child<K: Clock>(
                 source,
             })?;
             if let Some(cgroup) = side_channel.read_cgroup_path() {
-                let _ = try_cgroup_kill(&cgroup);
+                let _ = gang_os::cgroup::kill(&cgroup);
             }
             return Ok((status, kill_waiter.reason()));
         }
@@ -1139,7 +1139,7 @@ async fn escalate_kill<K: Clock>(
     if let Ok(waited) = clock.timeout(kill_grace, child.wait()).await {
         // Sweep any SIGTERM-ignoring descendants that outlived the exiting leader.
         if let Some(cgroup) = side_channel.read_cgroup_path() {
-            let _ = try_cgroup_kill(&cgroup);
+            let _ = gang_os::cgroup::kill(&cgroup);
         }
         if let Some(group) = group {
             let _ = group.kill();
@@ -1153,7 +1153,7 @@ async fn escalate_kill<K: Clock>(
     // Step 2: prefer cgroup.kill when valid report.cgroup metadata exists so `gang exec` can still
     // leave the scope and emit its final side-channel report.
     if let Some(cgroup) = side_channel.read_cgroup_path()
-        && try_cgroup_kill(&cgroup)
+        && gang_os::cgroup::kill(&cgroup).is_ok()
     {
         let settle = kill_grace.min(CGROUP_KILL_SETTLE_CAP);
         if let Ok(waited) = clock.timeout(settle, child.wait()).await {
@@ -1180,15 +1180,6 @@ async fn escalate_kill<K: Clock>(
         entrypoint: entrypoint.to_path_buf(),
         source,
     })
-}
-
-/// Writes `"1"` to `<cgroup>/cgroup.kill` when the interface file exists and is writable.
-fn try_cgroup_kill(cgroup: &Path) -> bool {
-    let kill_file = cgroup.join("cgroup.kill");
-    match OpenOptions::new().write(true).open(&kill_file) {
-        Ok(mut file) => file.write_all(b"1").is_ok(),
-        Err(_) => false,
-    }
 }
 
 async fn sleep_optional<K: Clock>(clock: &K, duration: Option<Duration>) {

@@ -8,14 +8,15 @@
 //! the caller never enters the scope, so a kernel OOM kill of the scope never ends the caller. The
 //! sandbox then starts its first process through the launcher, the `gang-join` trampoline, which
 //! moves itself into the scope before it executes anything. [`Controller::leave`] reads the usage,
-//! kills the scope and removes it if it is already empty. Remaining kernel teardown is reaped
+//! kills the scope and briefly waits for removal. Remaining kernel teardown is reaped
 //! after the executor reports its result.
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use gang_clock::{Clock, Poll};
+use gang_clock::Clock;
 use gang_spi::{ActionLimits, ActionMemoryPool, ActionScope, ActionUsage};
 use gang_types::{Bytes, CpuWeight, NonZeroBytes};
 
@@ -23,8 +24,8 @@ use crate::config::{CgroupConfig, Delegation};
 use crate::errors::CgroupError;
 use crate::fs::{
     CONTROLLERS, CPU_MAX, CPU_STAT, CPU_WEIGHT, Cgroupfs, EVENTS, KILL, MEMBERSHIP_FILE,
-    MEMINFO_FILE, MEMORY_EVENTS, MEMORY_HIGH, MEMORY_MAX, MEMORY_OOM_GROUP, MEMORY_PEAK,
-    MEMORY_SWAP_MAX, PIDS_MAX, PROCS, SUBTREE_CONTROL,
+    MEMINFO_FILE, MEMORY_EVENTS, MEMORY_MAX, MEMORY_OOM_GROUP, MEMORY_PEAK, MEMORY_SWAP_MAX,
+    PIDS_MAX, PROCS, SUBTREE_CONTROL,
 };
 use crate::limits::KernelLimits;
 use crate::parse;
@@ -259,11 +260,16 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
         })
     }
 
-    /// Reads the action's usage, kills the scope, and removes it without waiting for the kernel.
-    pub(crate) fn leave(&self, scope: CgroupScope) -> Result<ActionUsage, CgroupError> {
+    /// Reads the action's usage, kills the scope, and gives the kernel a brief window to empty it.
+    pub(crate) async fn leave(&self, scope: CgroupScope) -> Result<ActionUsage, CgroupError> {
         let cgroup = scope.cgroup;
         let usage = self.usage(&cgroup);
-        let disposed = self.discard(&cgroup);
+        let grace = self
+            .config
+            .completion_drain_timeout
+            .get()
+            .min(self.config.removal_timeout);
+        let disposed = self.retire(&cgroup, grace).await;
         if let Some(actions) = cgroup.parent() {
             self.sweep(actions);
         }
@@ -344,9 +350,32 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
     /// descendants. A cgroup that is already gone, for example removed by a racing reaper, counts
     /// as removed.
     async fn dispose(&self, cgroup: &Path) -> Result<(), CgroupError> {
+        let timeout = self.config.removal_timeout;
+        if self.retire(cgroup, timeout).await? {
+            Ok(())
+        } else {
+            Err(CgroupError::StillPopulated {
+                cgroup: cgroup.to_owned(),
+                timeout,
+            })
+        }
+    }
+
+    async fn retire(&self, cgroup: &Path, timeout: Duration) -> Result<bool, CgroupError> {
         self.kill(cgroup)?;
-        self.wait_until_empty(cgroup).await?;
-        self.remove_tree(cgroup)
+        let deadline = self.clock.monotonic() + timeout;
+        loop {
+            if self.try_remove_empty(cgroup)? {
+                return Ok(true);
+            }
+            let remaining = deadline.saturating_duration_since(self.clock.monotonic());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            self.clock
+                .sleep(remaining.min(self.config.removal_poll_interval.get()))
+                .await;
+        }
     }
 
     /// Kills every process in `cgroup` without waiting. Removes `cgroup` with its descendants
@@ -354,6 +383,10 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
     /// sweep.
     fn discard(&self, cgroup: &Path) -> Result<bool, CgroupError> {
         self.kill(cgroup)?;
+        self.try_remove_empty(cgroup)
+    }
+
+    fn try_remove_empty(&self, cgroup: &Path) -> Result<bool, CgroupError> {
         if !self.is_empty(cgroup)? {
             return Ok(false);
         }
@@ -370,7 +403,13 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
     fn kill(&self, cgroup: &Path) -> Result<(), CgroupError> {
         match self.fs.write(cgroup, KILL, "1") {
             Ok(()) => {
-                self.unthrottle_exit(cgroup);
+                if let Err(error) = self
+                    .fs
+                    .write(cgroup, CPU_WEIGHT, &CpuWeight::GATE.to_string())
+                    && error.kind() != ErrorKind::NotFound
+                {
+                    tracing::warn!(cgroup = %cgroup.display(), %error, "cannot boost killed scope CPU weight");
+                }
                 Ok(())
             }
             Err(error) if error.kind() == ErrorKind::NotFound && !self.is_empty(cgroup)? => {
@@ -380,40 +419,6 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
                 Err(CgroupError::io(&cgroup.join(KILL))(error))
             }
             _ => Ok(()),
-        }
-    }
-
-    fn unthrottle_exit(&self, cgroup: &Path) {
-        let weight = CpuWeight::MAX.get().to_string();
-        for (file, value) in [(CPU_WEIGHT, weight.as_str()), (MEMORY_HIGH, "max")] {
-            if let Err(error) = self.fs.write(cgroup, file, value)
-                && error.kind() != ErrorKind::NotFound
-            {
-                tracing::warn!(cgroup = %cgroup.display(), file, %error, "cannot unthrottle killed scope");
-            }
-        }
-    }
-
-    /// Waits until `cgroup.events` reports `populated 0`, pausing between checks. A cgroup that
-    /// is already gone counts as empty.
-    async fn wait_until_empty(&self, cgroup: &Path) -> Result<(), CgroupError> {
-        let poll = Poll::new(
-            self.config.removal_timeout,
-            self.config.removal_poll_interval,
-        );
-        for _ in 0..poll.attempts() {
-            if self.is_empty(cgroup)? {
-                return Ok(());
-            }
-            self.clock.sleep(poll.interval().get()).await;
-        }
-        if self.is_empty(cgroup)? {
-            Ok(())
-        } else {
-            Err(CgroupError::StillPopulated {
-                cgroup: cgroup.to_owned(),
-                timeout: self.config.removal_timeout,
-            })
         }
     }
 
