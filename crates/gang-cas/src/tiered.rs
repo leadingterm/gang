@@ -1289,6 +1289,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn competing_eager_streams_do_not_refetch_the_reserved_object() -> TestResult {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let root = TempDir::new()?;
+            let slow = Arc::new(MockSlowStore::default());
+            let first = slow.insert(b"first object");
+            let second = slow.insert(b"second object");
+            let disk = DiskCas::open(
+                root.path(),
+                second.size(),
+                crate::ScratchLedger::new(root.path().to_owned()),
+            )
+            .await?;
+            let tiered = Tiered::new(disk.clone(), Arc::clone(&slow));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            slow.set_read_gate(Arc::clone(&entered), Arc::clone(&release));
+            let mut first_read = Box::pin(tiered.read(first, ByteRange::FULL));
+            tokio::select! {
+                () = entered.notified() => {},
+                _ = &mut first_read => panic!("first GET escaped its gate"),
+            }
+            assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+            slow.clear_read_gate();
+            let mut second_body = tiered
+                .read(second, ByteRange::FULL)
+                .await?
+                .ok_or("second object was missing")?;
+            assert_eq!(slow.read_calls.load(Ordering::SeqCst), 2);
+            release.notify_one();
+            let mut first_body = first_read.await?.ok_or("first object was missing")?;
+
+            assert_eq!(slow.read_calls.load(Ordering::SeqCst), 2);
+            assert!(disk.pin_attempt(first, false).is_some());
+            assert!(disk.pin_attempt(second, false).is_none());
+            assert_eq!(
+                first_body.chunks.next().await.transpose()?.as_deref(),
+                Some(&b"first object"[..])
+            );
+            assert_eq!(
+                second_body.chunks.next().await.transpose()?.as_deref(),
+                Some(&b"second object"[..])
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn eager_read_streams_oversized_content_without_transient_storage() -> TestResult {
         let dir = TempDir::new()?;
         let ledger = crate::ScratchLedger::new(dir.path().to_owned());

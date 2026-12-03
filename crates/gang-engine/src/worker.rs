@@ -34,12 +34,14 @@ use gang_types::{
     AttemptId, CpuWeight, Digest, FleetProperties, InstanceId, WorkerId, WorkerLifetime, property,
 };
 use gang_types::{NonZeroBytes, NonZeroDuration};
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Gauge};
 use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tonic::transport::Channel;
-use vfs_store::BlockingScope;
+use vfs_store::{BlockingScope, ResidentAdmissionMetrics, ResidentAdmissionStats};
 
 use crate::reapi_cas::port_error_to_rpc_status;
 use crate::worker_graveyard::{Graveyard, GraveyardError, sweep_work_root};
@@ -237,8 +239,20 @@ impl<Conn: SessionConnector> SessionConnector for ChannelCapturingConnector<Conn
 
 struct WorkerTelemetry {
     disk_cas: DiskCas,
+    admission: Arc<AdmissionTelemetry>,
     memory_capacity: Option<u64>,
     sampling: SamplingRegistry,
+}
+
+impl WorkerTelemetry {
+    fn new(disk_cas: &DiskCas, memory_capacity: Option<u64>, sampling: &SamplingRegistry) -> Self {
+        Self {
+            disk_cas: disk_cas.clone(),
+            admission: Arc::new(AdmissionTelemetry::new(disk_cas.resident_admission_metrics())),
+            memory_capacity,
+            sampling: sampling.clone(),
+        }
+    }
 }
 
 impl TelemetrySource for WorkerTelemetry {
@@ -247,6 +261,7 @@ impl TelemetrySource for WorkerTelemetry {
     }
 
     fn sample(&self) -> (gang_spi::WorkerCacheStats, Option<u64>) {
+        self.admission.record();
         (self.disk_cas.worker_cache_stats(), self.memory_capacity)
     }
 
@@ -256,6 +271,48 @@ impl TelemetrySource for WorkerTelemetry {
 
     fn inflight(&self) -> Vec<proto::AttemptUsageUpdate> {
         self.sampling.inflight_updates()
+    }
+}
+
+struct AdmissionTelemetry {
+    store: ResidentAdmissionMetrics,
+    reserved: Gauge<u64>,
+    failures: Counter<u64>,
+    recorded: Mutex<ResidentAdmissionStats>,
+}
+
+impl AdmissionTelemetry {
+    fn new(store: ResidentAdmissionMetrics) -> Self {
+        let meter = opentelemetry::global::meter("gang.worker.cas");
+        Self {
+            store,
+            reserved: meter
+                .u64_gauge("gang.worker.cas.reserved_bytes")
+                .with_description("Resident cache bytes reserved for in-flight publications")
+                .with_unit("By")
+                .build(),
+            failures: meter
+                .u64_counter("gang.worker.cas.reservation_failures")
+                .with_description("Resident cache reservations refused")
+                .build(),
+            recorded: Mutex::new(ResidentAdmissionStats::default()),
+        }
+    }
+
+    fn record(&self) {
+        let mut previous = self.recorded.lock();
+        let stats = self.store.sample();
+        self.reserved.record(stats.reserved_bytes, &[]);
+        for (reason, count) in [
+            ("oversized", stats.oversized - previous.oversized),
+            ("resident_full", stats.resident_full - previous.resident_full),
+            ("scratch_full", stats.scratch_full - previous.scratch_full),
+        ] {
+            if count > 0 {
+                self.failures.add(count, &[KeyValue::new("reason", reason)]);
+            }
+        }
+        *previous = stats;
     }
 }
 
@@ -399,6 +456,7 @@ where
     let session_stop_rx = Arc::clone(&session_stop);
     let session_clock = clock.clone();
     let telemetry = prepared.telemetry;
+    let admission = Arc::clone(&telemetry.admission);
     let session_task = AbortOnDrop(tokio::spawn(async move {
         run_session(
             &session_config,
@@ -423,6 +481,7 @@ where
     .await;
 
     drain_worker_caches(&prepared.runtime).await;
+    admission.record();
     result
 }
 
@@ -535,11 +594,7 @@ where
         SystemProbe::new(Arc::clone(&graveyard_pending)),
     );
 
-    let telemetry = WorkerTelemetry {
-        disk_cas: disk_cas.clone(),
-        memory_capacity,
-        sampling: sampling.clone(),
-    };
+    let telemetry = WorkerTelemetry::new(&disk_cas, memory_capacity, &sampling);
 
     let runtime = Arc::new(WorkerRuntime {
         spec: spec.clone(),
@@ -1562,6 +1617,43 @@ pub(crate) mod tests {
 
     const WRITE_OUTPUT_CHILD: ChildTest = ChildTest::new("worker::tests::write_output_child");
     const SLEEP_FOREVER_CHILD: ChildTest = ChildTest::new("worker::tests::sleep_forever_child");
+
+    #[derive(Default)]
+    struct AdmissionRecorder(Mutex<Vec<(u64, Vec<KeyValue>)>>);
+
+    impl opentelemetry::metrics::SyncInstrument<u64> for AdmissionRecorder {
+        fn measure(&self, count: u64, attributes: &[KeyValue]) {
+            self.0.lock().push((count, attributes.to_vec()));
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_telemetry_exports_each_refusal_once() -> TestResult {
+        let root = TempDir::new()?;
+        let disk = DiskCas::open(root.path(), 1, ScratchLedger::new(root.path().to_owned()))
+            .await?;
+        let mut telemetry = AdmissionTelemetry::new(disk.resident_admission_metrics());
+        let failures = Arc::new(AdmissionRecorder::default());
+        telemetry.failures = Counter::new(
+            Arc::clone(&failures) as Arc<dyn opentelemetry::metrics::SyncInstrument<u64>>,
+        );
+
+        telemetry.record();
+        let bytes = Bytes::from_static(b"oversized");
+        let digest = Digest::from_bytes(&bytes);
+        assert_eq!(
+            disk.write_with_mode(digest, BlobStream::from_bytes(bytes), false)
+                .await?,
+            gang_cas::WriteOutcome::Bypassed
+        );
+        telemetry.record();
+        telemetry.record();
+        assert_eq!(
+            failures.0.lock().as_slice(),
+            &[(1, vec![KeyValue::new("reason", "oversized")])]
+        );
+        Ok(())
+    }
 
     #[test]
     fn unavailable_input_store_produces_unavailable_completion() {

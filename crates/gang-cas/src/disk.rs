@@ -14,7 +14,7 @@ use gang_spi::WorkerCacheStats;
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
 use gang_types::Digest;
 use rustix::fs::{FlockOperation, flock};
-use vfs_store::{BlockingScope, Capacity, ObjectStream, Quota, Store};
+use vfs_store::{BlockingScope, Capacity, ObjectStream, Quota, ResidentAdmissionMetrics, Store};
 
 use crate::layout::{self, GangLayout, blob_path, create_empty_file, hardlink_or_reflink_file};
 use crate::lru::{BlobMode, CacheKey, PinKind, ShardedLru};
@@ -172,6 +172,12 @@ impl DiskCas {
     #[must_use]
     pub fn worker_cache_stats(&self) -> WorkerCacheStats {
         self.inner.stats.worker_cache_stats()
+    }
+
+    /// Returns a read-only handle to logical resident admission metrics.
+    #[must_use]
+    pub fn resident_admission_metrics(&self) -> ResidentAdmissionMetrics {
+        self.inner.verified.resident_admission_metrics()
     }
 
     /// Returns the number of corrupt local objects removed.
