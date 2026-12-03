@@ -2270,7 +2270,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn cordoning_action_pool(root: &Path) -> io::Result<ActionMemoryPool> {
+    fn cordoning_action_pool(root: &Path) -> std::io::Result<ActionMemoryPool> {
         let cgroup = root.join("actions");
         fs::create_dir(&cgroup)?;
         Ok(ActionMemoryPool {
