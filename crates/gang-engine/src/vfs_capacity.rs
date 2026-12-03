@@ -1,4 +1,6 @@
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
+#[cfg(any(target_os = "linux", test))]
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
@@ -172,8 +174,6 @@ impl LeaseSlice {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
     use gang_config::WorkerConfig;
 
     use super::*;

@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::ExitCode;
 
+use gang_types::error_chain;
 use rustix::process::Pid;
 
 use crate::exec_command;
@@ -72,7 +73,7 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<ExitCode> {
     let code = match command {
         Command::Supervisor { parent, root } => {
             if let Err(error) = gang_engine::run_vfs_supervisor(parent, root) {
-                eprintln!("VFS supervisor failed: {error}");
+                eprintln!("VFS supervisor failed: {}", error_chain(&error));
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -85,11 +86,11 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<ExitCode> {
             argv,
         } => {
             if let Err(error) = gang_engine::enter_vfs_mounts(parent, cwd) {
-                eprintln!("VFS mount entry failed: {error}");
+                eprintln!("VFS mount entry failed: {}", error_chain(&error));
                 ExitCode::FAILURE
             } else {
                 exec_command::run_mounted(entrypoint, argv).unwrap_or_else(|error| {
-                    eprintln!("VFS action failed: {error}");
+                    eprintln!("VFS action failed: {}", error_chain(&error));
                     ExitCode::FAILURE
                 })
             }

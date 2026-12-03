@@ -85,7 +85,7 @@ pub enum CgroupError {
         /// The ancestor with the limiting ceiling.
         cgroup: PathBuf,
         /// Configured kernel ceiling.
-        limit: u32,
+        limit: u64,
         /// Ceiling requested by the worker.
         required: u32,
     },
@@ -94,7 +94,7 @@ pub enum CgroupError {
     #[failure(config)]
     LiveWorkerTasks {
         /// Tasks already charged to the worker.
-        current: u32,
+        current: u64,
         /// Declared worker ceiling.
         ceiling: u32,
     },

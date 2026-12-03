@@ -20,7 +20,7 @@ use tempfile::TempDir;
 
 use crate::fs::{
     CONTROLLERS, CPU_MAX, CPU_STAT, CPU_WEIGHT, Cgroupfs, EVENTS, KILL, MEMORY_EVENTS, MEMORY_MAX,
-    MEMORY_OOM_GROUP, MEMORY_PEAK, MEMORY_SWAP_MAX, PIDS_MAX, PROCS, SUBTREE_CONTROL,
+    MEMORY_OOM_GROUP, MEMORY_PEAK, MEMORY_SWAP_MAX, PIDS_CURRENT, PIDS_MAX, PROCS, SUBTREE_CONTROL,
     child_directories,
 };
 
@@ -32,13 +32,14 @@ const PIDS: &str = "pids";
 pub(crate) const OWN_START: u64 = 1_000;
 
 /// Interface files that exist only while the parent delegates their controller.
-const GATED_FILES: [(&str, &str); 6] = [
+const GATED_FILES: [(&str, &str); 7] = [
     (MEMORY_MAX, MEMORY),
     (MEMORY_SWAP_MAX, MEMORY),
     (MEMORY_OOM_GROUP, MEMORY),
     (CPU_MAX, CPU),
     (CPU_WEIGHT, CPU),
     (PIDS_MAX, PIDS),
+    (PIDS_CURRENT, PIDS),
 ];
 
 #[derive(Default)]
@@ -369,6 +370,16 @@ impl Cgroupfs for TestTree {
                     && self.has_file(cgroup, file) =>
             {
                 Ok("max\n".to_owned())
+            }
+            Err(error)
+                if file == PIDS_CURRENT
+                    && error.kind() == io::ErrorKind::NotFound
+                    && self.has_file(cgroup, file) =>
+            {
+                Ok(format!(
+                    "{}\n",
+                    u32::from(self.member().starts_with(cgroup))
+                ))
             }
             result => result,
         }
