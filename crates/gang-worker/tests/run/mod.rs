@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_config::{FleetMember, Fleets, SANDBOX_FILE_NAME, SandboxFile};
-use gang_spi::{ActionMemoryPool, InstanceIdentity, PreemptionNotice, StoreAccess};
+use gang_spi::{
+    ActionMemoryPool, GUARD_LINK_NAME, InstanceIdentity, PreemptionNotice, StoreAccess,
+};
 use gang_testkit::{SandboxKey, TestPlugins};
 use gang_types::{
     Bytes, FleetName, InstanceId, Isa, NonZeroBytes, NonZeroDuration, Percent, WorkerLifetime,
@@ -331,10 +333,21 @@ async fn single_use_worker_takes_one_action_and_run_returns_ok() {
 async fn limits_are_prepared_once_before_the_first_worker_starts() {
     let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
     harness.scheduler.set_behaviour(Behaviour::Finish);
+    let sandbox_file = Layout::new(&harness.volume).sandbox_file();
+    let executable = harness.executable.clone();
+    let build_limits = harness.build_limits();
     let result = gang_worker::run(
         harness.parts(false),
         harness.settings(),
-        harness.build_limits(),
+        |config, context| {
+            assert_eq!(context.config_path, sandbox_file);
+            assert_eq!(
+                fs::read_link(context.config_path.with_file_name(GUARD_LINK_NAME))
+                    .expect("guardian is installed next to the sandbox file"),
+                executable,
+            );
+            build_limits(config, context)
+        },
         harness.build_sandbox(),
         future::pending(),
     )
@@ -359,7 +372,7 @@ async fn memory_pool_and_actions_reach_the_scheduler() {
     gang_worker::run(
         harness.parts(false),
         settings,
-        move |_| Ok(limits),
+        move |_, _| Ok(limits),
         harness.build_sandbox(),
         future::pending(),
     )
@@ -399,7 +412,7 @@ async fn measured_pool_smaller_than_estimate_enrolls_and_preserves_action_ceilin
     gang_worker::run(
         harness.parts(true),
         settings,
-        move |_| Ok(limits),
+        move |_, _| Ok(limits),
         harness.build_sandbox(),
         future::pending(),
     )
@@ -436,7 +449,7 @@ async fn pool_below_configured_minimum_prevents_enrollment_and_registration() {
     let error = gang_worker::run(
         harness.parts(true),
         settings,
-        move |_| Ok(limits),
+        move |_, _| Ok(limits),
         harness.build_sandbox(),
         future::pending(),
     )
@@ -465,7 +478,7 @@ async fn pool_at_configured_minimum_enrolls_and_advertises_capacity() {
     gang_worker::run(
         harness.parts(true),
         settings,
-        move |_| Ok(limits),
+        move |_, _| Ok(limits),
         harness.build_sandbox(),
         future::pending(),
     )
@@ -488,7 +501,7 @@ async fn one_byte_pool_prevents_enrollment_and_registration() {
     let error = gang_worker::run(
         harness.parts(true),
         settings,
-        move |_| Ok(limits),
+        move |_, _| Ok(limits),
         harness.build_sandbox(),
         future::pending(),
     )

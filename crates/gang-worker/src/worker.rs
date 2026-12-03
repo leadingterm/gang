@@ -9,9 +9,9 @@ use std::time::Duration;
 use gang_clock::{Clock, Timestamp};
 use gang_config::{InputTrees, PluginSet, SandboxFile, SandboxSelection, WorkerConfig};
 use gang_spi::{
-    ActionLimitsPort, CacheStorePort, ClientTls, NodeLifecyclePort, PortError, ProvisionerPort,
-    SchedulerPort, ScratchVolumePort, StoreAccess, WorkerSpec, WorkerStores, WorkerTls,
-    WorkloadCredentialPort,
+    ActionLimitsPort, CacheStorePort, ClientTls, NodeLifecyclePort, PluginContext, PortError,
+    ProvisionerPort, SchedulerPort, ScratchVolumePort, StoreAccess, WorkerSpec, WorkerStores,
+    WorkerTls, WorkloadCredentialPort,
 };
 use gang_types::ActionEnvironment;
 
@@ -44,6 +44,8 @@ use crate::transport::{ServerCaSource, Transport};
 /// A parked node (see [`NodeLifecyclePort::parked`]) waits and does nothing: nothing is read,
 /// mounted, fetched, enrolled or registered until the provisioner stops parking it. `shutdown` still
 /// ends the wait.
+/// `build_limits` receives the context of the rendered sandbox file after the worker installs its
+/// multicall entrypoints beside that file.
 ///
 /// # Errors
 ///
@@ -66,7 +68,7 @@ use crate::transport::{ServerCaSource, Transport};
 pub async fn run<D: WorkerDeployment, P: PluginSet>(
     parts: WorkerParts<D>,
     settings: WorkerSettings<P>,
-    build_limits: impl FnOnce(P::Limits) -> Result<D::Limits, PortError>,
+    build_limits: impl FnOnce(P::Limits, &PluginContext<'_>) -> Result<D::Limits, PortError>,
     build_sandbox: impl FnOnce(P::SandboxKey, &mut P::Sandbox) -> Result<SandboxInfo, PortError>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), WorkerError> {
@@ -211,7 +213,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
     provisioner: &D::Provisioner,
     cache: &D::Cache,
     settings: WorkerSettings<P>,
-    build_limits: impl FnOnce(P::Limits) -> Result<D::Limits, PortError>,
+    build_limits: impl FnOnce(P::Limits, &PluginContext<'_>) -> Result<D::Limits, PortError>,
     build_sandbox: impl FnOnce(P::SandboxKey, &mut P::Sandbox) -> Result<SandboxInfo, PortError>,
 ) -> Result<(PreparedPlan<D>, Option<D::Limits>), WorkerError> {
     let WorkerSettings {
@@ -278,7 +280,13 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         &identity.fleet,
         fleet.policy.disk_per_instance.get(),
     )?;
-    let limits = file.limits.map(build_limits).transpose()?;
+    let context = PluginContext {
+        config_path: &layout.sandbox_file(),
+    };
+    let limits = file
+        .limits
+        .map(|config| build_limits(config, &context))
+        .transpose()?;
     let reserve = actions.memory.reserve.get();
     let (memory_pool, capacity) =
         prepare_memory_pool(limits.as_ref(), reserve, actions.memory.min_reservation).await?;

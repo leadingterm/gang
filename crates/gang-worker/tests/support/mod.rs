@@ -21,7 +21,7 @@ use gang_clock::{Clock, TestClock, Tick, Timestamp};
 use gang_config::{
     ActionsConfig, ExecutionConfig, FleetMember, FleetPolicy, Fleets, InstanceBounds, WorkerConfig,
 };
-use gang_spi::{InstanceIdentity, PortError};
+use gang_spi::{InstanceIdentity, PluginContext, PortError};
 use gang_types::{
     ActionEnvironment, Bytes, CertificatePem, FleetActionPolicy, FleetName, InstanceId, Isa,
     NonZeroBytes, PrivateKeyPem, Proof, WorkerLifetime,
@@ -543,9 +543,10 @@ impl Harness {
     /// handle, which shares the calls it records.
     pub fn build_limits(
         &self,
-    ) -> impl FnOnce(TestLimits) -> Result<RecordingLimits, PortError> + use<> {
+    ) -> impl FnOnce(TestLimits, &PluginContext<'_>) -> Result<RecordingLimits, PortError> + use<>
+    {
         let limits = self.limits.clone();
-        move |_| Ok(limits)
+        move |_, _| Ok(limits)
     }
 
     /// Builds the test sandbox's declared local environment.
