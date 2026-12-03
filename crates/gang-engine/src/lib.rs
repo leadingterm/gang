@@ -5,6 +5,7 @@
 
 mod acquisition;
 mod actor;
+mod cache_frame;
 mod cache_limit;
 mod config;
 mod controller;

@@ -1,9 +1,11 @@
 //! Content-addressed blob and action-result store ports.
 
 use std::fmt;
+use std::future::Future;
 use std::num::NonZeroU64;
 
 use futures::StreamExt as _;
+use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
 use gang_types::Digest;
 
@@ -138,15 +140,71 @@ pub trait ContentStore: fmt::Debug + Send + Sync + 'static {
     async fn shutdown(&self) {}
 }
 
+/// A cache result whose encoded length is known before its body is read.
+pub struct ActionRead {
+    size: u64,
+    body: BoxFuture<'static, Result<bytes::Bytes, PortError>>,
+}
+
+impl ActionRead {
+    /// Creates a read whose body is materialized only when [`Self::collect`] is polled.
+    pub fn new(
+        size: u64,
+        body: impl Future<Output = Result<bytes::Bytes, PortError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            size,
+            body: Box::pin(body),
+        }
+    }
+
+    /// Wraps bytes already resident in a memory-backed store.
+    #[must_use]
+    pub fn from_bytes(body: bytes::Bytes) -> Self {
+        Self::new(body.len() as u64, std::future::ready(Ok(body)))
+    }
+
+    /// The exact encoded size of the cache result in bytes.
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Reads the result bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the body read failure or a backend error if its length differs from [`Self::size`].
+    pub async fn collect(self) -> Result<bytes::Bytes, PortError> {
+        let body = self.body.await?;
+        if body.len() as u64 != self.size {
+            return Err(PortError::backend("cached action result length mismatch"));
+        }
+        Ok(body)
+    }
+}
+
 /// Action-result cache storage keyed by action digest.
 #[port]
 pub trait ActionStore: fmt::Debug + Send + Sync + 'static {
+    /// Opens the result without reading its body, or returns `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError`] when the backend cannot open the result.
+    async fn open(&self, action: Digest) -> Result<Option<ActionRead>, PortError>;
+
     /// Fetches the cached action result bytes for `action`, or `Ok(None)` when absent.
     ///
     /// # Errors
     ///
     /// Returns [`PortError`] when the backend cannot be read.
-    async fn get(&self, action: Digest) -> Result<Option<bytes::Bytes>, PortError>;
+    async fn get(&self, action: Digest) -> Result<Option<bytes::Bytes>, PortError> {
+        match self.open(action).await? {
+            Some(result) => result.collect().await.map(Some),
+            None => Ok(None),
+        }
+    }
 
     /// Stores `result` bytes under `action`.
     ///

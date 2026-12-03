@@ -95,8 +95,8 @@ const DEFAULT_MAX_TRACKED_PRINCIPALS: NonZeroUsize =
 /// The default largest control API request body accepted: 64 KiB.
 const DEFAULT_MAX_REQUEST_SIZE: Bytes = Bytes::kib(64);
 
-/// The default time a control API request may take before it is abandoned: 30 seconds.
-const DEFAULT_REQUEST_TIMEOUT: NonZeroDuration = NonZeroDuration::from_secs(30);
+/// Default request timeout for the control API and cache request bodies: 30 seconds.
+pub const DEFAULT_REQUEST_TIMEOUT: NonZeroDuration = NonZeroDuration::from_secs(30);
 
 /// The default number of health connections open at once: 64.
 const DEFAULT_HEALTH_MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(64).expect("64 is non-zero");
@@ -191,22 +191,20 @@ pub type CacheAdmissionWait = BoundedDuration<NANOS_PER_MILLI, 1, 1000>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CacheAdmissionConfig {
-    /// Optional concurrency override for unary cache RPCs, including CAS batches.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_unary_rpcs: Option<NonZeroUsize>,
-    /// Optional concurrency override for `ByteStream` transfers and CAS `GetTree`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_streaming_rpcs: Option<NonZeroUsize>,
-    /// Maximum wait for a permit in a saturated class. Defaults to 50 milliseconds.
+    /// Maximum concurrent unary cache RPCs, including CAS batches. Default: 2048.
+    pub max_unary_rpcs: NonZeroUsize,
+    /// Maximum concurrent `ByteStream` transfers and CAS `GetTree`. Default: 4096.
+    pub max_streaming_rpcs: NonZeroUsize,
+    /// Maximum wait for an RPC slot or payload bytes. Default: `1s`.
     pub wait_timeout: CacheAdmissionWait,
 }
 
 impl Default for CacheAdmissionConfig {
     fn default() -> Self {
         Self {
-            max_unary_rpcs: None,
-            max_streaming_rpcs: None,
-            wait_timeout: CacheAdmissionWait::from_units(50),
+            max_unary_rpcs: NonZeroUsize::MIN.saturating_add(2047),
+            max_streaming_rpcs: NonZeroUsize::MIN.saturating_add(4095),
+            wait_timeout: CacheAdmissionWait::from_units(1000),
         }
     }
 }
@@ -593,27 +591,15 @@ mod tests {
     fn public_cache_admission_round_trips_and_rejects_invalid_bounds()
     -> Result<(), Box<dyn std::error::Error>> {
         let defaults: ServerConfig = toml::from_str("transport = 'plaintext'")?;
-        assert_eq!(defaults.cache_admission.max_unary_rpcs, None);
-        assert_eq!(defaults.cache_admission.max_streaming_rpcs, None);
-        assert_eq!(defaults.cache_admission.wait_timeout.as_units(), 50);
+        assert_eq!(defaults.cache_admission.max_unary_rpcs.get(), 2048);
+        assert_eq!(defaults.cache_admission.max_streaming_rpcs.get(), 4096);
+        assert_eq!(defaults.cache_admission.wait_timeout.as_units(), 1000);
 
         let config: ServerConfig = toml::from_str(
             "transport = 'plaintext'\n[cache_admission]\nmax_unary_rpcs = 3\nmax_streaming_rpcs = 5\nwait_timeout = '12ms'",
         )?;
-        assert_eq!(
-            config
-                .cache_admission
-                .max_unary_rpcs
-                .map(std::num::NonZeroUsize::get),
-            Some(3)
-        );
-        assert_eq!(
-            config
-                .cache_admission
-                .max_streaming_rpcs
-                .map(std::num::NonZeroUsize::get),
-            Some(5)
-        );
+        assert_eq!(config.cache_admission.max_unary_rpcs.get(), 3);
+        assert_eq!(config.cache_admission.max_streaming_rpcs.get(), 5);
         assert_eq!(config.cache_admission.wait_timeout.as_units(), 12);
         assert_eq!(
             toml::from_str::<ServerConfig>(&toml::to_string(&config)?)?,

@@ -12,7 +12,7 @@ use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, MetadataDirecti
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_types::DateTime;
-use aws_smithy_types::byte_stream::ByteStream;
+use aws_smithy_types::byte_stream::{AggregatedBytes, ByteStream};
 use bytes::{Bytes, BytesMut};
 use futures::stream::{self, BoxStream, FuturesUnordered};
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -23,7 +23,8 @@ use gang_cas::{
 };
 use gang_clock::{Clock, Timestamp};
 use gang_spi::{
-    ActionStore, BlobStream, ByteRange, CacheFlush, ContentStore, EngineStore, PortError, Rejection,
+    ActionRead, ActionStore, BlobStream, ByteRange, CacheFlush, ContentStore, EngineStore,
+    PortError, Rejection,
 };
 use gang_types::{Digest, EnvironmentName};
 use lru::LruCache;
@@ -2285,7 +2286,7 @@ impl S3ActionStore {
 }
 
 impl ActionStore for S3ActionStore {
-    async fn get(&self, action: Digest) -> Result<Option<Bytes>, PortError> {
+    async fn open(&self, action: Digest) -> Result<Option<ActionRead>, PortError> {
         let key = self.key(action);
         let output = self
             .backend
@@ -2321,12 +2322,18 @@ impl ActionStore for S3ActionStore {
             return Ok(None);
         }
 
-        let collected = object
-            .body
-            .collect()
-            .await
-            .map_err(PortError::unavailable)?;
-        Ok(Some(collected.into_bytes()))
+        let size = object
+            .content_length()
+            .and_then(|size| u64::try_from(size).ok())
+            .ok_or_else(|| AwsError::malformed("GetObject", "content_length"))?;
+        Ok(Some(ActionRead::new(size, async move {
+            object
+                .body
+                .collect()
+                .await
+                .map(AggregatedBytes::into_bytes)
+                .map_err(PortError::unavailable)
+        })))
     }
 
     async fn put(&self, action: Digest, result: Bytes) -> Result<(), PortError> {

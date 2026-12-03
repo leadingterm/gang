@@ -430,8 +430,13 @@ impl StubActionStore {
 }
 
 impl ActionStore for StubActionStore {
-    async fn get(&self, action: Digest) -> Result<Option<bytes::Bytes>, PortError> {
-        Ok(self.entries.lock().get(&action).cloned())
+    async fn open(&self, action: Digest) -> Result<Option<gang_spi::ActionRead>, PortError> {
+        Ok(self
+            .entries
+            .lock()
+            .get(&action)
+            .cloned()
+            .map(gang_spi::ActionRead::from_bytes))
     }
 
     async fn put(&self, action: Digest, result: bytes::Bytes) -> Result<(), PortError> {

@@ -13,6 +13,7 @@ use crate::actor::{
     DEFAULT_ASSIGN_INLINE_MAX, DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_QUEUE_DEPTH,
     DEFAULT_WORKER_OUTBOUND_DEPTH,
 };
+use crate::reapi_cas::minimum_cache_budget;
 
 /// Default timeout before an unacknowledged `Assign` triggers worker-loss retry (`10s`).
 const DEFAULT_DISPATCH_ACK_TIMEOUT: NonZeroDuration = NonZeroDuration::from_secs(10);
@@ -27,12 +28,33 @@ const DEFAULT_MAX_INFLIGHT_BLOB_BYTES: NonZeroBytes = NonZeroBytes::gib(1);
 const DEFAULT_READ_CHUNK: NonZeroBytes = NonZeroBytes::kib(64);
 
 /// Errors validating or resolving [`EngineConfig`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, gang_spi::PortFailure)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, gang_spi::PortFailure, gang_types::Fix)]
 pub enum EngineConfigError {
     /// The configured RPC budget exceeds Tokio's supported semaphore capacity.
     #[error("a [server.cache_admission] RPC limit exceeds the runtime semaphore capacity")]
     #[failure(config)]
     CacheRpcLimit,
+
+    /// The gRPC request prefix cannot express the configured message length.
+    #[error("[server.http2] max_message_size exceeds the gRPC frame length range")]
+    #[fix("set server.http2.max_message_size to at most 4294967295B")]
+    #[failure(config)]
+    CacheMessageLimit,
+
+    /// The shared byte budget cannot admit the largest supported cache request and its work.
+    #[error(
+        "[server] max_inflight_blob_bytes is {configured}B; at least {required}B is needed for one cache request and its working bytes"
+    )]
+    #[fix(
+        "raise server.max_inflight_blob_bytes to at least {required}B or lower server.http2.max_message_size"
+    )]
+    #[failure(config)]
+    CacheByteBudget {
+        /// Configured byte budget.
+        configured: u64,
+        /// Minimum byte budget at the configured gRPC message limit.
+        required: u64,
+    },
 
     /// Only `grpc` and `grpcs` schemes can be dialed by workers.
     #[error("{endpoint} must use grpc or grpcs, not `{scheme}`")]
@@ -184,9 +206,24 @@ impl EngineConfig {
     /// Returns an error if the public cache limits exceed runtime capacity or the worker
     /// endpoint is set to an invalid dial target.
     pub fn validate(&self) -> Result<(), EngineConfigError> {
-        let cache_limits = self.cache_rpc_limits();
-        if cache_limits.unary.max(cache_limits.streaming) > tokio::sync::Semaphore::MAX_PERMITS {
+        let max_cache_rpcs = self
+            .cache_admission
+            .max_unary_rpcs
+            .max(self.cache_admission.max_streaming_rpcs);
+        if max_cache_rpcs.get() > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(EngineConfigError::CacheRpcLimit);
+        }
+        let message_limit = self.http2.max_message_size.as_u64();
+        if message_limit > u64::from(u32::MAX) {
+            return Err(EngineConfigError::CacheMessageLimit);
+        }
+        let configured = self.max_inflight_blob_bytes.as_u64();
+        let required = minimum_cache_budget(configured, message_limit);
+        if configured < required {
+            return Err(EngineConfigError::CacheByteBudget {
+                configured,
+                required,
+            });
         }
         if let Some(url) = &self.worker_endpoint {
             if !matches!(url.scheme(), "grpc" | "grpcs") {
@@ -202,26 +239,6 @@ impl EngineConfig {
         Ok(())
     }
 
-    pub(crate) fn cache_rpc_limits(&self) -> CacheRpcLimits {
-        let budget = self.max_inflight_blob_bytes.get().get();
-        let limit = |configured: Option<NonZeroUsize>, bytes_per_rpc: u64| {
-            configured.map_or_else(
-                || usize::try_from((budget / bytes_per_rpc).max(1)).unwrap_or(usize::MAX),
-                NonZeroUsize::get,
-            )
-        };
-        CacheRpcLimits {
-            unary: limit(
-                self.cache_admission.max_unary_rpcs,
-                self.http2.max_message_size.get().get(),
-            ),
-            streaming: limit(
-                self.cache_admission.max_streaming_rpcs,
-                self.read_chunk.get().get().saturating_mul(8),
-            ),
-        }
-    }
-
     /// Validates the config and extracts the required `worker_endpoint`.
     pub(crate) fn resolve_worker_endpoint(&self) -> Result<Url, EngineConfigError> {
         self.validate()?;
@@ -229,11 +246,6 @@ impl EngineConfig {
             .clone()
             .ok_or(EngineConfigError::WorkerEndpointUnresolved)
     }
-}
-
-pub(crate) struct CacheRpcLimits {
-    pub(crate) unary: usize,
-    pub(crate) streaming: usize,
 }
 
 #[cfg(test)]
@@ -263,22 +275,43 @@ mod tests {
     }
 
     #[test]
-    fn public_cache_limits_scale_independently_and_can_be_overridden() {
+    fn validates_both_cache_count_overrides_against_semaphore_capacity() {
         let mut config = EngineConfig::default();
-        let limits = config.cache_rpc_limits();
-        assert_eq!((limits.unary, limits.streaming), (256, 2048));
-        config.max_inflight_blob_bytes = NonZeroBytes::mib(512);
-        config.read_chunk = NonZeroBytes::kib(128);
-        let limits = config.cache_rpc_limits();
-        assert_eq!((limits.unary, limits.streaming), (128, 512));
-        config.cache_admission.max_unary_rpcs = Some(NonZeroUsize::MIN);
-        config.max_inflight_blob_bytes = NonZeroBytes::kib(4);
-        assert_eq!(config.cache_rpc_limits().streaming, 1);
-        assert_eq!(config.cache_rpc_limits().unary, 1);
-        config.cache_admission.max_streaming_rpcs = NonZeroUsize::new(17);
-        assert_eq!(config.cache_rpc_limits().streaming, 17);
-        config.cache_admission.max_streaming_rpcs = NonZeroUsize::new(usize::MAX);
+        config.cache_admission.max_unary_rpcs = NonZeroUsize::MAX;
         assert_eq!(config.validate(), Err(EngineConfigError::CacheRpcLimit));
+        config.cache_admission.max_unary_rpcs = NonZeroUsize::MIN;
+        config.cache_admission.max_streaming_rpcs = NonZeroUsize::MAX;
+        assert_eq!(config.validate(), Err(EngineConfigError::CacheRpcLimit));
+    }
+
+    #[test]
+    fn cache_budget_fits_the_largest_request_and_extra_work() {
+        use gang_types::Fix as _;
+
+        let mut config = EngineConfig {
+            max_inflight_blob_bytes: NonZeroBytes::mib(4),
+            ..Default::default()
+        };
+        let error = config
+            .validate()
+            .expect_err("message alone fits but working bytes do not");
+        let EngineConfigError::CacheByteBudget { required, .. } = error else {
+            panic!("expected a typed byte budget error");
+        };
+        assert!(
+            error
+                .fix()
+                .expect("operator hint")
+                .contains(&format!("{required}B"))
+        );
+        config.max_inflight_blob_bytes =
+            NonZeroBytes::new(Bytes::new(required - 1)).expect("budget");
+        assert!(matches!(
+            config.validate(),
+            Err(EngineConfigError::CacheByteBudget { .. })
+        ));
+        config.max_inflight_blob_bytes = NonZeroBytes::new(Bytes::new(required)).expect("budget");
+        assert_eq!(config.validate(), Ok(()));
     }
 
     #[test]
@@ -296,7 +329,7 @@ mod tests {
         server.dispatch_scan_limit = NonZeroUsize::new(1024).ok_or("nonzero")?;
         server.assign_inline_max = Bytes::new(0);
         server.max_inflight_blob_bytes = NonZeroBytes::gib(2);
-        server.cache_admission.max_unary_rpcs = NonZeroUsize::new(7);
+        server.cache_admission.max_unary_rpcs = NonZeroUsize::MIN.saturating_add(6);
         server.read_chunk = NonZeroBytes::kib(128);
         server.request_timeout = NonZeroDuration::from_secs(7);
         server.http2.max_message_size = NonZeroBytes::mib(8);

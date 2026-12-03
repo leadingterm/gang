@@ -27,8 +27,8 @@ use gang_reapi::google::rpc as rpc_proto;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_spi::EngineStore;
 use gang_spi::{
-    ActionMemoryPool, ActionStore, BlobStream, ByteRange, ContentStore, PortError, Rejection,
-    WorkerStores,
+    ActionMemoryPool, ActionRead, ActionStore, BlobStream, ByteRange, ContentStore, PortError,
+    Rejection, WorkerStores,
 };
 use gang_types::{
     AttemptId, CpuWeight, Digest, FleetProperties, InstanceId, WorkerId, WorkerLifetime, property,
@@ -200,10 +200,10 @@ impl<C: ContentStore> ContentStore for WorkerContentStore<C> {
 }
 
 impl<A: ActionStore> ActionStore for WorkerActionStore<A> {
-    async fn get(&self, action: Digest) -> Result<Option<Bytes>, PortError> {
+    async fn open(&self, action: Digest) -> Result<Option<ActionRead>, PortError> {
         match self {
-            Self::Direct(store) => store.get(action).await,
-            Self::Controller(ctrl) => ctrl.client()?.get(action).await,
+            Self::Direct(store) => store.open(action).await,
+            Self::Controller(ctrl) => ctrl.client()?.open(action).await,
         }
     }
 
@@ -1812,10 +1812,10 @@ pub(crate) mod tests {
                 let bytestream = ByteStreamService::new(
                     Arc::clone(&content),
                     Arc::new(gang_testkit::MemoryUploadSessionStore::default()),
-                    budget,
+                    budget.clone(),
                     ByteStreamConfig::default(),
                 );
-                let action_cache = ActionCacheService::new(ac, content);
+                let action_cache = ActionCacheService::new(ac, content, budget);
                 let _ = builder
                     .add_service(ContentAddressableStorageServer::new(cas))
                     .add_service(ByteStreamServer::new(bytestream))

@@ -1092,25 +1092,62 @@ When `health_listen` is configured, every controller binds the plaintext health 
 
   | Key | Type and default |
   | --- | --- |
-  | `max_unary_rpcs` | Positive integer; omitted uses `max(1, max_inflight_blob_bytes / http2.max_message_size)`, 256 with the default sizes. |
-  | `max_streaming_rpcs` | Positive integer; omitted uses `max(1, max_inflight_blob_bytes / (8 × read_chunk))`, 2048 with the default sizes. |
-  | `wait_timeout` | Whole milliseconds from `1ms` to `1s`, default `50ms`. |
+  | `max_unary_rpcs` | Positive integer; default `2048`. |
+  | `max_streaming_rpcs` | Positive integer; default `4096`. |
+  | `wait_timeout` | Whole milliseconds from `1ms` to `1s`, default `1s`. |
 
-  Division rounds down. A unary slot is sized against one maximum-size message; streaming
-  slots are sized against eight read chunks to allow for multiple buffers per stream. These
-  ratios size concurrency, not reserved memory. Actual blob allocations still use the shared
-  `max_inflight_blob_bytes` budget; socket windows, gRPC decoding, and the upload writer limit
-  remain separate. Replace any explicit former `max_concurrent_cache_rpcs` override with the
-  class-specific settings.
+  The count limits bound CPU and task fan-out, not memory. The defaults use the incident
+  mitigation limits: the burst that exhausted the old slots used at most 55% controller CPU.
+  Counts do not change with message size, read chunk size, or byte budget.
 
-  When saturated, a class accepts at most one waiting request per active slot, in semaphore
-  order. Admission stops waiting after `wait_timeout`; requests arriving when the wait queue
-  is full do not wait. Both refusal paths return gRPC `RESOURCE_EXHAUSTED` with
-  `google.rpc.RetryInfo.retry_delay` equal to `wait_timeout`. A cancelled waiter immediately
-  frees its queue position without consuming a serving permit.
+  One `max_inflight_blob_bytes` budget charges cache payload bytes independently of
+  slots. For RPCs with one request message, admission reads the five-byte gRPC prefix and
+  reserves the declared payload length before polling the rest of the message or passing
+  it to the gRPC decoder. The request and unary response reservations stay through the
+  response trailers or cancellation. The separate HTTP/2 flow-control window can still
+  receive data while admission waits; admission does not buffer the whole message.
 
-  Gang exports the pool's gauges, rejections and permit hold times through the shared
-  [metrics pipeline](#641-metrics). Hold times exclude admission wait.
+  The FIFO intake queue waits outside the byte semaphore. Only its head attempts to
+  reserve on release; admitted RPCs acquire working bytes directly from the semaphore
+  and never wait behind intake. Action-cache writes precharge the encoded store and
+  response space, reusing it across the two phases. After decoding, batch updates and
+  find-missing reserve their bounded per-item response space on the admitted lane; a
+  Zstd batch update also reserves its declared decoded sizes on the admitted lane before
+  writing. A batch read reserves from the requested blob sizes, including Zstd output
+  capacity; an action-cache hit reserves from the stored length before reading it.
+  Unary response reservations cover the simultaneous response and its encoded copy;
+  after encoding, only the outbound bytes are held through trailers. ByteStream
+  writes and streamed responses use working chunk or page reservations, not the whole
+  transfer; a compressed ByteStream write reserves its Zstd decoder window (bounded by
+  the frame's content size when present), fixed decoder state, and working chunk
+  atomically on the admitted lane upon parsing the frame header, releasing all held
+  permits before any blocking reservation and freeing the decoder once decompression
+  completes. Transport buffers, non-streaming codec overhead, and the upload writer
+  limit are separate.
+
+  Startup rejects a budget smaller than one maximum gRPC request plus its largest
+  supported working reservation, including BatchRead's codec output and response metadata.
+  Reservations are byte-precise while the semaphore count can represent them; larger
+  budgets round each charge up and effective capacity down in KiB or larger units.
+
+  Each class accepts at most one slot waiter per active slot, in semaphore order.
+  Each admission wait stops at `wait_timeout`. A full slot queue or an expired slot or byte wait returns gRPC
+  `RESOURCE_EXHAUSTED` with `google.rpc.RetryInfo.retry_delay` equal to `wait_timeout`.
+  A frame over the message limit or a reservation that cannot fit at all does not get a
+  retry hint. The request body deadline starts at admission and is the lesser of a valid
+  propagated `grpc-timeout` and `[server] request_timeout` (default 30 s). For unary
+  RPCs, it covers waiting for slots, the prefix and the rest of the body. For
+  `ByteStream.Write`, the `[server] request_timeout` cap covers only waiting for slots
+  and the first request message; after the first message, only a propagated
+  `grpc-timeout` (when present) and the upload stall and final-idle timeouts apply.
+  Expiry returns `DEADLINE_EXCEEDED`; expiry or cancellation releases the request's slot,
+  queue position and payload reservations. Public cache RPCs reject compressed gRPC
+  messages (frames with the compressed flag set); REAPI Zstd payloads remain supported
+  under their existing decoded-size and streaming window limits.
+
+  The shared [metrics pipeline](#641-metrics) reports slots, payload bytes and admission
+  outcomes. The bytes-in-use gauge counts only granted reservations. Slot hold time
+  excludes waiting for a slot and includes any wait for bytes.
 - **`Server::prepare`** (`crates/gang-server/src/server.rs`) prepares the server without listening:
   - checks the transport against the endpoint (§1.2): under `tls`, that `endpoint` is an https URL and that no `mtls` plugin is configured without it; under `plaintext`, that `endpoint` is an http or https URL;
   - establishes the certificate authority over the signer (`CertificateAuthority::establish`);
@@ -1163,8 +1200,8 @@ Each series is written as a raw CloudWatch Embedded Metric Format (EMF) JSON lin
 independently of `GANG_LOG`. Monotonic delta sums and histograms report changes since the
 preceding collection (or since process start for the first sample). Gauges report the last
 value observed in the interval; non-monotonic and cumulative sums are also gauge samples.
-Cache admission gauges sample both pools on every collection. An absent headroom gauge
-sample is missing data, not zero.
+Cache admission gauges sample both pools and the shared byte budget on every collection.
+An absent headroom gauge sample is missing data, not zero.
 
 | Metric | Type | Unit | Labels | Meaning |
 | --- | --- | --- | --- | --- |
@@ -1177,7 +1214,12 @@ sample is missing data, not zero.
 | `gang.cache.admission.waiters` | Gauge | Count | `class` | Queued requests waiting for a serving slot. |
 | `gang.cache.admission.permits_in_use` | Gauge | Count | `class` | Requests holding a serving slot. |
 | `gang.cache.admission.peak_permits_in_use` | Gauge | Count | `class` | Highest concurrent use since the pool was created. |
-| `gang.cache.admission.rejected` | Counter | Count | `class` | Refusals because the queue was full or the wait expired. |
+| `gang.cache.admission.admitted` | Counter | Count | `class` | Requests granted a serving slot. |
+| `gang.cache.admission.queued` | Counter | Count | `class`, `resource` | Waits entered for `slots` or `bytes`. |
+| `gang.cache.admission.rejected` | Counter | Count | `class`, `resource`, `reason` | `slots` or `bytes` refusals: `queue_full` for a full slot queue, `expired` for a timed-out wait. |
+| `gang.cache.admission.bytes_in_use` | Gauge | Bytes | — | Current payload reservations, including permits assigned to a FIFO waiter. |
+| `gang.cache.admission.byte_capacity` | Gauge | Bytes | — | Total usable capacity of the shared controller byte budget. |
+| `gang.cache.admission.wait` | Histogram | Milliseconds | `class`, `resource` | Completed waits for `slots` or `bytes`, including expiry. |
 | `gang.cache.admission.hold` | Histogram | Milliseconds | `class` | Time from admission until the response releases its slot, including on cancellation. |
 
 The exporter accepts bounded dimensions only (configured fleet names and fixed
