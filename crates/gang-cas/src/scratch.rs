@@ -169,9 +169,9 @@ impl AttemptQuota {
     /// Returns capacity when the attempt is closed or insufficient space remains.
     pub fn reserve(&self, bytes: u64) -> Result<ScratchCharge, Capacity> {
         let ledger = &self.attempt.ledger;
-        let free = (ledger.free_bytes)(&ledger.root).unwrap_or(0);
+        let free = (ledger.free_bytes)(&ledger.root);
         let mut state = self.attempt.state.lock();
-        let fail = || Capacity { requested: bytes };
+        let fail = || Capacity::Volume { requested: bytes };
         if state.closed {
             return Err(fail());
         }
@@ -184,7 +184,15 @@ impl AttemptQuota {
             .attempt_pending
             .checked_add(accounting.store_pending)
             .ok_or_else(fail)?;
-        if bytes > free.saturating_sub(physical_pending) {
+        if let Some(free) = free {
+            if bytes > free.saturating_sub(physical_pending) {
+                return Err(if growth == 0 {
+                    fail()
+                } else {
+                    Capacity::Reservation { required: used }
+                });
+            }
+        } else if bytes != 0 {
             return Err(fail());
         }
         let attempt_promised = accounting
@@ -282,7 +290,7 @@ impl vfs_store::Quota for StoreQuota {
     type Charge = StoreCharge;
 
     fn reserve(&self, bytes: u64) -> Result<StoreCharge, Capacity> {
-        let fail = || Capacity { requested: bytes };
+        let fail = || Capacity::Volume { requested: bytes };
         let free = (self.ledger.free_bytes)(&self.ledger.root).unwrap_or(0);
         let mut state = self.ledger.state.lock();
         let physical_pending = state
@@ -353,7 +361,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use vfs_store::Quota;
+    use vfs_store::{Capacity, Quota};
 
     use super::{QuotaCharge, ScratchLedger, ScratchUsage, StoreScratchUsage};
 
@@ -439,19 +447,36 @@ mod tests {
     }
 
     #[test]
-    fn external_allocation_blocks_growth_without_leaking_a_promise() {
+    fn external_allocation_blocks_reserved_scratch_without_leaking_a_promise() {
         let available = Arc::new(AtomicU64::new(100));
         let probe = Arc::clone(&available);
         let ledger =
             ScratchLedger::with_probe(PathBuf::new(), move |_| Some(probe.load(Ordering::SeqCst)));
         let first = ledger.try_admit(0).unwrap();
         let promised = first.quota().reserve(50).unwrap();
+        let second = ledger.try_admit(20).unwrap();
         available.store(60, Ordering::SeqCst);
-        let second = ledger.try_admit(0).unwrap();
-        assert!(matches!(second.quota().reserve(20), Err(error) if error.requested == 20));
-        assert_eq!(second.usage().promised, 0);
+        assert!(matches!(
+            second.quota().reserve(20),
+            Err(Capacity::Volume { requested: 20 })
+        ));
+        assert_eq!(second.usage().promised, 20);
         drop((promised, first));
         assert!(second.quota().reserve(60).is_ok());
+    }
+
+    #[test]
+    fn denied_growth_reports_total_attempt_scratch_needed() {
+        let ledger = ledger(100);
+        let attempt = ledger.try_admit(40).unwrap();
+        let quota = attempt.quota();
+        let existing = quota.reserve(30).unwrap();
+        assert!(matches!(
+            quota.reserve(80),
+            Err(Capacity::Reservation { required: 110 })
+        ));
+        assert_eq!(attempt.usage().promised, 40);
+        drop(existing);
     }
 
     #[test]

@@ -27,13 +27,15 @@ use gang_reapi::google::rpc as rpc_proto;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_spi::EngineStore;
 use gang_spi::{
-    ActionMemoryPool, ActionStore, BlobStream, ByteRange, ContentStore, PortError, WorkerStores,
+    ActionMemoryPool, ActionStore, BlobStream, ByteRange, ContentStore, PortError, Rejection,
+    WorkerStores,
 };
 use gang_types::{
     AttemptId, CpuWeight, Digest, FleetProperties, InstanceId, WorkerId, WorkerLifetime, property,
 };
 use gang_types::{NonZeroBytes, NonZeroDuration};
 use parking_lot::Mutex;
+use prost::Message as _;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tonic::transport::Channel;
@@ -49,6 +51,7 @@ use crate::worker_sampling::{
     GraveyardPending, KillTrigger, KillWaiter, SamplingConfig, SamplingRegistry, SystemProbe,
     WorkerSampler, kill_channel,
 };
+use crate::worker_service::ATTEMPT_SCRATCH_QUOTA_TYPE;
 use crate::worker_session::{
     ConnectError, ConnectedChannel, SessionConfig, SessionConnector, SessionError, SessionEvent,
     SessionOutbound, TelemetrySource, run_session,
@@ -1449,6 +1452,20 @@ fn store_error_status(error: &PortError) -> rpc_proto::Status {
     match error {
         PortError::Config(_) => rpc_status(rpc_proto::Code::FailedPrecondition, error.to_string()),
         PortError::Backend(_) => rpc_status(rpc_proto::Code::Unknown, error.to_string()),
+        PortError::Rejected {
+            reason: Rejection::AttemptScratchQuota { required_bytes },
+            ..
+        } => {
+            let mut status = port_error_to_rpc_status(error);
+            status.details.push(prost_types::Any {
+                type_url: ATTEMPT_SCRATCH_QUOTA_TYPE.to_owned(),
+                value: proto::AttemptScratchQuota {
+                    required_bytes: *required_bytes,
+                }
+                .encode_to_vec(),
+            });
+            status
+        }
         _ => port_error_to_rpc_status(error),
     }
 }
@@ -1604,6 +1621,29 @@ pub(crate) mod tests {
             upload_error_status(&error).code,
             rpc_proto::Code::ResourceExhausted as i32
         );
+    }
+
+    #[test]
+    fn staging_distinguishes_attempt_scratch_growth_from_volume_shortage() {
+        use gang_scheduler::{CompletionStatus, WorkerFailure, WorkerFailureCode};
+
+        use crate::worker_service::decode_worker_status;
+
+        let overflow = StagingError::Store(PortError::refused(Rejection::AttemptScratchQuota {
+            required_bytes: 2048,
+        }));
+        let shortage = StagingError::Store(PortError::refused(Rejection::ResourceExhausted));
+        assert_eq!(
+            decode_worker_status(staging_error_status(&overflow)),
+            CompletionStatus::ScratchQuota(NonZeroBytes::kib(2))
+        );
+        assert!(matches!(
+            decode_worker_status(staging_error_status(&shortage)),
+            CompletionStatus::Failed(WorkerFailure {
+                code: WorkerFailureCode::ResourceExhausted,
+                ..
+            })
+        ));
     }
 
     #[test]

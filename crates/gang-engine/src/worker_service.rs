@@ -41,9 +41,10 @@ use gang_scheduler::{
 };
 use gang_spi::WorkerCacheStats;
 use gang_types::{
-    ActionEnvironment, ActionResources, AttemptId, Bytes, FleetName, InstanceId, NonZeroDuration,
-    WorkerId,
+    ActionEnvironment, ActionResources, AttemptId, Bytes, FleetName, InstanceId, NonZeroBytes,
+    NonZeroDuration, WorkerId,
 };
+use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::{Request, Response, Status, Streaming};
@@ -876,6 +877,9 @@ fn parse_completed_frame(
     }
 }
 
+pub(super) const ATTEMPT_SCRATCH_QUOTA_TYPE: &str =
+    "type.googleapis.com/leadingterm.gang.worker.v1.AttemptScratchQuota";
+
 pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
     let code = match RpcCode::try_from(status.code) {
         Ok(RpcCode::Ok) | Err(_) => {
@@ -888,6 +892,16 @@ pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
         Ok(code) => code,
     };
     status.code = code as i32;
+    if code == RpcCode::ResourceExhausted
+        && let Some(required) = status
+            .details
+            .iter()
+            .find(|detail| detail.type_url == ATTEMPT_SCRATCH_QUOTA_TYPE)
+            .and_then(|detail| proto::AttemptScratchQuota::decode(detail.value.as_slice()).ok())
+            .and_then(|quota| NonZeroBytes::new(Bytes::new(quota.required_bytes)))
+    {
+        return CompletionStatus::ScratchQuota(required);
+    }
     let digests = gang_reapi::extract_missing_blobs(&status);
     let failure = WorkerFailure {
         code: match code {
@@ -910,6 +924,7 @@ pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
         details: status
             .details
             .into_iter()
+            .filter(|detail| detail.type_url != ATTEMPT_SCRATCH_QUOTA_TYPE)
             .map(|detail| WorkerFailureDetail {
                 type_url: detail.type_url,
                 value: detail.value,

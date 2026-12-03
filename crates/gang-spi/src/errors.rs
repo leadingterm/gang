@@ -128,6 +128,12 @@ pub enum Rejection {
     /// The backend does not have sufficient storage capacity to admit the request.
     #[error("the backend storage capacity is exhausted")]
     ResourceExhausted,
+    /// An attempt could not increase its own scratch reservation.
+    #[error("the attempt needs {required_bytes} bytes of scratch")]
+    AttemptScratchQuota {
+        /// Total live scratch bytes required by the attempt.
+        required_bytes: u64,
+    },
 }
 
 /// A plugin failed to build from its configuration. The cause is the [`PortError`] the plugin

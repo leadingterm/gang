@@ -139,6 +139,13 @@ pub mod completed {
         Status(super::super::super::super::super::google::rpc::Status),
     }
 }
+/// Internal detail attached to RESOURCE_EXHAUSTED when a private scratch reservation cannot grow.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AttemptScratchQuota {
+    /// Total live scratch bytes needed to satisfy the failed allocation.
+    #[prost(uint64, tag = "1")]
+    pub required_bytes: u64,
+}
 /// Input blob reads attributed to this attempt. Shared reads belong to the initiating attempt;
 /// resident cached-tree leases require no blob reads. Bytes are logical sizes, not wire bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
