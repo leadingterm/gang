@@ -2315,24 +2315,7 @@ mod tests {
             assert!(run.as_mut().now_or_never().is_none());
             assert!(readiness.try_recv().is_ok());
             assert_eq!(scheduler.controller_runs().get(), last + 1);
-            let (other_ready, _) = ControllerReady::channel();
-            let other = ControllerConnections {
-                public: Listening {
-                    connections: futures::stream::pending().boxed(),
-                    gate: AdmitAll,
-                },
-                worker: Listening {
-                    connections: futures::stream::pending().boxed(),
-                    gate: AdmitAll,
-                },
-                api: EmptyApi,
-            };
-            assert!(matches!(
-                scheduler
-                    .run_controller(&spec, other, test_stores(), other_ready)
-                    .await,
-                Err(PortError::Config(_))
-            ));
+            assert_second_controller_rejected(&scheduler, &spec).await;
 
             let controller = scheduler
                 .controller()
@@ -2374,6 +2357,30 @@ mod tests {
         assert_readiness_cancellation_drain(&scheduler, &spec).await;
         assert_cancellation_unpublishes(&scheduler, &spec);
         Ok(())
+    }
+
+    async fn assert_second_controller_rejected(
+        scheduler: &FakeScheduler,
+        spec: &ControllerSpec<'_>,
+    ) {
+        let (ready, _) = ControllerReady::channel();
+        let connections = ControllerConnections {
+            public: Listening {
+                connections: futures::stream::pending().boxed(),
+                gate: AdmitAll,
+            },
+            worker: Listening {
+                connections: futures::stream::pending().boxed(),
+                gate: AdmitAll,
+            },
+            api: EmptyApi,
+        };
+        assert!(matches!(
+            scheduler
+                .run_controller(spec, connections, test_stores(), ready)
+                .await,
+            Err(PortError::Config(_))
+        ));
     }
 
     async fn assert_readiness_hold_cases(

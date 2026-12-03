@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use gang_clock::{Clock, Interval, Tick, Timestamp};
-use gang_config::{Fleets, PluginSet};
+use gang_config::{Fleets, PluginSet, WorkerLifecycleConfig};
 use gang_spi::{
     ApplyRecords, ExpiringRecordPort, Fence, FleetIncarnation, Lease, LeaseLapsed, PortError,
     ProvisionerPort, Record, RecordChange, RecordId, RecordKey, RecordKind, RecordVersion,
@@ -14,14 +14,13 @@ use gang_spi::{
     WorkerAdmission,
 };
 use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration};
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 use serde::{Deserialize, Serialize};
 
 use crate::core::Core;
 use crate::deployment::Deployment;
 use crate::records::{self, RecordOrder, Stored};
-
-const REMOVED_RETENTION: Duration = Duration::from_secs(86_400);
-const LOST_STREAM_GRACE: Duration = Duration::from_secs(10);
 
 pub(crate) struct Presence {
     pub(crate) at: Tick,
@@ -56,6 +55,10 @@ pub(crate) struct WorkerLifecycle {
     lease: OnceLock<Lease>,
     fence: Fence,
     clock: Arc<dyn Clock>,
+    settings: WorkerLifecycleConfig,
+    retirements: Counter<u64>,
+    losses: Counter<u64>,
+    unbound_sessions: Counter<u64>,
 }
 
 pub(crate) struct AdmissionGate<D: Deployment> {
@@ -77,20 +80,37 @@ impl<D: Deployment> WorkerAdmission for AdmissionGate<D> {
                 .provisioner
                 .prepare_worker(&self.lifecycle.fence, fleet, instance, identity)
                 .await?;
-            self.lifecycle
+            let version = self
+                .lifecycle
                 .admit(&self.core.host.repository, incarnation)
-                .await
+                .await?;
+            if identity.is_none() {
+                self.lifecycle.unbound_sessions.add(1, &[]);
+            }
+            Ok(version)
         })
     }
 }
 
 impl WorkerLifecycle {
-    pub(crate) fn new(order: Arc<RecordOrder>, fence: Fence, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn new(
+        order: Arc<RecordOrder>,
+        fence: Fence,
+        clock: Arc<dyn Clock>,
+        settings: WorkerLifecycleConfig,
+    ) -> Self {
+        let meter = opentelemetry::global::meter("gang.control");
         Self {
             order,
             lease: OnceLock::new(),
             fence,
             clock,
+            settings,
+            retirements: meter.u64_counter("gang.control.worker.retirements").build(),
+            losses: meter.u64_counter("gang.control.worker.losses").build(),
+            unbound_sessions: meter
+                .u64_counter("gang.control.worker.unbound_sessions")
+                .build(),
         }
     }
 
@@ -186,7 +206,7 @@ impl WorkerLifecycle {
         if !authorized {
             return Ok(false);
         }
-        Ok(self
+        let committed = self
             .transition(
                 repository,
                 incarnation,
@@ -194,7 +214,19 @@ impl WorkerLifecycle {
                 State::Retiring(intent),
             )
             .await?
-            .is_some())
+            .is_some();
+        if committed {
+            let (instrument, reason) = match intent.cause {
+                RemovalCause::Acknowledged => (&self.retirements, "ack"),
+                RemovalCause::Legacy => (&self.retirements, "legacy"),
+                RemovalCause::ProviderDead => (&self.losses, "provider_dead"),
+                RemovalCause::NeverRegistered => (&self.losses, "never_registered"),
+                RemovalCause::SpotInterruption => (&self.losses, "spot_interruption"),
+            };
+            instrument.add(1, &[KeyValue::new("reason", reason)]);
+            tracing::info!(reason, "worker retirement committed");
+        }
+        Ok(committed)
     }
 
     pub(crate) async fn run<P, F, R>(
@@ -301,21 +333,18 @@ impl WorkerLifecycle {
         }
         let current = self.status(repository, &member.incarnation).await?;
         let age = wall.saturating_duration_since(member.incarnation.launched_at);
-        let (cause, reason) = match (
+        let lost_stream_grace = self.settings.lost_stream_grace.get();
+        let cause = match (
             member.health,
             current.as_ref().map(|record| record.value.state),
         ) {
-            (RecoveryHealth::Healthy, None) if age >= grace.get() => {
-                (RemovalCause::NeverRegistered, "never_registered")
-            }
-            (RecoveryHealth::Dead, None) if age >= LOST_STREAM_GRACE => {
-                (RemovalCause::ProviderDead, "provider_dead")
-            }
+            (RecoveryHealth::Healthy, None) if age >= grace.get() => RemovalCause::NeverRegistered,
+            (RecoveryHealth::Dead, None) if age >= lost_stream_grace => RemovalCause::ProviderDead,
             (RecoveryHealth::Dead, Some(State::Serving { registered_at }))
-                if no_stream_for >= LOST_STREAM_GRACE
-                    && wall.saturating_duration_since(registered_at) >= LOST_STREAM_GRACE =>
+                if no_stream_for >= lost_stream_grace
+                    && wall.saturating_duration_since(registered_at) >= lost_stream_grace =>
             {
-                (RemovalCause::ProviderDead, "provider_dead")
+                RemovalCause::ProviderDead
             }
             _ => return Ok(()),
         };
@@ -324,21 +353,13 @@ impl WorkerLifecycle {
             mode: TerminationMode::Replace,
             cause,
         };
-        if self
-            .retire(
-                repository,
-                member.incarnation,
-                current.map(|record| record.version),
-                intent,
-            )
-            .await?
-        {
-            tracing::info!(
-                reason,
-                involuntary_worker_losses = 1,
-                "worker recovery committed"
-            );
-        }
+        self.retire(
+            repository,
+            member.incarnation,
+            current.map(|record| record.version),
+            intent,
+        )
+        .await?;
         Ok(())
     }
 
@@ -478,7 +499,7 @@ impl WorkerLifecycle {
                     }
                     Ok(RemovalProgress::Pending) => {}
                     Err(error) => {
-                        tracing::warn!(%error, instance = %record.value.incarnation.instance, "cannot reconcile worker removal")
+                        tracing::warn!(%error, instance = %record.value.incarnation.instance, "cannot reconcile worker removal");
                     }
                 }
             }
@@ -541,7 +562,7 @@ impl WorkerLifecycle {
         let lease = self.lease()?;
         let now = self.clock.wall();
         let expires_at = if matches!(state, State::Removed) {
-            now + REMOVED_RETENTION
+            now + self.settings.removed_retention.get()
         } else {
             Timestamp::END_OF_TIME
         };
@@ -599,8 +620,8 @@ fn record_key(incarnation: &FleetIncarnation) -> Result<RecordKey, PortError> {
 mod tests {
     use gang_clock::TestClock;
     use gang_spi::{
-        Acquisition, CandidatePriority, ControllerId, Keeper, LeaderLeasePort, LeaseCandidate,
-        Takeover,
+        Acquisition, CandidateGeneration, CandidatePriority, ControllerId, Keeper, LeaderLeasePort,
+        LeaseCandidate, Takeover,
     };
     use gang_testkit::{FakeRepository, TestResult};
 
@@ -618,11 +639,11 @@ mod tests {
             .acquire(
                 &LeaseCandidate {
                     holder: ControllerId::new(name),
-                    priority: CandidatePriority::registered(Default::default()),
+                    priority: CandidatePriority::registered(CandidateGeneration::default()),
                 },
                 now,
                 now,
-                now + Duration::from_secs(600),
+                now + Duration::from_mins(10),
                 Takeover::Observe,
             )
             .await?
@@ -631,9 +652,13 @@ mod tests {
         };
         let (fence, keeper) = Fence::lease(clock.clone(), NonZeroDuration::from_secs(1));
         keeper.bind_epoch(lease.epoch);
-        keeper.extend_to(clock.monotonic() + Duration::from_secs(600));
-        let lifecycle =
-            WorkerLifecycle::new(Arc::new(RecordOrder::default()), fence, clock.clone());
+        keeper.extend_to(clock.monotonic() + Duration::from_mins(10));
+        let lifecycle = WorkerLifecycle::new(
+            Arc::new(RecordOrder::default()),
+            fence,
+            clock.clone(),
+            WorkerLifecycleConfig::default(),
+        );
         lifecycle.start(lease.clone());
         Ok((lifecycle, lease, keeper))
     }
@@ -658,7 +683,7 @@ mod tests {
         let version = first.admit(&repository, worker.incarnation.clone()).await?;
         keeper.revoke();
         repository.release(&lease).await?;
-        clock.advance(Duration::from_secs(120));
+        clock.advance(Duration::from_mins(2));
         let (successor, _, _) = term(&repository, &clock, "successor").await?;
         successor
             .recover(

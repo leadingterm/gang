@@ -10,7 +10,9 @@ use std::time::Duration;
 use futures::future::{Map, Shared};
 use futures::{FutureExt, StreamExt};
 use gang_clock::Clock;
-use gang_config::{DashboardConfig, EndpointTrust, Fleets, LeadershipConfig};
+use gang_config::{
+    DashboardConfig, EndpointTrust, Fleets, LeadershipConfig, WorkerLifecycleConfig,
+};
 use gang_mtls::SubjectName;
 use gang_reconciler::{PassTime, SourceProfiles};
 use gang_spi::{
@@ -18,7 +20,7 @@ use gang_spi::{
     ControllerHostIdentity, ControllerId, ControllerIdentityPort, ControllerReady, ControllerSpec,
     ControllerStores, CredentialLifecyclePort, Lease, Listening, ObservationSink, Observations,
     PortError, ProvisionerPort, RevocationEpoch, SchedulerPort, SchedulerSnapshot, Scheme,
-    ServerEndpoints, StateRepositoryPort, checkpoint_cache,
+    ServerEndpoints, StateRepositoryPort, WorkerAdmission, checkpoint_cache,
 };
 use gang_state::CacheBaseline;
 use gang_tls::{Alpn, ClientAuth, RevocationSet};
@@ -1031,6 +1033,7 @@ pub struct Server<D: Deployment> {
     worker_endpoint: WorkerEndpoint,
     controller: ControllerId,
     leadership: LeadershipConfig,
+    worker_lifecycle_settings: WorkerLifecycleConfig,
     readiness: Readiness,
     revocation_epoch: RevocationEpoch,
     revocation_refresh_interval: NonZeroDuration,
@@ -1146,6 +1149,7 @@ impl<D: Deployment> Server<D> {
             worker_endpoint,
             controller: parts.controller,
             leadership: settings.leadership,
+            worker_lifecycle_settings: settings.worker_lifecycle,
             readiness,
             revocation_epoch,
             revocation_refresh_interval: settings.revocation_refresh_interval,
@@ -1287,28 +1291,15 @@ impl<D: Deployment> Server<D> {
             Arc::clone(&record_order),
             leadership.fence().clone(),
             core.host.clock.clone(),
+            self.worker_lifecycle_settings,
         ));
-        let worker_admission = if self.provisioner.requires_retirement_approval() {
-            for config in self.fleets.iter() {
-                self.provisioner
-                    .configure_fleet(config.fleet())
-                    .map_err(ServerError::FleetConfiguration)?;
-            }
-            Some(Arc::new(AdmissionGate::<D> {
-                core: Arc::clone(&self.core),
-                provisioner: Arc::clone(&self.provisioner),
-                lifecycle: Arc::clone(&worker_lifecycle),
-            }) as Arc<dyn gang_spi::WorkerAdmission>)
-        } else {
-            None
-        };
         let spec = ControllerSpec {
             fleets: self.fleets.catalog(),
             max_workers: self.fleets.max_instances(),
             client_action_timeout: self.client_action_timeout.get(),
             control_acquire_timeout: self.control_settings.poll_interval,
             retirement_fence: Some(leadership.fence().clone()),
-            worker_admission,
+            worker_admission: self.worker_admission(&worker_lifecycle)?,
             attempt_budget: self.attempt_budget,
             actions: Arc::clone(&self.actions),
             scaling: Arc::clone(&self.scaling),
@@ -1379,6 +1370,25 @@ impl<D: Deployment> Server<D> {
             background.as_mut(),
         )
         .await
+    }
+
+    fn worker_admission(
+        &self,
+        lifecycle: &Arc<WorkerLifecycle>,
+    ) -> Result<Option<Arc<dyn WorkerAdmission>>, ServerError> {
+        if !self.provisioner.requires_retirement_approval() {
+            return Ok(None);
+        }
+        for config in self.fleets.iter() {
+            self.provisioner
+                .configure_fleet(config.fleet())
+                .map_err(ServerError::FleetConfiguration)?;
+        }
+        Ok(Some(Arc::new(AdmissionGate::<D> {
+            core: Arc::clone(&self.core),
+            provisioner: Arc::clone(&self.provisioner),
+            lifecycle: Arc::clone(lifecycle),
+        })))
     }
 }
 

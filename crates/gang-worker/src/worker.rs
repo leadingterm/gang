@@ -222,8 +222,8 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         fleets,
         actions,
         worker,
-        sandbox,
-        execution,
+        mut sandbox,
+        mut execution,
         controller_endpoints,
         limits,
         executable,
@@ -237,7 +237,6 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
     let lifetime = provisioner.worker_lifetime();
     let volume = provisioner.mount(&identity.instance).await?;
     let layout = Layout::new(&volume.path);
-    let mut sandbox = sandbox;
     let sandbox_info = prepare_sandbox(
         &mut sandbox,
         fleet.sandbox,
@@ -252,7 +251,6 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         .actions
         .grants
         .contains(&gang_types::Capability::Network);
-    let mut execution = execution;
     if !network_granted {
         execution.egress = None;
     }

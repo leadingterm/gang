@@ -236,13 +236,9 @@ async fn serve(
     }
     let parsed = serde_json::from_slice::<Value>(&body);
     if operation == Some(UPDATE_ITEM)
-        && let (Ok(request), Some((wanted, remaining))) = (&parsed, state.update_conflict.as_mut())
-        && *remaining > 0
-        && object(request, "Key")
-            .and_then(key)
-            .is_ok_and(|item| &item == wanted)
+        && let Ok(request) = &parsed
+        && conflicts_with_update(request, &mut state.update_conflict)
     {
-        *remaining -= 1;
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -262,6 +258,20 @@ async fn serve(
         ),
     };
     (status, Json(response))
+}
+
+fn conflicts_with_update(request: &Value, conflict: &mut Option<(Key, usize)>) -> bool {
+    let Some((wanted, remaining)) = conflict else {
+        return false;
+    };
+    let Ok(item) = object(request, "Key").and_then(key) else {
+        return false;
+    };
+    if *remaining == 0 || &item != wanted {
+        return false;
+    }
+    *remaining -= 1;
+    true
 }
 
 type Item = Map<String, Value>;

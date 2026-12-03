@@ -2568,6 +2568,7 @@ fn worker_server_settings(
         scaling: Arc::new(gang_config::ScalingConfig::default()),
         proxy_protocol: None,
         leadership: gang_config::LeadershipConfig::default(),
+        worker_lifecycle: gang_config::WorkerLifecycleConfig::default(),
         attempt_budget,
         stop_timeout: NonZeroDuration::from_secs(2460),
         revocation_refresh_interval: NonZeroDuration::from_secs(1),

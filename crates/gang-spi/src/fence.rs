@@ -197,9 +197,9 @@ impl Fence {
         };
         let state = lease.state.lock();
         if state.revoked
-            || !state
+            || state
                 .until
-                .is_some_and(|until| lease.clock.monotonic() < until)
+                .is_none_or(|until| lease.clock.monotonic() >= until)
         {
             return None;
         }

@@ -455,6 +455,7 @@ fn server_settings(source: SettingsSource, server: ServerConfig) -> Result<Serve
         rate_limit: server.rate_limit,
         principal_seen_interval: server.principal_seen_interval,
         leadership: server.leadership,
+        worker_lifecycle: server.worker_lifecycle,
         attempt_budget: source.attempt_budget,
         stop_timeout: server.stop_timeout,
         revocation_refresh_interval: server.revocation_refresh_interval,

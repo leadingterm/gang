@@ -528,6 +528,30 @@ struct PreparedWorker<C, A, K> {
     admission: tokio::sync::watch::Sender<proto::AdmissionState>,
 }
 
+fn prepare_sampler(
+    spec: &WorkerRuntimeSpec,
+    sampling: SamplingRegistry,
+    graveyard_pending: Arc<GraveyardPending>,
+    disk_per_instance_bytes: u64,
+) -> WorkerSampler<SystemProbe> {
+    WorkerSampler::with_registry(
+        SamplingConfig {
+            cpu: spec.actions.cpu,
+            physical_cpu_millicores: spec
+                .properties
+                .capacity(property::CPU_MILLICORES)
+                .unwrap_or(0),
+            memory: spec.actions.memory,
+            disk: spec.actions.disk,
+            memory_pool: spec.memory_pool.as_ref().map(|pool| pool.cgroup.clone()),
+            work_directory: spec.work_directory.clone(),
+            disk_per_instance_bytes,
+        },
+        sampling,
+        SystemProbe::new(graveyard_pending),
+    )
+}
+
 async fn prepare_worker_runtime<C, A, K>(
     spec: &WorkerRuntimeSpec,
     stores: WorkerStores<C, A>,
@@ -598,22 +622,11 @@ where
         .capacity(property::DISK_KB)
         .map_or(0, |kb| kb.saturating_mul(1024));
     let memory_capacity = spec.memory_pool.as_ref().map(|pool| pool.capacity.as_u64());
-
-    let sampler = WorkerSampler::with_registry(
-        SamplingConfig {
-            cpu: spec.actions.cpu,
-            physical_cpu_millicores: spec
-                .properties
-                .capacity(property::CPU_MILLICORES)
-                .unwrap_or(0),
-            memory: spec.actions.memory,
-            disk: spec.actions.disk,
-            memory_pool: spec.memory_pool.as_ref().map(|pool| pool.cgroup.clone()),
-            work_directory: spec.work_directory.clone(),
-            disk_per_instance_bytes,
-        },
+    let sampler = prepare_sampler(
+        spec,
         sampling.clone(),
-        SystemProbe::new(Arc::clone(&graveyard_pending)),
+        Arc::clone(&graveyard_pending),
+        disk_per_instance_bytes,
     );
 
     let retirement = WorkerRetirement::load(spec.retirement_marker.clone())?;
@@ -2554,6 +2567,8 @@ pub(crate) mod tests {
         let sampler = AbortOnDrop(tokio::spawn(async move { sampler_wait.notified().await }));
         drive_worker_loop(
             &prepared.runtime,
+            prepared.retirement,
+            prepared.admission,
             events_rx,
             &session_stop,
             session,
@@ -2574,6 +2589,7 @@ pub(crate) mod tests {
             .send(SessionEvent::Registered {
                 generation_id: worker_id.clone(),
                 worker_id,
+                leader_epoch: None,
                 outbound: SessionOutbound::new(outbound),
                 keepalive_interval: Duration::from_secs(1),
             })

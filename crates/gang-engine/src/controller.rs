@@ -1095,6 +1095,7 @@ mod tests {
             learned: LearnedSlot::empty(),
             clock: Arc::new(TestClock::new(Timestamp::UNIX_EPOCH)),
             control_acquire_timeout: None,
+            worker_admission: None,
         };
         let requested = gang_types::OperationId::from_random_bytes([1; 16]);
         let response = handle.operation_attribution(requested);
@@ -1118,6 +1119,7 @@ mod tests {
             scheduler_batch: NonZeroUsize::new(2).expect("2"),
             worker_outbound_depth: NonZeroUsize::new(32).expect("32"),
             assign_inline_max: Bytes::kib(64),
+            ..ActorConfig::default()
         };
         let (handle, task) = spawn_controller(
             make_scheduler(test_policy()),

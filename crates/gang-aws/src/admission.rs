@@ -121,32 +121,22 @@ mod tests {
                     )]
                     .into(),
                 },
-            )
+            );
         };
-        publish(false, Some(launch));
-        assert!(matches!(
-            admission.admit(
-                &fleet,
-                &instance,
-                Some(&arn),
-                Some(arn.region()),
-                now,
-                freshness
-            ),
-            Err(AwsError::AdmissionPending)
-        ));
-        publish(true, None);
-        assert!(matches!(
-            admission.admit(
-                &fleet,
-                &instance,
-                Some(&arn),
-                Some(arn.region()),
-                now,
-                freshness
-            ),
-            Err(AwsError::AdmissionPending)
-        ));
+        for (protected, observed_launch) in [(false, Some(launch)), (true, None)] {
+            publish(protected, observed_launch);
+            assert!(matches!(
+                admission.admit(
+                    &fleet,
+                    &instance,
+                    Some(&arn),
+                    Some(arn.region()),
+                    now,
+                    freshness
+                ),
+                Err(AwsError::AdmissionPending)
+            ));
+        }
         publish(true, Some(launch));
         assert!(matches!(
             admission.admit(

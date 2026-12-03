@@ -829,15 +829,8 @@ where
         let mut failed = 0;
         let managed = self.provisioner.requires_retirement_approval();
         for (index, step) in self.plan.steps.iter().enumerate() {
-            if managed && let Action::CancelDrain(worker, _) = &step.action {
-                match self.can_cancel_drain(step.fleet, worker).await {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(error) => {
-                        tracing::warn!(%error, %worker, "cannot verify worker can resume admission");
-                        continue;
-                    }
-                }
+            if managed && !self.permits_managed_step(step).await {
+                continue;
             }
             let result = if let Action::Terminate { instance, mode, .. } = &step.action
                 && managed
@@ -877,17 +870,7 @@ where
                             .retain(|pending| !termination_matches(pending, step.fleet, instance));
                     }
                     applied += 1;
-                    if let Some(event) =
-                        step.audit_event(self.plan.at, &self.passes[step.fleet].policy.name)
-                    {
-                        let _ = Self::record_event(
-                            self.repository,
-                            self.publisher.as_ref(),
-                            &self.fence,
-                            event,
-                        )
-                        .await;
-                    }
+                    self.record_applied_step(step).await;
                 }
                 Err(PortError::NotFound(Subject::Worker(worker))) => {
                     tracing::debug!(worker = ?worker, "worker not found; skipping drain step");
@@ -903,12 +886,7 @@ where
                     ) =>
                 {
                     tracing::warn!(?step, %error, "scheduler unavailable; skipping remaining steps");
-                    self.pass_error.get_or_insert_with(|| {
-                        format!(
-                            "fleet {} {:?}: {error}",
-                            self.configs[step.fleet].policy.name, step.action
-                        )
-                    });
+                    Self::remember_step_error(&mut self.pass_error, &self.configs, step, &error);
                     for remaining in &self.plan.steps[index + 1..] {
                         if let Action::Terminate { instance, .. } = &remaining.action {
                             self.reconciler.forget_order(remaining.fleet, instance);
@@ -930,17 +908,47 @@ where
                     self.step_outcomes
                         .add(1, &step_outcome(&step.action, "failed", "backend"));
                     tracing::warn!(?step, %error, "control step failed");
-                    self.pass_error.get_or_insert_with(|| {
-                        format!(
-                            "fleet {} {:?}: {error}",
-                            self.configs[step.fleet].policy.name, step.action
-                        )
-                    });
+                    Self::remember_step_error(&mut self.pass_error, &self.configs, step, &error);
                     failed += 1;
                 }
             }
         }
         PassOutcome::Completed { applied, failed }
+    }
+
+    async fn permits_managed_step(&self, step: &PlanStep) -> bool {
+        let Action::CancelDrain(worker, _) = &step.action else {
+            return true;
+        };
+        match self.can_cancel_drain(step.fleet, worker).await {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                tracing::warn!(%error, %worker, "cannot verify worker can resume admission");
+                false
+            }
+        }
+    }
+
+    async fn record_applied_step(&self, step: &PlanStep) {
+        if let Some(event) = step.audit_event(self.plan.at, &self.passes[step.fleet].policy.name) {
+            let _ =
+                Self::record_event(self.repository, self.publisher.as_ref(), &self.fence, event)
+                    .await;
+        }
+    }
+
+    fn remember_step_error(
+        pass_error: &mut Option<String>,
+        configs: &[FleetConfig<'_, P>],
+        step: &PlanStep,
+        error: &dyn std::fmt::Display,
+    ) {
+        pass_error.get_or_insert_with(|| {
+            format!(
+                "fleet {} {:?}: {error}",
+                configs[step.fleet].policy.name, step.action
+            )
+        });
     }
 
     async fn can_cancel_drain(&self, fleet: usize, worker: &WorkerId) -> Result<bool, PortError> {
@@ -1007,9 +1015,9 @@ where
             .provisioner
             .verify_retirement(&self.fence, fleet, &approval)
             .await?;
-        let (mut cause, path) = match approval.path {
-            WorkerRetirementPath::Acknowledged => (RemovalCause::Acknowledged, "ack"),
-            WorkerRetirementPath::Legacy => (RemovalCause::Legacy, "legacy"),
+        let mut cause = match approval.path {
+            WorkerRetirementPath::Acknowledged => RemovalCause::Acknowledged,
+            WorkerRetirementPath::Legacy => RemovalCause::Legacy,
         };
         let mode = if let Some(evacuation) = approval.evacuation {
             if evacuation == gang_spi::WorkerEvacuation::SpotInterruption {
@@ -1034,19 +1042,6 @@ where
             .await?
         {
             return Ok(ManagedRemoval::Pending);
-        }
-        if cause == RemovalCause::SpotInterruption {
-            tracing::info!(
-                reason = "spot_interruption",
-                involuntary_worker_losses = 1,
-                "worker retirement committed"
-            );
-        } else {
-            tracing::info!(
-                path,
-                voluntary_retirements = 1,
-                "worker retirement committed"
-            );
         }
         Ok(ManagedRemoval::Authorized)
     }

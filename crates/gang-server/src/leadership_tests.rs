@@ -967,7 +967,11 @@ async fn renewal_conflict_retries_before_the_next_interval() {
     clock.advance(RENEW / 2);
     assert!(poll!(renew.as_mut()).is_pending());
     assert_eq!(repository.renewals.load(Ordering::SeqCst), 2);
-    clock.advance(VALID_FOR - RENEW - RENEW / 2);
+    clock.advance(
+        VALID_FOR
+            .checked_sub(RENEW + RENEW / 2)
+            .expect("validity must outlast the first renewal retry"),
+    );
     assert!(
         leader.fence().holds(),
         "the successful retry extends the lease"
@@ -990,12 +994,20 @@ async fn renewal_retries_stop_at_lapse_but_later_renewals_can_recover() {
     clock.advance(RENEW);
     assert!(poll!(renew.as_mut()).is_pending());
     let calls = repository.renewals.load(Ordering::SeqCst);
-    clock.advance(VALID_FOR - 2 * RENEW);
+    clock.advance(
+        VALID_FOR
+            .checked_sub(2 * RENEW)
+            .expect("validity must outlast two renewal slots"),
+    );
     assert!(poll!(renew.as_mut()).is_pending());
     assert_eq!(repository.renewals.load(Ordering::SeqCst), calls);
     assert!(!leader.fence().holds());
     repository.conflicts.store(0, Ordering::SeqCst);
-    clock.advance(3 * RENEW - VALID_FOR);
+    clock.advance(
+        (3 * RENEW)
+            .checked_sub(VALID_FOR)
+            .expect("the third slot must follow the lapse"),
+    );
     assert!(poll!(renew.as_mut()).is_pending());
     assert!(
         leader.fence().holds(),

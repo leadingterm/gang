@@ -144,7 +144,11 @@ fn aws_mutation_deadline_must_fit_between_renewal_and_lapse() -> Result<(), Box<
         return Err("expected AWS config".into());
     };
     let lease = &loaded.config.server.leadership;
-    let budget = lease.ttl.get() - lease.clock_skew - lease.renew_interval.get();
+    let budget = lease
+        .ttl
+        .get()
+        .checked_sub(lease.clock_skew + lease.renew_interval.get())
+        .ok_or("AWS lease settings leave no mutation budget")?;
     aws.mutation_deadline = gang_types::NonZeroDuration::try_new(budget)?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("gang.toml");

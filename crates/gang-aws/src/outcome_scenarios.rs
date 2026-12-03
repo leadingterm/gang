@@ -11,7 +11,6 @@ use gang_types::{Ec2InstanceArn, InstanceId, NonZeroDuration};
 use crate::config::{AwsFleetOptions, Capacity, SpotFallback};
 use crate::errors::AwsError;
 use crate::fleet_harness::{FLEET, Harness, fleet, fleet_with};
-use crate::mutation::WriteScope;
 
 #[tokio::test]
 async fn late_scale_out_is_observed_before_another_capacity_decision() -> gang_testkit::TestResult {
@@ -29,8 +28,7 @@ async fn late_scale_out_is_observed_before_another_capacity_decision() -> gang_t
     };
     let (fence, keeper) = Fence::lease(harness.clock.clone(), NonZeroDuration::from_secs(1));
     keeper.extend_to(harness.clock.monotonic() + Duration::from_secs(20));
-    let scope = WriteScope::Prepared(&fence);
-    let call = harness.fleets.set_desired_capacity(scope, fleet.view(), 2);
+    let call = harness.fleets.set_desired_capacity(&fence, fleet.view(), 2);
     let elapsed = async {
         held.notified().await;
         harness.clock.advance(Duration::from_secs(5));
@@ -41,7 +39,7 @@ async fn late_scale_out_is_observed_before_another_capacity_decision() -> gang_t
     assert!(matches!(
         harness
             .fleets
-            .set_desired_capacity(scope, fleet.view(), 2)
+            .set_desired_capacity(&fence, fleet.view(), 2)
             .await,
         Err(AwsError::MutationUnsettled)
     ));
@@ -54,7 +52,7 @@ async fn late_scale_out_is_observed_before_another_capacity_decision() -> gang_t
     assert_eq!(observed.requested, Some(2));
     harness
         .fleets
-        .set_desired_capacity(scope, fleet.view(), 2)
+        .set_desired_capacity(&fence, fleet.view(), 2)
         .await?;
     assert_eq!(harness.requests("SetDesiredCapacity"), 1);
     Ok(())
@@ -167,7 +165,7 @@ async fn unsafe_group_allows_reads_and_blocks_writes_until_repaired() -> gang_te
         assert!(matches!(
             harness
                 .fleets
-                .set_desired_capacity(WriteScope::Prepared(&fence), fleet.view(), 2)
+                .set_desired_capacity(&fence, fleet.view(), 2)
                 .await,
             Err(AwsError::UnsafeFleetGroup { .. })
         ));
@@ -182,7 +180,7 @@ async fn unsafe_group_allows_reads_and_blocks_writes_until_repaired() -> gang_te
         }
         harness
             .fleets
-            .set_desired_capacity(WriteScope::Prepared(&fence), fleet.view(), 2)
+            .set_desired_capacity(&fence, fleet.view(), 2)
             .await?;
         assert_eq!(harness.desired(FLEET), Some(2));
     }
@@ -207,7 +205,7 @@ async fn withdrawal_counts_pending_and_terminating_members() -> gang_testkit::Te
         keeper.extend_to(harness.clock.monotonic() + Duration::from_secs(20));
         harness
             .fleets
-            .set_desired_capacity(WriteScope::Prepared(&fence), fleet.view(), 0)
+            .set_desired_capacity(&fence, fleet.view(), 0)
             .await?;
         assert_eq!(harness.desired(FLEET), Some(expected));
         assert_eq!(harness.requests("SetDesiredCapacity"), writes);
@@ -270,7 +268,7 @@ async fn unsafe_twin_blocks_all_fleet_writes() -> gang_testkit::TestResult {
     let (fence, keeper) = Fence::lease(harness.clock.clone(), NonZeroDuration::from_secs(1));
     keeper.extend_to(harness.clock.monotonic() + Duration::from_secs(20));
     assert!(
-        matches!(harness.fleets.set_desired_capacity(WriteScope::Prepared(&fence), fleet.view(), 3).await, Err(AwsError::UnsafeFleetGroup { group, .. }) if group == "gang-fleet-on-demand")
+        matches!(harness.fleets.set_desired_capacity(&fence, fleet.view(), 3).await, Err(AwsError::UnsafeFleetGroup { group, .. }) if group == "gang-fleet-on-demand")
     );
     assert_eq!(harness.requests("SetDesiredCapacity"), 0);
     assert_eq!(harness.requests("UpdateAutoScalingGroup"), 0);
@@ -304,5 +302,71 @@ async fn unsafe_group_blocks_retirement_verification() -> gang_testkit::TestResu
             .await,
         Err(AwsError::UnsafeFleetGroup { .. })
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_accounts_for_the_owning_spot_or_twin_group() -> gang_testkit::TestResult {
+    const TWIN: &str = "gang-fleet-on-demand";
+    const INSTANCE: &str = "i-0123456789abcdef0";
+    const LAUNCH: &str = "2027-01-15T07:58:00Z";
+    for group in [FLEET, TWIN] {
+        for mode in [TerminationMode::ScaleIn, TerminationMode::Replace] {
+            let harness = Harness::start().await?;
+            for name in [FLEET, TWIN] {
+                let members = if name == group {
+                    vec![(INSTANCE, "InService")]
+                } else {
+                    vec![]
+                };
+                harness.add_group(name, 1, &members);
+            }
+            harness.add_launch(INSTANCE, LAUNCH);
+            let fleet = fleet_with(
+                FLEET,
+                AwsFleetOptions {
+                    capacity: Capacity::Spot,
+                    machine_class: None,
+                    fallback: Some(SpotFallback::default()),
+                },
+            )?;
+            let worker = FleetIncarnation {
+                fleet: fleet.view().name.clone(),
+                instance: InstanceId::try_new(INSTANCE)?,
+                launched_at: Timestamp::from_rfc3339(LAUNCH)?,
+            };
+            let (fence, keeper) =
+                Fence::lease(harness.clock.clone(), NonZeroDuration::from_secs(1));
+            let epoch = LeaseEpoch::new(1);
+            keeper.bind_epoch(epoch);
+            keeper.extend_to(harness.clock.monotonic() + Duration::from_secs(20));
+            let intent = RemovalIntent {
+                epoch,
+                mode,
+                cause: RemovalCause::Acknowledged,
+            };
+            for _ in 0..3 {
+                let _ = harness
+                    .fleets
+                    .reconcile_removal(&fence, fleet.view(), &worker, intent)
+                    .await?;
+            }
+            assert_eq!(
+                harness
+                    .fleets
+                    .reconcile_removal(&fence, fleet.view(), &worker, intent)
+                    .await?,
+                RemovalProgress::Removed
+            );
+            assert_eq!(
+                harness.desired(group),
+                Some(i32::from(mode == TerminationMode::Replace))
+            );
+            let other = if group == FLEET { TWIN } else { FLEET };
+            assert_eq!(harness.desired(other), Some(1));
+            assert_eq!(harness.requests("DetachInstances"), 1);
+            assert_eq!(harness.requests("TerminateInstances"), 1);
+        }
+    }
     Ok(())
 }

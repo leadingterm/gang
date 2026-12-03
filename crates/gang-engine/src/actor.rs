@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bytes::Bytes as RawBytes;
 use gang_clock::{Clock, Tick, Timestamp};
-use gang_config::ServerConfig;
+use gang_config::{ServerConfig, WorkerLifecycleConfig};
 use gang_reapi::build::bazel::remote::execution::v2::ActionResult;
 use gang_reapi::google::rpc::Code as RpcCode;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
@@ -75,6 +75,8 @@ pub struct ActorConfig {
     pub worker_outbound_depth: NonZeroUsize,
     /// Maximum combined `Action` + `Command` bytes inlined in `Assign`.
     pub assign_inline_max: Bytes,
+    /// Continuous idle time required before the actor authorizes legacy retirement.
+    pub legacy_settle: NonZeroDuration,
 }
 
 impl Default for ActorConfig {
@@ -84,6 +86,7 @@ impl Default for ActorConfig {
             scheduler_batch: DEFAULT_SCHEDULER_BATCH,
             worker_outbound_depth: DEFAULT_WORKER_OUTBOUND_DEPTH,
             assign_inline_max: DEFAULT_ASSIGN_INLINE_MAX,
+            legacy_settle: WorkerLifecycleConfig::default().legacy_settle,
         }
     }
 }
@@ -97,6 +100,7 @@ impl ActorConfig {
             scheduler_batch: server.scheduler_batch,
             worker_outbound_depth: server.worker_outbound_depth,
             assign_inline_max: server.assign_inline_max,
+            legacy_settle: server.worker_lifecycle.legacy_settle,
         }
     }
 }
@@ -490,6 +494,15 @@ pub enum ControlMsg {
         /// Reply channel signalled after learned state is retained and channels are closed.
         reply: oneshot::Sender<()>,
     },
+}
+
+struct WorkerRegistrationRequest {
+    registration: Box<WorkerRegistration>,
+    retirement: bool,
+    admission: Option<proto::AdmissionState>,
+    instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
+    session_version: Option<RecordVersion>,
+    reply: oneshot::Sender<Result<RegisteredWorker, RegisterError>>,
 }
 
 /// Worker-plane messages processed at priority 3 (below timers and control, above clients).
@@ -997,14 +1010,7 @@ impl<C: Clock> ControllerActor<C> {
                 draining,
                 reply,
             } => {
-                let res = if !draining && !self.can_cancel_drain(&fleet, &instance) {
-                    Ok(())
-                } else {
-                    self.scheduler
-                        .set_draining(now, &fleet, &instance, draining, &mut self.effects)
-                };
-                self.drain_effects(now);
-                let _ = reply.send(res);
+                self.set_draining(now, &fleet, &instance, draining, reply);
             }
             ControlMsg::ReplaceInstance {
                 fleet,
@@ -1162,6 +1168,95 @@ impl<C: Clock> ControllerActor<C> {
         }
     }
 
+    fn set_draining(
+        &mut self,
+        now: Now,
+        fleet: &gang_types::FleetName,
+        instance: &InstanceId,
+        draining: bool,
+        reply: oneshot::Sender<Result<(), CordonError>>,
+    ) {
+        let res = if !draining && !self.can_cancel_drain(fleet, instance) {
+            Ok(())
+        } else {
+            self.scheduler
+                .set_draining(now, fleet, instance, draining, &mut self.effects)
+        };
+        self.drain_effects(now);
+        let _ = reply.send(res);
+    }
+
+    fn register_worker(&mut self, now: Now, request: WorkerRegistrationRequest) {
+        let WorkerRegistrationRequest {
+            registration,
+            retirement,
+            admission,
+            instance_proof,
+            session_version,
+            reply,
+        } = request;
+        if reply.is_closed() {
+            return;
+        }
+        if session_version.is_some() && self.retirement_epoch().is_none() {
+            let _ = reply.send(Err(RegisterError::HandingOff));
+            return;
+        }
+        let evacuation = admission
+            .as_ref()
+            .and_then(|state| reported_evacuation(state.evacuating()));
+        let reported_retiring = admission.as_ref().is_some_and(|state| state.retiring);
+        if reported_retiring || evacuation.is_some() {
+            let _ = self.scheduler.replace_instance(
+                &registration.fleet,
+                &registration.instance,
+                &mut self.effects,
+            );
+        }
+        match self
+            .scheduler
+            .register(now, *registration, &mut self.effects)
+        {
+            Ok(key) => {
+                let Some(worker_id) = self.scheduler.workers().get(key).map(|w| w.id.clone())
+                else {
+                    self.drain_effects(now);
+                    return;
+                };
+                let (out_tx, out_rx) = mpsc::channel(self.config.worker_outbound_depth.get());
+                self.worker_outbound.insert(
+                    key,
+                    WorkerChannel {
+                        outbound: out_tx,
+                        retirement,
+                        instance_proof,
+                        session_version,
+                        evacuation,
+                        request: None,
+                        reported_retiring,
+                        acknowledged: false,
+                        legacy_idle: None,
+                    },
+                );
+                let registered = RegisteredWorker {
+                    key,
+                    worker_id,
+                    leader_epoch: self.retirement_epoch().map(LeaseEpoch::get),
+                    outbound: out_rx,
+                };
+                if reply.send(Ok(registered)).is_err() {
+                    // Caller dropped before taking the outbound stream: evict cleanly.
+                    self.worker_outbound.remove(&key);
+                    self.scheduler.on_worker_lost(now, key, &mut self.effects);
+                }
+                self.drain_effects(now);
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+
     fn handle_worker_msg(&mut self, msg: WorkerMsg) {
         let now = self.now();
         match msg {
@@ -1173,68 +1268,17 @@ impl<C: Clock> ControllerActor<C> {
                 session_version,
                 reply,
             } => {
-                if reply.is_closed() {
-                    return;
-                }
-                if session_version.is_some() && self.retirement_epoch().is_none() {
-                    let _ = reply.send(Err(RegisterError::HandingOff));
-                    return;
-                }
-                let evacuation = admission
-                    .as_ref()
-                    .and_then(|state| reported_evacuation(state.evacuating()));
-                let reported_retiring = admission.as_ref().is_some_and(|state| state.retiring);
-                if reported_retiring || evacuation.is_some() {
-                    let _ = self.scheduler.replace_instance(
-                        &registration.fleet,
-                        &registration.instance,
-                        &mut self.effects,
-                    );
-                }
-                match self
-                    .scheduler
-                    .register(now, *registration, &mut self.effects)
-                {
-                    Ok(key) => {
-                        let Some(worker_id) =
-                            self.scheduler.workers().get(key).map(|w| w.id.clone())
-                        else {
-                            self.drain_effects(now);
-                            return;
-                        };
-                        let (out_tx, out_rx) =
-                            mpsc::channel(self.config.worker_outbound_depth.get());
-                        self.worker_outbound.insert(
-                            key,
-                            WorkerChannel {
-                                outbound: out_tx,
-                                retirement,
-                                instance_proof,
-                                session_version,
-                                evacuation,
-                                request: None,
-                                reported_retiring,
-                                acknowledged: false,
-                                legacy_idle: None,
-                            },
-                        );
-                        let registered = RegisteredWorker {
-                            key,
-                            worker_id,
-                            leader_epoch: self.retirement_epoch().map(LeaseEpoch::get),
-                            outbound: out_rx,
-                        };
-                        if reply.send(Ok(registered)).is_err() {
-                            // Caller dropped before taking the outbound stream: evict cleanly.
-                            self.worker_outbound.remove(&key);
-                            self.scheduler.on_worker_lost(now, key, &mut self.effects);
-                        }
-                        self.drain_effects(now);
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                    }
-                }
+                self.register_worker(
+                    now,
+                    WorkerRegistrationRequest {
+                        registration,
+                        retirement,
+                        admission,
+                        instance_proof,
+                        session_version,
+                        reply,
+                    },
+                );
             }
             WorkerMsg::Event {
                 worker,
@@ -1415,7 +1459,7 @@ impl<C: Clock> ControllerActor<C> {
                 incarnation: Some(timestamp_to_proto(incarnation)),
             };
             if channel.request.as_ref() != Some(&request) {
-                channel.request = Some(request.clone());
+                channel.request = Some(request);
                 channel.acknowledged = false;
                 self.send_to_worker(key, WorkerOutbound::Retire(request), now);
                 self.drain_effects(now);
@@ -1427,10 +1471,10 @@ impl<C: Clock> ControllerActor<C> {
             WorkerRetirementPath::Acknowledged
         } else {
             // Compatibility for v0.4.9 worker agents; remove in #136 once N-1 negotiates retirement.
-            const LEGACY_SETTLE: Duration = Duration::from_secs(2);
             let assignment = worker.last_assigned_seq;
             let settled = channel.legacy_idle.as_ref().is_some_and(|idle| {
-                idle.last_assignment == assignment && now.tick >= idle.since + LEGACY_SETTLE
+                idle.last_assignment == assignment
+                    && now.tick >= idle.since + self.config.legacy_settle.get()
             });
             if !settled {
                 if channel
@@ -2551,7 +2595,7 @@ mod tests {
     fn active_retirement_epoch(actor: &mut ControllerActor<TestClock>) -> gang_spi::Keeper {
         let (fence, keeper) = Fence::lease(actor.clock.clone(), NonZeroDuration::from_secs(1));
         keeper.bind_epoch(LeaseEpoch::new(7));
-        keeper.extend_to(actor.clock.monotonic() + Duration::from_secs(60));
+        keeper.extend_to(actor.clock.monotonic() + Duration::from_mins(1));
         actor.retirement_fence = Some(fence);
         keeper
     }
@@ -2685,6 +2729,124 @@ mod tests {
         assert!(
             !std::iter::from_fn(|| worker.outbound.try_recv().ok())
                 .any(|message| matches!(message, WorkerOutbound::Assign(_)))
+        );
+    }
+
+    #[test]
+    fn legacy_retirement_settles_each_session_and_requires_live_authority() {
+        let (mut actor, _, _) = actor();
+        let keeper = active_retirement_epoch(&mut actor);
+        let first = register_for_retirement(&mut actor, 1, false, true, None);
+        let incarnation = actor.clock.wall();
+        let settle = actor.config.legacy_settle.get();
+        set_draining(&mut actor, first.key, true);
+        assert!(
+            actor
+                .retire_worker(actor.now(), &first.worker_id, incarnation)
+                .is_none()
+        );
+        actor.clock.advance(
+            settle
+                .checked_sub(Duration::from_millis(1))
+                .expect("the configured settle window exceeds one millisecond"),
+        );
+        assert!(
+            actor
+                .retire_worker(actor.now(), &first.worker_id, incarnation)
+                .is_none()
+        );
+        actor.clock.advance(Duration::from_millis(1));
+        let old = actor
+            .retire_worker(actor.now(), &first.worker_id, incarnation)
+            .expect("settled legacy worker");
+        assert_eq!(old.path, WorkerRetirementPath::Legacy);
+
+        let second = register_for_retirement(&mut actor, 2, false, true, None);
+        assert!(
+            actor
+                .retire_worker(actor.now(), &first.worker_id, incarnation)
+                .is_none()
+        );
+        actor.handle_worker_msg(WorkerMsg::Lost { worker: first.key });
+        assert!(
+            actor
+                .retire_worker(actor.now(), &second.worker_id, incarnation)
+                .is_none()
+        );
+        actor.clock.advance(settle);
+        let new = actor
+            .retire_worker(actor.now(), &second.worker_id, incarnation)
+            .expect("settled new session");
+        assert_ne!(old.session_version, new.session_version);
+
+        actor.clock.advance(Duration::from_secs(30));
+        assert!(actor.retirement_epoch().is_some());
+        assert!(
+            actor
+                .retire_worker(actor.now(), &second.worker_id, incarnation)
+                .is_none()
+        );
+        let fresh = register_for_retirement(&mut actor, 3, false, true, None);
+        actor.handle_worker_msg(WorkerMsg::Lost { worker: second.key });
+        assert!(
+            actor
+                .retire_worker(actor.now(), &fresh.worker_id, incarnation)
+                .is_none()
+        );
+        actor.clock.advance(settle);
+        keeper.revoke();
+        assert!(
+            actor
+                .retire_worker(actor.now(), &fresh.worker_id, incarnation)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn legacy_worker_that_gets_new_work_must_settle_again() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let mut worker = register_for_retirement(&mut actor, 1, false, true, None);
+        let incarnation = actor.clock.wall();
+        let settle = actor.config.legacy_settle.get();
+        set_draining(&mut actor, worker.key, true);
+        assert!(
+            actor
+                .retire_worker(actor.now(), &worker.worker_id, incarnation)
+                .is_none()
+        );
+        actor.clock.advance(settle / 2);
+
+        set_draining(&mut actor, worker.key, false);
+        let _watch = execute(&mut actor, "operations/legacy-worker-reused");
+        let assign = std::iter::from_fn(|| worker.outbound.try_recv().ok())
+            .find_map(|message| match message {
+                WorkerOutbound::Assign(assign) => Some(assign),
+                _ => None,
+            })
+            .expect("legacy worker can take work while drain is reversed");
+        set_draining(&mut actor, worker.key, true);
+        actor.handle_worker_msg(WorkerMsg::Event {
+            worker: worker.key,
+            event: WorkerEvent::Decline {
+                attempt_id: assign.attempt.parse().expect("attempt ID"),
+                reason: gang_scheduler::DeclineReason::Draining,
+            },
+            completion: None,
+        });
+        actor.clock.advance(settle);
+        assert!(
+            actor
+                .retire_worker(actor.now(), &worker.worker_id, incarnation)
+                .is_none()
+        );
+        actor.clock.advance(settle);
+        assert_eq!(
+            actor
+                .retire_worker(actor.now(), &worker.worker_id, incarnation)
+                .expect("worker settled after new assignment")
+                .path,
+            WorkerRetirementPath::Legacy,
         );
     }
 

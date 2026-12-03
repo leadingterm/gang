@@ -8,7 +8,7 @@ use gang_spi::{Fence, FleetIncarnation, RemovalIntent, RemovalProgress, Terminat
 use gang_types::NonZeroDuration;
 
 use crate::errors::AwsError;
-use crate::mutation::{self, MutationMetrics, WriteScope};
+use crate::mutation::{self, MutationMetrics};
 
 const MARKER_KEY: &str = "gang-retirement";
 const MARKER_VALUE: &str = "authorized";
@@ -154,7 +154,7 @@ impl Removal<'_> {
         mutation::send(
             self.clock,
             self.deadline,
-            WriteScope::Prepared(fence),
+            fence,
             self.metrics,
             "CreateTags",
             request,
@@ -183,7 +183,7 @@ impl Removal<'_> {
         mutation::send(
             self.clock,
             self.deadline,
-            WriteScope::Prepared(fence),
+            fence,
             self.metrics,
             "DetachInstances",
             request,
@@ -204,7 +204,7 @@ impl Removal<'_> {
         mutation::send(
             self.clock,
             self.deadline,
-            WriteScope::Prepared(fence),
+            fence,
             self.metrics,
             "TerminateInstances",
             request,

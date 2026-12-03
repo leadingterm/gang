@@ -5,9 +5,7 @@ use std::net::SocketAddr;
 
 use futures::future::BoxFuture;
 use gang_clock::Timestamp;
-use gang_types::{
-    Ec2InstanceArn, Fleet, FleetName, InstanceId, InstanceLifecycle, Url, WorkerLifetime,
-};
+use gang_types::{Fleet, FleetName, InstanceId, InstanceLifecycle, Url, WorkerLifetime};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -229,13 +227,18 @@ pub trait ProvisionerPort: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`PortError`] when the provisioner rejects the request.
+    /// [`PortError`] when the provisioner rejects the request; unsupported by default.
     async fn set_desired_capacity(
         &self,
         held: &Held,
         fleet: Fleet<'_, Self::FleetOptions>,
         desired: u32,
-    ) -> Result<(), PortError>;
+    ) -> Result<(), PortError> {
+        let _ = (held, fleet, desired);
+        Err(PortError::Unsupported {
+            operation: "set desired capacity",
+        })
+    }
 
     /// Reconciles desired capacity, allowing observations before the write budget begins.
     ///
@@ -262,14 +265,19 @@ pub trait ProvisionerPort: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`PortError`] when the provisioner cannot terminate the instance.
+    /// [`PortError`] when the provisioner cannot terminate the instance; unsupported by default.
     async fn terminate(
         &self,
         held: &Held,
         fleet: Fleet<'_, Self::FleetOptions>,
         instance: &InstanceId,
         mode: TerminationMode,
-    ) -> Result<(), PortError>;
+    ) -> Result<(), PortError> {
+        let _ = (held, fleet, instance, mode);
+        Err(PortError::Unsupported {
+            operation: "unmanaged fleet termination",
+        })
+    }
 
     /// Whether voluntary removal of a live member requires a worker retirement approval.
     fn requires_retirement_approval(&self) -> bool {
@@ -283,9 +291,9 @@ pub trait ProvisionerPort: Send + Sync {
     async fn prepare_worker(
         &self,
         fence: &Fence,
-        fleet: &FleetName,
+        fleet: &gang_types::FleetName,
         instance: &InstanceId,
-        identity: Option<&Ec2InstanceArn>,
+        identity: Option<&gang_types::Ec2InstanceArn>,
     ) -> Result<FleetIncarnation, PortError> {
         let _ = (fence, fleet, instance, identity);
         Err(PortError::Unsupported {

@@ -1,10 +1,9 @@
 //! One auto scaling group as read from AWS: its desired capacity, its instances, and the
-//! warm-pool rules that decide how it shrinks.
+//! safety settings and capacity counts.
 
 use aws_sdk_autoscaling::operation::describe_auto_scaling_groups::DescribeAutoScalingGroupsOutput;
 use aws_sdk_autoscaling::types::{
-    AutoScalingGroup, Instance as AutoScalingInstance, InstanceReusePolicy,
-    LaunchTemplateOverrides, LifecycleState,
+    AutoScalingGroup, Instance as AutoScalingInstance, LaunchTemplateOverrides, LifecycleState,
 };
 use gang_spi::InstanceGeneration;
 use gang_types::{FleetName, InstanceId, InstanceLifecycle};
@@ -66,14 +65,7 @@ pub(crate) struct Group<'snapshot> {
     pub max_size: u32,
     /// Every instance the group lists, in the order AWS lists them.
     pub members: Vec<Member>,
-    /// Whether scale-in parks instances in the warm pool instead of terminating them.
-    pub reuse_on_scale_in: bool,
-    /// Whether instances the group launches are protected from scale-in.
-    pub protects_new_instances: bool,
-    // AWS SDK AutoScalingGroup reports suspended_processes and capacity_rebalance separately.
-    terminate_suspended: bool,
-    az_rebalance_suspended: bool,
-    capacity_rebalance: bool,
+    missing_safeguard: Option<&'static str>,
     /// The instances parked in the group's warm pool; `0` without one.
     pub warm: u32,
     /// Complete configured candidate metadata, or `None` when it is not fully known.
@@ -99,14 +91,6 @@ impl<'snapshot> Group<'snapshot> {
             .iter()
             .find(|group| group.auto_scaling_group_name() == Some(name))
             .ok_or_else(|| missing(name))?;
-        let reuse_on_scale_in = group
-            .warm_pool_configuration()
-            .and_then(|pool| pool.instance_reuse_policy())
-            .and_then(InstanceReusePolicy::reuse_on_scale_in)
-            .unwrap_or_default();
-        let protects_new_instances = group
-            .new_instances_protected_from_scale_in()
-            .unwrap_or_default();
         let desired = group
             .desired_capacity()
             .ok_or_else(|| AwsError::malformed(DESCRIBE_GROUPS, "desired capacity"))?;
@@ -131,17 +115,7 @@ impl<'snapshot> Group<'snapshot> {
             desired: capacity_of(desired),
             max_size: capacity_of(max_size),
             members,
-            reuse_on_scale_in,
-            protects_new_instances,
-            terminate_suspended: group
-                .suspended_processes()
-                .iter()
-                .any(|p| p.process_name() == Some("Terminate")),
-            az_rebalance_suspended: group
-                .suspended_processes()
-                .iter()
-                .any(|p| p.process_name() == Some("AZRebalance")),
-            capacity_rebalance: group.capacity_rebalance().unwrap_or_default(),
+            missing_safeguard: missing_safeguard(group),
             warm,
             launch_candidates,
         })
@@ -149,18 +123,7 @@ impl<'snapshot> Group<'snapshot> {
 
     /// Checks the ASG settings required before changing fleet state.
     pub(crate) fn require_mutation_safety(&self) -> Result<(), AwsError> {
-        let requirement = if !self.terminate_suspended {
-            Some("Terminate must be suspended")
-        } else if !self.az_rebalance_suspended {
-            Some("AZRebalance must be suspended")
-        } else if self.capacity_rebalance {
-            Some("CapacityRebalance must be disabled")
-        } else if !self.protects_new_instances {
-            Some("NewInstancesProtectedFromScaleIn must be enabled")
-        } else {
-            None
-        };
-        if let Some(requirement) = requirement {
+        if let Some(requirement) = self.missing_safeguard {
             return Err(AwsError::UnsafeFleetGroup {
                 group: self.name.clone(),
                 requirement,
@@ -205,55 +168,28 @@ impl<'snapshot> Group<'snapshot> {
     pub(crate) fn member(&self, id: &InstanceId) -> Option<&Member> {
         self.members.iter().find(|member| member.id == *id)
     }
+}
 
-    /// The desired capacity that releases `releasing` into the warm pool and keeps the rest.
-    ///
-    /// The target keeps every pending member, every protected in-service member other than
-    /// `releasing`, and the capacity requested but not yet live (`desired` minus `live`).
-    /// Unprotected in-service members are not kept, so scale-in may remove them. A target at or
-    /// above `desired` means the group needs no write.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AwsError::Config`] when an in-service member other than `releasing` is
-    /// unprotected and the group is not already lowering (`desired` is at least `live`): such a
-    /// member predates scale-in protection, and a lowering would move it into the warm pool.
-    pub(crate) fn release_target(&self, releasing: &InstanceId) -> Result<u32, AwsError> {
-        if self.reuse_on_scale_in && !self.protects_new_instances {
-            return Err(AwsError::Config {
-                field: "warm_pool",
-                reason: format!(
-                    "group {} reuses warm instances without protecting new instances from scale in",
-                    self.name
-                ),
-            });
-        }
-        let live = self.live();
-        if self.desired >= live {
-            let unprotected = self.members.iter().find(|member| {
-                member.id != *releasing
-                    && member.lifecycle == InstanceLifecycle::InService
-                    && !member.protected
-            });
-            if let Some(member) = unprotected {
-                return Err(AwsError::Config {
-                    field: "scale_in_protection",
-                    reason: format!(
-                        "group {} has instance {} unprotected from scale in because it launched before protection was enabled; replace it before the group can release instances",
-                        self.name,
-                        member.id.as_str(),
-                    ),
-                });
-            }
-        }
-        let keepers = self
-            .members
+fn missing_safeguard(group: &AutoScalingGroup) -> Option<&'static str> {
+    let suspended = |name| {
+        group
+            .suspended_processes()
             .iter()
-            .filter(|member| member.id != *releasing && is_kept(member))
-            .count();
-        let keepers = u32::try_from(keepers).unwrap_or(u32::MAX);
-        let in_flight = self.desired.saturating_sub(live);
-        Ok(keepers.saturating_add(in_flight))
+            .any(|process| process.process_name() == Some(name))
+    };
+    if !suspended("Terminate") {
+        Some("Terminate must be suspended")
+    } else if !suspended("AZRebalance") {
+        Some("AZRebalance must be suspended")
+    } else if group.capacity_rebalance().unwrap_or_default() {
+        Some("CapacityRebalance must be disabled")
+    } else if !group
+        .new_instances_protected_from_scale_in()
+        .unwrap_or_default()
+    {
+        Some("NewInstancesProtectedFromScaleIn must be enabled")
+    } else {
+        None
     }
 }
 
@@ -349,15 +285,6 @@ fn is_live(member: &Member) -> bool {
     )
 }
 
-/// Whether a member stays in its group when another member is released.
-fn is_kept(member: &Member) -> bool {
-    match member.lifecycle {
-        InstanceLifecycle::Pending => true,
-        InstanceLifecycle::InService => member.protected,
-        InstanceLifecycle::Terminating => false,
-    }
-}
-
 /// The error for a group the response does not list: the name must be a fleet name to be
 /// reported as missing, and a name that cannot be one is a configuration error.
 fn missing(name: &str) -> AwsError {
@@ -388,6 +315,7 @@ pub(crate) fn lifecycle_of(state: &LifecycleState) -> InstanceLifecycle {
 
 #[cfg(test)]
 mod tests {
+    use super::{AwsError, Group, InstanceGeneration, InstanceLifecycle, lifecycle_of, member};
     use aws_sdk_autoscaling::operation::describe_auto_scaling_groups::DescribeAutoScalingGroupsOutput;
     use aws_sdk_autoscaling::types::{
         AutoScalingGroup, Instance, InstanceRequirements, InstanceReusePolicy, LaunchTemplate,
@@ -395,9 +323,6 @@ mod tests {
         WarmPoolConfiguration,
     };
     use gang_testkit::{GenerationCase, assert_generation_contract};
-    use gang_types::InstanceId;
-
-    use super::{AwsError, Group, InstanceGeneration, InstanceLifecycle, lifecycle_of, member};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -832,101 +757,6 @@ mod tests {
         let group = Group::read(&output, GROUP)?;
         assert_eq!(group.desired, 0);
         assert_eq!(group.reported(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn release_target_drops_the_releasing_member() -> TestResult {
-        let output = snapshot(reuse_group(
-            2,
-            vec![
-                instance("i-a", "InService", true),
-                instance("i-b", "InService", true),
-            ],
-            true,
-        ));
-        let group = Group::read(&output, GROUP)?;
-        assert_eq!(group.release_target(&InstanceId::try_new("i-a")?)?, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn release_target_keeps_in_flight_scale_out() -> TestResult {
-        let output = snapshot(reuse_group(
-            4,
-            vec![
-                instance("i-a", "InService", true),
-                instance("i-b", "InService", true),
-            ],
-            true,
-        ));
-        let group = Group::read(&output, GROUP)?;
-        assert_eq!(group.release_target(&InstanceId::try_new("i-a")?)?, 3);
-        Ok(())
-    }
-
-    #[test]
-    fn release_target_is_unchanged_once_desired_is_lowered() -> TestResult {
-        let output = snapshot(reuse_group(
-            1,
-            vec![instance("i-b", "InService", true)],
-            true,
-        ));
-        let group = Group::read(&output, GROUP)?;
-        let target = group.release_target(&InstanceId::try_new("i-a")?)?;
-        assert_eq!(target, group.desired);
-        Ok(())
-    }
-
-    #[test]
-    fn release_target_keeps_pending_members() -> TestResult {
-        let output = snapshot(reuse_group(
-            2,
-            vec![
-                instance("i-a", "InService", true),
-                instance("i-p", "Pending", false),
-            ],
-            true,
-        ));
-        let group = Group::read(&output, GROUP)?;
-        assert_eq!(group.release_target(&InstanceId::try_new("i-a")?)?, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn release_target_refuses_unprotected_member_without_a_lowering() -> TestResult {
-        let output = snapshot(reuse_group(
-            2,
-            vec![
-                instance("i-a", "InService", true),
-                instance("i-b", "InService", false),
-            ],
-            true,
-        ));
-        let group = Group::read(&output, GROUP)?;
-        let Err(AwsError::Config { field, reason }) =
-            group.release_target(&InstanceId::try_new("i-a")?)
-        else {
-            return Err("expected a config error".into());
-        };
-        assert_eq!(field, "scale_in_protection");
-        assert!(reason.contains(GROUP), "reason {reason:?}");
-        assert!(reason.contains("i-b"), "reason {reason:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn release_target_allows_unprotected_member_while_a_release_is_in_flight() -> TestResult {
-        let output = snapshot(reuse_group(
-            1,
-            vec![
-                instance("i-a", "InService", true),
-                instance("i-b", "InService", false),
-            ],
-            true,
-        ));
-        let group = Group::read(&output, GROUP)?;
-        assert_eq!(group.release_target(&InstanceId::try_new("i-a")?)?, 0);
         Ok(())
     }
 

@@ -869,13 +869,15 @@ fn describe_membership(state: &FakeState, params: &Parameters) -> String {
     for group in &state.groups {
         for instance in &group.instances {
             if ids.is_empty() || ids.contains(&instance.id.as_str()) {
-                members.push_str(&format!(
+                write!(
+                    members,
                     "<member><InstanceId>{instance_id}</InstanceId><AutoScalingGroupName>{group_name}</AutoScalingGroupName><AvailabilityZone>{ZONE}</AvailabilityZone><LifecycleState>{lifecycle}</LifecycleState><HealthStatus>HEALTHY</HealthStatus><ProtectedFromScaleIn>{protection}</ProtectedFromScaleIn></member>",
                     instance_id = instance.id,
                     group_name = group.name,
                     lifecycle = instance.lifecycle_state,
                     protection = instance.protected,
-                ));
+                )
+                .expect("writing to a String cannot fail");
             }
         }
     }
@@ -1049,11 +1051,14 @@ fn group_xml(group: &FakeGroup) -> String {
         ),
         None => String::new(),
     };
-    let suspended = group
-        .suspended_processes
-        .iter()
-        .map(|process| format!("<member><ProcessName>{process}</ProcessName></member>"))
-        .collect::<String>();
+    let mut suspended = String::new();
+    for process in &group.suspended_processes {
+        write!(
+            suspended,
+            "<member><ProcessName>{process}</ProcessName></member>"
+        )
+        .expect("writing to a String cannot fail");
+    }
     let rebalance = group.capacity_rebalance.map_or_else(String::new, |value| {
         format!("<CapacityRebalance>{value}</CapacityRebalance>")
     });

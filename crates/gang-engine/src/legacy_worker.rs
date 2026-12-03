@@ -99,10 +99,16 @@ impl LegacyWorkerService {
         }
     }
 
-    async fn connect(
+    async fn register(
         &self,
         request: Request<Streaming<UpdateForScheduler>>,
-    ) -> Result<Response<BoxStream<'static, Result<UpdateForWorker, Status>>>, Status> {
+    ) -> Result<
+        (
+            Streaming<UpdateForScheduler>,
+            crate::actor::RegisteredWorker,
+        ),
+        Status,
+    > {
         let caller = request
             .extensions()
             .get::<gang_spi::Authenticated>()
@@ -136,6 +142,14 @@ impl LegacyWorkerService {
             .register_session(registration, false, None, proof)
             .await
             .map_err(map_register_error)?;
+        Ok((inbound, registered))
+    }
+
+    async fn connect(
+        &self,
+        request: Request<Streaming<UpdateForScheduler>>,
+    ) -> Result<Response<BoxStream<'static, Result<UpdateForWorker, Status>>>, Status> {
+        let (inbound, registered) = self.register(request).await?;
         let loss = Arc::new(WorkerLossGuard::new(
             self.controller.clone(),
             registered.key,

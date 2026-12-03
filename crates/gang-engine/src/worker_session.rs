@@ -1169,6 +1169,21 @@ mod tests {
         assert!(saturated <= cap && saturated >= cap / 2);
     }
 
+    struct AdmissionTelemetry {
+        stats: WorkerCacheStats,
+        admission: tokio::sync::watch::Receiver<proto::AdmissionState>,
+    }
+
+    impl TelemetrySource for AdmissionTelemetry {
+        fn sample(&self) -> (WorkerCacheStats, Option<u64>) {
+            (self.stats, Some(4_000_000_000))
+        }
+
+        fn admission(&self) -> proto::AdmissionState {
+            *self.admission.borrow()
+        }
+    }
+
     #[tokio::test]
     async fn register_and_periodic_keepalive_reports_stats_and_stops_with_going_away() -> TestResult
     {
@@ -1187,24 +1202,12 @@ mod tests {
             size_bytes: 8192,
             budget_bytes: 65536,
         };
-        struct Telemetry {
-            stats: WorkerCacheStats,
-            admission: tokio::sync::watch::Receiver<proto::AdmissionState>,
-        }
-        impl TelemetrySource for Telemetry {
-            fn sample(&self) -> (WorkerCacheStats, Option<u64>) {
-                (self.stats, Some(4_000_000_000))
-            }
-            fn admission(&self) -> proto::AdmissionState {
-                *self.admission.borrow()
-            }
-        }
         let initial = proto::AdmissionState {
             retiring: true,
             evacuating: 0,
         };
         let (admission, admission_rx) = tokio::sync::watch::channel(initial);
-        let telemetry = Telemetry {
+        let telemetry = AdmissionTelemetry {
             stats,
             admission: admission_rx,
         };

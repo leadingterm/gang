@@ -11,18 +11,6 @@ use opentelemetry::metrics::{Counter, Histogram};
 
 use crate::errors::AwsError;
 
-#[derive(Clone, Copy)]
-pub(crate) enum WriteScope<'a> {
-    Prepared(&'a Fence),
-    Held(&'a Held),
-}
-
-impl<'a> From<&'a Held> for WriteScope<'a> {
-    fn from(held: &'a Held) -> Self {
-        Self::Held(held)
-    }
-}
-
 pub(crate) struct MutationMetrics {
     latency: Histogram<f64>,
     step_outcomes: Counter<u64>,
@@ -77,7 +65,7 @@ impl MutationMetrics {
 pub(crate) async fn send<T, E>(
     clock: &dyn Clock,
     deadline: NonZeroDuration,
-    scope: WriteScope<'_>,
+    fence: &Fence,
     metrics: &MutationMetrics,
     operation: &'static str,
     request: impl Future<Output = Result<T, SdkError<E, HttpResponse>>> + Send,
@@ -115,21 +103,18 @@ where
             }
         }
     };
-    let result = match scope {
-        WriteScope::Prepared(fence) => match fence.run_with_timeout(deadline, invoke).await {
-            Ok(()) => Ok(()),
-            Err(RunError::Failed(error)) => Err(error),
-            Err(RunError::Overran(elapsed)) => Err(AwsError::UnknownMutation {
-                operation,
-                source: Box::new(elapsed),
-            }),
-            Err(RunError::Lapsed(error)) if started.is_some() => Err(AwsError::UnknownMutation {
-                operation,
-                source: Box::new(error),
-            }),
-            Err(RunError::Lapsed(_)) => Err(LeaseLapsed.into()),
-        },
-        WriteScope::Held(held) => invoke(held).await,
+    let result = match fence.run_with_timeout(deadline, invoke).await {
+        Ok(()) => Ok(()),
+        Err(RunError::Failed(error)) => Err(error),
+        Err(RunError::Overran(elapsed)) => Err(AwsError::UnknownMutation {
+            operation,
+            source: Box::new(elapsed),
+        }),
+        Err(RunError::Lapsed(error)) if started.is_some() => Err(AwsError::UnknownMutation {
+            operation,
+            source: Box::new(error),
+        }),
+        Err(RunError::Lapsed(_)) => Err(LeaseLapsed.into()),
     };
     if let Some(started) = started {
         let elapsed = clock.monotonic().saturating_duration_since(started);

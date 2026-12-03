@@ -554,46 +554,7 @@ async fn dispatch_inbound_frame(
                 .map_err(|_| InboundError::ControllerClosed)
         }
         WorkerKind::KeepAlive(keep_alive) => {
-            let evacuation = match keep_alive.evacuation() {
-                proto::EvacuationReason::Unspecified => None,
-                proto::EvacuationReason::RebalanceRecommendation => {
-                    Some(gang_spi::WorkerEvacuation::RebalanceRecommendation)
-                }
-                proto::EvacuationReason::SpotInterruption => {
-                    Some(gang_spi::WorkerEvacuation::SpotInterruption)
-                }
-            };
-            let cache = keep_alive.cache.map(cache_stats_from_proto);
-            let memory_capacity = keep_alive.memory_capacity.map(Bytes::new);
-            let inflight = keep_alive
-                .inflight
-                .into_iter()
-                .map(|update| {
-                    Ok(gang_scheduler::AttemptUsageUpdate {
-                        attempt_id: parse_attempt_id(update.attempt, "AttemptUsageUpdate.attempt")?,
-                        cpu_millicores: update.observed_cpu_millicores,
-                        memory: Bytes::new(update.working_set_memory_bytes),
-                    })
-                })
-                .collect::<Result<Vec<_>, InboundError>>()?;
-            if evacuation.is_some() || keep_alive.admission.is_some() {
-                controller
-                    .report_worker_admission(worker_key, evacuation, keep_alive.admission)
-                    .await
-                    .map_err(|_| InboundError::ControllerClosed)?;
-            }
-            controller
-                .worker_event(
-                    worker_key,
-                    WorkerEvent::KeepAlive {
-                        cache,
-                        memory_capacity,
-                        load: keep_alive.load.map(worker_load),
-                        inflight,
-                    },
-                )
-                .await
-                .map_err(|_| InboundError::ControllerClosed)
+            dispatch_keep_alive(keep_alive, controller, worker_key).await
         }
         WorkerKind::GoingAway(_) => controller
             .worker_event(worker_key, WorkerEvent::GoingAway)
@@ -604,6 +565,53 @@ async fn dispatch_inbound_frame(
             .await
             .map_err(|_| InboundError::ControllerClosed),
     }
+}
+
+async fn dispatch_keep_alive(
+    keep_alive: proto::KeepAlive,
+    controller: &ControllerHandle,
+    worker_key: WorkerKey,
+) -> Result<(), InboundError> {
+    let evacuation = match keep_alive.evacuation() {
+        proto::EvacuationReason::Unspecified => None,
+        proto::EvacuationReason::RebalanceRecommendation => {
+            Some(gang_spi::WorkerEvacuation::RebalanceRecommendation)
+        }
+        proto::EvacuationReason::SpotInterruption => {
+            Some(gang_spi::WorkerEvacuation::SpotInterruption)
+        }
+    };
+    let cache = keep_alive.cache.map(cache_stats_from_proto);
+    let memory_capacity = keep_alive.memory_capacity.map(Bytes::new);
+    let inflight = keep_alive
+        .inflight
+        .into_iter()
+        .map(|update| {
+            Ok(gang_scheduler::AttemptUsageUpdate {
+                attempt_id: parse_attempt_id(update.attempt, "AttemptUsageUpdate.attempt")?,
+                cpu_millicores: update.observed_cpu_millicores,
+                memory: Bytes::new(update.working_set_memory_bytes),
+            })
+        })
+        .collect::<Result<Vec<_>, InboundError>>()?;
+    if evacuation.is_some() || keep_alive.admission.is_some() {
+        controller
+            .report_worker_admission(worker_key, evacuation, keep_alive.admission)
+            .await
+            .map_err(|_| InboundError::ControllerClosed)?;
+    }
+    controller
+        .worker_event(
+            worker_key,
+            WorkerEvent::KeepAlive {
+                cache,
+                memory_capacity,
+                load: keep_alive.load.map(worker_load),
+                inflight,
+            },
+        )
+        .await
+        .map_err(|_| InboundError::ControllerClosed)
 }
 
 fn worker_load(load: proto::WorkerLoad) -> gang_scheduler::WorkerLoadSnapshot {

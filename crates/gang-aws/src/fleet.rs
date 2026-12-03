@@ -18,8 +18,8 @@ use aws_smithy_types::retry::RetryConfig;
 use gang_aws_sdk::call_error;
 use gang_clock::{Clock, Tick, Timestamp};
 use gang_spi::{
-    Fence, FleetIncarnation, FleetInstance, FleetSupply, Held, LaunchFailure, RecoveryHealth,
-    RecoveryMember, RemovalIntent, RemovalProgress, TerminationMode, WorkerRetirementApproval,
+    Fence, FleetIncarnation, FleetInstance, FleetSupply, LaunchFailure, RecoveryHealth,
+    RecoveryMember, RemovalIntent, RemovalProgress, WorkerRetirementApproval,
 };
 use gang_types::{Fleet, InstanceId, InstanceLifecycle, NonZeroDuration};
 use tokio::sync::Mutex;
@@ -34,13 +34,12 @@ use crate::events::Events;
 use crate::fallback::{self, Counts, Tier};
 use crate::group::{DESCRIBE_GROUPS, Group, Member};
 use crate::launch_failure::{Assessment, assess};
-use crate::mutation::{self, MutationMetrics, WriteScope};
+use crate::mutation::{self, MutationMetrics};
 use crate::retirement::{self, Removal};
 
 const SET_DESIRED_CAPACITY: &str = "SetDesiredCapacity";
 const UPDATE_AUTO_SCALING_GROUP: &str = "UpdateAutoScalingGroup";
 const SET_INSTANCE_PROTECTION: &str = "SetInstanceProtection";
-const TERMINATE_INSTANCE: &str = "TerminateInstanceInAutoScalingGroup";
 const DESCRIBE_INSTANCES: &str = "DescribeInstances";
 const DESCRIBE_SCALING_ACTIVITIES: &str = "DescribeScalingActivities";
 
@@ -65,7 +64,7 @@ pub(crate) struct Fleets {
     autoscaling: aws_sdk_autoscaling::Client,
     ec2: aws_sdk_ec2::Client,
     clock: Arc<dyn Clock>,
-    /// Applied to every desired-capacity write: raises, spot withdrawals and release lowerings.
+    /// Applied to every desired-capacity write: raises and spot withdrawals.
     cooldown: CooldownPolicy,
     events: Events,
     observation_interval: Duration,
@@ -148,7 +147,7 @@ impl Fleets {
                 mutation::send(
                     self.clock.as_ref(),
                     self.mutation_deadline,
-                    WriteScope::Prepared(fence),
+                    fence,
                     &self.metrics,
                     SET_INSTANCE_PROTECTION,
                     request,
@@ -161,7 +160,7 @@ impl Fleets {
 
     /// Creates the fleet adapter from the shared SDK config; `clock` stamps instances EC2 does
     /// not know about, and `cooldown` decides whether every desired-capacity write (raises, spot
-    /// withdrawals and release lowerings alike) honors the group's cooldown.
+    /// and withdrawals alike) honors the group's cooldown.
     pub(crate) fn new(
         sdk: &SdkConfig,
         clock: Arc<dyn Clock>,
@@ -222,11 +221,11 @@ impl Fleets {
             })
         });
         if !current_member
-            || !self
+            || self
                 .ec2
                 .config()
                 .region()
-                .is_some_and(|region| region.as_ref() == approval.instance.region())
+                .is_none_or(|region| region.as_ref() != approval.instance.region())
         {
             return Err(retirement::identity_mismatch());
         }
@@ -467,13 +466,12 @@ impl Fleets {
 
     /// Sets the fleet request, withdrawing unmet capacity without removing live instances.
     /// An opted-in fleet lowers the on-demand twin before healthy Spot.
-    pub(crate) async fn set_desired_capacity<'scope>(
+    pub(crate) async fn set_desired_capacity(
         &self,
-        scope: impl Into<WriteScope<'scope>> + Send,
+        fence: &Fence,
         fleet: Fleet<'_, AwsFleetOptions>,
         desired: u32,
     ) -> Result<(), AwsError> {
-        let scope = scope.into();
         // Serialize fresh mutation reads and writes with observation fills.
         let mut observation = self.observation.lock().await;
         *observation = None;
@@ -489,7 +487,7 @@ impl Fleets {
         groups.require_mutation_safety()?;
         self.record_capacity_observation(names.primary, self.clock.monotonic())
             .await;
-        let result = self.apply_capacity(scope, fleet, groups, desired).await;
+        let result = self.apply_capacity(fence, fleet, groups, desired).await;
         if let Err(AwsError::UnknownMutation { operation, .. }) = &result {
             self.pending_capacity.lock().await.insert(
                 names.primary.to_owned(),
@@ -523,7 +521,7 @@ impl Fleets {
 
     async fn apply_capacity(
         &self,
-        scope: WriteScope<'_>,
+        fence: &Fence,
         fleet: Fleet<'_, AwsFleetOptions>,
         groups: FleetGroups<'_>,
         desired: u32,
@@ -531,11 +529,11 @@ impl Fleets {
         match groups {
             FleetGroups::Plain(group) => {
                 if group.reported() < desired {
-                    self.set_capacity(scope, &group, desired).await?;
+                    self.set_capacity(fence, &group, desired).await?;
                 } else {
                     let target = desired.max(group.live());
                     if target < group.desired {
-                        self.set_capacity(scope, &group, target).await?;
+                        self.set_capacity(fence, &group, target).await?;
                     }
                 }
                 Ok(())
@@ -559,81 +557,18 @@ impl Fleets {
                             "spot fallback: writing desired capacity"
                         );
                     }
-                    self.set_capacity(scope, group, write.desired).await?;
+                    self.set_capacity(fence, group, write.desired).await?;
                 }
                 Ok(())
             }
         }
     }
 
-    /// Retires an instance. Scale-in may reuse the warm pool when its launch-template id and
-    /// immutable version match the group's current template. Replacement and unknown or stale
-    /// generations are terminated, decrementing desired capacity when it is nonzero.
-    pub(crate) async fn terminate(
-        &self,
-        held: &Held,
-        fleet: Fleet<'_, AwsFleetOptions>,
-        instance: &InstanceId,
-        mode: TerminationMode,
-    ) -> Result<(), AwsError> {
-        let mut observation = self.observation.lock().await;
-        *observation = None;
-        let names = GroupNames::of(fleet);
-        let output = self.describe_groups(names.iter()).await?;
-        let groups = FleetGroups::read(&output, &names)?;
-        let Some((group, member)) = groups
-            .groups()
-            .find_map(|group| group.member(instance).map(|member| (group, member)))
-        else {
-            return Ok(());
-        };
-        if member.lifecycle == InstanceLifecycle::Terminating {
-            return Ok(());
-        }
-        if mode == TerminationMode::ScaleIn
-            && member.lifecycle == InstanceLifecycle::InService
-            && group.reuse_on_scale_in
-            && member.generation == gang_spi::InstanceGeneration::Current
-        {
-            return self.release(held, group, member, instance).await;
-        }
-        held.check()?;
-        self.autoscaling
-            .terminate_instance_in_auto_scaling_group()
-            .instance_id(instance.as_str())
-            .should_decrement_desired_capacity(group.desired != 0)
-            .send()
-            .await
-            .map(|_| ())
-            .map_err(|e| call_error(TERMINATE_INSTANCE, e).into())
-    }
-
-    /// Releases an in-service instance of a warm-pool group. The release target is computed
-    /// first, so a refusal leaves the group untouched; then the instance's scale-in protection
-    /// is lifted and the group's desired capacity lowered to the target.
-    async fn release(
-        &self,
-        held: &Held,
-        group: &Group<'_>,
-        member: &Member,
-        instance: &InstanceId,
-    ) -> Result<(), AwsError> {
-        let target = group.release_target(instance)?;
-        if member.protected {
-            self.set_protection(held, &group.name, instance, false)
-                .await?;
-        }
-        if target < group.desired {
-            self.set_capacity(held.into(), group, target).await?;
-        }
-        Ok(())
-    }
-
     /// Raises the physical limit when necessary before writing desired capacity. The logical
     /// fleet bound is enforced by the reconciler, not by this retained ASG limit.
     async fn set_capacity(
         &self,
-        scope: WriteScope<'_>,
+        fence: &Fence,
         group: &Group<'_>,
         desired: u32,
     ) -> Result<(), AwsError> {
@@ -665,7 +600,7 @@ impl Fleets {
             mutation::send(
                 self.clock.as_ref(),
                 self.mutation_deadline,
-                scope,
+                fence,
                 &self.metrics,
                 UPDATE_AUTO_SCALING_GROUP,
                 request,
@@ -686,32 +621,12 @@ impl Fleets {
         mutation::send(
             self.clock.as_ref(),
             self.mutation_deadline,
-            scope,
+            fence,
             &self.metrics,
             SET_DESIRED_CAPACITY,
             request,
         )
         .await
-    }
-
-    /// Sets one instance's scale-in protection within its group.
-    async fn set_protection(
-        &self,
-        held: &Held,
-        group: &str,
-        instance: &InstanceId,
-        protected: bool,
-    ) -> Result<(), AwsError> {
-        held.check()?;
-        self.autoscaling
-            .set_instance_protection()
-            .auto_scaling_group_name(group)
-            .instance_ids(instance.as_str())
-            .protected_from_scale_in(protected)
-            .send()
-            .await
-            .map(|_| ())
-            .map_err(|e| call_error(SET_INSTANCE_PROTECTION, e).into())
     }
 
     /// Spot is down only when recent activity proves growth blocked and no instance is launching.
@@ -1206,10 +1121,10 @@ mod tests {
             .supply(test_fleet.view(), &mut supply)
             .await?;
         harness.fake.state().groups[0].desired = 3;
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, test_fleet.view(), 2)
+                .set_desired_capacity(&gang_testkit::fence::valid_fence(), test_fleet.view(), 2)
                 .await
         })
         .await?;
@@ -1219,35 +1134,6 @@ mod tests {
             .supply(test_fleet.view(), &mut supply)
             .await?;
         assert_eq!(supply.desired, 2);
-        assert_eq!(harness.requests(DESCRIBE_GROUPS), 3);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn terminate_reads_fresh_and_invalidates_observation() -> TestResult {
-        let harness = Harness::start().await?;
-        let test_fleet = fleet(FLEET)?;
-        harness.add_group(FLEET, 1, &[]);
-        let mut supply = FleetSupply::default();
-        harness
-            .fleets
-            .supply(test_fleet.view(), &mut supply)
-            .await?;
-        harness.fake.state().groups[0] = FakeGroup::new(FLEET, 1, &[("i-new", "Pending")]);
-        let instance = InstanceId::try_new("i-new")?;
-        gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(held, test_fleet.view(), &instance, TerminationMode::ScaleIn)
-                .await
-        })
-        .await?;
-        assert_eq!(harness.requests(TERMINATE_INSTANCE), 1);
-        harness
-            .fleets
-            .supply(test_fleet.view(), &mut supply)
-            .await?;
-        assert_eq!(supply.desired, 0);
         assert_eq!(harness.requests(DESCRIBE_GROUPS), 3);
         Ok(())
     }
@@ -1277,7 +1163,7 @@ mod tests {
             Err(AwsError::Call(gang_aws_sdk::CallError::Transient { .. }))
         ));
         assert_eq!(harness.requests(SET_DESIRED_CAPACITY), 0);
-        assert_eq!(harness.requests(TERMINATE_INSTANCE), 0);
+        assert_eq!(harness.requests("TerminateInstanceInAutoScalingGroup"), 0);
         Ok(())
     }
 
@@ -1313,7 +1199,7 @@ mod tests {
         harness.fleets.supply(second.view(), &mut supply).await?;
         assert_eq!(harness.requests(DESCRIBE_GROUPS), 8);
         assert_eq!(harness.requests(SET_DESIRED_CAPACITY), 0);
-        assert_eq!(harness.requests(TERMINATE_INSTANCE), 0);
+        assert_eq!(harness.requests("TerminateInstanceInAutoScalingGroup"), 0);
         Ok(())
     }
 
@@ -1426,10 +1312,10 @@ mod tests {
         )?;
         fallback.fleets.supply(fleet.view(), &mut supply).await?;
         assert_eq!(supply.abandoned, 2);
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             fallback
                 .fleets
-                .set_desired_capacity(held, fleet.view(), 2)
+                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 2)
                 .await
         })
         .await?;
@@ -1469,10 +1355,10 @@ mod tests {
                 gang_spi::InfrastructureEventKind::CapacityUnavailable { reason: observed }
                     if observed == reason
             )));
-            gang_testkit::fence::with_held(async |held| {
+            gang_testkit::fence::with_held(async |_held| {
                 harness
                     .fleets
-                    .set_desired_capacity(held, fleet.view(), 2)
+                    .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 2)
                     .await
             })
             .await?;
@@ -1583,8 +1469,10 @@ mod tests {
             fleets.supply(fleet.view(), &mut supply).await?;
             assert_eq!(supply.launch_failure, None);
             assert_eq!(supply.abandoned, 0);
-            gang_testkit::fence::with_held(async |held| {
-                fleets.set_desired_capacity(held, fleet.view(), 2).await
+            gang_testkit::fence::with_held(async |_held| {
+                fleets
+                    .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 2)
+                    .await
             })
             .await?;
             assert_eq!(harness.desired("gang-fleet-on-demand"), Some(0));
@@ -1864,10 +1752,10 @@ mod tests {
             harness.fleets.supply(fleet.view(), &mut supply).await?;
             assert_eq!(supply.launch_failure, None);
             assert_eq!(supply.abandoned, 0);
-            gang_testkit::fence::with_held(async |held| {
+            gang_testkit::fence::with_held(async |_held| {
                 harness
                     .fleets
-                    .set_desired_capacity(held, fleet.view(), 2)
+                    .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 2)
                     .await
             })
             .await?;
@@ -1909,10 +1797,10 @@ mod tests {
             &event.kind,
             gang_spi::InfrastructureEventKind::CapacityUnavailable { reason } if reason == UNSUPPORTED
         )));
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet.view(), 18)
+                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 18)
                 .await
         })
         .await?;
@@ -1949,10 +1837,10 @@ mod tests {
             harness.fleets.supply(fleet.view(), &mut supply).await?;
             assert_eq!(supply.launch_failure, None);
             assert_eq!(supply.abandoned, 0);
-            gang_testkit::fence::with_held(async |held| {
+            gang_testkit::fence::with_held(async |_held| {
                 harness
                     .fleets
-                    .set_desired_capacity(held, fleet.view(), 2)
+                    .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 2)
                     .await
             })
             .await?;
@@ -2005,19 +1893,13 @@ mod tests {
         group.max_size = 1;
         harness.add_group_with(group);
         let test_fleet = fleet(FLEET)?;
-        let result = gang_testkit::fence::with_expired_held(async |held| {
-            harness
-                .fleets
-                .set_desired_capacity(held, test_fleet.view(), 5)
-                .await
-        })
-        .await;
-
-        assert!(matches!(
-            result,
-            Err(gang_spi::RunError::Failed(AwsError::LeaseLapsed(_))
-                | gang_spi::RunError::Overran(_))
-        ));
+        let (fence, keeper) = Fence::lease(harness.clock.clone(), NonZeroDuration::from_secs(1));
+        keeper.revoke();
+        let result = harness
+            .fleets
+            .set_desired_capacity(&fence, test_fleet.view(), 5)
+            .await;
+        assert!(matches!(result, Err(AwsError::LeaseLapsed(_))));
         assert_eq!(harness.requests("SetDesiredCapacity"), 0);
         assert_eq!(harness.requests(UPDATE_AUTO_SCALING_GROUP), 0);
         Ok(())
@@ -2028,11 +1910,11 @@ mod tests {
         for (current, requested, expected, writes) in [(4, 2, 2, 1), (4, 0, 2, 1), (2, 0, 2, 0)] {
             let harness = Harness::start().await?;
             harness.add_group(FLEET, current, &[("i-1", "InService"), ("i-2", "Pending")]);
-            gang_testkit::fence::with_held(async |held| {
+            gang_testkit::fence::with_held(async |_held| {
                 harness
                     .fleets
                     .set_desired_capacity(
-                        held,
+                        &gang_testkit::fence::valid_fence(),
                         fleet(FLEET).expect("test value is valid").view(),
                         requested,
                     )
@@ -2260,10 +2142,14 @@ mod tests {
         let harness = Harness::start_with(CooldownPolicy::Honor).await?;
         harness.add_group(FLEET, 2, &[]);
 
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet(FLEET).expect("test value is valid").view(), 5)
+                .set_desired_capacity(
+                    &gang_testkit::fence::valid_fence(),
+                    fleet(FLEET).expect("test value is valid").view(),
+                    5,
+                )
                 .await
         })
         .await?;
@@ -2277,10 +2163,14 @@ mod tests {
         let harness = Harness::start_with(CooldownPolicy::Ignore).await?;
         harness.add_group(FLEET, 2, &[]);
 
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet(FLEET).expect("test value is valid").view(), 5)
+                .set_desired_capacity(
+                    &gang_testkit::fence::valid_fence(),
+                    fleet(FLEET).expect("test value is valid").view(),
+                    5,
+                )
                 .await
         })
         .await?;
@@ -2294,10 +2184,14 @@ mod tests {
         let harness = Harness::start().await?;
         harness.add_group(FLEET, 2, &[]);
 
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet(FLEET).expect("test value is valid").view(), 5)
+                .set_desired_capacity(
+                    &gang_testkit::fence::valid_fence(),
+                    fleet(FLEET).expect("test value is valid").view(),
+                    5,
+                )
                 .await
         })
         .await?;
@@ -2323,10 +2217,10 @@ mod tests {
         let fleet = fleet(FLEET)?;
 
         for target in [4, 6, 6] {
-            gang_testkit::fence::with_held(async |held| {
+            gang_testkit::fence::with_held(async |_held| {
                 harness
                     .fleets
-                    .set_desired_capacity(held, fleet.view(), target)
+                    .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), target)
                     .await
             })
             .await?;
@@ -2371,10 +2265,10 @@ mod tests {
             },
         );
         let fleet = fleet(FLEET)?;
-        let result = gang_testkit::fence::with_held(async |held| {
+        let result = gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet.view(), 4)
+                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 4)
                 .await
         })
         .await;
@@ -2382,10 +2276,10 @@ mod tests {
         assert_eq!(harness.requests(SET_DESIRED_CAPACITY), 0);
         assert_eq!(harness.desired(FLEET), Some(2));
         harness.clear_failure(UPDATE_AUTO_SCALING_GROUP);
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet.view(), 4)
+                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 4)
                 .await
         })
         .await?;
@@ -2400,10 +2294,10 @@ mod tests {
         group.max_size = 4;
         harness.add_group_with(group);
         let fleet = fleet(FLEET)?;
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet.view(), 4)
+                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 4)
                 .await
         })
         .await?;
@@ -2420,10 +2314,10 @@ mod tests {
         group.in_cooldown = true;
         harness.add_group_with(group);
         let fleet = fleet(FLEET)?;
-        let result = gang_testkit::fence::with_held(async |held| {
+        let result = gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet.view(), 4)
+                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 4)
                 .await
         })
         .await;
@@ -2431,10 +2325,10 @@ mod tests {
         assert_eq!(harness.desired(FLEET), Some(2));
         assert_eq!(harness.requests(UPDATE_AUTO_SCALING_GROUP), 1);
         harness.fake.state().groups[0].in_cooldown = false;
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet.view(), 4)
+                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 4)
                 .await
         })
         .await?;
@@ -2455,10 +2349,14 @@ mod tests {
         ];
         harness.add_group(FLEET, 5, &members);
 
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet(FLEET).expect("test value is valid").view(), 2)
+                .set_desired_capacity(
+                    &gang_testkit::fence::valid_fence(),
+                    fleet(FLEET).expect("test value is valid").view(),
+                    2,
+                )
                 .await
         })
         .await?;
@@ -2507,10 +2405,10 @@ mod tests {
         };
         let fleet = fleet_with(FLEET, options)?;
 
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet.view(), 2)
+                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 2)
                 .await
         })
         .await?;
@@ -2528,11 +2426,11 @@ mod tests {
         let harness = Harness::start().await?;
         harness.add_group(FLEET, 1, &[]);
 
-        let result = gang_testkit::fence::with_held(async |held| {
+        let result = gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
                 .set_desired_capacity(
-                    held,
+                    &gang_testkit::fence::valid_fence(),
                     fleet(FLEET).expect("test value is valid").view(),
                     u32::MAX,
                 )
@@ -2555,10 +2453,14 @@ mod tests {
     async fn set_desired_capacity_of_a_missing_group_is_missing_group() -> TestResult {
         let harness = Harness::start().await?;
 
-        let result = gang_testkit::fence::with_held(async |held| {
+        let result = gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet(FLEET).expect("test value is valid").view(), 1)
+                .set_desired_capacity(
+                    &gang_testkit::fence::valid_fence(),
+                    fleet(FLEET).expect("test value is valid").view(),
+                    1,
+                )
                 .await
         })
         .await;
@@ -2583,10 +2485,14 @@ mod tests {
             },
         );
 
-        let result = gang_testkit::fence::with_held(async |held| {
+        let result = gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet(FLEET).expect("test value is valid").view(), 3)
+                .set_desired_capacity(
+                    &gang_testkit::fence::valid_fence(),
+                    fleet(FLEET).expect("test value is valid").view(),
+                    3,
+                )
                 .await
         })
         .await;
@@ -2597,216 +2503,6 @@ mod tests {
                 gang_aws_sdk::CallError::Refused { .. }
             )))
         ));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_expired_permission_terminates_nothing() -> TestResult {
-        let harness = Harness::start().await?;
-        harness.add_group(FLEET, 1, &[("i-1", "InService")]);
-        let test_fleet = fleet(FLEET)?;
-        let instance = InstanceId::try_new("i-1")?;
-        let result = gang_testkit::fence::with_expired_held(async |held| {
-            harness
-                .fleets
-                .terminate(held, test_fleet.view(), &instance, TerminationMode::ScaleIn)
-                .await
-        })
-        .await;
-
-        assert!(matches!(
-            result,
-            Err(gang_spi::RunError::Failed(AwsError::LeaseLapsed(_))
-                | gang_spi::RunError::Overran(_))
-        ));
-        assert_eq!(harness.requests("TerminateInstanceInAutoScalingGroup"), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn terminate_removes_the_instance_and_lowers_desired() -> TestResult {
-        let harness = Harness::start().await?;
-        harness.add_group(FLEET, 2, &[("i-a", "InService"), ("i-b", "InService")]);
-
-        gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(
-                    held,
-                    fleet(FLEET).expect("test value is valid").view(),
-                    &InstanceId::try_new("i-a").expect("test value is valid"),
-                    TerminationMode::ScaleIn,
-                )
-                .await
-        })
-        .await?;
-
-        assert_eq!(harness.instance_ids(FLEET), vec!["i-b".to_owned()]);
-        assert_eq!(harness.desired(FLEET), Some(1));
-        assert_eq!(harness.requests("TerminateInstanceInAutoScalingGroup"), 1);
-        let decrements = harness
-            .fake
-            .state()
-            .requests
-            .iter()
-            .filter(|request| request.operation == "TerminateInstanceInAutoScalingGroup")
-            .all(|request| {
-                request
-                    .parameters
-                    .get("ShouldDecrementDesiredCapacity")
-                    .map(String::as_str)
-                    == Some("true")
-            });
-        assert!(decrements);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn terminating_twice_is_ok_and_sends_one_request() -> TestResult {
-        let harness = Harness::start().await?;
-        harness.add_group(FLEET, 1, &[("i-a", "InService")]);
-        let fleet = fleet(FLEET)?;
-        let instance = InstanceId::try_new("i-a")?;
-
-        gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(held, fleet.view(), &instance, TerminationMode::ScaleIn)
-                .await
-        })
-        .await?;
-        gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(held, fleet.view(), &instance, TerminationMode::ScaleIn)
-                .await
-        })
-        .await?;
-
-        assert_eq!(harness.requests("TerminateInstanceInAutoScalingGroup"), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn terminating_an_instance_that_is_already_ending_is_ok() -> TestResult {
-        let harness = Harness::start().await?;
-        harness.add_group(FLEET, 1, &[("i-t", "Terminating")]);
-
-        gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(
-                    held,
-                    fleet(FLEET).expect("test value is valid").view(),
-                    &InstanceId::try_new("i-t").expect("test value is valid"),
-                    TerminationMode::ScaleIn,
-                )
-                .await
-        })
-        .await?;
-
-        assert_eq!(harness.requests("TerminateInstanceInAutoScalingGroup"), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn terminating_an_absent_instance_is_ok() -> TestResult {
-        let harness = Harness::start().await?;
-        harness.add_group(FLEET, 1, &[]);
-
-        gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(
-                    held,
-                    fleet(FLEET).expect("test value is valid").view(),
-                    &InstanceId::try_new("i-gone").expect("test value is valid"),
-                    TerminationMode::ScaleIn,
-                )
-                .await
-        })
-        .await?;
-
-        assert_eq!(harness.requests("TerminateInstanceInAutoScalingGroup"), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn terminate_of_an_instance_in_another_group_is_ok() -> TestResult {
-        let harness = Harness::start().await?;
-        harness.add_group("other-fleet", 1, &[("i-x", "InService")]);
-        harness.add_group(FLEET, 1, &[]);
-
-        gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(
-                    held,
-                    fleet(FLEET).expect("test value is valid").view(),
-                    &InstanceId::try_new("i-x").expect("test value is valid"),
-                    TerminationMode::ScaleIn,
-                )
-                .await
-        })
-        .await?;
-
-        assert!(
-            harness
-                .request_log()
-                .iter()
-                .all(|(operation, _)| operation != "TerminateInstanceInAutoScalingGroup")
-        );
-        assert_eq!(harness.instance_ids("other-fleet"), vec!["i-x".to_owned()]);
-        assert_eq!(harness.desired("other-fleet"), Some(1));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn terminate_with_a_missing_group_is_missing_group() -> TestResult {
-        let harness = Harness::start().await?;
-        harness.add_group("other-fleet", 1, &[("i-x", "InService")]);
-
-        let result = gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(
-                    held,
-                    fleet(FLEET).expect("test value is valid").view(),
-                    &InstanceId::try_new("i-x").expect("test value is valid"),
-                    TerminationMode::ScaleIn,
-                )
-                .await
-        })
-        .await;
-
-        assert!(matches!(
-            result,
-            Err(gang_spi::RunError::Failed(AwsError::MissingGroup(_)))
-        ));
-        assert_eq!(harness.requests("TerminateInstanceInAutoScalingGroup"), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn terminate_cancels_a_pending_instance() -> TestResult {
-        let harness = Harness::start().await?;
-        harness.add_group(FLEET, 1, &[("i-p", "Pending")]);
-
-        gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(
-                    held,
-                    fleet(FLEET).expect("test value is valid").view(),
-                    &InstanceId::try_new("i-p").expect("test value is valid"),
-                    TerminationMode::ScaleIn,
-                )
-                .await
-        })
-        .await?;
-
-        assert!(harness.instance_ids(FLEET).is_empty());
-        assert_eq!(harness.desired(FLEET), Some(0));
         Ok(())
     }
 
@@ -2825,11 +2521,11 @@ mod tests {
         let ids: Vec<&str> = into.instances.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["i-b"]);
 
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
                 .set_desired_capacity(
-                    held,
+                    &gang_testkit::fence::valid_fence(),
                     fleet("fleet-a").expect("test value is valid").view(),
                     3,
                 )
@@ -2839,20 +2535,7 @@ mod tests {
         assert_eq!(harness.desired("fleet-a"), Some(3));
         assert_eq!(harness.desired("fleet-b"), Some(2));
 
-        gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(
-                    held,
-                    fleet("fleet-a").expect("test value is valid").view(),
-                    &InstanceId::try_new("i-b").expect("test value is valid"),
-                    TerminationMode::ScaleIn,
-                )
-                .await
-        })
-        .await?;
         assert_eq!(harness.instance_ids("fleet-b"), vec!["i-b".to_owned()]);
-        assert_eq!(harness.requests("TerminateInstanceInAutoScalingGroup"), 0);
         Ok(())
     }
 
@@ -2951,10 +2634,14 @@ mod tests {
         let harness = Harness::start_with(CooldownPolicy::Honor).await?;
         harness.add_group_with(cooling_group(FLEET, 2));
 
-        let result = gang_testkit::fence::with_held(async |held| {
+        let result = gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet(FLEET).expect("test value is valid").view(), 5)
+                .set_desired_capacity(
+                    &gang_testkit::fence::valid_fence(),
+                    fleet(FLEET).expect("test value is valid").view(),
+                    5,
+                )
                 .await
         })
         .await;
@@ -2974,10 +2661,14 @@ mod tests {
         let harness = Harness::start().await?;
         harness.add_group_with(cooling_group(FLEET, 2));
 
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet(FLEET).expect("test value is valid").view(), 5)
+                .set_desired_capacity(
+                    &gang_testkit::fence::valid_fence(),
+                    fleet(FLEET).expect("test value is valid").view(),
+                    5,
+                )
                 .await
         })
         .await?;
@@ -3001,10 +2692,14 @@ mod tests {
             },
         );
 
-        let result = gang_testkit::fence::with_held(async |held| {
+        let result = gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet(FLEET).expect("test value is valid").view(), 5)
+                .set_desired_capacity(
+                    &gang_testkit::fence::valid_fence(),
+                    fleet(FLEET).expect("test value is valid").view(),
+                    5,
+                )
                 .await
         })
         .await;
@@ -3039,62 +2734,19 @@ mod tests {
         group.max_size = 4;
         harness.add_group_with(group);
 
-        gang_testkit::fence::with_held(async |held| {
+        gang_testkit::fence::with_held(async |_held| {
             harness
                 .fleets
-                .set_desired_capacity(held, fleet(FLEET).expect("test value is valid").view(), 4)
-                .await
-        })
-        .await?;
-
-        assert_eq!(harness.desired(FLEET), Some(4));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn release_scales_in_the_oldest_unprotected_instance() -> TestResult {
-        let harness = Harness::start().await?;
-        let mut group = FakeGroup::new(
-            FLEET,
-            2,
-            &[
-                ("i-a", "InService"),
-                ("i-b", "InService"),
-                ("i-k", "InService"),
-                ("i-r", "InService"),
-            ],
-        );
-        for instance in &mut group.instances {
-            instance.protected = matches!(instance.id.as_str(), "i-k" | "i-r");
-        }
-        group.reuse_on_scale_in = Some(true);
-        group.new_instances_protected = true;
-        group.simulate = true;
-        harness.add_group_with(group);
-        harness.add_launch("i-b", "2026-01-01T00:00:00Z");
-        harness.add_launch("i-r", "2026-01-01T00:01:00Z");
-        harness.add_launch("i-a", "2026-01-01T00:02:00Z");
-        harness.add_launch("i-k", "2026-01-01T00:03:00Z");
-
-        gang_testkit::fence::with_held(async |held| {
-            harness
-                .fleets
-                .terminate(
-                    held,
+                .set_desired_capacity(
+                    &gang_testkit::fence::valid_fence(),
                     fleet(FLEET).expect("test value is valid").view(),
-                    &InstanceId::try_new("i-r").expect("test value is valid"),
-                    TerminationMode::ScaleIn,
+                    4,
                 )
                 .await
         })
         .await?;
 
-        assert_eq!(harness.instance_ids(FLEET), vec!["i-k".to_owned()]);
-        assert_eq!(harness.desired(FLEET), Some(1));
-        assert_eq!(
-            harness.warm_ids(FLEET),
-            vec!["i-b".to_owned(), "i-r".to_owned(), "i-a".to_owned()]
-        );
+        assert_eq!(harness.desired(FLEET), Some(4));
         Ok(())
     }
 }
