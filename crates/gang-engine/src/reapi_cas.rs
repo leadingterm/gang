@@ -8,13 +8,14 @@
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
-use gang_cas::{Compression, DEFAULT_ZSTD_LEVEL, decompress_zstd_bounded};
+use gang_cas::{Compression, DEFAULT_ZSTD_LEVEL, STREAM_CHUNK_BYTES, decompress_zstd_bounded};
 use gang_reapi::build::bazel::remote::execution::v2::content_addressable_storage_server::{
     ContentAddressableStorage, ContentAddressableStorageServer,
 };
@@ -31,10 +32,11 @@ use gang_reapi::{from_proto, to_proto};
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
 use gang_types::{Digest, NonZeroBytes};
 use prost::Message as _;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::cache_limit::{CacheAdmission, CacheClass};
+use crate::cache_frame::framed_len;
+use crate::cache_limit::{CacheAdmission, CacheClass, PrechargedResponse, charged_unary};
 
 const DEFAULT_MAX_BATCH_BYTES: NonZeroBytes = NonZeroBytes::mib(4);
 const DEFAULT_MAX_TREE_PAGE_SIZE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1023);
@@ -51,9 +53,49 @@ const MAX_MISSING_DIGEST_FIELD_BYTES: u64 = 78;
 const TREE_TOKEN_PREFIX: &str = "v1:";
 const TREE_TOKEN_BYTES: usize = 48;
 
-pub(crate) fn max_cache_working_bytes(message_limit: u64) -> u64 {
-    let items = message_limit / MIN_BATCH_DIGEST_FIELD_BYTES;
-    message_limit + zstd_bound(message_limit) + items * (64 + MAX_BATCH_RESPONSE_ITEM_OVERHEAD)
+pub(crate) fn minimum_cache_budget(configured: u64, message_limit: u64) -> u64 {
+    let items = message_limit.div_ceil(MIN_BATCH_DIGEST_FIELD_BYTES);
+    let read_retained = zstd_bound(message_limit) + items * (64 + MAX_BATCH_RESPONSE_ITEM_OVERHEAD);
+    let read = message_limit.max(framed_len(read_retained)) + read_retained;
+    let update = InflightBlobBudget::required_capacity(
+        configured,
+        message_limit + batch_update_response_space(message_limit),
+        message_limit + batch_decode_scratch(message_limit),
+    );
+    let missing = message_limit + find_missing_response_space(message_limit);
+    InflightBlobBudget::required_capacity(
+        configured,
+        message_limit,
+        read.max(response_space(message_limit)),
+    )
+    .max(update)
+    .max(InflightBlobBudget::required_capacity(
+        configured, missing, 0,
+    ))
+}
+
+fn batch_decode_scratch(decoded: u64) -> u64 {
+    decoded.saturating_add(1).min(STREAM_CHUNK_BYTES as u64)
+}
+
+pub(crate) fn batch_update_response_space(request_bytes: u64) -> u64 {
+    batch_response_space(request_bytes.div_ceil(MIN_BATCH_DIGEST_FIELD_BYTES))
+}
+
+pub(crate) fn find_missing_response_space(request_bytes: u64) -> u64 {
+    missing_response_space(request_bytes.div_ceil(MIN_BATCH_DIGEST_FIELD_BYTES))
+}
+
+fn batch_response_space(items: u64) -> u64 {
+    response_space(items * MAX_BATCH_RESPONSE_ITEM_OVERHEAD)
+}
+
+fn missing_response_space(items: u64) -> u64 {
+    response_space(items * MAX_MISSING_DIGEST_FIELD_BYTES)
+}
+
+fn response_space(payload: u64) -> u64 {
+    payload + framed_len(payload)
 }
 
 fn zstd_bound(bytes: u64) -> u64 {
@@ -65,6 +107,19 @@ struct BudgetInner {
     capacity: u64,
     unit: u64,
     permits: Arc<Semaphore>,
+    intake: Semaphore,
+    released: Notify,
+    granted: AtomicU64,
+}
+
+struct WakeIntakeOnCancel<'a>(Option<&'a Notify>);
+
+impl Drop for WakeIntakeOnCancel<'_> {
+    fn drop(&mut self) {
+        if let Some(released) = self.0 {
+            released.notify_one();
+        }
+    }
 }
 
 /// Shared byte-level semaphore bounding cache payload bytes held in flight concurrently.
@@ -97,7 +152,7 @@ impl std::fmt::Debug for PublicByteWait {
 #[derive(Debug)]
 pub struct BlobPermit {
     bytes: u64,
-    unit: u64,
+    inner: Arc<BudgetInner>,
     permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -109,9 +164,9 @@ impl BlobPermit {
     }
 
     /// Combines reservations from the same budget without releasing bytes.
-    pub(crate) fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, mut other: Self) {
         self.bytes = self.bytes.saturating_add(other.bytes);
-        if let Some(other) = other.permit {
+        if let Some(other) = other.permit.take() {
             if let Some(permit) = self.permit.as_mut() {
                 permit.merge(other);
             } else {
@@ -127,16 +182,35 @@ impl BlobPermit {
         }
         self.bytes = new_bytes;
         if let Some(permit) = &mut self.permit {
-            let wanted = usize::try_from(new_bytes.div_ceil(self.unit)).unwrap_or(usize::MAX);
+            let wanted = usize::try_from(new_bytes.div_ceil(self.inner.unit)).unwrap_or(usize::MAX);
             let released = permit.num_permits().saturating_sub(wanted);
-            if released != 0 {
-                drop(permit.split(released));
+            if released != 0
+                && let Some(released) = permit.split(released)
+            {
+                self.inner.release(released);
             }
         }
     }
 }
 
+impl Drop for BlobPermit {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.inner.release(permit);
+        }
+    }
+}
+
 impl BudgetInner {
+    fn release(&self, permit: OwnedSemaphorePermit) {
+        let units = permit.num_permits() as u64;
+        self.granted.fetch_sub(units, Ordering::Relaxed);
+        drop(permit);
+        if units != 0 {
+            self.released.notify_one();
+        }
+    }
+
     fn unit(capacity: u64) -> u64 {
         let max_permits = u64::from(u32::MAX).min(Semaphore::MAX_PERMITS as u64);
         let mut unit = 1;
@@ -171,6 +245,9 @@ impl InflightBlobBudget {
                 capacity: (units as u64) * unit,
                 unit,
                 permits: Arc::new(Semaphore::new(units)),
+                intake: Semaphore::new(1),
+                released: Notify::new(),
+                granted: AtomicU64::new(0),
             }),
             public: None,
         }
@@ -210,6 +287,10 @@ impl InflightBlobBudget {
         (self.inner.permits.available_permits() as u64) * self.inner.unit
     }
 
+    pub(crate) fn granted(&self) -> u64 {
+        self.inner.granted.load(Ordering::Relaxed) * self.inner.unit
+    }
+
     /// Reserves `bytes` from the budget, waiting if another in-flight operation currently holds them.
     ///
     /// # Errors
@@ -222,12 +303,53 @@ impl InflightBlobBudget {
         }
         let units = self.inner.units_for(bytes)?;
         let reservation = async {
+            let mut wake_intake = WakeIntakeOnCancel(Some(&self.inner.released));
             let permit = Arc::clone(&self.inner.permits)
                 .acquire_many_owned(units)
                 .await
                 .map_err(|_| Status::unavailable("in-flight byte pool closed"))?;
+            wake_intake.0 = None;
             Ok(self.wrap(bytes, Some(permit)))
         };
+        self.wait_for_bytes(reservation).await
+    }
+
+    pub(crate) async fn acquire_intake(&self, bytes: u64) -> Result<BlobPermit, Status> {
+        let units = self.inner.units_for(bytes)?;
+        if units == 0 {
+            return Ok(self.wrap(0, None));
+        }
+        let turn = self.inner.intake.try_acquire().ok();
+        if turn.is_some()
+            && let Some(permit) = self.try_reserve(bytes, units)?
+        {
+            return Ok(permit);
+        }
+        let reservation = async {
+            let _turn = match turn {
+                Some(turn) => turn,
+                None => self
+                    .inner
+                    .intake
+                    .acquire()
+                    .await
+                    .map_err(|_| Status::unavailable("cache request byte gate closed"))?,
+            };
+            loop {
+                let released = self.inner.released.notified();
+                if let Some(permit) = self.try_reserve(bytes, units)? {
+                    return Ok(permit);
+                }
+                released.await;
+            }
+        };
+        self.wait_for_bytes(reservation).await
+    }
+
+    async fn wait_for_bytes(
+        &self,
+        reservation: impl std::future::Future<Output = Result<BlobPermit, Status>>,
+    ) -> Result<BlobPermit, Status> {
         match &self.public {
             Some(public) => {
                 public
@@ -240,14 +362,19 @@ impl InflightBlobBudget {
     }
 
     fn wrap(&self, bytes: u64, permit: Option<OwnedSemaphorePermit>) -> BlobPermit {
+        if let Some(permit) = &permit {
+            self.inner
+                .granted
+                .fetch_add(permit.num_permits() as u64, Ordering::Relaxed);
+        }
         BlobPermit {
             bytes,
-            unit: self.inner.unit,
+            inner: Arc::clone(&self.inner),
             permit,
         }
     }
 
-    pub(crate) fn required_capacity(configured: u64, request: u64, extra: u64) -> u64 {
+    fn required_capacity(configured: u64, request: u64, extra: u64) -> u64 {
         let unit = BudgetInner::unit(configured);
         (request.div_ceil(unit) + extra.div_ceil(unit)) * unit
     }
@@ -263,21 +390,16 @@ impl InflightBlobBudget {
         if bytes == 0 {
             return Ok(Some(self.wrap(0, None)));
         }
-        let units = self.inner.units_for(bytes)?;
+        self.try_reserve(bytes, self.inner.units_for(bytes)?)
+    }
+
+    fn try_reserve(&self, bytes: u64, units: u32) -> Result<Option<BlobPermit>, Status> {
         match Arc::clone(&self.inner.permits).try_acquire_many_owned(units) {
             Ok(permit) => Ok(Some(self.wrap(bytes, Some(permit)))),
             Err(TryAcquireError::NoPermits) => Ok(None),
             Err(TryAcquireError::Closed) => Err(Status::unavailable("in-flight byte pool closed")),
         }
     }
-}
-
-pub(crate) fn budgeted_response<T>(message: T, permit: BlobPermit) -> Response<T> {
-    let mut response = Response::new(message);
-    if permit.bytes() > 0 {
-        response.extensions_mut().insert(Arc::new(permit));
-    }
-    response
 }
 
 /// Configuration for [`CasService`].
@@ -790,6 +912,7 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
         &self,
         request: Request<FindMissingBlobsRequest>,
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
+        let precharged = request.extensions().get::<PrechargedResponse>().is_some();
         let req = request.into_inner();
         validate_sha256_function(req.digest_function)?;
         let mut seen = HashSet::with_capacity(req.blob_digests.len());
@@ -802,15 +925,18 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
         }
 
         if query.is_empty() {
-            return Ok(Response::new(FindMissingBlobsResponse {
-                missing_blob_digests: Vec::new(),
-            }));
+            return Ok(charged_unary(FindMissingBlobsResponse::default(), None));
         }
 
-        let mut permit = self
-            .budget
-            .acquire(query.len() as u64 * MAX_MISSING_DIGEST_FIELD_BYTES)
-            .await?;
+        let mut permit = if precharged {
+            None
+        } else {
+            Some(
+                self.budget
+                    .acquire(missing_response_space(query.len() as u64))
+                    .await?,
+            )
+        };
         let mut missing = Vec::new();
         self.store
             .find_missing(&query, &mut missing)
@@ -827,22 +953,30 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
         let response = FindMissingBlobsResponse {
             missing_blob_digests,
         };
-        permit.shrink(response.encoded_len() as u64);
-        Ok(budgeted_response(response, permit))
+        if let Some(permit) = &mut permit {
+            permit.shrink(response_space(response.encoded_len() as u64));
+        }
+        Ok(charged_unary(response, permit))
     }
 
     async fn batch_update_blobs(
         &self,
         request: Request<BatchUpdateBlobsRequest>,
     ) -> Result<Response<BatchUpdateBlobsResponse>, Status> {
+        let precharged = request.extensions().get::<PrechargedResponse>().is_some();
         let req = request.into_inner();
         validate_sha256_function(req.digest_function)?;
 
         let max_batch = self.config.max_batch_total_size_bytes.as_u64();
         let mut total_wire_bytes = 0_u64;
         let mut total_uncompressed_bytes = 0_u64;
-        let response_bound = req.requests.len() as u64 * MAX_BATCH_RESPONSE_ITEM_OVERHEAD;
+        let response_bound = if precharged {
+            0
+        } else {
+            batch_response_space(req.requests.len() as u64)
+        };
         let mut decompressed_bytes = 0_u64;
+        let mut decoder_scratch = 0;
         let mut parsed_items = Vec::with_capacity(req.requests.len());
 
         for item in req.requests {
@@ -854,8 +988,8 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             total_wire_bytes = total_wire_bytes.saturating_add(wire_len);
             total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(digest.size());
             if item.compressor == compressor::Value::Zstd as i32 {
-                decompressed_bytes =
-                    decompressed_bytes.saturating_add(digest.size().saturating_add(1));
+                decompressed_bytes = decompressed_bytes.saturating_add(digest.size());
+                decoder_scratch = decoder_scratch.max(batch_decode_scratch(digest.size()));
             }
             parsed_items.push((proto, digest, item.compressor, item.data));
         }
@@ -868,7 +1002,7 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
 
         let mut permit = self
             .budget
-            .acquire(response_bound + decompressed_bytes)
+            .acquire(response_bound + decompressed_bytes + decoder_scratch)
             .await?;
 
         let responses = stream::iter(parsed_items)
@@ -900,8 +1034,12 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             .await;
 
         let response = BatchUpdateBlobsResponse { responses };
-        permit.shrink(response.encoded_len() as u64);
-        Ok(budgeted_response(response, permit))
+        permit.shrink(if precharged {
+            0
+        } else {
+            response_space(response.encoded_len() as u64)
+        });
+        Ok(charged_unary(response, (!precharged).then_some(permit)))
     }
 
     async fn batch_read_blobs(
@@ -946,7 +1084,7 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
         }
         let mut permit = self
             .budget
-            .acquire(retained_bytes.saturating_add(workspace_bytes))
+            .acquire(retained_bytes + workspace_bytes.max(framed_len(retained_bytes)))
             .await?;
         let responses = stream::iter(digests)
             .map(|(proto, digest)| async move {
@@ -981,12 +1119,10 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             .await;
 
         let response = BatchReadBlobsResponse { responses };
-        permit.shrink(if use_zstd {
-            retained_bytes
-        } else {
-            response.encoded_len() as u64
-        });
-        Ok(budgeted_response(response, permit))
+        let encoded = response.encoded_len() as u64;
+        let retained = if use_zstd { retained_bytes } else { encoded };
+        permit.shrink(retained + framed_len(encoded));
+        Ok(charged_unary(response, Some(permit)))
     }
 
     async fn get_tree(
@@ -1672,7 +1808,8 @@ mod tests {
     async fn batch_read_reserves_the_entire_batch_before_reading() {
         let store = Arc::new(MemoryContentStore::new());
         let digest = store.insert(vec![42; 400]);
-        let capacity = 2 * (digest.size() + super::MAX_BATCH_RESPONSE_ITEM_OVERHEAD);
+        let capacity =
+            super::response_space(2 * (digest.size() + super::MAX_BATCH_RESPONSE_ITEM_OVERHEAD));
         let (svc, budget) = service_with(Arc::clone(&store), capacity);
         let held = budget.acquire(500).await.expect("reserve");
         let request = || {
@@ -1957,6 +2094,7 @@ mod tests {
             resp.responses[0].status.as_ref().expect("status").code,
             RpcCode::InvalidArgument as i32
         );
+        assert_eq!(store.write_calls(), 0, "decode overflow must not write");
 
         // Batch total exceeding max_batch_total_size_bytes -> top-level INVALID_ARGUMENT.
         let big = Bytes::from(vec![1_u8; 65]);
@@ -2391,7 +2529,7 @@ mod tests {
             digest_function: digest_function::Value::Sha256 as i32,
         };
         let request = update(Bytes::from_static(b"blob payload"));
-        let capacity = super::MAX_BATCH_RESPONSE_ITEM_OVERHEAD;
+        let capacity = super::batch_response_space(1);
         let (svc, budget) = service_with(Arc::clone(&store), capacity);
         let held = budget
             .acquire(1)
@@ -2412,7 +2550,7 @@ mod tests {
         let resp = pending.await.expect("batch update completes");
         assert_eq!(
             capacity - budget.available(),
-            resp.get_ref().encoded_len() as u64
+            super::response_space(resp.get_ref().encoded_len() as u64)
         );
         assert_eq!(
             resp.get_ref().responses[0]
@@ -2465,6 +2603,72 @@ mod tests {
             assert_eq!(waiter.await.expect("small waiter").bytes(), 1);
         }
         assert_eq!(budget.available(), budget.capacity());
+    }
+
+    #[tokio::test]
+    async fn intake_preserves_fifo_without_joining_the_work_queue() {
+        let budget = InflightBlobBudget::new(NonZeroBytes::new(10.into()).expect("budget"));
+        let held = budget.acquire(8).await.expect("initial reservation");
+        let mut large = Box::pin(budget.acquire_intake(10));
+        assert!(futures::poll!(large.as_mut()).is_pending());
+        let mut small = Box::pin(budget.acquire_intake(1));
+        assert!(futures::poll!(small.as_mut()).is_pending());
+        let work = budget
+            .try_acquire(2)
+            .expect("fits")
+            .expect("working lane can proceed");
+        drop(held);
+        assert!(futures::poll!(small.as_mut()).is_pending());
+        drop(work);
+        let std::task::Poll::Ready(Ok(large)) = futures::poll!(large.as_mut()) else {
+            panic!("oldest intake gets the available space");
+        };
+        assert!(futures::poll!(small.as_mut()).is_pending());
+        drop(large);
+        assert!(matches!(
+            futures::poll!(small.as_mut()),
+            std::task::Poll::Ready(Ok(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_work_waiter_releases_partial_grant_and_wakes_intake() {
+        use std::future::Future as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Context;
+
+        struct WakeFlag(AtomicBool);
+        impl futures::task::ArcWake for WakeFlag {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let budget = InflightBlobBudget::new(NonZeroBytes::new(10.into()).expect("budget"));
+        let held = budget.acquire(8).await.expect("initial reservation");
+        let mut work = Box::pin(budget.acquire(10));
+        assert!(futures::poll!(work.as_mut()).is_pending());
+        assert_eq!(
+            budget.granted(),
+            8,
+            "a partial grant is not yet held by the RPC"
+        );
+        let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = futures::task::waker_ref(&flag);
+        let mut context = Context::from_waker(&waker);
+        let mut intake = Box::pin(budget.acquire_intake(2));
+        assert!(intake.as_mut().poll(&mut context).is_pending());
+        drop(work);
+        assert!(
+            flag.0.load(Ordering::Relaxed),
+            "cancellation must wake the intake head"
+        );
+        assert!(matches!(
+            intake.as_mut().poll(&mut context),
+            std::task::Poll::Ready(Ok(_))
+        ));
+        drop(held);
+        assert_eq!(budget.granted(), 0);
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use crate::actor::{
     DEFAULT_ASSIGN_INLINE_MAX, DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_QUEUE_DEPTH,
     DEFAULT_WORKER_OUTBOUND_DEPTH,
 };
-use crate::reapi_cas::{InflightBlobBudget, max_cache_working_bytes};
+use crate::reapi_cas::minimum_cache_budget;
 
 /// Default timeout before an unacknowledged `Assign` triggers worker-loss retry (`10s`).
 const DEFAULT_DISPATCH_ACK_TIMEOUT: NonZeroDuration = NonZeroDuration::from_secs(10);
@@ -218,11 +218,7 @@ impl EngineConfig {
             return Err(EngineConfigError::CacheMessageLimit);
         }
         let configured = self.max_inflight_blob_bytes.as_u64();
-        let required = InflightBlobBudget::required_capacity(
-            configured,
-            message_limit,
-            max_cache_working_bytes(message_limit),
-        );
+        let required = minimum_cache_budget(configured, message_limit);
         if configured < required {
             return Err(EngineConfigError::CacheByteBudget {
                 configured,

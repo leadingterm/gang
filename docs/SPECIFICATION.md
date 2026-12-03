@@ -1099,20 +1099,23 @@ When `health_listen` is configured, every controller binds the plaintext health 
   mitigation limits: the burst that exhausted the old slots used at most 55% controller CPU.
   Counts do not change with message size, read chunk size, or byte budget.
 
-  One FIFO `max_inflight_blob_bytes` budget charges cache payload bytes independently of
+  One `max_inflight_blob_bytes` budget charges cache payload bytes independently of
   slots. For RPCs with one request message, admission reads the five-byte gRPC prefix and
   reserves the declared payload length before polling the rest of the message or passing
   it to the gRPC decoder. The request and unary response reservations stay through the
   response trailers or cancellation. The separate HTTP/2 flow-control window can still
   receive data while admission waits; admission does not buffer the whole message.
 
-  Handlers reserve additional working and response space. A CAS batch read reserves raw
-  data and, for Zstd, output capacity bounded by the requested blob lengths. A batch update
-  reserves decompression and bounded per-item response space before writing any blobs.
-  Find-missing reserves response space from the supplied digests and releases unused space.
-  An action-cache hit reserves from the stored length before reading the body, allowing
-  both encoded and decoded payloads during conversion. An action-cache write reserves
-  space for the encoded store payload separately from the incoming message. ByteStream
+  The FIFO intake queue waits outside the byte semaphore. Only its head attempts to
+  reserve on release; admitted RPCs acquire working bytes directly from the semaphore
+  and never wait behind intake. Batch updates and find-missing precharge bounded
+  per-item response space from the frame length. Action-cache writes precharge the
+  encoded store and response space, reusing it across the two phases. A Zstd batch
+  update reserves its declared decoded sizes and scratch on the admitted lane before
+  writing. A batch read reserves from the requested blob sizes, including Zstd output
+  capacity; an action-cache hit reserves from the stored length before reading it.
+  Unary response reservations cover the simultaneous response and its encoded copy;
+  after encoding, only the outbound bytes are held through trailers. ByteStream
   writes and streamed responses use working chunk or page reservations, not the whole
   transfer. Transport buffers, codec overhead, and the upload writer limit are separate.
 
@@ -1122,14 +1125,19 @@ When `health_listen` is configured, every controller binds the plaintext health 
   budgets round each charge up and effective capacity down in KiB or larger units.
 
   Each class accepts at most one slot waiter per active slot, in semaphore order.
-  A request already holding a slot can wait for bytes in arrival order. Each wait stops
-  at `wait_timeout`. A full slot queue or an expired slot or byte wait returns gRPC
+  Each admission wait stops at `wait_timeout`. A full slot queue or an expired slot or byte wait returns gRPC
   `RESOURCE_EXHAUSTED` with `google.rpc.RetryInfo.retry_delay` equal to `wait_timeout`.
   A frame over the message limit or a reservation that cannot fit at all does not get a
-  retry hint. Cancellation drops the request's slot, queue position and payload reservations.
+  retry hint. The request body deadline starts at admission and is the lesser of a valid
+  propagated `grpc-timeout` and `[server] request_timeout` (default 30 s). It covers
+  waiting for slots, the prefix and the rest of the body, including streaming uploads.
+  Expiry returns `DEADLINE_EXCEEDED`; expiry or cancellation releases the request's slot,
+  queue position and payload reservations. Public cache RPCs reject gRPC message
+  compression; REAPI Zstd payloads remain supported under their existing decoded-size limits.
 
   The shared [metrics pipeline](#641-metrics) reports slots, payload bytes and admission
-  outcomes. Slot hold time excludes waiting for a slot and includes any wait for bytes.
+  outcomes. The bytes-in-use gauge counts only granted reservations. Slot hold time
+  excludes waiting for a slot and includes any wait for bytes.
 - **`Server::prepare`** (`crates/gang-server/src/server.rs`) prepares the server without listening:
   - checks the transport against the endpoint (§1.2): under `tls`, that `endpoint` is an https URL and that no `mtls` plugin is configured without it; under `plaintext`, that `endpoint` is an http or https URL;
   - establishes the certificate authority over the signer (`CertificateAuthority::establish`);

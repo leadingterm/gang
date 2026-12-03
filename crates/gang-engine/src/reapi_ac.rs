@@ -16,9 +16,10 @@ use gang_spi::{ActionStore, ContentStore, PortError};
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
+use crate::cache_frame::framed_len;
+use crate::cache_limit::{PrechargedResponse, charged_unary};
 use crate::reapi_cas::{
-    InflightBlobBudget, budgeted_response, map_port_error, parse_proto_digest,
-    validate_sha256_function,
+    InflightBlobBudget, map_port_error, parse_proto_digest, validate_sha256_function,
 };
 
 /// `REAPI v2` `ActionCache` gRPC server backed by an [`ActionStore`].
@@ -135,7 +136,7 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
                 "cached action result exceeds the message size limit",
             ));
         }
-        let mut permit = self.budget.acquire(size.saturating_mul(2)).await?;
+        let mut permit = self.budget.acquire(size + framed_len(size)).await?;
         let raw = read.collect().await.map_err(|err| map_port_error(&err))?;
         let mut result = ActionResult::decode(raw)
             .map_err(|err| Status::internal(format!("corrupt cached ActionResult: {err}")))?;
@@ -148,14 +149,15 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
             )));
         }
         apply_inline_hints(&mut result, &req);
-        permit.shrink(size);
-        Ok(budgeted_response(result, permit))
+        permit.shrink(size + framed_len(result.encoded_len() as u64));
+        Ok(charged_unary(result, Some(permit)))
     }
 
     async fn update_action_result(
         &self,
         request: Request<UpdateActionResultRequest>,
     ) -> Result<Response<ActionResult>, Status> {
+        let precharged = request.extensions().get::<PrechargedResponse>().copied();
         let req = request.into_inner();
         validate_sha256_function(req.digest_function)?;
         let digest = parse_proto_digest(req.action_digest.as_ref(), "action_digest")?;
@@ -164,14 +166,23 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
             .ok_or_else(|| Status::invalid_argument("missing action_result"))?;
 
         let size = action_result.encoded_len() as u64;
-        let permit = self.budget.acquire(size).await?;
+        let space = framed_len(size);
+        let permit = match precharged {
+            Some(PrechargedResponse(bytes)) if bytes >= space => None,
+            Some(_) => {
+                return Err(Status::invalid_argument(
+                    "action result expands beyond its request frame when encoded",
+                ));
+            }
+            None => Some(self.budget.acquire(space).await?),
+        };
         let encoded = Bytes::from(action_result.encode_to_vec());
         self.actions
             .put(digest, encoded)
             .await
             .map_err(|err| map_port_error(&err))?;
 
-        Ok(budgeted_response(action_result, permit))
+        Ok(charged_unary(action_result, permit))
     }
 }
 
@@ -243,8 +254,8 @@ mod tests {
             action_digest: Some(to_proto(&Digest::from_bytes(b"action"))?),
             ..GetActionResultRequest::default()
         };
-        let capacity =
-            NonZeroBytes::new((result_size * 2).into()).ok_or("positive action payload")?;
+        let peak = result_size + crate::cache_frame::framed_len(result_size);
+        let capacity = NonZeroBytes::new(peak.into()).ok_or("positive action payload")?;
         let config = EngineConfig {
             max_inflight_blob_bytes: capacity,
             ..EngineConfig::default()
@@ -294,7 +305,7 @@ mod tests {
         let response = service.get_action_result(Request::new(request)).await?;
         assert_eq!(response.get_ref(), &result);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
-        assert_eq!(budget.available(), budget.capacity() - result_size);
+        assert_eq!(budget.available(), budget.capacity() - peak);
         drop(response);
         assert_eq!(budget.available(), budget.capacity());
         Ok(())

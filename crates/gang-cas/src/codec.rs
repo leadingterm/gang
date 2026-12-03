@@ -276,12 +276,19 @@ impl BoundedDecoder {
 /// size mismatch, SHA-256 mismatch, truncated ZSTD frame, or malformed ZSTD data.
 pub fn decompress_zstd_bounded(digest: Digest, compressed: &[u8]) -> Result<Bytes, PortError> {
     let mut decoder = BoundedDecoder::new(digest)?;
-    let mut out = BytesMut::new();
+    let limit = usize::try_from(digest.size()).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
     let mut remaining = compressed;
     loop {
         let step = decoder.decode_chunk(remaining)?;
         remaining = &remaining[step.consumed..];
         let produced = step.produced != 0;
+        let needed = out.len() + step.produced;
+        if needed > out.capacity() {
+            let capacity = needed.max(out.capacity().saturating_mul(2)).min(limit);
+            out.try_reserve_exact(capacity - out.len())
+                .map_err(PortError::backend)?;
+        }
         out.extend_from_slice(&decoder.codec.scratch[..step.produced]);
         if remaining.is_empty() && (!produced || decoder.codec.frame_remaining == 0) {
             break;
@@ -291,7 +298,7 @@ pub fn decompress_zstd_bounded(digest: Digest, compressed: &[u8]) -> Result<Byte
         }
     }
     decoder.finish()?;
-    Ok(out.freeze())
+    Ok(Bytes::from(out))
 }
 
 /// Streams and decompresses ZSTD chunks while enforcing a hard cap at

@@ -95,8 +95,8 @@ const DEFAULT_MAX_TRACKED_PRINCIPALS: NonZeroUsize =
 /// The default largest control API request body accepted: 64 KiB.
 const DEFAULT_MAX_REQUEST_SIZE: Bytes = Bytes::kib(64);
 
-/// The default time a control API request may take before it is abandoned: 30 seconds.
-const DEFAULT_REQUEST_TIMEOUT: NonZeroDuration = NonZeroDuration::from_secs(30);
+/// Default request timeout for the control API and cache request bodies: 30 seconds.
+pub const DEFAULT_REQUEST_TIMEOUT: NonZeroDuration = NonZeroDuration::from_secs(30);
 
 /// The default number of health connections open at once: 64.
 const DEFAULT_HEALTH_MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(64).expect("64 is non-zero");
