@@ -182,65 +182,7 @@ fn replaced_worker<S: System, E: Execution>(
             StrayObservation::Started(stray) => stray,
             observation => return Ok((observation, Vec::new())),
         };
-        // Stop the guardian before freezing: the worker cannot signal the stray, and the frozen
-        // worker keeps its instance lock, so Local Mode cannot retire its cgroup while the stray's
-        // survival is observed. The worker is killed only after that observation.
-        let mut unmet = Vec::new();
-        let worker = scope_worker(exec, &stray.scope)?;
-        let guard_stopped = match worker {
-            Some(pid) => match worker_guard(exec, pid)? {
-                Some(guard) => {
-                    exec.kill(guard)?;
-                    exec.await_gone(guard, hold_timeout)?
-                }
-                None => false,
-            },
-            None => false,
-        };
-        if !guard_stopped {
-            unmet.push("the worker guardian was not observed to exit".to_owned());
-        }
-        let subtree = worker_subtree(&stray.scope);
-        let frozen = match subtree {
-            Some(subtree) => exec.freeze(subtree, true, hold_timeout)?,
-            None => false,
-        };
-        if !frozen {
-            unmet.push(format!(
-                "the worker's cgroup above {} did not freeze",
-                stray.scope.display()
-            ));
-        }
-        if let Some(wrapper) = scope_exec(exec, &stray.scope)? {
-            exec.kill(wrapper)?;
-            if !exec.await_gone(wrapper, hold_timeout)? {
-                unmet.push("the gang exec did not exit".to_owned());
-            }
-        } else {
-            unmet.push("the gang exec was not observed".to_owned());
-        }
-        if !alive(exec, stray.pid)? {
-            unmet.push(format!("the stray {} died with its gang exec", stray.pid));
-        }
-        if !exec.cgroup_exists(&stray.scope)? {
-            unmet.push(format!(
-                "the scope {} went with its gang exec",
-                stray.scope.display()
-            ));
-        }
-        if let Some(worker) = worker {
-            exec.kill(worker)?;
-        } else {
-            unmet.push("there was no worker to kill".to_owned());
-        }
-        if frozen && let Some(subtree) = subtree {
-            exec.freeze(subtree, false, hold_timeout)?;
-        }
-        if let Some(worker) = worker
-            && !exec.await_gone(worker, hold_timeout)?
-        {
-            unmet.push(format!("the worker {worker} did not exit"));
-        }
+        let unmet = leave_stale_scope(exec, &stray, hold_timeout)?;
         // Released only now, so the requeued attempt runs on the replacement worker.
         exec.set_go(true)?;
         Ok((StrayObservation::Started(stray), unmet))
@@ -286,6 +228,73 @@ fn replaced_worker<S: System, E: Execution>(
     }
     cleanup(exec, &stray)?;
     Ok(())
+}
+
+fn leave_stale_scope<E: Execution>(
+    exec: &E,
+    stray: &Stray,
+    hold_timeout: Duration,
+) -> Result<Vec<String>> {
+    // Stop the guardian before freezing: the worker cannot signal the stray, and the frozen
+    // worker keeps its instance lock, so Local Mode cannot retire its cgroup while the stray's
+    // survival is observed. The worker is killed only after that observation.
+    let mut unmet = Vec::new();
+    let worker = scope_worker(exec, &stray.scope)?;
+    let guard_stopped = match worker {
+        Some(pid) => match worker_guard(exec, pid)? {
+            Some(guard) => {
+                exec.kill(guard)?;
+                exec.await_gone(guard, hold_timeout)?
+            }
+            None => false,
+        },
+        None => false,
+    };
+    if !guard_stopped {
+        unmet.push("the worker guardian was not observed to exit".to_owned());
+    }
+    let subtree = worker_subtree(&stray.scope);
+    let frozen = match subtree {
+        Some(subtree) => exec.freeze(subtree, true, hold_timeout)?,
+        None => false,
+    };
+    if !frozen {
+        unmet.push(format!(
+            "the worker's cgroup above {} did not freeze",
+            stray.scope.display()
+        ));
+    }
+    if let Some(wrapper) = scope_exec(exec, &stray.scope)? {
+        exec.kill(wrapper)?;
+        if !exec.await_gone(wrapper, hold_timeout)? {
+            unmet.push("the gang exec did not exit".to_owned());
+        }
+    } else {
+        unmet.push("the gang exec was not observed".to_owned());
+    }
+    if !alive(exec, stray.pid)? {
+        unmet.push(format!("the stray {} died with its gang exec", stray.pid));
+    }
+    if !exec.cgroup_exists(&stray.scope)? {
+        unmet.push(format!(
+            "the scope {} went with its gang exec",
+            stray.scope.display()
+        ));
+    }
+    if let Some(worker) = worker {
+        exec.kill(worker)?;
+    } else {
+        unmet.push("there was no worker to kill".to_owned());
+    }
+    if frozen && let Some(subtree) = subtree {
+        exec.freeze(subtree, false, hold_timeout)?;
+    }
+    if let Some(worker) = worker
+        && !exec.await_gone(worker, hold_timeout)?
+    {
+        unmet.push(format!("the worker {worker} did not exit"));
+    }
+    Ok(unmet)
 }
 
 /// Reads a stray's pid from the journal and finds its process scope.
