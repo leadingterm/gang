@@ -214,10 +214,14 @@ mod tests {
         let control_id = control.handle().id();
         let data_id = data.handle().id();
         let (events, recorded) = mpsc::channel();
+        let tls = aws_smithy_http_client::tls::TlsContext::builder()
+            .with_trust_store(aws_smithy_http_client::tls::TrustStore::empty())
+            .build()?;
         let sdk = aws_smithy_http_client::Builder::new()
             .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
                 aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
             ))
+            .tls_context(tls)
             .build_https();
         let inner = http_client_fn(move |settings, components| {
             SharedHttpConnector::new(RecordingConnector {
