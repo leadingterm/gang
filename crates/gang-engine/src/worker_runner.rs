@@ -12,9 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::hash::BuildHasher;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
@@ -38,6 +38,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
+use crate::worker_graveyard::Graveyard;
 use crate::worker_sampling::{
     AttemptRegistration, AttemptUsage, KillTrigger, KillWaiter, SamplingRegistry,
     TrackedAttemptGuard, read_attempt_disk, read_cgroup_sample, read_cgroup_side_channel,
@@ -640,7 +641,8 @@ impl RunSpec {
 /// its process group have exited and final usage has been collected.
 ///
 /// Always cleans up `.side_channels/<attempt_id>/` and unregisters from `sampler` on completion or
-/// early cancellation/drop.
+/// early cancellation/drop. When given a graveyard and action pool, hands off any remaining
+/// cgroup after the runner exits and final usage is collected, even if output capture failed.
 ///
 /// # Errors
 ///
@@ -652,6 +654,7 @@ pub async fn run_attempt<K: Clock>(
     sampler: Option<&SamplingRegistry>,
     kill_waiter: KillWaiter,
     kill_trigger: KillTrigger,
+    cgroup_cleanup: Option<(&Graveyard, &Path)>,
 ) -> Result<RunOutcome, RunnerError> {
     let dirs = prepare_attempt_dirs(&spec.work_directory, &spec.attempt, &spec.working_directory)?;
     let side_channel = SideChannelDir::create(&dirs.work_root, &spec.attempt, &spec.side_channel)?;
@@ -696,6 +699,7 @@ pub async fn run_attempt<K: Clock>(
         entrypoint: spec.entrypoint.clone(),
         source,
     })?;
+    let creator = child.id();
     let group = ProcessGroup::of(&child);
     if let (Some(registry), Some(pid)) = (sampler, child.id()) {
         registry.set_pgid(&spec.attempt, pid);
@@ -743,6 +747,7 @@ pub async fn run_attempt<K: Clock>(
         &spec.attempt,
         tracked,
         kill_reason,
+        ScopeHandoff::for_child(creator, cgroup_cleanup),
     )
     .await;
 
@@ -757,6 +762,60 @@ pub async fn run_attempt<K: Clock>(
     })
 }
 
+struct ScopeHandoff<'a> {
+    graveyard: &'a Graveyard,
+    pool: &'a Path,
+    creator: u32,
+}
+
+impl<'a> ScopeHandoff<'a> {
+    fn for_child(creator: Option<u32>, cleanup: Option<(&'a Graveyard, &'a Path)>) -> Option<Self> {
+        let (graveyard, pool) = cleanup?;
+        Some(Self {
+            graveyard,
+            pool,
+            creator: creator?,
+        })
+    }
+}
+
+fn retire_completed_scope(scope: Option<PathBuf>, cleanup: Option<ScopeHandoff<'_>>) {
+    let (
+        Some(scope),
+        Some(ScopeHandoff {
+            graveyard,
+            pool,
+            creator,
+        }),
+    ) = (scope, cleanup)
+    else {
+        return;
+    };
+    if !scope_belongs_to(&scope, creator) {
+        tracing::warn!(cgroup = %scope.display(), wrapper_pid = creator, "skip action scope reclaim: unexpected creator");
+        return;
+    }
+    graveyard.retire_cgroup(pool, scope);
+}
+
+fn scope_belongs_to(scope: &Path, creator: u32) -> bool {
+    let Some(name) = scope.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let mut parts = name.split('-');
+    let (Some(pid), Some(start), Some(serial), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [pid, start, serial]
+        .into_iter()
+        .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+        && pid.parse() == Ok(creator)
+        && start.parse::<u64>().is_ok()
+        && serial.parse::<u64>().is_ok()
+}
+
 async fn collect_final_usage(
     attempt_dir: PathBuf,
     side_channel: SideChannelDir,
@@ -764,11 +823,19 @@ async fn collect_final_usage(
     attempt: &AttemptId,
     tracked: Option<TrackedAttemptGuard>,
     mut kill_reason: Option<proto::KillReason>,
+    retirement: Option<ScopeHandoff<'_>>,
 ) -> (AttemptUsage, Option<proto::KillReason>) {
-    let final_cgroup_path = side_channel
-        .read_cgroup_path()
-        .or_else(|| sampler.and_then(|registry| registry.cgroup_path(attempt)));
-    let final_cgroup_sample = final_cgroup_path.as_deref().map(read_cgroup_sample);
+    let reported_scope = side_channel.read_cgroup_path();
+    let sampled_scope = if reported_scope.is_none() {
+        sampler.and_then(|registry| registry.cgroup_path(attempt))
+    } else {
+        None
+    };
+    let final_cgroup_sample = reported_scope
+        .as_deref()
+        .or(sampled_scope.as_deref())
+        .map(read_cgroup_sample);
+    retire_completed_scope(reported_scope, retirement);
     let report = side_channel.read_report();
 
     let mut usage = tracked.map_or_else(AttemptUsage::default, TrackedAttemptGuard::finish);
@@ -1036,7 +1103,7 @@ async fn supervise_child<K: Clock>(
                 source,
             })?;
             if let Some(cgroup) = side_channel.read_cgroup_path() {
-                let _ = try_cgroup_kill(&cgroup);
+                let _ = gang_os::cgroup::kill(&cgroup);
             }
             return Ok((status, kill_waiter.reason()));
         }
@@ -1074,7 +1141,7 @@ async fn escalate_kill<K: Clock>(
     if let Ok(waited) = clock.timeout(kill_grace, child.wait()).await {
         // Sweep any SIGTERM-ignoring descendants that outlived the exiting leader.
         if let Some(cgroup) = side_channel.read_cgroup_path() {
-            let _ = try_cgroup_kill(&cgroup);
+            let _ = gang_os::cgroup::kill(&cgroup);
         }
         if let Some(group) = group {
             let _ = group.kill();
@@ -1088,7 +1155,7 @@ async fn escalate_kill<K: Clock>(
     // Step 2: prefer cgroup.kill when valid report.cgroup metadata exists so `gang exec` can still
     // leave the scope and emit its final side-channel report.
     if let Some(cgroup) = side_channel.read_cgroup_path()
-        && try_cgroup_kill(&cgroup)
+        && gang_os::cgroup::kill(&cgroup).is_ok()
     {
         let settle = kill_grace.min(CGROUP_KILL_SETTLE_CAP);
         if let Ok(waited) = clock.timeout(settle, child.wait()).await {
@@ -1115,15 +1182,6 @@ async fn escalate_kill<K: Clock>(
         entrypoint: entrypoint.to_path_buf(),
         source,
     })
-}
-
-/// Writes `"1"` to `<cgroup>/cgroup.kill` when the interface file exists and is writable.
-fn try_cgroup_kill(cgroup: &Path) -> bool {
-    let kill_file = cgroup.join("cgroup.kill");
-    match OpenOptions::new().write(true).open(&kill_file) {
-        Ok(mut file) => file.write_all(b"1").is_ok(),
-        Err(_) => false,
-    }
 }
 
 async fn sleep_optional<K: Clock>(clock: &K, duration: Option<Duration>) {
@@ -1388,6 +1446,7 @@ pub fn start_orphan_reaper() {
 mod tests {
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
+    use std::num::NonZeroUsize;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -1411,8 +1470,8 @@ mod tests {
 
     use super::*;
     use crate::worker_sampling::{
-        AttemptCgroupSample, MemoryPoolSample, SampleProbe, SamplingConfig, WorkerSampler,
-        kill_channel,
+        AttemptCgroupSample, GraveyardPending, MemoryPoolSample, SampleProbe, SamplingConfig,
+        WorkerSampler, kill_channel,
     };
 
     const ENV_DUMP_CHILD: ChildTest = ChildTest::new("worker_runner::tests::env_dump_child");
@@ -1424,6 +1483,22 @@ mod tests {
         ChildTest::new("worker_runner::tests::report_writer_child");
     const SCRATCH_READER_CHILD: ChildTest =
         ChildTest::new("worker_runner::tests::scratch_reader_child");
+
+    #[test]
+    fn retired_scope_requires_the_wrappers_full_scope_name() {
+        assert!(scope_belongs_to(Path::new("/actions/123-456-0"), 123));
+        for path in [
+            "/actions/12-456-0",
+            "/actions/123-456",
+            "/actions/123-456-0-extra",
+            "/actions/123-456-+0",
+        ] {
+            assert!(
+                !scope_belongs_to(Path::new(path), 123),
+                "unexpected scope: {path}"
+            );
+        }
+    }
 
     #[ignore = "child test helper reading staged scratch input"]
     #[test]
@@ -1455,8 +1530,15 @@ mod tests {
                 MemoryTuning::default(),
                 DiskTuning::default(),
             );
-            let outcome =
-                run_attempt(&spec, &SystemClock::new(), Some(&registry), waiter, trigger).await?;
+            let outcome = run_attempt(
+                &spec,
+                &SystemClock::new(),
+                Some(&registry),
+                waiter,
+                trigger,
+                None,
+            )
+            .await?;
             assert_eq!(outcome.exit_code, 0);
             assert!(!outcome.usage.sampled);
             let executed = outcome.to_executed_proto(&spec.attempt);
@@ -1666,8 +1748,16 @@ mod tests {
     #[ignore = "child test helper writing side-channel report"]
     #[test]
     fn report_writer_child() -> Result<(), Box<dyn std::error::Error>> {
-        let report_path =
-            std::env::var_os(SIDE_CHANNEL_FILE_ENV).ok_or("missing side-channel env")?;
+        let report_path = PathBuf::from(
+            std::env::var_os(SIDE_CHANNEL_FILE_ENV).ok_or("missing side-channel env")?,
+        );
+        let pool = PathBuf::from(std::env::var_os("TEST_ACTION_POOL").ok_or("missing test pool")?);
+        let scope = pool.join(format!("{}-123-0", std::process::id()));
+        fs::create_dir(&scope)?;
+        fs::write(
+            report_path.with_file_name("report.cgroup"),
+            scope.as_os_str().as_bytes(),
+        )?;
         fs::write(
             &report_path,
             br#"{"failure":"memory","peak_memory_kb":4096}"#,
@@ -1976,7 +2066,7 @@ mod tests {
 
             let (tx, rx) = kill_channel();
             let clock = SystemClock::new();
-            let outcome = run_attempt(&spec, &clock, None, rx, tx).await?;
+            let outcome = run_attempt(&spec, &clock, None, rx, tx, None).await?;
             assert_eq!(outcome.exit_code, 0);
             assert_eq!(outcome.kill, None);
 
@@ -2044,7 +2134,7 @@ mod tests {
                 .platform
                 .insert(property::NETWORK.to_owned(), "requested".to_owned());
             let (tx, rx) = kill_channel();
-            let outcome = run_attempt(&override_spec, &clock, None, rx, tx).await?;
+            let outcome = run_attempt(&override_spec, &clock, None, rx, tx, None).await?;
             assert_eq!(outcome.exit_code, 0);
             let CapturedOutput::Bytes(stdout) = outcome.stdout else {
                 return Err("expected small stdout in memory".into());
@@ -2080,7 +2170,7 @@ mod tests {
             let (tx, rx) = kill_channel();
             let clock = SystemClock::new();
             let handle =
-                tokio::spawn(async move { run_attempt(&spec, &clock, None, rx, tx).await });
+                tokio::spawn(async move { run_attempt(&spec, &clock, None, rx, tx, None).await });
 
             let (leader_pid, grandchild_pid) = wait_for_pids(&pid_file).await?;
             let outcome = handle.await??;
@@ -2124,7 +2214,7 @@ mod tests {
             let external_tx = tx.clone();
             let clock = SystemClock::new();
             let handle =
-                tokio::spawn(async move { run_attempt(&spec, &clock, None, rx, tx).await });
+                tokio::spawn(async move { run_attempt(&spec, &clock, None, rx, tx, None).await });
 
             let (leader_pid, grandchild_pid) = wait_for_pids(&pid_file).await?;
             assert!(external_tx.kill(KillReason::Cancelled));
@@ -2152,17 +2242,42 @@ mod tests {
     }
 
     #[test]
-    fn side_channel_memory_report_classifies_oom_kill_and_peak_memory()
+    fn final_runner_report_keeps_oom_classification_and_retires_remaining_scope()
     -> Result<(), Box<dyn std::error::Error>> {
         run_gated(async {
             let work = tempfile::tempdir()?;
             let canonical_work = work.path().canonicalize()?;
-            let spec = child_spec(&canonical_work, "oom-report", REPORT_WRITER_CHILD)?;
+            let pool = canonical_work.join("actions");
+            fs::create_dir(&pool)?;
+            let graveyard = Graveyard::open(
+                &canonical_work,
+                NonZeroUsize::MIN,
+                Arc::new(GraveyardPending::new()),
+                None,
+                gang_spi::CgroupCleanup::default(),
+            )
+            .await?;
+            let mut spec = child_spec(&canonical_work, "oom-report", REPORT_WRITER_CHILD)?;
+            spec.environment
+                .push(("TEST_ACTION_POOL".into(), pool.clone().into_os_string()));
             let (tx, rx) = kill_channel();
-            let outcome = run_attempt(&spec, &SystemClock::new(), None, rx, tx).await?;
+            let outcome = run_attempt(
+                &spec,
+                &SystemClock::new(),
+                None,
+                rx,
+                tx,
+                Some((&graveyard, &pool)),
+            )
+            .await?;
             assert_eq!(outcome.kill, Some(KillReason::Memory));
             assert_eq!(outcome.usage.oom_kills, 1);
             assert_eq!(outcome.usage.peak_memory_bytes, Some(4096 * 1024));
+            tokio::time::timeout(Duration::from_secs(2), graveyard.drain()).await?;
+            assert!(
+                fs::read_dir(pool)?.next().is_none(),
+                "runner scope was not reaped"
+            );
             Ok(())
         })
     }
@@ -2216,7 +2331,15 @@ mod tests {
             let (tx, rx) = kill_channel();
             let runner_registry = registry.clone();
             let handle = tokio::spawn(async move {
-                run_attempt(&spec, &SystemClock::new(), Some(&runner_registry), rx, tx).await
+                run_attempt(
+                    &spec,
+                    &SystemClock::new(),
+                    Some(&runner_registry),
+                    rx,
+                    tx,
+                    None,
+                )
+                .await
             });
 
             let (leader_pid, grandchild_pid) = wait_for_pids(&pid_file).await?;

@@ -243,6 +243,7 @@ mod tests {
         let pool = ActionMemoryPool {
             cgroup: "/test/actions".into(),
             capacity: NonZeroBytes::new(Bytes::new(7_654_321)).expect("nonzero capacity"),
+            cleanup: gang_spi::CgroupCleanup::default(),
         };
         let limits = RecordingLimits::new(&CallLog::default()).with_memory_pool(pool.clone());
         assert_eq!(ready(limits.prepare(Bytes::new(12345)))?, Some(pool));

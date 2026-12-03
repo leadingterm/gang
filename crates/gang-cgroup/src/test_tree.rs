@@ -76,6 +76,8 @@ struct State {
     raced_removals: BTreeSet<PathBuf>,
     /// Remaining processes per cgroup, each read of `cgroup.events` lets one exit.
     busy: HashMap<PathBuf, u32>,
+    /// Scopes which report EBUSY from directory removal independently of their population.
+    busy_removals: BTreeSet<PathBuf>,
     /// Controllers enabled for the children of each cgroup.
     enabled: BTreeMap<PathBuf, BTreeSet<String>>,
 }
@@ -241,6 +243,14 @@ impl TestTree {
         self.state.lock().killed.iter().cloned().collect()
     }
 
+    pub(crate) fn reject_scope_removal(&self, scope: &Path) {
+        self.state.lock().busy_removals.insert(scope.to_owned());
+    }
+
+    pub(crate) fn reject_write(&self, file: &str) {
+        self.state.lock().rejected_writes.insert(file.to_owned());
+    }
+
     /// Whether the cgroup directory exists.
     pub(crate) fn exists(&self, cgroup: &Path) -> bool {
         self.absolute(cgroup).is_dir()
@@ -335,7 +345,9 @@ impl Cgroupfs for TestTree {
             return Err(busy());
         }
         let mut state = self.state.lock();
-        if state.busy.get(cgroup).is_some_and(|attempts| *attempts > 0) {
+        if state.busy_removals.contains(cgroup)
+            || state.busy.get(cgroup).is_some_and(|attempts| *attempts > 0)
+        {
             return Err(busy());
         }
         state.busy.remove(cgroup);

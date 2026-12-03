@@ -755,14 +755,12 @@ pub mod oom {
 pub mod stale_scope {
     /// The held action's stray process starts in the action's scope.
     pub const STRAY_STARTED: &str = "the held action's stray process starts in the action's scope";
-    /// A killed `gang exec` has its scope reaped by its guard.
-    pub const GUARD_REAPS_SCOPE: &str = "a SIGKILLed gang exec's scope is reaped by its guard";
-    /// A killed `gang exec` whose guard is gone leaves its scope behind.
-    pub const SCOPE_OUTLIVES_EXEC: &str =
-        "a SIGKILLed gang exec whose guard is gone leaves its action's scope behind";
-    /// The next action of the same worker removes a stale scope and kills its stray.
-    pub const SWEPT_BY_NEXT_ACTION: &str =
-        "the next action of the same worker removes a stale scope and kills its stray";
+    /// The guard, scope and stray are gone after killing `gang exec` with the guard alive.
+    pub const GONE_WITH_LIVE_GUARD: &str =
+        "the guard, scope and stray are gone after killing gang exec with its guard alive";
+    /// The live worker reaps the scope and stray after both `gang exec` and its guard are killed.
+    pub const WORKER_REAPS_SCOPE: &str =
+        "the live worker reaps the scope and stray after its gang exec and guard are killed";
     /// A dead worker's stale scope and stray are gone before its replacement serves; which
     /// component removes them is not part of the promise.
     pub const GONE_BEFORE_REPLACEMENT_SERVES: &str =

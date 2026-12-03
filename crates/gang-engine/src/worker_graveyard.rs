@@ -18,9 +18,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use gang_cas::EvictedTree;
+use gang_os::cgroup::{Removal, kill_and_remove};
 use gang_os::fs::{PRIVATE_DIR, ensure_private_dir, remove_dir_optional};
+use gang_spi::CgroupCleanup;
 use gang_types::AttemptId;
 use parking_lot::{Condvar, Mutex};
 use rustix::fs::{Mode, OFlags, fchmod, openat};
@@ -85,18 +88,48 @@ enum GraveyardJob {
         evicted: EvictedTree,
         reclaimable: u64,
     },
+    Scope(ScopeCleanup),
+}
+
+struct ScopeCleanup {
+    path: PathBuf,
+    retries_left: u16,
 }
 
 #[derive(Default)]
 struct QueueState {
     jobs: VecDeque<GraveyardJob>,
+    scope_retries: VecDeque<(Instant, ScopeCleanup)>,
+    stuck_scopes: Vec<PathBuf>,
+    cordoning: bool,
     closed: bool,
 }
 
+impl QueueState {
+    fn next_job(&mut self, now: Instant) -> Option<GraveyardJob> {
+        if self
+            .scope_retries
+            .front()
+            .is_some_and(|(ready, _)| *ready <= now)
+        {
+            return self
+                .scope_retries
+                .pop_front()
+                .map(|(_, job)| GraveyardJob::Scope(job));
+        }
+        self.jobs.pop_front()
+    }
+}
+
+#[derive(Default)]
 struct PoolShared {
     pending: Arc<GraveyardPending>,
     sampling: Option<SamplingRegistry>,
     failures: AtomicU64,
+    cgroup_cleanup: CgroupCleanup,
+    cgroup_deferred: AtomicU64,
+    cgroup_exhausted: AtomicU64,
+    cgroup_cordon: Notify,
     in_flight: AtomicUsize,
     drained: Notify,
     queue: Mutex<QueueState>,
@@ -157,6 +190,7 @@ impl Graveyard {
         workers: NonZeroUsize,
         pending: Arc<GraveyardPending>,
         sampling: Option<SamplingRegistry>,
+        cgroup_cleanup: CgroupCleanup,
     ) -> Result<Self, GraveyardError> {
         let graveyard_dir = work_directory.as_ref().join(GRAVEYARD_DIR);
         let dir_for_init = graveyard_dir.clone();
@@ -187,11 +221,8 @@ impl Graveyard {
         let shared = Arc::new(PoolShared {
             pending,
             sampling,
-            failures: AtomicU64::new(0),
-            in_flight: AtomicUsize::new(0),
-            drained: Notify::new(),
-            queue: Mutex::new(QueueState::default()),
-            wake: Condvar::new(),
+            cgroup_cleanup,
+            ..PoolShared::default()
         });
 
         let mut threads = Vec::with_capacity(workers.get());
@@ -303,6 +334,28 @@ impl Graveyard {
             evicted,
             reclaimable,
         });
+    }
+
+    pub(crate) fn retire_cgroup(&self, pool: &Path, scope: PathBuf) {
+        if scope.parent() != Some(pool) {
+            tracing::warn!(cgroup = %scope.display(), pool = %pool.display(), "skip action scope reclaim: unexpected parent");
+            return;
+        }
+        if !scope.try_exists().unwrap_or(true) {
+            return;
+        }
+        self.enqueue(GraveyardJob::Scope(ScopeCleanup {
+            path: scope,
+            retries_left: self.inner.shared.cgroup_cleanup.max_retries,
+        }));
+    }
+
+    pub(crate) fn cgroup_cordon_required(&self) -> bool {
+        self.inner.shared.queue.lock().cordoning
+    }
+
+    pub(crate) async fn cgroup_cordon_requested(&self) {
+        self.inner.shared.cgroup_cordon.notified().await;
     }
 
     /// Waits until every currently queued or active graveyard unlink finishes (or fails and records
@@ -445,23 +498,28 @@ fn run_unlink_worker(shared: &PoolShared) {
         let job = {
             let mut queue = shared.queue.lock();
             loop {
-                if let Some(job) = queue.jobs.pop_front() {
+                let now = Instant::now();
+                if let Some(job) = queue.next_job(now) {
                     break job;
                 }
                 if queue.closed {
                     return;
                 }
-                shared.wake.wait(&mut queue);
+                if let Some((ready, _)) = queue.scope_retries.front() {
+                    let delay = ready.saturating_duration_since(now);
+                    shared.wake.wait_for(&mut queue, delay);
+                } else {
+                    shared.wake.wait(&mut queue);
+                }
             }
         };
-        process_job(shared, job);
-        if shared.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if process_job(shared, job) && shared.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
             shared.drained.notify_waiters();
         }
     }
 }
 
-fn process_job(shared: &PoolShared, job: GraveyardJob) {
+fn process_job(shared: &PoolShared, job: GraveyardJob) -> bool {
     match job {
         GraveyardJob::Attempt {
             path,
@@ -496,14 +554,72 @@ fn process_job(shared: &PoolShared, job: GraveyardJob) {
             }
             shared.pending.complete(reclaimable);
         }
+        GraveyardJob::Scope(job) => {
+            let outcome = kill_and_remove(&job.path);
+            return finish_cgroup_attempt(shared, job, outcome, Instant::now);
+        }
     }
+    true
+}
+
+fn finish_cgroup_attempt(
+    shared: &PoolShared,
+    mut job: ScopeCleanup,
+    outcome: Result<Removal, gang_os::PathIo>,
+    now: impl FnOnce() -> Instant,
+) -> bool {
+    match outcome {
+        Ok(Removal::Removed) => {
+            let deferred = shared.cgroup_deferred.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!(
+                cgroup = %job.path.display(),
+                cgroup_cleanup_deferred_total = deferred,
+                "graveyard removed a deferred action scope"
+            );
+            return true;
+        }
+        Ok(Removal::Absent) => return true,
+        Ok(Removal::Busy) | Err(_) => {}
+    }
+    let mut queue = shared.queue.lock();
+    if job.retries_left > 0 {
+        job.retries_left -= 1;
+        queue
+            .scope_retries
+            .push_back((now() + shared.cgroup_cleanup.retry_interval.get(), job));
+        shared.wake.notify_one();
+        return false;
+    }
+    let exhausted = shared.cgroup_exhausted.fetch_add(1, Ordering::Relaxed) + 1;
+    if !queue.cordoning {
+        queue
+            .stuck_scopes
+            .retain(|scope| scope.try_exists().unwrap_or(true));
+        if job.path.try_exists().unwrap_or(true) && !queue.stuck_scopes.contains(&job.path) {
+            queue.stuck_scopes.push(job.path.clone());
+        }
+        if queue.stuck_scopes.len() >= usize::from(shared.cgroup_cleanup.cordon_limit.get()) {
+            queue.cordoning = true;
+            shared.cgroup_cordon.notify_one();
+        }
+    }
+    let stuck_cgroups = queue.stuck_scopes.len();
+    drop(queue);
+    tracing::warn!(
+        cgroup = %job.path.display(),
+        error = ?outcome.err(),
+        cgroup_cleanup_exhausted_total = exhausted,
+        stuck_cgroups,
+        "action scope reclamation exhausted its retry budget"
+    );
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::fs;
-    use std::num::NonZeroUsize;
+    use std::num::{NonZeroU16, NonZeroUsize};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::time::Duration;
@@ -513,7 +629,7 @@ mod tests {
     use gang_config::{DiskEnforcement, DiskTuning, MemoryTuning};
     use gang_reapi::build::bazel::remote::execution::v2::{Directory, FileNode};
     use gang_reapi::to_proto;
-    use gang_spi::{BlobStream, ContentStore};
+    use gang_spi::{BlobStream, CgroupRetryInterval, ContentStore};
     use gang_testkit::TestResult;
     use gang_types::{AttemptId, Digest, Percent};
     use tempfile::TempDir;
@@ -528,6 +644,127 @@ mod tests {
         NonZeroUsize::new(value).expect("non-zero")
     }
 
+    #[test]
+    fn deferred_counter_only_counts_roots_removed_by_the_graveyard() -> TestResult {
+        let tmp = TempDir::new()?;
+        let shared = PoolShared::default();
+        let scope = tmp.path().join("123-456-0");
+        let cleanup = || {
+            GraveyardJob::Scope(ScopeCleanup {
+                path: scope.clone(),
+                retries_left: 0,
+            })
+        };
+        assert!(process_job(&shared, cleanup()));
+        assert_eq!(shared.cgroup_deferred.load(Ordering::Relaxed), 0);
+
+        fs::create_dir(&scope)?;
+        assert!(process_job(&shared, cleanup()));
+        assert!(!scope.exists());
+        assert_eq!(shared.cgroup_deferred.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn populated_scope_retries_without_blocking_attempt_unlinks() -> TestResult {
+        let tmp = TempDir::new()?;
+        let shared = PoolShared {
+            cgroup_cleanup: CgroupCleanup {
+                retry_interval: CgroupRetryInterval::from_units(31),
+                max_retries: 1,
+                ..CgroupCleanup::default()
+            },
+            ..PoolShared::default()
+        };
+        let now = Instant::now();
+        let scope = tmp.path().join("123-456-0");
+        fs::create_dir(&scope)?;
+        let attempt = tmp.path().join("attempt");
+        fs::create_dir(&attempt)?;
+        shared.queue.lock().jobs.push_back(GraveyardJob::Attempt {
+            path: attempt.clone(),
+            reclaimable: 0,
+            attempt: None,
+        });
+
+        let cleanup = ScopeCleanup {
+            path: scope.clone(),
+            retries_left: shared.cgroup_cleanup.max_retries,
+        };
+        assert!(!finish_cgroup_attempt(
+            &shared,
+            cleanup,
+            Ok(Removal::Busy),
+            || now
+        ));
+        let unlink = shared
+            .queue
+            .lock()
+            .next_job(now)
+            .expect("unlink while cgroup waits");
+        assert!(process_job(&shared, unlink));
+        assert!(!attempt.exists());
+        assert!(scope.exists());
+        assert!(shared.queue.lock().next_job(now).is_none());
+        assert!(
+            shared
+                .queue
+                .lock()
+                .next_job(now + Duration::from_millis(30))
+                .is_none()
+        );
+
+        let retry = shared
+            .queue
+            .lock()
+            .next_job(now + Duration::from_millis(31))
+            .expect("due retry");
+        assert!(process_job(&shared, retry));
+        assert!(!scope.exists());
+        assert!(!shared.queue.lock().cordoning);
+        assert_eq!(shared.cgroup_exhausted.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn only_distinct_still_present_exhausted_scopes_cordon_worker() -> TestResult {
+        let tmp = TempDir::new()?;
+        let shared = PoolShared {
+            cgroup_cleanup: CgroupCleanup {
+                cordon_limit: NonZeroU16::new(2).unwrap(),
+                ..CgroupCleanup::default()
+            },
+            ..PoolShared::default()
+        };
+        let now = Instant::now();
+        let exhaust = |path: &Path| {
+            let job = ScopeCleanup {
+                path: path.to_owned(),
+                retries_left: 0,
+            };
+            assert!(finish_cgroup_attempt(
+                &shared,
+                job,
+                Ok(Removal::Busy),
+                || now
+            ));
+        };
+        let reaped = tmp.path().join("1-1-0");
+        fs::create_dir(&reaped)?;
+        exhaust(&reaped);
+        fs::remove_dir(&reaped)?;
+        for index in 0..2 {
+            let scope = tmp.path().join(format!("2-1-{index}"));
+            fs::create_dir(&scope)?;
+            assert!(!shared.queue.lock().cordoning);
+            exhaust(&scope);
+            exhaust(&scope);
+        }
+        assert!(shared.queue.lock().cordoning);
+        assert_eq!(shared.queue.lock().stuck_scopes.len(), 2);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn instant_rename_credit_accounting_and_drain() -> TestResult {
         let tmp = TempDir::new()?;
@@ -539,7 +776,14 @@ mod tests {
             DiskTuning::default(),
         );
 
-        let graveyard = Graveyard::open(&work, nz(2), Arc::clone(&pending), Some(sampling)).await?;
+        let graveyard = Graveyard::open(
+            &work,
+            nz(2),
+            Arc::clone(&pending),
+            Some(sampling),
+            CgroupCleanup::default(),
+        )
+        .await?;
         assert!(graveyard.dir().is_dir());
 
         let attempt_name = "00000000-0000-4000-8000-000000000001";
@@ -563,7 +807,14 @@ mod tests {
         let tmp = TempDir::new()?;
         let work = tmp.path().canonicalize()?;
         let pending = Arc::new(GraveyardPending::new());
-        let graveyard = Graveyard::open(&work, nz(2), Arc::clone(&pending), None).await?;
+        let graveyard = Graveyard::open(
+            &work,
+            nz(2),
+            Arc::clone(&pending),
+            None,
+            CgroupCleanup::default(),
+        )
+        .await?;
 
         // Read-only (0555) attempt and nested directories must always be repaired and unlinked.
         let ro_attempt = work.join("00000000-0000-4000-8000-000000000010");
@@ -641,7 +892,8 @@ mod tests {
         fs::write(work.join(GRAVEYARD_DIR).join("stray-file"), b"x")?;
 
         let pending = Arc::new(GraveyardPending::new());
-        let graveyard = Graveyard::open(&work, nz(2), pending, None).await?;
+        let graveyard =
+            Graveyard::open(&work, nz(2), pending, None, CgroupCleanup::default()).await?;
         assert!(!work.join(GRAVEYARD_DIR).join("stale-attempt").exists());
         assert!(!work.join(GRAVEYARD_DIR).join("stray-file").exists());
         assert!(graveyard.dir().is_dir());
@@ -670,7 +922,14 @@ mod tests {
         let trees_dir = root.join("trees");
 
         let pending = Arc::new(GraveyardPending::new());
-        let graveyard = Graveyard::open(&work, nz(1), Arc::clone(&pending), None).await?;
+        let graveyard = Graveyard::open(
+            &work,
+            nz(1),
+            Arc::clone(&pending),
+            None,
+            CgroupCleanup::default(),
+        )
+        .await?;
         let cas = DiskCas::open(&cas_dir, 1024 * 1024, ScratchLedger::new(root.clone())).await?;
 
         let blob1 = Bytes::from_static(b"tree-one-blob-content");
@@ -791,7 +1050,14 @@ mod tests {
             DummyProbe,
         );
         let registry = sampler.registry();
-        let graveyard = Graveyard::open(&work, nz(2), pending, Some(registry.clone())).await?;
+        let graveyard = Graveyard::open(
+            &work,
+            nz(2),
+            pending,
+            Some(registry.clone()),
+            CgroupCleanup::default(),
+        )
+        .await?;
 
         let attempt = AttemptId::try_new("00000000-0000-4000-8000-000000000099")?;
         let attempt_dir = work.join(attempt.as_str());
