@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::mem::size_of;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use polyfuse_kernel::{
 use rustix::io::Errno;
 use tokio_util::sync::CancellationToken;
 use vfs_mount::{ContentLease, OpenFile, ReadOnlyView, ResolvedDirectory, ViewError};
-use vfs_view::{Attributes, DirectoryCookie, Entry, EntryKind};
+use vfs_view::{Attributes, Entry, EntryKind};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::inodes::{Inode, Inodes, OpenInode};
@@ -28,19 +29,11 @@ type ResultFor<View, T> = Result<T, RequestError<<View as vfs_mount::ContentLeas
 
 const IMMUTABLE_TTL_SECS: u64 = 3600;
 
-#[derive(Clone, Copy)]
-enum Position {
-    Dot,
-    DotDot,
-    Entries(Option<DirectoryCookie>, usize),
-    End,
-}
-
 struct Dir<View: ReadOnlyView> {
     inode: Arc<Inode<View>>,
     directory: Directory<View>,
-    cursors: HashMap<u64, Position>,
-    issued: Vec<u64>,
+    offset_base: u64,
+    issued: u64,
 }
 
 enum Handle<View: ReadOnlyView> {
@@ -48,11 +41,31 @@ enum Handle<View: ReadOnlyView> {
     Dir(Dir<View>),
 }
 
+/// Byte budget for the mount's handle table, excluding shared inodes and backing data.
+#[derive(Debug, Clone, Copy)]
+pub struct HandleBudget(NonZeroUsize);
+
+impl HandleBudget {
+    /// Sets the number of bytes available for handle accounting.
+    #[must_use]
+    pub const fn new(bytes: NonZeroUsize) -> Self {
+        Self(bytes)
+    }
+
+    /// Derives the handle limit, allowing for control bytes, load, growth, and allocator overhead.
+    /// Returns `None` if the budget cannot accommodate one slot.
+    #[must_use]
+    pub fn capacity_for<View: ReadOnlyView>(self) -> Option<NonZeroUsize> {
+        let bytes_per_slot = 4 * (size_of::<(u64, Handle<View>)>() + 1);
+        NonZeroUsize::new(self.0.get() / bytes_per_slot)
+    }
+}
+
 struct State<View: ReadOnlyView> {
     inodes: Inodes<View>,
     handles: HashMap<u64, Handle<View>>,
     next_handle: u64,
-    next_offset: u64,
+    last_offset: u64,
     max_handles: NonZeroUsize,
 }
 
@@ -112,7 +125,7 @@ impl<View: ReadOnlyView> Dispatch<View> {
                 inodes,
                 handles: HashMap::new(),
                 next_handle: 0,
-                next_offset: 0,
+                last_offset: 0,
                 max_handles: limits.handles,
             }),
         }
@@ -159,7 +172,10 @@ impl<View: ReadOnlyView> Dispatch<View> {
         tokio::select! { biased; () = cancel.cancelled() => Err(errno(Errno::INTR)), result = self.view.resolve_directory(id) => result.map_err(view_error) }
     }
 
-    fn insert(&self, handle: Handle<View>) -> ResultFor<View, u64> {
+    fn insert(
+        &self,
+        open: impl FnOnce(&mut u64) -> ResultFor<View, Handle<View>>,
+    ) -> ResultFor<View, u64> {
         let mut state = self.state.lock();
         if state.handles.len() >= state.max_handles.get() {
             return Err(errno(Errno::MFILE));
@@ -168,6 +184,7 @@ impl<View: ReadOnlyView> Dispatch<View> {
             .next_handle
             .checked_add(1)
             .ok_or(RequestError::Failure(Failure::Capacity))?;
+        let handle = open(&mut state.last_offset)?;
         state.next_handle = id;
         state.handles.insert(id, handle);
         Ok(id)
@@ -303,7 +320,7 @@ impl<View: ReadOnlyView> Dispatch<View> {
         {
             return Err(errno(Errno::ISDIR));
         }
-        let fh = self.insert(Handle::File(inode.open()))?;
+        let fh = self.insert(|_| Ok(Handle::File(inode.open())))?;
         Ok(encoded(&fuse_open_out {
             fh,
             open_flags: FOPEN_KEEP_CACHE,
@@ -321,12 +338,19 @@ impl<View: ReadOnlyView> Dispatch<View> {
         let _: fuse_open_in = request.arg().map_err(|_| invalid())?;
         let inode = self.inode(ino)?;
         let directory = self.directory(&inode, cancel).await?;
-        let fh = self.insert(Handle::Dir(Dir {
-            inode,
-            directory,
-            cursors: HashMap::new(),
-            issued: Vec::new(),
-        }))?;
+        let fh = self.insert(|last_offset| {
+            let offset_base = *last_offset;
+            *last_offset = offset_base
+                .checked_add(2)
+                .and_then(|offset| offset.checked_add(directory.entries().len() as u64))
+                .ok_or(RequestError::Failure(Failure::Capacity))?;
+            Ok(Handle::Dir(Dir {
+                inode,
+                directory,
+                offset_base,
+                issued: 0,
+            }))
+        })?;
         Ok(encoded(&fuse_open_out {
             fh,
             ..fuse_open_out::default()
@@ -341,39 +365,29 @@ impl<View: ReadOnlyView> Dispatch<View> {
             return Err(invalid());
         }
         let mut state = self.state.lock();
-        let State {
-            handles,
-            next_offset,
-            ..
-        } = &mut *state;
-        let Some(Handle::Dir(dir)) = handles.get_mut(&input.fh) else {
+        let Some(Handle::Dir(dir)) = state.handles.get_mut(&input.fh) else {
             return Err(errno(Errno::BADF));
         };
         if dir.inode.number() != ino {
             return Err(errno(Errno::BADF));
         }
         let mut position = if input.offset == 0 {
-            Position::Dot
+            0
         } else {
-            *dir.cursors.get(&input.offset).ok_or_else(invalid)?
+            input
+                .offset
+                .checked_sub(dir.offset_base)
+                .filter(|position| (1..=dir.issued).contains(position))
+                .ok_or_else(invalid)?
         };
         let mut output = Vec::new();
         loop {
-            let (number, kind, name, next, ordinal) = match position {
-                Position::Dot => (ino, 4, b".".as_slice(), Position::DotDot, 0),
-                Position::DotDot => (
-                    dir.inode.parent(),
-                    4,
-                    b"..".as_slice(),
-                    Position::Entries(None, 0),
-                    1,
-                ),
-                Position::Entries(cookie, index) => {
-                    let page = dir
-                        .directory
-                        .page(dir.inode.id(), cookie, NonZeroUsize::MIN)
-                        .map_err(|_| invalid())?;
-                    let Some(entry) = page.entries.first() else {
+            let (number, kind, name) = match position {
+                0 => (ino, 4, b".".as_slice()),
+                1 => (dir.inode.parent(), 4, b"..".as_slice()),
+                _ => {
+                    let index = usize::try_from(position - 2).map_err(|_| invalid())?;
+                    let Some(entry) = dir.directory.entries().get(index) else {
                         break;
                     };
                     let kind = match entry.attributes() {
@@ -381,34 +395,17 @@ impl<View: ReadOnlyView> Dispatch<View> {
                         Attributes::File { .. } => 8,
                         Attributes::Symlink { .. } => 10,
                     };
-                    (
-                        u64::from(u32::MAX),
-                        kind,
-                        entry.name(),
-                        page.next.map_or(Position::End, |next| {
-                            Position::Entries(Some(next), index + 1)
-                        }),
-                        index + 2,
-                    )
+                    (u64::from(u32::MAX), kind, entry.name())
                 }
-                Position::End => break,
             };
-            let token = match dir.issued.get(ordinal) {
-                Some(token) => *token,
-                None => next_offset
-                    .checked_add(1)
-                    .ok_or(RequestError::Failure(Failure::Capacity))?,
-            };
+            let next = position + 1;
+            let token = dir.offset_base + next;
             if !wire::push_dirent(&mut output, input.size as usize, number, token, kind, name) {
                 break;
             }
-            if ordinal == dir.issued.len() {
-                *next_offset = token;
-                dir.issued.push(token);
-                dir.cursors.insert(token, next);
-            }
             position = next;
         }
+        dir.issued = dir.issued.max(position);
         Ok(Bytes::from(output))
     }
 
@@ -555,10 +552,26 @@ mod tests {
     use vfs_view::{Directory, Entry, EntryKind, MountGeneration, NodeId};
     use zerocopy::{FromBytes, IntoBytes};
 
-    use super::{CancellationToken, Dispatch, Limits, Owner, Request, RequestError};
+    use super::{CancellationToken, Dispatch, HandleBudget, Limits, Owner, Request, RequestError};
 
-    struct View;
+    struct View(ResolvedDirectory<(), (), ()>);
     enum Lease {}
+
+    impl Default for View {
+        fn default() -> Self {
+            let entry = Entry::new(
+                b"child".as_slice().into(),
+                EntryKind::File {
+                    content: (),
+                    length: 1,
+                    executable: false,
+                },
+            )
+            .unwrap();
+            Self(Arc::new(Directory::new([entry].into()).unwrap()))
+        }
+    }
+
     impl ContentLease for Lease {
         fn fd(&self) -> BorrowedFd<'_> {
             match *self {}
@@ -585,16 +598,7 @@ mod tests {
             &self,
             (): &(),
         ) -> Result<ResolvedDirectory<(), (), ()>, ViewError<Self::Failure>> {
-            let entry = Entry::new(
-                b"child".as_slice().into(),
-                EntryKind::File {
-                    content: (),
-                    length: 1,
-                    executable: false,
-                },
-            )
-            .unwrap();
-            Ok(Arc::new(Directory::new([entry].into()).unwrap()))
+            Ok(Arc::clone(&self.0))
         }
         async fn readlink(&self, (): &()) -> Result<Box<[u8]>, ViewError<Self::Failure>> {
             Err(ViewError::Interrupted)
@@ -618,13 +622,34 @@ mod tests {
             body,
         }
     }
+
+    async fn open_root_dir(dispatch: &Dispatch<View>, cancel: &CancellationToken) -> u64 {
+        let open = fuse_open_in::default();
+        let reply = dispatch
+            .run(&request(FUSE_OPENDIR, open.as_bytes()), cancel)
+            .await
+            .unwrap();
+        fuse_open_out::read_from_bytes(&reply).unwrap().fh
+    }
+
     #[tokio::test]
     async fn handle_limit_returns_emfile_and_recovers_after_release() {
-        let handles = NonZeroUsize::new(16_385).unwrap();
+        assert!(
+            HandleBudget::new(NonZeroUsize::MIN)
+                .capacity_for::<View>()
+                .is_none()
+        );
+        let budget = HandleBudget::new(NonZeroUsize::new(4 * 1024 * 1024).unwrap());
+        let handles = budget.capacity_for::<View>().unwrap();
+        assert!(
+            handles.get() > 16_384,
+            "test must open more than 16K handles"
+        );
         let dispatch = Dispatch::new(
-            View,
+            View::default(),
             Limits {
                 handles,
+                inodes: NonZeroUsize::MIN,
                 ..limits()
             },
             Owner { uid: 42, gid: 43 },
@@ -638,6 +663,18 @@ mod tests {
                 .await
                 .unwrap();
             fh = fuse_open_out::read_from_bytes(&reply).unwrap().fh;
+            let read = fuse_read_in {
+                fh,
+                size: 96,
+                ..fuse_read_in::default()
+            };
+            assert!(
+                !dispatch
+                    .run(&request(FUSE_READDIR, read.as_bytes()), &cancel)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
         assert!(matches!(
             dispatch
@@ -663,15 +700,9 @@ mod tests {
 
     #[tokio::test]
     async fn directory_offsets_are_bounded_reusable_and_handle_scoped() {
-        let dispatch = Dispatch::new(View, limits(), Owner { uid: 42, gid: 43 });
+        let dispatch = Dispatch::new(View::default(), limits(), Owner { uid: 42, gid: 43 });
         let cancel = CancellationToken::new();
-        let open = fuse_open_in::default();
-        let reply = dispatch
-            .run(&request(FUSE_OPENDIR, open.as_bytes()), &cancel)
-            .await
-            .ok()
-            .unwrap();
-        let fh = fuse_open_out::read_from_bytes(&reply).unwrap().fh;
+        let fh = open_root_dir(&dispatch, &cancel).await;
         let mut read = fuse_read_in {
             fh,
             size: 32,
@@ -683,6 +714,13 @@ mod tests {
             .ok()
             .unwrap();
         let (dot, _) = fuse_dirent::read_from_prefix(&first).unwrap();
+        read.offset = dot.off + 1;
+        assert!(matches!(
+            dispatch
+                .run(&request(FUSE_READDIR, read.as_bytes()), &cancel)
+                .await,
+            Err(RequestError::Errno(rustix::io::Errno::INVAL))
+        ));
         read.offset = dot.off;
         let second = dispatch
             .run(&request(FUSE_READDIR, read.as_bytes()), &cancel)
@@ -705,18 +743,50 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(child, repeated);
-        let other = dispatch
-            .run(&request(FUSE_OPENDIR, open.as_bytes()), &cancel)
+        read.offset = 0;
+        let restarted = dispatch
+            .run(&request(FUSE_READDIR, read.as_bytes()), &cancel)
             .await
-            .ok()
             .unwrap();
-        read.fh = fuse_open_out::read_from_bytes(&other).unwrap().fh;
+        assert_eq!(first, restarted);
+        read.offset = entry.off;
+        assert!(
+            dispatch
+                .run(&request(FUSE_READDIR, read.as_bytes()), &cancel)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        read.fh = open_root_dir(&dispatch, &cancel).await;
+        read.offset = entry.off;
         assert!(matches!(
             dispatch
                 .run(&request(FUSE_READDIR, read.as_bytes()), &cancel)
                 .await,
             Err(RequestError::Errno(rustix::io::Errno::INVAL))
         ));
-        assert_eq!(dispatch.state.lock().next_offset, 3);
+        let release = fuse_release_in {
+            fh,
+            ..fuse_release_in::default()
+        };
+        dispatch
+            .run(&request(FUSE_RELEASEDIR, release.as_bytes()), &cancel)
+            .await
+            .unwrap();
+        read.fh = open_root_dir(&dispatch, &cancel).await;
+        read.offset = 0;
+        read.size = 96;
+        dispatch
+            .run(&request(FUSE_READDIR, read.as_bytes()), &cancel)
+            .await
+            .unwrap();
+        read.offset = dotdot.off;
+        assert!(matches!(
+            dispatch
+                .run(&request(FUSE_READDIR, read.as_bytes()), &cancel)
+                .await,
+            Err(RequestError::Errno(rustix::io::Errno::INVAL))
+        ));
     }
 }

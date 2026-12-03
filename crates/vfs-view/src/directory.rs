@@ -136,6 +136,12 @@ impl<DirectoryId, ContentId, Link> Directory<DirectoryId, ContentId, Link> {
         Ok(Self { entries })
     }
 
+    /// Borrows all verified entries in byte order.
+    #[must_use]
+    pub fn entries(&self) -> &[Entry<DirectoryId, ContentId, Link>] {
+        &self.entries
+    }
+
     /// Looks up one name in this verified directory, without following symlinks.
     #[must_use]
     pub fn lookup(&self, name: &[u8]) -> Option<&Entry<DirectoryId, ContentId, Link>> {

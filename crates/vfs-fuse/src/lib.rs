@@ -10,4 +10,6 @@ mod session;
 mod wire;
 
 #[cfg(any(target_os = "linux", test))]
+pub use dispatch::HandleBudget;
+#[cfg(any(target_os = "linux", test))]
 pub use session::{Failure, Limits, Owner, Session};
