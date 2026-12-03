@@ -44,6 +44,8 @@ mod vfs_probe;
 #[cfg(target_os = "linux")]
 mod vfs_remote;
 #[cfg(target_os = "linux")]
+mod vfs_retirement;
+#[cfg(target_os = "linux")]
 mod vfs_socket;
 #[cfg(target_os = "linux")]
 mod vfs_supervise;
@@ -75,6 +77,12 @@ pub use reapi_bytestream::{ByteStreamConfig, ByteStreamService};
 pub use reapi_capabilities::{CapabilitiesConfig, CapabilitiesService};
 pub use reapi_cas::{BlobPermit, CasConfig, CasService, InflightBlobBudget};
 pub use reapi_execution::{ExecutionService, ExecutionServiceConfig, OperationsService};
+#[cfg(any(target_os = "linux", test))]
+pub use vfs_capacity::LeaseBudgetError;
+#[cfg(target_os = "linux")]
+pub use vfs_capacity::TaskBudgetError;
+#[cfg(target_os = "linux")]
+pub use vfs_retirement::StuckHelper;
 #[cfg(target_os = "linux")]
 pub use vfs_supervise::{VFS_SUPERVISOR_TASKS, enter_vfs_mounts, run_vfs_supervisor};
 pub use worker::{DEFAULT_WORKER_MAX_MESSAGE_SIZE, WorkerError, WorkerRuntimeSpec, run_worker};

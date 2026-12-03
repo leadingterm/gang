@@ -23,6 +23,7 @@ use vfs_store::FileLease;
 
 use crate::vfs_capacity::{LeaseSlice, LeaseSlots};
 use crate::vfs_message::Message;
+use crate::vfs_retirement::{Retirements, StuckHelper};
 use crate::vfs_socket::PacketSocket;
 
 #[derive(Debug)]
@@ -53,6 +54,9 @@ pub(crate) struct LeaseTransfers {
     outstanding: AtomicU64,
     lease_attempts: NonZeroU32,
     lease_retry_base: NonZeroDuration,
+    pub(crate) retirements: Arc<Retirements>,
+    pub(crate) reap_grace: Duration,
+    pub(crate) reap_poll: Duration,
 }
 
 impl LeaseTransfers {
@@ -61,7 +65,9 @@ impl LeaseTransfers {
         slots: LeaseSlots,
         config: &WorkerVfsConfig,
         caller_tasks: NonZeroUsize,
+        reaping: ReapPolicy,
     ) -> Self {
+        let capacity = slots.max_inflight();
         Self {
             downloads: Semaphore::const_new(concurrency),
             slots,
@@ -69,6 +75,13 @@ impl LeaseTransfers {
             outstanding: AtomicU64::new(0),
             lease_attempts: config.lease_attempts,
             lease_retry_base: config.lease_retry_base,
+            retirements: Arc::new(Retirements::new(
+                reaping.clock,
+                config.helper_reap_timeout.get(),
+                capacity,
+            )),
+            reap_grace: reaping.grace,
+            reap_poll: reaping.poll,
         }
     }
 
@@ -96,6 +109,23 @@ impl LeaseTransfers {
     }
 }
 
+pub(crate) struct ReapPolicy {
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) grace: Duration,
+    pub(crate) poll: Duration,
+}
+
+#[cfg(test)]
+impl Default for ReapPolicy {
+    fn default() -> Self {
+        Self {
+            clock: Arc::new(gang_clock::SystemClock::new()),
+            grace: Duration::from_millis(150),
+            poll: Duration::from_millis(10),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AttemptLeases {
     transfers: Arc<LeaseTransfers>,
@@ -107,8 +137,26 @@ impl AttemptLeases {
         self.transfers.caller_tasks
     }
 
-    pub(crate) fn stop_admitting(&self) {
-        self.transfers.slots.stop_admitting();
+    pub(crate) fn detach_helper(
+        &self,
+        helper: StuckHelper,
+        wait: impl Future<Output = ()> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        self.transfers
+            .retirements
+            .detach(Arc::clone(&self.slice), helper, wait)
+    }
+
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        self.transfers.retirements.clock()
+    }
+
+    pub(crate) fn reap_grace(&self) -> Duration {
+        self.transfers.reap_grace
+    }
+
+    pub(crate) fn reap_poll(&self) -> Duration {
+        self.transfers.reap_poll
     }
 }
 
@@ -328,13 +376,19 @@ mod tests {
 
     use super::*;
 
-    fn one_lease() -> io::Result<LeaseTransfers> {
+    fn one_lease() -> Result<LeaseTransfers, crate::LeaseBudgetError> {
         let config = WorkerVfsConfig {
             guaranteed_leases: NonZeroUsize::MIN,
             ..WorkerVfsConfig::default()
         };
         let slots = LeaseSlots::new(Some(72), &config, 1_000, WorkerLifetime::LongLived)?;
-        Ok(LeaseTransfers::new(1, slots, &config, NonZeroUsize::MIN))
+        Ok(LeaseTransfers::new(
+            1,
+            slots,
+            &config,
+            NonZeroUsize::MIN,
+            ReapPolicy::default(),
+        ))
     }
 
     #[tokio::test]

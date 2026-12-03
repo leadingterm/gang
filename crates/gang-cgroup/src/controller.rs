@@ -12,6 +12,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -31,6 +32,7 @@ use crate::fs::{
 };
 use crate::limits::KernelLimits;
 use crate::parse;
+use crate::worker_tasks;
 
 /// The leaf the worker moves into.
 const WORKER_LEAF: &str = "worker";
@@ -71,7 +73,7 @@ impl ActionScope for CgroupScope {
 /// Arranges the worker and its actions on a cgroup filesystem.
 #[derive(Debug)]
 pub(crate) struct Controller<F, C> {
-    pub(crate) fs: F,
+    pub(crate) fs: Arc<F>,
     pub(crate) clock: C,
     config: CgroupConfig,
     /// The absolute path of the `gang-join` link that starts each action's processes in its scope.
@@ -80,13 +82,13 @@ pub(crate) struct Controller<F, C> {
     serial: &'static AtomicU64,
 }
 
-impl<F: Cgroupfs, C: Clock> Controller<F, C> {
+impl<F: Cgroupfs + 'static, C: Clock> Controller<F, C> {
     /// Arranges the actions on `fs`, waits on `clock`, and takes its limits from `config`.
     /// `join` is the absolute path of the `gang-join` link that starts each action's processes
     /// inside its scope.
     pub(crate) fn new(fs: F, clock: C, config: CgroupConfig, join: PathBuf) -> Self {
         Self {
-            fs,
+            fs: Arc::new(fs),
             clock,
             config,
             join,
@@ -136,9 +138,7 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
         self.create_if_missing(&worker)?;
         self.move_here(&worker)?;
         self.write(subtree, SUBTREE_CONTROL, ENABLE_CONTROLLERS)?;
-        if self.read(&worker, PIDS_MAX)?.trim() != "max" {
-            self.write(&worker, PIDS_MAX, "max")?;
-        }
+        worker_tasks::reset(self.fs.as_ref(), &worker)?;
         self.create_if_missing(&action_root)?;
         self.write(&action_root, SUBTREE_CONTROL, ENABLE_CONTROLLERS)?;
         for stale in self.children(&action_root)? {
@@ -162,36 +162,9 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
         if !self.fs.has_file(&actions, KILL) {
             return Err(CgroupError::MissingKernelFeature { file: KILL });
         }
-        self.write(
-            &actions,
-            MEMORY_MAX,
-            &(effective - reserve.get()).to_string(),
-        )?;
-        self.write(&actions, MEMORY_OOM_GROUP, "0")?;
-        if self.fs.has_file(&actions, MEMORY_SWAP_MAX) {
-            self.write(
-                &actions,
-                MEMORY_SWAP_MAX,
-                &self.config.swap_max.get().to_string(),
-            )?;
-        } else {
-            tracing::warn!(
-                pool = %actions.display(),
-                swap_max_bytes = self.config.swap_max.get(),
-                "kernel does not expose cgroup swap accounting; pool swap limit is not enforced"
-            );
-        }
-        let capacity_text = self.read(&actions, MEMORY_MAX)?;
-        let capacity = capacity_text
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .and_then(|value| NonZeroBytes::new(Bytes::new(value)))
-            .ok_or(CgroupError::Malformed {
-                what: MEMORY_MAX,
-                content: capacity_text,
-            })?;
+        let capacity = self.configure_pool_memory(&actions, effective - reserve.get())?;
 
+        let fs = Arc::clone(&self.fs);
         Ok(ActionMemoryPool {
             cgroup: self.fs.absolute(&actions),
             capacity,
@@ -202,12 +175,46 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
                 .get()
                 .min(self.config.removal_timeout),
             removal_poll: self.config.removal_poll_interval,
-            task_scopes: Some(ActionTaskScopes {
-                worker_leaf: self.fs.absolute(&worker),
-                worker_helpers: crate::cgroup::GUARDIAN_TASKS,
-                action_tasks: self.config.max_pids,
-            }),
+            task_scopes: Some(ActionTaskScopes::new(
+                crate::cgroup::GUARDIAN_TASKS,
+                self.config.max_pids,
+                move |ceiling| {
+                    worker_tasks::enforce(fs.as_ref(), &worker, ceiling).map_err(Into::into)
+                },
+            )),
         })
+    }
+
+    fn configure_pool_memory(
+        &self,
+        actions: &Path,
+        limit: u64,
+    ) -> Result<NonZeroBytes, CgroupError> {
+        self.write(actions, MEMORY_MAX, &limit.to_string())?;
+        self.write(actions, MEMORY_OOM_GROUP, "0")?;
+        if self.fs.has_file(actions, MEMORY_SWAP_MAX) {
+            self.write(
+                actions,
+                MEMORY_SWAP_MAX,
+                &self.config.swap_max.get().to_string(),
+            )?;
+        } else {
+            tracing::warn!(
+                pool = %actions.display(),
+                swap_max_bytes = self.config.swap_max.get(),
+                "kernel does not expose cgroup swap accounting; pool swap limit is not enforced"
+            );
+        }
+        let capacity_text = self.read(actions, MEMORY_MAX)?;
+        capacity_text
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|value| NonZeroBytes::new(Bytes::new(value)))
+            .ok_or(CgroupError::Malformed {
+                what: MEMORY_MAX,
+                content: capacity_text,
+            })
     }
 
     fn remove_legacy_pool_limits(&self, action_root: &Path) -> Result<(), CgroupError> {

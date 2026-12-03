@@ -116,7 +116,7 @@ pub struct WorkerVfsConfig {
     pub reserved_descriptors: u64,
     /// Memory budget for each supervisor's handle table. Defaults to 32 MiB.
     pub handle_memory: NonZeroBytes,
-    /// Maximum number of pending FUSE requests per attempt. Defaults to 256.
+    /// Maximum number of FUSE requests executing concurrently per attempt. Defaults to 256.
     pub max_requests: NonZeroUsize,
     /// Maximum acquisition attempts for a transient lease failure. Defaults to 3.
     pub lease_attempts: NonZeroU32,
@@ -124,6 +124,8 @@ pub struct WorkerVfsConfig {
     pub lease_retry_base: NonZeroDuration,
     /// Deadline for the startup mount and sandbox probe. Defaults to 30 seconds.
     pub probe_timeout: NonZeroDuration,
+    /// Time an unreaped helper may occupy an admission before the worker cordons. Defaults to 30 seconds.
+    pub helper_reap_timeout: NonZeroDuration,
 }
 
 impl Default for WorkerVfsConfig {
@@ -140,6 +142,7 @@ impl Default for WorkerVfsConfig {
                 lease_attempts: NonZeroU32::new(3).expect("3 is non-zero"),
                 lease_retry_base: NonZeroDuration::from_millis(25),
                 probe_timeout: NonZeroDuration::from_secs(30),
+                helper_reap_timeout: NonZeroDuration::from_secs(30),
             }
         }
     }

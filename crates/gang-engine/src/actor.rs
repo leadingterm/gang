@@ -2204,6 +2204,7 @@ mod tests {
         max_inflight: Option<std::num::NonZeroU32>,
     ) -> RegisteredWorker {
         let registration = WorkerRegistration {
+            effective_max_inflight: None,
             protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new("i-fair").expect("instance")),
             fleet: FleetName::try_new("small").expect("fleet"),

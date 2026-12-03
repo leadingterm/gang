@@ -264,6 +264,7 @@ fn parse_registration(request: ConnectWorkerRequest) -> Result<WorkerRegistratio
     getrandom::fill(&mut uuid_bytes)
         .map_err(|e| Status::internal(format!("failed to read OS entropy: {e}")))?;
     Ok(WorkerRegistration {
+        effective_max_inflight: None,
         protocol: gang_spi::WorkerProtocol::LegacyNativeLink,
         instance: Arc::new(instance),
         fleet,

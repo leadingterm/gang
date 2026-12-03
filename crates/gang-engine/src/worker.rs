@@ -114,7 +114,7 @@ pub struct WorkerRuntimeSpec {
 }
 
 /// Fatal errors returned by [`run_worker`].
-#[derive(Debug, thiserror::Error, gang_spi::PortFailure)]
+#[derive(Debug, thiserror::Error, gang_spi::PortFailure, gang_types::Fix)]
 pub enum WorkerError {
     /// Worker specification or configuration was invalid.
     #[error("invalid worker configuration: {0}")]
@@ -123,11 +123,28 @@ pub enum WorkerError {
     /// Lazy execution was requested without prepared kernel task bounds.
     #[error("lazy input trees require enforced [limits.cgroup] task scopes")]
     #[failure(config)]
+    #[fix("configure [limits.cgroup] with an enforced action task ceiling")]
     MissingMountTaskScopes,
     /// The prepared worker task scope could not enforce the configured runtime budget.
-    #[error("cannot enforce lazy worker task budget: {0}")]
+    #[cfg(target_os = "linux")]
+    #[error("cannot enforce lazy worker task budget")]
     #[failure(config)]
-    MountTaskBudget(#[source] std::io::Error),
+    MountTaskBudget(#[source] crate::TaskBudgetError),
+    /// The descriptor limit cannot support a lazy input lease slot.
+    #[cfg(target_os = "linux")]
+    #[error("cannot establish lazy worker descriptor budget")]
+    #[failure(config)]
+    MountLeaseBudget(#[source] crate::LeaseBudgetError),
+    /// The startup probe could not obtain one of the newly configured slots.
+    #[cfg(target_os = "linux")]
+    #[error("no lazy input slot for startup probe")]
+    #[failure(config)]
+    MountProbeAdmission,
+    /// The lazy mount probe could not execute successfully.
+    #[cfg(target_os = "linux")]
+    #[error("lazy input probe failed")]
+    #[failure(config)]
+    MountProbe(#[source] std::io::Error),
     /// Controller session failed fatally (for example certificate or principal revocation).
     #[error(transparent)]
     #[failure(transparent)]
@@ -140,6 +157,11 @@ pub enum WorkerError {
     #[error("worker drained after action cgroup reclamation exhausted its retry budget")]
     #[failure(backend)]
     CgroupCleanupExhausted,
+    /// A lazy mount helper did not exit before the advertised host health deadline.
+    #[cfg(target_os = "linux")]
+    #[error("worker drained after a VFS {0} remained live past the helper reap deadline")]
+    #[failure(unavailable)]
+    StuckVfsHelper(crate::StuckHelper),
     /// Opening or operating [`DiskCas`] or [`TreeCache`] failed.
     #[error("local cache failure: {0}")]
     #[failure(transparent)]
@@ -257,19 +279,39 @@ struct WorkerTelemetry {
     disk_cas: DiskCas,
     memory_capacity: Option<u64>,
     sampling: SamplingRegistry,
+    #[cfg(target_os = "linux")]
+    lazy_transfers: Option<Arc<LeaseTransfers>>,
 }
 
 impl WorkerTelemetry {
-    fn new(disk_cas: &DiskCas, memory_capacity: Option<u64>, sampling: &SamplingRegistry) -> Self {
+    fn new(
+        disk_cas: &DiskCas,
+        memory_capacity: Option<u64>,
+        sampling: &SamplingRegistry,
+        #[cfg(target_os = "linux")] lazy_transfers: Option<Arc<LeaseTransfers>>,
+    ) -> Self {
         Self {
             disk_cas: disk_cas.clone(),
             memory_capacity,
             sampling: sampling.clone(),
+            #[cfg(target_os = "linux")]
+            lazy_transfers,
         }
     }
 }
 
 impl TelemetrySource for WorkerTelemetry {
+    fn slot_capacity(&self) -> Option<tokio::sync::watch::Receiver<u32>> {
+        #[cfg(target_os = "linux")]
+        {
+            self.lazy_transfers
+                .as_ref()
+                .map(|transfers| transfers.retirements.slot_capacity())
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     fn start_session(&self) {
         self.sampling.start_session();
     }
@@ -493,6 +535,11 @@ where
     .await;
 
     drain_worker_caches(&prepared.runtime).await;
+    #[cfg(target_os = "linux")]
+    if let Some(transfers) = &prepared.runtime.lazy_transfers {
+        let retired = transfers.retirements.settle(transfers.max_inflight()).await;
+        return result.and(retired.map_err(WorkerError::StuckVfsHelper));
+    }
     result
 }
 
@@ -591,7 +638,13 @@ where
     let memory_capacity = spec.memory_pool.as_ref().map(|pool| pool.capacity.as_u64());
     let sampler = worker_sampler(spec, sampling.clone(), graveyard_pending);
 
-    let telemetry = WorkerTelemetry::new(&disk_cas, memory_capacity, &sampling);
+    let telemetry = WorkerTelemetry::new(
+        &disk_cas,
+        memory_capacity,
+        &sampling,
+        #[cfg(target_os = "linux")]
+        lazy_transfers.clone(),
+    );
 
     let runtime = Arc::new(WorkerRuntime {
         spec: spec.clone(),
@@ -656,7 +709,7 @@ fn verify_input_sandbox(spec: &WorkerRuntimeSpec) -> Result<(), WorkerError> {
 }
 
 #[cfg(target_os = "linux")]
-async fn prepare_lazy_mode<K: Clock>(
+async fn prepare_lazy_mode<K: Clock + Clone + 'static>(
     spec: &WorkerRuntimeSpec,
     clock: &K,
     graveyard: &Graveyard,
@@ -666,8 +719,7 @@ async fn prepare_lazy_mode<K: Clock>(
     }
     let vfs = &spec.worker.vfs;
     let soft_limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
-    let leases = worker_lease_slots(spec, soft_limit)
-        .map_err(|error| WorkerError::Config(format!("lazy input descriptor budget: {error}")))?;
+    let leases = worker_lease_slots(spec, soft_limit).map_err(WorkerError::MountLeaseBudget)?;
     let pool = spec
         .memory_pool
         .as_ref()
@@ -678,19 +730,22 @@ async fn prepare_lazy_mode<K: Clock>(
         .ok_or(WorkerError::MissingMountTaskScopes)?;
     let caller_tasks =
         crate::vfs_capacity::enforce_tasks(&spec.worker, scopes, leases.max_inflight())
-            .map_err(|error| WorkerError::MountTaskBudget(std::io::Error::other(error)))?;
+            .map_err(WorkerError::MountTaskBudget)?;
     let transfers = Arc::new(LeaseTransfers::new(
         spec.worker.download_concurrency.get(),
         leases,
         vfs,
         caller_tasks,
+        crate::vfs_broker::ReapPolicy {
+            clock: Arc::new(clock.clone()),
+            grace: pool.completion_drain,
+            poll: pool.removal_poll.get(),
+        },
     ));
-    let probe = transfers
-        .admit()
-        .ok_or_else(|| WorkerError::Config("no lazy input slot for startup probe".into()))?;
+    let probe = transfers.admit().ok_or(WorkerError::MountProbeAdmission)?;
     crate::vfs_probe::probe_worker(spec, clock, (graveyard, pool), probe)
         .await
-        .map_err(|error| WorkerError::Config(format!("lazy input probe failed: {error}")))?;
+        .map_err(WorkerError::MountProbe)?;
     Ok(Some(transfers))
 }
 
@@ -698,7 +753,7 @@ async fn prepare_lazy_mode<K: Clock>(
 fn worker_lease_slots(
     spec: &WorkerRuntimeSpec,
     soft_limit: Option<u64>,
-) -> std::io::Result<LeaseSlots> {
+) -> Result<LeaseSlots, crate::LeaseBudgetError> {
     let cpu_millicores = spec
         .properties
         .capacity(property::CPU_MILLICORES)
@@ -747,23 +802,25 @@ where
     let mut current_worker_id: Option<WorkerId> = None;
     let mut current_outbound: Option<SessionOutbound> = None;
     let mut controller_draining = false;
-    let mut cleanup_draining = false;
+    let mut cleanup_draining = None;
     let mut single_use_claimed = false;
     let single_use = matches!(runtime.spec.lifetime, WorkerLifetime::SingleUse);
     let mut fatal_error: Option<WorkerError> = None;
     let mut session_finished = false;
 
     loop {
-        if !cleanup_draining && runtime.graveyard.cgroup_cordon_required() {
-            cleanup_draining = true;
-            tracing::warn!("worker cordoning after stuck action cgroups accumulated");
+        if cleanup_draining.is_none()
+            && let Some(error) = cleanup_cordon_reason(runtime)
+        {
+            tracing::warn!(%error, "worker cordoning after cleanup failed");
+            cleanup_draining = Some(error);
             if let Some(outbound) = &current_outbound {
                 let _ = outbound.going_away().await;
             }
         }
         if attempt_tasks.is_empty() {
-            if cleanup_draining {
-                fatal_error = Some(WorkerError::CgroupCleanupExhausted);
+            if let Some(error) = cleanup_draining.take() {
+                fatal_error = Some(error);
                 break;
             }
             if single_use && single_use_claimed {
@@ -797,7 +854,7 @@ where
                 break;
             }
             Some(_) = attempt_tasks.join_next(), if !attempt_tasks.is_empty() => {}
-            () = runtime.graveyard.cgroup_cordon_requested(), if !cleanup_draining => {}
+            () = cleanup_cordon_requested(runtime), if cleanup_draining.is_none() => {}
             event = events_rx.recv() => {
                 let Some(event) = event else {
                     break;
@@ -809,7 +866,7 @@ where
                         ..
                     } => {
                         current_worker_id = Some(worker_id);
-                        if cleanup_draining {
+                        if cleanup_draining.is_some() {
                             let _ = outbound.going_away().await;
                         }
                         current_outbound = Some(outbound);
@@ -858,7 +915,7 @@ where
                             continue;
                         };
                         let draining = controller_draining
-                            || runtime.graveyard.cgroup_cordon_required()
+                            || cleanup_cordon_reason(runtime).is_some()
                             || (single_use && single_use_claimed);
                         if draining {
                             decline_draining(&outbound, &assign.attempt, &runtime.spec.work_directory).await;
@@ -895,7 +952,7 @@ where
                                 continue;
                             }
                         };
-                        if runtime.graveyard.cgroup_cordon_required() {
+                        if cleanup_cordon_reason(runtime).is_some() {
                             drop(reservation);
                             decline_draining(&outbound, &assign.attempt, &runtime.spec.work_directory).await;
                             continue;
@@ -966,6 +1023,33 @@ async fn decline_draining(outbound: &SessionOutbound, attempt: &str, work_direct
             free_work_bytes(work_directory),
         )
         .await;
+}
+
+fn cleanup_cordon_reason<C, A, K>(runtime: &WorkerRuntime<C, A, K>) -> Option<WorkerError> {
+    #[cfg(target_os = "linux")]
+    if let Some(helper) = runtime
+        .lazy_transfers
+        .as_ref()
+        .and_then(|transfers| transfers.retirements.stuck())
+    {
+        return Some(WorkerError::StuckVfsHelper(helper));
+    }
+    runtime
+        .graveyard
+        .cgroup_cordon_required()
+        .then_some(WorkerError::CgroupCleanupExhausted)
+}
+
+async fn cleanup_cordon_requested<C, A, K>(runtime: &WorkerRuntime<C, A, K>) {
+    #[cfg(target_os = "linux")]
+    if let Some(transfers) = runtime.lazy_transfers.as_ref() {
+        tokio::select! {
+            () = runtime.graveyard.cgroup_cordon_requested() => {},
+            () = transfers.retirements.cordon_requested() => {},
+        }
+        return;
+    }
+    runtime.graveyard.cgroup_cordon_requested().await;
 }
 
 async fn drain_attempts(tasks: &mut JoinSet<()>) {

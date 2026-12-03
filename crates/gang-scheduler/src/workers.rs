@@ -175,6 +175,8 @@ pub struct WorkerRegistration {
     pub ceilings: ActionResources,
     /// Maximum concurrent attempts accepted by this worker (`None` means unlimited).
     pub max_inflight: Option<NonZeroU32>,
+    /// Temporary registration ceiling, including zero when every slot is retiring.
+    pub effective_max_inflight: Option<u32>,
     /// Whether this worker serves at most a single action and then exits.
     pub single_use: bool,
     /// Operational action environment reported by this worker, if valid.
@@ -313,6 +315,7 @@ pub struct Worker {
     pub gate_running: u32,
     /// Maximum concurrent attempts allowed (`None` = unlimited).
     pub max_inflight: Option<NonZeroU32>,
+    effective_max_inflight: Option<u32>,
     /// Active drain, cordon, controller, and pause sources.
     pub drain: DrainSources,
     /// Monotonic sequence stamped on each assignment for LRU tie-breaking.
@@ -500,10 +503,24 @@ impl Worker {
         if self.is_single_use() && (self.is_single_use_exhausted() || self.inflight_attempts > 0) {
             return false;
         }
-        match self.max_inflight {
-            Some(max) => self.inflight_attempts < max.get(),
+        match self.slot_ceiling() {
+            Some(max) => self.inflight_attempts < max,
             None => true,
         }
+    }
+
+    fn slot_ceiling(&self) -> Option<u32> {
+        self.max_inflight.map(|limit| {
+            self.effective_max_inflight
+                .unwrap_or(limit.get())
+                .min(limit.get())
+        })
+    }
+
+    pub(crate) fn update_effective_slots(&mut self, reported: u32) -> bool {
+        let before = self.slot_ceiling();
+        self.effective_max_inflight = Some(reported);
+        self.slot_ceiling() > before
     }
 
     /// Returns `true` when the worker's flags, protocol, disk hold, and slot limit allow
@@ -720,6 +737,7 @@ impl WorkerRegistry {
             inflight_attempts: 0,
             gate_running: 0,
             max_inflight: registration.max_inflight,
+            effective_max_inflight: registration.effective_max_inflight,
             drain,
             last_assigned_seq: 0,
             last_seen: now,
@@ -1067,6 +1085,7 @@ mod tests {
 
     fn registration(instance: &str, seed: u8, mem_gib: u64) -> WorkerRegistration {
         WorkerRegistration {
+            effective_max_inflight: None,
             protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
             fleet: FleetName::try_new("build-x86").expect("fleet"),

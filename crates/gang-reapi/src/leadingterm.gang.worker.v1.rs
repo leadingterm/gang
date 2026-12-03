@@ -2,6 +2,9 @@
 /// Frame sent from a worker to the controller on the session stream.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WorkerMessage {
+    /// Current finite attempt capacity after discounting unreaped helpers. Zero means no slots.
+    #[prost(uint32, optional, tag = "8")]
+    pub effective_max_inflight: ::core::option::Option<u32>,
     /// Payload variant for a worker-to-controller message.
     #[prost(oneof = "worker_message::Kind", tags = "1, 2, 3, 4, 5, 6, 7")]
     pub kind: ::core::option::Option<worker_message::Kind>,

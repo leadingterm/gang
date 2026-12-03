@@ -1,7 +1,9 @@
 //! Action limits: the platform properties an action requests and the environment variables the worker exports them to.
 
+use std::fmt;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gang_types::{
@@ -114,7 +116,7 @@ pub trait ActionLimitsPort: Send + Sync {
 }
 
 /// The worker-wide kernel memory backstop for action scopes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ActionMemoryPool {
     /// Absolute path to the action pool cgroup.
     pub cgroup: PathBuf,
@@ -131,14 +133,48 @@ pub struct ActionMemoryPool {
 }
 
 /// The two cgroup scopes whose tasks can access one action mount.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ActionTaskScopes {
-    /// The worker leaf, including trusted launcher, supervisor and guardian processes.
-    pub worker_leaf: PathBuf,
     /// Its fixed task allowance for helpers owned by the limits adapter.
     pub worker_helpers: usize,
     /// The enforced task ceiling on each action cgroup.
     pub action_tasks: NonZeroU32,
+    enforce: Arc<EnforceWorkerTasks>,
+}
+
+type EnforceWorkerTasks = dyn Fn(NonZeroU32) -> Result<(), PortError> + Send + Sync;
+
+impl ActionTaskScopes {
+    /// Publishes the action ceiling and the adapter that owns the worker ceiling.
+    pub fn new(
+        worker_helpers: usize,
+        action_tasks: NonZeroU32,
+        enforce: impl Fn(NonZeroU32) -> Result<(), PortError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            worker_helpers,
+            action_tasks,
+            enforce: Arc::new(enforce),
+        }
+    }
+
+    /// Validates and installs the task ceiling on the calling worker.
+    ///
+    /// # Errors
+    /// Returns the limits adapter's error if it cannot enforce the ceiling.
+    pub fn enforce_worker_tasks(&self, ceiling: NonZeroU32) -> Result<(), PortError> {
+        (self.enforce)(ceiling)
+    }
+}
+
+impl fmt::Debug for ActionTaskScopes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ActionTaskScopes")
+            .field("worker_helpers", &self.worker_helpers)
+            .field("action_tasks", &self.action_tasks)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Delay between cgroup reclaim attempts, in whole milliseconds from 1 ms to 60 s.

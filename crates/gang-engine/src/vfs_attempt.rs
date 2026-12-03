@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::vfs_broker::{self, AttemptLeases, DemandStats, LeaseFailure};
 use crate::vfs_message::{Message, MountSettings, Phase};
+use crate::vfs_retirement::{StuckHelper, reap_child};
 use crate::vfs_socket::PacketSocket;
 
 pub(crate) struct StartedMount {
@@ -37,91 +38,47 @@ pub(crate) struct StartingMount {
 }
 
 pub(crate) struct SupervisorChild {
-    child: Child,
+    child: Option<Child>,
     admission: Option<AttemptLeases>,
 }
 
 impl SupervisorChild {
     pub(crate) fn start_kill(&mut self) -> io::Result<()> {
-        self.child.start_kill()
+        self.child.as_mut().map_or(Ok(()), Child::start_kill)
     }
 
     pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
-        let status = self.child.wait().await?;
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing supervisor child"))?;
+        let status = child.wait().await?;
         drop(self.admission.take());
         Ok(status)
+    }
+
+    pub(crate) async fn wait_after_kill(&mut self) {
+        let Some(admission) = self.admission.as_ref() else {
+            return;
+        };
+        let clock = admission.clock();
+        let grace = admission.reap_grace();
+        let _ = Clock::timeout(&clock.as_ref(), grace, self.wait()).await;
     }
 }
 
 impl Drop for SupervisorChild {
     fn drop(&mut self) {
-        if let Some(admission) = &self.admission {
-            tracing::error!("stopping lazy admissions: VFS supervisor was not reaped");
-            admission.stop_admitting();
+        if let (Some(admission), Some(mut child)) = (self.admission.take(), self.child.take()) {
+            let _ = child.start_kill();
+            let clock = admission.clock();
+            let poll = admission.reap_poll();
+            drop(
+                admission.detach_helper(StuckHelper::Supervisor, async move {
+                    reap_child(&mut child, clock.as_ref(), poll).await;
+                }),
+            );
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::Read as _;
-
-    use gang_config::WorkerVfsConfig;
-    use gang_types::{WorkerLifetime, property};
-
-    use super::*;
-    use crate::vfs_broker::LeaseTransfers;
-    use crate::vfs_capacity::LeaseSlots;
-
-    #[test]
-    #[ignore = "subprocess for the admission lifetime test"]
-    fn supervised_child() {
-        let mut byte = [0_u8];
-        let _ = io::stdin().read(&mut byte);
-    }
-
-    #[tokio::test]
-    async fn broker_exit_does_not_release_admission_before_supervisor_reap() {
-        let config = WorkerVfsConfig::default();
-        let slots = LeaseSlots::new(
-            None,
-            &config,
-            property::MILLICORES_PER_CORE,
-            WorkerLifetime::SingleUse,
-        )
-        .unwrap();
-        let transfers = Arc::new(LeaseTransfers::new(
-            1,
-            slots,
-            &config,
-            std::num::NonZeroUsize::MIN,
-        ));
-        let broker_admission = transfers.admit().unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "vfs_attempt::tests::supervised_child",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut supervisor = SupervisorChild {
-            child,
-            admission: Some(broker_admission.clone()),
-        };
-        drop(broker_admission);
-        assert!(transfers.admit().is_none());
-        supervisor.start_kill().unwrap();
-        assert!(transfers.admit().is_none());
-        tokio::time::timeout(std::time::Duration::from_secs(5), supervisor.wait())
-            .await
-            .expect("supervisor was not reaped")
-            .unwrap();
-        assert!(transfers.admit().is_some());
     }
 }
 
@@ -180,7 +137,7 @@ pub(crate) fn spawn_supervisor(
     drop(command);
     Ok(StartingMount {
         child: SupervisorChild {
-            child,
+            child: Some(child),
             admission: Some(admission),
         },
         port,
@@ -196,7 +153,8 @@ impl StartingMount {
         let pid = self
             .child
             .child
-            .id()
+            .as_ref()
+            .and_then(Child::id)
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw)
             .ok_or_else(|| io::Error::other("invalid VFS supervisor pid"))?;
@@ -249,7 +207,7 @@ impl StartingMount {
 
     pub(crate) async fn cancel(mut self) {
         let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
+        self.child.wait_after_kill().await;
     }
 }
 
@@ -424,8 +382,72 @@ impl MountAttempt {
         }
         drop(guard.broker.take());
         if let Some(child) = guard.child.as_mut() {
-            let _ = child.wait().await;
+            child.wait_after_kill().await;
         }
         drop(guard.child.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+
+    use gang_config::WorkerVfsConfig;
+    use gang_types::{WorkerLifetime, property};
+
+    use super::*;
+    use crate::vfs_broker::LeaseTransfers;
+    use crate::vfs_capacity::LeaseSlots;
+
+    #[test]
+    #[ignore = "subprocess for the admission lifetime test"]
+    fn supervised_child() {
+        let mut byte = [0_u8];
+        let _ = io::stdin().read(&mut byte);
+    }
+
+    #[tokio::test]
+    async fn broker_exit_does_not_release_admission_before_supervisor_reap() {
+        let config = WorkerVfsConfig::default();
+        let slots = LeaseSlots::new(
+            None,
+            &config,
+            property::MILLICORES_PER_CORE,
+            WorkerLifetime::SingleUse,
+        )
+        .unwrap();
+        let transfers = Arc::new(LeaseTransfers::new(
+            1,
+            slots,
+            &config,
+            std::num::NonZeroUsize::MIN,
+            Default::default(),
+        ));
+        let broker_admission = transfers.admit().unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "vfs_attempt::tests::supervised_child",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut supervisor = SupervisorChild {
+            child: Some(child),
+            admission: Some(broker_admission.clone()),
+        };
+        drop(broker_admission);
+        assert!(transfers.admit().is_none());
+        supervisor.start_kill().unwrap();
+        assert!(transfers.admit().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(5), supervisor.wait())
+            .await
+            .expect("supervisor was not reaped")
+            .unwrap();
+        assert!(transfers.admit().is_some());
     }
 }

@@ -2989,7 +2989,10 @@ fn send_worker_message(
     kind: worker_wire::worker_message::Kind,
 ) -> Result<(), Box<dyn Error>> {
     use bytes::BufMut as _;
-    let message = worker_wire::WorkerMessage { kind: Some(kind) };
+    let message = worker_wire::WorkerMessage {
+        effective_max_inflight: None,
+        kind: Some(kind),
+    };
     let mut frame = bytes::BytesMut::with_capacity(5 + message.encoded_len());
     frame.put_u8(0);
     frame.put_u32(u32::try_from(message.encoded_len())?);

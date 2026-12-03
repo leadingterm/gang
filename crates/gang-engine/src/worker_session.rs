@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::pin::{Pin, pin};
 use std::time::Duration;
 
-use futures::stream;
+use futures::{StreamExt as _, stream};
 use gang_clock::Clock;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
@@ -25,7 +25,7 @@ use gang_tls::{CertificateRevoked, RevokedAlert, is_certificate_refused};
 use gang_types::{
     AttemptId, AttemptIdError, InstanceId, NameError, NonZeroBytes, NonZeroDuration, WorkerId,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 
@@ -144,6 +144,11 @@ where
 
 /// Samples periodic store and memory capacity telemetry for `KeepAlive` messages.
 pub trait TelemetrySource: Send + Sync {
+    /// Subscribes to the effective finite attempt ceiling, when the worker has one.
+    fn slot_capacity(&self) -> Option<watch::Receiver<u32>> {
+        None
+    }
+
     /// Invalidates telemetry from the previous worker session.
     fn start_session(&self) {}
     /// Returns current store measurements and optional observed post-reserve memory capacity.
@@ -251,7 +256,10 @@ impl SessionOutbound {
     /// Returns [`SessionSendError::Closed`] if this session generation has ended.
     pub async fn send(&self, kind: WorkerKind) -> Result<(), SessionSendError> {
         self.sender
-            .send(proto::WorkerMessage { kind: Some(kind) })
+            .send(proto::WorkerMessage {
+                effective_max_inflight: None,
+                kind: Some(kind),
+            })
             .await
             .map_err(|_| SessionSendError::Closed)
     }
@@ -473,7 +481,8 @@ async fn run_one_session<T: TelemetrySource, K: Clock>(
     events: &mpsc::Sender<SessionEvent>,
     mut stop: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<LoopControl, SessionError> {
-    let (out_tx, close_tx, flushed_rx, outbound_stream) = open_outbound(config);
+    let slots = telemetry.slot_capacity();
+    let (out_tx, close_tx, flushed_rx, outbound_stream) = open_outbound(config, slots.clone());
     let max_size = config.max_message_size.get().as_usize();
     let mut client = WorkerServiceClient::new(connected.channel)
         .max_decoding_message_size(max_size)
@@ -538,6 +547,7 @@ async fn run_one_session<T: TelemetrySource, K: Clock>(
         &mut inbound,
         &out_tx,
         telemetry,
+        slots,
         clock,
         events,
         stop.as_mut(),
@@ -560,6 +570,7 @@ async fn run_one_session<T: TelemetrySource, K: Clock>(
 
 fn open_outbound(
     config: &SessionConfig,
+    slots: Option<watch::Receiver<u32>>,
 ) -> (
     mpsc::Sender<proto::WorkerMessage>,
     oneshot::Sender<()>,
@@ -570,6 +581,7 @@ fn open_outbound(
     let (close_tx, close_rx) = oneshot::channel::<()>();
     let (flushed_tx, flushed_rx) = oneshot::channel::<()>();
     let _ = out_tx.try_send(proto::WorkerMessage {
+        effective_max_inflight: None,
         kind: Some(WorkerKind::Register(config.register.clone())),
     });
     let outbound_stream = stream::unfold(
@@ -603,7 +615,11 @@ fn open_outbound(
                 }
             }
         },
-    );
+    )
+    .map(move |mut frame| {
+        frame.effective_max_inflight = slots.as_ref().map(|slots| *slots.borrow());
+        frame
+    });
     (out_tx, close_tx, flushed_rx, outbound_stream)
 }
 
@@ -738,6 +754,15 @@ enum ActiveOutcome {
     Fatal(SessionError),
 }
 
+async fn slot_capacity_changed(slots: &mut Option<watch::Receiver<u32>>) {
+    if let Some(receiver) = slots
+        && receiver.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_active_session<T: TelemetrySource, K: Clock>(
     worker_id: &WorkerId,
@@ -746,6 +771,7 @@ async fn drive_active_session<T: TelemetrySource, K: Clock>(
     inbound: &mut tonic::Streaming<proto::ControllerMessage>,
     out_tx: &mpsc::Sender<proto::WorkerMessage>,
     telemetry: &T,
+    mut slots: Option<watch::Receiver<u32>>,
     clock: &K,
     events: &mpsc::Sender<SessionEvent>,
     mut stop: Pin<&mut impl Future<Output = ()>>,
@@ -761,9 +787,15 @@ async fn drive_active_session<T: TelemetrySource, K: Clock>(
             () = &mut stop => {
                 return ActiveOutcome::Stopped;
             }
-            () = &mut next_keepalive => {
+            () = async {
+                tokio::select! {
+                    () = &mut next_keepalive => {},
+                    () = slot_capacity_changed(&mut slots) => {},
+                }
+            } => {
                 let (cache, memory_capacity) = telemetry.sample();
                 let msg = proto::WorkerMessage {
+                    effective_max_inflight: None,
                     kind: Some(WorkerKind::KeepAlive(proto::KeepAlive {
                         cache: Some(cache_stats_to_proto(cache)),
                         memory_capacity,
@@ -838,6 +870,7 @@ async fn finish_outbound<K: Clock>(
     if send_going_away {
         let _ = out_tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::GoingAway(proto::GoingAway {})),
             })
             .await;

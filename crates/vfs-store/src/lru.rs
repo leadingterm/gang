@@ -774,7 +774,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
             );
         }
         if was_pinned && !now_pinned {
-            self.pinned_objects.fetch_sub(1, Ordering::Relaxed);
+            self.unpin_object();
             let _ =
                 self.pinned_bytes
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -904,7 +904,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
                 Some(current.saturating_sub(1))
             });
         if was_pinned {
-            self.pinned_objects.fetch_sub(1, Ordering::Relaxed);
+            self.unpin_object();
             let _ =
                 self.pinned_bytes
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -937,6 +937,14 @@ impl<Key: IndexKey> ShardedLru<Key> {
     #[must_use]
     pub fn pinned_objects(&self) -> u64 {
         self.pinned_objects.load(Ordering::Relaxed)
+    }
+
+    fn unpin_object(&self) {
+        let _ = self
+            .pinned_objects
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                Some(count.saturating_sub(1))
+            });
     }
 
     /// Returns total distinct bytes across entries with at least one tree pin.

@@ -427,6 +427,7 @@ mod tests {
             "0.3.9",
             false,
             WorkerRegistration {
+                effective_max_inflight: None,
                 protocol: gang_spi::WorkerProtocol::NativeV1,
                 instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
                 fleet: FleetName::try_new(fleet).expect("fleet"),
@@ -539,6 +540,7 @@ mod tests {
                 "0.3.9",
                 false,
                 WorkerRegistration {
+                    effective_max_inflight: None,
                     protocol: gang_spi::WorkerProtocol::LegacyNativeLink,
                     instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
                     fleet: FleetName::try_new("alpha").expect("fleet"),
@@ -669,6 +671,7 @@ mod tests {
                 "0.3.9",
                 false,
                 WorkerRegistration {
+                    effective_max_inflight: None,
                     protocol: gang_spi::WorkerProtocol::NativeV1,
                     instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
                     fleet: FleetName::try_new("alpha").expect("fleet"),
@@ -706,6 +709,7 @@ mod tests {
                 "0.3.9",
                 false,
                 WorkerRegistration {
+                    effective_max_inflight: None,
                     protocol: gang_spi::WorkerProtocol::NativeV1,
                     instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
                     fleet: FleetName::try_new("alpha").expect("fleet"),
