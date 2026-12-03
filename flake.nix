@@ -202,20 +202,13 @@
           go test ./internal/tofu -run '^(TestNodeForgetResourceInstanceReferences|TestSkipDestroy_)' -count=1
           runHook postCheck
         '';
-        postFixup =
-          (previous.postFixup or "")
-          + ''
-            mkdir -p "$out/share/opentofu"
-            printf '%s\n' '${opentofuVersion}' > "$out/share/opentofu/version"
-            sha256sum "$out/bin/tofu" | cut -d ' ' -f 1 > "$out/share/opentofu/sha256"
-          '';
         meta =
           previous.meta
           // {
             changelog = "https://github.com/opentofu/opentofu/blob/v${opentofuVersion}/CHANGELOG.md";
           };
       });
-      actionTools = [pkgs.bash pkgs.coreutils pkgs.diffutils pkgs.gawk pkgs.gnugrep pkgs.gnused pkgs.findutils] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.util-linux];
+      actionTools = [pkgs.bash pkgs.coreutils pkgs.diffutils pkgs.gawk pkgs.gnugrep pkgs.gnused pkgs.findutils pkgs.gnutar pkgs.gzip] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.util-linux];
       # macOS builds use Apple's toolchain through /usr/bin; Nix tools come first to keep bash and coreutils pinned.
       actionPath = lib.concatStringsSep ":" ([(lib.makeBinPath actionTools)] ++ lib.optional pkgs.stdenv.hostPlatform.isDarwin "/usr/bin");
       bazelrc = pkgs.writeText "gang.bazelrc" ''
@@ -243,37 +236,26 @@
           --set FONTCONFIG_FILE ${pkgs.writeText "gang-fonts.conf" ''
           <fontconfig><dir>${pkgs.dejavu_fonts}/share/fonts/truetype</dir><cachedir prefix='xdg'>fontconfig</cachedir></fontconfig>
         ''}
-        ln -s ${pkgs.chromium}/bin/chromium $out/bin/chromium-bazel
-        mkdir -p $out/share/fonts
-        ln -s ${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf $out/share/fonts/DejaVuSans.ttf
-        ln -s ${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSansMono.ttf $out/share/fonts/DejaVuSansMono.ttf
       '';
-      deployTools = [pkgs.awscli2 pkgs.coreutils pkgs.curl pkgs.gh pkgs.git pkgs.jq pkgs.openssl pkgs.skopeo opentofu];
+      sharedTools = [pkgs.awscli2 pkgs.coreutils pkgs.curl pkgs.gh pkgs.git pkgs.jq pkgs.openssl pkgs.skopeo];
     in {
       default = pkgs.mkShell ({
           GANG_BAZELRC = "${bazelrc}";
           # The e2e harness uses pinned action tools without the host toolchain.
           GANG_E2E_ACTION_SHELL = "${pkgs.bash}/bin/bash";
           GANG_E2E_ACTION_PATH = lib.makeBinPath actionTools;
-          GANG_OPENTOFU = "${opentofu}";
-          GANG_IMPORT_TEST_TOOLS = "${pkgs.buildEnv {
-            name = "gang-import-test-tools";
-            paths = [pkgs.jq pkgs.zstd];
-            pathsToLink = ["/bin"];
-          }}/bin";
           packages =
             [
               bazel
               pkgs.actionlint
               pkgs.alejandra
               pkgs.findutils
-              pkgs.gnutar
               pkgs.python3
               pkgs.shellcheck
               pkgs.yq-go
               pkgs.zstd
             ]
-            ++ deployTools
+            ++ sharedTools
             ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.bubblewrap (import ./infra/nixos/pasta.nix {inherit pkgs;}) pkgs.nftables];
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -283,7 +265,7 @@
           # Pinned by flake.lock's nixpkgs, like bubblewrap; never taken from the host PATH.
           GANG_E2E_CHROMIUM = "${e2eChromium}/bin/chromium";
         });
-      deploy = pkgs.mkShell {packages = deployTools;};
+      deploy = pkgs.mkShell {packages = sharedTools ++ [opentofu];};
       # The release workflow's public AMI publication: EBS direct upload, EC2 and zstd.
       release = pkgs.mkShell {packages = [pkgs.awscli2 pkgs.coldsnap pkgs.coreutils pkgs.jq pkgs.zstd];};
     });

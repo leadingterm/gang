@@ -1,11 +1,28 @@
-"""OpenTofu contract tests backed by the rules_tf toolchain.
+"""OpenTofu tests and fixture generation backed by execution-platform tools.
 
 The test runs the Rust `opentofu-runner` binary from //bazel/opentofu/runner, which stages the
 infra/ tree and runs fmt, init, validate and test for the root.
 """
 
+_TOOLCHAIN = "//bazel/opentofu:toolchain_type"
+
+def _opentofu_runtime_impl(ctx):
+    return [platform_common.ToolchainInfo(runtime = struct(
+        tf = ctx.file.tofu,
+        mirror = ctx.file.mirror,
+        deps = [ctx.file.tofu, ctx.file.mirror],
+    ))]
+
+opentofu_runtime = rule(
+    implementation = _opentofu_runtime_impl,
+    attrs = {
+        "mirror": attr.label(allow_single_file = True, cfg = "exec", mandatory = True),
+        "tofu": attr.label(allow_single_file = True, cfg = "exec", mandatory = True),
+    },
+)
+
 def _opentofu_toolchain_file_impl(ctx):
-    runtime = ctx.toolchains["@rules_tf//:tf_toolchain_type"].runtime
+    runtime = ctx.toolchains[_TOOLCHAIN].runtime
     selected = getattr(runtime, ctx.attr.file)
     return [DefaultInfo(
         files = depset([selected]),
@@ -21,12 +38,12 @@ opentofu_toolchain_file = rule(
             doc = "The toolchain file to expose: the tofu binary (`tf`) or the provider mirror (`mirror`).",
         ),
     },
-    toolchains = ["@rules_tf//:tf_toolchain_type"],
-    doc = "Exposes one file of the rules_tf toolchain to the runner.",
+    toolchains = [_TOOLCHAIN],
+    doc = "Exposes a resolved toolchain file to the runner.",
 )
 
 def _upgrade_fixture_impl(ctx):
-    runtime = ctx.toolchains["@rules_tf//:tf_toolchain_type"].runtime
+    runtime = ctx.toolchains[_TOOLCHAIN].runtime
     output = ctx.actions.declare_file(ctx.label.name + ".json")
     args = ctx.actions.args()
     args.add("--upgrade-fixture")
@@ -65,11 +82,11 @@ upgrade_fixture = rule(
             cfg = "exec",
         ),
     },
-    toolchains = ["@rules_tf//:tf_toolchain_type"],
+    toolchains = [_TOOLCHAIN],
 )
 
 def _opentofu_contract_test_impl(ctx):
-    runtime = ctx.toolchains["@rules_tf//:tf_toolchain_type"].runtime
+    runtime = ctx.toolchains[_TOOLCHAIN].runtime
 
     executable = ctx.actions.declare_file(ctx.label.name)
     ctx.actions.symlink(
@@ -125,10 +142,10 @@ _opentofu_contract_test = rule(
         "_runner": attr.label(
             default = "//bazel/opentofu/runner:opentofu-runner",
             executable = True,
-            cfg = "target",
+            cfg = "exec",
         ),
     },
-    toolchains = ["@rules_tf//:tf_toolchain_type"],
+    toolchains = [_TOOLCHAIN],
 )
 
 def opentofu_contract_test(name, test_file = None, deps = [], test_expectations = None, root_overlays = []):

@@ -1,1 +1,33 @@
-# Repository rule for the devShell's pinned Chromium.
+load("//bazel/test_bins:exec_tool.bzl", "exec_tool")
+load(":defs.bzl", "chromium")
+
+exports_files(["debian.lock.json"])
+
+chromium(
+    name = "browser",
+    testonly = True,
+    debian_arch = select({
+        "//bazel/platforms:linux_arm64": "arm64",
+        "//bazel/platforms:linux_x86_64": "amd64",
+        "//bazel/platforms:macos_arm64": "",
+    }),
+    fonts = "@chromium_fonts//:fonts",
+    runtime = select({
+        "//bazel/platforms:linux_arm64": "@chromium_linux_arm64//:runtime",
+        "//bazel/platforms:linux_x86_64": "@chromium_linux_amd64//:runtime",
+        "//bazel/platforms:macos_arm64": "@chromium_macos_arm64//:runtime",
+    }),
+    target_compatible_with = select({
+        "//bazel/platforms:linux_arm64": [],
+        "//bazel/platforms:linux_x86_64": [],
+        "//bazel/platforms:macos_arm64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+exec_tool(
+    name = "chromium",
+    testonly = True,
+    tool = ":browser",
+    visibility = ["//ui:__pkg__"],
+)

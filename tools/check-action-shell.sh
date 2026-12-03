@@ -30,7 +30,8 @@ if [[ -n ${BAZEL_REPOSITORY_CACHE:-} ]]; then
 fi
 "$BAZEL" "${startup[@]}" \
   aquery 'mnemonic("JsRunBinary|Genrule", deps(//crates/gang-ui:assets))' \
-  --spawn_strategy=remote --output=jsonproto "${query_args[@]}" >"$scratch/actions.json"
+  --config=gang --remote_executor= --remote_cache= \
+  --output=jsonproto "${query_args[@]}" >"$scratch/actions.json"
 
 if ! jq -e '
   [.actions[]? | select(.mnemonic == "JsRunBinary")] | length > 0
@@ -56,6 +57,18 @@ if ! jq -e '
   [.actions[]? | select(.mnemonic == "Genrule") | .arguments[0] == "/bin/bash"] | all
 ' "$scratch/actions.json" >/dev/null; then
   echo 'every Genrule action must start with /bin/bash' >&2
+  exit 1
+fi
+if ! jq -e --arg workspace "$PWD" --arg output "$scratch/bazel-output" '
+  . as $graph |
+  all(.actions[]; . as $action |
+    any($graph.configuration[];
+      .id == $action.configurationId and (.mnemonic | test("^aarch64-fastbuild($|-)"))) and
+    any($action.arguments[]?; contains("bazel-out/aarch64-fastbuild-exec")) and
+    ([$action.arguments[]?, $action.environmentVariables[]?.value] |
+      all(contains($workspace) or contains($output) or contains("/nix/store/") | not)))
+' "$scratch/actions.json" >/dev/null; then
+  echo 'remote JS and genrule actions must use Linux ARM fastbuild paths, without client filesystem paths' >&2
   exit 1
 fi
 js_path=$(jq -r '[.actions[] | select(.mnemonic == "JsRunBinary")][0].environmentVariables[] | select(.key == "PATH") | .value' "$scratch/actions.json")

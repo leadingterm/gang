@@ -73,6 +73,8 @@ current_hit=$(yq -er '.runs.steps[] | select(.name == "Mark the start of the bui
 current_hit=$(translate "$current_hit")
 mark_body="$scratch/mark-start.sh"
 yq -er '.runs.steps[] | select(.name == "Mark the start of the build") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$mark_body"
+configure_body="$scratch/configure-bazel.sh"
+yq -er '.runs.steps[] | select(.name == "Configure Bazel for this runner") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$configure_body"
 bazel_base=$(yq -er '.runs.steps[] | select(.id == "base") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
 bazel_pr=$(yq -er '.runs.steps[] | select(.id == "pr") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
 bazel_restore=$(yq -er '.runs.steps[] | select(.id == "restore") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
@@ -197,6 +199,18 @@ export EVENT=pull_request REF=refs/pull/1/merge DEFAULT_REF=refs/heads/main
 export REPO=example-org/gang HEAD_REPO=example-org/gang OS=Linux ARCH=X64
 export JOB=cache-x86_64 BAZEL_CACHE_JOB=linux-x86_64
 export CACHE_HIT=false PR_CACHE_HIT=false RESTORE_ONLY=false CACHE_SAVE=true CACHE_SHELL=
+
+mkdir "$scratch/bazel-home"
+for event_mode in 'pull_request ci' 'merge_group release' 'push ci'; do
+  read -r event mode <<<"$event_mode"
+  cases=$((cases + 1))
+  if ! HOME="$scratch/bazel-home" EVENT="$event" BAZEL_DISK_CACHE="$scratch/disk" BAZEL_REPOSITORY_CACHE="$scratch/repository" \
+    bash --noprofile --norc -eu -c 'mkdir() { [[ $# == 2 && $1 == -p && $2 == /var/tmp/zig-cache ]]; }; source "$1"' bash "$configure_body" ||
+    ! grep -qx "build --config=$mode" "$scratch/bazel-home/.bazelrc"; then
+    printf 'FAIL: Bazel config for %s must be %s\n' "$event" "$mode" >&2
+    failures=$((failures + 1))
+  fi
+done
 
 check 'Bazel same-repository PR saves' "$bazel" true
 check 'Nix same-repository PR saves' "$nix" true

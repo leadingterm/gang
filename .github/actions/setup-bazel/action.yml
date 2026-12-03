@@ -53,11 +53,15 @@ runs:
     # writable inside the sandbox.
     - name: Configure Bazel for this runner
       shell: bash
+      env:
+        EVENT: ${{ github.event_name }}
       run: |
+        config=ci
+        if [[ $EVENT == merge_group ]]; then config=release; fi
         zig_cache=/var/tmp/zig-cache
         mkdir -p "$zig_cache"
         cat > "$HOME/.bazelrc" <<EOF
-        build --config=ci
+        build --config=$config
         build --config=local
         build --disk_cache=$BAZEL_DISK_CACHE
         build --repository_cache=$BAZEL_REPOSITORY_CACHE
