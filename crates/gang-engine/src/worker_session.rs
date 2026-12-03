@@ -760,7 +760,7 @@ async fn slot_capacity_changed(slots: &mut Option<watch::Receiver<u32>>) {
     {
         return;
     }
-    std::future::pending().await
+    std::future::pending::<()>().await;
 }
 
 #[allow(clippy::too_many_arguments)]
