@@ -412,9 +412,7 @@ impl SampleProbe for SystemProbe {
     }
 
     fn read_attempt_disk(&self, attempt_dir: &Path) -> Option<u64> {
-        gang_os::fs::usage(attempt_dir)
-            .ok()
-            .map(gang_types::Bytes::get)
+        read_attempt_disk(attempt_dir)
     }
 
     fn read_attempt_process_group_memory(&self, pgid: u32) -> Option<u64> {
@@ -460,6 +458,12 @@ impl SampleProbe for SystemProbe {
             graveyard_pending_bytes: self.graveyard.pending_bytes(),
         })
     }
+}
+
+pub(crate) fn read_attempt_disk(attempt_dir: &Path) -> Option<u64> {
+    gang_os::fs::usage(attempt_dir)
+        .ok()
+        .map(gang_types::Bytes::get)
 }
 
 /// Parses a single decimal `u64` from a `cgroup` interface file (`memory.current`, `memory.peak`).

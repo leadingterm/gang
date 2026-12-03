@@ -230,8 +230,8 @@ impl LearnedBounds {
     }
 }
 
-/// Resolves each dimension from exact history or its cold default, with package and mnemonic
-/// CPU fallbacks for named targets (§5.3 step 4).
+/// Resolves each dimension across exact keys. Actions without exact history use sibling CPU
+/// and cold-start defaults (§5.3 step 4).
 #[must_use]
 pub fn lookup_learned_or_cold_start(
     sketch: &mut ResourceSketch,
@@ -286,10 +286,12 @@ pub(crate) fn lookup_bounded_history(
     let mut cpu = 0;
     let mut memory_kb = 0;
     let mut disk_kb = 0;
+    let mut has_exact_history = false;
     for key in exact_keys.into_iter().flatten() {
         let Some(mut entry) = sketch.lookup(&key, now_s) else {
             continue;
         };
+        has_exact_history = true;
         entry.clamp_memory_ceiling(bounds.memory_ceiling_kb);
         let shaped = sketch.shape(&entry);
         if cpu == 0 {
@@ -307,16 +309,14 @@ pub(crate) fn lookup_bounded_history(
             break;
         }
     }
-    if cpu == 0
-        && let (Some(target), Some(mnemonic)) = (target, mnemonic)
-    {
+    if !has_exact_history && let (Some(target), Some(mnemonic)) = (target, mnemonic) {
         cpu = sketch
             .sibling_cpu(target, mnemonic, now_s)
             .unwrap_or(0)
             .min(bounds.cpu_ceiling_millicores.unwrap_or(u64::MAX));
     }
     let with_cold_default = |learned, floor: Option<u64>, default| {
-        if learned == 0 && cold_start.enabled && floor.is_none() {
+        if !has_exact_history && learned == 0 && cold_start.enabled && floor.is_none() {
             default
         } else {
             learned
@@ -946,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn targetless_actions_keep_command_history_and_cold_defaults_after_named_siblings() {
+    fn targetless_actions_preserve_legacy_exact_history_and_cold_misses() {
         let mut sketch = test_sketch();
         let cold = ColdStartTuning::default();
         let command = SketchKey::for_attempt(None, None, "cmd1");
@@ -982,7 +982,26 @@ mod tests {
         let known = estimate("cmd1");
         assert_eq!(known.cpu_millicores, 1_200);
         assert_eq!(known.memory, Bytes::kib(120_000));
-        assert_eq!(known.disk, Bytes::gib(4));
+        assert_eq!(
+            known.disk,
+            Bytes::new(0),
+            "legacy exact history had no disk measurement"
+        );
+        let catalog =
+            FleetCatalog::try_new(vec![fleet("worker", Isa::X86_64, 8, 16, 100, None, false)])
+                .expect("catalog");
+        let admitted = catalog.admit(std::iter::empty()).expect("admitted");
+        let fit = fit_reservation(
+            &catalog,
+            admitted,
+            &BTreeMap::new(),
+            ClientFloors::default(),
+            known,
+            MinReservation::from_units(64 * 1024),
+            DiskMinReservation::from_units(1024 * 1024),
+        )
+        .expect("legacy action fits");
+        assert_eq!(fit.reservation.disk, Bytes::new(0));
         let unknown = estimate("cmd2");
         assert_eq!(unknown.cpu_millicores, 250);
         assert_eq!(unknown.memory, Bytes::gib(4));

@@ -2013,24 +2013,31 @@ mod tests {
 
     #[test]
     fn queued_priority_uses_its_cpu_budget_on_a_saturated_worker() {
-        for (running_priority, queued_priority, dispatches) in [
-            (10, 200, true),
-            (10, 100, true),
-            (10, 10, false),
-            (100, 200, false),
-            (100, 100, false),
-            (200, 200, false),
+        for (running_priority, queued_priority, has_floor, dispatches) in [
+            (10, 200, true, true),
+            (10, 100, true, true),
+            (10, 10, true, false),
+            (100, 200, true, false),
+            (100, 200, false, true),
+            (100, 100, true, false),
+            (200, 200, true, false),
         ] {
             let catalog = whole_worker_catalog();
-            let mut sched = make_scheduler(&catalog, default_policy());
+            let mut policy = default_policy();
+            if !has_floor {
+                policy.actions.cold_start.cpu_millicores = NonZeroU32::MIN.saturating_add(14_999);
+            }
+            let mut sched = make_scheduler(&catalog, policy);
             let mut out = Effects::new();
             let mut reg = worker_reg("small", "i-priority", 1, 15_000, 60, 1_000);
             reg.ceilings.cpu_millicores = 15_000;
             let worker = sched.register(now(1), reg, &mut out).expect("worker");
             let mut first = exec_req("operations/running", b"running", running_priority);
-            first
-                .platform_properties
-                .insert(property::CPU_COUNT.to_owned(), "15".to_owned());
+            if has_floor {
+                first
+                    .platform_properties
+                    .insert(property::CPU_COUNT.to_owned(), "15".to_owned());
+            }
             sched.execute(now(2), first, &mut out).expect("running");
             let (_, _, attempt_id, _) = extract_assign(&out).expect("first assignment");
             let seq = sched
@@ -2040,19 +2047,23 @@ mod tests {
                 .last_assigned_seq;
             out.clear();
             sched.on_worker(now(3), worker, WorkerEvent::Accept { attempt_id }, &mut out);
-            let queued = sched
-                .execute(
-                    now(4),
-                    exec_req("operations/queued", b"queued", queued_priority),
-                    &mut out,
-                )
-                .expect("queued");
+            let mut next = exec_req("operations/queued", b"queued", queued_priority);
+            if !has_floor {
+                next.platform_properties
+                    .insert(property::CPU_COUNT.to_owned(), "1".to_owned());
+            }
+            let queued = sched.execute(now(4), next, &mut out).expect("queued");
             assert!(extract_assign(&out).is_none());
 
+            let elastic = !has_floor || running_priority == 10;
             let budget = |tier| crate::TierCpuLoad {
                 observed_millicores: if tier > running_priority { 0 } else { 14_900 },
                 saturated: tier <= running_priority,
-                elastic_millicores: 0,
+                elastic_millicores: if elastic && tier <= running_priority {
+                    14_900
+                } else {
+                    0
+                },
             };
             sched.on_worker(
                 now(5),
@@ -2063,11 +2074,7 @@ mod tests {
                     inflight: Vec::new(),
                     load: Some(crate::WorkerLoadSnapshot {
                         observed_cpu_millicores: 14_900,
-                        non_guaranteed_observed_cpu_millicores: if running_priority == 10 {
-                            14_900
-                        } else {
-                            0
-                        },
+                        non_guaranteed_observed_cpu_millicores: if elastic { 14_900 } else { 0 },
                         cpu_psi_percent: 20,
                         cpu_saturated: true,
                         reclaimable_cpu_millicores: 0,
@@ -2082,7 +2089,7 @@ mod tests {
                 &mut out,
             );
             assert_eq!(out.iter().any(|effect| matches!(effect, Effect::AssignWorker { operation, .. } if *operation == queued)), dispatches,
-                "running priority {running_priority}, incoming priority {queued_priority}");
+                "running priority {running_priority}, incoming priority {queued_priority}, floor {has_floor}");
         }
     }
 

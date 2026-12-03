@@ -439,6 +439,8 @@ impl SketchKey {
 const MIN_SIBLING_TARGETS: usize = 5;
 const MAX_SIBLING_TARGETS: usize = 16;
 const MAX_SIBLING_PERCENTILE: usize = 80;
+const MAX_SIBLING_COHORTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1023);
+const SIBLING_INDEX_BYTES: u64 = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SiblingKey {
@@ -485,8 +487,7 @@ fn sibling_charge(key: &SiblingKey, targets: &[Arc<str>]) -> u64 {
 
 impl SiblingIndex {
     fn remember(&mut self, key: SiblingKey, target: &Arc<str>) {
-        let allowance = self.groups.cap().get() as u64 * ENTRY_BYTES;
-        if sibling_charge(&key, std::slice::from_ref(target)) > allowance {
+        if sibling_charge(&key, std::slice::from_ref(target)) > SIBLING_INDEX_BYTES {
             return;
         }
         let mut targets = self.groups.pop(&key).map_or_else(
@@ -503,11 +504,13 @@ impl SiblingIndex {
         }
         targets.push(Arc::clone(target));
         let mut charge = sibling_charge(&key, &targets);
-        while charge > allowance {
+        while charge > SIBLING_INDEX_BYTES {
             targets.remove(0);
             charge = sibling_charge(&key, &targets);
         }
-        while self.bytes + charge > allowance || self.groups.len() == self.groups.cap().get() {
+        while self.bytes + charge > SIBLING_INDEX_BYTES
+            || self.groups.len() == self.groups.cap().get()
+        {
             let Some((removed, members)) = self.groups.pop_lru() else {
                 break;
             };
@@ -868,7 +871,7 @@ impl Inner {
 /// Bounded per-key resource measurement sketch across three `LRU` families.
 pub struct ResourceSketch {
     shards: Box<[Inner]>,
-    siblings: Option<SiblingIndex>,
+    siblings: SiblingIndex,
     hasher: BuildHasherDefault<DefaultHasher>,
     policy: Policy,
     window: Duration,
@@ -902,12 +905,10 @@ impl ResourceSketch {
     /// family capacity). Passing `1` yields a single deterministic `LRU` order.
     #[must_use]
     pub fn with_shards(policy: Policy, budget: Budget, window: Duration, shards: usize) -> Self {
-        let sibling_slots = budget.mnemonic / 2;
-        let mnemonic_slots = budget.mnemonic - sibling_slots;
         let shards = shards.clamp(1, SHARDS).min(
             budget
                 .target
-                .min(mnemonic_slots)
+                .min(budget.mnemonic)
                 .min(budget.command)
                 .min(budget.probation)
                 .max(1),
@@ -919,7 +920,7 @@ impl ResourceSketch {
             .map(|shard| Inner {
                 families: [
                     cache(per(budget.target, shard)),
-                    cache(per(mnemonic_slots, shard)),
+                    cache(per(budget.mnemonic, shard)),
                     cache(per(budget.command, shard)),
                 ],
                 probation: LruMap::new(
@@ -933,10 +934,10 @@ impl ResourceSketch {
             .collect();
         Self {
             shards: inners,
-            siblings: NonZeroUsize::new(sibling_slots).map(|cap| SiblingIndex {
-                groups: LruMap::new(cap),
+            siblings: SiblingIndex {
+                groups: LruMap::new(MAX_SIBLING_COHORTS),
                 bytes: 0,
-            }),
+            },
             hasher: BuildHasherDefault::default(),
             policy,
             window,
@@ -998,10 +999,8 @@ impl ResourceSketch {
 
     /// Removes all learned entries and probation while retaining cumulative statistics.
     pub fn clear(&mut self) {
-        if let Some(siblings) = &mut self.siblings {
-            siblings.groups.clear();
-            siblings.bytes = 0;
-        }
+        self.siblings.groups.clear();
+        self.siblings.bytes = 0;
         for inner in &mut self.shards {
             for family in &mut inner.families {
                 family.clear();
@@ -1085,25 +1084,24 @@ impl ResourceSketch {
     }
 
     fn index_sibling(&mut self, key: &SketchKey) {
-        if let (
-            Some(index),
-            SketchKey::Target {
-                target,
-                mnemonic: Some(mnemonic),
-            },
-        ) = (&mut self.siblings, key)
+        if let SketchKey::Target {
+            target,
+            mnemonic: Some(mnemonic),
+        } = key
         {
             for group in SiblingKey::for_target(target, mnemonic)
                 .into_iter()
                 .flatten()
             {
-                index.remember(group, target);
+                self.siblings.remember(group, target);
             }
         }
     }
 
     pub(crate) fn sibling_cpu(&self, target: &str, mnemonic: &str, now_s: u64) -> Option<u64> {
-        let index = self.siblings.as_ref().filter(|_| self.policy.reserve_cpu)?;
+        if !self.policy.reserve_cpu {
+            return None;
+        }
         let mnemonic: Arc<str> = Arc::from(mnemonic);
         let window_s = self.window_s();
         let period = now_s / Entry::half_s(window_s);
@@ -1113,7 +1111,7 @@ impl ResourceSketch {
             .into_iter()
             .flatten()
         {
-            let Some(targets) = index.groups.peek(&group) else {
+            let Some(targets) = self.siblings.groups.peek(&group) else {
                 continue;
             };
             let mut values = [0; MAX_SIBLING_TARGETS];
@@ -2258,6 +2256,42 @@ mod tests {
                 .killed_peak_memory_kb,
             122 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn sibling_index_does_not_evict_exact_mnemonic_history() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(0, 50, Vec::new()),
+            Budget {
+                target: 8,
+                ..small_budget()
+            },
+            Duration::from_secs(100),
+            1,
+        );
+        let exact = ["Tlc", "Rustc", "Test", "Link"]
+            .map(|mnemonic| SketchKey::for_attempt(None, Some(mnemonic), ""));
+        let sample = Observation {
+            cpu_millicores: Some(1_000),
+            now_s: 10,
+            ..Observation::default()
+        };
+        for key in &exact {
+            assert!(sketch.observe(key.clone(), &sample));
+        }
+        for index in 0..5 {
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
+                &sample,
+            ));
+        }
+        assert_eq!(sketch.sibling_cpu("//pkg:new", "Tlc", 11), Some(1_000));
+        for key in exact {
+            assert!(
+                sketch.lookup(&key, 11).is_some(),
+                "exact history evicted: {key:?}"
+            );
+        }
     }
 
     #[test]
