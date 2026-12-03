@@ -68,11 +68,16 @@ class QueueCiTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "output"
             self.assertEqual(queue_ci.main(["cache", "--sha", SHA, "--github-output", str(path)], self.api), 0)
-            self.assertEqual(path.read_text(), f"run-id=1\ntree-sha={TREE}\nx86-working-set-artifact-ids=3,4,5,6,7\narm-working-set-artifact-ids=8,9,10\n")
+            self.assertEqual(
+                path.read_text(),
+                f"run-id=1\ntree-sha={TREE}\nx86-working-set-artifact-ids=3,4,5,6,7\n"
+                "arm-working-set-artifact-ids=8,9\nx86-opt-working-set-artifact-id=10\n"
+                "arm-opt-working-set-artifact-id=11\n",
+            )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "output"
             self.assertEqual(queue_ci.main(["release", "--sha", SHA, "--github-output", str(path)], self.api), 0)
-            self.assertEqual(path.read_text(), f"run-id=1\ntree-sha={TREE}\nrelease-artifact-ids=1,2,11,12\n")
+            self.assertEqual(path.read_text(), f"run-id=1\ntree-sha={TREE}\nrelease-artifact-ids=1,2,12,13\n")
 
     def test_invalid_sha_and_ancestry(self):
         for sha in ("A" * 40, "a" * 39, "a" * 41):
@@ -153,7 +158,7 @@ class QueueCiTest(unittest.TestCase):
         macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
         macos.update(status="in_progress", conclusion=None)
         with patch.object(queue_ci.time, "sleep", side_effect=lambda _: macos.update(status="completed", conclusion="success")) as wait:
-            self.assertEqual(self.select_release().artifact_ids, (1, 2, 11, 12))
+            self.assertEqual(self.select_release().artifact_ids, (1, 2, 12, 13))
             wait.assert_called_once_with(queue_ci.MACOS_POLL_SECONDS)
 
     def test_changed_required_check_is_named_after_macos_wait(self):
@@ -212,9 +217,9 @@ class QueueCiTest(unittest.TestCase):
             with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, "macos.*unexpired.*darwin"):
                 self.select_release()
 
-    def test_arm_working_sets_missing_or_duplicate_fail_closed(self):
+    def test_working_sets_missing_or_duplicate_fail_closed(self):
         original = copy.deepcopy(self.api.artifacts[1])
-        for name in queue_ci.ARM_WORKING:
+        for name in queue_ci.WORKING:
             with self.subTest(name=name):
                 self.api.artifacts[1] = [artifact for artifact in copy.deepcopy(original) if artifact["name"] != name]
                 self.rejected()

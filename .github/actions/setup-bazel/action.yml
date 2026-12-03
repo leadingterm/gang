@@ -10,6 +10,9 @@ inputs:
   restore-only:
     description: Restore without saving a cache.
     default: 'false'
+  compilation-mode:
+    description: Bazel compilation mode (fastbuild for checks, opt for release bundles).
+    default: fastbuild
 runs:
   using: composite
   steps:
@@ -21,13 +24,19 @@ runs:
         CACHE_JOB: ${{ inputs.cache-job || github.job }}
         OS: ${{ runner.os }}
         ARCH: ${{ runner.arch }}
+        COMPILATION_MODE: ${{ inputs.compilation-mode }}
         INPUTS: ${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'flake.lock') }}
         EVENT: ${{ github.event_name }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         SHA: ${{ github.sha }}
         RUN: ${{ github.run_id }}-${{ github.run_attempt }}
       run: |
-        platform="bazel-v3-$CACHE_JOB-$OS-$ARCH"
+        case "$COMPILATION_MODE" in
+          fastbuild) config=ci ;;
+          opt) config=release ;;
+          *) printf 'Unsupported Bazel compilation mode: %s\n' "$COMPILATION_MODE" >&2; exit 2 ;;
+        esac
+        platform="bazel-v3-$CACHE_JOB-$OS-$ARCH-$COMPILATION_MODE"
         scope=default
         suffix=$RUN
         if [[ $EVENT == pull_request ]]; then
@@ -39,6 +48,7 @@ runs:
           echo "BAZEL_REPOSITORY_CACHE=$HOME/.cache/bazel-repository"
           echo "BAZEL_DISK_CACHE_KEY=$platform-$scope-$INPUTS-$suffix"
           echo "BAZEL_CACHE_JOB=$CACHE_JOB"
+          echo "BAZEL_CONFIG=$config"
           echo "BAZEL_DISK_CACHE_EPOCH=$RUNNER_TEMP/bazel-disk-cache-epoch"
         } >> "$GITHUB_ENV"
         {
@@ -54,18 +64,16 @@ runs:
     - name: Configure Bazel for this runner
       shell: bash
       env:
-        EVENT: ${{ github.event_name }}
+        OS: ${{ runner.os }}
       run: |
-        config=ci
-        if [[ $EVENT == merge_group ]]; then config=release; fi
-        zig_cache=/var/tmp/zig-cache
+        zig_cache=/tmp/zig-cache
+        if [[ $OS == macOS ]]; then zig_cache=/var/tmp/zig-cache; fi
         mkdir -p "$zig_cache"
         cat > "$HOME/.bazelrc" <<EOF
-        build --config=$config
+        build --config=$BAZEL_CONFIG
         build --config=local
         build --disk_cache=$BAZEL_DISK_CACHE
         build --repository_cache=$BAZEL_REPOSITORY_CACHE
-        build --repo_env=HERMETIC_CC_TOOLCHAIN_CACHE_PREFIX=$zig_cache
         build --sandbox_writable_path=$zig_cache
         EOF
     # Only canonical Linux architecture caches use shared storage; other jobs keep local caches.

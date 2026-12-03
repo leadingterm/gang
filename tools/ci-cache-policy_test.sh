@@ -57,8 +57,13 @@ yq -o=json '.' "$promotion" | jq -e '
   ([.jobs.promote.steps[] | select(.uses == "./.github/actions/setup-nix") |
     .with["cache-save"]] == ["true"]) and
   ([.jobs.promote.steps[] | select(.uses == "./.github/actions/setup-bazel") |
-    .with["cache-job"]] == ["${{ matrix.cache-job }}"]) and
-  (.jobs.promote.strategy.matrix.include == [{"arch":"x86", "cache-job":"linux-x86_64"}, {"arch":"arm", "cache-job":"linux-arm64"}]) and
+    [.with["cache-job"], .with["compilation-mode"]]] == [["${{ matrix.cache-job }}", "${{ matrix.compilation-mode }}"]]) and
+  (.jobs.promote.strategy.matrix.include == [
+    {"arch":"x86", "cache-job":"linux-x86_64", "cache-set":"x86", "compilation-mode":"fastbuild"},
+    {"arch":"arm", "cache-job":"linux-arm64", "cache-set":"arm", "compilation-mode":"fastbuild"},
+    {"arch":"x86", "cache-job":"linux-x86_64", "cache-set":"x86-opt", "compilation-mode":"opt"},
+    {"arch":"arm", "cache-job":"linux-arm64", "cache-set":"arm-opt", "compilation-mode":"opt"}
+  ]) and
   ([.jobs.select.steps[] | select(.name == "Select qualified queue run") |
     .run | contains("tools/queue_ci.py cache ")] == [true]) and
   ([.jobs.promote.steps[] | .run // "" | select(test("bazel (build|test)"))] | length == 0)
@@ -75,6 +80,8 @@ mark_body="$scratch/mark-start.sh"
 yq -er '.runs.steps[] | select(.name == "Mark the start of the build") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$mark_body"
 configure_body="$scratch/configure-bazel.sh"
 yq -er '.runs.steps[] | select(.name == "Configure Bazel for this runner") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$configure_body"
+name_body="$scratch/name-bazel.sh"
+yq -er '.runs.steps[] | select(.id == "name") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$name_body"
 bazel_base=$(yq -er '.runs.steps[] | select(.id == "base") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
 bazel_pr=$(yq -er '.runs.steps[] | select(.id == "pr") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
 bazel_restore=$(yq -er '.runs.steps[] | select(.id == "restore") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
@@ -201,13 +208,21 @@ export JOB=cache-x86_64 BAZEL_CACHE_JOB=linux-x86_64
 export CACHE_HIT=false PR_CACHE_HIT=false RESTORE_ONLY=false CACHE_SAVE=true CACHE_SHELL=
 
 mkdir "$scratch/bazel-home"
-for event_mode in 'pull_request ci' 'merge_group release' 'push ci'; do
-  read -r event mode <<<"$event_mode"
+for event_mode in 'pull_request fastbuild ci' 'merge_group fastbuild ci' 'merge_group opt release' 'push fastbuild ci' 'push opt release'; do
+  read -r event compilation_mode mode <<<"$event_mode"
   cases=$((cases + 1))
-  if ! HOME="$scratch/bazel-home" EVENT="$event" BAZEL_DISK_CACHE="$scratch/disk" BAZEL_REPOSITORY_CACHE="$scratch/repository" \
-    bash --noprofile --norc -eu -c 'mkdir() { [[ $# == 2 && $1 == -p && $2 == /var/tmp/zig-cache ]]; }; source "$1"' bash "$configure_body" ||
+  : >"$scratch/name.env"
+  : >"$scratch/name.output"
+  if ! HOME="$scratch/bazel-home" RUNNER_TEMP="$scratch" EVENT="$event" COMPILATION_MODE="$compilation_mode" \
+    CACHE_JOB=linux-x86_64 INPUTS=inputs RUN=run PR_NUMBER=1 SHA=sha \
+    GITHUB_ENV="$scratch/name.env" GITHUB_OUTPUT="$scratch/name.output" bash -eu "$name_body" ||
+    ! grep -qx "BAZEL_CONFIG=$mode" "$scratch/name.env" ||
+    ! grep -Eq "^BAZEL_DISK_CACHE_KEY=bazel-v3-linux-x86_64-Linux-X64-$compilation_mode-" "$scratch/name.env" ||
+    ! awk -F= -v mode="-$compilation_mode-" 'index($2, mode)==0 { exit 1 } END { if (NR!=4) exit 1 }' "$scratch/name.output" ||
+    ! HOME="$scratch/bazel-home" BAZEL_CONFIG="$mode" BAZEL_DISK_CACHE="$scratch/disk" BAZEL_REPOSITORY_CACHE="$scratch/repository" \
+    bash --noprofile --norc -eu -c 'mkdir() { [[ $# == 2 && $1 == -p && $2 == /tmp/zig-cache ]]; }; source "$1"' bash "$configure_body" ||
     ! grep -qx "build --config=$mode" "$scratch/bazel-home/.bazelrc"; then
-    printf 'FAIL: Bazel config for %s must be %s\n' "$event" "$mode" >&2
+    printf 'FAIL: Bazel config and cache keys for %s, %s\n' "$event" "$compilation_mode" >&2
     failures=$((failures + 1))
   fi
 done

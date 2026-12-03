@@ -1,7 +1,16 @@
-load(":compile.bzl", "opentofu_compile")
+load(":compile.bzl", "opentofu_compile", "opentofu_regression_test")
 load(":defs.bzl", "opentofu_runtime", "opentofu_toolchain_file")
 
-exports_files(["defs.bzl"])
+_GO_SDK = select({
+    "//bazel/platforms:linux_arm64": "@opentofu_go_linux_arm64//file:go.tar.gz",
+    "//bazel/platforms:linux_x86_64": "@opentofu_go_linux_x86_64//file:go.tar.gz",
+    "//bazel/platforms:macos_arm64": "@opentofu_go_darwin_arm64//file:go.tar.gz",
+})
+
+exports_files([
+    "archive.go",
+    "defs.bzl",
+])
 
 toolchain_type(
     name = "toolchain_type",
@@ -26,11 +35,13 @@ opentofu_runtime(
 
 opentofu_compile(
     name = "tofu_binary",
-    sdk = select({
-        "//bazel/platforms:linux_arm64": "@opentofu_go_linux_arm64//file:go.tar.gz",
-        "//bazel/platforms:linux_x86_64": "@opentofu_go_linux_x86_64//file:go.tar.gz",
-        "//bazel/platforms:macos_arm64": "@opentofu_go_darwin_arm64//file:go.tar.gz",
-    }),
+    sdk = _GO_SDK,
+    source = "@opentofu_source//:source.tar",
+)
+
+opentofu_regression_test(
+    name = "regression_test",
+    sdk = _GO_SDK,
     source = "@opentofu_source//:source.tar",
 )
 
