@@ -2001,6 +2001,24 @@ mod tests {
         release: tokio::sync::watch::Receiver<bool>,
     }
 
+    impl HydrationStore {
+        async fn release_full_window(
+            &self,
+            expected: NonZeroUsize,
+            release: &tokio::sync::watch::Sender<bool>,
+        ) {
+            use std::sync::atomic::Ordering::Relaxed;
+
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            assert_eq!(
+                self.file_reads.load(Relaxed),
+                expected.get(),
+                "cold shared tree must start exactly one full window before any file read completes",
+            );
+            release.send_replace(true);
+        }
+    }
+
     impl gang_spi::ContentStore for HydrationStore {
         async fn find_missing(
             &self,
@@ -2070,9 +2088,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cold_shared_toolchain_hydration() -> TestResult {
-        use std::sync::atomic::Ordering::Relaxed;
-        use std::time::Duration;
-
         const LEVELS: u32 = 32;
         const FILES_PER_LEVEL: u32 = 128;
         const ATTEMPTS: u32 = 9;
@@ -2142,19 +2157,11 @@ mod tests {
             .iter()
             .zip(&stores)
             .map(|(assign, store)| stage_bound(assign, store));
-        let observe_blocked_reads = async {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            let blocked_reads = tiered.slow().file_reads.load(Relaxed);
-            assert_eq!(
-                blocked_reads,
-                config.download_concurrency.get(),
-                "cold shared tree must start exactly one full window before any file read completes",
-            );
-            release.send_replace(true);
-        };
         let (staged, ()) = tokio::join!(
             futures::future::try_join_all(staging),
-            observe_blocked_reads
+            tiered
+                .slow()
+                .release_full_window(config.download_concurrency, &release)
         );
         let staged = staged?;
         let warm_store = tiered.track_reads();
