@@ -34,6 +34,8 @@ The flake devShell is the supported build entry point: it supplies Bazel and act
 Use `--config=local` for local builds and tests to select the pinned Nix shell and tools and restrict execution to local strategies. On macOS, local actions additionally see `/usr/bin` for Apple's toolchain.
 Do not use `--config=local` on remote clients: its host-specific Nix store paths are not available on workers, and it prevents remote execution. Repository rules see the client's environment (`--incompatible_repo_env_ignores_action_env` in `.bazelrc`), so the local actions' pinned `PATH` never hides the host toolchain that `cc_configure` needs on macOS.
 
+Every Bazel configuration caps the client-side server's JVM heap at 3 GiB and shuts it down after 60 seconds idle. Agents run Bazel under `nice -n 15`.
+
 ```sh
 nix develop -c bazel build --config=local //...
 nix develop -c bazel test --config=local //...

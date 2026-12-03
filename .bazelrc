@@ -1,3 +1,7 @@
+# Bound each Bazel server's heap and stop it after one minute idle, in every configuration.
+startup --host_jvm_args=-Xmx3g
+startup --max_idle_secs=60
+
 common --enable_bzlmod
 common --enable_platform_specific_config
 common --lockfile_mode=error
