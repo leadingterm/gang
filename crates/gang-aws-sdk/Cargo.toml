@@ -21,4 +21,5 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+aws-smithy-runtime-api = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }

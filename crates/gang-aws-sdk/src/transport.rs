@@ -166,14 +166,16 @@ mod tests {
     use std::time::Duration;
 
     use aws_smithy_runtime_api::client::http::{
-        HttpConnector, HttpConnectorFuture, SharedHttpConnector,
+        HttpClient as _, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
+        SharedHttpConnector, http_client_fn,
     };
     use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+    use aws_smithy_runtime_api::client::runtime_components::RuntimeComponentsBuilder;
     use aws_smithy_types::body::SdkBody;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::runtime::{Handle, Id};
 
-    use super::OwnedConnector;
+    use super::OwnedClient;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Operation {
@@ -212,19 +214,26 @@ mod tests {
         let control_id = control.handle().id();
         let data_id = data.handle().id();
         let (events, recorded) = mpsc::channel();
-        let connector = OwnedConnector {
-            inner: SharedHttpConnector::new(RecordingConnector {
-                inner: SharedHttpConnector::new(
-                    aws_smithy_http_client::Connector::builder()
-                        .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
-                            aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
-                        ))
-                        .build(),
-                ),
-                events,
-            }),
-            owner: control.handle().clone(),
+        let sdk = SharedHttpConnector::new(
+            aws_smithy_http_client::Connector::builder()
+                .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
+                    aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
+                ))
+                .build(),
+        );
+        let inner = http_client_fn(move |_, _| {
+            SharedHttpConnector::new(RecordingConnector {
+                inner: sdk.clone(),
+                events: events.clone(),
+            })
+        });
+        let client = OwnedClient {
+            inner,
+            owner: data.handle().clone(),
         };
+        let components = RuntimeComponentsBuilder::for_tests().build()?;
+        let connector =
+            client.http_connector(&HttpConnectorSettings::builder().build(), &components);
         control.block_on(async {
             tokio::time::timeout(Duration::from_secs(15), async {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

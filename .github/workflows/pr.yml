@@ -29,6 +29,13 @@ jobs:
       - uses: ./.github/actions/setup-bazel
         with:
           cache-job: linux-x86_64
+      - name: Repin test feature
+        run: |
+          CARGO_BAZEL_REPIN=true bazel mod deps --lockfile_mode=update
+          git diff -- Cargo.lock Cargo.Bazel.lock MODULE.bazel.lock
+      - name: Check connector runtime mutation
+        run: |
+          bazel test --config=ci -c fastbuild //crates/gang-aws-sdk:gang_aws_sdk_unit_test
       - name: Run PR preflight
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
