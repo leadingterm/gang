@@ -2270,25 +2270,29 @@ pub(crate) mod tests {
         })
     }
 
+    fn cordoning_action_pool(root: &Path) -> io::Result<ActionMemoryPool> {
+        let cgroup = root.join("actions");
+        fs::create_dir(&cgroup)?;
+        Ok(ActionMemoryPool {
+            cgroup,
+            capacity: NonZeroBytes::gib(1),
+            cleanup: gang_spi::CgroupCleanup {
+                max_retries: 0,
+                cordon_limit: std::num::NonZeroU16::MIN,
+                ..gang_spi::CgroupCleanup::default()
+            },
+            completion_drain: Duration::ZERO,
+            removal_poll: gang_types::NonZeroDuration::from_millis(1),
+        })
+    }
+
     #[test]
     fn cleanup_cordon_declines_new_work_and_exits_after_active_attempt() -> TestResult {
         run_gated(async {
             let tmp = TempDir::new()?;
             let root = tmp.path().canonicalize()?;
-            let pool = root.join("actions");
-            fs::create_dir(&pool)?;
             let mut spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
-            let action_pool = ActionMemoryPool {
-                cgroup: pool.clone(),
-                capacity: NonZeroBytes::gib(1),
-                cleanup: gang_spi::CgroupCleanup {
-                    max_retries: 0,
-                    cordon_limit: std::num::NonZeroU16::MIN,
-                    ..gang_spi::CgroupCleanup::default()
-                },
-                completion_drain: Duration::ZERO,
-                removal_poll: gang_types::NonZeroDuration::from_millis(1),
-            };
+            let action_pool = cordoning_action_pool(&root)?;
             spec.memory_pool = Some(action_pool.clone());
             let content = Arc::new(BlockedOutputStore::default());
             let (digest, action, command) = seed_action_in_store(
@@ -2332,7 +2336,7 @@ pub(crate) mod tests {
             expect_accept_and_executed(&mut old_rx, attempt).await?;
             tokio::time::timeout(Duration::from_secs(5), content.entered.notified()).await?;
 
-            let scope = pool.join("123-456-0");
+            let scope = action_pool.cgroup.join("123-456-0");
             fs::create_dir(&scope)?;
             fs::write(scope.join("still-busy"), b"unreclaimable")?;
             assert!(

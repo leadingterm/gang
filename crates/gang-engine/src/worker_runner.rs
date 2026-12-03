@@ -1598,7 +1598,7 @@ mod tests {
             let creator = child.id().ok_or("missing wrapper PID")?;
             let channel = side_channel.dir().to_path_buf();
             let mut guard = WrapperGuard::new();
-            guard.live.insert(LiveWrapper {
+            guard.live = Some(LiveWrapper {
                 handoff: ScopeHandoff::for_child(Some(creator), Some((&graveyard, &pool))),
                 group: ProcessGroup::of(&child),
                 child,
