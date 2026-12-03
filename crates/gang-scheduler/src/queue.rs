@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use gang_clock::Tick;
 use gang_config::HeadroomTuning;
-use gang_types::{FleetCountError, FleetSet, MAX_FLEETS};
+use gang_types::{ActionResources, FleetCountError, FleetSet, MAX_FLEETS};
 
 use crate::operations::OperationKey;
 use crate::qos::PriorityTier;
@@ -51,9 +51,6 @@ impl FleetQueue {
         let tier = PriorityTier::from_priority(entry.priority.0).dispatch_index();
         self.tiers[tier].remove(entry);
         let slot = &mut self.headroom[tier];
-        if slot.hold.is_some_and(|hold| hold.head == *entry) {
-            slot.hold = None;
-        }
         if self.tiers[tier].is_empty() {
             slot.check_at = None;
         }
@@ -198,13 +195,13 @@ impl QueueKey {
 struct HeadroomHold {
     head: QueueKey,
     worker: WorkerKey,
-    expires: Tick,
+    expires: Option<Tick>,
+    least_shortfall: ActionResources,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct HeadroomSlot {
     hold: Option<HeadroomHold>,
-    retry_at: Tick,
     check_at: Option<Tick>,
 }
 
@@ -213,10 +210,43 @@ struct HeadroomSlot {
 pub struct HeadroomEvents {
     /// Holds installed on a worker.
     pub started: u64,
-    /// Holds that timed out without dispatching their head.
+    /// Stalled intervals that expired and renewed without releasing the worker.
     pub expired: u64,
     /// Holds released by dispatch of their head.
     pub dispatched: u64,
+    /// Holds whose action left the queue or was reindexed.
+    pub removed: u64,
+    /// Holds invalidated by worker or action eligibility changes.
+    pub ineligible: u64,
+    /// Holds relinquished to leave an unheld worker after capacity shrank.
+    pub capacity: u64,
+    /// Holds displaced by an entitled Gate head at the fleet's cap.
+    pub displaced: u64,
+}
+
+impl HeadroomEvents {
+    /// All transition counters and their metric labels.
+    #[must_use]
+    pub const fn counts(self) -> [(&'static str, u64); 7] {
+        [
+            ("started", self.started),
+            ("expired", self.expired),
+            ("dispatched", self.dispatched),
+            ("removed", self.removed),
+            ("ineligible", self.ineligible),
+            ("capacity", self.capacity),
+            ("displaced", self.displaced),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum HeadroomRelease {
+    Dispatched,
+    Removed,
+    Ineligible,
+    Capacity,
+    Displaced,
 }
 
 /// Global and per-fleet priority queue indices for queued operations.
@@ -230,6 +260,7 @@ pub struct OperationQueue {
     global: BTreeSet<QueueKey>,
     by_fleet: Vec<FleetQueue>,
     headroom_tuning: HeadroomTuning,
+    headroom_scan_limit: usize,
     headroom_now: Tick,
     headroom_events: [HeadroomEvents; PriorityTier::DISPATCH_ORDER.len()],
 }
@@ -240,6 +271,7 @@ impl Default for OperationQueue {
             global: BTreeSet::new(),
             by_fleet: vec![FleetQueue::default(); MAX_FLEETS],
             headroom_tuning: HeadroomTuning::default(),
+            headroom_scan_limit: 256,
             headroom_now: Tick::ORIGIN,
             headroom_events: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
         }
@@ -260,6 +292,7 @@ impl OperationQueue {
             global: BTreeSet::new(),
             by_fleet: vec![FleetQueue::default(); fleet_count],
             headroom_tuning: HeadroomTuning::default(),
+            headroom_scan_limit: 256,
             headroom_now: Tick::ORIGIN,
             headroom_events: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
         })
@@ -315,6 +348,7 @@ impl OperationQueue {
         let entry = QueueKey::new(priority, seq, key);
         let removed = self.global.remove(&entry);
         for fleet in candidates {
+            self.release_headroom_for(fleet, entry, HeadroomRelease::Removed);
             if let Some(index) = self.by_fleet.get_mut(fleet) {
                 index.remove(&entry);
             }
@@ -357,10 +391,11 @@ impl OperationQueue {
             return;
         }
         for fleet in old_candidates {
-            if !new_candidates.contains(fleet)
-                && let Some(index) = self.by_fleet.get_mut(fleet)
-            {
-                index.remove(&entry);
+            if !new_candidates.contains(fleet) {
+                self.release_headroom_for(fleet, entry, HeadroomRelease::Ineligible);
+                if let Some(index) = self.by_fleet.get_mut(fleet) {
+                    index.remove(&entry);
+                }
             }
         }
         for fleet in new_candidates {
@@ -392,21 +427,56 @@ impl OperationQueue {
             .filter_map(|slot| slot.hold.map(|hold| (hold.head, hold.worker)))
     }
 
-    pub(crate) fn clear_headroom(&mut self, fleet: usize, tier: PriorityTier) {
-        if let Some(index) = self.by_fleet.get_mut(fleet) {
-            index.headroom[tier.dispatch_index()].hold = None;
+    pub(crate) fn tier_hold(
+        &self,
+        fleet: usize,
+        tier: PriorityTier,
+    ) -> Option<(QueueKey, WorkerKey)> {
+        let hold = self.by_fleet.get(fleet)?.headroom[tier.dispatch_index()].hold?;
+        Some((hold.head, hold.worker))
+    }
+
+    pub(crate) fn clear_headroom(
+        &mut self,
+        fleet: usize,
+        tier: PriorityTier,
+        reason: HeadroomRelease,
+    ) {
+        let Some(index) = self.by_fleet.get_mut(fleet) else {
+            return;
+        };
+        if index.headroom[tier.dispatch_index()].hold.take().is_some() {
+            let events = &mut self.headroom_events[tier.dispatch_index()];
+            let count = match reason {
+                HeadroomRelease::Dispatched => &mut events.dispatched,
+                HeadroomRelease::Removed => &mut events.removed,
+                HeadroomRelease::Ineligible => &mut events.ineligible,
+                HeadroomRelease::Capacity => &mut events.capacity,
+                HeadroomRelease::Displaced => &mut events.displaced,
+            };
+            *count = count.saturating_add(1);
         }
     }
 
-    pub(crate) fn set_headroom_tuning(&mut self, tuning: HeadroomTuning) {
+    fn release_headroom_for(&mut self, fleet: usize, entry: QueueKey, reason: HeadroomRelease) {
+        if self
+            .tier_hold(fleet, entry.tier())
+            .is_some_and(|(head, _)| head == entry)
+        {
+            self.clear_headroom(fleet, entry.tier(), reason);
+        }
+    }
+
+    pub(crate) fn set_headroom_tuning(&mut self, tuning: HeadroomTuning, scan_limit: usize) {
         self.headroom_tuning = tuning;
+        self.headroom_scan_limit = scan_limit;
     }
 
     pub(crate) fn headroom_deadline(&self) -> Option<Tick> {
         self.by_fleet
             .iter()
             .flat_map(|fleet| &fleet.headroom)
-            .filter_map(|slot| slot.hold.map(|hold| hold.expires).or(slot.check_at))
+            .filter_map(|slot| slot.hold.and_then(|hold| hold.expires).or(slot.check_at))
             .min()
     }
 
@@ -418,22 +488,52 @@ impl OperationQueue {
 
     pub(crate) fn advance_headroom(&mut self, now: Tick) {
         self.headroom_now = self.headroom_now.max(now);
-        for index in &mut self.by_fleet {
-            for (tier, slot) in index.headroom.iter_mut().enumerate() {
-                if slot.hold.is_some_and(|hold| hold.expires <= now) {
-                    slot.hold = None;
-                    slot.retry_at = now + self.headroom_tuning.wait.get();
-                    let events = &mut self.headroom_events[tier];
-                    events.expired = events.expired.saturating_add(1);
-                }
-            }
+    }
+
+    pub(crate) fn observe_drain(
+        &mut self,
+        fleet: usize,
+        tier: PriorityTier,
+        shortfall: ActionResources,
+    ) {
+        let Some(hold) = self
+            .by_fleet
+            .get_mut(fleet)
+            .and_then(|index| index.headroom[tier.dispatch_index()].hold.as_mut())
+        else {
+            return;
+        };
+        let Some(expires) = hold.expires else {
+            return;
+        };
+        let least = &mut hold.least_shortfall;
+        let improved = shortfall.cpu_millicores < least.cpu_millicores
+            || shortfall.memory < least.memory
+            || shortfall.disk < least.disk;
+        if improved || expires <= self.headroom_now {
+            hold.expires = Some(self.headroom_now + self.headroom_tuning.max_hold.get());
+        }
+        if improved {
+            least.cpu_millicores = least.cpu_millicores.min(shortfall.cpu_millicores);
+            least.memory = least.memory.min(shortfall.memory);
+            least.disk = least.disk.min(shortfall.disk);
+        } else if expires <= self.headroom_now {
+            let renewals = &mut self.headroom_events[tier.dispatch_index()].expired;
+            *renewals = renewals.saturating_add(1);
         }
     }
 
-    pub(crate) fn tier_head(&self, fleet: usize, tier: PriorityTier) -> Option<QueueKey> {
-        self.by_fleet.get(fleet)?.tiers[tier.dispatch_index()]
-            .first()
+    pub(crate) fn aging_candidates(
+        &self,
+        fleet: usize,
+        tier: PriorityTier,
+    ) -> impl Iterator<Item = QueueKey> + '_ {
+        self.by_fleet
+            .get(fleet)
+            .into_iter()
+            .flat_map(move |index| &index.tiers[tier.dispatch_index()])
             .copied()
+            .take(self.headroom_scan_limit)
     }
 
     pub(crate) fn can_age_head(
@@ -448,18 +548,14 @@ impl OperationQueue {
         let slot = &mut index.headroom[tier.dispatch_index()];
         let ready = queued_at
             .filter(|_| slot.hold.is_none())
-            .map(|at| slot.retry_at.max(at + self.headroom_tuning.wait.get()));
+            .map(|at| at + self.headroom_tuning.wait.get());
         slot.check_at = ready.filter(|&ready| ready > self.headroom_now);
         ready.is_some_and(|ready| ready <= self.headroom_now)
     }
 
     pub(crate) fn fulfill_headroom(&mut self, entry: QueueKey, candidates: FleetSet) {
-        if candidates
-            .into_iter()
-            .any(|fleet| self.headrooms(fleet).any(|(head, _)| head == entry))
-        {
-            let events = &mut self.headroom_events[entry.tier().dispatch_index()];
-            events.dispatched = events.dispatched.saturating_add(1);
+        for fleet in candidates {
+            self.release_headroom_for(fleet, entry, HeadroomRelease::Dispatched);
         }
     }
 
@@ -478,11 +574,20 @@ impl OperationQueue {
                 .all(|(i, entries)| entries.is_empty() || index.remaining[i] == 0)
     }
 
-    /// Returns whether `entry` is at the front of this fleet's current fair dispatch order.
-    pub(crate) fn is_fair_head(&self, fleet: usize, entry: QueueKey) -> bool {
+    pub(crate) fn can_hold_headroom(&self, fleet: usize, tier: PriorityTier) -> bool {
+        self.by_fleet
+            .get(fleet)
+            .is_some_and(|index| index.headroom[tier.dispatch_index()].hold.is_none())
+    }
+
+    /// Returns whether a direct arrival may claim an eager hold without skipping its queue prefix.
+    pub(crate) fn is_eager_head(&self, fleet: usize, entry: QueueKey) -> bool {
         let Some(index) = self.by_fleet.get(fleet) else {
             return false;
         };
+        if entry.tier().is_gate() && self.headroom(fleet).is_some() {
+            return index.tiers[entry.tier().dispatch_index()].first() == Some(&entry);
+        }
         index
             .ordered_tiers()
             .into_iter()
@@ -496,29 +601,27 @@ impl OperationQueue {
         fleet: usize,
         entry: QueueKey,
         worker: WorkerKey,
-        require_fair_head: bool,
-    ) -> bool {
-        if require_fair_head && !self.is_fair_head(fleet, entry) {
-            return false;
-        }
+        shortfall: ActionResources,
+    ) {
         let Some(index) = self.by_fleet.get_mut(fleet) else {
-            return false;
+            return;
         };
         let tier = entry.tier().dispatch_index();
         let slot = &mut index.headroom[tier];
-        if slot.hold.is_some() || slot.retry_at > self.headroom_now {
-            return false;
+        if slot.hold.is_some() {
+            return;
         }
-        let expires = self.headroom_now + self.headroom_tuning.max_hold.get();
+        let expires = (!entry.tier().is_gate())
+            .then(|| self.headroom_now + self.headroom_tuning.max_hold.get());
         slot.hold = Some(HeadroomHold {
             head: entry,
             worker,
             expires,
+            least_shortfall: shortfall,
         });
         slot.check_at = None;
         let events = &mut self.headroom_events[tier];
         events.started = events.started.saturating_add(1);
-        true
     }
 
     /// Starts the next scan after the tier that exhausted the inspection budget.

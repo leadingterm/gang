@@ -92,9 +92,9 @@ impl<'de> Deserialize<'de> for SiblingHistoryTuning {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HeadroomTuning {
-    /// Minimum queue age for per-tier protection; also the refill window after expiry.
+    /// Minimum queue age for per-tier protection.
     pub wait: NonZeroDuration,
-    /// Maximum time a hold lasts before this fleet and tier reopen for backfill.
+    /// No-progress interval before a non-Gate hold renews on the same worker.
     pub max_hold: NonZeroDuration,
 }
 

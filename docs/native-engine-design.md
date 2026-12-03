@@ -384,7 +384,7 @@ fleet(w) ∈ op.candidates && inflight < max_inflight && fits(op.reservation, w.
 
 Each assignment reserves on the ledger, creates an `Attempt` (`Offered`), arms `ack_deadline`,
 emits `Assign`, removes the operation from all indices, and stamps `w.last_assigned_seq`.
-`[actions.headroom]` configures queue aging and hold duration.
+`[actions.headroom]` configures queue aging and the non-Gate hold renewal interval.
 
 ### 5.5 Attempt lifecycle
 

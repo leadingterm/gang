@@ -40,7 +40,7 @@ use gang_types::{
     OperationName, WorkerId,
 };
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::Counter;
+use opentelemetry::metrics::{Counter, Gauge};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::controller::LearnedSlot;
@@ -664,6 +664,7 @@ struct ControllerActor<C> {
     op_meta: HashMap<OperationKey, OperationShellMeta>,
     effects: Effects,
     headroom_holds: Counter<u64>,
+    headroom_workers: Gauge<u64>,
     effect_scratch: Effects,
     terminal_cleanup: Vec<OperationKey>,
     terminal_operations: HashMap<OperationName, RetainedOperation>,
@@ -681,6 +682,7 @@ impl<C: Clock> ControllerActor<C> {
         runtime: ControllerRuntime,
         inboxes: ActorInboxes,
     ) -> Self {
+        let meter = opentelemetry::global::meter("gang.scheduler");
         Self {
             scheduler,
             clock,
@@ -699,9 +701,13 @@ impl<C: Clock> ControllerActor<C> {
             op_watches: HashMap::new(),
             op_meta: HashMap::new(),
             effects: Effects::with_capacity(64),
-            headroom_holds: opentelemetry::global::meter("gang.scheduler")
+            headroom_holds: meter
                 .u64_counter("gang.scheduler.headroom.holds")
                 .with_description("Worker headroom hold transitions")
+                .build(),
+            headroom_workers: meter
+                .u64_gauge("gang.scheduler.headroom.held_workers")
+                .with_description("Workers held for queue heads by fleet and priority tier")
                 .build(),
             effect_scratch: Effects::with_capacity(64),
             terminal_cleanup: Vec::new(),
@@ -721,6 +727,7 @@ impl<C: Clock> ControllerActor<C> {
     }
 
     async fn run_loop(&mut self) {
+        self.record_headroom_workers();
         while !(self.control_closed && self.worker_closed && self.client_closed) {
             if self.run_iteration().await {
                 break;
@@ -1186,13 +1193,11 @@ impl<C: Clock> ControllerActor<C> {
             self.pending_audit.clear();
         }
         self.effect_scratch = batch;
+        let mut changed = false;
         for (tier, events) in self.scheduler.take_headroom_events() {
-            for (result, count) in [
-                ("started", events.started),
-                ("expired", events.expired),
-                ("dispatched", events.dispatched),
-            ] {
+            for (result, count) in events.counts() {
                 if count != 0 {
+                    changed = true;
                     let tier = tier.as_str();
                     self.headroom_holds.add(
                         count,
@@ -1200,6 +1205,38 @@ impl<C: Clock> ControllerActor<C> {
                     );
                     tracing::info!(target: "gang::scheduler::headroom", tier, result, count, "headroom hold transitions");
                 }
+            }
+        }
+        if changed {
+            self.record_headroom_workers();
+        }
+    }
+
+    fn record_headroom_workers(&self) {
+        for (index, fleet) in self
+            .scheduler
+            .capacity()
+            .current()
+            .fleets()
+            .iter()
+            .enumerate()
+        {
+            let mut held = [0; gang_scheduler::PriorityTier::DISPATCH_ORDER.len()];
+            for (head, _) in self.scheduler.queue().headrooms(index) {
+                let tier = gang_scheduler::PriorityTier::from_priority(head.priority.0);
+                held[tier.dispatch_index()] = 1;
+            }
+            for (tier, count) in gang_scheduler::PriorityTier::DISPATCH_ORDER
+                .into_iter()
+                .zip(held)
+            {
+                self.headroom_workers.record(
+                    count,
+                    &[
+                        KeyValue::new("fleet", fleet.name().to_owned()),
+                        KeyValue::new("tier", tier.as_str()),
+                    ],
+                );
             }
         }
     }

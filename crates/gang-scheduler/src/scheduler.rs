@@ -382,7 +382,7 @@ impl Scheduler {
         }
 
         let mut queue = OperationQueue::new(catalog.len())?;
-        queue.set_headroom_tuning(policy.actions.headroom);
+        queue.set_headroom_tuning(policy.actions.headroom, policy.dispatch_scan_limit);
         let mut workers = WorkerRegistry::from_catalog(catalog)?;
         workers.set_cpu_tuning(policy.actions.cpu);
         let cordons = CordonRegistry::from_catalog(catalog)?;

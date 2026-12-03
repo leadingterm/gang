@@ -29,9 +29,10 @@ mod harness {
     use gang_scheduler::{
         AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, Census, CompletionStatus,
         DeclineReason, Effect, Effects, ExecuteError, KillCause, Learned, Now, OperationKey,
-        OperationStage, OperationUpdate, QueueKey, RegisterError, RehomeReason, RetryCounts,
-        Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted, WorkerEvent, WorkerExecuted,
-        WorkerFailure, WorkerFailureCode, WorkerKey, WorkerRegistration, cmp_reserved_cpu_fraction,
+        OperationStage, OperationUpdate, PriorityTier, QueueKey, RegisterError, RehomeReason,
+        RetryCounts, Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted, WorkerEvent,
+        WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey, WorkerRegistration,
+        cmp_reserved_cpu_fraction,
         weight_for_reservation,
     };
     use gang_spi::{
@@ -189,6 +190,7 @@ mod harness {
         capacity_cpu: u64,
         gate_running: u32,
         last_assigned_seq: u64,
+        held_head: Option<QueueKey>,
     }
 
     #[derive(Debug, Default)]
@@ -343,6 +345,11 @@ mod harness {
                         capacity_cpu: worker.ledger.capacity().cpu_millicores,
                         gate_running: worker.gate_running,
                         last_assigned_seq: worker.last_assigned_seq,
+                        held_head: self
+                            .scheduler
+                            .queue()
+                            .headrooms(worker.fleet)
+                            .find_map(|(head, held)| (held == key).then_some(head)),
                     },
                 );
             }
@@ -626,13 +633,8 @@ mod harness {
                         if held != worker {
                             return false;
                         }
-                        let held_tier =
-                            gang_scheduler::PriorityTier::from_priority(head.priority.0);
-                        let tier = gang_scheduler::PriorityTier::from_priority(op.priority);
-                        head != entry
-                            && tier <= held_tier
-                            && !(op.has_explicit_cpu_floor
-                                && tier != gang_scheduler::PriorityTier::Background)
+                        let held_tier = PriorityTier::from_priority(head.priority.0);
+                        head != entry && PriorityTier::from_priority(op.priority) <= held_tier
                     })
                 },
             );
@@ -1121,6 +1123,23 @@ mod harness {
                 .operations()
                 .get(operation)
                 .expect("assigned op exists");
+            if let Some(before) = self.pre_workers.get(&worker)
+                && let Some(head) = before.held_head
+                && self
+                    .scheduler
+                    .queue()
+                    .headrooms(before.fleet)
+                    .any(|hold| hold == (head, worker))
+            {
+                assert!(
+                    operation == head.key
+                        || PriorityTier::from_priority(op.priority)
+                            > PriorityTier::from_priority(head.priority.0),
+                    "seed={} step={} ({context}): {operation:?} refilled {worker:?} through {head:?}",
+                    self.seed,
+                    self.step
+                );
+            }
             assert_eq!(
                 cpu_weight,
                 weight_for_reservation(op.priority, op.reservation.cpu_millicores)
@@ -1978,9 +1997,10 @@ mod harness {
     }
 
     #[test]
-    fn expired_headroom_hold_reopens_the_worker_before_next_hold() {
-        let (mut sim, _) = occupied_headroom_fleet();
-        sim.execute_request(headroom_request("operations/gate", 200, 60))
+    fn long_running_backfill_cannot_reset_the_gate_workers_drain() {
+        let (mut sim, blockers) = occupied_headroom_fleet();
+        let gate = sim
+            .execute_request(headroom_request("operations/gate", 200, 60))
             .expect("gate");
         let (_, gate_worker) = sim.scheduler.queue().headroom(0).expect("eager gate hold");
         for index in 0..2 {
@@ -1993,29 +2013,146 @@ mod harness {
         }
         sim.advance_clock(120_000, false);
         sim.action_timer_sweep();
-        assert!(
-            sim.scheduler.queue().headroom(0).is_none(),
-            "expiry opens a backfill window"
+        assert_eq!(
+            sim.scheduler.queue().headroom(0).map(|(_, worker)| worker),
+            Some(gate_worker),
+            "gate retains its worker beyond the aged hold interval"
         );
         let after_expiry = sim
             .execute_request(headroom_request("operations/after-expiry", 100, 25))
             .expect("after expiry");
-        let attempts = sim.scheduler.attempts();
-        let refill = attempts
-            .get(
-                attempts
-                    .active_for_operation(after_expiry)
-                    .expect("refill runs after expiry"),
-            )
-            .expect("refill ledger");
-        assert_eq!(refill.worker, gate_worker);
-        let (_, events) = sim
-            .scheduler
-            .take_headroom_events()
-            .find(|(tier, _)| tier.is_gate())
-            .expect("gate events");
-        assert_eq!((events.started, events.expired), (1, 1));
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(after_expiry)
+                .is_none()
+        );
+        let (_, attempt_id) = blockers
+            .into_iter()
+            .find(|(worker, _)| *worker == gate_worker)
+            .expect("gate blocker");
+        sim.advance_clock(1_000, false);
+        sim.deliver_worker_event(
+            gate_worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id,
+                usage: AttemptUsage::default(),
+                kill: None,
+                side_channel_memory_failure: false,
+                deadline_exceeded: false,
+            }),
+            "last gate blocker released at 121s",
+            true,
+        );
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(gate)
+                .is_some(),
+            "the gate must start in the same dispatch pass that frees its worker"
+        );
         sim.run_to_quiescence();
+    }
+
+    #[test]
+    fn aged_hold_renews_in_place_without_losing_partial_drain() {
+        let (mut sim, blockers) = occupied_headroom_fleet();
+        sim.execute_request(headroom_request("operations/gate", 200, 60))
+            .expect("gate");
+        let mut small_blockers = Vec::new();
+        for index in 0..2 {
+            let refill = sim
+                .execute_request(headroom_request(
+                    &format!("operations/small-{index}"),
+                    10,
+                    8,
+                ))
+                .expect("backfill");
+            small_blockers.push(running_attempt(&sim, refill));
+        }
+        let interactive = sim
+            .execute_request(headroom_request("operations/aged", 100, 60))
+            .expect("aged");
+        sim.advance_clock(30_000, false);
+        sim.action_timer_sweep();
+        let pinned = |sim: &Sim| {
+            sim.scheduler
+                .queue()
+                .headrooms(0)
+                .find_map(|(head, worker)| (head.key == interactive).then_some(worker))
+        };
+        let held = pinned(&sim).expect("aged hold");
+        let (_, short) = small_blockers
+            .into_iter()
+            .find(|(worker, _)| *worker == held)
+            .expect("part of drain");
+        let (_, long) = blockers
+            .into_iter()
+            .find(|(worker, _)| *worker == held)
+            .expect("last blocker");
+
+        sim.advance_clock(110_000, false);
+        release_compute(&mut sim, held, short);
+        sim.advance_clock(10_000, false);
+        sim.action_timer_sweep();
+        let expired = |sim: &mut Sim| {
+            sim.scheduler
+                .take_headroom_events()
+                .find(|(tier, _)| *tier == PriorityTier::Interactive)
+                .expect("tier")
+                .1
+                .expired
+        };
+        assert_eq!(
+            expired(&mut sim),
+            0,
+            "partial progress postponed expiration"
+        );
+        assert_eq!(pinned(&sim), Some(held));
+
+        sim.advance_clock(110_000, false);
+        sim.action_timer_sweep();
+        assert_eq!(expired(&mut sim), 1, "stationary drain renewed in place");
+        assert_eq!(pinned(&sim), Some(held));
+        let refill = sim
+            .execute_request(headroom_request("operations/new-refill", 199, 16))
+            .expect("refill");
+        assert_ne!(
+            running_attempt(&sim, refill).0,
+            held,
+            "renewal did not allow refill"
+        );
+        sim.advance_clock(1_000, false);
+        release_compute(&mut sim, held, long);
+        assert_eq!(
+            running_attempt(&sim, interactive).0,
+            held,
+            "the aged head dispatched by 261s"
+        );
+        sim.run_to_quiescence();
+    }
+
+    fn running_attempt(sim: &Sim, operation: OperationKey) -> (WorkerKey, AttemptId) {
+        let attempts = sim.scheduler.attempts();
+        let attempt = attempts
+            .get(attempts.active_for_operation(operation).expect("running"))
+            .expect("attempt");
+        (attempt.worker, attempt.id.clone())
+    }
+
+    fn release_compute(sim: &mut Sim, worker: WorkerKey, attempt_id: AttemptId) {
+        sim.deliver_worker_event(
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id,
+                usage: AttemptUsage::default(),
+                kill: None,
+                side_channel_memory_failure: false,
+                deadline_exceeded: false,
+            }),
+            "headroom drain progress",
+            true,
+        );
     }
 
     #[test]
