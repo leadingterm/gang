@@ -1,7 +1,8 @@
 """Pinned Debian package repository."""
 
 def _debian_packages_impl(ctx):
-    packages = json.decode(ctx.read(ctx.attr.packages))[ctx.attr.arch]
+    lock = json.decode(ctx.read(ctx.attr.packages))
+    packages = lock[ctx.attr.arch]
     downloads = []
     for package in packages:
         pool, sha256 = package
@@ -11,7 +12,7 @@ def _debian_packages_impl(ctx):
         download = ctx.download(
             url = [
                 mirror + archive + "/" + pool,
-                "https://snapshot.debian.org/archive/" + archive + "/20261127T000000Z/" + pool,
+                "https://snapshot.debian.org/archive/{}/{}/{}".format(archive, lock["snapshot"], pool),
             ],
             output = path,
             sha256 = sha256,

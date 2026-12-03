@@ -85,16 +85,20 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | select(.with."fetch-depth" == 0)] | length == 1; "portable lint requires full checkout history")
   | require([.steps[]? | select(.run == "tools/lint.sh --portable")] | length == 1; "portable lint must run")
   | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache") | select(.with.mode == "export" and .with.shard == "x86-lint")] | length == 1; "lint must export its working set")
+  | reduce ["lint-checks", "linux-x86_64-shards", "linux-arm64-checks", "cross-build", "macos"][] as $id (.;
+      $jobs[$id] | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."compilation-mode" != null)] | length == 0; "correctness checks must use fastbuild"))
   | reduce [{id:"linux-arm64-bundle", shard:"arm64-bundle"}, {id:"linux-arm64-checks", shard:"arm64-checks"}, {id:"cross-build", shard:"arm64-cross"}][] as $arm (.;
       $jobs[$arm.id] | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."cache-job" == "linux-arm64" and .with."restore-only" == "true")] | length == 1; "ARM jobs must restore the shared ARM cache")
       | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache" and .with.mode == "export" and .with.shard == $arm.shard and .with.prune == "true")] | length == 1; "ARM jobs must export their working set"))
   | reduce ["linux-x86_64-bundle", "linux-arm64-bundle"][] as $id (.;
       $jobs[$id] | (if $id == "linux-x86_64-bundle" then "x86_64" else "aarch64" end) as $arch
+      | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."compilation-mode" == "opt")] | length == 1; "bundle must use the optimized release mode")
       | require([.steps[]? | select(.run? | strings | contains("bazel build") and contains("//:gang") and contains("//crates/gang-e2e:bundle"))] | length == 1; "bundle must build gang and harness")
       | require([.steps[]? | select(.uses == "./.github/actions/upload-gang")] | length == 1; "bundle must upload gang")
       | require([.steps[]? | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == ("e2e-harness-" + $arch) and .with."if-no-files-found" == "error")] | length == 1; "bundle must export its harness"))
   | $jobs["linux-x86_64-bundle"]
   | require([.steps[]? | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == "gang-upgrade-fixture" and .with.path == "${{ runner.temp }}/gang-upgrade-fixture.json" and .with."if-no-files-found" == "error")] | length == 1; "bundle must export the required release fixture")
+  | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache" and .with.mode == "export" and .with.shard == "x86-bundle" and .with.prune == "true")] | length == 1; "x86 bundle must export its own working set")
   | require([.steps[]? | select(.name == "Build gang and e2e harness" and (.run | contains("//crates/gang-e2e:action_network")))] | length == 1; "bundle must build action network")
   | require([.steps[]? | select(.with.name == "action-network-x86_64" and .with.path == "${{ runner.temp }}/action_network" and .with."if-no-files-found" == "error")] | length == 1; "bundle must upload action network")
   | require([.steps[]? | select(.name == "Collect action network binary" and (.run | contains("//crates/gang-e2e:action_network")))] | length == 1; "bundle must collect action network")
@@ -110,6 +114,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout | select(.with."fetch-depth" == 0)] | length == 1; "preflight must check out the test merge with full history")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-nix")] | length == 1; "preflight must set up Nix")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."cache-job" == "linux-x86_64")] | length == 1; "preflight must use the x86 cache")
+  | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."compilation-mode" != null)] | length == 0; "preflight must use the default fastbuild mode")
   | require([.steps[]? | select((.run // "" | startswith("tools/ci-pr.sh \"$BASE\" \"$HEAD\"\n")) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .if == null)] | length == 1; "preflight must run the real command on the PR base and test merge")
   | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache" and .if == "success() && github.event.pull_request.head.repo.full_name == github.repository" and .with.mode == "save" and .with.prune == "true")] | length == 1; "preflight cache writes must be restricted to same-repo PRs")
   | $p.jobs.readiness | readiness("preflight"; "always() && github.event_name == '\''pull_request'\''") | no_continue

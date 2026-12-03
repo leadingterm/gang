@@ -8,6 +8,7 @@ common --lockfile_mode=error
 common --repo_env=ASPECT_TOOLS_TELEMETRY=-all
 # Repository rules see the client environment; the devShell's :local config pins only action PATH.
 common --incompatible_repo_env_ignores_action_env
+common --repo_env=HERMETIC_CC_TOOLCHAIN_CACHE_PREFIX=
 
 build --incompatible_strict_action_env
 build:linux --platforms=//bazel/platforms:linux_musl
@@ -59,7 +60,6 @@ build:gang_remote --remote_executor=grpcs://build.leadingterm.com
 build:gang_remote --compilation_mode=fastbuild
 build:gang_remote --host_compilation_mode=fastbuild
 build:gang_remote --remote_cache=grpcs://build.leadingterm.com
-build:gang_remote --remote_cache_compression
 build:gang_remote --credential_helper=build.leadingterm.com=gang
 build:gang_remote --spawn_strategy=remote
 build:gang_remote --noremote_local_fallback
@@ -69,11 +69,11 @@ build:gang_remote --remote_retries=12
 build:gang_remote --remote_retry_max_delay=5s
 build:gang_remote --grpc_keepalive_time=10s
 build:gang_remote --grpc_keepalive_timeout=30s
+# Keep the shared remote fleet fed without tying concurrency to the client's CPU count.
 build:gang_remote --jobs=128
 build:gang_remote --shell_executable=/bin/bash
-build:gang_remote --repo_env=HERMETIC_CC_TOOLCHAIN_CACHE_PREFIX=
 build:gang_remote --action_env=PATH=/bin:/usr/bin
 build:gang_remote --host_action_env=PATH=/bin:/usr/bin
-test:gang_remote --test_env=PATH=/bin:/usr/bin:/usr/local/bin
+test:gang_remote --test_env=PATH=/bin:/usr/bin
 
 try-import %workspace%/.bazelrc.local

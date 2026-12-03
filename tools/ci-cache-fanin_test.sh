@@ -19,13 +19,16 @@ yq -o=json '.' "$repo/.github/workflows/cache-promotion.yml" | jq -e '
   [.jobs.promote.steps[] | select(.name == "Promote Bazel cache")] as $merge |
   ($download | length == 1) and
   ($download[0].uses | startswith("actions/download-artifact@")) and
-  ($download[0].with["artifact-ids"] == "${{ needs.select.outputs[matrix.arch] }}") and
+  ($download[0].with["artifact-ids"] == "${{ needs.select.outputs[matrix.cache-set] }}") and
   ($download[0].with["run-id"] == "${{ needs.select.outputs.run-id }}") and
   ($download[0].with["github-token"] == "${{ github.token }}") and
   ($download[0].with["merge-multiple"] == false) and
   ($merge | length == 1) and
   ($merge[0].uses == "./.github/actions/save-bazel-cache") and
   ($merge[0].with.mode == "merge") and ($merge[0].with.prune == "true") and
+  ($merge[0].with["snapshot-budget"] == "${{ matrix.compilation-mode == '\''opt'\'' && '\''1000000000'\'' || '\''3000000000'\'' }}") and
+  ([.jobs.promote.strategy.matrix.include[] | [.arch, .["cache-set"], .["compilation-mode"]]] | sort) ==
+  [["arm","arm","fastbuild"], ["arm","arm-opt","opt"], ["x86","x86","fastbuild"], ["x86","x86-opt","opt"]] and
   ($merge[0].with["merge-path"] == $download[0].with.path)
 ' >/dev/null
 cd "$repo"
