@@ -380,9 +380,10 @@ impl Cgroupfs for TestTree {
             SUBTREE_CONTROL => write_subtree_control(&dir, cgroup, &mut state, value)?,
             KILL => {
                 let attempts = state.deaths_after_kill;
-                state.killed.insert(cgroup.to_path_buf());
-                let busy = state.busy.entry(cgroup.to_path_buf()).or_insert(0);
-                *busy = (*busy).max(attempts);
+                if state.killed.insert(cgroup.to_path_buf()) {
+                    let busy = state.busy.entry(cgroup.to_path_buf()).or_insert(0);
+                    *busy = (*busy).max(attempts);
+                }
             }
             _ => {
                 if let Some(controller) = gate(file)
@@ -394,6 +395,9 @@ impl Cgroupfs for TestTree {
                     state
                         .memory_max_writes
                         .push((cgroup.to_path_buf(), value.to_owned()));
+                    if value == "max" {
+                        return fs::write(dir.join(file), value);
+                    }
                     let page = state.page_size.unwrap_or(1);
                     let parsed = value
                         .parse::<u64>()

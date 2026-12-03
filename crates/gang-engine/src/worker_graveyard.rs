@@ -18,13 +18,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gang_cas::EvictedTree;
-use gang_os::cgroup::{Removal, kill_and_remove};
+use gang_clock::Clock;
+use gang_os::cgroup::{Removal, kill, remove_empty};
 use gang_os::fs::{PRIVATE_DIR, ensure_private_dir, remove_dir_optional};
-use gang_spi::CgroupCleanup;
-use gang_types::AttemptId;
+use gang_spi::{ActionMemoryPool, CgroupCleanup};
+use gang_types::{AttemptId, NonZeroDuration};
 use parking_lot::{Condvar, Mutex};
 use rustix::fs::{Mode, OFlags, fchmod, openat};
 use tokio::sync::Notify;
@@ -94,6 +95,42 @@ enum GraveyardJob {
 struct ScopeCleanup {
     path: PathBuf,
     retries_left: u16,
+    kill_submitted: bool,
+}
+
+impl ScopeCleanup {
+    fn reclaim(&mut self) -> Result<Removal, gang_os::PathIo> {
+        if !self.kill_submitted {
+            match kill(&self.path) {
+                Ok(()) => self.kill_submitted = true,
+                Err(error) if error.is_not_found() && !self.path.try_exists().unwrap_or(true) => {
+                    return Ok(Removal::Absent);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        remove_empty(&self.path)
+    }
+}
+
+async fn drain_scope(
+    timeout: Duration,
+    poll: NonZeroDuration,
+    clock: &dyn Clock,
+    mut reclaim: impl FnMut() -> Result<Removal, gang_os::PathIo>,
+) -> Result<Removal, gang_os::PathIo> {
+    let deadline = clock.monotonic() + timeout;
+    loop {
+        match reclaim()? {
+            Removal::Busy => {}
+            removed => return Ok(removed),
+        }
+        let remaining = deadline.saturating_duration_since(clock.monotonic());
+        if remaining.is_zero() {
+            return Ok(Removal::Busy);
+        }
+        clock.sleep(remaining.min(poll.get())).await;
+    }
 }
 
 #[derive(Default)]
@@ -336,18 +373,36 @@ impl Graveyard {
         });
     }
 
-    pub(crate) fn retire_cgroup(&self, pool: &Path, scope: PathBuf) {
-        if scope.parent() != Some(pool) {
-            tracing::warn!(cgroup = %scope.display(), pool = %pool.display(), "skip action scope reclaim: unexpected parent");
-            return;
+    pub(crate) async fn retire_cgroup(
+        &self,
+        pool: &ActionMemoryPool,
+        scope: PathBuf,
+        clock: &dyn Clock,
+    ) -> Result<(), gang_os::PathIo> {
+        if scope.parent() != Some(pool.cgroup.as_path()) {
+            tracing::warn!(cgroup = %scope.display(), pool = %pool.cgroup.display(), "skip action scope reclaim: unexpected parent");
+            return Ok(());
         }
-        if !scope.try_exists().unwrap_or(true) {
-            return;
-        }
-        self.enqueue(GraveyardJob::Scope(ScopeCleanup {
+        let mut job = ScopeCleanup {
             path: scope,
             retries_left: self.inner.shared.cgroup_cleanup.max_retries,
-        }));
+            kill_submitted: false,
+        };
+        let result = drain_scope(pool.completion_drain, pool.removal_poll, clock, || {
+            job.reclaim()
+        })
+        .await;
+        match result {
+            Ok(Removal::Absent | Removal::Removed) => Ok(()),
+            Ok(Removal::Busy) => {
+                self.enqueue(GraveyardJob::Scope(job));
+                Ok(())
+            }
+            Err(error) => {
+                self.enqueue(GraveyardJob::Scope(job));
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn cgroup_cordon_required(&self) -> bool {
@@ -554,8 +609,8 @@ fn process_job(shared: &PoolShared, job: GraveyardJob) -> bool {
             }
             shared.pending.complete(reclaimable);
         }
-        GraveyardJob::Scope(job) => {
-            let outcome = kill_and_remove(&job.path);
+        GraveyardJob::Scope(mut job) => {
+            let outcome = job.reclaim();
             return finish_cgroup_attempt(shared, job, outcome, Instant::now);
         }
     }
@@ -644,6 +699,62 @@ mod tests {
         NonZeroUsize::new(value).expect("non-zero")
     }
 
+    #[tokio::test]
+    async fn completion_drain_reclaims_when_ready_and_clamps_the_last_sleep() -> TestResult {
+        let clock = gang_clock::TestClock::default();
+        let poll = NonZeroDuration::from_millis(10);
+        let timeout = Duration::from_millis(15);
+        let mut first = true;
+        let mut ready = std::pin::pin!(drain_scope(timeout, poll, &clock, || {
+            if std::mem::take(&mut first) {
+                return Ok(Removal::Busy);
+            }
+            Ok(Removal::Removed)
+        }));
+        assert!(futures::poll!(ready.as_mut()).is_pending());
+        clock.advance(Duration::from_millis(10));
+        assert_eq!(
+            futures::poll!(ready.as_mut()).map(|result| result.unwrap()),
+            std::task::Poll::Ready(Removal::Removed)
+        );
+
+        let mut busy = std::pin::pin!(drain_scope(timeout, poll, &clock, || Ok(Removal::Busy)));
+        assert!(futures::poll!(busy.as_mut()).is_pending());
+        clock.advance(Duration::from_millis(10));
+        assert!(futures::poll!(busy.as_mut()).is_pending());
+        clock.advance(Duration::from_millis(4));
+        assert!(futures::poll!(busy.as_mut()).is_pending());
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(
+            futures::poll!(busy.as_mut()).map(|result| result.unwrap()),
+            std::task::Poll::Ready(Removal::Busy)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_scope_does_not_submit_kill_again_after_success() -> TestResult {
+        let pool = TempDir::new()?;
+        let scope = pool.path().join("123-456-0");
+        fs::create_dir(&scope)?;
+        let control = scope.join("cgroup.kill");
+        fs::write(&control, "0")?;
+        let mut job = ScopeCleanup {
+            path: scope.clone(),
+            retries_left: 1,
+            kill_submitted: false,
+        };
+        assert_eq!(
+            job.reclaim().unwrap_err().kind(),
+            io::ErrorKind::DirectoryNotEmpty
+        );
+        assert_eq!(fs::read_to_string(&control)?, "1");
+        fs::remove_file(control)?;
+        assert_eq!(job.reclaim()?, Removal::Removed);
+        assert_eq!(job.reclaim()?, Removal::Absent);
+        Ok(())
+    }
+
     #[test]
     fn deferred_counter_only_counts_roots_removed_by_the_graveyard() -> TestResult {
         let tmp = TempDir::new()?;
@@ -653,6 +764,7 @@ mod tests {
             GraveyardJob::Scope(ScopeCleanup {
                 path: scope.clone(),
                 retries_left: 0,
+                kill_submitted: true,
             })
         };
         assert!(process_job(&shared, cleanup()));
@@ -690,6 +802,7 @@ mod tests {
         let cleanup = ScopeCleanup {
             path: scope.clone(),
             retries_left: shared.cgroup_cleanup.max_retries,
+            kill_submitted: true,
         };
         assert!(!finish_cgroup_attempt(
             &shared,
@@ -741,6 +854,7 @@ mod tests {
             let job = ScopeCleanup {
                 path: path.to_owned(),
                 retries_left: 0,
+                kill_submitted: true,
             };
             assert!(finish_cgroup_attempt(
                 &shared,

@@ -260,10 +260,10 @@ pub enum Role {
     Worker,
     /// A `gang exec` of one of its workers.
     GangExec,
-    /// The guard of a `gang exec`, identified by its creator's process id.
+    /// The guard of a worker, identified by the worker process id.
     GangGuard {
-        /// Process id of the `gang exec` that started the guard.
-        creator: u32,
+        /// Process id of the worker that started the guard.
+        worker: u32,
     },
     /// A `bwrap` one of its `gang exec`s started.
     Bwrap,
@@ -643,13 +643,11 @@ pub fn running_scope<E: Execution>(exec: &E) -> Result<Option<PathBuf>> {
     scope_of(exec, process)
 }
 
-/// The scope `gang_exec` created for its action: the child of `<subtree>/actions` whose name
-/// starts with `<pid>-`, where `<subtree>` holds the worker leaf `gang exec` runs in. A `gang
-/// exec` caught inside its own scope (`<subtree>/actions/<scope>`) yields that scope.
+/// Finds the wrapper's scope in the pool belonging to a worker in the same leaf.
 ///
 /// # Errors
 ///
-/// The errors of [`Execution::cgroup_children`].
+/// Returns process-table and cgroup listing errors.
 pub fn scope_of<E: Execution>(exec: &E, gang_exec: &Proc) -> Result<Option<PathBuf>> {
     let Some(cgroup) = &gang_exec.cgroup else {
         return Ok(None);
@@ -657,22 +655,38 @@ pub fn scope_of<E: Execution>(exec: &E, gang_exec: &Proc) -> Result<Option<PathB
     let Some(parent) = cgroup.parent() else {
         return Ok(None);
     };
-    if parent.file_name().is_some_and(|name| name == ACTIONS_DIR) {
+    if parent
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(ACTIONS_DIR))
+    {
         return Ok(Some(cgroup.clone()));
     }
+    let workers = exec.processes()?;
+    let pools = exec.cgroup_children(&parent.join(gang_spi::ACTION_CGROUP_ROOT))?;
     let prefix = format!("{}-", gang_exec.pid);
-    Ok(exec
-        .cgroup_children(&parent.join(ACTIONS_DIR))?
-        .into_iter()
-        .find(|scope| {
-            scope
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
-        }))
+    for worker in workers
+        .iter()
+        .filter(|p| p.role == Role::Worker && p.cgroup.as_ref() == Some(cgroup))
+    {
+        let pool_prefix = format!("{ACTIONS_DIR}{}-", worker.pid);
+        for pool in pools.iter().filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&pool_prefix))
+        }) {
+            if let Some(scope) = exec.cgroup_children(pool)?.into_iter().find(|scope| {
+                scope
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            }) {
+                return Ok(Some(scope));
+            }
+        }
+    }
+    Ok(None)
 }
 
-/// The directory of the action scopes beside a worker leaf.
-pub const ACTIONS_DIR: &str = "actions";
+/// Prefix of the worker-owned action pool directories.
+pub const ACTIONS_DIR: &str = gang_spi::ACTION_POOL_PREFIX;
 
 /// The name of a worker's own leaf cgroup.
 pub const WORKER_LEAF: &str = "worker";

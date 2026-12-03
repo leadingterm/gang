@@ -121,7 +121,12 @@ impl ActionLimitsPort for Fake {
         Ok(None)
     }
 
-    async fn enter(&self, _limits: &ActionLimits) -> Result<FakeScope, PortError> {
+    async fn enter(
+        &self,
+        _limits: &ActionLimits,
+        _pool: Option<&Path>,
+        _publish: impl FnOnce(&Path) -> std::io::Result<()> + Send,
+    ) -> Result<FakeScope, PortError> {
         Ok(FakeScope {
             number: self.number,
             launcher: Box::new([
@@ -139,7 +144,7 @@ impl ActionLimitsPort for Fake {
         })
     }
 
-    async fn reap_abandoned(&self, _creator: u32) -> Result<(), PortError> {
+    async fn reap_worker(&self, _worker: u32, _pool: &Path) -> Result<(), PortError> {
         Ok(())
     }
 }
@@ -904,7 +909,7 @@ fn limits_port_reaches_the_selected_plugin() -> Result<(), Box<dyn Error>> {
         memory: Some(NonZeroBytes::kib(1)),
         cpu_weight: None,
     };
-    let scope = ready(limits.enter(&requested))?;
+    let scope = ready(limits.enter(&requested, None, |_| Ok(())))?;
     let expected = [OsString::from("fake-join"), OsString::from("8")];
     assert_eq!(scope.launcher(), expected.as_slice());
     assert_eq!(

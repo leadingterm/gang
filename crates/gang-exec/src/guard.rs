@@ -1,20 +1,14 @@
-//! Reaps scopes after the action entrypoint exits, even when it was killed.
+//! Reaps a worker incarnation's pool after that worker dies.
 
 use std::io;
+use std::path::Path;
 
 use gang_spi::ActionLimitsPort;
 
 use crate::ExecError;
 
-/// Waits for the watched `gang exec` to exit, then removes its abandoned action scopes.
-///
-/// The `gang-engine` worker sends SIGTERM and, after `kill_grace`, attempts to kill the
-/// action scope or process group, with a direct child PID fallback if the child changed groups.
-/// The guardian lives in the worker's process group, which the worker does not signal, and
-/// installs no termination handlers so it dies when the worker's group is torn down.
-/// `exited` completes once the kernel has ended `creator` (`gang_os::ParentExit`), never
-/// earlier, so every scope `creator` left behind is recognised as abandoned. Only scopes
-/// belonging to `creator` are reaped.
+/// Waits for the worker to die before removing its pool. Until then attempt cleanup belongs to
+/// the worker alone, even if an action's wrapper exits or is killed.
 ///
 /// # Errors
 ///
@@ -22,12 +16,13 @@ use crate::ExecError;
 /// scopes cannot be removed.
 pub async fn guard<L: ActionLimitsPort>(
     limits: &L,
-    creator: u32,
+    worker: u32,
+    pool: &Path,
     exited: impl Future<Output = io::Result<()>>,
 ) -> Result<(), ExecError> {
     exited.await.map_err(ExecError::Watch)?;
     limits
-        .reap_abandoned(creator)
+        .reap_worker(worker, pool)
         .await
         .map_err(ExecError::Reap)
 }

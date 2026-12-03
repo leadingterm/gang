@@ -760,16 +760,27 @@ impl ActionLimitsPort for LimitsWithCgroup {
         self.0.prepare(reserve).await
     }
 
-    async fn enter(&self, limits: &ActionLimits) -> Result<Self::Scope, PortError> {
-        self.0.enter(limits).await.map(ScopeWithCgroup)
+    async fn enter(
+        &self,
+        limits: &ActionLimits,
+        pool: Option<&Path>,
+        publish: impl FnOnce(&Path) -> io::Result<()> + Send,
+    ) -> Result<Self::Scope, PortError> {
+        if pool.is_some() {
+            publish(Path::new("/sys/fs/cgroup/actions/123-456-7")).map_err(PortError::backend)?;
+        }
+        self.0
+            .enter(limits, None, |_| Ok(()))
+            .await
+            .map(ScopeWithCgroup)
     }
 
     async fn leave(&self, scope: Self::Scope) -> Result<ActionUsage, PortError> {
         self.0.leave(scope.0).await
     }
 
-    async fn reap_abandoned(&self, creator: u32) -> Result<(), PortError> {
-        self.0.reap_abandoned(creator).await
+    async fn reap_worker(&self, creator: u32, pool: &Path) -> Result<(), PortError> {
+        self.0.reap_worker(creator, pool).await
     }
 }
 
@@ -810,6 +821,10 @@ fn publishes_scope_metadata_before_start_with_aliased_work_root() -> Result<(), 
     )?;
     let path = alias.join(".side_channels/a1/report");
     fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
+    fs::write(
+        path.with_file_name("cgroup_pool"),
+        b"/sys/fs/cgroup/actions",
+    )?;
     let env = [(
         OsString::from(SIDE_CHANNEL_FILE_ENV),
         path.clone().into_os_string(),

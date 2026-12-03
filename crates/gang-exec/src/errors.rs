@@ -93,14 +93,11 @@ pub enum ExecError {
     /// The action's remaining processes could not be terminated and drained.
     #[error("cannot clean up action process group")]
     CleanupActionGroup(#[source] io::Error),
-    /// The scope guardian could not be started.
-    #[error("cannot start the scope guardian")]
-    Guard(#[source] io::Error),
-    /// The scope guardian could not observe the exit of the `gang exec` it watches.
-    #[error("cannot watch the exit of the action entrypoint")]
+    /// The guardian could not observe the worker exit.
+    #[error("cannot watch the exit of the worker")]
     Watch(#[source] io::Error),
-    /// The scope guardian could not remove abandoned action scopes.
-    #[error("cannot remove the scopes of exited actions")]
+    /// The guardian could not reclaim the dead worker's action pool.
+    #[error("cannot reclaim the dead worker's action pool")]
     Reap(#[source] PortError),
     /// Breaking hard links under the action directory failed.
     #[error(transparent)]
@@ -130,6 +127,12 @@ pub enum SideChannelError {
         /// The I/O failure.
         #[source]
         source: io::Error,
+    },
+    /// The worker pool path is invalid.
+    #[error("invalid side-channel cgroup pool {}", path.display())]
+    InvalidCgroupPool {
+        /// Rejected pool path.
+        path: PathBuf,
     },
     /// The `cpu_weight` side-channel file is malformed.
     #[error("invalid side-channel cpu_weight: {reason}")]

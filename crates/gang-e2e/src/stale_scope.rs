@@ -1,6 +1,4 @@
-//! Guard reaping and stale action scopes after `gang exec` is `SIGKILL`ed.
-//! A guard normally reaps the scope, including a stray outside the process group; without the
-//! guard, the live worker reaps it. A dead worker's scopes are gone before its replacement serves.
+//! Worker and guardian cleanup of action scopes after process death.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,7 +8,7 @@ use crate::check::Check;
 use crate::errors::{E2eError, Result};
 use crate::execution::{Execution, Lines, Proc, Role, held_build, scope_of};
 use crate::names::stale_scope::{
-    GONE_BEFORE_REPLACEMENT_SERVES, GONE_WITH_LIVE_GUARD, STRAY_STARTED, WORKER_REAPS_SCOPE,
+    GONE_BEFORE_REPLACEMENT_SERVES, GUARD_REAPS_POOL, STRAY_STARTED, WORKER_REAPS_SCOPE,
 };
 use crate::oom::oom;
 use crate::system::{Probe, System};
@@ -64,8 +62,7 @@ struct Stray {
 }
 
 /// Runs under the noop sandbox with per-action cgroups and the worker's memory enforcement off.
-/// It first runs the out-of-memory checks, then verifies guard reaping, live-worker reaping, and
-/// that a dead worker's stale scope and stray are gone before its replacement serves.
+/// It checks live-worker cleanup, guardian cleanup, and recovery after both owners die.
 ///
 /// # Errors
 ///
@@ -79,13 +76,13 @@ pub fn stale_scope<S: System, E: Execution>(
     system.start_server()?;
     let mut checks = oom(system, exec, Probe::Pinned, stderr_tail_lines)?;
 
-    let (held, observation, reaped) = guard_reaps(system, exec, hold_timeout)?;
+    let (held, observation, reaped) = worker_reaps(system, exec, hold_timeout)?;
     if let Err(failure) = observation.into_started("the stray", &held, stderr_tail_lines) {
         checks.push(Check::failed(STRAY_STARTED, failure.clone()));
         checks.extend(Check::skipped_all(
             [
-                GONE_WITH_LIVE_GUARD,
                 WORKER_REAPS_SCOPE,
+                GUARD_REAPS_POOL,
                 GONE_BEFORE_REPLACEMENT_SERVES,
             ],
             &format!("not reached: {failure}"),
@@ -93,16 +90,16 @@ pub fn stale_scope<S: System, E: Execution>(
         return Ok(checks);
     }
     checks.push(Check::passed(STRAY_STARTED));
-    checks.push(Check::expect(GONE_WITH_LIVE_GUARD, reaped, || {
-        "the guard, scope or stray remained after gang exec was killed".to_owned()
+    checks.push(Check::expect(WORKER_REAPS_SCOPE, reaped, || {
+        "the scope or stray remained, or the worker or guardian exited".to_owned()
     }));
-    checks.push(worker_reaps(system, exec, stderr_tail_lines, hold_timeout)?);
+    checks.push(guard_reaps(system, exec, stderr_tail_lines, hold_timeout)?);
     replaced_worker(system, exec, &mut checks, stderr_tail_lines, hold_timeout)?;
     Ok(checks)
 }
 
-/// Observes cleanup with the guard alive when the wrapper is killed.
-fn guard_reaps<S: System, E: Execution>(
+/// The worker owns wrapper cleanup; its guardian must survive.
+fn worker_reaps<S: System, E: Execution>(
     system: &S,
     exec: &E,
     hold_timeout: Duration,
@@ -113,28 +110,20 @@ fn guard_reaps<S: System, E: Execution>(
             StrayObservation::Started(stray) => stray,
             observation => return Ok((observation, false)),
         };
-        let processes = exec.processes()?;
-        let gang_exec = processes.iter().find(|p| p.role == Role::GangExec);
-        let guard = gang_exec.and_then(|creator| {
-            processes.iter().find(|p| {
-                p.role
-                    == (Role::GangGuard {
-                        creator: creator.pid,
-                    })
-            })
-        });
-        if let Some(creator) = gang_exec {
-            exec.kill(creator.pid)?;
-        }
-        let gone = match guard {
-            Some(guard) => exec.await_gone(guard.pid, hold_timeout)?,
-            None => false,
+        let worker = scope_worker(exec, &stray.scope)?;
+        let guard = match worker {
+            Some(pid) => worker_guard(exec, pid)?,
+            None => None,
         };
-        let reaped = gone
-            && exec.await_cgroup_gone(&stray.scope, hold_timeout)?
-            && exec.await_gone(stray.pid, hold_timeout)?;
-        if !gone && let Some(guard) = guard {
-            exec.kill(guard.pid)?;
+        let wrapper = scope_exec(exec, &stray.scope)?;
+        let mut reaped = false;
+        if let (Some(worker), Some(guard), Some(wrapper)) = (worker, guard, wrapper) {
+            exec.kill(wrapper)?;
+            reaped = exec.await_gone(wrapper, hold_timeout)?
+                && exec.await_cgroup_gone(&stray.scope, hold_timeout)?
+                && exec.await_gone(stray.pid, hold_timeout)?
+                && alive(exec, worker)?
+                && alive(exec, guard)?;
         }
         cleanup(exec, &stray)?;
         Ok((StrayObservation::Started(stray), reaped))
@@ -142,49 +131,42 @@ fn guard_reaps<S: System, E: Execution>(
     Ok((held, observed.0, observed.1))
 }
 
-/// Observes cleanup of a guardless scope without submitting another build.
-fn worker_reaps<S: System, E: Execution>(
+/// The original guardian exits after its worker dies and the pool is gone.
+fn guard_reaps<S: System, E: Execution>(
     system: &S,
     exec: &E,
     stderr_tail_lines: usize,
     hold_timeout: Duration,
 ) -> Result<Check> {
     exec.set_go(false)?;
-    let (held, (observation, failures)) = held_build(system, exec, &[Probe::Stray], |lines| {
+    let (held, (observation, reaped)) = held_build(system, exec, &[Probe::Stray], |lines| {
         let stray = match await_stray(exec, lines)? {
             StrayObservation::Started(stray) => stray,
-            observation => return Ok((observation, Vec::new())),
+            observation => return Ok((observation, false)),
         };
         let worker = scope_worker(exec, &stray.scope)?;
-        let mut failures = Vec::new();
-        if kill_guard_and_exec(exec, &stray.scope, hold_timeout)? {
-            if !exec.await_cgroup_gone(&stray.scope, hold_timeout)? {
-                failures.push(format!("the scope {} still exists", stray.scope.display()));
-            }
-            if !exec.await_gone(stray.pid, hold_timeout)? {
-                failures.push(format!("the stray {} still runs", stray.pid));
-            }
-            let worker_alive = match worker {
-                Some(pid) => alive(exec, pid)?,
-                None => false,
-            };
-            if !worker_alive {
-                failures.push("the worker did not survive the wrapper's death".to_owned());
-            }
-        } else {
-            failures.push("the gang exec or its guard was not observed to exit".to_owned());
+        let guard = match worker {
+            Some(pid) => worker_guard(exec, pid)?,
+            None => None,
+        };
+        let pool = stray.scope.parent().map(Path::to_path_buf);
+        let mut reaped = false;
+        if let (Some(worker), Some(guard), Some(pool)) = (worker, guard, pool) {
+            exec.kill(worker)?;
+            reaped = exec.await_gone(worker, hold_timeout)?
+                && exec.await_gone(guard, hold_timeout)?
+                && exec.await_cgroup_gone(&pool, hold_timeout)?
+                && exec.await_gone(stray.pid, hold_timeout)?;
         }
         cleanup(exec, &stray)?;
-        Ok((StrayObservation::Started(stray), failures))
+        Ok((StrayObservation::Started(stray), reaped))
     })?;
     if let Err(failure) = observation.into_started("the second stray", &held, stderr_tail_lines) {
-        return Ok(Check::failed(WORKER_REAPS_SCOPE, failure));
+        return Ok(Check::failed(GUARD_REAPS_POOL, failure));
     }
-    Ok(Check::expect(
-        WORKER_REAPS_SCOPE,
-        failures.is_empty(),
-        || failures.join("; "),
-    ))
+    Ok(Check::expect(GUARD_REAPS_POOL, reaped, || {
+        "the original guardian, pool or stray remained after worker death".to_owned()
+    }))
 }
 
 fn replaced_worker<S: System, E: Execution>(
@@ -200,11 +182,24 @@ fn replaced_worker<S: System, E: Execution>(
             StrayObservation::Started(stray) => stray,
             observation => return Ok((observation, Vec::new())),
         };
-        // Freeze the worker's subtree first: the worker cannot signal the stray, and the frozen
+        // Stop the guardian before freezing: the worker cannot signal the stray, and the frozen
         // worker keeps its instance lock, so Local Mode cannot retire its cgroup while the stray's
         // survival is observed. The worker is killed only after that observation.
         let mut unmet = Vec::new();
         let worker = scope_worker(exec, &stray.scope)?;
+        let guard_stopped = match worker {
+            Some(pid) => match worker_guard(exec, pid)? {
+                Some(guard) => {
+                    exec.kill(guard)?;
+                    exec.await_gone(guard, hold_timeout)?
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if !guard_stopped {
+            unmet.push("the worker guardian was not observed to exit".to_owned());
+        }
         let subtree = worker_subtree(&stray.scope);
         let frozen = match subtree {
             Some(subtree) => exec.freeze(subtree, true, hold_timeout)?,
@@ -216,8 +211,13 @@ fn replaced_worker<S: System, E: Execution>(
                 stray.scope.display()
             ));
         }
-        if !kill_guard_and_exec(exec, &stray.scope, hold_timeout)? {
-            unmet.push("the gang exec or its guard was not observed to exit".to_owned());
+        if let Some(wrapper) = scope_exec(exec, &stray.scope)? {
+            exec.kill(wrapper)?;
+            if !exec.await_gone(wrapper, hold_timeout)? {
+                unmet.push("the gang exec did not exit".to_owned());
+            }
+        } else {
+            unmet.push("the gang exec was not observed".to_owned());
         }
         if !alive(exec, stray.pid)? {
             unmet.push(format!("the stray {} died with its gang exec", stray.pid));
@@ -230,14 +230,16 @@ fn replaced_worker<S: System, E: Execution>(
         }
         if let Some(worker) = worker {
             exec.kill(worker)?;
-            if !exec.await_gone(worker, hold_timeout)? {
-                unmet.push(format!("the worker {worker} did not exit"));
-            }
         } else {
             unmet.push("there was no worker to kill".to_owned());
         }
         if frozen && let Some(subtree) = subtree {
             exec.freeze(subtree, false, hold_timeout)?;
+        }
+        if let Some(worker) = worker
+            && !exec.await_gone(worker, hold_timeout)?
+        {
+            unmet.push(format!("the worker {worker} did not exit"));
         }
         // Released only now, so the requeued attempt runs on the replacement worker.
         exec.set_go(true)?;
@@ -317,37 +319,39 @@ fn observe_stray(pid: u32, processes: Vec<Proc>) -> StrayObservation {
     }
 }
 
-/// Kills the scope creator's guard, waits for it to exit, then kills the creator.
-fn kill_guard_and_exec<E: Execution>(exec: &E, scope: &Path, timeout: Duration) -> Result<bool> {
-    let processes = exec.processes()?;
-    for creator in processes.iter().filter(|p| p.role == Role::GangExec) {
-        if scope_of(exec, creator)?.as_deref() != Some(scope) {
-            continue;
+fn scope_exec<E: Execution>(exec: &E, scope: &Path) -> Result<Option<u32>> {
+    for process in exec
+        .processes()?
+        .iter()
+        .filter(|p| p.role == Role::GangExec)
+    {
+        if scope_of(exec, process)?.as_deref() == Some(scope) {
+            return Ok(Some(process.pid));
         }
-        let Some(guard) = processes.iter().find(|p| {
-            p.role
-                == (Role::GangGuard {
-                    creator: creator.pid,
-                })
-        }) else {
-            return Ok(false);
-        };
-        exec.kill(guard.pid)?;
-        if !exec.await_gone(guard.pid, timeout)? {
-            return Ok(false);
-        }
-        exec.kill(creator.pid)?;
-        return exec.await_gone(creator.pid, timeout);
     }
-    Ok(false)
+    Ok(None)
+}
+
+fn worker_guard<E: Execution>(exec: &E, worker: u32) -> Result<Option<u32>> {
+    Ok(exec
+        .processes()?
+        .into_iter()
+        .find_map(|p| (p.role == Role::GangGuard { worker }).then_some(p.pid)))
 }
 
 fn scope_worker<E: Execution>(exec: &E, scope: &Path) -> Result<Option<u32>> {
     let Some(subtree) = worker_subtree(scope) else {
         return Ok(None);
     };
+    let pool_name = scope
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
     Ok(exec.processes()?.into_iter().find_map(|process| {
         (process.role == Role::Worker
+            && pool_name.is_some_and(|name| {
+                name.starts_with(&format!("{}{}-", gang_spi::ACTION_POOL_PREFIX, process.pid))
+            })
             && process.cgroup.as_deref().and_then(Path::parent) == Some(subtree))
         .then_some(process.pid)
     }))
@@ -362,9 +366,9 @@ fn alive<E: Execution>(exec: &E, pid: u32) -> Result<bool> {
     Ok(exec.processes()?.iter().any(|process| process.pid == pid))
 }
 
-/// The worker's delegated subtree that holds the action scope `scope`: `<subtree>/actions/<scope>`.
+/// The worker's delegated subtree that holds `<subtree>/actions/<pool>/<scope>`.
 fn worker_subtree(scope: &Path) -> Option<&Path> {
-    scope.parent()?.parent()
+    scope.parent()?.parent()?.parent()
 }
 
 /// Kills the stray if it is still alive.

@@ -192,7 +192,7 @@ impl Execution for Observer {
                     .args
                     .get(1)
                     .and_then(|arg| arg.parse().ok())
-                    .map(|creator| (Role::GangGuard { creator }, None))
+                    .map(|worker| (Role::GangGuard { worker }, None))
             } else if Path::new(program)
                 .file_name()
                 .is_some_and(|name| name == "bwrap")

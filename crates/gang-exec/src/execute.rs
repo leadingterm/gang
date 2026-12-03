@@ -1,7 +1,7 @@
 //! Runs one action in its sandbox, inside its limits scope, and maps the outcome to an exit status.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::Path;
 
 use futures::{Stream, StreamExt};
 use gang_config::InputLinks;
@@ -19,6 +19,8 @@ pub struct Action<'a> {
     pub spec: ActionExecutionSpec<'a>,
     /// The resources the action reserves; enforced only when a limits port is given.
     pub limits: ActionLimits,
+    /// The worker's pool, when the kernel limits are backed by a cgroup.
+    pub cgroup_pool: Option<&'a Path>,
 }
 
 /// The action's outcome and the limits scope's usage, when limits were configured.
@@ -48,7 +50,7 @@ impl From<ExecError> for ExecFailure {
 
 /// Lifecycle callbacks invoked by [`execute`] at the trusted boundary around sandbox execution.
 pub struct ExecutionHooks<C, P, L, D> {
-    /// Publishes the entered memory cgroup path before the sandbox starts.
+    /// Publishes the planned cgroup path before it is created.
     pub publish_cgroup: C,
     /// Publishes the sandbox's trusted host accounting PID once started.
     pub publish_pid: P,
@@ -76,7 +78,7 @@ impl<C, P, L, D> std::fmt::Debug for ExecutionHooks<C, P, L, D> {
 /// own group, which the sandbox relays to, leaves `gang exec` where it is); wait for the action,
 /// while each termination is relayed to the action (`SandboxedAction::relay`); clean up any
 /// surviving descendants in a shared action process group; leave the scope.
-/// After entering a scope, `publish_cgroup` receives its memory cgroup before the sandbox starts.
+/// `publish_cgroup` hands reclamation to the worker before the scope exists.
 /// A termination received before startup completes cancels startup and prevents the action from running.
 ///
 /// `gang exec` never enters the scope, so an out-of-memory kill of the scope never reaches it.
@@ -103,7 +105,7 @@ pub async fn execute<S, L, C, P, G, D>(
 where
     S: ActionIsolationPort,
     L: ActionLimitsPort,
-    C: FnOnce(Option<PathBuf>),
+    C: FnOnce(&Path) -> io::Result<()> + Send,
     P: FnOnce(Option<u32>),
     G: FnOnce() -> io::Result<()>,
     D: FnOnce() -> io::Result<()>,
@@ -133,10 +135,9 @@ where
         });
     };
     let scope = port
-        .enter(&action.limits)
+        .enter(&action.limits, action.cgroup_pool, publish_cgroup)
         .await
         .map_err(ExecError::Limits)?;
-    publish_cgroup(scope.memory_cgroup());
     let memory_cgroup = scope.memory_cgroup();
     let spec = ActionExecutionSpec {
         launcher: scope.launcher(),

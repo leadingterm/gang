@@ -163,8 +163,8 @@ gang_types::string_enum! {
         /// A `#!/usr/bin/env bash` script runs inside the bwrap sandbox with Bazel's strict action
         /// `PATH`.
         FhsTools = "fhs-tools",
-        /// The scope and stray process of a SIGKILLed `gang exec` are swept by the next action,
-        /// and a dead worker's are gone before its replacement serves.
+        /// The live worker reaps a SIGKILLed wrapper's scope. A dead worker's guardian or
+        /// replacement reaps its pool.
         StaleScope = "stale-scope",
         /// An action still over its memory after the allowed escalations fails and is not
         /// requeued again.

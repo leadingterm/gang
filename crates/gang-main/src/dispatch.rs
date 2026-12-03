@@ -37,7 +37,7 @@ enum Multicall<'a> {
     },
     Guard {
         entrypoint: &'a Path,
-        creator: Option<u32>,
+        owner: Option<(u32, &'a Path)>,
     },
     Reset(&'a [OsString]),
 }
@@ -67,14 +67,14 @@ fn multicall(args: &[OsString]) -> Option<Multicall<'_>> {
             argv: arguments,
         })
     } else if link == OsStr::new(GUARD_LINK_NAME) {
-        let creator = match arguments {
-            [value] => value.to_str().and_then(|value| value.parse::<u32>().ok()),
+        let owner = match arguments {
+            [value, pool] if Path::new(pool).is_absolute() => value
+                .to_str()
+                .and_then(|value| value.parse::<u32>().ok())
+                .map(|pid| (pid, Path::new(pool))),
             _ => None,
         };
-        Some(Multicall::Guard {
-            entrypoint,
-            creator,
-        })
+        Some(Multicall::Guard { entrypoint, owner })
     } else if link == OsStr::new(RESET_LINK_NAME) {
         Some(Multicall::Reset(arguments))
     } else {
@@ -105,17 +105,15 @@ pub fn run(args: &[OsString]) -> ExitCode {
         let result = match call {
             Multicall::Join(arguments) => Err(join_command::run(arguments)),
             Multicall::Exec { entrypoint, argv } => exec_command::run(entrypoint, argv),
-            Multicall::Guard {
-                entrypoint,
-                creator,
-            } => {
-                let Some(creator) = creator else {
+            Multicall::Guard { entrypoint, owner } => {
+                let Some((worker, pool)) = owner else {
                     Output::from_environment().step(
-                        &Record::fail("requires exactly one creator process ID").subject(subject),
+                        &Record::fail("requires a worker process ID and absolute pool path")
+                            .subject(subject),
                     );
                     return ExitCode::from(2);
                 };
-                guard_command::run(entrypoint, creator)
+                guard_command::run(entrypoint, worker, pool)
             }
             Multicall::Reset(arguments) => reset_command::run(arguments),
         };
@@ -378,20 +376,23 @@ mod tests {
 
     #[test]
     fn guard_and_reset_links_preserve_their_arguments_and_subjects() {
-        let guard = args(&["/work/bin/gang-guard", "42"]);
+        let guard = args(&[
+            "/work/bin/gang-guard",
+            "42",
+            "/cgroup/actions/actions-42-8-0",
+        ]);
         let Some(call @ Multicall::Guard { .. }) = multicall(&guard) else {
             panic!("expected the guard multicall");
         };
         assert_eq!(call.subject(), GUARD_LINK_NAME);
-        let Multicall::Guard {
-            entrypoint,
-            creator,
-        } = call
-        else {
+        let Multicall::Guard { entrypoint, owner } = call else {
             panic!("expected the guard multicall");
         };
         assert_eq!(entrypoint, Path::new("/work/bin/gang-guard"));
-        assert_eq!(creator, Some(42));
+        assert_eq!(
+            owner,
+            Some((42, Path::new("/cgroup/actions/actions-42-8-0")))
+        );
 
         let reset = args(&["/work/bin/gang-reset", "--", "command", "--flag"]);
         let Some(call @ Multicall::Reset(_)) = multicall(&reset) else {
@@ -405,18 +406,19 @@ mod tests {
     }
 
     #[test]
-    fn guard_link_requires_exactly_one_numeric_creator() {
+    fn guard_link_requires_a_worker_and_an_absolute_pool() {
         for argv in [
             args(&["/work/bin/gang-guard"]),
-            args(&["/work/bin/gang-guard", "bad"]),
-            args(&["/work/bin/gang-guard", "4294967296"]),
+            args(&["/work/bin/gang-guard", "bad", "/absolute"]),
+            args(&["/work/bin/gang-guard", "4294967296", "/absolute"]),
+            args(&["/work/bin/gang-guard", "1", "relative"]),
             vec![OsString::from("gang-guard"), OsString::from_vec(vec![0xff])],
             args(&["/work/bin/gang-guard", "1", "extra"]),
         ] {
             assert_eq!(run(&argv), ExitCode::from(2));
         }
         assert_eq!(
-            run(&args(&["/nonexistent/gang-guard", "1"])),
+            run(&args(&["/nonexistent/gang-guard", "1", "/absolute"])),
             ExitCode::FAILURE
         );
     }

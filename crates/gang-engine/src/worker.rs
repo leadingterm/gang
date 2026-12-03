@@ -903,7 +903,7 @@ async fn execute_assigned_attempt<C, A, K>(
         .spec
         .memory_pool
         .as_ref()
-        .map(|pool| (&runtime.graveyard, pool.cgroup.as_path()));
+        .map(|pool| (&runtime.graveyard, pool));
     let run_outcome = match run_attempt(
         &run_spec,
         &runtime.clock,
@@ -2278,7 +2278,7 @@ pub(crate) mod tests {
             let pool = root.join("actions");
             fs::create_dir(&pool)?;
             let mut spec = test_spec(&root, WorkerLifetime::LongLived, false)?;
-            spec.memory_pool = Some(ActionMemoryPool {
+            let action_pool = ActionMemoryPool {
                 cgroup: pool.clone(),
                 capacity: NonZeroBytes::gib(1),
                 cleanup: gang_spi::CgroupCleanup {
@@ -2286,7 +2286,10 @@ pub(crate) mod tests {
                     cordon_limit: std::num::NonZeroU16::MIN,
                     ..gang_spi::CgroupCleanup::default()
                 },
-            });
+                completion_drain: Duration::ZERO,
+                removal_poll: gang_types::NonZeroDuration::from_millis(1),
+            };
+            spec.memory_pool = Some(action_pool.clone());
             let content = Arc::new(BlockedOutputStore::default());
             let (digest, action, command) = seed_action_in_store(
                 &content.inner,
@@ -2332,7 +2335,12 @@ pub(crate) mod tests {
             let scope = pool.join("123-456-0");
             fs::create_dir(&scope)?;
             fs::write(scope.join("still-busy"), b"unreclaimable")?;
-            graveyard.retire_cgroup(&pool, scope);
+            assert!(
+                graveyard
+                    .retire_cgroup(&action_pool, scope, &SystemClock::new())
+                    .await
+                    .is_err()
+            );
             assert!(matches!(
                 next_non_keepalive(&mut old_rx).await?,
                 WorkerKind::GoingAway(_)
