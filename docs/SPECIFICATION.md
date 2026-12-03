@@ -1108,10 +1108,10 @@ When `health_listen` is configured, every controller binds the plaintext health 
 
   The FIFO intake queue waits outside the byte semaphore. Only its head attempts to
   reserve on release; admitted RPCs acquire working bytes directly from the semaphore
-  and never wait behind intake. Batch updates and find-missing precharge bounded
-  per-item response space from the frame length. Action-cache writes precharge the
-  encoded store and response space, reusing it across the two phases. A Zstd batch
-  update reserves its declared decoded sizes and scratch on the admitted lane before
+  and never wait behind intake. Action-cache writes precharge the encoded store and
+  response space, reusing it across the two phases. After decoding, batch updates and
+  find-missing reserve their bounded per-item response space on the admitted lane; a
+  Zstd batch update also reserves its declared decoded sizes on the admitted lane before
   writing. A batch read reserves from the requested blob sizes, including Zstd output
   capacity; an action-cache hit reserves from the stored length before reading it.
   Unary response reservations cover the simultaneous response and its encoded copy;
@@ -1129,11 +1129,15 @@ When `health_listen` is configured, every controller binds the plaintext health 
   `RESOURCE_EXHAUSTED` with `google.rpc.RetryInfo.retry_delay` equal to `wait_timeout`.
   A frame over the message limit or a reservation that cannot fit at all does not get a
   retry hint. The request body deadline starts at admission and is the lesser of a valid
-  propagated `grpc-timeout` and `[server] request_timeout` (default 30 s). It covers
-  waiting for slots, the prefix and the rest of the body, including streaming uploads.
+  propagated `grpc-timeout` and `[server] request_timeout` (default 30 s). For unary
+  RPCs, it covers waiting for slots, the prefix and the rest of the body. For
+  `ByteStream.Write`, the `[server] request_timeout` cap covers only waiting for slots
+  and the first request message; after the first message, only a propagated
+  `grpc-timeout` (when present) and the upload stall and final-idle timeouts apply.
   Expiry returns `DEADLINE_EXCEEDED`; expiry or cancellation releases the request's slot,
-  queue position and payload reservations. Public cache RPCs reject gRPC message
-  compression; REAPI Zstd payloads remain supported under their existing decoded-size limits.
+  queue position and payload reservations. Public cache RPCs reject compressed gRPC
+  messages (frames with the compressed flag set); REAPI Zstd payloads remain supported
+  under their existing decoded-size and streaming window limits.
 
   The shared [metrics pipeline](#641-metrics) reports slots, payload bytes and admission
   outcomes. The bytes-in-use gauge counts only granted reservations. Slot hold time

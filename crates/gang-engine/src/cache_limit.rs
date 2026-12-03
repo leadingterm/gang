@@ -12,7 +12,7 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use bytes::Bytes;
-use gang_clock::{Clock, Tick};
+use gang_clock::{Clock, Sleep, Tick};
 use gang_config::{CacheAdmissionWait, DEFAULT_REQUEST_TIMEOUT};
 use gang_reapi::google::rpc::{self, RetryInfo};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
@@ -22,33 +22,18 @@ use prost::Message as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Code, Status};
 
-use crate::cache_frame::{self, CacheFrame};
+use crate::cache_frame::{self, AfterFirstMessage, CacheFrame};
 use crate::config::EngineConfig;
-use crate::reapi_cas::{
-    BlobPermit, InflightBlobBudget, batch_update_response_space, find_missing_response_space,
-};
+use crate::reapi_cas::{BlobPermit, InflightBlobBudget};
 
 const HOLD_BUCKET_MS: [f64; 10] = [1., 5., 10., 25., 50., 100., 250., 500., 1000., 5000.];
 const LIMIT_MESSAGE: &str = "public cache RPC limit reached";
 const RETRY_INFO_TYPE: &str = "type.googleapis.com/google.rpc.RetryInfo";
 const BYTESTREAM_WRITE: &str = "/google.bytestream.ByteStream/Write";
-const BATCH_UPDATE: &str =
-    "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs";
-const FIND_MISSING: &str =
-    "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs";
 const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult";
 
 #[derive(Clone, Copy)]
 pub(crate) struct PrechargedResponse(pub(crate) u64);
-
-fn response_precharge(method: &str, len: u64) -> Option<u64> {
-    match method {
-        BATCH_UPDATE => Some(batch_update_response_space(len)),
-        FIND_MISSING => Some(find_missing_response_space(len)),
-        UPDATE_ACTION => Some(cache_frame::framed_len(len)),
-        _ => None,
-    }
-}
 
 #[derive(Clone, Copy)]
 enum WaitResource {
@@ -336,22 +321,21 @@ pub(crate) async fn admit(
     request: Request,
     next: Next,
 ) -> Response {
-    if let Err(status) = cache_frame::uncompressed_grpc(request.headers()) {
-        return status.into_http();
-    }
     let started = admission.clock.monotonic();
-    let timeout = cache_frame::grpc_timeout(request.headers())
-        .map_or(admission.request_timeout, |client| {
-            client.min(admission.request_timeout)
-        });
-    let deadline = started + timeout;
+    let client_deadline =
+        cache_frame::grpc_timeout(request.headers()).map(|timeout| started + timeout);
+    let cap = started + admission.request_timeout;
+    let mut deadline = Box::pin(
+        admission
+            .clock
+            .sleep_until(client_deadline.map_or(cap, |client| client.min(cap))),
+    );
     let class = CacheClass::for_path(request.uri().path());
     let streaming_request = request.uri().path() == BYTESTREAM_WRITE;
     let pool = admission.pool(class);
-    let permit = match Clock::timeout_at(&admission.clock, deadline, admission.slot(class)).await {
-        Ok(Ok(permit)) => permit,
-        Ok(Err(status)) => return status.into_http(),
-        Err(_) => return cache_frame::body_deadline_exceeded().into_http(),
+    let permit = match before_deadline(deadline.as_mut(), admission.slot(class)).await {
+        Ok(permit) => permit,
+        Err(status) => return status.into_http(),
     };
     let active = pool.active.fetch_add(1, Ordering::Relaxed) + 1;
     pool.peak.fetch_max(active, Ordering::Relaxed);
@@ -361,28 +345,44 @@ pub(crate) async fn admit(
         class,
         _permit: permit,
     };
-    let (request, request_bytes) = if streaming_request {
-        (
-            request.map(|body| {
-                cache_frame::streaming_body(body, admission.clock.sleep_until(deadline))
-            }),
-            None,
-        )
-    } else {
-        match Clock::timeout_at(
-            &admission.clock,
-            deadline,
-            admit_message(&admission, class, deadline, request),
-        )
-        .await
-        {
-            Ok(Ok((request, bytes))) => (request, Some(bytes)),
-            Ok(Err(status)) => return status.into_http(),
-            Err(_) => return cache_frame::body_deadline_exceeded().into_http(),
-        }
+    let (parts, frame, request_bytes) = match before_deadline(
+        deadline.as_mut(),
+        admit_message(&admission, class, streaming_request, request),
+    )
+    .await
+    {
+        Ok(parts) => parts,
+        Err(status) => return status.into_http(),
     };
+    let body = match frame {
+        Some(frame) => {
+            let after_first = match (streaming_request, client_deadline) {
+                (false, _) => AfterFirstMessage::Unary,
+                (true, None) => AfterFirstMessage::NoDeadline,
+                (true, Some(at)) if at > cap => AfterFirstMessage::ClientDeadline {
+                    clock: Arc::clone(&admission.clock),
+                    at,
+                },
+                (true, Some(_)) => AfterFirstMessage::ClientDeadlineUnchanged,
+            };
+            frame.into_body(deadline, after_first)
+        }
+        None => Body::empty(),
+    };
+    let request = Request::from_parts(parts, body);
     admission.admitted.add(1, &pool.attributes);
     retain_response(next.run(request).await, Some(permit), request_bytes)
+}
+
+async fn before_deadline<T>(
+    deadline: Pin<&mut Sleep>,
+    phase: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    tokio::select! {
+        biased;
+        () = deadline => Err(cache_frame::body_deadline_exceeded()),
+        result = phase => result,
+    }
 }
 
 struct RequestCharge {
@@ -393,32 +393,44 @@ struct RequestCharge {
 async fn admit_message(
     admission: &Arc<CacheAdmission>,
     class: CacheClass,
-    deadline: Tick,
+    streaming_request: bool,
     request: Request,
-) -> Result<(Request, RequestCharge), Status> {
+) -> Result<
+    (
+        http::request::Parts,
+        Option<CacheFrame>,
+        Option<RequestCharge>,
+    ),
+    Status,
+> {
     let (mut parts, body) = request.into_parts();
-    let frame = CacheFrame::read_prefix(body).await?;
+    let Some(frame) = CacheFrame::read_prefix(body, streaming_request).await? else {
+        parts.headers.remove("grpc-encoding");
+        return Ok((parts, None, None));
+    };
     if frame.len() > admission.message_limit {
         return Err(Status::out_of_range(
             "gRPC request exceeds the message size limit",
         ));
     }
+    parts.headers.remove("grpc-encoding");
+    if streaming_request {
+        return Ok((parts, Some(frame), None));
+    }
     let budget = admission.budget.with_admission(admission).for_class(class);
     let bytes = frame.len() as u64;
-    let working = response_precharge(parts.uri.path(), bytes);
+    let working = (parts.uri.path() == UPDATE_ACTION).then(|| cache_frame::framed_len(bytes));
     let permit = budget.acquire_intake(bytes + working.unwrap_or(0)).await?;
     if let Some(working) = working {
         parts.extensions.insert(PrechargedResponse(working));
     }
     Ok((
-        Request::from_parts(
-            parts,
-            frame.into_body(admission.clock.sleep_until(deadline)),
-        ),
-        RequestCharge {
+        parts,
+        Some(frame),
+        Some(RequestCharge {
             precharged_request_bytes: working.map(|_| bytes),
             permit,
-        },
+        }),
     ))
 }
 
@@ -537,7 +549,7 @@ mod tests {
         BatchUpdateBlobsResponse, FindMissingBlobsRequest, FindMissingBlobsResponse,
         batch_update_blobs_request, compressor,
     };
-    use gang_reapi::google::bytestream::{ReadRequest, ReadResponse};
+    use gang_reapi::google::bytestream::{ReadRequest, ReadResponse, WriteRequest, WriteResponse};
     use gang_testkit::{MemoryContentStore, MemoryUploadSessionStore};
     use gang_types::{Digest, NonZeroBytes};
     use opentelemetry::metrics::MeterProvider as _;
@@ -561,6 +573,155 @@ mod tests {
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs";
     const BATCH_UPDATE: &str =
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs";
+
+    #[tokio::test]
+    async fn progressing_write_outlives_initial_deadline() {
+        for client_timeout in [Some("10S"), None] {
+            let config = EngineConfig {
+                request_timeout: Some(gang_types::NonZeroDuration::from_secs(2)),
+                ..Default::default()
+            };
+            let clock = Arc::new(TestClock::default());
+            let store = Arc::new(MemoryContentStore::new());
+            let budget = InflightBlobBudget::new(config.max_inflight_blob_bytes);
+            let admission = Arc::new(CacheAdmission::new(&config, clock.clone(), &budget));
+            let service = ByteStreamService::with_defaults(
+                Arc::clone(&store),
+                Arc::new(MemoryUploadSessionStore::default()),
+                budget.with_admission(&admission).for_streaming(),
+            );
+            let router = Routes::new(service.into_server())
+                .into_axum_router()
+                .layer(axum::middleware::from_fn_with_state(admission, admit));
+            let digest = Digest::from_bytes(b"chunk-stream");
+            let (send, receive) = futures::channel::mpsc::unbounded::<Result<Bytes, Infallible>>();
+            let mut request = grpc_request(BYTESTREAM_WRITE, Body::from_stream(receive));
+            if let Some(timeout) = client_timeout {
+                request
+                    .headers_mut()
+                    .insert("grpc-timeout", http::HeaderValue::from_static(timeout));
+            }
+            let mut write = std::pin::pin!(router.oneshot(request));
+            for (write_offset, data, finish_write) in [
+                (0, b"chunk".as_slice(), false),
+                (5, b"-", false),
+                (6, b"stream", true),
+            ] {
+                let resource_name = if write_offset == 0 {
+                    format!("uploads/deadline-regression/blobs/{digest}")
+                } else {
+                    String::new()
+                };
+                send.unbounded_send(Ok(frame_message(&WriteRequest {
+                    resource_name,
+                    write_offset,
+                    data: Bytes::copy_from_slice(data),
+                    finish_write,
+                })))
+                .expect("client can send a chunk");
+                assert!(
+                    poll!(write.as_mut()).is_pending(),
+                    "upload stopped at offset {write_offset} (client_timeout={client_timeout:?})"
+                );
+                clock.advance(Duration::from_secs(2));
+            }
+            drop(send);
+            let Poll::Ready(Ok(mut response)) = poll!(write.as_mut()) else {
+                panic!("upload did not complete on EOF (client_timeout={client_timeout:?})");
+            };
+            assert_admitted(&response);
+            let uploaded: WriteResponse = expect_message(response.body_mut()).await;
+            assert_eq!(uploaded.committed_size, 12);
+            assert!(store.contains(digest));
+        }
+    }
+
+    #[tokio::test]
+    async fn write_enforces_initial_and_client_deadlines_and_allows_empty_stream() {
+        let config = EngineConfig {
+            request_timeout: Some(gang_types::NonZeroDuration::from_secs(2)),
+            ..Default::default()
+        };
+        let clock = Arc::new(TestClock::default());
+        let store = Arc::new(MemoryContentStore::new());
+        let budget = InflightBlobBudget::new(config.max_inflight_blob_bytes);
+        let admission = Arc::new(CacheAdmission::new(&config, clock.clone(), &budget));
+        let service = ByteStreamService::with_defaults(
+            Arc::clone(&store),
+            Arc::new(MemoryUploadSessionStore::default()),
+            budget.with_admission(&admission).for_streaming(),
+        );
+        let router = Routes::new(service.into_server())
+            .into_axum_router()
+            .layer(axum::middleware::from_fn_with_state(admission, admit));
+
+        // 1. Stalling before the first message completes hits the 2s cap even with a 10S client timeout.
+        for prefix in [None, Some(Bytes::from_static(&[0, 0, 0, 0, 16]))] {
+            let body = Body::from_stream(
+                stream::iter(prefix.map(Ok::<_, Infallible>)).chain(stream::pending()),
+            );
+            let mut request = grpc_request(BYTESTREAM_WRITE, body);
+            request
+                .headers_mut()
+                .insert("grpc-timeout", http::HeaderValue::from_static("10S"));
+            let mut stalled = std::pin::pin!(router.clone().oneshot(request));
+            assert!(poll!(stalled.as_mut()).is_pending());
+            clock.advance(Duration::from_millis(1999));
+            assert!(poll!(stalled.as_mut()).is_pending());
+            clock.advance(Duration::from_millis(1));
+            let Poll::Ready(Ok(expired)) = poll!(stalled.as_mut()) else {
+                panic!("stalled initial ByteStream.Write did not time out at request_timeout");
+            };
+            assert_eq!(
+                Status::from_header_map(expired.headers())
+                    .expect("status")
+                    .code(),
+                Code::DeadlineExceeded
+            );
+        }
+
+        // 2. After the first message arrives, the propagated 10S client deadline still applies.
+        let digest = Digest::from_bytes(b"client-deadline");
+        let (send, receive) = futures::channel::mpsc::unbounded::<Result<Bytes, Infallible>>();
+        let mut request = grpc_request(BYTESTREAM_WRITE, Body::from_stream(receive));
+        request
+            .headers_mut()
+            .insert("grpc-timeout", http::HeaderValue::from_static("10S"));
+        let mut write = std::pin::pin!(router.clone().oneshot(request));
+        send.unbounded_send(Ok(frame_message(&WriteRequest {
+            resource_name: format!("uploads/client-deadline/blobs/{digest}"),
+            write_offset: 0,
+            data: Bytes::from_static(b"client"),
+            finish_write: false,
+        })))
+        .expect("send first chunk");
+        assert!(poll!(write.as_mut()).is_pending());
+        clock.advance(Duration::from_secs(9));
+        assert!(poll!(write.as_mut()).is_pending());
+        clock.advance(Duration::from_secs(1));
+        let Poll::Ready(Ok(expired)) = poll!(write.as_mut()) else {
+            panic!("ByteStream.Write did not enforce propagated grpc-timeout after first message");
+        };
+        assert_eq!(
+            Status::from_header_map(expired.headers())
+                .expect("status")
+                .code(),
+            Code::DeadlineExceeded
+        );
+        drop(send);
+
+        // 3. An empty ByteStream.Write stream still reaches ByteStreamService (INVALID_ARGUMENT).
+        let empty = router
+            .oneshot(grpc_request(BYTESTREAM_WRITE, Body::empty()))
+            .await
+            .expect("empty write response");
+        assert_eq!(
+            Status::from_header_map(empty.headers())
+                .expect("status")
+                .code(),
+            Code::InvalidArgument
+        );
+    }
 
     #[tokio::test]
     async fn cache_body_deadline_releases_slots_and_bytes_before_and_after_header() {
@@ -635,7 +796,12 @@ mod tests {
             ..Default::default()
         };
         let len = u32::try_from(request.encoded_len()).expect("gRPC length");
-        let capacity = NonZeroBytes::new(batch_intake(u64::from(len)).into()).expect("budget");
+        let response_bound = crate::reapi_cas::batch_response_space(1);
+        let capacity = NonZeroBytes::new((u64::from(len) + response_bound).into()).expect("budget");
+        assert!(
+            capacity.as_u64() < u64::from(len) + 1024,
+            "a 4 MiB single-blob BatchUpdate should only need its frame plus one response item"
+        );
         let mut config = EngineConfig {
             max_inflight_blob_bytes: capacity,
             ..EngineConfig::default()
@@ -679,10 +845,15 @@ mod tests {
                 .expect("request")
         };
         let mut first = std::pin::pin!(router.clone().oneshot(make_request()));
-        let Poll::Ready(Ok(first)) = poll!(first.as_mut()) else {
-            panic!("identity update must not wait for response bytes after intake");
+        let Poll::Ready(Ok(mut first)) = poll!(first.as_mut()) else {
+            panic!("single-blob 4 MiB BatchUpdate must fit in frame plus one response item");
         };
         assert_admitted(&first);
+        let before_encoding = budget.granted();
+        assert!(
+            before_encoding > u64::from(len) && before_encoding <= u64::from(len) + response_bound,
+            "unexpected reservation {before_encoding} for frame {len} + bound {response_bound}"
+        );
         let mut second = Box::pin(router.oneshot(make_request()));
         assert!(poll!(second.as_mut()).is_pending());
         assert_eq!(
@@ -697,6 +868,12 @@ mod tests {
         assert_retry(&refused);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         assert_eq!(store.write_calls(), 1);
+        let decoded: BatchUpdateBlobsResponse = expect_message(first.body_mut()).await;
+        assert_eq!(decoded.responses.len(), 1);
+        assert_eq!(
+            budget.granted(),
+            u64::from(len) + cache_frame::framed_len(decoded.encoded_len() as u64)
+        );
         drop(first);
         assert_eq!(budget.available(), budget.capacity());
         provider.force_flush().expect("collect byte refusal");
@@ -705,10 +882,6 @@ mod tests {
             samples.0.lock().counts["gang.cache.admission.byte_capacity"],
             budget.capacity()
         );
-    }
-
-    fn batch_intake(len: u64) -> u64 {
-        len + batch_update_response_space(len)
     }
 
     fn grpc_request(path: &str, body: Body) -> Request {
@@ -790,8 +963,8 @@ mod tests {
         };
         let message = frame_message(&request);
         assert!(message.len() < 1024, "test must be a tiny frame");
-        let workspace = (size + gang_cas::STREAM_CHUNK_BYTES) as u64;
-        let capacity = batch_intake(request.encoded_len() as u64) + workspace;
+        let workspace = crate::reapi_cas::batch_response_space(1) + size as u64;
+        let capacity = request.encoded_len() as u64 + workspace;
         let budget = InflightBlobBudget::new(NonZeroBytes::new(capacity.into()).expect("budget"));
         let clock = Arc::new(TestClock::default());
         let admission = Arc::new(CacheAdmission::new(
@@ -973,6 +1146,48 @@ mod tests {
             let status = Status::from_header_map(response.headers()).expect("gRPC status");
             assert_eq!(status.code(), Code::Unimplemented);
         }
+
+        // Invalid compression flag (> 1) is rejected as INTERNAL before polling payload.
+        let (router, _) = fixture(&global::meter("cache-admission-test"));
+        let prefix = Bytes::from_static(&[2, 0, 0, 0, 16]);
+        let body = stream::once(future::ready(Ok::<_, Infallible>(prefix)))
+            .chain(stream::once(async { panic!("polled invalid payload") }));
+        let response = router
+            .oneshot(request(WRITE_STATUS).map(|_| Body::from_stream(body)))
+            .await
+            .expect("router");
+        assert_eq!(
+            Status::from_header_map(response.headers())
+                .expect("gRPC status")
+                .code(),
+            Code::Internal
+        );
+
+        // An uncompressed message (flag = 0) with a non-identity grpc-encoding header is admitted.
+        let clock = Arc::new(TestClock::default());
+        let config = EngineConfig::default();
+        let budget = InflightBlobBudget::new(config.max_inflight_blob_bytes);
+        let admission = Arc::new(CacheAdmission::new(&config, clock, &budget));
+        let cas = CasService::with_defaults(
+            Arc::new(MemoryContentStore::new()),
+            budget.with_admission(&admission),
+        );
+        let router = Routes::new(cas.into_server())
+            .into_axum_router()
+            .layer(axum::middleware::from_fn_with_state(admission, admit));
+        let digest = gang_reapi::to_proto(&Digest::from_bytes(b"uncompressed")).expect("digest");
+        let req = FindMissingBlobsRequest {
+            blob_digests: vec![digest.clone()],
+            ..FindMissingBlobsRequest::default()
+        };
+        let mut http_req = grpc_request(FIND_MISSING, Body::from(frame_message(&req)));
+        http_req
+            .headers_mut()
+            .insert("grpc-encoding", http::HeaderValue::from_static("gzip"));
+        let mut response = router.oneshot(http_req).await.expect("admitted response");
+        assert_admitted(&response);
+        let decoded: FindMissingBlobsResponse = expect_message(response.body_mut()).await;
+        assert_eq!(decoded.missing_blob_digests, vec![digest]);
     }
 
     #[tokio::test]
@@ -998,8 +1213,8 @@ mod tests {
             missing_blob_digests: vec![missing],
         };
         let request_bytes = request.encoded_len() as u64;
-        let response_bytes = cache_frame::framed_len(response.encoded_len() as u64);
-        let precharge = find_missing_response_space(request_bytes);
+        let response_encoded = response.encoded_len() as u64;
+        let response_bytes = cache_frame::framed_len(response_encoded);
         let mut body = BytesMut::new();
         body.put_u8(0);
         body.put_u32(u32::try_from(request.encoded_len()).expect("tiny request"));
@@ -1020,7 +1235,7 @@ mod tests {
         }
         assert_eq!(
             budget.capacity() - budget.available(),
-            BURST * (request_bytes + precharge)
+            BURST * (request_bytes + response_encoded + response_bytes)
         );
         for completed in &mut responses {
             let decoded: FindMissingBlobsResponse =

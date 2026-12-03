@@ -1,13 +1,14 @@
-//! Prefix-first admission for a gRPC request carrying one message.
+//! Prefix-first admission and request-body deadlines for cache gRPCs.
 
 use std::future::Future as _;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
 use bytes::Bytes;
-use gang_clock::Sleep;
+use gang_clock::{Clock, Sleep, Tick};
 use http::HeaderMap;
 use http_body_util::BodyExt as _;
 use hyper::body::{Body as HttpBody, Frame};
@@ -42,17 +43,11 @@ pub(crate) fn body_deadline_exceeded() -> Status {
     Status::deadline_exceeded("cache gRPC request body deadline exceeded")
 }
 
-pub(crate) fn uncompressed_grpc(headers: &HeaderMap) -> Result<(), Status> {
-    if headers
-        .get_all("grpc-encoding")
-        .iter()
-        .any(|encoding| encoding != "identity")
-    {
-        return Err(Status::unimplemented(
-            "compressed gRPC messages are not supported by the public cache",
-        ));
-    }
-    Ok(())
+pub(crate) enum AfterFirstMessage {
+    Unary,
+    ClientDeadlineUnchanged,
+    NoDeadline,
+    ClientDeadline { clock: Arc<dyn Clock>, at: Tick },
 }
 
 pub(crate) struct CacheFrame {
@@ -63,7 +58,10 @@ pub(crate) struct CacheFrame {
 }
 
 impl CacheFrame {
-    pub(crate) async fn read_prefix(mut body: Body) -> Result<Self, Status> {
+    pub(crate) async fn read_prefix(
+        mut body: Body,
+        allow_empty: bool,
+    ) -> Result<Option<Self>, Status> {
         let mut header = [0_u8; HEADER_LEN];
         let mut filled = 0;
         while let Some(frame) = body.frame().await {
@@ -80,20 +78,27 @@ impl CacheFrame {
                     data = data.split_off(copied);
                 }
                 let [compression, first, second, third, fourth] = header;
-                if compression != 0 {
-                    return Err(Status::unimplemented(
-                        "compressed gRPC messages are not supported by the public cache",
-                    ));
+                match compression {
+                    0 => (),
+                    1 => {
+                        return Err(Status::unimplemented(
+                            "compressed gRPC messages are not supported by the public cache",
+                        ));
+                    }
+                    _ => return Err(Status::internal("invalid gRPC compression flag")),
                 }
                 let len = u32::from_be_bytes([first, second, third, fourth]) as usize;
-                return Ok(Self {
+                return Ok(Some(Self {
                     len,
                     prefix,
-                    first: Some(data),
+                    first: (!data.is_empty()).then_some(data),
                     rest: body,
-                });
+                }));
             }
             filled += copied;
+        }
+        if allow_empty && filled == 0 {
+            return Ok(None);
         }
         Err(Status::internal("missing gRPC request message header"))
     }
@@ -102,25 +107,20 @@ impl CacheFrame {
         self.len
     }
 
-    pub(crate) fn into_body(self, deadline: Sleep) -> Body {
+    pub(crate) fn into_body(
+        self,
+        deadline: Pin<Box<Sleep>>,
+        after_first: AfterFirstMessage,
+    ) -> Body {
         Body::new(RequestBody {
             remaining: Some(self.len.saturating_add(HEADER_LEN)),
             prefix: self.prefix,
             first: self.first,
             rest: self.rest,
-            deadline: Some(Box::pin(deadline)),
+            deadline: Some(deadline),
+            after_first: Some(after_first),
         })
     }
-}
-
-pub(crate) fn streaming_body(rest: Body, deadline: Sleep) -> Body {
-    Body::new(RequestBody {
-        remaining: None,
-        prefix: None,
-        first: None,
-        rest,
-        deadline: Some(Box::pin(deadline)),
-    })
 }
 
 struct RequestBody {
@@ -129,6 +129,34 @@ struct RequestBody {
     first: Option<Bytes>,
     rest: Body,
     deadline: Option<Pin<Box<Sleep>>>,
+    after_first: Option<AfterFirstMessage>,
+}
+
+impl RequestBody {
+    fn consume(&mut self, bytes: usize) -> Result<(), Status> {
+        let Some(remaining) = &mut self.remaining else {
+            return Ok(());
+        };
+        if bytes > *remaining && matches!(self.after_first, Some(AfterFirstMessage::Unary)) {
+            return Err(Status::invalid_argument(
+                "gRPC request contains data beyond its single message",
+            ));
+        }
+        *remaining = remaining.saturating_sub(bytes);
+        if *remaining == 0 && !matches!(self.after_first, Some(AfterFirstMessage::Unary)) {
+            self.remaining = None;
+            match self.after_first.take() {
+                Some(AfterFirstMessage::NoDeadline) => self.deadline = None,
+                Some(AfterFirstMessage::ClientDeadline { clock, at }) => {
+                    if let Some(deadline) = &mut self.deadline {
+                        deadline.as_mut().set(clock.sleep_until(at));
+                    }
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl HttpBody for RequestBody {
@@ -139,10 +167,11 @@ impl HttpBody for RequestBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        let Some(deadline) = &mut self.deadline else {
-            return Poll::Ready(None);
-        };
-        if deadline.as_mut().poll(cx).is_ready() {
+        if self
+            .deadline
+            .as_mut()
+            .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready())
+        {
             self.deadline = None;
             self.rest = Body::empty();
             self.prefix = None;
@@ -158,15 +187,8 @@ impl HttpBody for RequestBody {
             };
             frame?
         };
-        if let Some(data) = frame.data_ref()
-            && let Some(remaining) = &mut self.remaining
-        {
-            let Some(new_remaining) = remaining.checked_sub(data.len()) else {
-                return Poll::Ready(Some(Err(axum::Error::new(Status::invalid_argument(
-                    "gRPC request contains data beyond its single message",
-                )))));
-            };
-            *remaining = new_remaining;
+        if let Some(data) = frame.data_ref() {
+            self.consume(data.len()).map_err(axum::Error::new)?;
         }
         Poll::Ready(Some(Ok(frame)))
     }

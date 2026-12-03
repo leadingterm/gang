@@ -15,7 +15,7 @@ use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
-use gang_cas::{Compression, DEFAULT_ZSTD_LEVEL, STREAM_CHUNK_BYTES, decompress_zstd_bounded};
+use gang_cas::{Compression, DEFAULT_ZSTD_LEVEL, decompress_zstd_bounded};
 use gang_reapi::build::bazel::remote::execution::v2::content_addressable_storage_server::{
     ContentAddressableStorage, ContentAddressableStorageServer,
 };
@@ -36,7 +36,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::cache_frame::framed_len;
-use crate::cache_limit::{CacheAdmission, CacheClass, PrechargedResponse, charged_unary};
+use crate::cache_limit::{CacheAdmission, CacheClass, charged_unary};
 
 const DEFAULT_MAX_BATCH_BYTES: NonZeroBytes = NonZeroBytes::mib(4);
 const DEFAULT_MAX_TREE_PAGE_SIZE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1023);
@@ -59,34 +59,18 @@ pub(crate) fn minimum_cache_budget(configured: u64, message_limit: u64) -> u64 {
     let read = message_limit.max(framed_len(read_retained)) + read_retained;
     let update = InflightBlobBudget::required_capacity(
         configured,
-        message_limit + batch_update_response_space(message_limit),
-        message_limit + batch_decode_scratch(message_limit),
+        message_limit,
+        batch_response_space(items) + message_limit,
     );
-    let missing = message_limit + find_missing_response_space(message_limit);
     InflightBlobBudget::required_capacity(
         configured,
         message_limit,
         read.max(response_space(message_limit)),
     )
     .max(update)
-    .max(InflightBlobBudget::required_capacity(
-        configured, missing, 0,
-    ))
 }
 
-fn batch_decode_scratch(decoded: u64) -> u64 {
-    decoded.saturating_add(1).min(STREAM_CHUNK_BYTES as u64)
-}
-
-pub(crate) fn batch_update_response_space(request_bytes: u64) -> u64 {
-    batch_response_space(request_bytes.div_ceil(MIN_BATCH_DIGEST_FIELD_BYTES))
-}
-
-pub(crate) fn find_missing_response_space(request_bytes: u64) -> u64 {
-    missing_response_space(request_bytes.div_ceil(MIN_BATCH_DIGEST_FIELD_BYTES))
-}
-
-fn batch_response_space(items: u64) -> u64 {
+pub(crate) fn batch_response_space(items: u64) -> u64 {
     response_space(items * MAX_BATCH_RESPONSE_ITEM_OVERHEAD)
 }
 
@@ -912,7 +896,6 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
         &self,
         request: Request<FindMissingBlobsRequest>,
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
-        let precharged = request.extensions().get::<PrechargedResponse>().is_some();
         let req = request.into_inner();
         validate_sha256_function(req.digest_function)?;
         let mut seen = HashSet::with_capacity(req.blob_digests.len());
@@ -928,15 +911,10 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             return Ok(charged_unary(FindMissingBlobsResponse::default(), None));
         }
 
-        let mut permit = if precharged {
-            None
-        } else {
-            Some(
-                self.budget
-                    .acquire(missing_response_space(query.len() as u64))
-                    .await?,
-            )
-        };
+        let mut permit = self
+            .budget
+            .acquire(missing_response_space(query.len() as u64))
+            .await?;
         let mut missing = Vec::new();
         self.store
             .find_missing(&query, &mut missing)
@@ -953,30 +931,22 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
         let response = FindMissingBlobsResponse {
             missing_blob_digests,
         };
-        if let Some(permit) = &mut permit {
-            permit.shrink(response_space(response.encoded_len() as u64));
-        }
-        Ok(charged_unary(response, permit))
+        permit.shrink(response_space(response.encoded_len() as u64));
+        Ok(charged_unary(response, Some(permit)))
     }
 
     async fn batch_update_blobs(
         &self,
         request: Request<BatchUpdateBlobsRequest>,
     ) -> Result<Response<BatchUpdateBlobsResponse>, Status> {
-        let precharged = request.extensions().get::<PrechargedResponse>().is_some();
         let req = request.into_inner();
         validate_sha256_function(req.digest_function)?;
 
         let max_batch = self.config.max_batch_total_size_bytes.as_u64();
         let mut total_wire_bytes = 0_u64;
         let mut total_uncompressed_bytes = 0_u64;
-        let response_bound = if precharged {
-            0
-        } else {
-            batch_response_space(req.requests.len() as u64)
-        };
+        let response_bound = batch_response_space(req.requests.len() as u64);
         let mut decompressed_bytes = 0_u64;
-        let mut decoder_scratch = 0;
         let mut parsed_items = Vec::with_capacity(req.requests.len());
 
         for item in req.requests {
@@ -989,7 +959,6 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(digest.size());
             if item.compressor == compressor::Value::Zstd as i32 {
                 decompressed_bytes = decompressed_bytes.saturating_add(digest.size());
-                decoder_scratch = decoder_scratch.max(batch_decode_scratch(digest.size()));
             }
             parsed_items.push((proto, digest, item.compressor, item.data));
         }
@@ -1002,7 +971,7 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
 
         let mut permit = self
             .budget
-            .acquire(response_bound + decompressed_bytes + decoder_scratch)
+            .acquire(response_bound + decompressed_bytes)
             .await?;
 
         let responses = stream::iter(parsed_items)
@@ -1034,12 +1003,8 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             .await;
 
         let response = BatchUpdateBlobsResponse { responses };
-        permit.shrink(if precharged {
-            0
-        } else {
-            response_space(response.encoded_len() as u64)
-        });
-        Ok(charged_unary(response, (!precharged).then_some(permit)))
+        permit.shrink(response_space(response.encoded_len() as u64));
+        Ok(charged_unary(response, Some(permit)))
     }
 
     async fn batch_read_blobs(
@@ -2668,6 +2633,59 @@ mod tests {
             std::task::Poll::Ready(Ok(_))
         ));
         drop(held);
+        assert_eq!(budget.granted(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_woken_intake_head_lets_next_waiter_proceed() {
+        use std::future::Future as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Context;
+
+        struct WakeFlag(AtomicBool);
+        impl futures::task::ArcWake for WakeFlag {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let budget = InflightBlobBudget::new(NonZeroBytes::new(10.into()).expect("budget"));
+        let held = budget.acquire(8).await.expect("initial reservation");
+
+        let first_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let first_waker = futures::task::waker_ref(&first_flag);
+        let mut first_cx = Context::from_waker(&first_waker);
+        let mut first = Box::pin(budget.acquire_intake(5));
+        assert!(first.as_mut().poll(&mut first_cx).is_pending());
+
+        let next_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let next_waker = futures::task::waker_ref(&next_flag);
+        let mut next_cx = Context::from_waker(&next_waker);
+        let mut next = Box::pin(budget.acquire_intake(5));
+        assert!(next.as_mut().poll(&mut next_cx).is_pending());
+
+        drop(held);
+        assert!(
+            first_flag.0.load(Ordering::Relaxed),
+            "releasing bytes must wake the intake head"
+        );
+        assert!(
+            !next_flag.0.load(Ordering::Relaxed),
+            "queued follower must wait while head holds the intake gate"
+        );
+
+        // Drop the woken head without polling it; the follower must be woken and acquire.
+        drop(first);
+        assert!(
+            next_flag.0.load(Ordering::Relaxed),
+            "dropping a woken intake head must wake the next waiter"
+        );
+        let std::task::Poll::Ready(Ok(permit)) = next.as_mut().poll(&mut next_cx) else {
+            panic!("next intake waiter did not proceed after woken head was dropped");
+        };
+        assert_eq!(permit.bytes(), 5);
+        drop(permit);
+        assert_eq!(budget.available(), budget.capacity());
         assert_eq!(budget.granted(), 0);
     }
 

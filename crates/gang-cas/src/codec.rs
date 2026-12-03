@@ -21,6 +21,21 @@ pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 /// Maximum uncompressed byte chunk emitted per poll by [`decompress_zstd_stream`].
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Floor for streaming ZSTD `windowLogMax` (`2^23` = 8 MiB): covers all standard libzstd levels
+/// (`1..=19`, including default level 3's 2 MiB window used by v0.4.9 workers, existing S3
+/// objects, and [`compress_zstd_stream`]) as well as Go `klauspost/compress/zstd`'s default 8 MiB
+/// window, while rejecting 16–128 MiB window headers on smaller blobs.
+const STREAMING_MIN_WINDOW_LOG: u32 = 23;
+
+/// Ceiling for streaming ZSTD `windowLogMax` (`2^27` = 128 MiB, matching libzstd's
+/// `ZSTD_WINDOWLOG_LIMIT_DEFAULT`) so large blobs never widen the decoder past libzstd's default.
+const STREAMING_MAX_WINDOW_LOG: u32 = 27;
+
+fn streaming_window_log(decoded_size: u64) -> u32 {
+    let log = u64::BITS - decoded_size.saturating_sub(1).leading_zeros();
+    log.clamp(STREAMING_MIN_WINDOW_LOG, STREAMING_MAX_WINDOW_LOG)
+}
+
 /// Transport compression format supported by Gang CAS streams and batch RPCs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Compression {
@@ -37,7 +52,7 @@ pub enum Compression {
 ///
 /// Returns [`PortError::Backend`] if the ZSTD encoder rejects the configuration or fails.
 pub fn compress_zstd(input: &[u8], level: i32) -> Result<Bytes, PortError> {
-    let encoded = zstd::stream::encode_all(input, level).map_err(PortError::backend)?;
+    let encoded = zstd::bulk::compress(input, level).map_err(PortError::backend)?;
     Ok(Bytes::from(encoded))
 }
 
@@ -163,8 +178,14 @@ impl ZstdDecoder {
     /// # Errors
     /// Returns a backend error if ZSTD initialization fails.
     pub fn new(limit: u64, chunk_size: std::num::NonZeroUsize) -> Result<Self, PortError> {
+        let mut decoder = Decoder::new().map_err(PortError::backend)?;
+        decoder
+            .set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+                streaming_window_log(limit),
+            ))
+            .map_err(PortError::backend)?;
         Ok(Self {
-            decoder: Decoder::new().map_err(PortError::backend)?,
+            decoder,
             scratch: vec![
                 0;
                 chunk_size
@@ -264,40 +285,34 @@ impl BoundedDecoder {
     }
 }
 
-/// Decompresses `compressed` into memory while enforcing a hard cap at
-/// `digest.size().saturating_add(1)` bytes and verifying the SHA-256 [`Digest`].
+/// Decompresses `compressed` into memory while enforcing a hard cap at `digest.size()` bytes
+/// and verifying the SHA-256 [`Digest`].
 ///
-/// Reaches at most `digest.size() + 1` decompressed bytes before aborting immediately with
-/// [`PortError::Rejected`] ([`Rejection::DigestMismatch`]).
+/// Uses single-shot decompression directly into an output buffer reserved once to `digest.size()`,
+/// avoiding streaming window allocations regardless of the frame's declared window size.
 ///
 /// # Errors
 ///
 /// Returns [`PortError::Rejected`] with [`Rejection::DigestMismatch`] on decompression bomb,
 /// size mismatch, SHA-256 mismatch, truncated ZSTD frame, or malformed ZSTD data.
 pub fn decompress_zstd_bounded(digest: Digest, compressed: &[u8]) -> Result<Bytes, PortError> {
-    let mut decoder = BoundedDecoder::new(digest)?;
-    let limit = usize::try_from(digest.size()).unwrap_or(usize::MAX);
-    let mut out = Vec::new();
-    let mut remaining = compressed;
-    loop {
-        let step = decoder.decode_chunk(remaining)?;
-        remaining = &remaining[step.consumed..];
-        let produced = step.produced != 0;
-        let needed = out.len() + step.produced;
-        if needed > out.capacity() {
-            let capacity = needed.max(out.capacity().saturating_mul(2)).min(limit);
-            out.try_reserve_exact(capacity - out.len())
-                .map_err(PortError::backend)?;
-        }
-        out.extend_from_slice(&decoder.codec.scratch[..step.produced]);
-        if remaining.is_empty() && (!produced || decoder.codec.frame_remaining == 0) {
-            break;
-        }
-        if step.consumed == 0 && !produced {
-            return Err(PortError::refused(Rejection::DigestMismatch));
-        }
+    if compressed.is_empty() {
+        return Err(PortError::refused(Rejection::DigestMismatch));
     }
-    decoder.finish()?;
+    let limit = usize::try_from(digest.size()).map_err(PortError::backend)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(limit).map_err(PortError::backend)?;
+    let mut decompressor = zstd::bulk::Decompressor::new().map_err(PortError::backend)?;
+    decompressor
+        .decompress_to_buffer(compressed, &mut out)
+        .map_err(map_zstd_decode_err)?;
+    if u64::try_from(out.len()).ok() != Some(digest.size()) {
+        return Err(PortError::refused(Rejection::DigestMismatch));
+    }
+    let actual_hash: [u8; 32] = Sha256::digest(&out).into();
+    if &actual_hash != digest.hash() {
+        return Err(PortError::refused(Rejection::DigestMismatch));
+    }
     Ok(Bytes::from(out))
 }
 
@@ -491,6 +506,72 @@ mod tests {
             ),
             "expected Rejection::DigestMismatch, got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_decoder_refuses_oversized_zstd_window() {
+        let digest = Digest::from_bytes(b"x");
+        // Raw 1-byte block frame; byte 5 encodes `(window_log - 10) << 3`.
+        let mut frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x68, 9, 0, 0, b'x'];
+        let at_bound = decompress_zstd_stream(
+            digest,
+            Box::pin(stream::once(std::future::ready(Ok(
+                Bytes::copy_from_slice(&frame),
+            )))),
+        )
+        .collect()
+        .await
+        .expect("8 MiB window at streaming bound");
+        assert_eq!(at_bound, b"x".as_slice());
+
+        for window_byte in [0x70_u8, 0x88_u8] {
+            frame[5] = window_byte;
+            let oversized = decompress_zstd_stream(
+                digest,
+                Box::pin(stream::once(std::future::ready(Ok(
+                    Bytes::copy_from_slice(&frame),
+                )))),
+            )
+            .collect()
+            .await;
+            assert_digest_mismatch(&oversized);
+        }
+    }
+
+    #[test]
+    fn bounded_decode_handles_streaming_and_large_window_frames_and_rejects_empty() {
+        let payload = b"hello gang zstd";
+        let digest = Digest::from_bytes(payload);
+        let streamed_frame =
+            zstd::stream::encode_all(payload.as_slice(), DEFAULT_ZSTD_LEVEL).expect("encode_all");
+        assert_eq!(
+            decompress_zstd_bounded(digest, &streamed_frame).expect("decode streaming frame"),
+            payload.as_slice()
+        );
+
+        let one = Digest::from_bytes(b"x");
+        let huge_window_frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x88, 9, 0, 0, b'x'];
+        assert_eq!(
+            decompress_zstd_bounded(one, &huge_window_frame)
+                .expect("single-shot decode needs no window buffer"),
+            b"x".as_slice()
+        );
+
+        let mut concatenated = compress_zstd(b"hello ", DEFAULT_ZSTD_LEVEL)
+            .expect("first frame")
+            .to_vec();
+        concatenated.extend_from_slice(
+            &compress_zstd(b"gang zstd", DEFAULT_ZSTD_LEVEL).expect("second frame"),
+        );
+        assert_eq!(
+            decompress_zstd_bounded(digest, &concatenated).expect("concatenated frames"),
+            payload.as_slice()
+        );
+
+        let mut trailing = streamed_frame;
+        trailing.extend_from_slice(b"junk");
+        assert_digest_mismatch(&decompress_zstd_bounded(digest, &trailing));
+        assert_digest_mismatch(&decompress_zstd_bounded(Digest::EMPTY, &[]));
     }
 
     #[tokio::test]
