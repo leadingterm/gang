@@ -645,6 +645,8 @@ struct AssignmentCpu {
     priority: i32,
 }
 
+const HEADROOM_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
 struct ControllerActor<C> {
     scheduler: Scheduler,
     clock: Arc<C>,
@@ -666,6 +668,7 @@ struct ControllerActor<C> {
     headroom_holds: Counter<u64>,
     headroom_workers: Gauge<u64>,
     headroom_age: Gauge<f64>,
+    next_headroom_sample: Option<Tick>,
     effect_scratch: Effects,
     terminal_cleanup: Vec<OperationKey>,
     terminal_operations: HashMap<OperationName, RetainedOperation>,
@@ -715,6 +718,7 @@ impl<C: Clock> ControllerActor<C> {
                 .with_unit("s")
                 .with_description("Time a worker has been held for a queue head")
                 .build(),
+            next_headroom_sample: None,
             effect_scratch: Effects::with_capacity(64),
             terminal_cleanup: Vec::new(),
             terminal_operations: HashMap::new(),
@@ -733,7 +737,7 @@ impl<C: Clock> ControllerActor<C> {
     }
 
     async fn run_loop(&mut self) {
-        self.record_headroom_workers(self.now().tick);
+        self.record_headroom_metrics(self.clock.monotonic());
         while !(self.control_closed && self.worker_closed && self.client_closed) {
             if self.run_iteration().await {
                 break;
@@ -742,7 +746,12 @@ impl<C: Clock> ControllerActor<C> {
     }
 
     async fn run_iteration(&mut self) -> bool {
-        let next_deadline = self.scheduler.next_deadline();
+        let next_deadline = self
+            .scheduler
+            .next_deadline()
+            .into_iter()
+            .chain(self.next_headroom_sample)
+            .min();
         let sleep = next_deadline.map(|deadline| self.clock.sleep_until(deadline));
         let has_deadline = sleep.is_some();
         let timer_fut = async {
@@ -800,6 +809,12 @@ impl<C: Clock> ControllerActor<C> {
             self.scheduler.on_timer(now, &mut self.effects);
             self.drain_effects(now);
         }
+        if self
+            .next_headroom_sample
+            .is_some_and(|deadline| deadline <= now.tick)
+        {
+            self.record_headroom_metrics(now.tick);
+        }
     }
 
     /// Drains `first` and all currently queued `control_rx` messages (`§5.10`).
@@ -830,7 +845,6 @@ impl<C: Clock> ControllerActor<C> {
             ControlMsg::Snapshot { mut into, reply } => {
                 self.advance_due_timers(now);
                 self.scheduler.snapshot(now, &mut into);
-                self.record_headroom_workers(now.tick);
                 let _ = reply.send(into);
             }
             ControlMsg::Actions {
@@ -1215,11 +1229,12 @@ impl<C: Clock> ControllerActor<C> {
             }
         }
         if changed {
-            self.record_headroom_workers(now.tick);
+            self.record_headroom_metrics(now.tick);
         }
     }
 
-    fn record_headroom_workers(&self, now: Tick) {
+    fn record_headroom_metrics(&mut self, now: Tick) {
+        let mut active = false;
         for (index, fleet) in self
             .scheduler
             .capacity()
@@ -1230,16 +1245,18 @@ impl<C: Clock> ControllerActor<C> {
         {
             for tier in gang_scheduler::PriorityTier::DISPATCH_ORDER {
                 let age = self.scheduler.queue().headroom_age(index, tier, now);
+                let held = age.is_some();
+                active |= held;
                 let labels = [
                     KeyValue::new("fleet", fleet.name().to_owned()),
                     KeyValue::new("tier", tier.as_str()),
                 ];
-                self.headroom_workers
-                    .record(u64::from(age.is_some()), &labels);
+                self.headroom_workers.record(u64::from(held), &labels);
                 self.headroom_age
                     .record(age.unwrap_or_default().as_secs_f64(), &labels);
             }
         }
+        self.next_headroom_sample = active.then(|| now + HEADROOM_SAMPLE_INTERVAL);
     }
 
     fn apply_effect(&mut self, now: Now, effect: Effect) {
@@ -1546,6 +1563,8 @@ impl<C: Clock> ControllerActor<C> {
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Poll, Waker};
+
     use super::*;
     use gang_clock::TestClock;
     use gang_scheduler::{Learned, SchedulerPolicy};
@@ -1553,6 +1572,7 @@ mod tests {
         Digest, FleetActionPolicy, FleetCatalog, FleetName, FleetProperties, Isa, Resources,
         SourceId, property,
     };
+    use opentelemetry::metrics::SyncInstrument;
 
     fn actor() -> (
         ControllerActor<TestClock>,
@@ -1603,6 +1623,14 @@ mod tests {
     }
 
     fn execute(actor: &mut ControllerActor<TestClock>, name: &str) -> OperationWatch {
+        execute_with_priority(actor, name, 0)
+    }
+
+    fn execute_with_priority(
+        actor: &mut ControllerActor<TestClock>,
+        name: &str,
+        priority: i32,
+    ) -> OperationWatch {
         let request = AdmissionRequest {
             name: name.parse().expect("operation"),
             action_digest: Digest::from_bytes(name.as_bytes()),
@@ -1616,7 +1644,7 @@ mod tests {
             build: None,
             target: None,
             mnemonic: None,
-            priority: 0,
+            priority,
             initial_watchers: 0,
         };
         let mut spec = ExecuteSpec::new(request);
@@ -1709,12 +1737,10 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn worker_backlog_services_client_in_same_iteration() {
-        let (mut actor, _control_tx, worker_tx) = actor();
-        let name: OperationName = "operations/cancel".parse().expect("name");
-        let watch = execute(&mut actor, name.as_str());
-        // Register first so the flood uses valid worker heartbeats.
+    fn register_test_worker(
+        actor: &mut ControllerActor<TestClock>,
+        max_inflight: Option<std::num::NonZeroU32>,
+    ) -> RegisteredWorker {
         let registration = WorkerRegistration {
             protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new("i-fair").expect("instance")),
@@ -1731,7 +1757,7 @@ mod tests {
                 memory: Bytes::gib(8),
                 disk: Bytes::gib(100),
             },
-            max_inflight: None,
+            max_inflight,
             single_use: false,
             environment: Some("host:test".parse().expect("environment")),
             uuid_bytes: [1; 16],
@@ -1741,7 +1767,78 @@ mod tests {
             registration: Box::new(registration),
             reply,
         });
-        let worker = receiver.try_recv().expect("reply").expect("registered");
+        receiver.try_recv().expect("reply").expect("registered")
+    }
+
+    #[derive(Default)]
+    struct GateAge(parking_lot::Mutex<Option<Duration>>);
+
+    impl SyncInstrument<f64> for GateAge {
+        fn measure(&self, measurement: f64, attributes: &[KeyValue]) {
+            if attributes.contains(&KeyValue::new("fleet", "small"))
+                && attributes.contains(&KeyValue::new("tier", "gate"))
+            {
+                *self.0.lock() = Some(Duration::from_secs_f64(measurement));
+            }
+        }
+    }
+
+    #[test]
+    fn headroom_age_advances_without_state_polling() {
+        let (mut actor, _control_tx, _worker_tx) = actor();
+        let age = Arc::new(GateAge::default());
+        actor.headroom_age = Gauge::new(Arc::clone(&age) as Arc<dyn SyncInstrument<f64>>);
+        let _worker = register_test_worker(&mut actor, std::num::NonZeroU32::new(1));
+        let _occupant = execute(&mut actor, "operations/occupant");
+        let held = execute_with_priority(&mut actor, "operations/held", 200);
+        assert_eq!(
+            actor
+                .scheduler
+                .queue()
+                .headroom(0)
+                .expect("gate hold")
+                .0
+                .key,
+            held.key()
+        );
+        assert_eq!(*age.0.lock(), Some(Duration::ZERO));
+
+        let clock = Arc::clone(&actor.clock);
+        let mut context = Context::from_waker(Waker::noop());
+        for expected in [3, 6] {
+            let mut iteration = std::pin::pin!(actor.run_iteration());
+            assert!(iteration.as_mut().poll(&mut context).is_pending());
+            clock.advance(Duration::from_secs(3));
+            assert_eq!(
+                iteration.as_mut().poll(&mut context),
+                Poll::Ready(false),
+                "the metric deadline must wake the actor without state requests or worker events"
+            );
+            assert_eq!(*age.0.lock(), Some(Duration::from_secs(expected)));
+        }
+        let (reply, mut cancelled) = oneshot::channel();
+        actor.handle_client_msg(ClientMsg::Cancel {
+            operation: held.key(),
+            reply,
+        });
+        cancelled.try_recv().expect("cancellation reply");
+        assert_eq!(*age.0.lock(), Some(Duration::ZERO));
+
+        let mut idle = std::pin::pin!(actor.run_iteration());
+        assert!(idle.as_mut().poll(&mut context).is_pending());
+        clock.advance(Duration::from_secs(2));
+        assert!(
+            idle.as_mut().poll(&mut context).is_pending(),
+            "no metric wake after the fleet loses its last hold"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_backlog_services_client_in_same_iteration() {
+        let (mut actor, _control_tx, worker_tx) = actor();
+        let name: OperationName = "operations/cancel".parse().expect("name");
+        let watch = execute(&mut actor, name.as_str());
+        let worker = register_test_worker(&mut actor, None);
         for _ in 0..8 {
             worker_tx
                 .try_send(WorkerMsg::Event {
