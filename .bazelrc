@@ -30,11 +30,7 @@ coverage --instrument_test_targets
 coverage --instrumentation_filter=^//crates[/:],-^//crates/[^:]+:fake_
 coverage --combined_report=lcov
 
-# .github/actions/setup-bazel turns on --config=ci for GitHub-hosted runners. Peak RSS of a clean
-# -c opt //:gang build on 4 CPUs: the aws-sdk-ec2 crate alone 10.1 GiB, every other action 2.6 GiB
-# or less, the Bazel server 1.5 GiB. Two local actions at a time keep the build under 14 GiB, inside
-# the 16 GB runners.
-build:ci --local_resources=cpu=2
+# Correctness checks use fastbuild; the runner sets its own local capacity.
 build:ci --compilation_mode=fastbuild
 build:ci --host_compilation_mode=fastbuild
 

@@ -64,9 +64,9 @@ nix_vm() (
     echo 'Set both GANG_X86_64_BINARY and GANG_ACTION_NETWORK_BINARY, or neither.' >&2
     return 1
   else
-    "${BAZEL:-bazel}" build --config=local -c opt //:gang //crates/gang-e2e:action_network
-    cp "$("${BAZEL:-bazel}" cquery --config=local -c opt --output=files //:gang)" "$staged/x86_64-linux/gang"
-    cp "$("${BAZEL:-bazel}" cquery --config=local -c opt --output=files //crates/gang-e2e:action_network)" "$staged/x86_64-linux/action_network"
+    "${BAZEL:-bazel}" build --config=local --config=release //:gang //crates/gang-e2e:action_network
+    cp "$("${BAZEL:-bazel}" cquery --config=local --config=release --output=files //:gang)" "$staged/x86_64-linux/gang"
+    cp "$("${BAZEL:-bazel}" cquery --config=local --config=release --output=files //crates/gang-e2e:action_network)" "$staged/x86_64-linux/action_network"
   fi
   mkdir -p "$staged/aarch64-linux"
   cp "$GANG_CONTROLLER_BINARY" "$staged/aarch64-linux/gang"
