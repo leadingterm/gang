@@ -1,6 +1,6 @@
 # Example root with neutral values. Contract-tested and never applied.
 # A real deployment keeps its own root that calls the module by release tag:
-#   source = "git::https://github.com/example-org/gang//infra/terraform/modules/deployment?ref=v1.0.0"
+#   source = "git::https://github.com/example-org/gang//infra/terraform/modules/deployment?ref=v0.4.10"
 
 locals {
   account_id = "000000000000"
@@ -15,6 +15,7 @@ module "gang" {
   cidr_block                   = "10.20.0.0/16"
   hostname                     = "gang.example.com"
   cache_bucket_name            = "example-gang-cache"
+  release_tag                  = "v0.4.10"
   controller_image_digest      = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   default_isa                  = "x86-64"
   trust_domain                 = "example.com"

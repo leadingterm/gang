@@ -128,8 +128,8 @@ run "user_data_is_role_and_config_parameter_reference" {
   command = plan
 
   assert {
-    condition     = aws_instance.this[0].user_data == "controller ${var.config_parameter_reference} state=/dev/sdg"
-    error_message = "EC2 user-data must identify the controller, configuration parameter and state device."
+    condition     = aws_instance.this[0].user_data == "controller ${var.config_parameter_reference} state=/dev/sdg\n# gang-log-group=/gang/${var.name}"
+    error_message = "EC2 user data must identify the controller, config parameter, state device and default log group."
   }
 }
 
@@ -148,6 +148,7 @@ run "user_data_lists_each_secret_after_config_reference" {
       "controller ${var.config_parameter_reference} state=/dev/sdg",
       "ca-password=/gang-controller/secrets/ca-password",
       "dashboard-client-secret=/gang-controller/secrets/dashboard-client-secret",
+      "# gang-log-group=/gang/${var.name}",
     ])
     error_message = "EC2 user-data must start with the role line `controller <config parameter reference> state=/dev/sdg` followed by one file=parameter line per secret, in file-name order."
   }
@@ -706,7 +707,50 @@ run "accepts_positive_config_version" {
   command = plan
   variables { config_parameter_reference = "/gang/config:2" }
   assert {
-    condition     = aws_instance.this[0].user_data == "controller /gang/config:2 state=/dev/sdg"
+    condition     = split("\n", aws_instance.this[0].user_data)[0] == "controller /gang/config:2 state=/dev/sdg"
     error_message = "The controller must preserve a positive version selector in user data."
   }
+}
+
+run "standalone_controller_logs_are_scoped_to_its_group" {
+  command = apply
+
+  variables {
+    logs = { group_name = "/example/controller", retention_days = 14 }
+  }
+
+  override_resource {
+    target = aws_cloudwatch_log_group.controller
+    values = { arn = "arn:aws:logs:eu-north-1:000000000000:log-group:/example/controller" }
+  }
+
+  assert {
+    condition     = output.log_group_name == "/example/controller" && aws_cloudwatch_log_group.controller.retention_in_days == 14
+    error_message = "The standalone controller must own its configured log group and retention."
+  }
+
+  assert {
+    condition     = endswith(aws_instance.this[0].user_data, "\n# gang-log-group=/example/controller")
+    error_message = "The standalone controller must ship its journal to the configured group."
+  }
+
+  assert {
+    condition = length([
+      for statement in data.aws_iam_policy_document.this.statement : statement
+      if statement.effect == "Allow"
+      && toset(statement.actions) == toset(["logs:CreateLogStream", "logs:PutLogEvents"])
+      && toset(statement.resources) == toset(["arn:aws:logs:eu-north-1:000000000000:log-group:/example/controller:log-stream:*"])
+    ]) == 1
+    error_message = "The standalone controller role may create streams and put events only in its own group."
+  }
+}
+
+run "unsupported_log_retention_fails" {
+  command = plan
+
+  variables {
+    logs = { retention_days = 2 }
+  }
+
+  expect_failures = [var.logs]
 }

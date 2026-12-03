@@ -1101,11 +1101,8 @@ When `health_listen` is configured, every controller binds the plaintext health 
   `google.rpc.RetryInfo.retry_delay` equal to `wait_timeout`. A cancelled waiter immediately
   frees its queue position without consuming a serving permit.
 
-  Every ten seconds and at graceful exit, Gang exports `public cache admission metrics`
-  through its structured log sink. Each record identifies the class, its permit limit,
-  current and peak permits in use, queued waiters, rejection totals, and a histogram of
-  permit hold times (excluding admission wait). Totals count from pool creation. Histogram
-  buckets are disjoint, with inclusive upper bounds in milliseconds and a final overflow bucket.
+  Gang exports the pool's gauges, rejections and permit hold times through the shared
+  [metrics pipeline](#641-metrics). Hold times exclude admission wait.
 - **`Server::prepare`** (`crates/gang-server/src/server.rs`) prepares the server without listening:
   - checks the transport against the endpoint (§1.2): under `tls`, that `endpoint` is an https URL and that no `mtls` plugin is configured without it; under `plaintext`, that `endpoint` is an http or https URL;
   - establishes the certificate authority over the signer (`CertificateAuthority::establish`);
@@ -1144,6 +1141,56 @@ When `health_listen` is configured, every controller binds the plaintext health 
 - **Preemption.** The preemption notice is polled every `[worker] lifecycle_poll_interval`, the same interval that paces the parked check. The worker ends `[worker] preemption_margin` before the deadline, without draining; the scheduler requeues its in-flight actions.
 - **Single-use.** A single-use worker ends when its action does.
 - **Shutdown.** A shutdown request ends the worker at once.
+
+### 6.4.1 Metrics
+
+`gang server` (including cache proxies) and `gang worker` install the OpenTelemetry
+meter provider before creating instruments. `[metrics] interval` is a whole-second duration
+from `1s` to `1h`, default `10s`. The periodic reader collects on a separate thread and
+collects once more after a graceful service exit. A forced process kill does not flush.
+`[metrics] namespace` defaults to `Gang` for unmanaged configurations. The AWS deployment
+module sets it to `Gang/<deployment>` and exposes the interval as `gang_settings.metrics_interval`.
+Use distinct namespaces for deployments in the same AWS account and region.
+Each series is written as a raw CloudWatch Embedded Metric Format (EMF) JSON line to stderr,
+independently of `GANG_LOG`. Monotonic delta sums and histograms report changes since the
+preceding collection (or since process start for the first sample). Gauges report the last
+value observed in the interval; non-monotonic and cumulative sums are also gauge samples.
+Cache admission gauges sample both pools on every collection. An absent headroom gauge
+sample is missing data, not zero.
+
+| Metric | Type | Unit | Labels | Meaning |
+| --- | --- | --- | --- | --- |
+| `gang.process.starts` | Counter | Count | `role` | Process starts after config validation, before initialization; `server` or `worker`. Not a readiness signal. |
+| `gang.metrics.export.dropped` | Counter | Count | `reason` | Series rejected by the exporter: `invalid_dimensions`, `invalid_value`, or `unsupported_aggregation`. |
+| `gang.scheduler.headroom.holds` | Counter | Count | `tier`, `result` | Headroom hold transitions, by priority tier and transition outcome. |
+| `gang.scheduler.headroom.held_workers` | Gauge | Count | `fleet`, `tier` | Workers pinned to a queue head; zero or one per fleet and tier. |
+| `gang.scheduler.headroom.age` | Gauge | Seconds | `fleet`, `tier` | Age of a fleet and tier's active hold, or zero when none is held. |
+| `gang.cache.admission.permit_limit` | Gauge | Count | `class` | Serving slots in the `unary` or `streaming` cache pool. |
+| `gang.cache.admission.waiters` | Gauge | Count | `class` | Queued requests waiting for a serving slot. |
+| `gang.cache.admission.permits_in_use` | Gauge | Count | `class` | Requests holding a serving slot. |
+| `gang.cache.admission.peak_permits_in_use` | Gauge | Count | `class` | Highest concurrent use since the pool was created. |
+| `gang.cache.admission.rejected` | Counter | Count | `class` | Refusals because the queue was full or the wait expired. |
+| `gang.cache.admission.hold` | Histogram | Milliseconds | `class` | Time from admission until the response releases its slot, including on cancellation. |
+
+The exporter accepts bounded dimensions only (configured fleet names and fixed
+enumerations); it does not export series with per-worker or per-operation IDs. If the SDK
+combines series at its cardinality limit, the combined series has only `overflow=true`.
+The exporter counts rejected series and warns once per instrument per process.
+A histogram exports one metric, with an ADOT-compatible `Values`/`Counts` value set and
+`Min`, `Max`, `Sum`, and `Count`. The values are occupied bucket upper bounds clamped to
+the observed range (the observed maximum for the overflow bucket). Cache hold bounds are 1, 5, 10, 25, 50,
+100, 250, 500, 1000, and 5000 milliseconds. Percentiles are bucket-based estimates, not
+percentiles of the individual observations.
+
+In **CloudWatch → Metrics → Gang/&lt;deployment&gt;**, choose the metric's exact dimension set.
+Use **Sum** for counters, **Maximum** for peak and headroom gauges, and **p95** or **p99**
+for latency histograms. Select the deployment's [log groups](#84-nixos-images) in Logs
+Insights to query the source records. For example:
+
+```text
+filter ispresent(`gang.cache.admission.rejected`)
+| stats sum(`gang.cache.admission.rejected`) as rejected by class, bin(1m)
+```
 
 ### 6.5 The end-to-end harness (`gang-e2e`)
 
@@ -1260,7 +1307,7 @@ The reusable deploy workflow (§8.5) is not run by Gang's CI.
 
 ### 7.2 Releases
 
-`.github/workflows/release.yml` runs when a tag `v*` is pushed and publishes the GitHub release of that tag. Gang's version has one owner, `Cargo.toml`'s `[workspace.package] version`: Bazel's Rust rules read it through the reproducible module extension in `bazel/version`, and `MODULE.bazel`'s `module()` carries no version. The version bump changes `Cargo.toml` and the lockfiles Cargo derives; the previous-release gate pins must also advance on every release.
+`.github/workflows/release.yml` runs when a tag `v*` is pushed and publishes the GitHub release of that tag. Gang's version has one owner, `Cargo.toml`'s `[workspace.package] version`: Bazel's Rust rules read it through the reproducible module extension in `bazel/version`, and `MODULE.bazel`'s `module()` carries no version. In the same release-preparation commit, bump `Cargo.toml` and its derived lockfiles, advance the previous-release gate pins, and set both the literal `release_tag` and the sample module source `ref` in `infra/terraform/environments/example/main.tf` to the release tag. Real deployments must make that same tag change alongside their image pins.
 
 - Nothing is compiled for a release: CI's platform jobs built each binary and exercised its platform's checks (§7.1). The required binary assets are `gang-x86_64-unknown-linux-musl` (`linux-x86_64-bundle`) and `gang-aarch64-unknown-linux-musl` (`linux-arm64-bundle`); `gang-aarch64-apple-darwin` (`macos`) is optional. Each is a workflow artifact of its job.
 - `locate`, `amis`, `amiscopies` and `publish` run on `ubuntu-24.04-arm`; the image matrix retains both architectures.
@@ -1336,7 +1383,7 @@ AWS event delivery is opt-in: `aws_events_enabled` defaults to `false`. When ena
 
 Queue retention is set by `aws_events_retention_seconds` (default `86400`) and `aws_events_dead_letter_retention_seconds` (default `345600`): each is an integer from 60 to 1209600 seconds, and dead-letter retention must be at least main-queue retention. `aws_events_max_receive_count` defaults to 5 and is an integer from 1 to 1000.
 
-The `deployment` module defaults to Gang's public images of its own version; a plain deployment sets no image values. `image_publisher` selects the publishing AWS account and `release_repository` the GitHub release repository. `images` overrides images per architecture with an owner and SHA-256, and `fleets[].image` overrides an individual fleet's image in the same form. At plan time the `hashicorp/http` provider reads the release's `SHA256SUMS` over HTTPS from `release_tag`, or by default tag `v<version>` from the repository's `Cargo.toml`; the module finds the publisher's AMI named for that digest and requires its shared SHA-256 tag to match. Outside a release, planning fails unless `images` covers every architecture used that is not overridden per fleet. The `images_current` check warns when an image is deprecated within six months and names its deregistration date. An account with Allowed AMIs enabled must admit the publisher. The `images` output gives the resolved AMI ID for the controller and each fleet.
+The `deployment` module defaults to Gang's public images of its own version; a plain deployment sets no image values. `image_publisher` selects the publishing AWS account and `release_repository` the GitHub release repository. `images` overrides images per architecture with an owner and SHA-256, and `fleets[].image` overrides an individual fleet's image in the same form. At plan time the `hashicorp/http` provider reads `SHA256SUMS` over HTTPS for the module's release tag, `v<version>` from the repository's `Cargo.toml`; the module finds the publisher's AMI named for that digest and requires its shared SHA-256 tag to match. Image overrides, including `controller_image_digest`, must declare this same `release_tag`; a different or missing declaration fails planning. The declaration does not authenticate opaque digests: verify each override against the declared release before apply. The `images_current` check warns when an image is deprecated within six months and names its deregistration date. An account with Allowed AMIs enabled must admit the publisher. The `images` output gives the resolved AMI ID for the controller and each fleet.
 For shared databases, deployment input `controller_image_digest` supplies the immutable ARM64 image digest for the private ECR repository, and `controller_stop_timeout_seconds` defaults to 2460. The child controller module uses shape `service` rather than `group`, accepts a typed `target_groups` map of ARN and port, and defaults `stop_timeout_seconds` to 2460. The deployment's `controller_target_group_arns` output remains a list. The service host uses the ECS-optimized AL2023 ARM64 AMI from SSM unless `ecs_ami_id` overrides it; `ami_id` applies only to the SQLite instance.
 
 For a fresh shared-database deployment, let `GANG=module.gang`, `C=$GANG.module.controller` and `CONFIG=$GANG.aws_ssm_parameter.config_generation`, substituting the caller's actual module address. First provision the foundation and configuration dependencies through a reviewed non-consumer bootstrap: a newly created CA key, NLB ENIs or issuer identifiers can otherwise leave the rendered configuration unknown at plan time. Once those dependencies exist, review and apply a targeted bootstrap of `$C.aws_ecr_repository.controller` and `$CONFIG`; the latter pulls in the local generation marker. Extract the plan-known configuration with `gang deploy configuration` and validate it with `gang config check`. Missing or unknown configuration fails closed and must not bypass validation. Then make and review a normal full plan; the existing deploy workflow verifies and pushes the release image to the now-known repository before applying that plan. The old ASG snapshot and copied inline policy described in the migration procedure below are only needed for an existing deployment, not a fresh one. Existing v0.3.8 deployments already have these foundations. A mocked fresh baseline is not proof of real AWS resource creation.
@@ -1369,7 +1416,38 @@ The deployment module's `fleets[].scheduled_minimum` input renders weekly window
 
 ### 8.4 NixOS Images
 
-- `system.nix`: the one system, a generic EC2 image with no SSH, chrony on the Amazon time source and a `gang` user; it imports `gang-config.nix`, `controller.nix`, `worker.nix` and `dns.nix`. One image per architecture runs either role.
+**Log delivery.** The ECS controller uses `awslogs` (default `/ecs/<deployment>-controller`,
+for example `/ecs/build-controller`). The standalone SQLite controller and workers write
+to journald. `gang-server-logs.service` or `gang-worker-logs.service` runs nixpkgs-pinned
+Fluent Bit independently of the Gang service. Its native journal input follows only the
+role's unit, and its CloudWatch Logs output forwards `MESSAGE` verbatim, so ordinary
+logs and unwrapped EMF share the same stream. Default journal destinations are
+`/gang/<deployment>-controller` and `/gang/<deployment>-worker`. The deployment owns
+`controller_logs` and `worker_logs` (`group_name` and `retention_days`, default 30 days);
+its outputs are `controller_log_group_name` and `worker_log_group_name`. The EC2 launch
+configuration passes the destination in a user-data comment; older images ignore it, and
+new images without the comment do not ship logs. Each EC2 instance uses its own log
+stream; the instance ID is not a metric dimension. Only the role that ships logs can create
+streams and put events, scoped to its own group's streams. It cannot create groups or
+put metric data.
+
+Fluent Bit retries independently of Gang, with a persistent journal cursor and separate
+filesystem limits of 64 MB for journals and 4 MB for diagnostics. At the limit it drops
+the oldest queued chunks and counts their records in `fluentbit_output_dropped_records_total`.
+The shipper starts reclaiming memory at 96 MiB, below its 128 MiB hard limit.
+The shipper sends its counters to the same log group each minute. Query the latest
+cumulative journal drop count per instance in Logs Insights (it resets on shipper restart):
+
+```text
+filter ispresent(fluentbit_output_dropped_records_total) and name = "gang-journal"
+| stats latest(fluentbit_output_dropped_records_total) as dropped by @logStream
+```
+
+Delivery is best effort; instance termination can lose an unsent batch.
+Operators can read journals centrally after replacing instances with the new image and launch
+configuration. Unmanaged hosts emit the same EMF lines locally and provide their own shipping.
+
+- `system.nix`: the one system, a generic EC2 image with no SSH, chrony on the Amazon time source and a `gang` user; it imports `gang-config.nix`, `controller.nix`, `worker.nix`, `dns.nix` and `journal-logs.nix`. One image per architecture runs either role.
 - `dns.nix` enables the shared `systemd-resolved` DNS cache and native `systemd-networkd` DHCP backend for both roles. The local `127.0.0.53` stub serves static/musl binaries as well as other clients; native DHCP metadata supplies upstream DNS servers, and DHCPv4, DHCPv6 and IPv6 router advertisements propagate search domains. The default DHCP network preserves application of the DHCP-advertised MTU. Public fallback resolvers, client-side DNSSEC validation and DNS-over-TLS are explicitly disabled, preserving VPC split-horizon resolution over plaintext DNS. The `checks.x86_64-linux.dns-cache` VM test verifies the effective resolver policy and repeated host and stub search-domain queries after a controlled upstream stops.
 - `gang-config.nix` owns the roles (`gang.roles`) and their `gang-controller.target` and `gang-worker.target`, the only parents of their roles' units; nothing else starts the targets. It owns `gang.stateDevice` (default `/dev/sdg`) and `gang-state-disk.service`, which formats a blank disk as ext4 and mounts it at `/var/lib/gang` only when named in user data, before starting the role; without the token no mount unit for `/var/lib/gang` exists. `gang-config.service` is retried with `Restart=on-failure`, so slow IAM or SSM at boot does not leave a node unconfigured.
 - `controller.nix`: hardened `gang-server.service` under `gang-controller.target`; its state directory is on the state disk when user data names it, on the root disk otherwise. The shared image firewall opens 443, 9090 and 8080 in both roles; on a worker nothing listens there, and its security group has no ingress.

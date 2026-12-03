@@ -67,6 +67,21 @@ output "asg_names" {
   value       = module.worker_fleet.asg_names
 }
 
+output "controller_log_group_name" {
+  description = "CloudWatch Logs group receiving controller logs and EMF metrics."
+  value       = module.controller.log_group_name
+
+  precondition {
+    condition     = module.controller.log_group_name != module.worker_fleet.log_group_name
+    error_message = "The controller and workers must use separate CloudWatch Logs groups."
+  }
+}
+
+output "worker_log_group_name" {
+  description = "CloudWatch Logs group receiving worker journals and EMF metrics."
+  value       = module.worker_fleet.log_group_name
+}
+
 output "events_queue_url" {
   description = "URL of the AWS events queue, or null when AWS event observation is disabled."
   value       = var.aws_events_enabled ? aws_sqs_queue.events[0].url : null

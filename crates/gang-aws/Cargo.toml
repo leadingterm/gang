@@ -30,6 +30,8 @@ gang-spi = { workspace = true }
 gang-types = { workspace = true }
 lru = { workspace = true }
 num-traits = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
 parking_lot = { workspace = true }
 percent-encoding = { workspace = true }
 rustix = { workspace = true }

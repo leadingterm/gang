@@ -121,6 +121,7 @@ locals {
   gang_toml = templatefile("${path.module}/gang.toml.tftpl", {
     default_isa   = var.default_isa
     gang_settings = var.gang_settings
+    deployment    = var.name
     fleets = [for fleet in var.fleets : merge(fleet, {
       action_environment  = local.node_action_environments[fleet.name]
       memory_per_instance = "${min([for type in fleet.instance_types : data.aws_ec2_instance_type.worker[type].memory_size]...)}MiB"
@@ -168,6 +169,17 @@ locals {
 
 resource "terraform_data" "config_generation" {
   triggers_replace = sha256(local.gang_toml)
+
+  lifecycle {
+    precondition {
+      condition     = var.release_tag == null || var.release_tag == local.module_release_tag
+      error_message = "release_tag ${coalesce(var.release_tag, local.module_release_tag)} does not match this deployment module's release ${local.module_release_tag}. Upgrade the deployment module and all controller and worker images together."
+    }
+    precondition {
+      condition     = var.release_tag != null || (var.controller_image_digest == null && length(var.images) == 0 && alltrue([for fleet in var.fleets : fleet.image == null]))
+      error_message = "Set release_tag to ${local.module_release_tag} to declare the release of controller_image_digest, images, or fleets[].image overrides. Omit release_tag only for images resolved by the module."
+    }
+  }
 }
 
 resource "aws_ssm_parameter" "config_generation" {
@@ -211,6 +223,7 @@ module "controller" {
   eip_allocation_id             = local.group ? null : module.network.controller_eip_allocation_id
   config_parameter_reference    = "${aws_ssm_parameter.config_generation.name}:1"
   config_parameter_arns         = local.config_parameter_arns
+  logs                          = var.controller_logs
   cache_bucket_arn              = module.storage.cache_bucket_arn
   ca_key_arn                    = module.storage.ca_key_arn
   events_queue_arn              = var.aws_events_enabled ? aws_sqs_queue.events[0].arn : null
@@ -266,6 +279,7 @@ module "worker_fleet" {
   fleet_tag_key                           = var.fleet_tag_key
   config_parameter_reference              = "${aws_ssm_parameter.config_generation.name}:1"
   config_parameter_arns                   = local.config_parameter_arns
+  logs                                    = var.worker_logs
   tags                                    = var.tags
   iam_name_prefix                         = var.iam_name_prefix
   iam_permissions_boundary_arn            = var.iam_permissions_boundary_arn

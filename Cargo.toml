@@ -231,6 +231,10 @@ object = { default-features = false, features = [
     "std",
 ], version = "0.39" }
 opentelemetry = "0.32"
+opentelemetry_sdk = { version = "0.32", default-features = false, features = [
+    "internal-logs",
+    "metrics",
+] }
 p256 = { features = [
     "ecdsa",
     "getrandom",

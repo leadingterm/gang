@@ -7,6 +7,10 @@ worker_listen = "0.0.0.0:9090"
 worker_endpoint = "grpcs://ip-10-20-0-10.eu-north-1.compute.internal:9090"
 endpoint = "https://gang.example.com"
 
+[metrics]
+namespace = "Gang/gang"
+interval = "10s"
+
 
 [[fleets]]
 name = "gang-worker-x86-64"

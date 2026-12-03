@@ -36,6 +36,7 @@ mod cache;
 mod cloudwatch;
 mod config;
 mod credential;
+mod emf;
 mod errors;
 mod events;
 mod fallback;
@@ -79,6 +80,7 @@ pub use config::{
     SpotFallback, UsageInterval, UsageIntervalError, WorkloadTokenAlgorithm, WorkloadTokenConfig,
     WorkloadTokenTtl,
 };
+pub use emf::EmfExporter;
 pub use errors::{AwsError, ScratchError};
 pub use names::{AwsNameError, BucketName, FleetTagKey, KeyId, KeyPrefix, MountPoint};
 pub use plugin::Aws;

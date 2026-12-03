@@ -3,6 +3,11 @@ output "asg_names" {
   value       = local.group_names
 }
 
+output "log_group_name" {
+  description = "CloudWatch Logs group receiving the worker journals."
+  value       = aws_cloudwatch_log_group.worker.name
+}
+
 output "permissions_boundary_arn" {
   description = "Permissions boundary ARN of the worker IAM role; null when none is set."
   value       = module.instance_role.permissions_boundary_arn

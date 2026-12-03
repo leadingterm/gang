@@ -192,6 +192,7 @@ override_data {
 }
 
 variables {
+  release_tag              = "v${regex("(?ms)^\\[workspace\\.package\\]$.*?^version = \"([^\"]+)\"$", file("../../../../Cargo.toml"))[0]}"
   client_token_providers   = ["google", "github-actions"]
   region                   = "eu-north-1"
   cidr_block               = "10.20.0.0/16"
@@ -403,6 +404,65 @@ run "direct_endpoint_without_load_balancer" {
     condition     = !strcontains(output.gang_toml, "[execution.egress]") && !strcontains(output.gang_toml, "[sandbox.bwrap.egress]") && !strcontains(output.gang_toml, "[fleets.actions]") && !strcontains(output.gang_toml, "[fleets.actions.resources]")
     error_message = "Default fleets must deny network and omit action policy and egress tables."
   }
+}
+
+run "deployment_exposes_separate_controller_and_worker_log_groups" {
+  command = plan
+
+  variables {
+    controller_logs = { group_name = "/example/controller" }
+    worker_logs     = { group_name = "/example/workers" }
+  }
+
+  assert {
+    condition     = output.controller_log_group_name == "/example/controller" && output.worker_log_group_name == "/example/workers"
+    error_message = "The deployment must route controller and worker logs to their configured groups."
+  }
+}
+
+run "deployment_rejects_shared_controller_and_worker_log_group" {
+  command = plan
+
+  variables {
+    controller_logs = { group_name = "/example/both" }
+    worker_logs     = { group_name = "/example/both" }
+  }
+
+  expect_failures = [output.controller_log_group_name]
+}
+
+run "deployment_renders_metric_settings" {
+  command = plan
+
+  variables {
+    name          = "test-deployment"
+    gang_settings = { metrics_interval = "2m" }
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "[metrics]\nnamespace = \"Gang/test-deployment\"\ninterval = \"2m\"")
+    error_message = "The shared Gang config must select this deployment's metric namespace and interval."
+  }
+}
+
+run "deployment_rejects_fractional_metric_interval" {
+  command = plan
+
+  variables {
+    gang_settings = { metrics_interval = "1500ms" }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
+run "deployment_rejects_metric_interval_above_one_hour" {
+  command = plan
+
+  variables {
+    gang_settings = { metrics_interval = "61m" }
+  }
+
+  expect_failures = [var.gang_settings]
 }
 
 run "network_grant_requires_egress" {
@@ -1735,6 +1795,19 @@ run "explicit_images_skip_release" {
   }
 }
 
+run "explicit_images_require_release_tag" {
+  command = plan
+
+  variables {
+    release_tag = null
+    images = {
+      x86_64 = { owner = "self", sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    }
+  }
+
+  expect_failures = [terraform_data.config_generation]
+}
+
 # Correctness: A fleet override selects its own image instead of its architecture default.
 run "fleet_image_override" {
   command = plan
@@ -1798,6 +1871,26 @@ run "arm_controller_uses_aarch64_image" {
     condition     = anytrue([for filter in data.aws_ami.image["072320588884/aarch64/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"].filter : filter.name == "architecture" && toset(filter.values) == toset(["arm64"])])
     error_message = "The aarch64 AMI lookup must filter for the AWS arm64 architecture."
   }
+}
+
+run "fleet_image_requires_release_tag" {
+  command = plan
+
+  variables {
+    release_tag = null
+    fleets = [{
+      name               = "worker"
+      isa                = "x86-64"
+      capacity           = "spot"
+      image              = { owner = "self", sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+      instance_types     = ["c6id.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "200GiB"
+    }]
+  }
+
+  expect_failures = [terraform_data.config_generation]
 }
 
 # Correctness: Images already deprecated trigger the retention warning.
@@ -2030,19 +2123,17 @@ run "accepts_unrelated_secret" {
 
 run "default_release_tag" {
   command = plan
+  variables { release_tag = null }
   assert {
     condition     = data.http.sha256sums[0].url == "https://github.com/${var.release_repository}/releases/download/v${local.version}/SHA256SUMS"
     error_message = "Default release URL must use the module version."
   }
 }
 
-run "explicit_release_tag" {
+run "release_tag_must_match_module" {
   command = plan
-  variables { release_tag = "v0.4.1" }
-  assert {
-    condition     = data.http.sha256sums[0].url == "https://github.com/${var.release_repository}/releases/download/v0.4.1/SHA256SUMS"
-    error_message = "Explicit release URL must use the selected tag."
-  }
+  variables { release_tag = "v0.0.0" }
+  expect_failures = [terraform_data.config_generation]
 }
 
 run "invalid_release_tag" {

@@ -1,5 +1,12 @@
 data "aws_iam_policy_document" "worker" {
   statement {
+    sid       = "WriteWorkerLogs"
+    effect    = "Allow"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.worker.arn}:log-stream:*"]
+  }
+
+  statement {
     sid    = "CacheObjects"
     effect = "Allow"
     actions = [

@@ -176,7 +176,7 @@ data "aws_iam_policy_document" "execution" {
   statement {
     sid       = "WriteControllerLogs"
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
-    resources = ["${aws_cloudwatch_log_group.controller[0].arn}:*"]
+    resources = ["${aws_cloudwatch_log_group.controller.arn}:log-stream:*"]
   }
 }
 
@@ -387,13 +387,6 @@ resource "aws_ecs_cluster_capacity_providers" "controller" {
   capacity_providers = [aws_ecs_capacity_provider.controller[0].name]
 }
 
-resource "aws_cloudwatch_log_group" "controller" {
-  count             = local.service_shape ? 1 : 0
-  name              = "/ecs/${var.name}"
-  retention_in_days = 30
-  tags              = var.tags
-}
-
 resource "aws_ecs_task_definition" "controller" {
   count                    = local.service_shape ? 1 : 0
   family                   = var.name
@@ -433,7 +426,7 @@ resource "aws_ecs_task_definition" "controller" {
     logConfiguration = {
       logDriver = "awslogs"
       options = {
-        awslogs-group         = aws_cloudwatch_log_group.controller[0].name
+        awslogs-group         = aws_cloudwatch_log_group.controller.name
         awslogs-region        = data.aws_region.this.region
         awslogs-stream-prefix = "controller"
       }

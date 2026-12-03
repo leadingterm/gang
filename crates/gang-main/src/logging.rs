@@ -1,6 +1,12 @@
 //! Process-wide tracing subscriber that writes to stderr.
 
 use std::ffi::OsStr;
+use std::io::{self, Write};
+
+use gang_aws::EmfExporter;
+use gang_config::MetricsConfig;
+use opentelemetry::{KeyValue, global};
+use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -12,6 +18,47 @@ use crate::errors::{MainError, Result};
 pub(crate) const LOG_ENV: &str = "GANG_LOG";
 /// Filter directive used when `LOG_ENV` is unset or invalid.
 const DEFAULT_DIRECTIVE: &str = "info";
+
+#[derive(Clone, Copy)]
+pub(crate) enum MetricsRole {
+    Server,
+    Worker,
+}
+
+pub(crate) fn with_metrics<T>(
+    role: MetricsRole,
+    config: &MetricsConfig,
+    run: impl FnOnce() -> T,
+) -> T {
+    run_with_metrics(role, config, io::stderr(), run)
+}
+
+fn run_with_metrics<T>(
+    role: MetricsRole,
+    config: &MetricsConfig,
+    writer: impl Write + Send + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    let reader = PeriodicReader::builder(EmfExporter::new(config.namespace.as_str(), writer))
+        .with_interval(config.interval.get())
+        .build();
+    let provider = SdkMeterProvider::builder().with_reader(reader).build();
+    global::set_meter_provider(provider.clone());
+    let starts = global::meter("gang.process")
+        .u64_counter("gang.process.starts")
+        .with_description("Gang processes started with a valid configuration")
+        .build();
+    let role = match role {
+        MetricsRole::Server => "server",
+        MetricsRole::Worker => "worker",
+    };
+    starts.add(1, &[KeyValue::new("role", role)]);
+    let result = run();
+    if let Err(error) = provider.shutdown() {
+        tracing::warn!(%error, "final metrics export failed");
+    }
+    result
+}
 
 /// Installs the global subscriber; fails if one is already set.
 ///
@@ -59,10 +106,11 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::sync::Arc;
 
+    use opentelemetry::metrics::noop::NoopMeterProvider;
     use parking_lot::Mutex;
     use tracing_subscriber::fmt::MakeWriter;
 
-    use super::{filter, subscriber};
+    use super::{MetricsRole, filter, run_with_metrics, subscriber};
 
     /// In-memory sink shared between the subscriber and the test body.
     #[derive(Clone, Default)]
@@ -91,6 +139,57 @@ mod tests {
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    #[test]
+    fn global_meter_is_live_and_each_process_flushes_its_own_counts_on_exit() {
+        let config = toml::from_str("interval = '1h'\nnamespace = 'Gang/startup-test'").unwrap();
+        for (role, expected_role) in [
+            (MetricsRole::Server, "server"),
+            (MetricsRole::Worker, "worker"),
+        ] {
+            let sink = SharedBuffer::default();
+            run_with_metrics(role, &config, sink.clone(), || {
+                let counter = opentelemetry::global::meter("gang.startup_test")
+                    .u64_counter("gang.startup_test.events")
+                    .build();
+                counter.add(2, &[]);
+                assert!(
+                    sink.contents().is_empty(),
+                    "periodic export has not run yet"
+                );
+            });
+            let output = sink.contents();
+            let records: Vec<serde_json::Value> = output
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("EMF JSON line"))
+                .collect();
+            assert_eq!(records.len(), 2);
+            let start = records
+                .iter()
+                .find(|record| record["role"] == expected_role)
+                .expect("process start");
+            let timestamp = start["_aws"]["Timestamp"].as_u64().expect("timestamp");
+            assert_eq!(
+                *start,
+                serde_json::json!({
+                    "_aws": {"Timestamp": timestamp, "CloudWatchMetrics": [{
+                        "Namespace": "Gang/startup-test", "Dimensions": [["role"]], "Metrics": [
+                            {"Name": "gang.process.starts", "Unit": "Count", "StorageResolution": 1}
+                        ]
+                    }]},
+                    "aggregation": "counter",
+                    "role": expected_role,
+                    "gang.process.starts": 1,
+                })
+            );
+            assert!(
+                records
+                    .iter()
+                    .any(|record| record["gang.startup_test.events"] == 2)
+            );
+        }
+        opentelemetry::global::set_meter_provider(NoopMeterProvider::new());
     }
 
     #[test]

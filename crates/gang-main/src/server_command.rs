@@ -73,13 +73,16 @@ fn controller_id() -> Result<ControllerId> {
 pub(crate) fn run(config: &Path, out: &Output) -> Result<ExitCode> {
     logging::init(out.stderr_ansi())?;
     let loaded = LoadedConfig::load(config)?;
-    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let timeout = loaded.config.server.stop_timeout.get();
-    let (control, data) = build_runtimes(cpus, loaded.config.server.control_plane_threads)?;
-    let result = control.block_on(serve(loaded, out, data.handle().clone()));
-    data.shutdown_timeout(timeout);
-    control.shutdown_timeout(timeout);
-    result
+    let metrics = loaded.config.metrics.clone();
+    logging::with_metrics(logging::MetricsRole::Server, &metrics, || {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let timeout = loaded.config.server.stop_timeout.get();
+        let (control, data) = build_runtimes(cpus, loaded.config.server.control_plane_threads)?;
+        let result = control.block_on(serve(loaded, out, data.handle().clone()));
+        data.shutdown_timeout(timeout);
+        control.shutdown_timeout(timeout);
+        result
+    })
 }
 
 fn build_runtimes(

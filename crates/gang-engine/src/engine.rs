@@ -917,7 +917,7 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
     let clock = SystemClock::new();
     let admission = Arc::new(CacheAdmission::new(&config, Arc::new(clock)));
     let routes = ScopedRoutes {
-        shared: limit_cache_routes(routes, Arc::clone(&admission))
+        shared: limit_cache_routes(routes, admission)
             .merge(
                 Routes::builder()
                     .routes()
@@ -942,7 +942,6 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
             observations: None,
         },
     );
-    let serving = cache_limit::observe(Some(&admission), serving);
     tokio::pin!(serving);
     ready.signal();
     let result = tokio::select! {
@@ -957,11 +956,6 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
     result
 }
 
-struct PublicRoutes {
-    scoped: ScopedRoutes,
-    cache_admission: Option<Arc<CacheAdmission>>,
-}
-
 fn build_controller_routes<
     C: ContentStore,
     A: ActionStore,
@@ -974,7 +968,7 @@ fn build_controller_routes<
     handoff: &HandOff,
     api: Api,
 ) -> (
-    PublicRoutes,
+    ScopedRoutes,
     ScopedRoutes,
     Vec<crate::reapi_bytestream::ByteStreamShutdown>,
 ) {
@@ -998,16 +992,15 @@ fn build_controller_routes<
         .max_decoding_message_size(limit)
         .max_encoding_message_size(limit);
     let mut bytestream_shutdowns = Vec::with_capacity(2);
-    let cache_admission = (config.role != gang_config::ServerRole::Scheduler)
-        .then(|| Arc::new(CacheAdmission::new(config, Arc::clone(&spec.clock))));
-    let public_cache = cache_admission
-        .as_ref()
-        .map_or_else(Router::new, |admission| {
-            let (routes, shutdown) =
-                shared_cache_routes(&spec.stores, &budget, cas_config, bytestream_config, limit);
-            bytestream_shutdowns.push(shutdown);
-            limit_cache_routes(routes, Arc::clone(admission))
-        });
+    let public_cache = if config.role == gang_config::ServerRole::Scheduler {
+        Router::new()
+    } else {
+        let (routes, shutdown) =
+            shared_cache_routes(&spec.stores, &budget, cas_config, bytestream_config, limit);
+        bytestream_shutdowns.push(shutdown);
+        let admission = Arc::new(CacheAdmission::new(config, Arc::clone(&spec.clock)));
+        limit_cache_routes(routes, admission)
+    };
     let public_shared = public_cache
         .merge(
             Routes::builder()
@@ -1067,12 +1060,9 @@ fn build_controller_routes<
         .into_axum_router();
 
     (
-        PublicRoutes {
-            scoped: ScopedRoutes {
-                shared: public_shared,
-                leader: public_leader,
-            },
-            cache_admission,
+        ScopedRoutes {
+            shared: public_shared,
+            leader: public_leader,
         },
         ScopedRoutes {
             shared: worker_shared,
@@ -1088,7 +1078,7 @@ async fn serve_controller<P: RequestGate, W: RequestGate>(
     data_plane: tokio::runtime::Handle,
     public: gang_spi::Listening<P>,
     worker: gang_spi::Listening<W>,
-    public_routes: PublicRoutes,
+    public_routes: ScopedRoutes,
     worker_routes: ScopedRoutes,
     limits: ConnectionLimits,
     clock: Arc<dyn Clock>,
@@ -1108,16 +1098,16 @@ async fn serve_controller<P: RequestGate, W: RequestGate>(
     let public_shutdown = shutdown.clone();
     public_task.spawn_on(
         async move {
-            let serving = serve(
+            serve(
                 public,
-                public_routes.scoped,
+                public_routes,
                 &tuning,
                 Listener::Public,
                 limits.public,
                 public_clock,
                 public_shutdown,
-            );
-            cache_limit::observe(public_routes.cache_admission.as_deref(), serving).await
+            )
+            .await
         },
         &data_plane,
     );

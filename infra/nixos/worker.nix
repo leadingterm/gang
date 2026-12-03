@@ -51,6 +51,8 @@ in {
       ExecStart = "${gang}/bin/gang worker --config /etc/gang/gang.toml";
       ExecStartPre = "+${prepare}";
       ExecStopPost = "+${cleanup}";
+      StandardOutput = "journal";
+      StandardError = "journal";
       Restart = "always";
       RestartSec = 5;
       LimitNOFILE = 1048576;

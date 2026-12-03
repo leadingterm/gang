@@ -22,6 +22,8 @@ in {
       User = "gang";
       Group = "gang";
       ExecStart = "${gang}/bin/gang server --config /etc/gang/gang.toml";
+      StandardOutput = "journal";
+      StandardError = "journal";
       Restart = "always";
       RestartSec = 5;
       LimitNOFILE = 1048576;

@@ -86,6 +86,12 @@ data "aws_ec2_instance_type" "this" {
   instance_type = each.key
 }
 
+resource "aws_cloudwatch_log_group" "worker" {
+  name              = coalesce(var.logs.group_name, "/gang/${var.name_prefix}")
+  retention_in_days = var.logs.retention_days
+  tags              = var.tags
+}
+
 resource "aws_launch_template" "this" {
   depends_on = [module.instance_role]
   for_each   = local.fleets
@@ -93,7 +99,7 @@ resource "aws_launch_template" "this" {
   name_prefix = "${var.name_prefix}-${each.key}-"
   image_id    = each.value.ami_id
   # Line 1 is "<role> <parameter>" (infra/nixos/gang-config.nix): the role this instance runs and the SSM parameter of gang.toml.
-  user_data = base64encode("worker ${var.config_parameter_reference}")
+  user_data = base64encode("worker ${var.config_parameter_reference}\n# gang-log-group=${aws_cloudwatch_log_group.worker.name}")
   tags      = merge(var.tags, { Name = each.value.name })
 
   update_default_version = true
