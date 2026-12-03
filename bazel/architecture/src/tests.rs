@@ -262,6 +262,66 @@ fn procedural_macro_functions_require_a_proc_macro_crate() -> Result<(), Box<dyn
 }
 
 #[test]
+fn dependency_boundary_checks_production_paths_but_not_dev_edges() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        concat!(
+            "[workspace]\nmembers = [\"vfs-fuse\", \"shared\", \"gang-os\", \"nest-core\"]\n",
+            "[workspace.dependencies]\nplatform = { package = \"nest-core\", path = \"nest-core\" }\n",
+        ),
+    )?;
+    fs::write(
+        root.join("BUILD.bazel"),
+        "# gazelle:arch_dependency_boundary vfs-fuse gang- nest-\n",
+    )?;
+    let plan = plan(concat!(
+        "| `vfs-fuse` | `ring` | 4 | adapter |\n",
+        "| `shared` | `ring` | 3 | shared |\n",
+        "| `gang-os` | `ring` | 2 | os |\n",
+        "| `nest-core` | `ring` | 2 | core |\n",
+    ))?;
+    package(root, "gang-os", "", "")?;
+    package(root, "nest-core", "", "")?;
+    for (fuse_section, shared_section, expected) in [
+        ("dev-dependencies", "dev-dependencies", vec![]),
+        (
+            "dependencies",
+            "target.'cfg(unix)'.dependencies",
+            vec!["gang-os", "nest-core"],
+        ),
+    ] {
+        package(
+            root,
+            "vfs-fuse",
+            &format!(
+                "[dependencies.shared]\npath = \"../shared\"\n[{fuse_section}.gang-os]\npath = \"../gang-os\"\n"
+            ),
+            "",
+        )?;
+        package(
+            root,
+            "shared",
+            &format!("[{shared_section}]\nplatform = {{ workspace = true }}\n"),
+            "",
+        )?;
+        let violations = check(&plan, &Workspace::load(root)?)?;
+        assert_eq!(
+            violations,
+            expected
+                .into_iter()
+                .map(|package| Violation::ForbiddenDependency {
+                    from: "vfs-fuse".into(),
+                    to: package.into(),
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unsafe_lint_overrides_require_designated_file_and_reason() -> Result<(), Box<dyn Error>> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -272,6 +332,10 @@ fn unsafe_lint_overrides_require_designated_file_and_reason() -> Result<(), Box<
         "[workspace]\nmembers = [\"crates/gang-os\"]\n",
     )?;
     fs::write(
+        root.join("BUILD.bazel"),
+        "# gazelle:arch_unsafe_allowed crates/gang-os/src/sys.rs crates/gang-os/src/descriptor.rs\n",
+    )?;
+    fs::write(
         package_dir.join("Cargo.toml"),
         "[package]\nname = \"gang-os\"\nversion = \"0.1.0\"\n[lints]\nworkspace = true\n",
     )?;
@@ -280,6 +344,7 @@ fn unsafe_lint_overrides_require_designated_file_and_reason() -> Result<(), Box<
     let file = package_dir.join("src/sys.rs");
     let expected = "#![expect(unsafe_code, reason = \"required by the os\")]\n";
     fs::write(&file, expected)?;
+    fs::write(package_dir.join("src/descriptor.rs"), expected)?;
     assert!(check(&plan, &Workspace::load(root)?)?.is_empty());
     fs::write(package_dir.join("src/other.rs"), expected)?;
     let violations = check(&plan, &Workspace::load(root)?)?;

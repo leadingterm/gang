@@ -8,7 +8,6 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
-use gang_os::AsyncDescriptor;
 use polyfuse_kernel::fuse_opcode::{
     FUSE_BATCH_FORGET, FUSE_DESTROY, FUSE_FORGET, FUSE_INIT, FUSE_INTERRUPT, FUSE_READ,
 };
@@ -18,6 +17,7 @@ use tokio::io::Interest;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use unix_ready::AsyncDescriptor;
 use vfs_mount::ReadOnlyView;
 use zerocopy::IntoBytes as _;
 

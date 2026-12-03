@@ -14,7 +14,7 @@
    - Rust Edition `2024`, toolchain `1.97.1` pinned through `rules_rust` in `MODULE.bazel`.
    - Single flat `src/*.rs` layer per crate; zero `#[path]` attributes; acyclic intra-crate module DAGs.
    - Pure-exports `src/lib.rs` facades (`//!` docs, inner attributes, `mod` declarations, and `pub use` re-exports only).
-   - `unsafe_code = deny` (expected, with a reason, only in `crates/gang-os/src/sys.rs`) and `missing_docs = deny` live in `[workspace.lints]` of `Cargo.toml`, which every member inherits and Bazel reads per crate through rules_rust's `extract_cargo_lints`; system calls go through safe wrappers (`rustix`).
+   - `unsafe_code = deny` (expected only in the files designated by `# gazelle:arch_unsafe_allowed` in root `BUILD.bazel`, with a reason) and `missing_docs = deny` live in `[workspace.lints]` of `Cargo.toml`, which every member inherits and Bazel reads per crate through rules_rust's `extract_cargo_lints`; system calls go through safe wrappers (`rustix`).
    - `std::rc::Rc`, `std::rc::Weak`, and `std::cell::RefCell` banned; zero `Arc<T>` on domain values; lexical `&mut self` state machines in Ring 2.
    - Strong types for configuration: durations (`"10m"`) parse into `std::time::Duration`, sizes (`"29GiB"`) into `gang_types::Bytes`, and names into newtypes.
    - Configurability: every behavioural tunable (timeouts, intervals, budgets, headroom, retry and refetch limits, grace periods, size caps, feature toggles) is a typed field of its owner's configuration section with a documented default; toggles are enums, not bools; no tunable value is hard-coded.
@@ -50,6 +50,7 @@ Normal and build dependencies on workspace crates must point to a strictly lower
 | `gang-macros` | `0_kernel` | `0` | Proc macros `compose!`, `#[port]` (default bodies, `#[optional]`) and `#[settings]`, and the `FleetOptions`, `Fix` and `PortFailure` derives; no first-party dependency |
 | `gang-types` | `0_kernel` | `1` | Identifiers, `Identity`, `Principal`, `Isa`, `Bytes`, `AuthenticationSettings`, name newtypes; sizes and `10m` durations parse through `QuantityError` |
 | `gang-clock` | `0_kernel` | `2` | Monotonic and wall clock port |
+| `unix-ready` | `0_kernel` | `2` | Product-neutral Tokio readiness for owned Unix descriptors |
 | `gang-wire` | `0_kernel` | `3` | Wire schemas: the certificate, token, revocation and scaling-audit endpoint bodies, and the live state, session, principal and role schemas of the dashboard |
 | `gang-os` | `0_kernel` | `3` | Kernel-ring OS layer (unix): private files and directories, atomic writes, filesystem space, advisory file locks, process-group signalling, logged spawning and shutdown signals; the one `PathIo` error shape |
 | `gang-config` | `1_domain_ports` | `10` | `GangConfig<P: PluginSet>`, fleet policies, listen addresses, `[server]` transport, `[authentication.*]`, `[[server.roles]]`, `[dashboard]` (viewer limits, refresh intervals and the optional `[dashboard.login]`), and the fixed execution section |

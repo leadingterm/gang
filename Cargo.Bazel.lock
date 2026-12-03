@@ -1,5 +1,5 @@
 {
-  "checksum": "4c781a1f0b763a06107632cf5561df9fe36e5576642d45dd76c618210fff4a77",
+  "checksum": "99426e3ef78d1e63836925454ed2d3ee1342f74f10ee5c26453b67fbef2989bc",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -30440,6 +30440,52 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
+    "unix-ready 0.4.9": {
+      "name": "unix-ready",
+      "version": "0.4.9",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "unix_ready",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "unix_ready",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "rustix 1.1.6",
+              "target": "rustix"
+            },
+            {
+              "id": "tokio 1.54.1",
+              "target": "tokio"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2024",
+        "version": "0.4.9"
+      },
+      "license": "Apache-2.0",
+      "license_ids": [
+        "Apache-2.0"
+      ],
+      "license_file": null
+    },
     "untrusted 0.9.0": {
       "name": "untrusted",
       "version": "0.9.0",
@@ -35320,6 +35366,7 @@
     "gang-wire 0.4.9": "crates/gang-wire",
     "gang-worker 0.4.9": "crates/gang-worker",
     "opentofu-runner 0.4.9": "bazel/opentofu/runner",
+    "unix-ready 0.4.9": "crates/unix-ready",
     "vfs-fuse 0.4.9": "crates/vfs-fuse",
     "vfs-mount 0.4.9": "crates/vfs-mount",
     "vfs-store 0.4.9": "crates/vfs-store",

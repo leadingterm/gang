@@ -6,11 +6,11 @@
 use std::ffi::CStr;
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::ptr;
 
 use tokio::io::Interest;
-use tokio::io::unix::AsyncFd;
+use unix_ready::AsyncDescriptor;
 
 /// Returns the operating system's reported physical memory in bytes.
 ///
@@ -60,49 +60,6 @@ pub fn physical_memory() -> io::Result<gang_types::Bytes> {
         ));
     }
     Ok(gang_types::Bytes::new(total))
-}
-
-/// An owned nonblocking Unix descriptor registered with the Tokio reactor.
-pub struct AsyncDescriptor(AsyncFd<OwnedFd>);
-
-impl AsyncDescriptor {
-    /// Registers an owned descriptor without allowing it to be replaced while registered.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if configuring or registering the descriptor fails.
-    pub fn new(fd: OwnedFd) -> io::Result<Self> {
-        let flags = rustix::fs::fcntl_getfl(&fd)?;
-        rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)?;
-        // SAFETY: The owned descriptor remains open and unchanged until AsyncFd deregisters
-        // on drop. It never escapes this type, and neither get_mut nor into_inner is used.
-        let fd = unsafe { AsyncFd::register(fd) }?;
-        Ok(Self(fd))
-    }
-
-    /// Waits for a single readiness interest and performs a nonblocking operation.
-    ///
-    /// # Errors
-    ///
-    /// Returns errors from readiness or the operation, retrying interruption and would-block.
-    pub async fn io<T>(
-        &self,
-        interest: Interest,
-        mut operation: impl FnMut(BorrowedFd<'_>) -> io::Result<T>,
-    ) -> io::Result<T> {
-        loop {
-            match self.0.async_io(interest, |fd| operation(fd.as_fd())).await {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                result => return result,
-            }
-        }
-    }
-}
-
-impl AsFd for AsyncDescriptor {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.get_ref().as_fd()
-    }
 }
 
 /// An asynchronously readable owned pipe. Dropping the reader closes its descriptor.

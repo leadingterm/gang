@@ -4,7 +4,7 @@ workspace_rust_library(
     name = "vfs_fuse",
     dev_deps = ["//crates/vfs-testkit:vfs_testkit"],
     deps = [
-        "//crates/gang-os:gang_os",
+        "//crates/unix-ready:unix_ready",
         "//crates/vfs-mount:vfs_mount",
         "//crates/vfs-view:vfs_view",
     ],

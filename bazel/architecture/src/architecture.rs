@@ -146,6 +146,51 @@ struct Crate {
 #[derive(Debug)]
 pub struct Workspace {
     crates: BTreeMap<String, Crate>,
+    policy: Policy,
+}
+
+#[derive(Debug, Default)]
+struct Policy {
+    unsafe_allowed: BTreeSet<PathBuf>,
+    dependency_boundaries: BTreeMap<String, Vec<String>>,
+}
+
+impl Policy {
+    fn load(root: &Path) -> Result<Self, Error> {
+        let text = match read(&root.join("BUILD.bazel")) {
+            Ok(text) => text,
+            Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut policy = Self::default();
+        for line in text.lines() {
+            if let Some(paths) = line.strip_prefix("# gazelle:arch_unsafe_allowed ") {
+                policy
+                    .unsafe_allowed
+                    .extend(paths.split_whitespace().map(PathBuf::from));
+            }
+            if let Some(boundary) = line.strip_prefix("# gazelle:arch_dependency_boundary ") {
+                let mut fields = boundary.split_whitespace();
+                let name = fields.next().ok_or_else(|| {
+                    Error::Input("dependency boundary requires a package name".into())
+                })?;
+                let prefixes: Vec<_> = fields.map(str::to_owned).collect();
+                if prefixes.is_empty()
+                    || policy
+                        .dependency_boundaries
+                        .insert(name.to_owned(), prefixes)
+                        .is_some()
+                {
+                    return Err(Error::Input(format!(
+                        "invalid dependency boundary for {name}"
+                    )));
+                }
+            }
+        }
+        Ok(policy)
+    }
 }
 
 fn collect_sources(
@@ -179,6 +224,45 @@ fn collect_sources(
     Ok(())
 }
 
+fn production_dependencies(
+    manifest: &toml::Table,
+    workspace_deps: Option<&toml::Table>,
+) -> BTreeSet<String> {
+    let targets = manifest
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(toml::Table::values)
+        .filter_map(toml::Value::as_table);
+    let mut dependencies = BTreeSet::new();
+    for dependency_table in std::iter::once(manifest).chain(targets) {
+        for section in ["dependencies", "build-dependencies"] {
+            let Some(table) = dependency_table
+                .get(section)
+                .and_then(toml::Value::as_table)
+            else {
+                continue;
+            };
+            for (key, value) in table {
+                let inherited = value.get("workspace").and_then(toml::Value::as_bool) == Some(true);
+                let definition = if inherited {
+                    workspace_deps
+                        .and_then(|deps| deps.get(key))
+                        .unwrap_or(value)
+                } else {
+                    value
+                };
+                let package = definition
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(key);
+                dependencies.insert(package.to_owned());
+            }
+        }
+    }
+    dependencies
+}
+
 impl Workspace {
     /// Loads all workspace member manifests and their Rust source files.
     ///
@@ -196,7 +280,7 @@ impl Workspace {
         let workspace_deps = workspace
             .get("dependencies")
             .and_then(toml::Value::as_table);
-        let mut manifests = Vec::new();
+        let mut crates = BTreeMap::new();
         for member in members {
             let path = member
                 .as_str()
@@ -208,37 +292,8 @@ impl Workspace {
                 .and_then(toml::Value::as_str)
                 .ok_or_else(|| Error::Input(format!("missing package name in {path}")))?
                 .to_owned();
-            manifests.push((PathBuf::from(path), name, parsed));
-        }
-        let names: BTreeSet<_> = manifests.iter().map(|(_, name, _)| name.clone()).collect();
-        let mut crates = BTreeMap::new();
-        for (path, name, parsed) in manifests {
-            let mut dependencies = BTreeSet::new();
-            for section in ["dependencies", "build-dependencies"] {
-                if let Some(table) = parsed.get(section).and_then(toml::Value::as_table) {
-                    for (key, value) in table {
-                        let inherited =
-                            value.get("workspace").and_then(toml::Value::as_bool) == Some(true);
-                        let package = value
-                            .get("package")
-                            .and_then(toml::Value::as_str)
-                            .or_else(|| {
-                                if inherited {
-                                    workspace_deps
-                                        .and_then(|deps| deps.get(key))
-                                        .and_then(|dep| dep.get("package"))
-                                        .and_then(toml::Value::as_str)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(key);
-                        if names.contains(package) {
-                            dependencies.insert(package.to_owned());
-                        }
-                    }
-                }
-            }
+            let path = PathBuf::from(path);
+            let dependencies = production_dependencies(&parsed, workspace_deps);
             let proc_macro = parsed
                 .get("lib")
                 .and_then(|lib| lib.get("proc-macro"))
@@ -278,7 +333,34 @@ impl Workspace {
                 return Err(Error::Input(format!("duplicate workspace package: {name}")));
             }
         }
-        Ok(Self { crates })
+        Ok(Self {
+            crates,
+            policy: Policy::load(root)?,
+        })
+    }
+
+    fn forbidden_dependencies(&self, name: &str, prefixes: &[String]) -> BTreeSet<&str> {
+        let mut pending = vec![name];
+        let mut visited = BTreeSet::new();
+        let mut forbidden = BTreeSet::new();
+        while let Some(package) = pending.pop() {
+            let Some(krate) = self.crates.get(package) else {
+                continue;
+            };
+            for dependency in &krate.dependencies {
+                if !visited.insert(dependency.as_str()) {
+                    continue;
+                }
+                if prefixes
+                    .iter()
+                    .any(|prefix| dependency.starts_with(prefix.as_str()))
+                {
+                    forbidden.insert(dependency.as_str());
+                }
+                pending.push(dependency);
+            }
+        }
+        forbidden
     }
 }
 
@@ -310,6 +392,13 @@ pub enum Violation {
         from_tier: u32,
         /// Dependency tier, or none for untiered.
         to_tier: Option<u32>,
+    },
+    /// A package reaches a forbidden production dependency.
+    ForbiddenDependency {
+        /// Package whose boundary is checked.
+        from: String,
+        /// Forbidden dependency package.
+        to: String,
     },
     /// A Rust source is nested under the src directory.
     NestedSource {
@@ -370,6 +459,9 @@ impl std::fmt::Display for Violation {
                 "invalid dependency {from} (tier {from_tier}) -> {to} (tier {})",
                 to_tier.map_or_else(|| "untiered".to_owned(), |tier| tier.to_string())
             ),
+            Self::ForbiddenDependency { from, to } => {
+                write!(f, "{from}: forbidden production dependency {to}")
+            }
             Self::NestedSource { name, file } => {
                 write!(f, "{name}: nested source {}", file.display())
             }
@@ -390,12 +482,10 @@ impl std::fmt::Display for Violation {
     }
 }
 
-// Adding another unavoidable unsafe site requires an explicit reviewed change.
-const UNSAFE_CONFINEMENT_FILE: &str = "crates/gang-os/src/sys.rs";
-
 struct PathVisitor<'a> {
     name: &'a str,
     file: &'a Path,
+    unsafe_allowed: bool,
     violations: &'a mut Vec<Violation>,
 }
 
@@ -419,7 +509,6 @@ impl<'ast> Visit<'ast> for PathVisitor<'_> {
                             && matches!(&value.value, syn::Expr::Lit(lit) if matches!(&lit.lit, syn::Lit::Str(_)))
                 )
             });
-            let confined = self.file == Path::new(UNSAFE_CONFINEMENT_FILE);
             let mut report = |reason| {
                 self.violations.push(Violation::UnsafeConfinement {
                     name: self.name.to_owned(),
@@ -427,7 +516,7 @@ impl<'ast> Visit<'ast> for PathVisitor<'_> {
                     reason,
                 });
             };
-            if is_expect && !confined {
+            if is_expect && !self.unsafe_allowed {
                 report("expect(unsafe_code) is outside the designated file");
             }
             if is_allow {
@@ -492,12 +581,25 @@ fn facade_item(item: &syn::Item, proc_macro: bool) -> Option<String> {
     }
 }
 
-/// Checks membership, lint inheritance, tiers, source layout, facades and unsafe-code confinement.
+/// Checks membership, dependency tiers and boundaries, source rules and unsafe-code confinement.
 ///
 /// # Errors
 /// Returns an error when any Rust source cannot be parsed.
 pub fn check(plan: &Plan, workspace: &Workspace) -> Result<Vec<Violation>, Error> {
     let mut violations = Vec::new();
+    for (name, prefixes) in &workspace.policy.dependency_boundaries {
+        if !workspace.crates.contains_key(name) {
+            return Err(Error::Input(format!(
+                "unknown dependency boundary package {name}"
+            )));
+        }
+        for dependency in workspace.forbidden_dependencies(name, prefixes) {
+            violations.push(Violation::ForbiddenDependency {
+                from: name.clone(),
+                to: dependency.to_owned(),
+            });
+        }
+    }
     for name in workspace.crates.keys() {
         if !plan.tiers.contains_key(name) {
             violations.push(Violation::MissingMember { name: name.clone() });
@@ -543,6 +645,7 @@ pub fn check(plan: &Plan, workspace: &Workspace) -> Result<Vec<Violation>, Error
             PathVisitor {
                 name,
                 file,
+                unsafe_allowed: workspace.policy.unsafe_allowed.contains(file),
                 violations: &mut violations,
             }
             .visit_file(&syntax);

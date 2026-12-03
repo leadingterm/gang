@@ -7,6 +7,7 @@ workspace_rust_library(
         "GANG_WORKSPACE_MANIFEST": "$(rootpath //:Cargo.toml)",
     },
     test_runtime_data = [
+        "//:BUILD.bazel",
         "//:Cargo.toml",
         "//:rust_workspace_sources",
         "//docs:PLAN.md",
