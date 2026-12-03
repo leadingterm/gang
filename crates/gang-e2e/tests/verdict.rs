@@ -441,15 +441,19 @@ fn remote_execution_failure_quotes_only_the_last_lines_of_the_build_output() {
 
 #[test]
 fn input_integrity_passes_when_the_later_action_sees_no_change() {
-    let check = verdict::input_integrity(&VictimReport { poisoned: false });
-    assert_eq!(check.name, names::integrity::NO_ALTERATION);
-    assert!(check.is_passed());
+    for links in [InputLinks::Keep, InputLinks::Break] {
+        let check = verdict::input_integrity(links, &VictimReport { poisoned: false });
+        assert_eq!(check.name, names::integrity::NO_ALTERATION);
+        assert!(check.is_passed(), "{links:?} must protect cached inputs");
+    }
 }
 
 #[test]
 fn input_integrity_fails_when_the_later_action_sees_the_change() {
-    let check = verdict::input_integrity(&VictimReport { poisoned: true });
-    assert!(check.is_failure());
+    for links in [InputLinks::Keep, InputLinks::Break] {
+        let check = verdict::input_integrity(links, &VictimReport { poisoned: true });
+        assert!(check.is_failure(), "{links:?} must detect cache mutation");
+    }
 }
 
 fn input_root_report() -> InputRootReport {

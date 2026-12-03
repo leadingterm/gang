@@ -1,5 +1,5 @@
-//! The input-integrity scenario: an action that tries to modify a cached input must not change
-//! what a later action sees, unless the workspace deliberately keeps its input links.
+//! The input-integrity scenario: an action can modify its staged input, but not what a later
+//! action receives from the cache.
 
 use crate::check::Check;
 use crate::errors::Result;
@@ -8,13 +8,12 @@ use crate::report::{BoundTreeReport, PoisonReport, VictimReport};
 use crate::system::{Probe, Sandbox, System, Variant};
 use crate::verdict;
 
-/// Builds the poisoning action and the action that runs after it, and judges whether the later
-/// action saw the modified input, as the variant's `input_links` predicts.
+/// Checks isolation between a writer and a later reader under the variant's input-link mode.
 ///
 /// # Errors
 ///
 /// When the server cannot be started, Bazel cannot be run, or a probe report cannot be read.
-pub fn input_integrity<S: System>(system: &S) -> Result<Vec<Check>> {
+pub fn input_integrity<S: System>(system: &S, variant: &Variant) -> Result<Vec<Check>> {
     system.start_server()?;
     let outcome = system.build(&[Probe::Victim])?;
     let mut checks = Vec::new();
@@ -38,7 +37,7 @@ pub fn input_integrity<S: System>(system: &S) -> Result<Vec<Check>> {
     let poison = PoisonReport::try_from(&system.report(Probe::Poison)?)?;
     checks.push(verdict::poison_attempted(&poison));
     let victim = VictimReport::try_from(&system.report(Probe::Victim)?)?;
-    checks.push(verdict::input_integrity(&victim));
+    checks.push(verdict::input_integrity(variant.input_links, &victim));
     Ok(checks)
 }
 

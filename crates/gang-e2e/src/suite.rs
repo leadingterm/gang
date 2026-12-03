@@ -801,7 +801,7 @@ fn input_integrity_checks(ctx: &RunContext<'_>) -> Vec<Check> {
             format_args!("{} {label}", Scenario::InputIntegrity),
             || {
                 let stack = Stack::create(ctx.inputs, &variant, Transport::Tls, ctx.issuer)?;
-                input_integrity(&stack)
+                input_integrity(&stack, &variant)
             },
         ));
     }

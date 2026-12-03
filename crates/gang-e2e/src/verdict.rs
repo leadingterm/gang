@@ -224,10 +224,10 @@ pub fn cache_hit(outcome: &BuildOutcome, actions: u32, stderr_tail_lines: usize)
     )
 }
 
-/// Checks that staged input modifications never reach the next action.
-pub fn input_integrity(victim: &VictimReport) -> Check {
+/// Checks that staged input modifications never reach the next action in either link mode.
+pub fn input_integrity(links: InputLinks, victim: &VictimReport) -> Check {
     Check::expect(names::integrity::NO_ALTERATION, !victim.poisoned, || {
-        "a later action saw the modified input".to_owned()
+        format!("a later action saw the modified input with {links:?} input links")
     })
 }
 
