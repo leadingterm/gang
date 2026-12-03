@@ -102,6 +102,20 @@ impl FileLock {
         Ok(Stdio::from(self.file.try_clone()?))
     }
 
+    /// Unlocks the open file description, including any duplicates of this descriptor.
+    ///
+    /// # Errors
+    /// Returns the error from unlocking the file.
+    pub fn unlock(self) -> io::Result<()> {
+        loop {
+            match flock(&self.file, FlockOperation::Unlock) {
+                Ok(()) => return Ok(()),
+                Err(Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     /// Replaces this process's standard input with a duplicate of this lock.
     ///
     /// The previous stdin descriptor is closed atomically. Both this value and stdin then hold
@@ -193,6 +207,20 @@ mod tests {
         assert!(FileLock::is_held(&path)?);
         drop(lock);
         assert!(!FileLock::is_held(&path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn unlock_releases_the_lock_while_a_duplicate_remains_open() -> TestResult {
+        let _guard = fork_gate::lock_user();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lock");
+        let lock = FileLock::try_exclusive(&path)?.ok_or("try_exclusive was busy")?;
+        let duplicate = lock.to_stdio()?;
+        assert!(FileLock::is_held(&path)?);
+        lock.unlock()?;
+        assert!(!FileLock::is_held(&path)?);
+        drop(duplicate);
         Ok(())
     }
 
