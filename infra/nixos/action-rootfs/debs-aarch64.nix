@@ -1,5 +1,5 @@
 # This is a generated file.  Do not modify!
-# Following are the Debian packages constituting the closure of: libc6 libgcc-s1 libstdc++6 zlib1g bash coreutils findutils grep sed gawk diffutils tar gzip zip unzip patch bzip2 xz-utils
+# Following are the Debian packages constituting the closure of: libc6 libgcc-s1 libstdc++6 zlib1g bash coreutils findutils grep sed gawk diffutils tar gzip zip unzip patch bzip2 xz-utils file
 {fetchurl}: [
   [
     (fetchurl {
@@ -229,6 +229,23 @@
     (fetchurl {
       url = "https://snapshot.debian.org/archive/debian/20261006T082722Z/pool/main/x/xz-utils/xz-utils_5.8.1-1+deb13u1_arm64.deb";
       sha256 = "07b6145c6c934d744c712c252b293ce506d427ea127c7f77b711c518aead54b3";
+    })
+  ]
+
+  [
+    (fetchurl {
+      url = "https://snapshot.debian.org/archive/debian/20261006T082722Z/pool/main/f/file/libmagic-mgc_5.46-5_arm64.deb";
+      sha256 = "3b09b5391373b137ea8c881fafdf708d621816c27cd546edaaf559204490ab5d";
+    })
+
+    (fetchurl {
+      url = "https://snapshot.debian.org/archive/debian/20261006T082722Z/pool/main/f/file/libmagic1t64_5.46-5_arm64.deb";
+      sha256 = "c37244e188d63139b0e7d175a1d8e81253a6b505dac7b5c14e2fd9142f1f5672";
+    })
+
+    (fetchurl {
+      url = "https://snapshot.debian.org/archive/debian/20261006T082722Z/pool/main/f/file/file_5.46-5_arm64.deb";
+      sha256 = "6160ce90e6246a12eb644685dde480d6d7383bb733fa3b3e16b171348d05ba26";
     })
   ]
 ]

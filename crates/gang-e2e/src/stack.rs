@@ -843,7 +843,7 @@ impl<'a> Stack<'a> {
         })
     }
 
-    /// Runs the rootfs test and requires its uncached remote test result in the BEP.
+    /// Requires uncached remote execution and MIME types in Bazel's undeclared-output manifest.
     pub(crate) fn rootfs_test(&self) -> Result<Check> {
         let bep = self.placement.root().join("rootfs-test.bep");
         let outcome = self.bazel.rootfs_test(&self.remote()?, &bep)?;
@@ -880,15 +880,39 @@ impl<'a> Stack<'a> {
                 passed_remote = true;
             }
         }
-        Ok(Check::expect(
-            "rootfs Bazel test executes remotely",
-            outcome.succeeded() && outcome.processes.remote() > 0 && passed_remote,
-            || {
+        let check =
+            "rootfs Bazel test executes remotely and identifies undeclared output MIME types";
+        if !(outcome.succeeded() && outcome.processes.remote() > 0 && passed_remote) {
+            return Ok(Check::failed(
+                check,
                 format!(
                     "rootfs test lacked an uncached remote passing BEP result: {}",
                     outcome.exit_summary()
-                )
-            },
+                ),
+            ));
+        }
+        let path = self
+            .placement
+            .workspace()
+            .join("bazel-testlogs/rootfs_sh_test/test.outputs_manifest/MANIFEST");
+        let manifest = match fs::read_to_string(&path) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                return Ok(Check::failed(
+                    check,
+                    format!("reading {}: {error}", path.display()),
+                ));
+            }
+        };
+        Ok(Check::expect(
+            check,
+            manifest
+                .lines()
+                .any(|line| line == "rootfs.txt\t7\ttext/plain")
+                && manifest
+                    .lines()
+                    .any(|line| line == "rootfs.gif\t42\timage/gif"),
+            || format!("unexpected undeclared outputs manifest: {manifest:?}"),
         ))
     }
 
