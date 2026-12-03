@@ -32,12 +32,20 @@ translate() {
   expr=${expr//steps.restore.outputs.cache-hit/"\"\$CACHE_HIT\""}
   expr=${expr//steps.pr.outputs.cache-hit/"\"\$PR_CACHE_HIT\""}
   expr=${expr//steps.validate.outcome/"\"\$VALIDATE_OUTCOME\""}
+  expr=${expr//steps.shutdown.outcome/"\"\$SHUTDOWN_OUTCOME\""}
+  expr=${expr//steps.prepare.outcome/"\"\$PREPARE_OUTCOME\""}
+  expr=${expr//steps.prepare.outputs.has-snapshot/"\"\$HAS_SNAPSHOT\""}
+  expr=${expr//job.status/"\"\$STATUS\""}
   expr=${expr//inputs.restore-only/"\"\$RESTORE_ONLY\""}
   expr=${expr//inputs.cache-save/"\"\$CACHE_SAVE\""}
   expr=${expr//inputs.mode/"\"\$MODE\""}
   expr=${expr//inputs.shell/"\"\$CACHE_SHELL\""}
   expr=${expr//inputs.prune/"\"\$PRUNE\""}
+  if [[ $expr != *'always()'* && $expr != *'success()'* ]]; then
+    expr="success() && ($expr)"
+  fi
   expr=${expr//"always()"/true}
+  expr=${expr//"success()"/"(\"\$STATUS\" == 'success')"}
   if [[ $expr == *github.* || $expr == *inputs.* || $expr == *steps.* || $expr == *runner.* || $expr == *env.* || $expr == *'format('* ]]; then
     printf 'Unsupported GitHub expression: %s\n' "$expr" >&2
     return 1
@@ -94,9 +102,17 @@ nix_restore=$(translate "\${{ $nix_restore }}")
 bazel_export=$(yq -er '.runs.steps[] | select(.name == "Export shard working set") | .if' "$script_dir/../.github/actions/save-bazel-cache/action.yml")
 bazel_upload=$(yq -er '.runs.steps[] | select(.name == "Upload shard working set") | .if' "$script_dir/../.github/actions/save-bazel-cache/action.yml")
 bazel_shutdown=$(yq -er '.runs.steps[] | select(.id == "shutdown") | .if' "$script_dir/../.github/actions/save-bazel-cache/action.yml")
+bazel_prepare=$(yq -er '.runs.steps[] | select(.id == "prepare") | .if' "$script_dir/../.github/actions/save-bazel-cache/action.yml")
+bazel_prepare_body="$scratch/bazel-prepare.sh"
+yq -er '.runs.steps[] | select(.id == "prepare") | .run' "$script_dir/../.github/actions/save-bazel-cache/action.yml" >"$bazel_prepare_body"
+bazel_save=$(yq -er '.runs.steps[] | select((.uses // "") | test("^actions/cache/save@")) | .if' "$script_dir/../.github/actions/save-bazel-cache/action.yml")
+preflight_save=$(yq -er '.jobs.preflight.steps[] | select(.uses == "./.github/actions/save-bazel-cache") | .if' "$script_dir/../.github/workflows/pr.yml")
 bazel_export=$(translate "\${{ $bazel_export }}")
 bazel_upload=$(translate "\${{ $bazel_upload }}")
 bazel_shutdown=$(translate "\${{ $bazel_shutdown }}")
+bazel_prepare=$(translate "\${{ $bazel_prepare }}")
+bazel_save=$(translate "\${{ $bazel_save }}")
+preflight_save=$(translate "\${{ $preflight_save }}")
 
 check() {
   local description=$1 expr=$2 expected=$3 actual
@@ -110,6 +126,34 @@ check() {
     failures=$((failures + 1))
   fi
 }
+
+partial_snapshot() (
+  cd "$script_dir/.."
+  export HOME="$scratch/snapshot-$STATUS" RUNNER_TEMP="$scratch/snapshot-$STATUS/tmp"
+  export BAZEL_DISK_CACHE="$HOME/.cache/bazel-disk" BAZEL_REPOSITORY_CACHE="$HOME/.cache/bazel-repository"
+  export BAZEL_BASE_MANIFEST="$RUNNER_TEMP/base" BAZEL_RESTORED_MANIFEST="$RUNNER_TEMP/restored"
+  export GITHUB_OUTPUT="$RUNNER_TEMP/output" GITHUB_STEP_SUMMARY="$RUNNER_TEMP/summary"
+  export BAZEL_DISK_CACHE_EPOCH_SECONDS=1704067200 BAZEL_DISK_CACHE_KEY=pr-attempt SNAPSHOT_BUDGET=
+  local baseline previous current
+  printf -v baseline '%064x' 1
+  printf -v previous '%064x' 2
+  printf -v current '%064x' 3
+  mkdir -p "$RUNNER_TEMP" "$BAZEL_DISK_CACHE/cas/00"
+  printf baseline >"$BAZEL_DISK_CACHE/cas/00/$baseline"
+  printf previous >"$BAZEL_DISK_CACHE/cas/00/$previous"
+  touch -t 202312300000 "$BAZEL_DISK_CACHE/cas/00/$previous"
+  printf 'disk/cas/00/%s\0' "$baseline" >"$BAZEL_BASE_MANIFEST"
+  tools/ci-cache.sh manifest "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" >"$BAZEL_RESTORED_MANIFEST"
+  MODE=save bash "$bazel_prepare_body" >&2 || return 1
+  [[ $(cat "$GITHUB_OUTPUT") == has-snapshot=false ]] || return 1
+  export RUNNER_TEMP="$HOME/retry"
+  mkdir "$RUNNER_TEMP"
+  : >"$GITHUB_OUTPUT"
+  printf current >"$BAZEL_DISK_CACHE/cas/00/$current"
+  MODE=save bash "$bazel_prepare_body" >&2 || return 1
+  grep -qx 'has-snapshot=true' "$GITHUB_OUTPUT" &&
+    [[ ! -e $BAZEL_DISK_CACHE/cas/00/$baseline && -f $BAZEL_DISK_CACHE/cas/00/$previous && -f $BAZEL_DISK_CACHE/cas/00/$current ]]
+)
 
 check_current_hit() {
   local expected=$1 actual output name value emitted=missing
@@ -206,6 +250,8 @@ export EVENT=pull_request REF=refs/pull/1/merge DEFAULT_REF=refs/heads/main
 export REPO=example-org/gang HEAD_REPO=example-org/gang OS=Linux ARCH=X64
 export JOB=cache-x86_64 BAZEL_CACHE_JOB=linux-x86_64
 export CACHE_HIT=false PR_CACHE_HIT=false RESTORE_ONLY=false CACHE_SAVE=true CACHE_SHELL=
+export STATUS=success SHUTDOWN_OUTCOME=success PREPARE_OUTCOME=success HAS_SNAPSHOT=true
+export MODE=save PRUNE=true VALIDATE_OUTCOME=success SAVE=true
 
 mkdir "$scratch/bazel-home"
 for event_mode in 'pull_request fastbuild ci' 'merge_group fastbuild ci' 'merge_group opt release' 'push fastbuild ci' 'push opt release'; do
@@ -218,7 +264,7 @@ for event_mode in 'pull_request fastbuild ci' 'merge_group fastbuild ci' 'merge_
     GITHUB_ENV="$scratch/name.env" GITHUB_OUTPUT="$scratch/name.output" bash -eu "$name_body" ||
     ! grep -qx "BAZEL_CONFIG=$mode" "$scratch/name.env" ||
     ! grep -Eq "^BAZEL_DISK_CACHE_KEY=bazel-v3-linux-x86_64-Linux-X64-$compilation_mode-" "$scratch/name.env" ||
-    ! awk -F= -v mode="-$compilation_mode-" 'index($2, mode)==0 { exit 1 } END { if (NR!=4) exit 1 }' "$scratch/name.output" ||
+    ! awk -F= -v mode="-$compilation_mode-" 'index($2, mode)==0 { exit 1 } END { if (NR!=5) exit 1 }' "$scratch/name.output" ||
     ! HOME="$scratch/bazel-home" BAZEL_CONFIG="$mode" BAZEL_DISK_CACHE="$scratch/disk" BAZEL_REPOSITORY_CACHE="$scratch/repository" \
     bash --noprofile --norc -eu -c 'mkdir() { [[ $# == 2 && $1 == -p && $2 == /tmp/zig-cache ]]; }; source "$1"' bash "$configure_body" ||
     ! grep -qx "build --config=$mode" "$scratch/bazel-home/.bazelrc" ||
@@ -227,6 +273,43 @@ for event_mode in 'pull_request fastbuild ci' 'merge_group fastbuild ci' 'merge_
     failures=$((failures + 1))
   fi
 done
+
+for attempt in 1 2; do
+  : >"$scratch/name.env"
+  : >"$scratch/name.output"
+  HOME="$scratch/bazel-home" RUNNER_TEMP="$scratch" EVENT=pull_request COMPILATION_MODE=fastbuild \
+    CACHE_JOB=linux-x86_64 INPUTS=inputs RUN="run-$attempt" PR_NUMBER=1 SHA=sha \
+    GITHUB_ENV="$scratch/name.env" GITHUB_OUTPUT="$scratch/name.output" bash -eu "$name_body"
+  key=$(sed -n 's/^BAZEL_DISK_CACHE_KEY=//p' "$scratch/name.env")
+  prefix=$(sed -n 's/^pr-revision=//p' "$scratch/name.output")
+  if [[ -n $prefix && $key == "$prefix"* && $prefix == *-pr1-inputs-sha- ]]; then
+    check "PR attempt $attempt uses its own key" "\"$key\" != \"${previous_key:-}\"" true
+  else
+    check "PR attempt $attempt uses the PR revision restore prefix" false true
+  fi
+  previous_key=$key
+done
+for STATUS in failure cancelled; do
+  HEAD_REPO=$REPO SAVE=true MODE=save PRUNE=true VALIDATE_OUTCOME=success
+  check "Same-repo PR runs save after $STATUS" "$preflight_save" true
+  check "Bazel shuts down before saving after $STATUS" "$bazel_shutdown" true
+  check "Bazel prepares a partial snapshot after $STATUS" "$bazel_prepare" true
+  check "Bazel uploads a partial PR snapshot after $STATUS" "$bazel_save" true
+  if partial_snapshot >"$scratch/snapshot-output" 2>&1; then
+    check "Partial $STATUS snapshot keeps earlier and new PR progress, not the baseline" true true
+  else
+    cat "$scratch/snapshot-output" >&2
+    check "Partial $STATUS snapshot keeps earlier and new PR progress, not the baseline" false true
+  fi
+  HAS_SNAPSHOT=false
+  check "Bazel skips the upload without a snapshot after $STATUS" "$bazel_save" false
+  HAS_SNAPSHOT=true MODE=merge
+  check "Bazel never prepares a baseline promotion after $STATUS" "$bazel_prepare" false
+  check "Bazel never saves a baseline promotion after $STATUS" "$bazel_save" false
+  HEAD_REPO=example-fork/gang
+  check "Fork PR skips save after $STATUS" "$preflight_save" false
+done
+STATUS=success HEAD_REPO=$REPO
 
 check 'Bazel same-repository PR saves' "$bazel" true
 check 'Nix same-repository PR saves' "$nix" true
