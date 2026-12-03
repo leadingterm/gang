@@ -32,8 +32,7 @@ mod harness {
         OperationStage, OperationUpdate, PriorityTier, QueueKey, RegisterError, RehomeReason,
         RetryCounts, Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted, WorkerEvent,
         WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey, WorkerRegistration,
-        cmp_reserved_cpu_fraction,
-        weight_for_reservation,
+        cmp_reserved_cpu_fraction, weight_for_reservation,
     };
     use gang_spi::{
         ActionsView, ControllerDrain, LearnedHistory, ListingLimits, SchedulerSnapshot,

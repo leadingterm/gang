@@ -332,6 +332,7 @@ fn start_headroom(
 
 fn refresh_headroom(queue: &mut OperationQueue, operations: &Operations, workers: &WorkerRegistry) {
     for fleet in 0..queue.fleet_count() {
+        let singleton = workers.fleet_workers(fleet).len() == 1;
         for tier in qos::PriorityTier::DISPATCH_ORDER {
             let Some((head, pinned_worker)) = queue.tier_hold(fleet, tier) else {
                 continue;
@@ -344,6 +345,8 @@ fn refresh_headroom(queue: &mut OperationQueue, operations: &Operations, workers
                 });
             if !feasible {
                 queue.clear_headroom(fleet, tier, HeadroomRelease::Ineligible);
+            } else if singleton && !queue.allows_dispatch_on_fleet(fleet, head.priority.0) {
+                queue.clear_headroom(fleet, tier, HeadroomRelease::Yielded);
             }
         }
         let hold_count = queue.headrooms(fleet).count();
@@ -1366,6 +1369,59 @@ mod tests {
         let dispatches: Vec<_> = (0..14).map(|_| stream.dispatch(0)).collect();
         assert_eq!(&dispatches[..10], &[200; 10]);
         assert_eq!(&dispatches[10..], &[100, 100, 100, 10]);
+    }
+
+    #[test]
+    fn singleton_aged_gate_hold_yields_to_newly_queued_background_credit() {
+        let mut stream = TierStream::with_workers(&[200], 1);
+        stream
+            .workers
+            .get_mut(stream.running[0].worker)
+            .expect("singleton worker")
+            .max_inflight = Some(NonZeroU32::MIN);
+        let interactive = stream.enqueue(100);
+        stream.queue.advance_headroom(now(31).tick);
+        for _ in 0..10 {
+            assert_eq!(stream.dispatch(0), 200);
+        }
+        assert!(stream.operations.complete(interactive, &mut stream.queue));
+
+        let gate_refill = stream.enqueue(200);
+        assert!(
+            place_operation(
+                gate_refill,
+                &mut stream.operations,
+                &mut stream.queue,
+                &mut stream.workers
+            )
+            .is_none()
+        );
+        let (holder, worker) = stream
+            .queue
+            .headroom(0)
+            .expect("aged Gate reclaims its hold while other tiers are empty");
+        assert_eq!(holder.tier(), qos::PriorityTier::Gate);
+        assert_eq!(worker, stream.running[0].worker);
+
+        stream.enqueue(10);
+        assert_eq!(
+            stream.dispatch(0),
+            10,
+            "an uncredited Gate hold must not spend the newly queued Background turn"
+        );
+        stream.enqueue(100);
+        let mut waited = 0;
+        for _ in 0..42 {
+            if stream.dispatch(0) == 10 {
+                waited = 0;
+            } else {
+                waited += 1;
+            }
+            assert!(
+                waited <= 13,
+                "Background waits for no more than 13 assignments"
+            );
+        }
     }
 
     #[test]
