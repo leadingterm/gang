@@ -612,6 +612,22 @@ impl WatchStreamState {
     fn operation(&self, state: &OperationWatchState) -> Result<Operation, Status> {
         build_operation(state, self.action_digest, self.service_domain.as_deref())
     }
+
+    fn initial_item(&mut self) -> Result<Operation, Status> {
+        self.sent_initial = true;
+        if should_release_on_handoff(self.handoff.as_ref(), &self.last_state.update) {
+            self.finished = true;
+            return Err(handoff_unavailable());
+        }
+        self.finished = self.last_state.is_terminal();
+        self.operation(&self.last_state)
+    }
+
+    fn publish(&mut self, current: OperationWatchState) -> Result<Operation, Status> {
+        self.finished = current.is_terminal();
+        self.last_state = current;
+        self.operation(&self.last_state)
+    }
 }
 
 fn handoff_unavailable() -> Status {
@@ -648,13 +664,7 @@ fn operation_stream(
             return None;
         }
         if !state.sent_initial {
-            state.sent_initial = true;
-            if should_release_on_handoff(state.handoff.as_ref(), &state.last_state.update) {
-                state.finished = true;
-                return Some((Err(handoff_unavailable()), state));
-            }
-            state.finished = state.last_state.is_terminal();
-            let item = state.operation(&state.last_state);
+            let item = state.initial_item();
             return Some((item, state));
         }
 
@@ -668,9 +678,7 @@ fn operation_stream(
                     state.finished = true;
                     return Some((Err(handoff_unavailable()), state));
                 }
-                state.finished = current.is_terminal();
-                state.last_state = current;
-                let item = state.operation(&state.last_state);
+                let item = state.publish(current);
                 return Some((item, state));
             }
 
@@ -690,9 +698,7 @@ fn operation_stream(
                         return Some((Err(handoff_unavailable()), state));
                     }
                     if current != state.last_state {
-                        state.finished = current.is_terminal();
-                        state.last_state = current;
-                        let item = state.operation(&state.last_state);
+                        let item = state.publish(current);
                         return Some((item, state));
                     }
                 }
@@ -702,9 +708,7 @@ fn operation_stream(
                             state.finished = true;
                             return Some((Err(handoff_unavailable()), state));
                         }
-                        state.finished = next_state.is_terminal();
-                        state.last_state = next_state;
-                        let item = state.operation(&state.last_state);
+                        let item = state.publish(next_state);
                         return Some((item, state));
                     }
                     state.finished = true;

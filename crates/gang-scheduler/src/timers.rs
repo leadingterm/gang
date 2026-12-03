@@ -319,34 +319,9 @@ pub fn on_timer(
 
     for item in due {
         match item.subject {
-            TimerSubject::Ack(attempt_key) => {
-                if let Some(lease) = attempts
-                    .get(attempt_key)
-                    .filter(|attempt| attempt.phase == crate::AttemptPhase::Offered)
-                    .and_then(crate::Attempt::backfill_lease)
-                {
-                    expire_backfill(
-                        attempt_key,
-                        now.tick,
-                        now.tick.max(lease.shadow) + queue.backfill_cleanup_grace(),
-                        BackfillStop::AckTimeout,
-                        timers,
-                        attempts,
-                        operations,
-                        &mut effects,
-                    );
-                    continue;
-                }
-                let attribution = timer_attribution(attempts, workers, attempt_key, now, gang_spi::AttemptOutcome::AckTimeout);
-                let outcome = attempts.on_ack_timeout(
-                    attempt_key,
-                    max_worker_loss_retries,
-                    operations,
-                    queue,
-                    workers,
-                );
-                effects.record_ack_timeout(timers, outcome, attribution);
-            }
+            TimerSubject::Ack(attempt_key) => expire_ack(
+                attempt_key, now, max_worker_loss_retries, timers, attempts, operations, queue, workers, &mut effects,
+            ),
             TimerSubject::AttemptDeadline(attempt_key) => {
                 if let AttemptDeadlineOutcome::Expired { kill, publish, .. } =
                     attempts.on_attempt_deadline(attempt_key, operations, queue, workers)
@@ -377,27 +352,17 @@ pub fn on_timer(
                 );
             }
             TimerSubject::Worker(worker_key) => {
-                if let Some(worker) = workers.disconnect(worker_key) {
-                    effects
-                        .finished_attempts
-                        .extend(attempts.lost_attributions(worker_key, &worker.id, now.wall));
-                    effects.timed_out_workers.push(worker_key);
-                    let loss = attempts.on_worker_lost(
-                        worker_key,
-                        max_worker_loss_retries,
-                        operations,
-                        queue,
-                    );
-                    effects.record_worker_loss(loss, timers);
-                }
+                let Some(worker) = workers.disconnect(worker_key) else {
+                    continue;
+                };
+                effects.finished_attempts.extend(attempts.lost_attributions(worker_key, &worker.id, now.wall));
+                let loss =
+                    attempts.on_worker_lost(worker_key, max_worker_loss_retries, operations, queue);
+                effects.timed_out_workers.push(worker_key);
+                effects.record_worker_loss(loss, timers);
             }
             TimerSubject::ClientLess(op_key) => {
-                if let Some(expired) = operations.try_expire_client_less(
-                    op_key,
-                    now.tick,
-                    client_action_timeout,
-                    queue,
-                ) {
+                if let Some(expired) = operations.try_expire_client_less(op_key, now.tick, client_action_timeout, queue) {
                     effects.record_client_less_expiry(&expired, timers, attempts, workers, now);
                 }
             }
@@ -416,6 +381,43 @@ fn timer_attribution(
 ) -> Option<(OperationKey, gang_spi::AttemptAttribution)> {
     let worker = workers.get(attempts.get(key)?.worker)?;
     attempts.attribution(key, &worker.id, now.wall, outcome)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "timer transition receives the affected domain tables"
+)]
+fn expire_ack(
+    attempt_key: crate::attempts::AttemptKey,
+    now: Now,
+    max_worker_loss_retries: NonZeroU32,
+    timers: &mut TimerQueue,
+    attempts: &mut Attempts,
+    operations: &mut Operations,
+    queue: &mut OperationQueue,
+    workers: &mut WorkerRegistry,
+    effects: &mut TimerEffects,
+) {
+    if let Some(lease) = attempts
+        .get(attempt_key)
+        .filter(|attempt| attempt.phase == crate::AttemptPhase::Offered)
+        .and_then(crate::Attempt::backfill_lease)
+    {
+        expire_backfill(
+            attempt_key,
+            now.tick,
+            now.tick.max(lease.shadow) + queue.backfill_cleanup_grace(),
+            BackfillStop::AckTimeout,
+            timers,
+            attempts,
+            operations,
+            effects,
+        );
+        return;
+    }
+    let attribution = timer_attribution(attempts, workers, attempt_key, now, gang_spi::AttemptOutcome::AckTimeout);
+    let outcome = attempts.on_ack_timeout(attempt_key, max_worker_loss_retries, operations, queue, workers);
+    effects.record_ack_timeout(timers, outcome, attribution);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -327,6 +327,13 @@ impl Attempt {
         self.owns_operation
     }
 
+    fn owns_active_operation(&self, operations: &Operations) -> bool {
+        self.owns_operation
+            && operations
+                .get(self.operation)
+                .is_some_and(|op| op.stage == OperationStage::Running)
+    }
+
     pub(crate) const fn backfill_preempted(&self) -> bool {
         self.backfill_cleanup_deadline.is_some()
     }
@@ -911,11 +918,12 @@ impl Attempts {
 
         let _ = workers.on_attempt_executed(worker, reservation, tier, guaranteed, assign_seq);
 
-        let is_active_op = owns_operation
-            && operations
-                .get(operation)
-                .is_some_and(|op| op.stage == OperationStage::Running);
-        if preempted || !is_active_op {
+        let snapshot = if !preempted && owns_operation {
+            operation_exec_snapshot(operations, operation, report.profile.history_key.as_ref())
+        } else {
+            None
+        };
+        let Some((sketch_key, action_name, candidates, retry_counts)) = snapshot else {
             if !preempted {
                 self.detach_operation(key, operation);
             }
@@ -924,37 +932,15 @@ impl Attempts {
                 operation,
                 worker,
             };
-        }
-
-        let Some((sketch_key, action_name, candidates, retry_counts)) =
-            operation_exec_snapshot(operations, operation, report.profile.history_key.as_ref())
-        else {
-            self.detach_operation(key, operation);
-            return ExecutedOutcome::ReleasedComputeOnly {
-                attempt_key: key,
-                operation,
-                worker,
-            };
         };
 
-        let classified_kill = classify_kill(
-            report.kill,
-            report.usage.oom_kills,
-            report.side_channel_memory_failure,
-        );
-        let memory_ceiling_kb = fitting::largest_eligible_memory_kb(
-            capacity.current(),
-            candidates,
-            report.profile.floors,
-        )
-        .unwrap_or(0);
-        record_executed_observation(
+        let classified_kill = observe_execution(
             sketch,
             sketch_key,
             report,
             reservation,
-            classified_kill,
-            memory_ceiling_kb,
+            capacity,
+            candidates,
         );
 
         if report.deadline_exceeded {
@@ -985,26 +971,13 @@ impl Attempts {
             candidates,
             retry_counts,
         };
-        match apply_escalation(
+        let escalation = apply_escalation(
             operation,
             evaluate_escalation(&input, actions, capacity),
             operations,
             queue,
-        ) {
-            Ok(next_reservation) => ExecutedOutcome::EscalatedRequeue {
-                attempt_key: key,
-                operation,
-                worker,
-                cause,
-                next_reservation,
-            },
-            Err(publish) => ExecutedOutcome::Failed {
-                attempt_key: key,
-                operation,
-                worker,
-                publish,
-            },
-        }
+        );
+        executed_escalation_outcome(key, operation, worker, cause, escalation)
     }
 
     fn mark_phase_executed(
@@ -1070,22 +1043,9 @@ impl Attempts {
             return CompletedOutcome::Ignored;
         };
 
-        if attempt.phase == AttemptPhase::Executed {
-            let _ = workers.on_attempt_completed(attempt.worker, attempt.reservation.disk);
-        } else {
-            let _ = workers.on_attempt_aborted(
-                attempt.worker,
-                attempt.reservation,
-                attempt.tier,
-                attempt.cpu_reservation.guaranteed,
-                attempt.cpu_reservation.assign_seq,
-            );
-        }
+        release_completed_reservation(&attempt, workers);
 
-        let is_active_op = attempt.owns_operation
-            && operations
-                .get(attempt.operation)
-                .is_some_and(|op| op.stage == OperationStage::Running);
+        let is_active_op = attempt.owns_active_operation(operations);
         if attempt.backfill_preempted()
             && !(is_active_op && matches!(report.status, CompletionStatus::Ok))
         {
@@ -1137,28 +1097,15 @@ impl Attempts {
                     },
                 }
             }
-            CompletionStatus::ScratchQuota(required) => {
-                let Some(op) = operations.get(attempt.operation) else {
-                    return CompletedOutcome::Ignored;
-                };
-                let input = EscalationInput {
-                    action: &op.name,
-                    cause: KillCause::ScratchQuota,
-                    measured_peak_kb: Some(required.as_u64().div_ceil(1024)),
-                    current_reservation: attempt.reservation,
-                    cpu_before_memory_fit: report.profile.cpu_before_memory_fit,
-                    floors: report.profile.floors,
-                    candidates: op.candidates,
-                    retry_counts: op.retry_counts,
-                };
-                apply_scratch_escalation(
-                    key,
-                    &attempt,
-                    evaluate_escalation(&input, actions, capacity),
-                    operations,
-                    queue,
-                )
-            }
+            CompletionStatus::ScratchQuota(required) => scratch_completion(
+                key,
+                &attempt,
+                required,
+                report.profile,
+                (actions, capacity),
+                operations,
+                queue,
+            ),
             CompletionStatus::Failed(failure) => {
                 if failure.code == WorkerFailureCode::ResourceExhausted {
                     let _ = workers.set_disk_hold(attempt.worker);
@@ -1535,7 +1482,9 @@ fn operation_exec_snapshot(
     gang_types::FleetSet,
     crate::operations::RetryCounts,
 )> {
-    let op = operations.get(operation)?;
+    let op = operations
+        .get(operation)
+        .filter(|op| op.stage == OperationStage::Running)?;
     Some((
         history_key.cloned().unwrap_or_else(|| {
             SketchKey::for_attempt(
@@ -1573,6 +1522,71 @@ fn finish_worker_deadline(
             operation,
             failure: TerminalFailure::DeadlineExceeded { operation: name },
         },
+    }
+}
+
+fn observe_execution(
+    sketch: &mut ResourceSketch,
+    sketch_key: SketchKey,
+    report: &ExecutedReport<'_>,
+    reservation: ActionResources,
+    capacity: &CapacityCatalog,
+    candidates: gang_types::FleetSet,
+) -> Option<KillCause> {
+    let cause = classify_kill(
+        report.kill,
+        report.usage.oom_kills,
+        report.side_channel_memory_failure,
+    );
+    let memory_ceiling_kb =
+        fitting::largest_eligible_memory_kb(capacity.current(), candidates, report.profile.floors)
+            .unwrap_or(0);
+    record_executed_observation(
+        sketch,
+        sketch_key,
+        report,
+        reservation,
+        cause,
+        memory_ceiling_kb,
+    );
+    cause
+}
+
+fn executed_escalation_outcome(
+    attempt_key: AttemptKey,
+    operation: OperationKey,
+    worker: WorkerKey,
+    cause: KillCause,
+    escalation: Result<ActionResources, PublishEvent>,
+) -> ExecutedOutcome {
+    match escalation {
+        Ok(next_reservation) => ExecutedOutcome::EscalatedRequeue {
+            attempt_key,
+            operation,
+            worker,
+            cause,
+            next_reservation,
+        },
+        Err(publish) => ExecutedOutcome::Failed {
+            attempt_key,
+            operation,
+            worker,
+            publish,
+        },
+    }
+}
+
+fn release_completed_reservation(attempt: &Attempt, workers: &mut WorkerRegistry) {
+    if attempt.phase == AttemptPhase::Executed {
+        let _ = workers.on_attempt_completed(attempt.worker, attempt.reservation.disk);
+    } else {
+        let _ = workers.on_attempt_aborted(
+            attempt.worker,
+            attempt.reservation,
+            attempt.tier,
+            attempt.cpu_reservation.guaranteed,
+            attempt.cpu_reservation.assign_seq,
+        );
     }
 }
 
@@ -1652,6 +1666,37 @@ fn apply_escalation(
             })
         }
     }
+}
+
+fn scratch_completion(
+    attempt_key: AttemptKey,
+    attempt: &Attempt,
+    required: NonZeroBytes,
+    profile: &ActionProfile,
+    (actions, capacity): (&ActionsConfig, &CapacityCatalog),
+    operations: &mut Operations,
+    queue: &mut OperationQueue,
+) -> CompletedOutcome {
+    let Some(op) = operations.get(attempt.operation) else {
+        return CompletedOutcome::Ignored;
+    };
+    let input = EscalationInput {
+        action: &op.name,
+        cause: KillCause::ScratchQuota,
+        measured_peak_kb: Some(required.as_u64().div_ceil(1024)),
+        current_reservation: attempt.reservation,
+        cpu_before_memory_fit: profile.cpu_before_memory_fit,
+        floors: profile.floors,
+        candidates: op.candidates,
+        retry_counts: op.retry_counts,
+    };
+    apply_scratch_escalation(
+        attempt_key,
+        attempt,
+        evaluate_escalation(&input, actions, capacity),
+        operations,
+        queue,
+    )
 }
 
 fn apply_scratch_escalation(
@@ -2475,41 +2520,8 @@ mod tests {
                 .reserved(),
             res
         );
-        assert!(matches!(
-            env.attempts.on_ack_timeout(
-                key,
-                NonZeroU32::MIN,
-                &mut env.ops,
-                &mut env.queue,
-                &mut env.workers
-            ),
-            AckTimeoutOutcome::Stale
-        ));
-        assert!(matches!(
-            env.attempts
-                .on_attempt_deadline(key, &mut env.ops, &mut env.queue, &mut env.workers),
-            AttemptDeadlineOutcome::Stale
-        ));
-        assert!(matches!(
-            env.attempts.on_executed(
-                &ExecutedReport {
-                    attempt_id: &id,
-                    now: now(10),
-                    usage: normal_usage(),
-                    kill: None,
-                    side_channel_memory_failure: false,
-                    deadline_exceeded: true,
-                    profile: &profile,
-                },
-                &env.actions,
-                &env.cap,
-                &mut env.sk,
-                &mut env.ops,
-                &mut env.queue,
-                &mut env.workers
-            ),
-            ExecutedOutcome::ReleasedComputeOnly { .. }
-        ));
+        assert_preempted_deadlines_are_stale(&mut env, key);
+        assert_preempted_execution_releases_compute(&mut env, &id, &profile);
         assert_eq!(env.ops.get(op).expect("op").stage, OperationStage::Running);
         assert!(env.attempts.get(key).expect("attempt").owns_operation());
         assert_eq!(
@@ -2556,6 +2568,51 @@ mod tests {
         assert_eq!(env.attempts.completed_count(), 0);
         let sketch_key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
         assert!(env.sk.lookup(&sketch_key, 11).is_none());
+    }
+
+    fn assert_preempted_deadlines_are_stale(env: &mut TestEnv, key: AttemptKey) {
+        assert!(matches!(
+            env.attempts.on_ack_timeout(
+                key,
+                NonZeroU32::MIN,
+                &mut env.ops,
+                &mut env.queue,
+                &mut env.workers
+            ),
+            AckTimeoutOutcome::Stale
+        ));
+        assert!(matches!(
+            env.attempts
+                .on_attempt_deadline(key, &mut env.ops, &mut env.queue, &mut env.workers),
+            AttemptDeadlineOutcome::Stale
+        ));
+    }
+
+    fn assert_preempted_execution_releases_compute(
+        env: &mut TestEnv,
+        id: &AttemptId,
+        profile: &ActionProfile,
+    ) {
+        assert!(matches!(
+            env.attempts.on_executed(
+                &ExecutedReport {
+                    attempt_id: id,
+                    now: now(10),
+                    usage: normal_usage(),
+                    kill: None,
+                    side_channel_memory_failure: false,
+                    deadline_exceeded: true,
+                    profile,
+                },
+                &env.actions,
+                &env.cap,
+                &mut env.sk,
+                &mut env.ops,
+                &mut env.queue,
+                &mut env.workers
+            ),
+            ExecutedOutcome::ReleasedComputeOnly { .. }
+        ));
     }
 
     #[test]

@@ -52,25 +52,7 @@ pub fn fill_snapshot(
     cordons.snapshot_into(&mut into.cordons);
     capacity.fleet_capacity(&mut into.fleet_capacity);
 
-    into.workers.clear();
-    for (key, worker) in workers.workers_sorted() {
-        into.workers.push(WorkerState {
-            id: worker.id.clone(),
-            fleet: worker.fleet_name.clone(),
-            environment: worker.environment.clone(),
-            current_build: worker.is_current_build(),
-            protocol: worker.protocol,
-            running_actions: worker.inflight_attempts,
-            max_inflight_actions: worker.max_inflight,
-            capacity: Some(worker.ledger.capacity()),
-            reserved: Some(worker.ledger.reserved()),
-            cache: worker.cache_stats,
-            draining: worker.drain.is_draining(),
-            paused: worker.drain.is_paused() || worker.has_disk_hold(),
-            last_seen: worker.last_seen.wall,
-            placement: worker_placement(key, worker, queue, operations, now.tick),
-        });
-    }
+    fill_workers(workers, queue, operations, now.tick, &mut into.workers);
 
     into.queued.clear();
     for entry in queue.global_iter() {
@@ -130,6 +112,34 @@ pub fn fill_snapshot(
     }
 
     into.stores.clear();
+}
+
+fn fill_workers(
+    workers: &WorkerRegistry,
+    queue: &OperationQueue,
+    operations: &Operations,
+    now: Tick,
+    into: &mut Vec<WorkerState>,
+) {
+    into.clear();
+    for (key, worker) in workers.workers_sorted() {
+        into.push(WorkerState {
+            id: worker.id.clone(),
+            fleet: worker.fleet_name.clone(),
+            environment: worker.environment.clone(),
+            current_build: worker.is_current_build(),
+            protocol: worker.protocol,
+            running_actions: worker.inflight_attempts,
+            max_inflight_actions: worker.max_inflight,
+            capacity: Some(worker.ledger.capacity()),
+            reserved: Some(worker.ledger.reserved()),
+            cache: worker.cache_stats,
+            draining: worker.drain.is_draining(),
+            paused: worker.drain.is_paused() || worker.has_disk_hold(),
+            last_seen: worker.last_seen.wall,
+            placement: worker_placement(key, worker, queue, operations, now),
+        });
+    }
 }
 
 /// Allocates and returns a fresh [`SchedulerSnapshot`] projected from the domain tables (`§5.9`).

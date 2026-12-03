@@ -1158,24 +1158,14 @@ mod harness {
                 .operations()
                 .get(operation)
                 .expect("assigned op exists");
-            if let Some(before) = self.pre_workers.get(&worker)
-                && let Some(head) = before.held_head
-                && self
-                    .scheduler
-                    .queue()
-                    .headrooms(before.fleet)
-                    .any(|hold| hold == (head, worker))
-            {
-                assert!(
-                    operation == head.key
-                        || PriorityTier::from_priority(op.priority)
-                            > PriorityTier::from_priority(head.priority.0)
-                        || matches!(backfill, Some(gang_scheduler::BackfillKind::Speculative { shadow, .. }) if now.tick < shadow && shadow < deadline),
-                    "seed={} step={} ({context}): {operation:?} refilled {worker:?} through {head:?}",
-                    self.seed,
-                    self.step
-                );
-            }
+            self.verify_held_assignment(
+                worker,
+                operation,
+                op.priority,
+                backfill,
+                deadline,
+                context,
+            );
             assert_eq!(
                 cpu_weight,
                 weight_for_reservation(op.priority, op.reservation.cpu_millicores)
@@ -1216,6 +1206,37 @@ mod harness {
                     && reserved.memory <= cap.memory
                     && reserved.disk <= cap.disk,
                 "seed={} step={} ({context}): assignment {reservation:?} overflowed capacity {cap:?}",
+                self.seed,
+                self.step
+            );
+        }
+
+        fn verify_held_assignment(
+            &self,
+            worker: WorkerKey,
+            operation: OperationKey,
+            priority: i32,
+            backfill: Option<gang_scheduler::BackfillKind>,
+            deadline: Tick,
+            context: &str,
+        ) {
+            let Some(before) = self.pre_workers.get(&worker) else {
+                return;
+            };
+            let Some(head) = before.held_head.filter(|&head| {
+                self.scheduler
+                    .queue()
+                    .headrooms(before.fleet)
+                    .any(|hold| hold == (head, worker))
+            }) else {
+                return;
+            };
+            assert!(
+                operation == head.key
+                    || PriorityTier::from_priority(priority)
+                        > PriorityTier::from_priority(head.priority.0)
+                    || matches!(backfill, Some(gang_scheduler::BackfillKind::Speculative { shadow, .. }) if self.now().tick < shadow && shadow < deadline),
+                "seed={} step={} ({context}): {operation:?} refilled {worker:?} through {head:?}",
                 self.seed,
                 self.step
             );
@@ -1545,34 +1566,38 @@ mod harness {
             );
 
             if self.step.is_multiple_of(10) {
-                self.scheduler.actions(
-                    ListingLimits {
-                        running: usize::MAX,
-                        queued: usize::MAX,
-                    },
-                    &mut self.view,
-                );
-                assert_eq!(self.view.truncated_running, 0);
-                assert_eq!(self.view.truncated_queued, 0);
-                assert_eq!(self.view.running.len(), expected_executing);
-                assert_eq!(self.view.queued.len(), total_queued);
-                for pair in self.view.running.windows(2) {
-                    assert!(pair[0].info.op <= pair[1].info.op);
-                }
-                for (listed, entry) in self
-                    .view
-                    .queued
-                    .iter()
-                    .zip(self.scheduler.queue().global_iter())
-                {
-                    let op = self
-                        .scheduler
-                        .operations()
-                        .get(entry.key)
-                        .expect("queued op");
-                    assert_eq!(listed.info.op, op.name.as_str());
-                    assert_eq!(listed.info.priority, op.priority);
-                }
+                self.check_full_listing(expected_executing, total_queued);
+            }
+        }
+
+        fn check_full_listing(&mut self, expected_executing: usize, total_queued: usize) {
+            self.scheduler.actions(
+                ListingLimits {
+                    running: usize::MAX,
+                    queued: usize::MAX,
+                },
+                &mut self.view,
+            );
+            assert_eq!(self.view.truncated_running, 0);
+            assert_eq!(self.view.truncated_queued, 0);
+            assert_eq!(self.view.running.len(), expected_executing);
+            assert_eq!(self.view.queued.len(), total_queued);
+            for pair in self.view.running.windows(2) {
+                assert!(pair[0].info.op <= pair[1].info.op);
+            }
+            for (listed, entry) in self
+                .view
+                .queued
+                .iter()
+                .zip(self.scheduler.queue().global_iter())
+            {
+                let op = self
+                    .scheduler
+                    .operations()
+                    .get(entry.key)
+                    .expect("queued op");
+                assert_eq!(listed.info.op, op.name.as_str());
+                assert_eq!(listed.info.priority, op.priority);
             }
         }
 
@@ -2638,29 +2663,8 @@ mod harness {
                 .is_none(),
             "kill is not cleanup"
         );
-        sim.advance_clock(2_000, false);
         let wasted = Duration::from_secs(7);
-        sim.deliver_worker_event(
-            worker,
-            WorkerEvent::Executed(WorkerExecuted {
-                attempt_id: overrun.clone(),
-                usage: AttemptUsage {
-                    cpu_time: wasted,
-                    ..AttemptUsage::default()
-                },
-                kill: None,
-                side_channel_memory_failure: false,
-                deadline_exceeded: false,
-            }),
-            "speculative cleanup",
-            true,
-        );
-        assert_eq!(
-            running_attempt(&sim, head).0,
-            worker,
-            "the head dispatches as soon as the overrun releases compute"
-        );
-        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::BackfillHeadStarted { overrun, .. } if *overrun == Duration::from_secs(2))));
+        release_overrun_compute(&mut sim, worker, head, &overrun, wasted);
         assert!(
             sim.scheduler
                 .attempts()
@@ -2707,6 +2711,37 @@ mod harness {
         assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::NotifyWatchers { operation, event: OperationUpdate::Preempted } if *operation == short)));
 
         assert_speculation_cap(&mut sim, worker, head, next_blocker, next_head, short);
+    }
+
+    fn release_overrun_compute(
+        sim: &mut Sim,
+        worker: WorkerKey,
+        head: OperationKey,
+        overrun: &AttemptId,
+        wasted: Duration,
+    ) {
+        sim.advance_clock(2_000, false);
+        sim.deliver_worker_event(
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id: overrun.clone(),
+                usage: AttemptUsage {
+                    cpu_time: wasted,
+                    ..AttemptUsage::default()
+                },
+                kill: None,
+                side_channel_memory_failure: false,
+                deadline_exceeded: false,
+            }),
+            "speculative cleanup",
+            true,
+        );
+        assert_eq!(
+            running_attempt(sim, head).0,
+            worker,
+            "the head dispatches as soon as the overrun releases compute"
+        );
+        assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::BackfillHeadStarted { overrun, .. } if *overrun == Duration::from_secs(2))));
     }
 
     fn assert_speculation_cap(

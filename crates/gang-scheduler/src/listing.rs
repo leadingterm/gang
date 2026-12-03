@@ -60,11 +60,19 @@ pub fn fill_actions(
             started,
         });
     }
+    fill_queued_actions(limits.queued, operations, queue, into);
+}
 
+fn fill_queued_actions(
+    limit: usize,
+    operations: &Operations,
+    queue: &OperationQueue,
+    into: &mut ActionsView,
+) {
     let mut heads = PriorityTier::DISPATCH_ORDER.map(|tier| queue.global_tier_head(tier));
     let mut remaining_heads = 0;
     for head in &mut heads {
-        if remaining_heads == limits.queued {
+        if remaining_heads == limit {
             *head = None;
         } else if head.is_some() {
             remaining_heads += 1;
@@ -88,8 +96,8 @@ pub fn fill_actions(
                 .and_then(|block| block.reason(operations)),
         });
     };
-    let mut remaining = limits.queued;
-    for entry in queue.global_iter().take(limits.queued) {
+    let mut remaining = limit;
+    for entry in queue.global_iter().take(limit) {
         let head = &mut heads[entry.tier().dispatch_index()];
         if *head == Some(entry) {
             *head = None;

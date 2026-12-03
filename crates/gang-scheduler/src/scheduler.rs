@@ -320,21 +320,25 @@ impl Scheduler {
             ) else {
                 continue;
             };
-            if let Some(op) = self.operations.get_mut(operation) {
-                if op.reservation != fit.reservation {
-                    self.queue.clear_block(op);
-                }
-                op.reservation = fit.reservation;
-                op.cpu_weight =
-                    crate::qos::weight_for_reservation(op.priority, op.reservation.cpu_millicores);
-                op.learned_reservation = fit.learned_reservation;
+            self.apply_live_fit(operation, fit);
+        }
+    }
+
+    fn apply_live_fit(&mut self, operation: OperationKey, fit: crate::fitting::FittedPlan) {
+        if let Some(op) = self.operations.get_mut(operation) {
+            if op.reservation != fit.reservation {
+                self.queue.clear_block(op);
             }
-            if let Some(profile) = self.profiles.get_mut(&operation) {
-                profile.desired_reservation = fit.desired;
-                profile.cpu_before_memory_fit = fit.cpu_before_memory_fit;
-                profile.fitted_fleet = fit.fleet;
-                profile.capacity_revision = self.capacity.revision();
-            }
+            op.reservation = fit.reservation;
+            op.cpu_weight =
+                crate::qos::weight_for_reservation(op.priority, op.reservation.cpu_millicores);
+            op.learned_reservation = fit.learned_reservation;
+        }
+        if let Some(profile) = self.profiles.get_mut(&operation) {
+            profile.desired_reservation = fit.desired;
+            profile.cpu_before_memory_fit = fit.cpu_before_memory_fit;
+            profile.fitted_fleet = fit.fleet;
+            profile.capacity_revision = self.capacity.revision();
         }
     }
 
@@ -1288,27 +1292,8 @@ impl Scheduler {
         };
         let started_at = attempt.accepted_at.unwrap_or(attempt.dispatched_at).wall;
         let speculative = attempt.backfill_lease().is_some() || attempt.backfill_preempted();
-        let fallback = fallback_profile();
-        let profile = self.profiles.get(&attempt.operation).unwrap_or(&fallback);
-        let worker_id = self.workers.get(worker).map(|w| w.id.clone());
-
-        let (durations, rates) = self.learned.durations_and_rates_mut();
-        let outcome = self.attempts.on_completed(
-            CompletedReport {
-                attempt_id: &completed.attempt_id,
-                now,
-                status: completed.status,
-                profile,
-                execution_timestamps: completed.execution_timestamps,
-            },
-            &self.policy.actions,
-            &self.capacity,
-            &mut self.operations,
-            &mut self.queue,
-            &mut self.workers,
-            durations,
-            rates,
-        );
+        let execution_timestamps = completed.execution_timestamps;
+        let outcome = self.complete_attempt(now, attempt.operation, completed);
 
         match outcome {
             CompletedOutcome::Completed {
@@ -1318,22 +1303,14 @@ impl Scheduler {
                 publish,
             } => {
                 self.finish_completed_attempt(attempt_key, operation, publish, out);
-                if let (Some(op), Some(worker_id)) = (self.operations.get(operation), worker_id) {
-                    out.push(Effect::RecordObservation(CompletedObservation {
-                        operation,
-                        operation_name: op.name.clone(),
-                        action_digest: op.action_digest,
-                        worker,
-                        worker_id,
-                        build: op.build,
-                        target: op.target.clone(),
-                        mnemonic: op.mnemonic.clone(),
-                        queued_at: op.queued_since.wall,
-                        started_at,
-                        completed_at: now.wall,
-                        execution_timestamps: completed.execution_timestamps,
-                    }));
-                }
+                self.record_completed_observation(
+                    operation,
+                    worker,
+                    started_at,
+                    now.wall,
+                    execution_timestamps,
+                    out,
+                );
             }
             CompletedOutcome::GenericRetry {
                 attempt_key,
@@ -1379,6 +1356,60 @@ impl Scheduler {
         }
 
         self.redispatch_after_attempt(now, worker, speculative, out);
+    }
+
+    fn complete_attempt(
+        &mut self,
+        now: Now,
+        operation: OperationKey,
+        completed: WorkerCompleted,
+    ) -> CompletedOutcome {
+        let fallback = fallback_profile();
+        let profile = self.profiles.get(&operation).unwrap_or(&fallback);
+        let (durations, rates) = self.learned.durations_and_rates_mut();
+        self.attempts.on_completed(
+            CompletedReport {
+                attempt_id: &completed.attempt_id,
+                now,
+                status: completed.status,
+                profile,
+                execution_timestamps: completed.execution_timestamps,
+            },
+            &self.policy.actions,
+            &self.capacity,
+            &mut self.operations,
+            &mut self.queue,
+            &mut self.workers,
+            durations,
+            rates,
+        )
+    }
+
+    fn record_completed_observation(
+        &self,
+        operation: OperationKey,
+        worker: WorkerKey,
+        started_at: Timestamp,
+        completed_at: Timestamp,
+        execution_timestamps: Option<(Timestamp, Timestamp)>,
+        out: &mut Effects,
+    ) {
+        if let Some((op, record)) = self.operations.get(operation).zip(self.workers.get(worker)) {
+            out.push(Effect::RecordObservation(CompletedObservation {
+                operation,
+                operation_name: op.name.clone(),
+                action_digest: op.action_digest,
+                worker,
+                worker_id: record.id.clone(),
+                build: op.build,
+                target: op.target.clone(),
+                mnemonic: op.mnemonic.clone(),
+                queued_at: op.queued_since.wall,
+                started_at,
+                completed_at,
+                execution_timestamps,
+            }));
+        }
     }
 
     fn redispatch_after_attempt(

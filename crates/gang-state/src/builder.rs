@@ -830,29 +830,7 @@ fn fill_workers(
             row.capacity = worker.capacity.map(reservation);
             row.reserved = worker.reserved.map(reservation);
             row.cache = worker.cache.map(worker_cache);
-            row.headroom = worker
-                .placement
-                .headroom
-                .as_ref()
-                .map(|hold| gang_wire::HeadroomHold {
-                    operation: name::of::<name::Actions>(&hold.operation.to_string()),
-                    tier: match hold.tier {
-                        gang_spi::HeadroomTier::Gate => gang_wire::PriorityTier::Gate,
-                        gang_spi::HeadroomTier::Interactive => gang_wire::PriorityTier::Interactive,
-                        gang_spi::HeadroomTier::Background => gang_wire::PriorityTier::Background,
-                    },
-                    age: hold.age,
-                });
-            row.cpu_admission =
-                worker
-                    .placement
-                    .cpu_admission
-                    .as_ref()
-                    .map(|cpu| gang_wire::WorkerCpuAdmission {
-                        gate: cpu_signal(&cpu.gate),
-                        interactive: cpu_signal(&cpu.interactive),
-                        background: cpu_signal(&cpu.background),
-                    });
+            fill_worker_placement(row, &worker.placement);
             row.paused = worker.paused;
             row.launch_time = scratch
                 .launches
@@ -863,6 +841,29 @@ fn fill_workers(
             true
         },
     );
+}
+
+fn fill_worker_placement(row: &mut gang_wire::Worker, placement: &gang_spi::WorkerPlacement) {
+    row.headroom = placement
+        .headroom
+        .as_ref()
+        .map(|hold| gang_wire::HeadroomHold {
+            operation: name::of::<name::Actions>(&hold.operation.to_string()),
+            tier: match hold.tier {
+                gang_spi::HeadroomTier::Gate => gang_wire::PriorityTier::Gate,
+                gang_spi::HeadroomTier::Interactive => gang_wire::PriorityTier::Interactive,
+                gang_spi::HeadroomTier::Background => gang_wire::PriorityTier::Background,
+            },
+            age: hold.age,
+        });
+    row.cpu_admission = placement
+        .cpu_admission
+        .as_ref()
+        .map(|cpu| gang_wire::WorkerCpuAdmission {
+            gate: cpu_signal(&cpu.gate),
+            interactive: cpu_signal(&cpu.interactive),
+            background: cpu_signal(&cpu.background),
+        });
 }
 
 /// Maps an autoscaler activity to its wire phase.

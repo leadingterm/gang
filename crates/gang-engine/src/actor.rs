@@ -1511,12 +1511,7 @@ impl<C: Clock> ControllerActor<C> {
                 ..
             } => {
                 if let Some(fill) = backfill {
-                    let kind = match fill {
-                        gang_scheduler::BackfillKind::Extra => "extra",
-                        gang_scheduler::BackfillKind::Speculative { .. } => "speculative",
-                    };
-                    self.backfill_assignments
-                        .add(1, &[KeyValue::new("kind", kind)]);
+                    self.record_backfill_assignment(fill);
                 }
                 if let Some(assign) = self.build_assign(
                     &attempt_id,
@@ -1573,9 +1568,7 @@ impl<C: Clock> ControllerActor<C> {
             Effect::AuditGateTier(audit) => {
                 self.emit_gate_tier_audit(audit);
             }
-            Effect::RecordObservation(obs) => {
-                self.record_observation(obs);
-            }
+            Effect::RecordObservation(obs) => self.record_observation(obs),
             Effect::RecordAttempt { operation, attempt } => self.record_attempt(operation, attempt),
             Effect::BackfillPreemptions { reason, count } => self
                 .backfill_preemptions
@@ -1591,6 +1584,15 @@ impl<C: Clock> ControllerActor<C> {
                     .record(overrun.as_secs_f64(), &[]);
             }
         }
+    }
+
+    fn record_backfill_assignment(&self, fill: gang_scheduler::BackfillKind) {
+        let kind = match fill {
+            gang_scheduler::BackfillKind::Extra => "extra",
+            gang_scheduler::BackfillKind::Speculative { .. } => "speculative",
+        };
+        self.backfill_assignments
+            .add(1, &[KeyValue::new("kind", kind)]);
     }
 
     fn build_assign(
