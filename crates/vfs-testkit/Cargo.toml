@@ -1,0 +1,14 @@
+[package]
+name = "vfs-testkit"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+parking_lot = { workspace = true }
+tokio = { workspace = true }

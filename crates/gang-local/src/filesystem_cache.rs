@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use gang_cas::DiskCas;
+use gang_cas::{DiskCas, ScratchLedger};
 use gang_os::PathIo;
 use gang_os::fs::{ensure_private_dir, require_private_dir, space};
 use gang_spi::{
@@ -231,7 +231,10 @@ impl FilesystemContentStore {
     pub async fn disk_cas(&self) -> Result<&DiskCas, PortError> {
         self.inner
             .cas
-            .get_or_try_init(|| DiskCas::open(&self.inner.root, self.inner.budget_bytes))
+            .get_or_try_init(|| {
+                let ledger = ScratchLedger::new(self.inner.root.clone());
+                DiskCas::open(&self.inner.root, self.inner.budget_bytes, ledger)
+            })
             .await
     }
 }

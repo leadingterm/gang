@@ -509,7 +509,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use gang_cas::{DiskCas, TreeCache, TreeCacheConfig};
+    use gang_cas::{DiskCas, ScratchLedger, TreeCache, TreeCacheConfig};
     use gang_config::{DiskEnforcement, DiskTuning, MemoryTuning};
     use gang_reapi::build::bazel::remote::execution::v2::{Directory, FileNode};
     use gang_reapi::to_proto;
@@ -671,7 +671,7 @@ mod tests {
 
         let pending = Arc::new(GraveyardPending::new());
         let graveyard = Graveyard::open(&work, nz(1), Arc::clone(&pending), None).await?;
-        let cas = DiskCas::open(&cas_dir, 1024 * 1024).await?;
+        let cas = DiskCas::open(&cas_dir, 1024 * 1024, ScratchLedger::new(root.clone())).await?;
 
         let blob1 = Bytes::from_static(b"tree-one-blob-content");
         let digest1 = Digest::from_bytes(&blob1);

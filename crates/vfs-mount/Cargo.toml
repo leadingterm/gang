@@ -1,0 +1,12 @@
+[package]
+name = "vfs-mount"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vfs-view = { workspace = true }

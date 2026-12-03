@@ -11,5 +11,7 @@ workspace_rust_library(
         "//crates/gang-spi:gang_spi",
         "//crates/gang-tls:gang_tls",
         "//crates/gang-types:gang_types",
+        "//crates/vfs-mount:vfs_mount",
+        "//crates/vfs-store:vfs_store",
     ],
 )

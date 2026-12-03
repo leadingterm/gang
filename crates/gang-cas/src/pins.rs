@@ -3,16 +3,18 @@
 use std::sync::Arc;
 
 use gang_types::Digest;
+use vfs_store::FilePin;
 
 use crate::lru::{BlobMode, CacheKey, PinKind, ShardedLru};
 
 /// RAII pin holding a [`DiskCas`](crate::DiskCas) entry against LRU eviction until dropped.
 ///
-/// Used both by in-flight action attempts (`PinKind::Attempt`) and by materialized input trees in
+/// Used both by in-flight action attempts (`PinKind::Lease`) and by materialized input trees in
 /// `TreeCache` (`PinKind::Tree`).
 #[derive(Debug)]
 pub struct CasPin {
     lru: Option<Arc<ShardedLru>>,
+    verified: Option<FilePin>,
     key: CacheKey,
     kind: PinKind,
     size: u64,
@@ -31,6 +33,7 @@ impl CasPin {
     ) -> Self {
         Self {
             lru: Some(lru),
+            verified: None,
             key,
             kind,
             size,
@@ -43,11 +46,28 @@ impl CasPin {
     pub(crate) const fn inert(key: CacheKey, kind: PinKind, size: u64) -> Self {
         Self {
             lru: None,
+            verified: None,
             key,
             kind,
             size,
             generation: None,
         }
+    }
+
+    pub(crate) const fn from_verified(key: CacheKey, verified: FilePin) -> Self {
+        Self {
+            lru: None,
+            verified: Some(verified),
+            key,
+            kind: PinKind::Lease,
+            size: key.digest.size(),
+            generation: None,
+        }
+    }
+
+    pub(crate) fn with_verified(mut self, verified: FilePin) -> Self {
+        self.verified = Some(verified);
+        self
     }
 
     /// Returns the pinned blob's [`Digest`].
@@ -83,7 +103,7 @@ impl CasPin {
     /// Returns `true` if this guard backs a resident [`ShardedLru`] entry.
     #[must_use]
     pub const fn is_resident(&self) -> bool {
-        self.lru.is_some()
+        self.lru.is_some() || self.verified.is_some()
     }
 
     /// Explicitly releases the pin immediately.
@@ -119,13 +139,13 @@ mod tests {
         let digest = Digest::from_bytes(b"pinned-payload");
         let key = CacheKey::new(digest, BlobMode::Plain);
         assert_eq!(
-            lru.insert_pinned(key, digest.size(), PinKind::Attempt),
+            lru.insert_pinned(key, digest.size(), PinKind::Lease),
             InsertOutcome::Inserted {
                 size: digest.size(),
             }
         );
 
-        let pin = CasPin::new(Arc::clone(&lru), key, PinKind::Attempt, digest.size(), None);
+        let pin = CasPin::new(Arc::clone(&lru), key, PinKind::Lease, digest.size(), None);
         assert!(pin.is_resident());
         assert!(lru.evict_unpinned_until(0).is_empty());
 
@@ -146,12 +166,12 @@ mod tests {
             }
         );
         let stale_gen = lru
-            .pin_generation(key, PinKind::Attempt)
+            .pin_generation(key, PinKind::Lease)
             .expect("initial residency pinned");
         let stale_pin = CasPin::new(
             Arc::clone(&lru),
             key,
-            PinKind::Attempt,
+            PinKind::Lease,
             digest.size(),
             Some(stale_gen),
         );
@@ -165,13 +185,13 @@ mod tests {
             }
         );
         let replacement_gen = lru
-            .pin_generation(key, PinKind::Attempt)
+            .pin_generation(key, PinKind::Lease)
             .expect("replacement residency pinned");
         assert_ne!(stale_gen, replacement_gen);
         let replacement_pin = CasPin::new(
             Arc::clone(&lru),
             key,
-            PinKind::Attempt,
+            PinKind::Lease,
             digest.size(),
             Some(replacement_gen),
         );

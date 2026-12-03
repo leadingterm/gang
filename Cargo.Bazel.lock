@@ -1,5 +1,5 @@
 {
-  "checksum": "bcbd6ada75049fef0a7ae5be5b08f14806599d83dd9f580a5dc5ca1ebd2bd52d",
+  "checksum": "a1bfcf410cb37c26b22da4b6bfd1b4eb26db249aea9f0934d914c7642739c5dd",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -30801,6 +30801,193 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
+    "vfs-mount 0.4.8": {
+      "name": "vfs-mount",
+      "version": "0.4.8",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "vfs_mount",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "vfs_mount",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "edition": "2024",
+        "version": "0.4.8"
+      },
+      "license": "Apache-2.0",
+      "license_ids": [
+        "Apache-2.0"
+      ],
+      "license_file": null
+    },
+    "vfs-store 0.4.8": {
+      "name": "vfs-store",
+      "version": "0.4.8",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "vfs_store",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "vfs_store",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "bytes 1.12.1",
+              "target": "bytes"
+            },
+            {
+              "id": "futures 0.3.34",
+              "target": "futures"
+            },
+            {
+              "id": "parking_lot 0.12.5",
+              "target": "parking_lot"
+            },
+            {
+              "id": "rustix 1.1.6",
+              "target": "rustix"
+            },
+            {
+              "id": "thiserror 2.0.21",
+              "target": "thiserror"
+            },
+            {
+              "id": "tokio 1.54.1",
+              "target": "tokio"
+            }
+          ],
+          "selects": {}
+        },
+        "deps_dev": {
+          "common": [
+            {
+              "id": "tempfile 3.27.0",
+              "target": "tempfile"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2024",
+        "version": "0.4.8"
+      },
+      "license": "Apache-2.0",
+      "license_ids": [
+        "Apache-2.0"
+      ],
+      "license_file": null
+    },
+    "vfs-testkit 0.4.8": {
+      "name": "vfs-testkit",
+      "version": "0.4.8",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "vfs_testkit",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "vfs_testkit",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "bytes 1.12.1",
+              "target": "bytes"
+            },
+            {
+              "id": "parking_lot 0.12.5",
+              "target": "parking_lot"
+            },
+            {
+              "id": "tokio 1.54.1",
+              "target": "tokio"
+            }
+          ],
+          "selects": {}
+        },
+        "edition": "2024",
+        "version": "0.4.8"
+      },
+      "license": "Apache-2.0",
+      "license_ids": [
+        "Apache-2.0"
+      ],
+      "license_file": null
+    },
+    "vfs-view 0.4.8": {
+      "name": "vfs-view",
+      "version": "0.4.8",
+      "package_url": null,
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "vfs_view",
+            "crate_root": "src/lib.rs",
+            "srcs": {
+              "allow_empty": true,
+              "include": [
+                "**/*.rs"
+              ]
+            }
+          }
+        }
+      ],
+      "library_target_name": "vfs_view",
+      "common_attrs": {
+        "compile_data_glob": [
+          "**"
+        ],
+        "edition": "2024",
+        "version": "0.4.8"
+      },
+      "license": "Apache-2.0",
+      "license_ids": [
+        "Apache-2.0"
+      ],
+      "license_file": null
+    },
     "vsimd 0.8.0": {
       "name": "vsimd",
       "version": "0.8.0",
@@ -35002,6 +35189,10 @@
     "gang-wire 0.4.8": "crates/gang-wire",
     "gang-worker 0.4.8": "crates/gang-worker",
     "opentofu-runner 0.4.8": "bazel/opentofu/runner",
+    "vfs-mount 0.4.8": "crates/vfs-mount",
+    "vfs-store 0.4.8": "crates/vfs-store",
+    "vfs-testkit 0.4.8": "crates/vfs-testkit",
+    "vfs-view 0.4.8": "crates/vfs-view",
     "workspace-architecture 0.4.8": "bazel/architecture"
   },
   "conditions": {

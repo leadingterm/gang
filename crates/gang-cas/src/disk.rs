@@ -4,7 +4,6 @@ use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -14,130 +13,31 @@ use gang_spi::StoreKind;
 use gang_spi::WorkerCacheStats;
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
 use gang_types::Digest;
-use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use rustix::fs::{FlockOperation, flock};
+use vfs_store::{BlockingScope, Capacity, ObjectStream, Quota, Store};
 
-use crate::layout::{
-    self, VerifiedWriteError, VerifiedWriter, blob_path, copy_with_metadata, create_empty_file,
-    hardlink_or_reflink_file,
-};
-use crate::lru::{BlobMode, CacheKey, InsertOutcome, PinKind, ResidencyPin, ShardedLru};
+use crate::layout::{self, GangLayout, blob_path, create_empty_file, hardlink_or_reflink_file};
+use crate::lru::{BlobMode, CacheKey, PinKind, ShardedLru};
 use crate::pins::CasPin;
+use crate::scratch::ScratchLedger;
 use crate::stats::CasStats;
+use crate::tiered::{SharedPortError, map_store_error};
 
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 const READ_CHUNK_SIZE_U64: u64 = 64 * 1024;
-const WRITE_CHANNEL_CAPACITY: usize = 8;
 
-static EVICT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+pub(crate) type Charge = Box<dyn vfs_store::QuotaCharge>;
+pub(crate) type VerifiedStore = Store<GangLayout, SharedPortError, Charge>;
 
-type BlockingTaskList = Vec<JoinHandle<()>>;
+struct ErasedQuota<Q>(Q);
 
-/// Tracks `spawn_blocking` tasks owned by an attempt phase so cancellation signals them
-/// cooperatively and awaits every handle before retiring directories or acknowledging cleanup.
-#[derive(Debug, Default, Clone)]
-pub struct BlockingScope {
-    cancelled: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-    join: Arc<tokio::sync::Mutex<()>>,
-    tasks: Arc<Mutex<BlockingTaskList>>,
-}
+impl<Q: Quota> Quota for ErasedQuota<Q> {
+    type Charge = Charge;
 
-impl BlockingScope {
-    /// Creates an active, uncancelled [`BlockingScope`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Signals cooperative cancellation to every blocking task in this scope.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.notify.notify_waiters();
-    }
-
-    /// Returns whether cancellation has been signaled for this scope.
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-
-    /// Waits for cancellation without losing a signal concurrent with registration.
-    pub async fn cancelled(&self) {
-        let notified = self.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.is_cancelled() {
-            notified.await;
-        }
-    }
-
-    /// Spawns `f` on Tokio's blocking pool, retaining its handle through task completion.
-    fn spawn_tracked<F, T>(&self, f: F) -> oneshot::Receiver<T>
-    where
-        F: FnOnce(&AtomicBool) -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        let cancelled = Arc::clone(&self.cancelled);
-        let (tx, rx) = oneshot::channel();
-        let handle = tokio::task::spawn_blocking(move || {
-            let value = f(&cancelled);
-            let _ = tx.send(value);
-        });
-        let mut guard = self.tasks.lock();
-        guard.retain(|task| !task.is_finished());
-        guard.push(handle);
-        rx
-    }
-
-    /// Awaits the task's result, retaining its handle until it has fully exited.
-    async fn finish<T>(rx: oneshot::Receiver<T>) -> io::Result<T> {
-        rx.await
-            .map_err(|_| io::Error::other("blocking task exited before sending result"))
-    }
-
-    /// Runs `f` on Tokio's blocking pool, retaining its join handle even if this future is dropped
-    /// on cancellation so [`Self::cancel_and_join`] can guarantee completion before cleanup.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error if the blocking task panics or exits without producing a value.
-    pub async fn run<F, T>(&self, f: F) -> io::Result<T>
-    where
-        F: FnOnce(&AtomicBool) -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        let rx = self.spawn_tracked(f);
-        Self::finish(rx).await
-    }
-
-    /// Signals cooperative cancellation and joins every blocking task spawned in this scope.
-    pub async fn cancel_and_join(&self) {
-        use std::future::{Future as _, poll_fn};
-        use std::pin::Pin;
-        use std::task::Poll;
-
-        self.cancel();
-        let _join = self.join.lock().await;
-        poll_fn(|cx| {
-            let mut tasks = self.tasks.lock();
-            let mut index = 0;
-            while index < tasks.len() {
-                if Pin::new(&mut tasks[index]).poll(cx).is_ready() {
-                    // Only remove a joined handle; dropping this drain future retains ownership.
-                    drop(tasks.swap_remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-            if tasks.is_empty() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
+    fn reserve(&self, bytes: u64) -> Result<Self::Charge, Capacity> {
+        self.0
+            .reserve(bytes)
+            .map(|charge| Box::new(charge) as Charge)
     }
 }
 
@@ -149,17 +49,9 @@ pub enum WriteOutcome {
     /// Evicting every unpinned entry still could not fit the blob within `budget_bytes`.
     ///
     /// Existing warm entries were left untouched; callers needing the bytes on disk should stream
-    /// directly to the action directory via [`DiskCas::write_verified_direct`].
+    /// directly to the action directory via [`crate::Tiered::fetch_direct_to`].
     Bypassed,
 }
-
-enum WriteChunk {
-    Data(Bytes),
-    Commit,
-}
-
-#[cfg(test)]
-type WriteGate = (Arc<Notify>, Arc<Mutex<Option<oneshot::Receiver<()>>>>);
 
 /// Fast local `NVMe` content-addressed store backed by a 256-way sharded directory tree and a
 /// 16-way sharded O(1) LRU index.
@@ -168,14 +60,23 @@ pub struct DiskCas {
     inner: Arc<DiskCasInner>,
 }
 
-#[derive(Debug)]
 struct DiskCasInner {
     root: PathBuf,
     budget_bytes: u64,
     lru: Arc<ShardedLru>,
+    verified: VerifiedStore,
     stats: CasStats,
-    #[cfg(test)]
-    write_gate: Mutex<Option<WriteGate>>,
+    scratch: ScratchLedger,
+}
+
+impl std::fmt::Debug for DiskCasInner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DiskCasInner")
+            .field("root", &self.root)
+            .field("budget_bytes", &self.budget_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DiskCas {
@@ -188,41 +89,65 @@ impl DiskCas {
     /// # Errors
     ///
     /// Returns [`PortError`] if `root` cannot be scanned or created.
-    pub async fn open(root: impl AsRef<Path>, budget_bytes: u64) -> Result<Self, PortError> {
+    pub async fn open(
+        root: impl AsRef<Path>,
+        budget_bytes: u64,
+        ledger: ScratchLedger,
+    ) -> Result<Self, PortError> {
+        let quota = ledger.store_quota();
         let root_path = root.as_ref().to_path_buf();
-        let report = tokio::task::spawn_blocking(move || {
+        let (root_path, lru, verified) = tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&root_path)?;
+            let directory = File::open(&root_path)?;
+            flock(&directory, FlockOperation::NonBlockingLockExclusive)?;
             let scan = layout::scan_cas_root(&root_path)?;
-            Ok::<_, io::Error>((root_path, scan))
+            let lru = Arc::new(ShardedLru::new());
+            for entry in scan.entries {
+                lru.insert_with_stamp(entry.key, entry.size, entry.stamp);
+            }
+            lru.rebuild_startup_order();
+            let verified = Store::open_indexed(
+                directory,
+                GangLayout,
+                budget_bytes,
+                Arc::clone(&lru),
+                ErasedQuota(quota),
+            )?;
+            Ok::<_, io::Error>((root_path, lru, verified))
         })
         .await
         .map_err(PortError::backend)?
         .map_err(PortError::backend)?;
 
-        let (root_path, scan) = report;
-        let lru = Arc::new(ShardedLru::new());
-        for entry in scan.entries {
-            lru.insert_with_stamp(entry.key, entry.size, entry.stamp);
-        }
-        lru.rebuild_startup_order();
-
-        let stats = CasStats::new(budget_bytes);
-        stats.set_size_bytes(lru.size_bytes());
+        let stats = CasStats::new(budget_bytes, Arc::clone(&lru));
 
         let cas = Self {
             inner: Arc::new(DiskCasInner {
                 root: root_path,
                 budget_bytes,
                 lru,
+                verified,
                 stats,
-                #[cfg(test)]
-                write_gate: Mutex::new(None),
+                scratch: ledger,
             }),
         };
 
         if cas.inner.lru.size_bytes() > budget_bytes {
-            cas.evict_and_unlink_until(budget_bytes).await?;
+            let owner = cas.clone();
+            tokio::task::spawn_blocking(move || owner.inner.verified.evict_to(budget_bytes))
+                .await
+                .map_err(PortError::backend)?
+                .map_err(PortError::backend)?;
         }
         Ok(cas)
+    }
+
+    pub(crate) fn verified(&self) -> &VerifiedStore {
+        &self.inner.verified
+    }
+
+    pub(crate) fn scratch(&self) -> &ScratchLedger {
+        &self.inner.scratch
     }
 
     /// Returns the filesystem root directory of this store.
@@ -249,44 +174,65 @@ impl DiskCas {
         self.inner.stats.worker_cache_stats()
     }
 
+    /// Returns the number of corrupt local objects removed.
+    #[must_use]
+    pub fn local_corruptions(&self) -> u64 {
+        self.inner.verified.local_corruptions()
+    }
+
+    /// Returns the number of warm objects verified on first use.
+    #[must_use]
+    pub fn warm_verifications(&self) -> u64 {
+        self.inner.verified.warm_verifications()
+    }
+
+    /// Returns the bytes checked during warm verification.
+    #[must_use]
+    pub fn warm_verified_bytes(&self) -> u64 {
+        self.inner.verified.warm_verified_bytes()
+    }
+
     /// Returns distinct bytes currently held by [`PinKind::Tree`] pins.
     #[must_use]
     pub fn tree_pinned_bytes(&self) -> u64 {
         self.inner.lru.tree_pinned_bytes()
     }
 
-    /// Returns `true` if a blob of `size` bytes can fit within `budget_bytes` after evicting
-    /// unpinned entries (i.e. `size + pinned_bytes <= budget_bytes`).
-    #[must_use]
-    pub fn can_admit(&self, size: u64) -> bool {
-        if size == 0 {
-            return true;
-        }
-        size <= self.inner.budget_bytes
-            && self.inner.lru.pinned_bytes().saturating_add(size) <= self.inner.budget_bytes
-    }
-
-    /// Acquires an RAII [`PinKind::Attempt`] pin for `(digest, executable)` if resident.
+    /// Acquires an RAII [`PinKind::Lease`] pin for `(digest, executable)` if resident.
     ///
     /// [`Digest::EMPTY`] is always considered resident and returns an inert pin.
     #[must_use]
     pub fn pin_attempt(&self, digest: Digest, executable: bool) -> Option<CasPin> {
         let key = CacheKey::new(digest, BlobMode::from_executable(executable));
         if digest.is_empty() {
-            return Some(CasPin::inert(key, PinKind::Attempt, 0));
+            return Some(CasPin::inert(key, PinKind::Lease, 0));
         }
         self.inner
-            .lru
-            .pin_generation(key, PinKind::Attempt)
-            .map(|generation| {
-                CasPin::new(
-                    Arc::clone(&self.inner.lru),
-                    key,
-                    PinKind::Attempt,
-                    digest.size(),
-                    Some(generation),
-                )
-            })
+            .verified
+            .pin_verified(key)
+            .map(|pin| CasPin::from_verified(key, pin))
+    }
+
+    pub(crate) async fn verify_for_pin(
+        &self,
+        digest: Digest,
+        executable: bool,
+        scope: &BlockingScope,
+    ) -> Result<Option<CasPin>, PortError> {
+        if let Some(pin) = self.pin_attempt(digest, executable) {
+            return Ok(Some(pin));
+        }
+        let key = CacheKey::new(digest, BlobMode::from_executable(executable));
+        if !self.inner.lru.contains(key) {
+            return Ok(None);
+        }
+        let disk = self.clone();
+        scope
+            .run(move |_| disk.inner.verified.open_local(key))
+            .await
+            .map_err(PortError::backend)?
+            .map_err(|error| map_store_error(digest, Arc::new(error)))?;
+        Ok(self.pin_attempt(digest, executable))
     }
 
     /// Acquires an RAII [`PinKind::Tree`] pin for `(digest, executable)` if resident and within
@@ -304,6 +250,7 @@ impl DiskCas {
         if digest.is_empty() {
             return Some(CasPin::inert(key, PinKind::Tree, 0));
         }
+        let verified = self.inner.verified.pin_verified(key)?;
         self.inner
             .lru
             .pin_tree_within_cap_generation(key, max_tree_pinned_bytes)
@@ -315,6 +262,7 @@ impl DiskCas {
                     digest.size(),
                     Some(generation),
                 )
+                .with_verified(verified)
             })
     }
 
@@ -368,248 +316,29 @@ impl DiskCas {
             verify_empty_stream(body, scope).await?;
             return Ok(WriteOutcome::Cached);
         }
-
-        let mode = BlobMode::from_executable(executable);
-        let key = CacheKey::new(digest, mode);
-
-        if let Some(pin) = self.inner.lru.pin_resident(key) {
-            verify_stream_only(digest, body, scope).await?;
-            if !pin.touch() {
-                return Err(PortError::backend(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "cached blob residency changed while verifying duplicate",
-                )));
-            }
-            return Ok(WriteOutcome::Cached);
-        }
-
-        if !self.can_admit(digest.size()) {
-            verify_stream_only(digest, body, scope).await?;
-            return Ok(WriteOutcome::Bypassed);
-        }
-
-        let target_after_evict = self.inner.budget_bytes.saturating_sub(digest.size());
-        if self.inner.lru.size_bytes() > target_after_evict {
-            self.evict_and_unlink_until_scoped(target_after_evict, scope)
-                .await?;
-        }
-        if self.inner.lru.size_bytes() > target_after_evict {
-            // Concurrent pins grew while evicting; bypass rather than exceeding budget.
-            verify_stream_only(digest, body, scope).await?;
-            return Ok(WriteOutcome::Bypassed);
-        }
-
-        let writer = {
-            let root = self.inner.root.clone();
-            let open = move |cancelled: &AtomicBool| {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "cache write cancelled",
-                    ));
-                }
-                VerifiedWriter::open_cas(&root, key)
-            };
-            if let Some(scope) = scope {
-                scope
-                    .run(open)
-                    .await
-                    .map_err(PortError::backend)?
-                    .map_err(PortError::backend)?
-            } else {
-                tokio::task::spawn_blocking(move || open(&AtomicBool::new(false)))
-                    .await
-                    .map_err(PortError::backend)?
-                    .map_err(PortError::backend)?
-            }
-        };
-
-        #[cfg(test)]
-        let on_write = self
+        let key = CacheKey::new(digest, BlobMode::from_executable(executable));
+        let stream = ObjectStream::new(
+            body.size,
+            body.chunks.map(|chunk| chunk.map_err(SharedPortError::new)),
+        );
+        let admitted = self
             .inner
-            .write_gate
-            .lock()
-            .take()
-            .map(|(entered, release)| {
-                Arc::new(move || {
-                    entered.notify_one();
-                    if let Some(release) = release.lock().take() {
-                        let _ = release.blocking_recv();
-                    }
-                }) as Arc<dyn Fn() + Send + Sync>
-            });
-        stream_into_verified_writer(
-            body,
-            writer,
-            Some((Arc::clone(&self.inner), key)),
-            scope,
-            #[cfg(test)]
-            on_write,
-        )
-        .await?;
-
-        if self.inner.lru.size_bytes() > self.inner.budget_bytes {
-            self.evict_and_unlink_until_scoped(self.inner.budget_bytes, scope)
-                .await?;
-        }
-
-        Ok(WriteOutcome::Cached)
-    }
-
-    /// Streams `body` directly to `dest` (bypassing `DiskCas` admission and eviction), verifies
-    /// SHA-256 and byte length, applies deterministic mtime and mode, and counts a slow read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Rejected`] with [`Rejection::DigestMismatch`] on mismatch (leaving no
-    /// file at `dest`), or [`PortError::Backend`] on filesystem or stream failure.
-    pub async fn write_verified_direct(
-        &self,
-        digest: Digest,
-        body: BlobStream,
-        dest: &Path,
-        executable: bool,
-    ) -> Result<(), PortError> {
-        self.write_verified_direct_inner(
-            digest,
-            body,
-            dest,
-            executable,
-            None,
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-        )
-        .await
-    }
-
-    /// Like [`Self::write_verified_direct`], routing both the opener and streaming writer blocking
-    /// tasks through `scope` so cancellation stops and joins them before directory retirement.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Rejected`] with [`Rejection::DigestMismatch`] on mismatch, or
-    /// [`PortError::Backend`] on cancellation, filesystem, or stream failure.
-    pub async fn write_verified_direct_scoped(
-        &self,
-        digest: Digest,
-        body: BlobStream,
-        dest: &Path,
-        executable: bool,
-        scope: &BlockingScope,
-    ) -> Result<(), PortError> {
-        self.write_verified_direct_inner(
-            digest,
-            body,
-            dest,
-            executable,
-            Some(scope),
-            #[cfg(test)]
-            None,
-            #[cfg(test)]
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn write_verified_direct_inner(
-        &self,
-        digest: Digest,
-        body: BlobStream,
-        dest: &Path,
-        executable: bool,
-        scope: Option<&BlockingScope>,
-        #[cfg(test)] on_open: Option<Arc<dyn Fn() + Send + Sync>>,
-        #[cfg(test)] on_write: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<(), PortError> {
-        if body.size != digest.size() {
-            return Err(PortError::refused(Rejection::DigestMismatch));
-        }
-        if scope.is_some_and(BlockingScope::is_cancelled) {
-            return Err(PortError::unavailable("direct write cancelled"));
-        }
-        let mode = BlobMode::from_executable(executable);
-        if digest.is_empty() {
-            verify_empty_stream(body, scope).await?;
-            let dest_owned = dest.to_path_buf();
-            let create = move |cancelled: &AtomicBool| -> io::Result<()> {
-                #[cfg(test)]
-                if let Some(hook) = on_open {
-                    hook();
-                }
-                if cancelled.load(Ordering::Acquire) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "direct write cancelled",
-                    ));
-                }
-                create_empty_file(&dest_owned, mode)
-            };
-            if let Some(scope) = scope {
-                scope
-                    .run(create)
-                    .await
-                    .map_err(PortError::backend)?
-                    .map_err(PortError::backend)?;
-            } else {
-                tokio::task::spawn_blocking(move || create(&AtomicBool::new(false)))
-                    .await
-                    .map_err(PortError::backend)?
-                    .map_err(PortError::backend)?;
-            }
-            self.inner.stats.record_slow_read(0);
-            return Ok(());
-        }
-
-        let dest_owned = dest.to_path_buf();
-        let open = move |cancelled: &AtomicBool| -> io::Result<VerifiedWriter> {
-            #[cfg(test)]
-            if let Some(hook) = on_open {
-                hook();
-            }
-            if cancelled.load(Ordering::Acquire) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "direct write cancelled",
-                ));
-            }
-            VerifiedWriter::open_direct(&dest_owned, digest, mode)
-        };
-        let writer = if let Some(scope) = scope {
-            scope
-                .run(open)
-                .await
-                .map_err(PortError::backend)?
-                .map_err(PortError::backend)?
+            .verified
+            .write_resident(key, stream, scope)
+            .await
+            .map_err(|error| map_store_error(digest, Arc::new(error)))?;
+        Ok(if admitted {
+            WriteOutcome::Cached
         } else {
-            tokio::task::spawn_blocking(move || open(&AtomicBool::new(false)))
-                .await
-                .map_err(PortError::backend)?
-                .map_err(PortError::backend)?
-        };
-
-        stream_into_verified_writer(
-            body,
-            writer,
-            None,
-            scope,
-            #[cfg(test)]
-            on_write,
-        )
-        .await?;
-        self.inner.stats.record_slow_read(digest.size());
-        Ok(())
+            WriteOutcome::Bypassed
+        })
     }
 
     /// Stages `(digest, executable)` at `dest` by reflinking (`ioctl_ficlone` on Linux /
     /// `fclonefileat` on macOS) or hard-linking from `DiskCas`.
     ///
     /// Returns `Ok(true)` if materialized, or `Ok(false)` if the blob is absent from `DiskCas`.
-    /// When `executable` is `true` and only the plain variant is cached, the executable variant
-    /// is materialized onto its own separate inode (`0555`) before linking `dest` so permissions
-    /// are never mutated across hardlinked files.
+    /// Only the requested mode is materialized.
     ///
     /// # Errors
     ///
@@ -627,235 +356,55 @@ impl DiskCas {
             return Ok(true);
         }
 
-        let desired_key = CacheKey::new(digest, mode);
-        let desired_path = blob_path(&self.inner.root, desired_key);
-
-        if let Some(pin) = self.inner.lru.pin_resident(desired_key) {
-            return self
-                .finish_materialization(&pin, hardlink_or_reflink_file(&desired_path, dest, mode));
-        }
-
-        // If the opposite mode variant is resident, materialize a separate inode for `mode`.
-        let other_mode = match mode {
-            BlobMode::Plain => BlobMode::Executable,
-            BlobMode::Executable => BlobMode::Plain,
-        };
-        let other_key = CacheKey::new(digest, other_mode);
-        let Some(source_pin) = self.inner.lru.pin_resident(other_key) else {
-            return Ok(false);
-        };
-        self.materialize_variant(&source_pin, desired_key, dest)
-    }
-
-    fn materialize_variant(
-        &self,
-        source_pin: &ResidencyPin,
-        desired_key: CacheKey,
-        dest: &Path,
-    ) -> Result<bool, PortError> {
-        let digest = desired_key.digest;
-        let mode = desired_key.mode;
-        let desired_path = blob_path(&self.inner.root, desired_key);
-        let other_path = blob_path(&self.inner.root, source_pin.key());
-        match fs::metadata(&other_path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.remove_missing(source_pin);
+        let key = CacheKey::new(digest, mode);
+        let _pin = if let Some(pin) = self.inner.verified.pin_verified(key) {
+            pin
+        } else {
+            self.inner
+                .verified
+                .open_local(key)
+                .map_err(|error| map_store_error(digest, Arc::new(error)))?;
+            let Some(pin) = self.inner.verified.pin_verified(key) else {
                 return Ok(false);
-            }
-            Err(error) => return Err(PortError::backend(error)),
-        }
-
-        if self.can_admit(digest.size()) {
-            let target_after_evict = self.inner.budget_bytes.saturating_sub(digest.size());
-            if self.inner.lru.size_bytes() > target_after_evict {
-                let tombstones = self.detach_evicted_until(target_after_evict)?;
-                unlink_tombstones(tombstones).map_err(PortError::backend)?;
-            }
-            if self.inner.lru.size_bytes() <= target_after_evict {
-                let published = self
-                    .inner
-                    .lru
-                    .publish_pinned(desired_key, digest.size(), || {
-                        match copy_with_metadata(&other_path, &desired_path, mode) {
-                            Ok(()) => Ok(()),
-                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                            Err(error) => Err(error),
-                        }
-                    });
-                let (outcome, desired_pin) = match published {
-                    Ok(published) => published,
-                    Err(error) => return self.finish_materialization(source_pin, Err(error)),
-                };
-                if let InsertOutcome::Inserted { size } = outcome {
-                    self.inner.stats.add_size_bytes(size);
-                }
-                return self.finish_materialization(
-                    &desired_pin,
-                    hardlink_or_reflink_file(&desired_path, dest, mode),
-                );
-            }
-        }
-
-        self.finish_materialization(source_pin, copy_with_metadata(&other_path, dest, mode))
-    }
-
-    fn finish_materialization(
-        &self,
-        pin: &ResidencyPin,
-        result: io::Result<()>,
-    ) -> Result<bool, PortError> {
-        match result {
+            };
+            pin
+        };
+        match hardlink_or_reflink_file(&blob_path(&self.inner.root, key), dest, mode) {
             Ok(()) => {
-                self.inner.stats.record_local_read(pin.key().digest.size());
+                self.inner.stats.record_local_read(digest.size());
                 Ok(true)
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.remove_missing(pin);
-                Ok(false)
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(PortError::backend(error)),
         }
     }
 
-    fn remove_missing(&self, pin: &ResidencyPin) {
-        if let Some(removed_size) = pin.remove_missing() {
-            self.inner.stats.sub_size_bytes(removed_size);
-        }
-    }
-
-    fn open_resident(&self, pin: &ResidencyPin) -> io::Result<Option<File>> {
-        match File::open(blob_path(&self.inner.root, pin.key())) {
-            Ok(file) => Ok(Some(file)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.remove_missing(pin);
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn evict_and_unlink_until(&self, target_bytes: u64) -> Result<(), PortError> {
-        self.evict_and_unlink_until_scoped(target_bytes, None).await
-    }
-
-    async fn evict_and_unlink_until_scoped(
-        &self,
-        target_bytes: u64,
-        scope: Option<&BlockingScope>,
-    ) -> Result<(), PortError> {
-        let cas = self.clone();
-        let evict = move |_: &AtomicBool| {
-            let tombstones = cas.detach_evicted_until(target_bytes)?;
-            unlink_tombstones(tombstones).map_err(PortError::backend)
-        };
-        if let Some(scope) = scope {
-            scope.run(evict).await.map_err(PortError::backend)?
-        } else {
-            tokio::task::spawn_blocking(move || evict(&AtomicBool::new(false)))
-                .await
-                .map_err(PortError::backend)?
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn gate_next_write(&self, entered: Arc<Notify>, release: oneshot::Receiver<()>) {
-        *self.inner.write_gate.lock() = Some((entered, Arc::new(Mutex::new(Some(release)))));
-    }
-
-    fn detach_evicted_until(&self, target_bytes: u64) -> Result<Vec<PathBuf>, PortError> {
-        let mut tombstones = Vec::new();
-        let result = self
-            .inner
-            .lru
-            .try_evict_unpinned_until(target_bytes, &mut |key| {
-                let sequence = EVICT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-                let tombstone = self
-                    .inner
-                    .root
-                    .join(layout::TMP_DIR_NAME)
-                    .join(format!("evict-{}-{sequence}", std::process::id()));
-                // Publication takes the same shard lock: the old inode is detached before this key
-                // can be reinserted or pinned by a replacement writer.
-                match fs::rename(blob_path(&self.inner.root, key), &tombstone) {
-                    Ok(()) => tombstones.push(tombstone),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(PortError::backend(error)),
-                }
-                self.inner.stats.record_evictions(1, key.digest.size());
-                self.inner.stats.sub_size_bytes(key.digest.size());
-                Ok(())
-            });
-        if let Err(error) = result {
-            unlink_tombstones(tombstones).map_err(PortError::backend)?;
-            return Err(error);
-        }
-        Ok(tombstones)
-    }
-
-    fn find_resident(&self, digest: Digest) -> Option<ResidencyPin> {
-        let plain = CacheKey::new(digest, BlobMode::Plain);
-        let exec = CacheKey::new(digest, BlobMode::Executable);
-        self.inner
-            .lru
-            .pin_resident(plain)
-            .or_else(|| self.inner.lru.pin_resident(exec))
-    }
-}
-
-impl ContentStore for DiskCas {
-    async fn find_missing(
-        &self,
-        digests: &[Digest],
-        missing: &mut Vec<Digest>,
-    ) -> Result<(), PortError> {
-        missing.clear();
-        for &digest in digests {
-            if digest.is_empty() {
-                continue;
-            }
-            let plain = CacheKey::new(digest, BlobMode::Plain);
-            let exec = CacheKey::new(digest, BlobMode::Executable);
-            if !self.inner.lru.contains(plain) && !self.inner.lru.contains(exec) {
-                missing.push(digest);
-            }
-        }
-        Ok(())
-    }
-
-    async fn read(
+    pub(crate) async fn read_mode(
         &self,
         digest: Digest,
         range: ByteRange,
+        executable: bool,
     ) -> Result<Option<BlobStream>, PortError> {
         if digest.is_empty() {
             if range.offset > 0 {
                 return Err(PortError::refused(Rejection::OutOfRange));
             }
-            self.inner.stats.record_local_read(0);
             return Ok(Some(BlobStream::empty()));
         }
-
-        let Some(pin) = self.find_resident(digest) else {
-            return Ok(None);
-        };
-
-        let cas = self.clone();
-        let opened = tokio::task::spawn_blocking(move || cas.open_resident(&pin))
+        let owner = self.clone();
+        let key = CacheKey::new(digest, BlobMode::from_executable(executable));
+        let opened = tokio::task::spawn_blocking(move || owner.inner.verified.open_local(key))
             .await
             .map_err(PortError::backend)?
-            .map_err(PortError::backend)?;
-
+            .map_err(|error| map_store_error(digest, Arc::new(error)))?;
         let Some(mut file) = opened else {
             return Ok(None);
         };
-
         let total = digest.size();
         if range.offset > total {
             return Err(PortError::refused(Rejection::OutOfRange));
         }
         if range.offset == total {
-            self.inner.stats.record_local_read(0);
             return Ok(Some(BlobStream::empty()));
         }
 
@@ -864,7 +413,6 @@ impl ContentStore for DiskCas {
             Some(limit) => available.min(limit.get()),
             None => available,
         };
-        self.inner.stats.record_local_read(len);
 
         let offset = range.offset;
         let file = tokio::task::spawn_blocking(move || {
@@ -915,6 +463,48 @@ impl ContentStore for DiskCas {
 
         Ok(Some(BlobStream { size: len, chunks }))
     }
+}
+
+impl ContentStore for DiskCas {
+    async fn find_missing(
+        &self,
+        digests: &[Digest],
+        missing: &mut Vec<Digest>,
+    ) -> Result<(), PortError> {
+        missing.clear();
+        for &digest in digests {
+            if digest.is_empty() {
+                continue;
+            }
+            if !self
+                .inner
+                .lru
+                .contains(CacheKey::new(digest, BlobMode::Plain))
+                && !self
+                    .inner
+                    .lru
+                    .contains(CacheKey::new(digest, BlobMode::Executable))
+            {
+                missing.push(digest);
+            }
+        }
+        Ok(())
+    }
+
+    async fn read(
+        &self,
+        digest: Digest,
+        range: ByteRange,
+    ) -> Result<Option<BlobStream>, PortError> {
+        let result = match self.read_mode(digest, range, false).await? {
+            Some(stream) => Some(stream),
+            None => self.read_mode(digest, range, true).await?,
+        };
+        if let Some(stream) = &result {
+            self.inner.stats.record_local_read(stream.size);
+        }
+        Ok(result)
+    }
 
     async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
         match self.write_with_mode(digest, body, false).await? {
@@ -929,17 +519,6 @@ impl ContentStore for DiskCas {
     fn usage(&self) -> Option<EngineStore> {
         Some(self.inner.stats.engine_store(StoreKind::Content))
     }
-}
-
-fn unlink_tombstones(paths: Vec<PathBuf>) -> io::Result<()> {
-    for path in paths {
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 async fn next_chunk(
@@ -970,172 +549,6 @@ async fn verify_empty_stream(
     Ok(())
 }
 
-async fn verify_stream_only(
-    digest: Digest,
-    mut body: BlobStream,
-    scope: Option<&BlockingScope>,
-) -> Result<(), PortError> {
-    use sha2::{Digest as _, Sha256};
-
-    let mut hasher = Sha256::new();
-    let mut seen = 0_u64;
-    while let Some(chunk) = next_chunk(&mut body, scope).await? {
-        let chunk = chunk?;
-        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        seen = seen
-            .checked_add(chunk_len)
-            .ok_or_else(|| PortError::refused(Rejection::DigestMismatch))?;
-        if seen > digest.size() {
-            return Err(PortError::refused(Rejection::DigestMismatch));
-        }
-        hasher.update(&chunk);
-    }
-    if seen != digest.size() {
-        return Err(PortError::refused(Rejection::DigestMismatch));
-    }
-    let actual: [u8; 32] = hasher.finalize().into();
-    if actual != *digest.hash() {
-        return Err(PortError::refused(Rejection::DigestMismatch));
-    }
-    Ok(())
-}
-
-enum WriterHandle {
-    Scoped(oneshot::Receiver<Result<(), VerifiedWriteError>>),
-    Unscoped(JoinHandle<Result<(), VerifiedWriteError>>),
-}
-
-impl WriterHandle {
-    async fn join(self) -> Result<(), PortError> {
-        let result = match self {
-            Self::Scoped(rx) => BlockingScope::finish(rx)
-                .await
-                .map_err(PortError::backend)?,
-            Self::Unscoped(handle) => handle.await.map_err(PortError::backend)?,
-        };
-        match result {
-            Ok(()) => Ok(()),
-            Err(VerifiedWriteError::DigestMismatch) => {
-                Err(PortError::refused(Rejection::DigestMismatch))
-            }
-            Err(VerifiedWriteError::Io(error)) => Err(PortError::backend(error)),
-        }
-    }
-}
-
-fn write_chunks(
-    mut writer: VerifiedWriter,
-    mut rx: mpsc::Receiver<WriteChunk>,
-    publication: Option<(Arc<DiskCasInner>, CacheKey)>,
-    cancelled: &AtomicBool,
-    #[cfg(test)] mut on_write: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<(), VerifiedWriteError> {
-    while let Some(msg) = rx.blocking_recv() {
-        #[cfg(test)]
-        if let Some(callback) = on_write.take() {
-            callback();
-        }
-        if cancelled.load(Ordering::Acquire) {
-            return Err(VerifiedWriteError::Io(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "direct write cancelled",
-            )));
-        }
-        match msg {
-            WriteChunk::Data(bytes) => writer.write_chunk(&bytes)?,
-            WriteChunk::Commit => {
-                if let Some((inner, key)) = publication {
-                    let outcome = inner
-                        .lru
-                        .publish(key, key.digest.size(), || writer.commit())?;
-                    if let InsertOutcome::Inserted { size } = outcome {
-                        inner.stats.add_size_bytes(size);
-                    }
-                    return Ok(());
-                }
-                return writer.commit();
-            }
-        }
-    }
-    // Losing the sender before Commit drops the temporary file without publishing.
-    Ok(())
-}
-
-async fn stream_into_verified_writer(
-    mut body: BlobStream,
-    writer: VerifiedWriter,
-    publication: Option<(Arc<DiskCasInner>, CacheKey)>,
-    scope: Option<&BlockingScope>,
-    #[cfg(test)] on_write: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<(), PortError> {
-    let (tx, rx) = mpsc::channel::<WriteChunk>(WRITE_CHANNEL_CAPACITY);
-
-    let run_writer = move |cancelled: &AtomicBool| {
-        write_chunks(
-            writer,
-            rx,
-            publication,
-            cancelled,
-            #[cfg(test)]
-            on_write,
-        )
-    };
-
-    let writer_handle = if let Some(scope) = scope {
-        let rx = scope.spawn_tracked(run_writer);
-        WriterHandle::Scoped(rx)
-    } else {
-        WriterHandle::Unscoped(tokio::task::spawn_blocking(move || {
-            run_writer(&AtomicBool::new(false))
-        }))
-    };
-
-    loop {
-        let next = next_chunk(&mut body, scope).await;
-        let chunk = match next {
-            Ok(Some(Ok(chunk))) => chunk,
-            Ok(None) => break,
-            Ok(Some(Err(error))) | Err(error) => {
-                drop(body);
-                drop(tx);
-                let _ = writer_handle.join().await;
-                return Err(error);
-            }
-        };
-        if chunk.is_empty() {
-            continue;
-        }
-        let send_future = tx.send(WriteChunk::Data(chunk));
-        let sent = if let Some(scope) = scope {
-            tokio::select! {
-                biased;
-                () = scope.cancelled() => false,
-                result = send_future => result.is_ok(),
-            }
-        } else {
-            send_future.await.is_ok()
-        };
-        if !sent {
-            drop(body);
-            drop(tx);
-            writer_handle.join().await?;
-            return Err(PortError::unavailable("cache write cancelled"));
-        }
-    }
-
-    if scope.is_some_and(BlockingScope::is_cancelled) {
-        drop(body);
-        drop(tx);
-        let _ = writer_handle.join().await;
-        return Err(PortError::unavailable("cache write cancelled"));
-    }
-
-    let _ = tx.send(WriteChunk::Commit).await;
-    drop(tx);
-
-    writer_handle.join().await
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1151,9 +564,11 @@ mod tests {
     use gang_testkit::{TestResult, content_store_contract};
     use gang_types::Digest;
 
-    use super::{BlockingScope, DiskCas, WriteOutcome};
+    use super::{DiskCas, WriteOutcome};
     use crate::layout::{DETERMINISTIC_MTIME_SECS, blob_path};
     use crate::lru::{BlobMode, CacheKey};
+    use crate::scratch::ScratchLedger;
+    use vfs_store::BlockingScope;
 
     struct TempDir {
         directory: tempfile::TempDir,
@@ -1181,7 +596,8 @@ mod tests {
     async fn scoped_verifiers_cancel_without_waiting_for_stream_eof() -> TestResult {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let dir = TempDir::new()?;
-            let cas = DiskCas::open(dir.path(), 4).await?;
+            let cas =
+                DiskCas::open(dir.path(), 4, ScratchLedger::new(dir.path().to_path_buf())).await?;
             let resident = Bytes::from_static(b"warm");
             let resident_digest = Digest::from_bytes(&resident);
             cas.write(resident_digest, BlobStream::from_bytes(resident.clone()))
@@ -1259,14 +675,20 @@ mod tests {
     #[tokio::test]
     async fn disk_cas_passes_content_store_contract() -> TestResult {
         let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path(), 1024 * 1024).await?;
+        let cas = DiskCas::open(
+            dir.path(),
+            1024 * 1024,
+            ScratchLedger::new(dir.path().to_path_buf()),
+        )
+        .await?;
         content_store_contract(&cas).await
     }
 
     #[tokio::test]
     async fn authoritative_write_refuses_capacity_bypass() -> TestResult {
         let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path(), 4).await?;
+        let cas =
+            DiskCas::open(dir.path(), 4, ScratchLedger::new(dir.path().to_path_buf())).await?;
         let payload = Bytes::from_static(b"too large");
         let digest = Digest::from_bytes(&payload);
         assert!(matches!(
@@ -1291,7 +713,12 @@ mod tests {
         let resident = Bytes::from_static(b"resident");
         let replacement = Bytes::from_static(b"replaced");
         let digest = Digest::from_bytes(&resident);
-        let cas = DiskCas::open(dir.path(), digest.size()).await?;
+        let cas = DiskCas::open(
+            dir.path(),
+            digest.size(),
+            ScratchLedger::new(dir.path().to_path_buf()),
+        )
+        .await?;
         cas.write(digest, BlobStream::from_bytes(resident.clone()))
             .await?;
         let _pin = cas.pin_attempt(digest, false).ok_or("resident pin")?;
@@ -1332,7 +759,12 @@ mod tests {
         let dir = TempDir::new()?;
         let payload = Bytes::from_static(b"resident");
         let digest = Digest::from_bytes(&payload);
-        let cas = DiskCas::open(dir.path(), digest.size()).await?;
+        let cas = DiskCas::open(
+            dir.path(),
+            digest.size(),
+            ScratchLedger::new(dir.path().to_path_buf()),
+        )
+        .await?;
         cas.write(digest, BlobStream::from_bytes(payload.clone()))
             .await?;
 
@@ -1353,7 +785,7 @@ mod tests {
         tokio::pin!(duplicate);
         assert!(futures::poll!(duplicate.as_mut()).is_pending());
 
-        cas.evict_and_unlink_until(0).await?;
+        cas.inner.verified.evict_to(0)?;
         let pressure = Bytes::from_static(b"pressure");
         assert_eq!(
             cas.write_with_mode(
@@ -1377,127 +809,34 @@ mod tests {
                 .await?,
             payload
         );
-        cas.evict_and_unlink_until(0).await?;
+        cas.inner.verified.evict_to(0)?;
         assert!(cas.read(digest, ByteRange::FULL).await?.is_none());
         Ok(())
     }
 
     #[tokio::test]
-    async fn stale_missing_cleanup_preserves_replacement_and_stats() -> TestResult {
+    async fn open_reader_survives_eviction_and_republication() -> TestResult {
         let dir = TempDir::new()?;
         let payload = Bytes::from_static(b"republished");
         let digest = Digest::from_bytes(&payload);
-        let cas = DiskCas::open(dir.path(), digest.size()).await?;
+        let cas = DiskCas::open(
+            dir.path(),
+            digest.size(),
+            ScratchLedger::new(dir.path().to_path_buf()),
+        )
+        .await?;
         cas.write(digest, BlobStream::from_bytes(payload.clone()))
             .await?;
-        let observed = cas.find_resident(digest).ok_or("resident reader")?;
-        fs::remove_file(blob_path(dir.path(), observed.key()))?;
-        assert!(cas.open_resident(&observed)?.is_none());
-
+        let stream = cas.read(digest, ByteRange::FULL).await?.ok_or("resident")?;
+        cas.inner.verified.evict_to(0)?;
+        assert!(cas.read(digest, ByteRange::FULL).await?.is_none());
         cas.write(digest, BlobStream::from_bytes(payload.clone()))
             .await?;
-        let replacement = cas.pin_attempt(digest, false).ok_or("replacement pin")?;
-        cas.remove_missing(&observed);
-        let stale_result = cas.finish_materialization(
-            &observed,
-            Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
-        )?;
-        assert!(!stale_result);
-        drop(observed);
-        assert_eq!(cas.inner.lru.pinned_bytes(), digest.size());
-        assert_eq!(cas.stats().size_bytes(), digest.size());
-        cas.evict_and_unlink_until(0).await?;
+        assert_eq!(stream.collect().await?, payload);
         assert_eq!(
             cas.read(digest, ByteRange::FULL)
                 .await?
-                .ok_or("replacement survives stale cleanup")?
-                .collect()
-                .await?,
-            payload
-        );
-        drop(replacement);
-        cas.evict_and_unlink_until(0).await?;
-        assert!(cas.inner.lru.is_empty());
-        assert_eq!(cas.stats().size_bytes(), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn reader_residency_is_pinned_until_file_is_open() -> TestResult {
-        use std::io::Read as _;
-
-        let dir = TempDir::new()?;
-        let payload = Bytes::from_static(b"resident");
-        let digest = Digest::from_bytes(&payload);
-        let cas = DiskCas::open(dir.path(), digest.size()).await?;
-        cas.write(digest, BlobStream::from_bytes(payload.clone()))
-            .await?;
-        let observed = cas.find_resident(digest).ok_or("resident reader")?;
-        cas.evict_and_unlink_until(0).await?;
-        let mut file = cas.open_resident(&observed)?.ok_or("pinned file missing")?;
-        drop(observed);
-
-        cas.evict_and_unlink_until(0).await?;
-        assert_eq!(cas.inner.lru.pinned_bytes(), 0);
-        assert!(cas.inner.lru.is_empty());
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        assert_eq!(bytes.as_slice(), payload.as_ref());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn eviction_cleanup_preserves_republished_pinned_blob() -> TestResult {
-        let dir = TempDir::new()?;
-        let payload = Bytes::from_static(b"republished");
-        let digest = Digest::from_bytes(&payload);
-        let cas = DiskCas::open(dir.path(), digest.size()).await?;
-        cas.write(digest, BlobStream::from_bytes(payload.clone()))
-            .await?;
-        let tombstones = cas.detach_evicted_until(0)?;
-        assert_eq!(tombstones.len(), 1);
-        let canonical = blob_path(dir.path(), CacheKey::new(digest, BlobMode::Plain));
-        assert!(
-            !canonical.exists(),
-            "eviction must detach before permitting publication"
-        );
-        cas.write(digest, BlobStream::from_bytes(payload.clone()))
-            .await?;
-        let _pin = cas
-            .pin_attempt(digest, false)
-            .ok_or("replacement must be pinnable")?;
-        super::unlink_tombstones(tombstones)?;
-        cas.evict_and_unlink_until(0).await?;
-        assert_eq!(
-            cas.read(digest, ByteRange::FULL)
-                .await?
-                .ok_or("pinned replacement missing")?
-                .collect()
-                .await?,
-            payload
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn failed_eviction_detach_preserves_residency() -> TestResult {
-        let dir = TempDir::new()?;
-        let payload = Bytes::from_static(b"resident");
-        let digest = Digest::from_bytes(&payload);
-        let cas = DiskCas::open(dir.path(), digest.size()).await?;
-        cas.write(digest, BlobStream::from_bytes(payload.clone()))
-            .await?;
-        let temporary = dir.path().join(crate::layout::TMP_DIR_NAME);
-        fs::remove_dir(&temporary)?;
-        fs::write(temporary, b"obstructed tombstone parent")?;
-        assert!(cas.detach_evicted_until(0).is_err());
-        let _pin = cas
-            .pin_attempt(digest, false)
-            .ok_or("failed eviction must retain index entry")?;
-        assert_eq!(
-            cas.read(digest, ByteRange::FULL)
-                .await?
-                .ok_or("resident blob")?
+                .ok_or("republished")?
                 .collect()
                 .await?,
             payload
@@ -1508,7 +847,12 @@ mod tests {
     #[tokio::test]
     async fn insert_sets_deterministic_mtime_and_separate_mode_inodes() -> TestResult {
         let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path(), 1024 * 1024).await?;
+        let cas = DiskCas::open(
+            dir.path(),
+            1024 * 1024,
+            ScratchLedger::new(dir.path().to_path_buf()),
+        )
+        .await?;
         let payload = b"#!/bin/sh\necho hi\n";
         let digest = Digest::from_bytes(payload);
 
@@ -1559,7 +903,12 @@ mod tests {
         let digest_b = Digest::from_bytes(payload_b);
 
         {
-            let cas = DiskCas::open(dir.path(), 1024).await?;
+            let cas = DiskCas::open(
+                dir.path(),
+                1024,
+                ScratchLedger::new(dir.path().to_path_buf()),
+            )
+            .await?;
             cas.write(
                 digest_a,
                 BlobStream::from_bytes(Bytes::from_static(payload_a)),
@@ -1584,7 +933,12 @@ mod tests {
         fs::write(dir.path().join("00/garbage"), b"junk")?;
 
         // Reopen with budget only big enough for one of the two 20-byte blobs.
-        let cas = DiskCas::open(dir.path(), digest_a.size()).await?;
+        let cas = DiskCas::open(
+            dir.path(),
+            digest_a.size(),
+            ScratchLedger::new(dir.path().to_path_buf()),
+        )
+        .await?;
         assert!(!dir.path().join(".tmp").exists());
         assert!(!dir.path().join("tmp/orphan").exists());
         assert!(!bad_path.exists());
@@ -1602,6 +956,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warm_corruption_is_removed_and_counted() -> TestResult {
+        let dir = TempDir::new()?;
+        let payload = Bytes::from_static(b"warm-data");
+        let digest = Digest::from_bytes(&payload);
+        {
+            let cas = DiskCas::open(
+                dir.path(),
+                1024,
+                ScratchLedger::new(dir.path().to_path_buf()),
+            )
+            .await?;
+            cas.write(digest, BlobStream::from_bytes(payload)).await?;
+        }
+        let path = blob_path(dir.path(), CacheKey::new(digest, BlobMode::Plain));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        fs::write(&path, b"bad--data")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        let cas = DiskCas::open(
+            dir.path(),
+            1024,
+            ScratchLedger::new(dir.path().to_path_buf()),
+        )
+        .await?;
+        let absent = Digest::from_bytes(b"not indexed");
+        let mut missing = Vec::new();
+        cas.find_missing(&[digest, absent, Digest::EMPTY], &mut missing)
+            .await?;
+        assert_eq!(missing, [absent]);
+        assert_eq!(
+            cas.warm_verifications(),
+            0,
+            "missing scan must not hash a warm entry"
+        );
+        assert!(cas.read(digest, ByteRange::FULL).await?.is_none());
+        assert_eq!(cas.local_corruptions(), 1);
+        assert_eq!(cas.warm_verifications(), 1);
+        assert_eq!(cas.warm_verified_bytes(), digest.size());
+        assert_eq!(cas.stats().size_bytes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn bypass_when_pinned_or_oversized_preserves_warm_entries() -> TestResult {
         let dir = TempDir::new()?;
         let small = b"warm-small";
@@ -1610,7 +1006,12 @@ mod tests {
         let big_digest = Digest::from_bytes(big);
 
         let budget = small_digest.size() + 10;
-        let cas = DiskCas::open(dir.path(), budget).await?;
+        let cas = DiskCas::open(
+            dir.path(),
+            budget,
+            ScratchLedger::new(dir.path().to_path_buf()),
+        )
+        .await?;
         cas.write(
             small_digest,
             BlobStream::from_bytes(Bytes::from_static(small)),
@@ -1630,29 +1031,18 @@ mod tests {
         assert!(cas.read(small_digest, ByteRange::FULL).await?.is_some());
         assert!(cas.read(big_digest, ByteRange::FULL).await?.is_none());
 
-        // Direct bypass writes directly to destination and records slow read.
-        let direct_dest = dir.path().join("action-work/big-bin");
-        cas.write_verified_direct(
-            big_digest,
-            BlobStream::from_bytes(Bytes::from_static(big)),
-            &direct_dest,
-            true,
-        )
-        .await?;
-        assert_eq!(fs::read(&direct_dest)?, big);
-        assert_eq!(
-            fs::metadata(&direct_dest)?.permissions().mode() & 0o777,
-            0o555
-        );
-        assert_eq!(cas.worker_cache_stats().slow_read_requests, 1);
-        assert_eq!(cas.worker_cache_stats().slow_read_bytes, big_digest.size());
         Ok(())
     }
 
     #[tokio::test]
     async fn hardlink_or_reflink_stages_plain_and_executable() -> TestResult {
         let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 1024 * 1024).await?;
+        let cas = DiskCas::open(
+            dir.path().join("cas"),
+            1024 * 1024,
+            ScratchLedger::new(dir.path().to_path_buf()),
+        )
+        .await?;
         let payload = b"staged-content";
         let digest = Digest::from_bytes(payload);
         cas.write(digest, BlobStream::from_bytes(Bytes::from_static(payload)))
@@ -1663,6 +1053,13 @@ mod tests {
         let empty_dest = dir.path().join("work/empty");
 
         assert!(cas.hardlink_or_reflink_to(digest, false, &plain_dest)?);
+        assert!(!cas.hardlink_or_reflink_to(digest, true, &exec_dest)?);
+        cas.write_with_mode(
+            digest,
+            BlobStream::from_bytes(Bytes::from_static(payload)),
+            true,
+        )
+        .await?;
         assert!(cas.hardlink_or_reflink_to(digest, true, &exec_dest)?);
         assert!(cas.hardlink_or_reflink_to(Digest::EMPTY, false, &empty_dest)?);
 
@@ -1712,115 +1109,5 @@ mod tests {
         fn drop(&mut self) {
             self.0.release();
         }
-    }
-
-    #[tokio::test]
-    async fn direct_write_cancellation_joins_opener_before_creating_parent_dir() -> TestResult {
-        use std::future::Future as _;
-        use std::task::Poll;
-
-        let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 16).await?;
-        let payload = Bytes::from_static(b"oversized-direct-bypass-opener-payload");
-        let digest = Digest::from_bytes(&payload);
-        let dest = dir.path().join("retired-attempt/work/bypass.bin");
-
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let latch = TestLatch::new();
-        let _guard = LatchGuard(Arc::clone(&latch));
-        let hook_entered = Arc::clone(&entered);
-        let hook_latch = Arc::clone(&latch);
-        let on_open: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            hook_entered.notify_one();
-            hook_latch.wait();
-        });
-
-        let scope = BlockingScope::new();
-        let write_fut = cas.write_verified_direct_inner(
-            digest,
-            BlobStream::from_bytes(payload),
-            &dest,
-            false,
-            Some(&scope),
-            Some(on_open),
-            None,
-        );
-        let outcome = tokio::select! {
-            biased;
-            () = entered.notified() => None,
-            res = write_fut => Some(res),
-        };
-        assert!(outcome.is_none(), "cancellation must interrupt opener");
-
-        let mut join_fut = std::pin::pin!(scope.cancel_and_join());
-        let pending =
-            std::future::poll_fn(|cx| Poll::Ready(join_fut.as_mut().poll(cx).is_pending())).await;
-        latch.release();
-        join_fut.await;
-
-        assert!(
-            pending,
-            "cancel_and_join must remain Pending while direct-write opener is held"
-        );
-        assert!(
-            !dir.path().join("retired-attempt").exists(),
-            "cancelled opener must never recreate the retired attempt directory"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn direct_write_cancellation_joins_writer_before_committing_file() -> TestResult {
-        use std::future::Future as _;
-        use std::task::Poll;
-
-        let dir = TempDir::new()?;
-        let cas = DiskCas::open(dir.path().join("cas"), 16).await?;
-        let payload = Bytes::from_static(b"oversized-direct-bypass-writer-payload");
-        let digest = Digest::from_bytes(&payload);
-        let dest = dir.path().join("retired-attempt/work/bypass.bin");
-
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let latch = TestLatch::new();
-        let _guard = LatchGuard(Arc::clone(&latch));
-        let hook_entered = Arc::clone(&entered);
-        let hook_latch = Arc::clone(&latch);
-        let on_write: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            hook_entered.notify_one();
-            hook_latch.wait();
-        });
-
-        let scope = BlockingScope::new();
-        let write_fut = cas.write_verified_direct_inner(
-            digest,
-            BlobStream::from_bytes(payload),
-            &dest,
-            false,
-            Some(&scope),
-            None,
-            Some(on_write),
-        );
-        let outcome = tokio::select! {
-            biased;
-            () = entered.notified() => None,
-            res = write_fut => Some(res),
-        };
-        assert!(outcome.is_none(), "cancellation must interrupt writer");
-
-        let mut join_fut = std::pin::pin!(scope.cancel_and_join());
-        let pending =
-            std::future::poll_fn(|cx| Poll::Ready(join_fut.as_mut().poll(cx).is_pending())).await;
-        latch.release();
-        join_fut.await;
-
-        assert!(
-            pending,
-            "cancel_and_join must remain Pending while direct-write writer is held"
-        );
-        assert!(
-            !dest.exists(),
-            "cancelled direct writer must never publish the destination file"
-        );
-        Ok(())
     }
 }

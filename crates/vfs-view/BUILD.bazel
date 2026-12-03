@@ -1,0 +1,3 @@
+load("//bazel/rust:defs.bzl", "workspace_rust_library")
+
+workspace_rust_library(name = "vfs_view")

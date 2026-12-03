@@ -78,7 +78,6 @@ pub use worker_session::{
 };
 pub use worker_staging::{
     BoundTree, DirectoryCache, RemoteTreeSource, StageConfig, StagedAttempt, StagingError,
-    stage_attempt,
 };
 pub use worker_upload::{
     CapturedOutput as UploadCapturedOutput, ExecutionTiming, UploadConfig, UploadError,

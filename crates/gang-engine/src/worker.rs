@@ -11,13 +11,13 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use gang_cas::{
-    BlockingScope, Compression, DiskCas, RemoteCas, RemoteCasConfig, Tiered, TreeCache,
-    TreeCacheConfig,
+    AttemptReservation, Compression, DiskCas, RemoteCas, RemoteCasConfig, ScratchLedger, Tiered,
+    TreeCache, TreeCacheConfig,
 };
 use gang_clock::{Clock, Timestamp};
 use gang_config::ActionsConfig;
@@ -37,6 +37,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tonic::transport::Channel;
+use vfs_store::BlockingScope;
 
 use crate::worker_graveyard::{Graveyard, GraveyardError, sweep_work_root};
 use crate::worker_runner::{
@@ -250,96 +251,6 @@ impl TelemetrySource for WorkerTelemetry {
     }
 }
 
-struct DiskReservationTracker {
-    admitted_bytes: AtomicU64,
-}
-
-impl DiskReservationTracker {
-    const fn new() -> Self {
-        Self {
-            admitted_bytes: AtomicU64::new(0),
-        }
-    }
-
-    fn try_admit(&self, work_dir: &Path, requested_bytes: u64) -> Result<DiskReservation<'_>, u64> {
-        let free_bytes = gang_os::fs::space(work_dir).map_or(0, |space| space.available.get());
-        if requested_bytes == 0 {
-            return Ok(DiskReservation {
-                tracker: None,
-                bytes: 0,
-            });
-        }
-        let admitted = self.admitted_bytes.load(Ordering::Acquire);
-        if free_bytes.saturating_sub(admitted) < requested_bytes {
-            return Err(free_bytes);
-        }
-        let prev = self
-            .admitted_bytes
-            .fetch_add(requested_bytes, Ordering::AcqRel);
-        if free_bytes.saturating_sub(prev) < requested_bytes {
-            self.admitted_bytes
-                .fetch_sub(requested_bytes, Ordering::AcqRel);
-            return Err(free_bytes);
-        }
-        Ok(DiskReservation {
-            tracker: Some(self),
-            bytes: requested_bytes,
-        })
-    }
-}
-
-struct DiskReservation<'a> {
-    tracker: Option<&'a DiskReservationTracker>,
-    bytes: u64,
-}
-
-struct OwnedDiskReservation {
-    tracker: Arc<DiskReservationTracker>,
-    bytes: u64,
-}
-
-impl OwnedDiskReservation {
-    fn release(&mut self) {
-        if self.bytes > 0 {
-            self.tracker
-                .admitted_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
-            self.bytes = 0;
-        }
-    }
-}
-
-impl Drop for OwnedDiskReservation {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-impl Drop for DiskReservation<'_> {
-    fn drop(&mut self) {
-        if let Some(tracker) = self.tracker
-            && self.bytes > 0
-        {
-            tracker
-                .admitted_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
-        }
-    }
-}
-
-fn into_owned_reservation(
-    guard: DiskReservation<'_>,
-    tracker: &Arc<DiskReservationTracker>,
-) -> OwnedDiskReservation {
-    let bytes = guard.bytes;
-    // Transfer ownership atomically by disarming the borrowed guard without touching the counter.
-    std::mem::forget(guard);
-    OwnedDiskReservation {
-        tracker: Arc::clone(tracker),
-        bytes,
-    }
-}
-
 struct AbortOnDrop<T>(JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
@@ -357,7 +268,7 @@ struct WorkerRuntime<C, A, K> {
     dir_cache: DirectoryCache,
     graveyard: Graveyard,
     sampling: SamplingRegistry,
-    disk_reservations: Arc<DiskReservationTracker>,
+    disk_reservations: ScratchLedger,
     shared_channel: Arc<Mutex<Option<Channel>>>,
     via_controller: bool,
     active_kills: Arc<Mutex<HashMap<String, KillTrigger>>>,
@@ -511,7 +422,7 @@ async fn drain_worker_caches<C, A, K>(runtime: &WorkerRuntime<C, A, K>)
 where
     C: ContentStore,
 {
-    // Signal both owners before joining: a tree build may be awaiting a detached CAS fetch.
+    // Signal both owners before joining: a tree build may be awaiting a CAS fetch.
     if let Some(trees) = &runtime.tree_cache {
         trees.cancel();
     }
@@ -555,7 +466,13 @@ where
     )
     .await?;
 
-    let disk_cas = DiskCas::open(&spec.fast_cas_directory, spec.fast_cas_budget.get()).await?;
+    let disk_reservations = ScratchLedger::new(spec.work_directory.clone());
+    let disk_cas = DiskCas::open(
+        &spec.fast_cas_directory,
+        spec.fast_cas_budget.get(),
+        disk_reservations.clone(),
+    )
+    .await?;
     let tree_cache = open_optional_tree_cache(spec, &graveyard, &disk_cas).await?;
 
     let shared_channel = Arc::new(Mutex::new(None));
@@ -622,7 +539,7 @@ where
         dir_cache: DirectoryCache::new(spec.worker.directory_cache_budget),
         graveyard,
         sampling,
-        disk_reservations: Arc::new(DiskReservationTracker::new()),
+        disk_reservations,
         shared_channel,
         via_controller,
         active_kills: Arc::new(Mutex::new(HashMap::new())),
@@ -790,10 +707,16 @@ where
                             continue;
                         }
                         let requested_disk = assign.reservation.as_ref().map_or(0, |r| r.disk_bytes);
-                        let reservation = match runtime
-                            .disk_reservations
-                            .try_admit(&runtime.spec.work_directory, requested_disk)
-                        {
+                        let ledger = runtime.disk_reservations.clone();
+                        let admission = tokio::task::spawn_blocking(move || ledger.try_admit(requested_disk)).await;
+                        let admission = match admission {
+                            Ok(admission) => admission,
+                            Err(err) => {
+                                fatal_error = Some(WorkerError::Config(format!("scratch admission task failed: {err}")));
+                                break;
+                            }
+                        };
+                        let reservation = match admission {
                             Ok(guard) => guard,
                             Err(free) => {
                                 let _ = outbound
@@ -813,8 +736,6 @@ where
                         if single_use {
                             single_use_claimed = true;
                         }
-                        let owned_reservation =
-                            into_owned_reservation(reservation, &runtime.disk_reservations);
                         let (kill_trigger, kill_waiter) = kill_channel();
                         runtime.active_kills.lock().insert(assign.attempt.clone(), kill_trigger.clone());
                         runtime.sampling.admit_assignment(assign.assign_seq);
@@ -827,7 +748,7 @@ where
                                 *assign,
                                 worker_id,
                                 outbound,
-                                owned_reservation,
+                                reservation,
                                 AttemptControl {
                                     trigger: kill_trigger,
                                     waiter: kill_waiter,
@@ -886,7 +807,7 @@ async fn execute_assigned_attempt<C, A, K>(
     assign: proto::Assign,
     worker_id: WorkerId,
     outbound: SessionOutbound,
-    mut reservation: OwnedDiskReservation,
+    reservation: AttemptReservation,
     control: AttemptControl,
 ) where
     C: ContentStore,
@@ -909,7 +830,8 @@ async fn execute_assigned_attempt<C, A, K>(
     };
 
     let input_fetch_start = runtime.clock.wall();
-    let (staging, input_fetch) = stage_assigned_attempt(&runtime, &assign, &kill_waiter).await;
+    let (staging, input_fetch) =
+        stage_assigned_attempt(&runtime, &assign, &kill_waiter, &reservation).await;
     let mut staged = match staging {
         Ok(staged) => staged,
         Err(status) => {
@@ -918,7 +840,7 @@ async fn execute_assigned_attempt<C, A, K>(
                 0,
                 0,
             );
-            reservation.release();
+            drop(reservation);
             send_attempt_status(&outbound, attempt_id.as_str(), status, Some(input_fetch)).await;
             return;
         }
@@ -947,7 +869,7 @@ async fn execute_assigned_attempt<C, A, K>(
         Err(error) => {
             staged.release_for_upload();
             let _ = retire_guard.retire_now();
-            reservation.release();
+            drop(reservation);
             let status = runner_error_status(&error);
             send_attempt_status(&outbound, attempt_id.as_str(), status, Some(input_fetch)).await;
             return;
@@ -965,7 +887,7 @@ async fn execute_assigned_attempt<C, A, K>(
     let executed_proto = run_outcome.to_executed_proto(&attempt_id);
     if outbound.executed(executed_proto.clone()).await.is_err() {
         let _ = retire_guard.retire_now();
-        reservation.release();
+        drop(reservation);
         return;
     }
 
@@ -987,7 +909,7 @@ async fn execute_assigned_attempt<C, A, K>(
     outcome.input_fetch = Some(input_fetch);
 
     let _ = retire_guard.retire_now();
-    reservation.release();
+    drop(reservation);
     let _ = outbound.completed(outcome).await;
 }
 
@@ -1060,6 +982,7 @@ async fn stage_assigned_attempt<C, A, K>(
     runtime: &WorkerRuntime<C, A, K>,
     assign: &proto::Assign,
     kill_waiter: &KillWaiter,
+    reservation: &AttemptReservation,
 ) -> (
     Result<StagedAttempt, rpc_proto::Status>,
     proto::InputFetchStats,
@@ -1070,7 +993,10 @@ where
     K: Clock + Clone + 'static,
 {
     let started = runtime.clock.monotonic();
-    let tiered = runtime.tiered.track_reads();
+    let tiered = runtime
+        .tiered
+        .track_reads()
+        .for_attempt(reservation.quota());
     let remote_tree = if runtime.via_controller {
         runtime
             .shared_channel
@@ -1114,15 +1040,33 @@ where
         ))
     });
     let elapsed = runtime.clock.monotonic().saturating_duration_since(started);
+    if staged.is_err() {
+        blocking.cancel_and_join().await;
+        tiered.drain_attempt().await;
+    }
     let reads = tiered.read_stats();
+    let usage = reservation.usage();
+    let store_usage = runtime.disk_reservations.store_usage();
+    tracing::info!(
+        attempt = %assign.attempt,
+        scratch_reserved_bytes = usage.reserved,
+        scratch_grown_bytes = usage.grown,
+        scratch_promised_bytes = usage.promised,
+        scratch_owned_bytes = usage.owned,
+        scratch_peak_bytes = usage.peak,
+        store_scratch_promised_bytes = store_usage.promised,
+        store_scratch_owned_bytes = store_usage.owned,
+        store_scratch_peak_bytes = store_usage.peak,
+        store_local_corruptions = tiered.disk().local_corruptions(),
+        store_warm_verifications = tiered.disk().warm_verifications(),
+        store_warm_verified_bytes = tiered.disk().warm_verified_bytes(),
+        "attempt scratch usage"
+    );
     let remote_source = if runtime.via_controller {
         proto::InputFetchSource::Controller
     } else {
         proto::InputFetchSource::Direct
     };
-    if staged.is_err() {
-        blocking.cancel_and_join().await;
-    }
     (
         staged,
         proto::InputFetchStats {
@@ -2142,7 +2086,12 @@ pub(crate) mod tests {
         ] {
             let (trigger, waiter) = kill_channel();
             assert!(trigger.kill(reason));
-            let status = stage_assigned_attempt(&prepared.runtime, &assign, &waiter)
+            let reservation = prepared
+                .runtime
+                .disk_reservations
+                .try_admit(0)
+                .map_err(|_| "scratch admission failed")?;
+            let status = stage_assigned_attempt(&prepared.runtime, &assign, &waiter, &reservation)
                 .await
                 .0
                 .expect_err("already killed attempt started staging");
@@ -2200,6 +2149,211 @@ pub(crate) mod tests {
         };
         let root = Digest::from_bytes(&directory.encode_to_vec());
         Ok((root, HashMap::from([(root, directory)])))
+    }
+
+    #[derive(Debug)]
+    struct GatedTreeStore {
+        contents: MemoryContentStore,
+        reads: Mutex<HashMap<Digest, usize>>,
+        entered: Arc<Notify>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl ContentStore for GatedTreeStore {
+        async fn find_missing(
+            &self,
+            digests: &[Digest],
+            missing: &mut Vec<Digest>,
+        ) -> Result<(), PortError> {
+            self.contents.find_missing(digests, missing).await
+        }
+
+        async fn read(
+            &self,
+            digest: Digest,
+            range: ByteRange,
+        ) -> Result<Option<BlobStream>, PortError> {
+            use futures::StreamExt as _;
+
+            *self.reads.lock().entry(digest).or_default() += 1;
+            let Some(body) = self.contents.read(digest, range).await? else {
+                return Ok(None);
+            };
+            let gate = self.release.lock().take();
+            let Some(gate) = gate else {
+                return Ok(Some(body));
+            };
+            let entered = Arc::clone(&self.entered);
+            let wait = stream::once(async move {
+                entered.notify_one();
+                let _ = gate.await;
+            })
+            .filter_map(|()| async { None });
+            Ok(Some(BlobStream {
+                size: body.size,
+                chunks: Box::pin(wait.chain(body.chunks)),
+            }))
+        }
+
+        async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
+            self.contents.write(digest, body).await
+        }
+
+        fn usage(&self) -> Option<EngineStore> {
+            None
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_tree_leader_does_not_charge_follower_to_closed_attempt() -> TestResult {
+        cancelled_cold_tree(CancelPhase::WhileStreaming).await
+    }
+
+    #[test]
+    fn tree_waiter_cancel_before_reserving_does_not_fail_follower() -> TestResult {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?
+            .block_on(cancelled_cold_tree(CancelPhase::BeforeReserve))
+    }
+
+    enum CancelPhase {
+        BeforeReserve,
+        WhileStreaming,
+    }
+
+    struct GatedTree {
+        content: Arc<GatedTreeStore>,
+        release: oneshot::Sender<()>,
+        root: Digest,
+        directories: HashMap<Digest, reapi::Directory>,
+        digests: Vec<Digest>,
+    }
+
+    async fn gated_tree() -> TestResult<GatedTree> {
+        let (release, gate) = oneshot::channel();
+        let content = Arc::new(GatedTreeStore {
+            contents: MemoryContentStore::new(),
+            reads: Mutex::new(HashMap::new()),
+            entered: Arc::new(Notify::new()),
+            release: Mutex::new(Some(gate)),
+        });
+        let mut files = Vec::new();
+        let mut digests = Vec::new();
+        for (name, bytes) in [
+            ("a", &b"first cold file"[..]),
+            ("b", &b"second cold file"[..]),
+        ] {
+            let data = Bytes::copy_from_slice(bytes);
+            let digest = Digest::from_bytes(&data);
+            content.write(digest, BlobStream::from_bytes(data)).await?;
+            files.push(reapi::FileNode {
+                name: name.to_owned(),
+                digest: Some(to_proto(&digest)?),
+                ..Default::default()
+            });
+            digests.push(digest);
+        }
+        let directory = reapi::Directory {
+            files,
+            ..Default::default()
+        };
+        let root = Digest::from_bytes(&directory.encode_to_vec());
+        Ok(GatedTree {
+            content,
+            release,
+            root,
+            directories: HashMap::from([(root, directory)]),
+            digests,
+        })
+    }
+
+    async fn cancelled_cold_tree(phase: CancelPhase) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new()?;
+            let mut spec = test_spec(&tmp.path().canonicalize()?, WorkerLifetime::LongLived, true)?;
+            spec.worker.tree_cache_min_files = NonZeroUsize::MIN;
+            let GatedTree { content, release, root, directories, digests } = gated_tree().await?;
+            let stores = WorkerStores::Direct {
+                content: Arc::clone(&content),
+                actions: Arc::new(MemoryActionStore::new()),
+            };
+            let prepared = prepare_worker_runtime(&spec, stores, &SystemClock::new()).await?;
+            let trees = prepared.runtime.tree_cache.as_ref().ok_or("tree cache")?;
+            let a = prepared.runtime.disk_reservations.try_admit(0).map_err(|_| "first admission")?;
+            let b = prepared.runtime.disk_reservations.try_admit(0).map_err(|_| "second admission")?;
+            let tiered_a = prepared.runtime.tiered.track_reads().for_attempt(a.quota());
+            let tiered_b = prepared.runtime.tiered.track_reads().for_attempt(b.quota());
+            let blocked_probe = if matches!(phase, CancelPhase::BeforeReserve) {
+                let (unblock, blocking_gate) = oneshot::channel();
+                let (started, blocking_started) = oneshot::channel();
+                let sleeper = tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = blocking_gate.blocking_recv();
+                });
+                blocking_started.await?;
+                Some((unblock, sleeper))
+            } else {
+                None
+            };
+            let mut first = Box::pin(trees.get_or_materialize_from(
+                root, &directories, &tiered_a, NonZeroUsize::MIN,
+            ));
+            if blocked_probe.is_some() {
+                assert!(futures::poll!(first.as_mut()).is_pending());
+                assert!(content.reads.lock().is_empty());
+                assert_eq!(prepared.runtime.disk_reservations.store_usage().promised, 0);
+            } else {
+                tokio::select! {
+                    () = content.entered.notified() => {},
+                    result = &mut first => return Err(format!("first tree finished before gate: {result:?}").into()),
+                }
+                assert_eq!(prepared.runtime.disk_reservations.store_usage().promised, digests[0].size());
+                assert_eq!(a.usage().promised, 0);
+            }
+            let mut second = Box::pin(trees.get_or_materialize_from(
+                root, &directories, &tiered_b, NonZeroUsize::MIN,
+            ));
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            drop(first);
+            drop(a);
+            if let Some((unblock, sleeper)) = blocked_probe {
+                unblock.send(()).map_err(|()| "blocking probe gate closed")?;
+                sleeper.await?;
+                tokio::select! {
+                    () = content.entered.notified() => {},
+                    result = &mut second => return Err(format!("second tree finished before gate: {result:?}").into()),
+                }
+                assert_eq!(prepared.runtime.disk_reservations.store_usage().promised, digests[0].size());
+            }
+            release.send(()).map_err(|()| "gate closed")?;
+            let lease = second.await?.ok_or("tree was not materialized")?;
+            assert_eq!(fs::read(lease.path().join("a"))?, b"first cold file");
+            assert_eq!(fs::read(lease.path().join("b"))?, b"second cold file");
+            for digest in &digests {
+                assert_eq!(
+                    content.reads.lock().get(digest),
+                    Some(&1),
+                    "expected one GET per blob"
+                );
+            }
+            tiered_a.drain_attempt().await;
+            tiered_b.drain_attempt().await;
+            assert_eq!(b.usage().promised, 0);
+            assert_eq!(b.usage().owned, 0);
+            let ledger = prepared.runtime.disk_reservations.clone();
+            let store_usage = ledger.store_usage();
+            assert_eq!(store_usage.promised, 0);
+            assert_eq!(store_usage.owned, digests.iter().map(Digest::size).sum::<u64>());
+            drop(lease);
+            trees.shutdown().await;
+            drop(prepared);
+            assert_eq!(tiered_b.disk().tree_pinned_bytes(), 0);
+            assert_eq!(ledger.store_usage().owned, 0);
+            Ok(())
+        })
+        .await?
     }
 
     #[derive(Debug)]
@@ -2300,14 +2454,18 @@ pub(crate) mod tests {
 
             // A second tree owns a CAS fetch whose stream never reaches EOF.
             let (stalled_root, stalled_dirs) = single_file_directory("stalled", digest)?;
+            let reservation = prepared.runtime.disk_reservations.try_admit(0).map_err(|_| "scratch reservation")?;
+            let tiered = prepared.runtime.tiered.for_attempt(reservation.quota());
             let mut staging = Box::pin(trees.get_or_materialize_from(
                 stalled_root,
                 &stalled_dirs,
-                &prepared.runtime.tiered,
+                &tiered,
                 NonZeroUsize::MIN,
             ));
-            assert!(futures::poll!(staging.as_mut()).is_pending());
-            stalled.notified().await;
+            tokio::select! {
+                () = stalled.notified() => {},
+                result = &mut staging => return Err(format!("staged before stream stalled: {result:?}").into()),
+            }
             drop(staging);
 
             let mut shutdown = Box::pin(drain_worker_caches(&prepared.runtime));

@@ -1,7 +1,7 @@
 //! On-disk sharded CAS layout, atomic verified insertion, startup scan, and link/clone staging.
 
 use std::fs::{self, File, FileTimes};
-use std::io::{self, Write as _};
+use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,20 +9,51 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gang_types::Digest;
 use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
-use sha2::{Digest as _, Sha256};
+use rustix::process::Gid;
+use vfs_store::{FilePolicy, ObjectPath, PartitionLayout};
 
 #[cfg(target_os = "linux")]
-use rustix::fs::{CWD, ioctl_ficlone, linkat};
+use rustix::fs::ioctl_ficlone;
 #[cfg(target_os = "macos")]
 use rustix::fs::{CloneFlags, fclonefileat};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::io::Errno;
-#[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd as _;
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicBool;
 
 use crate::lru::{BlobMode, CacheKey};
+
+pub(crate) struct GangLayout;
+
+impl PartitionLayout for GangLayout {
+    type Key = CacheKey;
+
+    fn object_path(&self, key: &CacheKey) -> io::Result<ObjectPath> {
+        ObjectPath::new(
+            shard_dir_name(&key.digest).into(),
+            entry_file_name(*key).into(),
+        )
+    }
+
+    fn parse_object(&self, shard: &str, file: &str, observed_size: u64) -> Option<CacheKey> {
+        let (digest, mode) = parse_entry_name(file)?;
+        (observed_size == digest.size() && shard == shard_dir_name(&digest))
+            .then_some(CacheKey::new(digest, mode))
+    }
+
+    fn file_policy(&self, key: &CacheKey) -> FilePolicy {
+        FilePolicy {
+            mode: file_mode(key.mode),
+            timestamp: Some(deterministic_mtime()),
+        }
+    }
+
+    fn directory_mode(&self) -> Mode {
+        Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH
+    }
+
+    fn group(&self) -> Option<Gid> {
+        None
+    }
+}
 
 /// Unix timestamp for `2000-01-01T00:00:00Z` applied to every stored CAS file.
 pub const DETERMINISTIC_MTIME_SECS: u64 = 946_684_800;
@@ -34,9 +65,6 @@ pub const TMP_DIR_NAME: &str = "tmp";
 const DOT_TMP_DIR_NAME: &str = ".tmp";
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
-
-#[cfg(target_os = "linux")]
-static TMPFILE_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
 /// Returns the deterministic [`SystemTime`] (`2000-01-01T00:00:00Z`).
 #[must_use]
@@ -108,17 +136,6 @@ pub const fn file_mode(mode: BlobMode) -> Mode {
     }
 }
 
-/// Ensures the shard directory `<root>/<hh>` exists and returns its path.
-///
-/// # Errors
-///
-/// Returns any filesystem error creating the shard directory.
-pub fn ensure_shard_dir(root: &Path, digest: &Digest) -> io::Result<PathBuf> {
-    let shard = root.join(shard_dir_name(digest));
-    fs::create_dir_all(&shard)?;
-    Ok(shard)
-}
-
 /// Applies deterministic `2000-01-01T00:00:00Z` timestamps and immutable permissions to `file`.
 ///
 /// # Errors
@@ -154,8 +171,8 @@ pub struct ScanReport {
     pub removed_corrupt_or_stale: u64,
 }
 
-/// Scans `<root>` in parallel across shard directories, removing stale temp files, malformed
-/// names, and size-mismatched files, and returns valid entries for LRU reconstruction.
+/// Scans `<root>` in parallel, normalizes existing shard permissions, and removes stale temp
+/// files, malformed names, and size-mismatched files before reconstructing the LRU.
 ///
 /// # Errors
 ///
@@ -171,7 +188,9 @@ pub fn scan_cas_root(root: &Path) -> io::Result<ScanReport> {
             removed = removed.saturating_add(1);
         }
     }
-    fs::create_dir_all(root.join(TMP_DIR_NAME))?;
+    let temp = root.join(TMP_DIR_NAME);
+    fs::create_dir_all(&temp)?;
+    fchmod(File::open(temp)?, Mode::RWXU)?;
 
     let mut shard_dirs = Vec::new();
     for entry_res in fs::read_dir(root)? {
@@ -246,6 +265,11 @@ pub fn scan_cas_root(root: &Path) -> io::Result<ScanReport> {
 fn scan_shard_batch(shards: &[(String, PathBuf)]) -> io::Result<ScanReport> {
     let mut report = ScanReport::default();
     for (shard_name, shard_path) in shards {
+        let shard = open_dir(shard_path)?;
+        let mode = GangLayout.directory_mode();
+        if Mode::from_raw_mode(rustix::fs::fstat(&shard)?.st_mode) != mode {
+            fchmod(&shard, mode)?;
+        }
         for entry_res in fs::read_dir(shard_path)? {
             let entry = entry_res?;
             let path = entry.path();
@@ -330,284 +354,6 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if !self.persisted {
             let _ = unlinkat(&self.dir, self.name.as_str(), AtFlags::empty());
-        }
-    }
-}
-
-/// Outcome of streaming and verifying a blob into [`VerifiedWriter`].
-pub enum VerifiedWriteError {
-    /// The stream's byte length or SHA-256 hash did not match the expected digest.
-    DigestMismatch,
-    /// Underlying filesystem I/O failure.
-    Io(io::Error),
-}
-
-impl From<io::Error> for VerifiedWriteError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-/// Streaming SHA-256 verifying writer targeting either `DiskCas` (`O_TMPFILE` / `<cas>/tmp`) or a
-/// direct destination path (bypass path).
-pub struct VerifiedWriter {
-    file: File,
-    hasher: Sha256,
-    written: u64,
-    expected: Digest,
-    mode: BlobMode,
-    target: WriterTarget,
-}
-
-enum WriterTarget {
-    #[cfg(target_os = "linux")]
-    CasUnnamed {
-        shard_dir: rustix::fd::OwnedFd,
-        dest_name: String,
-    },
-    CasNamed {
-        tmp_dir: rustix::fd::OwnedFd,
-        tmp_name: String,
-        shard_dir: rustix::fd::OwnedFd,
-        dest_name: String,
-        guard: TempFileGuard,
-    },
-    DirectPath {
-        parent_dir: rustix::fd::OwnedFd,
-        tmp_name: String,
-        dest_name: String,
-        guard: TempFileGuard,
-    },
-}
-
-impl VerifiedWriter {
-    /// Opens a staged writer inside `<root>/<hh>/` (Linux `O_TMPFILE` first, `<root>/tmp/`
-    /// fallback).
-    ///
-    /// # Errors
-    ///
-    /// Returns any filesystem error creating the temporary staging file.
-    pub fn open_cas(root: &Path, key: CacheKey) -> io::Result<Self> {
-        let shard_path = ensure_shard_dir(root, &key.digest)?;
-        let shard_dir = open_dir(&shard_path)?;
-        let dest_name = entry_file_name(key);
-
-        #[cfg(target_os = "linux")]
-        if TMPFILE_SUPPORTED.load(Ordering::Relaxed) {
-            match openat(
-                &shard_dir,
-                c".",
-                OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            ) {
-                Ok(fd) => {
-                    return Ok(Self {
-                        file: File::from(fd),
-                        hasher: Sha256::new(),
-                        written: 0,
-                        expected: key.digest,
-                        mode: key.mode,
-                        target: WriterTarget::CasUnnamed {
-                            shard_dir,
-                            dest_name,
-                        },
-                    });
-                }
-                Err(Errno::OPNOTSUPP | Errno::ISDIR) => {
-                    TMPFILE_SUPPORTED.store(false, Ordering::Relaxed);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-
-        let tmp_root = root.join(TMP_DIR_NAME);
-        fs::create_dir_all(&tmp_root)?;
-        let tmp_dir = open_dir(&tmp_root)?;
-        let tmp_name = unique_temp_name("cas");
-        let (file, guard) = create_exclusive_temp(&tmp_dir, &tmp_name)?;
-        Ok(Self {
-            file,
-            hasher: Sha256::new(),
-            written: 0,
-            expected: key.digest,
-            mode: key.mode,
-            target: WriterTarget::CasNamed {
-                tmp_dir,
-                tmp_name,
-                shard_dir,
-                dest_name,
-                guard,
-            },
-        })
-    }
-
-    /// Opens a staged writer directly in the parent directory of `dest` (for the bypass path).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `dest` has no filename/parent or the temp file cannot be created.
-    pub fn open_direct(dest: &Path, expected: Digest, mode: BlobMode) -> io::Result<Self> {
-        let parent = dest.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "direct destination path has no parent directory",
-            )
-        })?;
-        let dest_name = dest
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "direct destination filename is missing or non-UTF-8",
-                )
-            })?
-            .to_owned();
-        fs::create_dir_all(parent)?;
-        let parent_dir = open_dir(parent)?;
-        let tmp_name = unique_temp_name("bypass");
-        let (file, guard) = create_exclusive_temp(&parent_dir, &tmp_name)?;
-        Ok(Self {
-            file,
-            hasher: Sha256::new(),
-            written: 0,
-            expected,
-            mode,
-            target: WriterTarget::DirectPath {
-                parent_dir,
-                tmp_name,
-                dest_name,
-                guard,
-            },
-        })
-    }
-
-    /// Feeds `chunk` into the SHA-256 hasher and writes it to the underlying temp file.
-    ///
-    /// Fails immediately with [`VerifiedWriteError::DigestMismatch`] if total written bytes would
-    /// exceed `expected.size()`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VerifiedWriteError::DigestMismatch`] on size overflow or [`VerifiedWriteError::Io`]
-    /// on write failure.
-    pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), VerifiedWriteError> {
-        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let next_written = self
-            .written
-            .checked_add(chunk_len)
-            .ok_or(VerifiedWriteError::DigestMismatch)?;
-        if next_written > self.expected.size() {
-            return Err(VerifiedWriteError::DigestMismatch);
-        }
-        self.hasher.update(chunk);
-        self.file.write_all(chunk)?;
-        self.written = next_written;
-        Ok(())
-    }
-
-    /// Verifies exact byte length and SHA-256 digest, normalizes mtime and mode, and publishes
-    /// the file atomically.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VerifiedWriteError::DigestMismatch`] if length or hash differs (leaving nothing
-    /// visible), or [`VerifiedWriteError::Io`] on filesystem failure.
-    pub fn commit(self) -> Result<(), VerifiedWriteError> {
-        let Self {
-            file,
-            hasher,
-            written,
-            expected,
-            mode,
-            target,
-        } = self;
-
-        if written != expected.size() {
-            return Err(VerifiedWriteError::DigestMismatch);
-        }
-        let actual_hash: [u8; 32] = hasher.finalize().into();
-        if actual_hash != *expected.hash() {
-            return Err(VerifiedWriteError::DigestMismatch);
-        }
-
-        normalize_file(&file, mode)?;
-        publish_target(file, target)?;
-        Ok(())
-    }
-}
-
-fn publish_target(file: File, target: WriterTarget) -> io::Result<()> {
-    match target {
-        #[cfg(target_os = "linux")]
-        WriterTarget::CasUnnamed {
-            shard_dir,
-            dest_name,
-        } => {
-            let proc_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-            match linkat(
-                CWD,
-                proc_path.as_str(),
-                &shard_dir,
-                dest_name.as_str(),
-                AtFlags::SYMLINK_FOLLOW,
-            ) {
-                Ok(()) | Err(Errno::EXIST) => Ok(()),
-                Err(Errno::NOENT) => {
-                    TMPFILE_SUPPORTED.store(false, Ordering::Relaxed);
-                    Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "/proc/self/fd entry unavailable for O_TMPFILE linkat",
-                    ))
-                }
-                Err(error) => Err(error.into()),
-            }
-        }
-        WriterTarget::CasNamed {
-            tmp_dir,
-            tmp_name,
-            shard_dir,
-            dest_name,
-            guard,
-        } => {
-            drop(file);
-            // Prefer non-replacing link when supported so an existing hardlinked inode stays intact;
-            // fall back to atomic rename when linkat is unavailable or cross-device.
-            #[cfg(target_os = "linux")]
-            match linkat(
-                &tmp_dir,
-                tmp_name.as_str(),
-                &shard_dir,
-                dest_name.as_str(),
-                AtFlags::empty(),
-            ) {
-                Ok(()) | Err(Errno::EXIST) => {
-                    drop(guard);
-                    return Ok(());
-                }
-                Err(Errno::PERM | Errno::OPNOTSUPP | Errno::XDEV) => {}
-                Err(error) => return Err(error.into()),
-            }
-
-            renameat(&tmp_dir, tmp_name.as_str(), &shard_dir, dest_name.as_str())?;
-            guard.persist();
-            Ok(())
-        }
-        WriterTarget::DirectPath {
-            parent_dir,
-            tmp_name,
-            dest_name,
-            guard,
-        } => {
-            drop(file);
-            renameat(
-                &parent_dir,
-                tmp_name.as_str(),
-                &parent_dir,
-                dest_name.as_str(),
-            )?;
-            guard.persist();
-            Ok(())
         }
     }
 }

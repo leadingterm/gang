@@ -29,6 +29,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
+vfs-mount = { workspace = true }
+vfs-store = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
