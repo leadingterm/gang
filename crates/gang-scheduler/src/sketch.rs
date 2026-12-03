@@ -12,6 +12,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gang_config::{ActionsConfig, SiblingHistoryTuning};
 use gang_types::Percent;
 
 /// Buckets of the log2 histograms: bucket `0` for values under `1000`, bucket `i` for
@@ -436,12 +437,6 @@ impl SketchKey {
     }
 }
 
-const MIN_SIBLING_TARGETS: usize = 5;
-const MAX_SIBLING_TARGETS: usize = 16;
-const MAX_SIBLING_PERCENTILE: usize = 80;
-const MAX_SIBLING_COHORTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1023);
-const SIBLING_INDEX_BYTES: u64 = 1 << 20;
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SiblingKey {
     package: Option<Arc<str>>,
@@ -471,50 +466,86 @@ impl SiblingKey {
 
 struct SiblingIndex {
     groups: LruMap<SiblingKey, Vec<Arc<str>>>,
+    tuning: SiblingHistoryTuning,
+    payload_limit: u64,
+    slot_charge: u64,
     bytes: u64,
 }
 
-fn sibling_charge(key: &SiblingKey, targets: &[Arc<str>]) -> u64 {
-    let labels = targets
-        .iter()
-        .map(|target| target.len() + 32)
-        .sum::<usize>();
-    (256 + MAX_SIBLING_TARGETS * size_of::<Arc<str>>()
-        + labels
-        + key.mnemonic.len()
-        + key.package.as_ref().map_or(0, |package| package.len())) as u64
+/// Reserve table and slab slack even when evictions leave their backing allocations empty.
+const SIBLING_SLOT_BYTES: u64 = (4
+    * (size_of::<Option<Slot<SiblingKey, Vec<Arc<str>>>>>()
+        + size_of::<(SiblingKey, usize)>()
+        + size_of::<usize>()
+        + 1)) as u64;
+
+const fn label_charge(label: &str) -> u64 {
+    label.len() as u64 + 32
 }
 
 impl SiblingIndex {
+    fn new(tuning: SiblingHistoryTuning, allowance: u64) -> Self {
+        let affordable =
+            usize::try_from(allowance / (2 * SIBLING_SLOT_BYTES)).unwrap_or(usize::MAX);
+        let capacity = tuning
+            .max_cohorts()
+            .min(NonZeroUsize::new(affordable).unwrap_or(NonZeroUsize::MIN));
+        let slot_charge = (capacity.get() as u64 * SIBLING_SLOT_BYTES).min(allowance);
+        Self {
+            groups: LruMap::new(capacity),
+            tuning,
+            payload_limit: allowance - slot_charge,
+            slot_charge,
+            bytes: 0,
+        }
+    }
+
+    fn charge(&self, key: &SiblingKey, targets: &[Arc<str>]) -> u64 {
+        let labels = targets
+            .iter()
+            .map(|target| label_charge(target))
+            .sum::<u64>();
+        (usize::from(self.tuning.max_targets().get()) * size_of::<Arc<str>>()) as u64
+            + labels
+            + label_charge(&key.mnemonic)
+            + key.package.as_deref().map_or(0, label_charge)
+    }
+
     fn remember(&mut self, key: SiblingKey, target: &Arc<str>) {
-        if sibling_charge(&key, std::slice::from_ref(target)) > SIBLING_INDEX_BYTES {
+        if self.charge(&key, std::slice::from_ref(target)) > self.payload_limit {
             return;
         }
+        let target_limit = usize::from(self.tuning.max_targets().get());
         let mut targets = self.groups.pop(&key).map_or_else(
-            || Vec::with_capacity(MAX_SIBLING_TARGETS),
+            || Vec::with_capacity(target_limit),
             |targets| {
-                self.bytes -= sibling_charge(&key, &targets);
+                self.bytes -= self.charge(&key, &targets);
                 targets
             },
         );
         if let Some(index) = targets.iter().position(|existing| existing == target) {
             targets.remove(index);
-        } else if targets.len() == MAX_SIBLING_TARGETS {
+        } else if targets.len() == target_limit {
             targets.remove(0);
         }
         targets.push(Arc::clone(target));
-        let mut charge = sibling_charge(&key, &targets);
-        while charge > SIBLING_INDEX_BYTES {
-            targets.remove(0);
-            charge = sibling_charge(&key, &targets);
+        let mut charge = self.charge(&key, &targets);
+        let mut discard = 0;
+        for oldest in &targets {
+            if charge <= self.payload_limit {
+                break;
+            }
+            charge -= label_charge(oldest);
+            discard += 1;
         }
-        while self.bytes + charge > SIBLING_INDEX_BYTES
+        targets.drain(..discard);
+        while charge > self.payload_limit - self.bytes
             || self.groups.len() == self.groups.cap().get()
         {
             let Some((removed, members)) = self.groups.pop_lru() else {
                 break;
             };
-            self.bytes -= sibling_charge(&removed, &members);
+            self.bytes -= self.charge(&removed, &members);
         }
         self.groups.put(key, targets);
         self.bytes += charge;
@@ -756,7 +787,14 @@ impl Budget {
     /// resident quarter, 10% funds probation and the remainder splits 80/10/10.
     #[must_use]
     pub fn from_bytes(bytes: u64) -> Self {
-        let resident = bytes.saturating_sub(FIXED_BYTES) / 4;
+        Self::from_resident(Self::resident_bytes(bytes))
+    }
+
+    const fn resident_bytes(bytes: u64) -> u64 {
+        bytes.saturating_sub(FIXED_BYTES) / 4
+    }
+
+    fn from_resident(resident: u64) -> Self {
         let probation = resident / 10;
         let entries = usize::try_from((resident - probation) / ENTRY_BYTES).unwrap_or(usize::MAX);
         let tenth = entries / 10;
@@ -905,6 +943,32 @@ impl ResourceSketch {
     /// family capacity). Passing `1` yields a single deterministic `LRU` order.
     #[must_use]
     pub fn with_shards(policy: Policy, budget: Budget, window: Duration, shards: usize) -> Self {
+        let tuning = SiblingHistoryTuning::default();
+        let siblings = SiblingIndex::new(tuning, tuning.max_bytes().as_u64());
+        Self::with_index(policy, budget, window, shards, siblings)
+    }
+
+    pub(crate) fn for_actions(policy: Policy, actions: &ActionsConfig) -> Self {
+        let resident = Budget::resident_bytes(actions.history_memory_budget.as_units());
+        let tuning = actions.history_siblings;
+        let allowance = tuning.max_bytes().as_u64().min(resident / 8);
+        let budget = Budget::from_resident(resident - allowance);
+        Self::with_index(
+            policy,
+            budget,
+            actions.history_window.get(),
+            SHARDS,
+            SiblingIndex::new(tuning, allowance),
+        )
+    }
+
+    fn with_index(
+        policy: Policy,
+        budget: Budget,
+        window: Duration,
+        shards: usize,
+        siblings: SiblingIndex,
+    ) -> Self {
         let shards = shards.clamp(1, SHARDS).min(
             budget
                 .target
@@ -934,10 +998,7 @@ impl ResourceSketch {
             .collect();
         Self {
             shards: inners,
-            siblings: SiblingIndex {
-                groups: LruMap::new(MAX_SIBLING_COHORTS),
-                bytes: 0,
-            },
+            siblings,
             hasher: BuildHasherDefault::default(),
             policy,
             window,
@@ -1091,6 +1152,7 @@ impl ResourceSketch {
         {
             for group in SiblingKey::for_target(target, mnemonic)
                 .into_iter()
+                .skip(usize::from(self.siblings.groups.cap().get() == 1))
                 .flatten()
             {
                 self.siblings.remember(group, target);
@@ -1114,7 +1176,7 @@ impl ResourceSketch {
             let Some(targets) = self.siblings.groups.peek(&group) else {
                 continue;
             };
-            let mut values = [0; MAX_SIBLING_TARGETS];
+            let mut values = [0; u8::MAX as usize];
             let mut count = 0;
             for sibling in targets.iter().filter(|sibling| sibling.as_ref() != target) {
                 let key = SketchKey::Target {
@@ -1135,12 +1197,12 @@ impl ResourceSketch {
                     count += 1;
                 }
             }
-            if count >= MIN_SIBLING_TARGETS {
+            if count >= usize::from(self.siblings.tuning.min_targets().get()) {
                 let values = &mut values[..count];
-                values.sort_unstable();
-                let rank = (count * usize::from(percentile.get()).min(MAX_SIBLING_PERCENTILE))
-                    .div_ceil(100);
-                return values.get(rank.saturating_sub(1)).copied();
+                let percentile = percentile.min(self.siblings.tuning.percentile_cap());
+                let rank = (count * usize::from(percentile.get())).div_ceil(100);
+                let (_, selected, _) = values.select_nth_unstable(rank - 1);
+                return Some(*selected);
             }
         }
         None
@@ -1346,7 +1408,7 @@ impl ResourceSketch {
     /// Conservative resident memory estimate in bytes, including unused hash slots.
     #[must_use]
     pub fn charged_bytes(&self) -> u64 {
-        let mut bytes = FIXED_BYTES;
+        let mut bytes = FIXED_BYTES + self.siblings.slot_charge + self.siblings.bytes;
         for inner in &self.shards {
             bytes += inner.bytes.iter().sum::<u64>() + inner.probation_bytes;
             bytes += (inner.families.iter().map(|m| m.cap().get()).sum::<usize>()
@@ -2255,6 +2317,107 @@ mod tests {
                 .expect("target")
                 .killed_peak_memory_kb,
             122 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn resource_history_budget_charges_retained_sibling_labels() {
+        let actions = gang_config::ActionsConfig {
+            history_memory_budget: "1MiB".parse().expect("history budget"),
+            ..gang_config::ActionsConfig::default()
+        };
+        let mut learned = crate::Learned::new(&actions, &gang_config::ScalingConfig::default(), 1)
+            .expect("learned history");
+        let sketch = learned.histories_mut().resource_mut();
+        let path = "p".repeat(2048);
+        for index in 0..384 {
+            let target = format!("//{path}/pkg_{index}:cell");
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some(&target), Some("Tlc"), ""),
+                &Observation {
+                    cpu_millicores: Some(1_000),
+                    now_s: 10,
+                    ..Observation::default()
+                },
+            ));
+        }
+        let charged = sketch.charged_bytes();
+        assert!(
+            sketch.siblings.bytes > 0,
+            "the index must retain some history"
+        );
+        assert!(
+            charged >= FIXED_BYTES + sketch.siblings.bytes,
+            "charged {charged} bytes but the sibling labels alone use {} bytes",
+            sketch.siblings.bytes
+        );
+        assert!(charged + sketch.snapshot_byte_limit() <= 1024 * 1024);
+        assert!(charged <= FIXED_BYTES + Budget::resident_bytes(1024 * 1024));
+        assert!(
+            sketch.siblings.slot_charge + sketch.siblings.bytes
+                <= Budget::resident_bytes(1024 * 1024) / 8
+        );
+    }
+
+    #[test]
+    fn configured_sibling_limits_shape_the_fallback_without_changing_exact_history() {
+        use serde::Deserialize;
+        use serde::de::value::{Error, MapDeserializer};
+
+        let settings = [
+            ("min_targets", 2_u64),
+            ("max_targets", 3),
+            ("max_cohorts", 1),
+            ("percentile_cap", 50),
+        ];
+        let history_siblings = SiblingHistoryTuning::deserialize(MapDeserializer::<_, Error>::new(
+            settings.into_iter(),
+        ))
+        .expect("sibling history tuning");
+        let actions = ActionsConfig {
+            history_siblings,
+            ..ActionsConfig::default()
+        };
+        let mut sketch = ResourceSketch::for_actions(policy(0, 100, Vec::new()), &actions);
+        let mut sample = Observation {
+            cpu_millicores: Some(16_000),
+            now_s: 10,
+            ..Observation::default()
+        };
+        let oldest = SketchKey::for_attempt(Some("//pkg:first"), Some("Tlc"), "");
+        assert!(sketch.observe(oldest.clone(), &sample));
+        assert_eq!(
+            sketch.sibling_cpu("//pkg:new", "Tlc", 11),
+            None,
+            "one target cannot seed a cohort"
+        );
+        for (index, cpu) in [1_000, 2_000, 4_000].into_iter().enumerate() {
+            sample.cpu_millicores = Some(cpu);
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
+                &sample
+            ));
+        }
+        assert_eq!(
+            sketch.sibling_cpu("//pkg:new", "Tlc", 11),
+            Some(2_000),
+            "p50 of the three most recent targets"
+        );
+        assert!(sketch.observe(
+            SketchKey::for_attempt(Some("//pkg:rust"), Some("Rustc"), ""),
+            &sample
+        ));
+        assert_eq!(
+            sketch.sibling_cpu("//pkg:new", "Tlc", 11),
+            None,
+            "a single cohort can remain"
+        );
+        assert_eq!(
+            sketch
+                .lookup(&oldest, 11)
+                .expect("exact target retained")
+                .max_cpu_millicores(),
+            16_000
         );
     }
 
