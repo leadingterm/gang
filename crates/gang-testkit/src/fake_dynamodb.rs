@@ -64,6 +64,7 @@ impl FakeDynamoDb {
     }
 
     /// Holds the next request until released, reporting when it arrives.
+    #[must_use]
     pub fn hold_next_request(
         &self,
     ) -> (
