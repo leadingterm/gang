@@ -231,7 +231,7 @@ mod tests {
         });
         let client = OwnedClient {
             inner,
-            owner: data.handle().clone(),
+            owner: control.handle().clone(),
         };
         let mut components = RuntimeComponentsBuilder::for_tests();
         components.set_time_source(None);

@@ -22,28 +22,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-nix
       - uses: ./.github/actions/setup-bazel
         with:
           cache-job: linux-x86_64
-      - name: Repin test feature
+      - name: Repeat runtime tests
         run: |
-          CARGO_BAZEL_REPIN=true bazel mod deps --lockfile_mode=update
-          git diff -- Cargo.lock Cargo.Bazel.lock MODULE.bazel.lock
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: runtime-test-lockfiles
-          path: |
-            Cargo.lock
-            Cargo.Bazel.lock
-            MODULE.bazel.lock
-          retention-days: 1
-      - name: Check connector runtime mutation
-        run: |
-          bazel test --config=ci -c fastbuild //crates/gang-aws-sdk:gang_aws_sdk_unit_test
+          bazel test --config=ci -c fastbuild --runs_per_test=50 //crates/gang-aws-sdk:gang_aws_sdk_unit_test //crates/gang-dynamodb:gang_dynamodb_unit_test
       - name: Run PR preflight
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
