@@ -487,6 +487,18 @@ impl ZstdDecoder {
         Ok(())
     }
 
+    /// Releases the underlying libzstd decoder context and scratch buffer at a frame boundary.
+    ///
+    /// Preserves cumulative decoded byte accounting and any buffered header bytes for the next
+    /// frame so callers can drop held memory permits before blocking to reserve a larger frame
+    /// window without holding and waiting on the byte budget.
+    pub fn release_for_next_frame(&mut self) {
+        if self.frame_remaining == 0 {
+            self.decoder = None;
+            self.scratch = Vec::new();
+        }
+    }
+
     fn ensure_initialized(&mut self) -> Result<(), PortError> {
         if self.decoder.is_none() {
             let mut decoder = Decoder::new().map_err(PortError::backend)?;
@@ -1139,5 +1151,76 @@ mod tests {
             ))))),
         );
         assert_digest_mismatch(&id_bad.collect().await);
+    }
+
+    #[test]
+    fn release_for_next_frame_preserves_split_header_and_limit() {
+        use super::{FrameBudget, STREAM_CHUNK_BYTES, ZstdDecoder};
+
+        let first_plain = b"first-small-frame";
+        let second_plain = vec![b'z'; 4096];
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&compress_zstd(first_plain, DEFAULT_ZSTD_LEVEL).expect("frame 1"));
+        let frame2_start = wire.len();
+        wire.extend_from_slice(&compress_zstd(&second_plain, DEFAULT_ZSTD_LEVEL).expect("frame 2"));
+
+        let total_len = (first_plain.len() + second_plain.len()) as u64;
+        let mut decoder = ZstdDecoder::new(
+            total_len,
+            std::num::NonZeroUsize::MIN.saturating_add(STREAM_CHUNK_BYTES - 1),
+        )
+        .expect("decoder");
+
+        let FrameBudget::Ready { consumed: 0, .. } =
+            decoder.prepare_frame(&wire[..frame2_start]).expect("f1")
+        else {
+            panic!("frame 1 header should be ready");
+        };
+        let mut out = Vec::new();
+        let mut rest = &wire[..frame2_start];
+        while !rest.is_empty() {
+            let (used, plain) = decoder.decode(rest).expect("decode f1");
+            out.extend_from_slice(plain);
+            rest = &rest[used..];
+        }
+        assert!(decoder.needs_header());
+        assert_eq!(out, first_plain);
+
+        // Feed Frame 2 with a split header, release decoder state at the boundary, then finish.
+        let FrameBudget::NeedMore { consumed } = decoder
+            .prepare_frame(&wire[frame2_start..frame2_start + 3])
+            .expect("split header part 1")
+        else {
+            panic!("3 bytes is not a full header");
+        };
+        assert_eq!(consumed, 3);
+        let FrameBudget::Ready {
+            consumed,
+            required_bytes,
+        } = decoder
+            .prepare_frame(&wire[frame2_start + 3..])
+            .expect("split header part 2")
+        else {
+            panic!("frame 2 header should complete");
+        };
+        assert!(required_bytes > decoder.fixed_state_bytes());
+
+        decoder.release_for_next_frame();
+        assert!(decoder.decoder.is_none());
+        assert!(decoder.scratch.is_empty());
+
+        let mut rest2 = &wire[frame2_start + 3 + consumed..];
+        while !rest2.is_empty() || !decoder.frame_complete() {
+            let (used, plain) = decoder.decode(rest2).expect("decode f2");
+            out.extend_from_slice(plain);
+            rest2 = &rest2[used..];
+            if used == 0 && plain.is_empty() {
+                break;
+            }
+        }
+        assert!(decoder.frame_complete());
+        assert_eq!(out.len(), first_plain.len() + second_plain.len());
+        assert_eq!(&out[..first_plain.len()], first_plain);
+        assert_eq!(&out[first_plain.len()..], second_plain.as_slice());
     }
 }

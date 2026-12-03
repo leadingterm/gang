@@ -1117,11 +1117,12 @@ When `health_listen` is configured, every controller binds the plaintext health 
   Unary response reservations cover the simultaneous response and its encoded copy;
   after encoding, only the outbound bytes are held through trailers. ByteStream
   writes and streamed responses use working chunk or page reservations, not the whole
-  transfer; a compressed ByteStream write also reserves its Zstd decoder window
-  (bounded by the frame's content size when present) and fixed decoder state on the
-  admitted lane upon parsing the frame header and holds them until the stream ends.
-  Transport buffers, non-streaming codec overhead, and the upload writer limit are
-  separate.
+  transfer; a compressed ByteStream write reserves its Zstd decoder window (bounded by
+  the frame's content size when present), fixed decoder state, and working chunk
+  atomically on the admitted lane upon parsing the frame header, releasing all held
+  permits before any blocking reservation and freeing the decoder once decompression
+  completes. Transport buffers, non-streaming codec overhead, and the upload writer
+  limit are separate.
 
   Startup rejects a budget smaller than one maximum gRPC request plus its largest
   supported working reservation, including BatchRead's codec output and response metadata.

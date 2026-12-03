@@ -210,11 +210,11 @@ impl CacheAdmission {
         result.ok()
     }
 
-    pub(crate) async fn wait_for_bytes(
+    pub(crate) async fn wait_for_bytes<T>(
         &self,
         class: CacheClass,
-        reservation: impl Future<Output = Result<BlobPermit, Status>>,
-    ) -> Result<BlobPermit, Status> {
+        reservation: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
         self.bounded_wait(class, WaitResource::Bytes, reservation)
             .await
             .ok_or_else(|| self.refuse(class, WaitResource::Bytes, RefusalReason::Expired))?
@@ -928,6 +928,214 @@ mod tests {
             Code::InvalidArgument
         );
         assert_eq!(budget.granted(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_tight_budget_zstd_writes_complete_without_self_deadlock() {
+        let make_payload = |mut state: u32| -> Bytes {
+            let mut bytes = vec![0_u8; 256 * 1024];
+            for chunk in bytes.chunks_mut(4) {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+            }
+            Bytes::from(bytes)
+        };
+        let payload_a = make_payload(29);
+        let payload_b = make_payload(31);
+        let digest_a = Digest::from_bytes(&payload_a);
+        let digest_b = Digest::from_bytes(&payload_b);
+        let wire_a =
+            gang_cas::compress_zstd(&payload_a, gang_cas::DEFAULT_ZSTD_LEVEL).expect("compress a");
+        let wire_b =
+            gang_cas::compress_zstd(&payload_b, gang_cas::DEFAULT_ZSTD_LEVEL).expect("compress b");
+
+        let capacity = NonZeroBytes::kib(768);
+        let (router, _clock, store, budget) =
+            zstd_write_fixture(capacity, 50, &global::meter("gang.cache.admission"));
+
+        let make_frames = |id: &str, digest: Digest, wire: &Bytes| -> Vec<Bytes> {
+            let name = format!("uploads/{id}/compressed-blobs/zstd/{digest}");
+            let mut frames = Vec::new();
+            let mut offset = 0_i64;
+            for start in (0..wire.len()).step_by(16 * 1024) {
+                let end = (start + 16 * 1024).min(wire.len());
+                frames.push(frame_message(&WriteRequest {
+                    resource_name: if start == 0 {
+                        name.clone()
+                    } else {
+                        String::new()
+                    },
+                    write_offset: offset,
+                    data: wire.slice(start..end),
+                    finish_write: end == wire.len(),
+                }));
+                offset += i64::try_from(end - start).expect("chunk offset");
+            }
+            frames
+        };
+
+        let frames_a = make_frames("tight-a", digest_a, &wire_a);
+        let frames_b = make_frames("tight-b", digest_b, &wire_b);
+        assert!(frames_a.len() > 2 && frames_b.len() > 2);
+
+        let (send_a, recv_a) = futures::channel::mpsc::unbounded::<Result<Bytes, Infallible>>();
+        let (send_b, recv_b) = futures::channel::mpsc::unbounded::<Result<Bytes, Infallible>>();
+
+        // 1. Stream A sends its first frame, acquires its decoder window, and buffers decoded output.
+        send_a
+            .unbounded_send(Ok(frames_a[0].clone()))
+            .expect("send a[0]");
+        let mut write_a = std::pin::pin!(
+            router
+                .clone()
+                .oneshot(grpc_request(BYTESTREAM_WRITE, Body::from_stream(recv_a)))
+        );
+        assert!(poll!(write_a.as_mut()).is_pending());
+
+        // 2. Stream B sends its first frame and queues on the FIFO byte semaphore while A holds its
+        //    decoder window, absorbing all remaining unreserved permits.
+        send_b
+            .unbounded_send(Ok(frames_b[0].clone()))
+            .expect("send b[0]");
+        let mut write_b = std::pin::pin!(
+            router.oneshot(grpc_request(BYTESTREAM_WRITE, Body::from_stream(recv_b)))
+        );
+        assert!(poll!(write_b.as_mut()).is_pending());
+        assert_eq!(
+            budget.available(),
+            0,
+            "queued stream B must saturate remaining permits to exercise hold-and-wait"
+        );
+
+        // 3. Stream A receives the rest of its frames and finishes. Without hold-and-wait, A must
+        //    complete immediately without advancing the clock or waiting behind B.
+        for frame in &frames_a[1..] {
+            send_a.unbounded_send(Ok(frame.clone())).expect("send a");
+        }
+        drop(send_a);
+        let Poll::Ready(Ok(mut resp_a)) = poll!(write_a.as_mut()) else {
+            panic!("stream A deadlocked waiting for chunk/replay bytes behind queued stream B");
+        };
+        assert_admitted(&resp_a);
+        let written_a: WriteResponse = expect_message(resp_a.body_mut()).await;
+        assert_eq!(
+            written_a.committed_size,
+            i64::try_from(wire_a.len()).expect("wire a len")
+        );
+        drop(resp_a);
+
+        // 4. Stream B now owns the tight budget and completes cleanly once its frames arrive.
+        for frame in &frames_b[1..] {
+            send_b.unbounded_send(Ok(frame.clone())).expect("send b");
+        }
+        drop(send_b);
+        let Poll::Ready(Ok(mut resp_b)) = poll!(write_b.as_mut()) else {
+            panic!("stream B did not complete after stream A released the budget");
+        };
+        assert_admitted(&resp_b);
+        let written_b: WriteResponse = expect_message(resp_b.body_mut()).await;
+        assert_eq!(
+            written_b.committed_size,
+            i64::try_from(wire_b.len()).expect("wire b len")
+        );
+        drop(resp_b);
+
+        assert_eq!(store.get_bytes(digest_a), Some(payload_a));
+        assert_eq!(store.get_bytes(digest_b), Some(payload_b));
+        assert_eq!(budget.granted(), 0);
+        assert_eq!(budget.available(), budget.capacity());
+    }
+
+    #[tokio::test]
+    async fn multiframe_zstd_window_growth_releases_before_waiting() {
+        let frame1_plain = Bytes::from(vec![b'a'; 1024]);
+        let frame2_plain = Bytes::from(vec![b'b'; 256 * 1024]);
+        let mut full_payload = Vec::with_capacity(frame1_plain.len() + frame2_plain.len());
+        full_payload.extend_from_slice(&frame1_plain);
+        full_payload.extend_from_slice(&frame2_plain);
+        let full_payload = Bytes::from(full_payload);
+        let digest = Digest::from_bytes(&full_payload);
+
+        let frame1_wire =
+            gang_cas::compress_zstd(&frame1_plain, gang_cas::DEFAULT_ZSTD_LEVEL).expect("f1");
+        let frame2_wire =
+            gang_cas::compress_zstd(&frame2_plain, gang_cas::DEFAULT_ZSTD_LEVEL).expect("f2");
+        let mut combined_wire = Vec::with_capacity(frame1_wire.len() + frame2_wire.len());
+        combined_wire.extend_from_slice(&frame1_wire);
+        combined_wire.extend_from_slice(&frame2_wire);
+        let combined_wire = Bytes::from(combined_wire);
+
+        // Size budget to fit Frame 2's decoder + 64 KiB work chunk, with zero room for a peer.
+        let mut probe = gang_cas::ZstdDecoder::new(
+            digest.size(),
+            NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
+        )
+        .expect("probe");
+        let gang_cas::FrameBudget::Ready {
+            required_bytes: frame2_bytes,
+            ..
+        } = probe.prepare_frame(&frame2_wire).expect("f2 header")
+        else {
+            panic!("complete frame 2");
+        };
+        let capacity =
+            NonZeroBytes::new((frame2_bytes + 64 * 1024).into()).expect("nonzero capacity");
+        let (router, _clock, store, budget) =
+            zstd_write_fixture(capacity, 50, &global::meter("gang.cache.admission"));
+
+        let (send, recv) = futures::channel::mpsc::unbounded::<Result<Bytes, Infallible>>();
+        let name = format!("uploads/multiframe-grow/compressed-blobs/zstd/{digest}");
+        // 1. Send Frame 1 (small window) and keep stream open.
+        send.unbounded_send(Ok(frame_message(&WriteRequest {
+            resource_name: name,
+            write_offset: 0,
+            data: frame1_wire.clone(),
+            finish_write: false,
+        })))
+        .expect("send frame 1");
+        let mut upload =
+            std::pin::pin!(router.oneshot(grpc_request(BYTESTREAM_WRITE, Body::from_stream(recv))));
+        assert!(poll!(upload.as_mut()).is_pending());
+        let after_f1 = budget.granted();
+        assert!(after_f1 > 0 && after_f1 < capacity.as_u64());
+
+        // 2. Queue a competing full-capacity waiter on the FIFO semaphore so Frame 2's
+        //    `try_acquire_pair` fails and must release all held permits before blocking.
+        let mut peer = std::pin::pin!(budget.acquire(capacity.as_u64()));
+        assert!(poll!(peer.as_mut()).is_pending());
+        assert_eq!(budget.available(), 0);
+
+        // 3. Deliver Frame 2 (larger window). The upload must flush its buffer and release Frame 1's
+        //    decoder + work permits before blocking, immediately unblocking `peer`!
+        send.unbounded_send(Ok(frame_message(&WriteRequest {
+            resource_name: String::new(),
+            write_offset: i64::try_from(frame1_wire.len()).expect("f1 offset"),
+            data: frame2_wire,
+            finish_write: true,
+        })))
+        .expect("send frame 2");
+        drop(send);
+        assert!(poll!(upload.as_mut()).is_pending());
+        let Poll::Ready(Ok(peer_permit)) = poll!(peer.as_mut()) else {
+            panic!("Frame 2 growth did not release Frame 1 permits before waiting");
+        };
+        assert_eq!(peer_permit.bytes(), capacity.as_u64());
+
+        // 4. Releasing `peer_permit` allows Frame 2 to reserve its larger window and finish.
+        drop(peer_permit);
+        let Poll::Ready(Ok(mut resp)) = poll!(upload.as_mut()) else {
+            panic!("upload did not complete after peer released budget");
+        };
+        assert_admitted(&resp);
+        let written: WriteResponse = expect_message(resp.body_mut()).await;
+        assert_eq!(
+            written.committed_size,
+            i64::try_from(combined_wire.len()).expect("combined len")
+        );
+        drop(resp);
+        assert_eq!(store.get_bytes(digest), Some(full_payload));
+        assert_eq!(budget.granted(), 0);
+        assert_eq!(budget.available(), budget.capacity());
     }
 
     #[tokio::test]

@@ -298,6 +298,87 @@ impl InflightBlobBudget {
         self.wait_for_bytes(reservation).await
     }
 
+    pub(crate) async fn acquire_pair(
+        &self,
+        first: u64,
+        second: u64,
+    ) -> Result<(BlobPermit, BlobPermit), Status> {
+        if let Some(pair) = self.try_acquire_pair(first, second)? {
+            return Ok(pair);
+        }
+        let (first_units, second_units, total_units) = self.pair_units(first, second)?;
+        let reservation = async {
+            let mut wake_intake = WakeIntakeOnCancel(Some(&self.inner.released));
+            let permit = Arc::clone(&self.inner.permits)
+                .acquire_many_owned(total_units)
+                .await
+                .map_err(|_| Status::unavailable("in-flight byte pool closed"))?;
+            wake_intake.0 = None;
+            Ok(self.split_pair(first, first_units, second, second_units, permit))
+        };
+        self.wait_for_bytes(reservation).await
+    }
+
+    pub(crate) fn try_acquire_pair(
+        &self,
+        first: u64,
+        second: u64,
+    ) -> Result<Option<(BlobPermit, BlobPermit)>, Status> {
+        let (first_units, second_units, total_units) = self.pair_units(first, second)?;
+        if total_units == 0 {
+            return Ok(Some((self.wrap(0, None), self.wrap(0, None))));
+        }
+        match Arc::clone(&self.inner.permits).try_acquire_many_owned(total_units) {
+            Ok(permit) => Ok(Some(self.split_pair(
+                first,
+                first_units,
+                second,
+                second_units,
+                permit,
+            ))),
+            Err(TryAcquireError::NoPermits) => Ok(None),
+            Err(TryAcquireError::Closed) => Err(Status::unavailable("in-flight byte pool closed")),
+        }
+    }
+
+    fn pair_units(&self, first: u64, second: u64) -> Result<(u32, u32, u32), Status> {
+        let first_units = self.inner.units_for(first)?;
+        let second_units = self.inner.units_for(second)?;
+        let max_units = u32::try_from(self.inner.capacity / self.inner.unit).unwrap_or(u32::MAX);
+        let total_units = first_units
+            .checked_add(second_units)
+            .filter(|total| *total <= max_units)
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "requested {} in-flight blob bytes exceeds budget capacity of {} bytes",
+                    first.saturating_add(second),
+                    self.inner.capacity
+                ))
+            })?;
+        Ok((first_units, second_units, total_units))
+    }
+
+    fn split_pair(
+        &self,
+        first: u64,
+        first_units: u32,
+        second: u64,
+        second_units: u32,
+        mut permit: OwnedSemaphorePermit,
+    ) -> (BlobPermit, BlobPermit) {
+        if first_units == 0 {
+            return (self.wrap(0, None), self.wrap(second, Some(permit)));
+        }
+        if second_units == 0 {
+            return (self.wrap(first, Some(permit)), self.wrap(0, None));
+        }
+        let second_permit = permit.split(second_units as usize);
+        (
+            self.wrap(first, Some(permit)),
+            self.wrap(second, second_permit),
+        )
+    }
+
     pub(crate) async fn acquire_intake(&self, bytes: u64) -> Result<BlobPermit, Status> {
         let units = self.inner.units_for(bytes)?;
         if units == 0 {
@@ -330,10 +411,10 @@ impl InflightBlobBudget {
         self.wait_for_bytes(reservation).await
     }
 
-    async fn wait_for_bytes(
+    async fn wait_for_bytes<T>(
         &self,
-        reservation: impl std::future::Future<Output = Result<BlobPermit, Status>>,
-    ) -> Result<BlobPermit, Status> {
+        reservation: impl std::future::Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
         match &self.public {
             Some(public) => {
                 public
@@ -2700,5 +2781,42 @@ mod tests {
         assert_eq!(budget.capacity() - budget.available(), 1024);
         drop(permit);
         assert_eq!(budget.available(), budget.capacity());
+    }
+
+    #[tokio::test]
+    async fn acquire_pair_accounts_units_and_rejects_oversized_pairs() {
+        let budget = InflightBlobBudget::new(NonZeroBytes::new(100.into()).expect("budget"));
+        let (first, second) = budget.acquire_pair(60, 40).await.expect("exact pair fit");
+        assert_eq!(first.bytes(), 60);
+        assert_eq!(second.bytes(), 40);
+        assert_eq!(budget.available(), 0);
+        assert_eq!(budget.granted(), 100);
+        drop(first);
+        assert_eq!(budget.available(), 60);
+        assert_eq!(budget.granted(), 40);
+        drop(second);
+        assert_eq!(budget.available(), 100);
+        assert_eq!(budget.granted(), 0);
+
+        let err = budget
+            .acquire_pair(61, 40)
+            .await
+            .expect_err("sum exceeding capacity must fail precondition");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // Multi-unit scaling rounds each element independently and checks their unit sum.
+        let large = u64::from(u32::MAX) + 2;
+        let scaled = InflightBlobBudget::new(NonZeroBytes::new(large.into()).expect("large"));
+        let (a, b) = scaled
+            .acquire_pair(1025, 1)
+            .await
+            .expect("pair with KiB units");
+        assert_eq!(scaled.granted(), 3072);
+        assert_eq!(scaled.capacity() - scaled.available(), 3072);
+        drop(a);
+        assert_eq!(scaled.granted(), 1024);
+        drop(b);
+        assert_eq!(scaled.granted(), 0);
+        assert_eq!(scaled.available(), scaled.capacity());
     }
 }
