@@ -1512,6 +1512,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn misconfigured_stores_produce_failed_precondition_completions() {
+        let staging = StagingError::Store(PortError::config("invalid cache configuration"));
+        let upload = UploadError::Store(PortError::config("invalid cache configuration"));
+        assert_eq!(
+            staging_error_status(&staging).code,
+            rpc_proto::Code::FailedPrecondition as i32
+        );
+        assert_eq!(
+            upload_error_status(&upload).code,
+            rpc_proto::Code::FailedPrecondition as i32
+        );
+    }
+
+    #[test]
+    fn store_backend_failures_produce_unknown_completions() {
+        let staging = StagingError::Store(PortError::backend("missing attempt reservation"));
+        let upload = UploadError::Store(PortError::backend("invalid backend state"));
+        assert_eq!(
+            staging_error_status(&staging).code,
+            rpc_proto::Code::Unknown as i32
+        );
+        assert_eq!(
+            upload_error_status(&upload).code,
+            rpc_proto::Code::Unknown as i32
+        );
+    }
+
+    #[test]
+    fn staging_io_failure_produces_unavailable_completion() {
+        let error = StagingError::Io {
+            path: "/test/sandbox/input".into(),
+            source: std::io::ErrorKind::WouldBlock.into(),
+        };
+        assert_eq!(
+            staging_error_status(&error).code,
+            rpc_proto::Code::Unavailable as i32
+        );
+    }
+
+    #[test]
+    fn upload_io_failure_produces_unavailable_completion() {
+        let error = UploadError::Io {
+            path: "/test/sandbox/output".into(),
+            source: std::io::ErrorKind::Interrupted.into(),
+        };
+        assert_eq!(
+            upload_error_status(&error).code,
+            rpc_proto::Code::Unavailable as i32
+        );
+    }
+
+    #[test]
     fn runner_infrastructure_failures_produce_unavailable_completions() {
         let errors = [
             RunnerError::Io(gang_os::PathIo::new(
