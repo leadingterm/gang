@@ -9,7 +9,7 @@ yq -er '.jobs.locate.steps[] | select(.name == "Find the CI run to release") | .
 validation="$scratch/validate.sh"
 yq -er '.jobs.locate.steps[] | select(.name == "Validate release changelog") | .run' "$script_dir/../.github/workflows/release.yml" >"$validation"
 selector="$scratch/binaries.sh"
-yq -er '.jobs.publish.steps[] | select(.name == "Select available CI binaries") | .run' "$script_dir/../.github/workflows/release.yml" >"$selector"
+yq -er '.jobs.publish.steps[] | select(.name == "Select qualified CI inputs") | .run' "$script_dir/../.github/workflows/release.yml" >"$selector"
 [[ $(yq -er '.jobs.publish.steps[] | select(.id == "binaries") | .env.RUN_ID' "$script_dir/../.github/workflows/release.yml") == "\${{ needs.locate.outputs.run-id }}" ]]
 [[ $(yq -er '.jobs.publish.steps[] | select(.with["artifact-ids"]) | .with["artifact-ids"]' "$script_dir/../.github/workflows/release.yml") == "\${{ steps.binaries.outputs.artifact-ids }}" ]]
 [[ $(yq -er '.jobs.publish.steps[] | select(.with["artifact-ids"]) | .with["run-id"]' "$script_dir/../.github/workflows/release.yml") == "\${{ needs.locate.outputs.run-id }}" ]]
@@ -49,6 +49,7 @@ yq -o=json '.jobs' "$workflow" | jq -e '
     and ($jobs.locate.permissions == {"actions":"read", "contents":"read"})
     and ([$jobs.locate.steps[] | select((.uses // "") | startswith("actions/checkout@")) | .with] == [{"ref":"${{ github.sha }}", "fetch-depth":0, "persist-credentials":false}])
     and ([$jobs.locate.steps[] | select(.id == "ci") | [.env.GH_TOKEN, .env.GH_REPO, .env.SHA]] == [["${{ github.token }}", "${{ github.repository }}", "${{ github.sha }}"]])
+    and ([$jobs.locate.steps[] | select(.name == "Require the latest published predecessor") | [."if", .env.GH_TOKEN, .env.TAG, .run]] == [["github.event_name == '\''push'\''", "${{ github.token }}", "${{ github.ref_name }}", "python3 tools/release_predecessor.py check --candidate \"$TAG\""]])
     and ([$jobs.locate.steps[] | select(.name == "Validate release changelog") | [."if", .env.RELEASE_COMMIT, .env.TAG, .env.CHANGELOG, .env.SECTION]] == [["${{ github.event_name == '\''push'\'' }}", "${{ github.sha }}", "${{ github.ref_name }}", "${{ runner.temp }}/validated-changelog.md", "${{ runner.temp }}/validated-section.md"]])
     and (([$jobs.locate.steps[] | .name // .uses] | index("Validate release changelog")) > ([$jobs.locate.steps[] | .uses // .name] | map(startswith("actions/checkout@")) | index(true)))
     and (([$jobs.locate.steps[] | .name] | index("Validate release changelog")) < ([$jobs.locate.steps[] | .name] | index("Find the CI run to release")))
@@ -147,15 +148,22 @@ gh() {
   local x86='{"id":1,"name":"gang-x86_64-unknown-linux-musl","expired":false}'
   local arm=',{"id":2,"name":"gang-aarch64-unknown-linux-musl","expired":false}'
   local darwin=',{"id":3,"name":"gang-aarch64-apple-darwin","expired":false}'
+  local fixture=',{"id":4,"name":"gang-upgrade-fixture","expired":false}'
   if [[ $CASE == missing_artifact ]]; then arm=''; fi
   if [[ $CASE == expired_artifact ]]; then x86='{"id":1,"name":"gang-x86_64-unknown-linux-musl","expired":true}'; fi
   if [[ $CASE == no_darwin ]]; then darwin=''; fi
   if [[ $CASE == expired_darwin ]]; then darwin=',{"id":3,"name":"gang-aarch64-apple-darwin","expired":true}'; fi
-  printf '{"artifacts":[%s%s%s]}\n' "$x86" "$arm" "$darwin"
+  case "$CASE" in
+    missing_fixture) fixture='' ;;
+    expired_fixture) fixture=',{"id":4,"name":"gang-upgrade-fixture","expired":true}' ;;
+    duplicate_fixture) fixture+=$fixture ;;
+    duplicate_id) fixture=',{"id":2,"name":"gang-upgrade-fixture","expired":false}' ;;
+  esac
+  printf '{"artifacts":[%s%s%s%s]}\n' "$x86" "$arm" "$darwin" "$fixture"
 }
 export -f gh
 export RUN_ID=202
-for scenario in direct:1,2,3 no_darwin:1,2 expired_darwin:1,2 missing_artifact:fail expired_artifact:fail artifact_api_failure:fail invalid_artifacts:fail; do
+for scenario in direct:1,2,3,4 no_darwin:1,2,4 expired_darwin:1,2,4 missing_artifact:fail expired_artifact:fail artifact_api_failure:fail invalid_artifacts:fail missing_fixture:fail expired_fixture:fail duplicate_fixture:fail duplicate_id:fail; do
   export CASE=${scenario%:*}
   expected=${scenario#*:}
   : >"$GITHUB_OUTPUT"

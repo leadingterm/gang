@@ -141,9 +141,8 @@ predecessor(
 )
 
 predecessor(
-    name = "gang_n1_source",
+    name = "gang_n1_fixture",
     dev_dependency = True,
-    source_build = UPGRADE_SOURCE_BUILD,
 )
 
 http_archive(

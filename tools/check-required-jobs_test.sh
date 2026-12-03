@@ -195,6 +195,9 @@ reset_fixtures
 yq -i '.jobs.e2e-published-upgrades.runs-on = "ubuntu-24.04-arm"' "$fixture"
 expect failure 'published upgrades require x86 runners' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
+yq -i 'del(.jobs.linux-x86_64-bundle.steps[] | select(.with.name == "gang-upgrade-fixture"))' "$fixture"
+expect failure 'release fixture must come from the x86 bundle' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
 yq -i '(.jobs.lint-checks.steps[] | select(.run == "tools/lint.sh --portable") | .run) = "true"' "$fixture"
 expect failure 'queue lint executes portable lint' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures

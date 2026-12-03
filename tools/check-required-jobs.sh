@@ -94,6 +94,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
       | require([.steps[]? | select(.uses == "./.github/actions/upload-gang")] | length == 1; "bundle must upload gang")
       | require([.steps[]? | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == ("e2e-harness-" + $arch) and .with."if-no-files-found" == "error")] | length == 1; "bundle must export its harness"))
   | $jobs["linux-x86_64-bundle"]
+  | require([.steps[]? | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.with.name == "gang-upgrade-fixture" and .with.path == "${{ runner.temp }}/gang-upgrade-fixture.json" and .with."if-no-files-found" == "error")] | length == 1; "bundle must export the required release fixture")
   | require([.steps[]? | select(.name == "Build gang and e2e harness" and (.run | contains("//crates/gang-e2e:action_network")))] | length == 1; "bundle must build action network")
   | require([.steps[]? | select(.with.name == "action-network-x86_64" and .with.path == "${{ runner.temp }}/action_network" and .with."if-no-files-found" == "error")] | length == 1; "bundle must upload action network")
   | require([.steps[]? | select(.name == "Collect action network binary" and (.run | contains("//crates/gang-e2e:action_network")))] | length == 1; "bundle must collect action network")

@@ -1,4 +1,4 @@
-"""Download the pinned predecessor's release artifact or deployment source."""
+"""Materialize a checksum-pinned predecessor release input."""
 
 def _predecessor_impl(ctx):
     pin = json.decode(ctx.read(ctx.attr.pin))
@@ -13,16 +13,13 @@ def _predecessor_impl(ctx):
         ctx.file("BUILD.bazel", 'exports_files(["gang"])\n')
         return ctx.repo_metadata(reproducible = True)
 
-    ctx.download_and_extract(
-        url = "https://codeload.github.com/leadingterm/gang/tar.gz/refs/tags/" + tag,
-        sha256 = pin["source"],
-        type = "tar.gz",
-        stripPrefix = "gang-" + tag[1:],
-    )
-    result = ctx.execute(["find", "infra", "configs", "-type", "f", "(", "-name", "BUILD", "-o", "-name", "BUILD.bazel", ")", "-delete"])
-    if result.return_code:
-        fail("could not expose predecessor deployment sources: " + result.stderr)
-    ctx.file("BUILD.bazel", ctx.attr.source_build)
+    bootstrap = pin.get("bootstrap")
+    if bootstrap != None:
+        url = "file://" + str(ctx.path(Label("//bazel/releases:" + bootstrap)))
+    else:
+        url = "https://github.com/leadingterm/gang/releases/download/{}/gang-upgrade-fixture.json".format(tag)
+    ctx.download(url = url, output = "gang-upgrade-fixture.json", sha256 = pin["fixture"])
+    ctx.file("BUILD.bazel", 'exports_files(["gang-upgrade-fixture.json"])\n')
     return ctx.repo_metadata(reproducible = True)
 
 predecessor = repository_rule(
@@ -30,6 +27,5 @@ predecessor = repository_rule(
     attrs = {
         "arch": attr.string(values = ["", "aarch64", "x86_64"]),
         "pin": attr.label(default = "//bazel/releases:predecessor.json"),
-        "source_build": attr.string(),
     },
 )

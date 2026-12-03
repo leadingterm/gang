@@ -10,47 +10,60 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.request import urlopen
+
+from changelog import ChangelogError, version
 
 
 REPOSITORY = "leadingterm/gang"
 PIN = Path(__file__).resolve().parents[1] / "bazel/releases/predecessor.json"
 ARCHITECTURES = ("aarch64", "x86_64")
-VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+FIXTURE = "gang-upgrade-fixture.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-def release_version(tag: str) -> tuple[int, ...]:
-    match = VERSION.fullmatch(tag)
-    if not match:
+def release_version(tag: str) -> tuple[int, int, int]:
+    major, minor, patch, prerelease = version(tag)
+    if prerelease is not None:
         raise ValueError(f"expected a stable release tag, got {tag!r}")
-    return tuple(map(int, match.groups()))
+    return major, minor, patch
 
 
-def parse_checksums(sums: str) -> dict[str, str]:
-    assets = {f"gang-{arch}-unknown-linux-musl": arch for arch in ARCHITECTURES}
+def parse_checksums(sums: str, *, require_fixture: bool = True) -> dict[str, str]:
+    assets = {f"gang-{arch}-unknown-linux-musl" for arch in ARCHITECTURES}
+    required = assets | ({FIXTURE} if require_fixture else set())
     digests = {}
     for line in sums.splitlines():
         words = line.split()
-        if len(words) != 2 or words[1] not in assets:
+        if len(words) != 2 or words[1] not in assets | {FIXTURE}:
             continue
         digest, asset = words
-        arch = assets[asset]
-        if arch in digests or not SHA256.fullmatch(digest):
+        if asset in digests or not SHA256.fullmatch(digest):
             raise ValueError(f"duplicate or invalid SHA256SUMS entry for {asset}")
-        digests[arch] = digest
-    for asset, arch in assets.items():
-        if arch not in digests:
+        digests[asset] = digest
+    for asset in sorted(required):
+        if asset not in digests:
             raise ValueError(f"SHA256SUMS lacks {asset}")
     return digests
 
 
-def prepare(pin: Path, tag: str, sums: str, source_digest: str) -> None:
+def bootstrap_digest(pin: Path, tag: str, asset: str) -> str:
+    if asset != f"{tag}-fixture.json":
+        raise ValueError("invalid local predecessor fixture name")
+    return hashlib.sha256(pin.with_name(asset).read_bytes()).hexdigest()
+
+
+def prepare(pin: Path, tag: str, sums: str) -> None:
     release_version(tag)
-    if not SHA256.fullmatch(source_digest):
-        raise ValueError("invalid source archive SHA-256")
-    digests = parse_checksums(sums)
-    data = {"tag": tag, "binaries": {arch: digests[arch] for arch in ARCHITECTURES}, "source": source_digest}
+    current = json.loads(pin.read_text(encoding="utf-8")) if pin.exists() else {}
+    bootstrap = current.get("bootstrap") if current.get("tag") == tag else None
+    digests = parse_checksums(sums, require_fixture=bootstrap is None)
+    binaries = {arch: digests[f"gang-{arch}-unknown-linux-musl"] for arch in ARCHITECTURES}
+    data = {"tag": tag, "binaries": binaries}
+    if FIXTURE in digests:
+        data["fixture"] = digests[FIXTURE]
+    elif bootstrap is not None:
+        check(pin, tag)
+        data.update(fixture=current["fixture"], bootstrap=bootstrap)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=pin.parent, delete=False) as staged:
         path = Path(staged.name)
         try:
@@ -68,21 +81,14 @@ def check(pin: Path, latest: str, candidate: str | None = None) -> None:
     data = json.loads(pin.read_text(encoding="utf-8"))
     if data.get("tag") != latest:
         raise ValueError(f"latest published release is {latest}; advance the Gate 2 predecessor pin")
-    if candidate is not None and release_version(candidate) <= latest_version:
+    if "bootstrap" in data and bootstrap_digest(pin, latest, data["bootstrap"]) != data.get("fixture"):
+        raise ValueError("local predecessor fixture digest does not match the pin")
+    if candidate is not None and version(candidate)[:3] <= latest_version:
         raise ValueError(f"candidate {candidate} is not newer than predecessor {latest}")
 
 
 def gh(*arguments: str) -> str:
     return subprocess.check_output(["gh", *arguments], text=True, timeout=60)
-
-
-def source_checksum(tag: str) -> str:
-    url = f"https://codeload.github.com/{REPOSITORY}/tar.gz/refs/tags/{tag}"
-    digest = hashlib.sha256()
-    with urlopen(url, timeout=30) as archive:
-        while chunk := archive.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def main() -> int:
@@ -97,11 +103,11 @@ def main() -> int:
         if args.command == "advance":
             sums = gh("release", "download", latest, "--repo", REPOSITORY,
                       "--pattern", "SHA256SUMS", "--output", "-")
-            prepare(PIN, latest, sums, source_checksum(latest))
+            prepare(PIN, latest, sums)
             check(PIN, gh("api", f"repos/{REPOSITORY}/releases/latest", "--jq", ".tag_name").strip())
         else:
             check(PIN, latest, args.candidate)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (ChangelogError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"release predecessor: {error}", file=sys.stderr)
         return 1
     print(f"Gate 2 predecessor: {latest}")

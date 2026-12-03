@@ -48,11 +48,9 @@ alias(
     target_compatible_with = ["@platforms//os:linux"],
 )
 
-upgrade_fixture(
+alias(
     name = "n1_fixture",
-    srcs = ["@gang_n1_source//:sources"],
-    handoff_protocol = "release_before_drain",
-    source_root = "@gang_n1_source//:Cargo.toml",
+    actual = "@gang_n1_fixture//:gang-upgrade-fixture.json",
     target_compatible_with = ["@platforms//os:linux"],
 )
 

@@ -1,1 +1,4 @@
-exports_files(["predecessor.json"])
+exports_files([
+    "predecessor.json",
+    "v0.4.9-fixture.json",
+])

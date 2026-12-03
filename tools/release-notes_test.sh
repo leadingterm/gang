@@ -34,7 +34,7 @@ export -f python3
 gh() {
   [[ $1 == release && $2 == create && $3 == "$TAG" ]] || return 1
   shift 3
-  local notes='' generated=false prerelease=false verified=false darwin=0 linux_x86=0 linux_arm=0 changelog=0 sums=0
+  local notes='' generated=false prerelease=false verified=false darwin=0 linux_x86=0 linux_arm=0 changelog=0 sums=0 fixture=0
   while (( $# )); do
     case "$1" in
       --notes-file) notes=$2; shift 2 ;;
@@ -45,6 +45,7 @@ gh() {
       gang-aarch64-apple-darwin) ((darwin += 1)); shift ;;
       gang-x86_64-unknown-linux-musl) ((linux_x86 += 1)); shift ;;
       gang-aarch64-unknown-linux-musl) ((linux_arm += 1)); shift ;;
+      gang-upgrade-fixture.json) ((fixture += 1)); shift ;;
       CHANGELOG.md) ((changelog += 1)); shift ;;
       SHA256SUMS) ((sums += 1)); shift ;;
       *) return 1 ;;
@@ -53,7 +54,7 @@ gh() {
   [[ $notes == "$NOTES" ]] || return 1
   cmp "$EXPECTED_NOTES" "$notes" || return 1
   [[ $generated == true && $verified == true && $prerelease == "$EXPECTED_PRERELEASE" ]] || return 1
-  [[ $linux_x86 == 1 && $linux_arm == 1 && $changelog == 1 && $sums == 1 ]] || return 1
+  [[ $linux_x86 == 1 && $linux_arm == 1 && $changelog == 1 && $sums == 1 && $fixture == 1 ]] || return 1
   if [[ $DARWIN == true ]]; then [[ $darwin == 1 ]] || return 1
   else [[ $darwin == 0 ]] || return 1; fi
   printf 'published\n' >"$capture"
@@ -72,8 +73,14 @@ for TAG in v1.2.3 v1.2.3-rc.1; do
     if [[ $DARWIN == true ]]; then : >"$root/dist/gang-aarch64-apple-darwin"; fi
     (cd "$root" && bash --noprofile --norc -euo pipefail "$render")
     cmp "$FIXTURE" "$root/dist/CHANGELOG.md"
+    if (cd "$root/dist" && bash --noprofile --norc -euo pipefail "$sums"); then
+      printf 'missing upgrade fixture must prevent checksum publication\n' >&2
+      exit 1
+    fi
+    printf '{}\n' >"$root/dist/gang-upgrade-fixture.json"
     (cd "$root/dist" && bash --noprofile --norc -euo pipefail "$sums" && sha256sum --check --strict SHA256SUMS)
     [[ $(grep -c '  CHANGELOG.md$' "$root/dist/SHA256SUMS") == 1 ]]
+    [[ $(grep -c '  gang-upgrade-fixture.json$' "$root/dist/SHA256SUMS") == 1 ]]
     export EXPECTED_NOTES="$scratch/expected.md"
     cat "$FIXTURE" > "$EXPECTED_NOTES"
     printf '\n\n%s\n' "Binaries built and tested by CI run $RUN_URL. Primary public AMIs of each architecture: gang-amis.json." >> "$EXPECTED_NOTES"
