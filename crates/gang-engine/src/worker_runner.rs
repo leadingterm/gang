@@ -684,28 +684,36 @@ pub async fn run_attempt<K: Clock>(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) struct MountedLaunch<'a> {
+    pub(crate) supervisor: BorrowedFd<'a>,
+    pub(crate) admission: crate::vfs_broker::AttemptLeases,
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) async fn run_attempt_in_mount<K: Clock>(
     spec: &RunSpec,
     clock: &K,
     sampler: Option<&SamplingRegistry>,
     kill_waiter: KillWaiter,
     kill_trigger: KillTrigger,
-    supervisor: BorrowedFd<'_>,
+    launch: MountedLaunch<'_>,
     cgroup_cleanup: Option<(&Graveyard, &ActionMemoryPool)>,
 ) -> Result<RunOutcome, RunnerError> {
-    let supervisor = supervisor
-        .try_clone_to_owned()
-        .map_err(|source| RunnerError::Spawn {
-            entrypoint: spec.entrypoint.clone(),
-            source,
-        })?;
+    let supervisor =
+        launch
+            .supervisor
+            .try_clone_to_owned()
+            .map_err(|source| RunnerError::Spawn {
+                entrypoint: spec.entrypoint.clone(),
+                source,
+            })?;
     run_attempt_inner(
         spec,
         clock,
         sampler,
         kill_waiter,
         kill_trigger,
-        Some(supervisor),
+        Some((supervisor, launch.admission)),
         cgroup_cleanup,
     )
     .await
@@ -716,23 +724,41 @@ type MountSupervisor = Option<OwnedFd>;
 #[cfg(not(target_os = "linux"))]
 type MountSupervisor = Option<()>;
 
+#[cfg(target_os = "linux")]
+type OwnedMount = Option<(OwnedFd, crate::vfs_broker::AttemptLeases)>;
+#[cfg(not(target_os = "linux"))]
+type OwnedMount = Option<()>;
+
+#[cfg(target_os = "linux")]
+type AttemptAdmission = crate::vfs_broker::AttemptLeases;
+#[cfg(not(target_os = "linux"))]
+type AttemptAdmission = ();
+
 async fn run_attempt_inner<K: Clock>(
     spec: &RunSpec,
     clock: &K,
     sampler: Option<&SamplingRegistry>,
     kill_waiter: KillWaiter,
     kill_trigger: KillTrigger,
-    supervisor: MountSupervisor,
+    mount: OwnedMount,
     cgroup_cleanup: Option<(&Graveyard, &ActionMemoryPool)>,
 ) -> Result<RunOutcome, RunnerError> {
     let dirs = prepare_attempt_dirs(
         &spec.work_directory,
         &spec.attempt,
         &spec.working_directory,
-        supervisor.is_some(),
+        mount.is_some(),
     )?;
-    let (mut command, side_channel) =
-        wrapper_command(spec, &dirs, cgroup_cleanup.map(|(_, pool)| pool), supervisor)?;
+    #[cfg(target_os = "linux")]
+    let (supervisor, admission) = mount.unzip();
+    #[cfg(not(target_os = "linux"))]
+    let supervisor = mount;
+    let (mut command, side_channel) = wrapper_command(
+        spec,
+        &dirs,
+        cgroup_cleanup.map(|(_, pool)| pool),
+        supervisor,
+    )?;
     let tracked = sampler.map(|registry| {
         registry.register(spec.registration(
             &dirs.attempt_dir,
@@ -748,6 +774,14 @@ async fn run_attempt_inner<K: Clock>(
     })?;
     let mut guard = WrapperGuard::new();
     let wrapper = guard.live.insert(LiveWrapper {
+        #[cfg(target_os = "linux")]
+        admission: WrapperAdmission::new(
+            admission,
+            child.id(),
+            cgroup_cleanup.map(|(_, pool)| pool.removal_poll),
+        ),
+        #[cfg(not(target_os = "linux"))]
+        admission: WrapperAdmission { lease: None },
         handoff: ScopeHandoff::for_child(child.id(), cgroup_cleanup),
         group: ProcessGroup::of(&child),
         child,
@@ -756,20 +790,18 @@ async fn run_attempt_inner<K: Clock>(
     if let (Some(registry), Some(pid)) = (sampler, wrapper.child.id()) {
         registry.set_pgid(&spec.attempt, pid);
     }
-    let stdout_task = wrapper.child.stdout.take().map(|pipe| {
-        PipeTask(tokio::spawn(drain_bounded(
-            pipe,
+    let pipes = WrapperPipes {
+        stdout: capture_pipe(
+            wrapper.child.stdout.take(),
             spec.max_output_bytes,
             dirs.attempt_dir.join("stdout"),
-        )))
-    });
-    let stderr_task = wrapper.child.stderr.take().map(|pipe| {
-        PipeTask(tokio::spawn(drain_bounded(
-            pipe,
+        ),
+        stderr: capture_pipe(
+            wrapper.child.stderr.take(),
             spec.max_output_bytes,
             dirs.attempt_dir.join("stderr"),
-        )))
-    });
+        ),
+    };
 
     let (status, kill_reason) =
         match supervise_child(wrapper, spec, started, clock, &kill_waiter).await {
@@ -785,6 +817,55 @@ async fn run_attempt_inner<K: Clock>(
         };
 
     let finished = clock.wall();
+    let output = finish_wrapper(wrapper, clock, sampler, &spec.attempt, pipes).await?;
+    let (mut usage, kill) = collect_final_usage(
+        output.cgroup,
+        wrapper.side_channel.read_report(),
+        tracked,
+        kill_reason,
+    );
+    if let Ok(Some(bytes)) =
+        tokio::task::spawn_blocking(move || read_attempt_disk(&dirs.attempt_dir)).await
+    {
+        usage.record_disk(bytes);
+    }
+    Ok(RunOutcome {
+        exit_code: exit_code_of(status),
+        stdout: output.stdout?,
+        stderr: output.stderr?,
+        usage,
+        kill,
+        started,
+        finished,
+    })
+}
+
+struct WrapperPipes {
+    stdout: Option<PipeTask>,
+    stderr: Option<PipeTask>,
+}
+
+struct WrapperOutput {
+    stdout: Result<CapturedOutput, RunnerError>,
+    stderr: Result<CapturedOutput, RunnerError>,
+    cgroup: Option<AttemptCgroupSample>,
+}
+
+fn capture_pipe<R: AsyncRead + Unpin + Send + 'static>(
+    pipe: Option<R>,
+    limit: usize,
+    output: PathBuf,
+) -> Option<PipeTask> {
+    pipe.map(|pipe| PipeTask(tokio::spawn(drain_bounded(pipe, limit, output))))
+}
+
+async fn finish_wrapper<K: Clock>(
+    wrapper: &mut LiveWrapper<'_>,
+    clock: &K,
+    sampler: Option<&SamplingRegistry>,
+    attempt: &AttemptId,
+    pipes: WrapperPipes,
+) -> Result<WrapperOutput, RunnerError> {
     if let Some(group) = wrapper.group.take() {
         // Leader is already reaped by `child.wait()`; disarm before PID/PGID can be reused.
         group.disarm();
@@ -797,34 +878,22 @@ async fn run_attempt_inner<K: Clock>(
         .and_then(|handoff| handoff.begin(reported_scope.as_deref()));
 
     let (stdout, stderr) = tokio::join!(
-        collect_pipe(stdout_task, clock),
-        collect_pipe(stderr_task, clock)
+        collect_pipe(pipes.stdout, clock),
+        collect_pipe(pipes.stderr, clock)
     );
-    let final_cgroup_sample =
-        final_cgroup_sample(reported_scope.as_deref(), sampler, &spec.attempt);
-    if let Some(retirement) = retirement {
-        retirement.finish(clock).await?;
-    }
-    let (mut usage, kill) = collect_final_usage(
-        final_cgroup_sample,
-        wrapper.side_channel.read_report(),
-        tracked,
-        kill_reason,
-    );
-    if let Ok(Some(bytes)) =
-        tokio::task::spawn_blocking(move || read_attempt_disk(&dirs.attempt_dir)).await
-    {
-        usage.record_disk(bytes);
-    }
-
-    Ok(RunOutcome {
-        exit_code: exit_code_of(status),
-        stdout: stdout?,
-        stderr: stderr?,
-        usage,
-        kill,
-        started,
-        finished,
+    let cgroup = final_cgroup_sample(reported_scope.as_deref(), sampler, attempt);
+    let retirement_result = if let Some(retirement) = retirement {
+        retirement.finish(clock).await
+    } else {
+        Ok(())
+    };
+    #[cfg(target_os = "linux")]
+    wrapper.admission.reaped(clock).await;
+    retirement_result?;
+    Ok(WrapperOutput {
+        stdout,
+        stderr,
+        cgroup,
     })
 }
 
@@ -855,14 +924,73 @@ fn wrapper_command(
         &spec.platform,
         &side_channel.report_path(),
     );
-    Ok((build_attempt_command(spec, dirs, env, supervisor), side_channel))
+    Ok((
+        build_attempt_command(spec, dirs, env, supervisor),
+        side_channel,
+    ))
 }
 
 struct LiveWrapper<'a> {
+    admission: WrapperAdmission,
     child: Child,
     group: Option<ProcessGroup>,
     side_channel: SideChannelDir,
     handoff: Option<ScopeHandoff<'a>>,
+}
+
+struct WrapperAdmission {
+    lease: Option<AttemptAdmission>,
+    #[cfg(target_os = "linux")]
+    group: Option<rustix::process::Pid>,
+    #[cfg(target_os = "linux")]
+    poll: Option<NonZeroDuration>,
+}
+
+impl WrapperAdmission {
+    #[cfg(target_os = "linux")]
+    fn new(
+        lease: Option<AttemptAdmission>,
+        leader: Option<u32>,
+        poll: Option<NonZeroDuration>,
+    ) -> Self {
+        let group = leader
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        Self { lease, group, poll }
+    }
+
+    fn pending(&self) -> bool {
+        self.lease.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn reaped(&mut self, clock: &dyn Clock) {
+        if let (Some(group), Some(poll), true) = (self.group, self.poll, self.pending()) {
+            let deadline = clock.monotonic() + ORPHAN_REAP_INTERVAL * 3;
+            loop {
+                match rustix::process::test_kill_process_group(group) {
+                    Err(rustix::io::Errno::SRCH) => {
+                        drop(self.lease.take());
+                        return;
+                    }
+                    Ok(()) if clock.monotonic() < deadline => clock.sleep(poll.get()).await,
+                    _ => return,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WrapperAdmission {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(admission) = &self.lease {
+            tracing::error!(
+                "stopping lazy admissions: action wrapper group was not confirmed gone"
+            );
+            admission.stop_admitting();
+        }
+    }
 }
 
 struct WrapperGuard<'a> {
@@ -880,6 +1008,7 @@ impl WrapperGuard<'_> {
 
     fn handoff_aborted(&mut self, already_reaped: bool) -> Option<JoinHandle<()>> {
         let LiveWrapper {
+            admission,
             mut child,
             group,
             side_channel,
@@ -891,26 +1020,44 @@ impl WrapperGuard<'_> {
         } else if let Some(group) = group {
             group.disarm();
         }
-        let handoff = handoff?;
-        if already_reaped {
-            drop(handoff.begin(side_channel.read_cgroup_path().as_deref()));
+        if (already_reaped || child.id().is_none()) && !admission.pending() {
+            drop(
+                handoff
+                    .and_then(|handoff| handoff.begin(side_channel.read_cgroup_path().as_deref())),
+            );
             return None;
         }
-        let graveyard = handoff.graveyard.clone();
-        let pool = handoff.pool.clone();
-        let creator = handoff.creator;
+        let handoff = handoff.map(|handoff| {
+            (
+                handoff.graveyard.clone(),
+                handoff.pool.clone(),
+                handoff.creator,
+            )
+        });
         Some(self.runtime.spawn(async move {
-            if let Err(error) = child.wait().await
-                && error.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error())
-            {
-                tracing::warn!(wrapper_pid = creator, %error, "cannot confirm aborted wrapper exit; reclaiming its published scope");
-            }
-            let handoff = ScopeHandoff {
-                graveyard: &graveyard,
-                pool: &pool,
-                creator,
+            let reaped = if already_reaped {
+                true
+            } else {
+                match child.wait().await {
+                    Ok(_) => true,
+                    Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => true,
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot confirm aborted wrapper exit; reclaiming its published scope");
+                        false
+                    }
+                }
             };
-            drop(handoff.begin(side_channel.read_cgroup_path().as_deref()));
+            if let Some((graveyard, pool, creator)) = &handoff {
+                let handoff = ScopeHandoff { graveyard, pool, creator: *creator };
+                drop(handoff.begin(side_channel.read_cgroup_path().as_deref()));
+            }
+            #[cfg(target_os = "linux")]
+            if reaped {
+                let mut admission = admission;
+                admission.reaped(&gang_clock::SystemClock::new()).await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (admission, reaped);
         }))
     }
 }
@@ -1705,6 +1852,7 @@ mod tests {
                 },
                 completion_drain: Duration::ZERO,
                 removal_poll: NonZeroDuration::from_millis(1),
+                task_scopes: None,
             };
             let graveyard = Graveyard::open(
                 &root,
@@ -1719,7 +1867,32 @@ mod tests {
             let creator = child.id().ok_or("missing wrapper PID")?;
             let channel = side_channel.dir().to_path_buf();
             let mut guard = WrapperGuard::new();
+            #[cfg(target_os = "linux")]
+            let transfers = {
+                let config = gang_config::WorkerVfsConfig::default();
+                let slots = crate::vfs_capacity::LeaseSlots::new(
+                    None,
+                    &config,
+                    property::MILLICORES_PER_CORE,
+                    gang_types::WorkerLifetime::SingleUse,
+                )?;
+                Arc::new(crate::vfs_broker::LeaseTransfers::new(
+                    1,
+                    slots,
+                    &config,
+                    NonZeroUsize::MIN,
+                ))
+            };
+            #[cfg(target_os = "linux")]
+            let admission = WrapperAdmission::new(
+                Some(transfers.admit().ok_or("missing admission")?),
+                Some(creator),
+                Some(pool.removal_poll),
+            );
+            #[cfg(not(target_os = "linux"))]
+            let admission = WrapperAdmission { lease: None };
             guard.live = Some(LiveWrapper {
+                admission,
                 handoff: ScopeHandoff::for_child(Some(creator), Some((&graveyard, &pool))),
                 group: ProcessGroup::of(&child),
                 child,
@@ -1738,7 +1911,17 @@ mod tests {
             let handoff = guard
                 .handoff_aborted(false)
                 .ok_or("missing scope handoff")?;
+            #[cfg(target_os = "linux")]
+            assert!(
+                transfers.admit().is_none(),
+                "handoff returned admission before reaping the wrapper"
+            );
             tokio::time::timeout(Duration::from_secs(15), handoff).await??;
+            #[cfg(target_os = "linux")]
+            assert!(
+                transfers.admit().is_some(),
+                "reaped wrapper retained admission"
+            );
             assert_eq!(fs::read_to_string(kill_file)?, "1");
             assert!(!channel.exists());
             assert!(guard.handoff_aborted(false).is_none());
@@ -2514,6 +2697,7 @@ mod tests {
                 cleanup: gang_spi::CgroupCleanup::default(),
                 completion_drain: Duration::ZERO,
                 removal_poll: NonZeroDuration::from_millis(1),
+                task_scopes: None,
             };
             fs::create_dir(&pool.cgroup)?;
             let graveyard = Graveyard::open(

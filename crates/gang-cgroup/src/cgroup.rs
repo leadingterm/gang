@@ -12,6 +12,7 @@ use gang_spi::{
     ActionLimits, ActionLimitsPort, ActionMemoryPool, ActionUsage, GUARD_LINK_NAME, GUARD_READY,
     Plugin, PluginContext, PortError,
 };
+
 use gang_types::Bytes;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -19,6 +20,9 @@ use crate::config::CgroupConfig;
 use crate::controller::{CgroupScope, Controller};
 use crate::errors::CgroupError;
 use crate::fs::Kernel;
+
+/// The guardian runtime and the dedicated thread that reaps it.
+pub(crate) const GUARDIAN_TASKS: usize = gang_spi::GUARD_RUNTIME_TASKS + 1;
 
 /// The `[limits.cgroup]` plugin. Runs every action in its own cgroup v2 scope
 /// (memory, CPU, pids) under the worker's delegated subtree. Linux only.

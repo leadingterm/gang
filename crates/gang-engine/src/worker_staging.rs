@@ -700,7 +700,8 @@ where
         inventory,
         ..
     } = preflight_attempt(assign, tiered, dir_cache, remote_tree, config).await?;
-    let mount_settings = MountSettings::new(vfs, config.max_input_tree_nodes);
+    let mount_settings =
+        MountSettings::new(vfs, config.max_input_tree_nodes, leases.caller_tasks());
     let authorized = inventory
         .files
         .iter()
@@ -736,7 +737,15 @@ where
     if blocking.is_cancelled() {
         return Err(StagingError::Cancelled);
     }
-    let started = start_mount(entrypoint, &attempt_dir, manifest, mount_settings, starting).await?;
+    let started = start_mount(
+        entrypoint,
+        &attempt_dir,
+        manifest,
+        mount_settings,
+        leases.clone(),
+        starting,
+    )
+    .await?;
     let mount = MountAttempt::new(started, tiered.clone(), authorized, leases, clock, deadline);
     if blocking.is_cancelled() {
         mount.cancel().await;
@@ -795,11 +804,14 @@ async fn start_mount(
     attempt_dir: &Path,
     manifest: std::os::fd::OwnedFd,
     settings: MountSettings,
+    admission: AttemptLeases,
     starting: &mut Option<crate::vfs_attempt::StartingMount>,
 ) -> Result<crate::vfs_attempt::StartedMount, StagingError> {
-    let guard = spawn_supervisor(entrypoint, attempt_dir).map_err(|source| StagingError::Io {
-        path: entrypoint.to_path_buf(),
-        source,
+    let guard = spawn_supervisor(entrypoint, attempt_dir, admission).map_err(|source| {
+        StagingError::Io {
+            path: entrypoint.to_path_buf(),
+            source,
+        }
     })?;
     let ready = starting
         .insert(guard)
@@ -2838,7 +2850,7 @@ mod tests {
             let directories = DirectoryCache::new(NonZeroBytes::mib(1));
             let vfs = WorkerConfig::default().vfs;
             let slots = LeaseSlots::new(None, &vfs, 1_000, WorkerLifetime::LongLived)?;
-            let transfers = Arc::new(LeaseTransfers::new(1, slots, &vfs));
+            let transfers = Arc::new(LeaseTransfers::new(1, slots, &vfs, NonZeroUsize::MIN));
             let missing_entrypoint = tmp.path().join("absent-supervisor");
             for nodes in [1, 2] {
                 let worker = WorkerConfig {

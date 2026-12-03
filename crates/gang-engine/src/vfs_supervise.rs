@@ -21,6 +21,11 @@ use crate::vfs_mounts::AttemptMounts;
 use crate::vfs_remote::{Demand, RemoteView};
 use crate::vfs_socket::PacketSocket;
 
+const VFS_BLOCKING_THREADS: usize = 4;
+
+/// Maximum threads in the VFS supervisor itself: setup, service, and the blocking pool.
+pub const VFS_SUPERVISOR_TASKS: usize = 2 + VFS_BLOCKING_THREADS;
+
 struct Fault {
     phase: Phase,
     error: io::Error,
@@ -198,6 +203,7 @@ fn service(
         return Err(fault);
     }
     let runtime = match tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(VFS_BLOCKING_THREADS)
         .enable_all()
         .build()
     {
@@ -233,6 +239,7 @@ fn service(
 fn fuse_limits(settings: MountSettings) -> Result<Limits> {
     Ok(Limits {
         requests: settings.requests,
+        caller_tasks: settings.caller_tasks,
         inodes: settings.input_tree_nodes,
         handles: usize::try_from(settings.handle_memory.as_u64())
             .ok()
@@ -324,6 +331,7 @@ async fn serve(
         }
     };
     let read_bytes = session.read_bytes();
+    let shed_requests = session.shed_requests();
     if session.shutdown().await.is_some() {
         return Err(Fault::new(
             Phase::Serve,
@@ -331,17 +339,23 @@ async fn serve(
         ));
     }
     if finish {
-        send_finished(socket, &demand, read_bytes).await?;
+        send_finished(socket, &demand, read_bytes, shed_requests).await?;
     }
     Ok(())
 }
 
-async fn send_finished(socket: &PacketSocket, demand: &Demand, read_bytes: u64) -> Result<()> {
+async fn send_finished(
+    socket: &PacketSocket,
+    demand: &Demand,
+    read_bytes: u64,
+    shed_requests: u64,
+) -> Result<()> {
     let (demand_nodes, executable_acquisitions) = demand.counts();
     Message::Finished {
         read_bytes,
         demand_nodes,
         executable_acquisitions,
+        shed_requests,
     }
     .send(socket, None)
     .await
@@ -358,7 +372,11 @@ mod tests {
     fn fuse_inode_limit_matches_shared_root_inclusive_setting() {
         let config = WorkerVfsConfig::default();
         for nodes in [1, 23] {
-            let settings = MountSettings::new(&config, NonZeroUsize::new(nodes).unwrap());
+            let settings = MountSettings::new(
+                &config,
+                NonZeroUsize::new(nodes).unwrap(),
+                NonZeroUsize::MIN,
+            );
             let limits = fuse_limits(settings).map_err(|fault| fault.error).unwrap();
             assert_eq!(limits.inodes.get(), nodes);
             assert_eq!(settings.manifest_entries(), nodes - 1);

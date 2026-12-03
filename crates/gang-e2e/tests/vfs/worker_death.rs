@@ -23,8 +23,9 @@ use super::resources::{self, Phase, Resources, Snapshot};
 
 use crate::{
     Harness, TestGate, TrackedContentStore, VfsFault, VfsFixture, WORKER_INSTANCE, WorkerPaths,
-    build_plugin, build_vfs_vm_action, cached_result, config, public_channel, run_action,
-    spawn_worker_with_input, upload_blobs, vfs_fleet,
+    assert_vfs_worker_task_ceiling, build_plugin, build_vfs_vm_action, cached_result, config,
+    public_channel, run_action, spawn_worker_with_input, upload_blobs, vfs_fleet,
+    vfs_worker_config,
 };
 
 const WORKER_PORT: &str = "GANG_VFS_TEST_WORKER_PORT";
@@ -105,8 +106,27 @@ async fn startup_snapshot(
     }
 }
 
-fn child(port: u16, root: &Path, entrypoint: &Path, rootfs_id: &str) -> std::io::Result<Child> {
-    ProcessCommand::new(std::env::current_exe()?)
+fn worker_scope() -> TestResult<PathBuf> {
+    let root = gang_os::cgroup::of_process(std::process::id())?.ok_or("missing delegation")?;
+    let driver = root.join("driver");
+    std::fs::create_dir(&driver)?;
+    std::fs::write(driver.join("cgroup.procs"), std::process::id().to_string())?;
+    std::fs::write(root.join("cgroup.subtree_control"), "+cpu +memory +pids")?;
+    let scope = root.join("worker-launch");
+    std::fs::create_dir(&scope)?;
+    Ok(scope)
+}
+
+fn child(
+    port: u16,
+    root: &Path,
+    entrypoint: &Path,
+    rootfs_id: &str,
+    scope: &Path,
+) -> std::io::Result<Child> {
+    ProcessCommand::new(entrypoint.with_file_name(gang_spi::JOIN_LINK_NAME))
+        .arg(scope)
+        .arg(std::env::current_exe()?)
         .args([
             "--exact",
             "vfs::worker_death::worker_child",
@@ -134,7 +154,9 @@ async fn worker_child() -> TestResult {
     let entrypoint =
         PathBuf::from(std::env::var_os(WORKER_ENTRY).ok_or("missing worker entrypoint")?);
     let rootfs_id = std::env::var(ROOTFS_ID)?;
-    let plugin = Arc::new(build_plugin(config(port)?)?);
+    let mut runtime = config(port)?;
+    runtime.worker = vfs_worker_config();
+    let plugin = Arc::new(build_plugin(runtime)?);
     let (stop, receiver) = oneshot::channel();
     let mut worker = spawn_worker_with_input(
         plugin,
@@ -150,6 +172,7 @@ async fn worker_child() -> TestResult {
         tokio::select! {
             record = snapshots.recv() => match record.ok_or("resource capture closed before startup")? {
                 (Phase::Start, snapshot) => {
+                    assert_vfs_worker_task_ceiling()?;
                     write_snapshot(snapshot?)?;
                     break;
                 }
@@ -159,7 +182,7 @@ async fn worker_child() -> TestResult {
         }
     }
     let (eof, stdin_closed) = oneshot::channel();
-    std::thread::spawn(move || {
+    tokio::task::spawn_blocking(move || {
         let result = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
         let _ = eof.send(result);
     });
@@ -245,7 +268,8 @@ async fn lazy_worker_sigkill() -> TestResult {
             gang_config::ActionsConfig::default(), gang_config::WorkerConfig::default(), store,
         ).await?;
         let mountinfo = std::fs::read("/proc/self/mountinfo")?;
-        let mut worker = child(harness.worker_port, scratch.path(), &entrypoint, rootfs_id)?;
+        let scope = worker_scope()?;
+        let mut worker = child(harness.worker_port, scratch.path(), &entrypoint, rootfs_id, &scope)?;
         let worker_stdin = worker.stdin.take().ok_or("worker stdin missing")?;
         let mut worker_stdout = BufReader::new(worker.stdout.take().ok_or("worker stdout missing")?);
         let baseline = startup_snapshot(&mut worker_stdout).await?;
@@ -313,7 +337,7 @@ async fn lazy_worker_sigkill() -> TestResult {
         fault.cancelled.notified().await;
         assert!(matches!(cached_result(&channel, &action.digest).await, Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(|status| status.code() == Code::NotFound)));
         assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
-        let mut restarted = child(harness.worker_port, scratch.path(), &entrypoint, rootfs_id)?;
+        let mut restarted = child(harness.worker_port, scratch.path(), &entrypoint, rootfs_id, &scope)?;
         let mut restarted_stdout = BufReader::new(restarted.stdout.take().ok_or("restarted worker stdout missing")?);
         let restarted_baseline = startup_snapshot(&mut restarted_stdout).await?;
         restarted_baseline.resources.assert_released(baseline.resources);

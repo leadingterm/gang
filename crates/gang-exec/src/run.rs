@@ -315,6 +315,7 @@ fn run_action<S: ActionIsolationPort, L: ActionLimitsPort>(
         environment,
     } = accounting;
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(gang_spi::EXEC_RUNTIME_TASKS - 1)
         .enable_all()
         .build()
         .map_err(ExecError::Runtime)?;

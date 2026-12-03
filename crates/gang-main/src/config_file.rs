@@ -3,11 +3,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use gang_config::{Document, GangConfig};
+use gang_config::{Document, GangConfig, InputTrees};
 
 use crate::errors::{MainError, Result};
 use crate::local_record::ServerDirectory;
-use crate::plugins::{Plugins, ProvisionerConfig, SandboxKey, local_state_dir};
+use crate::plugins::{LimitsConfig, Plugins, ProvisionerConfig, SandboxKey, local_state_dir};
 use crate::workspace;
 
 /// A validated `gang.toml` and the absolute path it was read from.
@@ -24,7 +24,8 @@ impl LoadedConfig {
     /// # Errors
     ///
     /// [`MainError::ReadConfig`] when the file cannot be read, [`MainError::ParseConfig`] when
-    /// its text is not a valid configuration.
+    /// its text is not a valid configuration, or [`MainError::LazyInputTreesRequireCgroup`]
+    /// when lazy input trees have no cgroup limits.
     pub(crate) fn load(path: &Path) -> Result<Self> {
         Self::load_with(path, |key| std::env::var_os(key))
     }
@@ -38,7 +39,8 @@ impl LoadedConfig {
     /// As [`LoadedConfig::load`].
     pub(crate) fn load_with(path: &Path, env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
         let (absolute, text) = Self::read(path, env)?;
-        Self::parse(absolute, &text)
+        let document = Self::parse_document(&absolute, &text)?;
+        Self::resolve(absolute, document)
     }
 
     /// Reads a configuration file and returns its absolute path and contents.
@@ -51,18 +53,25 @@ impl LoadedConfig {
         Ok((absolute, text))
     }
 
-    /// Validates configuration text read from `absolute`.
-    fn parse(absolute: PathBuf, text: &str) -> Result<Self> {
-        let config =
-            text.parse::<GangConfig<Plugins>>()
-                .map_err(|source| MainError::ParseConfig {
-                    path: absolute.clone(),
-                    source,
-                })?;
-        Self::validated(absolute, config)
+    fn parse_document(path: &Path, text: &str) -> Result<Document<Plugins>> {
+        Document::<Plugins>::parse(text).map_err(|source| MainError::ParseConfig {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
-    fn validated(path: PathBuf, config: GangConfig<Plugins>) -> Result<Self> {
+    fn resolve(absolute: PathBuf, document: Document<Plugins>) -> Result<Self> {
+        let config = document
+            .resolve()
+            .map_err(|source| MainError::ParseConfig {
+                path: absolute.clone(),
+                source,
+            })?;
+        if config.execution.input_trees == InputTrees::Lazy
+            && !matches!(&config.limits, Some(LimitsConfig::Cgroup(_)))
+        {
+            return Err(MainError::LazyInputTreesRequireCgroup { path: absolute });
+        }
         let trusted_local = matches!(config.provisioner, ProvisionerConfig::Local(_))
             && config.listen.ip().is_loopback()
             && config.worker_listen.ip().is_loopback();
@@ -73,11 +82,14 @@ impl LoadedConfig {
                 .find(|fleet| matches!(fleet.sandbox, SandboxKey::Noop))
         {
             return Err(MainError::ParseConfig {
-                path,
+                path: absolute,
                 source: gang_config::ConfigError::NoopFleetRequiresLocal(fleet.policy.name.clone()),
             });
         }
-        Ok(Self { path, config })
+        Ok(Self {
+            path: absolute,
+            config,
+        })
     }
 
     /// Reads and validates the local configuration selected by `explicit` or by the workspace,
@@ -105,19 +117,8 @@ impl LoadedConfig {
     ) -> Result<(Self, Document<Plugins>, ServerDirectory)> {
         let path = workspace::local_config(explicit, |key| std::env::var_os(key));
         let (absolute, text) = Self::read(&path, |key| std::env::var_os(key))?;
-        let document =
-            Document::<Plugins>::parse(&text).map_err(|source| MainError::ParseConfig {
-                path: absolute.clone(),
-                source,
-            })?;
-        let config = document
-            .clone()
-            .resolve()
-            .map_err(|source| MainError::ParseConfig {
-                path: absolute.clone(),
-                source,
-            })?;
-        let loaded = Self::validated(absolute, config)?;
+        let document = Self::parse_document(&absolute, &text)?;
+        let loaded = Self::resolve(absolute, document.clone())?;
         let directory = loaded.local_directory()?;
         Ok((loaded, document, directory))
     }
@@ -429,6 +430,18 @@ required_claims = {}
 
         assert_eq!(document.listen, loaded.config.listen);
         assert!(server.config_path().starts_with("/tmp/gang-local"));
+    }
+
+    #[test]
+    fn local_document_requires_cgroup_limits_for_lazy_input_trees() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("gang.local.toml");
+        let text = format!("{VALID_LOCAL_CONFIG}\n[execution]\ninput_trees = \"lazy\"\n");
+        std::fs::write(&path, text).expect("write configuration without limits");
+        assert!(matches!(
+            LoadedConfig::local_document(Some(path.clone())),
+            Err(MainError::LazyInputTreesRequireCgroup { path: reported }) if reported == path
+        ));
     }
 
     #[test]

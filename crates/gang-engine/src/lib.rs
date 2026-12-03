@@ -76,7 +76,7 @@ pub use reapi_capabilities::{CapabilitiesConfig, CapabilitiesService};
 pub use reapi_cas::{BlobPermit, CasConfig, CasService, InflightBlobBudget};
 pub use reapi_execution::{ExecutionService, ExecutionServiceConfig, OperationsService};
 #[cfg(target_os = "linux")]
-pub use vfs_supervise::{enter_vfs_mounts, run_vfs_supervisor};
+pub use vfs_supervise::{VFS_SUPERVISOR_TASKS, enter_vfs_mounts, run_vfs_supervisor};
 pub use worker::{DEFAULT_WORKER_MAX_MESSAGE_SIZE, WorkerError, WorkerRuntimeSpec, run_worker};
 pub use worker_graveyard::{GRAVEYARD_DIR, Graveyard, GraveyardError};
 pub use worker_runner::{

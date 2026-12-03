@@ -151,6 +151,32 @@ impl WorkerVfsConfig {
     }
 }
 
+/// Thread limits for the worker's Tokio runtime, excluding child processes and dedicated threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WorkerRuntimeConfig {
+    /// Scheduler threads. Lazy workers default to the host's available parallelism.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_threads: Option<NonZeroUsize>,
+    /// Maximum blocking threads, excluding scheduler threads. Defaults to 512.
+    pub max_blocking_threads: NonZeroUsize,
+}
+
+impl Default for WorkerRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            worker_threads: None,
+            max_blocking_threads: NonZeroUsize::new(512).unwrap_or(NonZeroUsize::MIN),
+        }
+    }
+}
+
+impl WorkerRuntimeConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Settings of `gang worker`. Every field has a default, so the section may be omitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -184,6 +210,9 @@ pub struct WorkerConfig {
     pub enrollment_max_response_size: NonZeroBytes,
     /// Process open-file limit. Defaults to 24,576.
     pub max_open_files: OpenFileLimit,
+    /// Tokio scheduler and blocking pool bounds for the worker daemon.
+    #[serde(skip_serializing_if = "WorkerRuntimeConfig::is_default")]
+    pub runtime: WorkerRuntimeConfig,
     /// Resource limits for lazy input trees. Eager workers do not use these settings.
     #[serde(skip_serializing_if = "WorkerVfsConfig::is_default")]
     pub vfs: WorkerVfsConfig,
@@ -272,6 +301,7 @@ impl Default for WorkerConfig {
             enrollment_request_timeout: DEFAULT_ENROLLMENT_REQUEST_TIMEOUT,
             enrollment_max_response_size: DEFAULT_ENROLLMENT_MAX_RESPONSE_SIZE,
             max_open_files: OpenFileLimit::default(),
+            runtime: WorkerRuntimeConfig::default(),
             vfs: WorkerVfsConfig::default(),
             upload_timeout: WholeSeconds::from_units(10 * 60),
             download_timeout: WholeSeconds::from_units(10 * 60),
@@ -299,6 +329,13 @@ mod tests {
 
     use super::WorkerConfig;
     use crate::WholeSeconds;
+
+    #[test]
+    fn runtime_rejects_empty_thread_pools() {
+        for setting in ["worker_threads", "max_blocking_threads"] {
+            assert!(toml::from_str::<WorkerConfig>(&format!("[runtime]\n{setting} = 0")).is_err());
+        }
+    }
 
     #[test]
     fn vfs_settings_round_trip_with_omitted_fields() -> Result<(), Box<dyn std::error::Error>> {

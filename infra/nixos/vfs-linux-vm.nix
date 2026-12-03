@@ -43,7 +43,7 @@ in
         for case in ["lazy_vfs_vm_outputs_and_eio", "vfs::worker_death::lazy_worker_sigkill"]:
             with subtest(case):
                 assert listed.splitlines().count(f"{case}: test") == 1, listed
-                output = machine.succeed(f"${pkgs.util-linux}/bin/prlimit --nofile=131072:131072 -- ${pkgs.util-linux}/bin/setpriv --reuid=1000 --regid=1000 --init-groups --reset-env -- ${pkgs.coreutils}/bin/env VFS_GANG=${gang} VFS_PROBE=${probe} VFS_ROOTFS=${rootfs} VFS_BWRAP=${pkgs.bubblewrap}/bin/bwrap ${embeddedTests} --ignored --exact {case}")
+                output = machine.succeed(f"${pkgs.systemd}/bin/systemd-run --wait --pipe --collect --uid=gang --gid=gang -p Delegate=yes -p LimitNOFILE=131072 --setenv=VFS_GANG=${gang} --setenv=VFS_PROBE=${probe} --setenv=VFS_ROOTFS=${rootfs} --setenv=VFS_BWRAP=${pkgs.bubblewrap}/bin/bwrap ${embeddedTests} --ignored --exact {case}")
                 assert f"test {case} ... ok" in output.splitlines(), output
                 assert "test result: ok. 1 passed; 0 failed; 0 ignored;" in output, output
       ''
