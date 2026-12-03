@@ -209,12 +209,12 @@ behaviour! {
             /// `Disabled`.
             Disabled,
         },
-        /// See [`ExecKill`]. Whether killing `gang exec` takes its scope and stray with it.
-        exec_kill: ExecKill {
-            /// `LeavesScope`.
-            LeavesScope,
-            /// `TakesScope`.
-            TakesScope,
+        /// Whether the live worker reaps a guardless scope when `gang exec` dies.
+        worker_reap: Reap {
+            /// Reaps at attempt completion.
+            Reaps,
+            /// Leaves the scope for a later sweep.
+            Leaves,
         },
         /// See [`ExecRetry`]. What becomes of the action of a killed `gang exec` under a
         /// serving worker.
@@ -247,9 +247,8 @@ behaviour! {
             /// At once, as the worker dies.
             AtDeath,
         },
-        /// Whether the next action of the same worker sweeps a stale scope.
-        /// Whether stale scopes are swept.
-        action_sweep: Sweep {
+        /// Whether startup reaps the previous worker's scopes when Local Mode leaves them.
+        worker_sweep: Sweep {
             /// `Sweeps`.
             Sweeps,
             /// `Keeps`.
@@ -370,8 +369,6 @@ behaviour! {
         },
     }
     shares {
-        /// Whether a dead worker's stale scope and stray are gone before its replacement serves.
-        worker_sweep: Sweep = Sweeps,
         /// Whether the action held across a renewal completes.
         renewal_hold: Held = Completes,
     }
@@ -591,19 +588,6 @@ impl ExecSim {
             failed(probe, "(Exit 1)")
         } else {
             outcome
-        }
-    }
-
-    /// Removes the stale scopes of the current worker when its next action sweeps them.
-    fn sweep_by_action(&self, state: &mut State) {
-        if state.live.exec || self.behaviour.action_sweep == Sweep::Keeps {
-            return;
-        }
-        let worker = state.worker;
-        let before = state.scopes.len();
-        state.scopes.retain(|_, owner| *owner != worker);
-        if state.scopes.len() != before {
-            state.live.stray = false;
         }
     }
 
@@ -1032,7 +1016,6 @@ impl System for ExecSim {
             }
             return Ok(failed(probe, "server stopped"));
         }
-        self.sweep_by_action(&mut self.state.lock());
         let behaviour = &self.behaviour;
         match probe {
             Probe::TimeoutChild
@@ -1156,10 +1139,7 @@ impl System for ExecSim {
                 | Probe::Stray
                 | Probe::HeldRelease
                 | Probe::HeldHog),
-            ) => {
-                self.sweep_by_action(&mut self.state.lock());
-                Ok(self.held(probe, run.as_ref()))
-            }
+            ) => Ok(self.held(probe, run.as_ref())),
             _ => self.build(probes),
         }
     }
@@ -1410,6 +1390,10 @@ impl Execution for ExecSim {
         Ok(self.state.lock().scopes.contains_key(cgroup))
     }
 
+    fn await_cgroup_gone(&self, cgroup: &Path, _timeout: Duration) -> Result<bool> {
+        Ok(!self.cgroup_exists(cgroup)?)
+    }
+
     fn kill(&self, pid: u32) -> Result<()> {
         let mut state = self.state.lock();
         if pid == EXEC {
@@ -1419,16 +1403,12 @@ impl Execution for ExecSim {
                 state.live.stray = false;
                 state.scopes.remove(Path::new(EXEC_SCOPE));
             } else if state.live.guard == GuardProcess::Gone
-                && self.behaviour.exec_kill == ExecKill::TakesScope
-            {
-                state.live.stray = false;
-                state.scopes.remove(Path::new(EXEC_SCOPE));
-            } else if state.live.guard == GuardProcess::Gone
                 && state.worker_phase == WorkerPhase::Serving
             {
-                // A live, unfrozen worker signals the action's groups once
-                // `gang exec` is gone.
                 state.live.stray = false;
+                if self.behaviour.worker_reap == Reap::Reaps {
+                    state.scopes.remove(Path::new(EXEC_SCOPE));
+                }
             }
         } else if pid == state.worker {
             state.worker_phase = WorkerPhase::Killed;

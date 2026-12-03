@@ -374,6 +374,13 @@ pub trait Execution: Sync {
     /// When the filesystem cannot be queried.
     fn cgroup_exists(&self, cgroup: &Path) -> Result<bool>;
 
+    /// Waits at most `timeout` for the cgroup directory to be removed.
+    ///
+    /// # Errors
+    ///
+    /// When the directory cannot be observed or the wait fails.
+    fn await_cgroup_gone(&self, cgroup: &Path, timeout: Duration) -> Result<bool>;
+
     /// Sends `SIGKILL` to the process `pid` alone, not to its group; a process that is gone is
     /// not an error.
     ///

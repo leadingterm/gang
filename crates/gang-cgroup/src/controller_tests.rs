@@ -321,21 +321,31 @@ async fn missing_memory_peak_does_not_prevent_prepare_or_usage() {
 
 #[test]
 fn prepare_removes_scopes_left_by_previous_worker() {
-    let tree = delegated();
-    let stale = actions().join("old");
-    tree.mkdir_all(&stale);
-    tree.populate(&stale, 2);
-    let controller = controller(tree);
+    let previous = controller(delegated());
+    let (prepared, _) = settled(
+        &previous.clock,
+        default_poll_interval(),
+        previous.prepare(Bytes::new(RESERVE)),
+    );
+    prepared.expect("prepare previous worker");
+    let stale = scope_path(&previous.enter(&limits(None, None)).expect("enter"));
+    previous.fs.populate(&stale, 2);
+    previous
+        .fs
+        .set_process_start(std::process::id(), Some(OWN_START + 1));
+    let replacement = controller(previous.fs);
+    assert!(replacement.fs.exists(&stale));
+    assert!(replacement.fs.killed().is_empty());
 
     let (result, pauses) = settled(
-        &controller.clock,
+        &replacement.clock,
         default_poll_interval(),
-        controller.prepare(Bytes::new(RESERVE)),
+        replacement.prepare(Bytes::new(RESERVE)),
     );
 
-    result.expect("prepare");
-    assert!(!controller.fs.exists(&stale));
-    assert!(controller.fs.killed().contains(&stale));
+    result.expect("prepare replacement worker in the same subtree");
+    assert!(!replacement.fs.exists(&stale));
+    assert_eq!(replacement.fs.killed(), [stale]);
     assert_eq!(pauses, 2);
 }
 

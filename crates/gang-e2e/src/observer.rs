@@ -256,6 +256,46 @@ impl Execution for Observer {
         }
     }
 
+    fn await_cgroup_gone(&self, cgroup: &Path, timeout: Duration) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::time::Instant;
+
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
+            use rustix::io::Errno;
+
+            let observing =
+                |error| E2eError::system(format!("observing cgroup {}: {error}", cgroup.display()));
+            let fd = init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(observing)?;
+            match add_watch(&fd, cgroup, WatchFlags::DELETE_SELF) {
+                Ok(_) => {}
+                Err(Errno::NOENT) => return Ok(true),
+                Err(error) => return Err(observing(error)),
+            }
+            let deadline = Instant::now() + timeout;
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let timeout = Timespec {
+                    tv_sec: i64::try_from(remaining.as_secs())
+                        .map_err(|_| E2eError::system("cgroup removal timeout is too large"))?,
+                    tv_nsec: remaining.subsec_nanos().into(),
+                };
+                match poll(&mut fds, Some(&timeout)) {
+                    Err(Errno::INTR) => {}
+                    Err(error) => return Err(observing(error)),
+                    Ok(_) => return Ok(!self.cgroup_exists(cgroup)?),
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (cgroup, timeout);
+            Err(E2eError::system("waiting for cgroup removal is Linux-only"))
+        }
+    }
+
     fn kill(&self, pid: u32) -> Result<()> {
         let target = sysinfo::Pid::from_u32(pid);
         let mut table = sysinfo::System::new();
