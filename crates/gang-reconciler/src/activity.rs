@@ -38,7 +38,7 @@ mod tests {
 
     fn worker(running_actions: u32, draining: bool) -> TestResult<WorkerState> {
         Ok(WorkerState {
-            placement: Default::default(),
+            placement: gang_spi::WorkerPlacement::default(),
             id: worker_id("i-0abc123")?,
             fleet: FleetName::try_new("aarch64-fleet")?,
             environment: Some("host:test".parse()?),

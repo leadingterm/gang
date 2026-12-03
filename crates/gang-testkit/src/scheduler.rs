@@ -1467,7 +1467,7 @@ mod tests {
 
     fn snapshot_worker(name: &str) -> TestResult<gang_spi::WorkerState> {
         Ok(gang_spi::WorkerState {
-            placement: Default::default(),
+            placement: gang_spi::WorkerPlacement::default(),
             id: crate::worker_id(name)?,
             fleet: FleetName::try_new("example-fleet")?,
             environment: Some("host:test".parse()?),

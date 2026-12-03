@@ -529,7 +529,7 @@ fn supply_with(name: &str, launched_at: Timestamp, desired: u32) -> FleetSupply 
 /// An idle worker on `instance`, connected at `last_seen`.
 fn idle_worker(instance: &InstanceId, last_seen: Timestamp) -> TestResult<WorkerState> {
     Ok(WorkerState {
-        placement: Default::default(),
+        placement: gang_spi::WorkerPlacement::default(),
         id: worker_on(instance)?,
         fleet: fleet_name(),
         environment: Some("host:test".parse().expect("valid test environment")),

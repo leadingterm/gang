@@ -995,7 +995,7 @@ mod tests {
 
     fn worker(fleet: &FleetPolicy, instance: &str, running: u32, draining: bool) -> WorkerState {
         WorkerState {
-            placement: Default::default(),
+            placement: gang_spi::WorkerPlacement::default(),
             id: worker_id(instance).unwrap(),
             fleet: fleet.name.clone(),
             environment: Some(fleet.action_environment.clone()),
