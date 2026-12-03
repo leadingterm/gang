@@ -3,9 +3,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 
 use crate::errors::CgroupError;
-use crate::fs::{Cgroupfs, PIDS_MAX};
-
-const PIDS_CURRENT: &str = "pids.current";
+use crate::fs::{Cgroupfs, PIDS_CURRENT, PIDS_MAX};
 
 pub(crate) fn reset(fs: &impl Cgroupfs, leaf: &Path) -> Result<(), CgroupError> {
     if read(fs, leaf, PIDS_MAX)?.trim() != "max" {
@@ -37,7 +35,7 @@ pub(crate) fn enforce(
                 ));
             }
         };
-        if limit < ceiling {
+        if limit < u64::from(ceiling) {
             return Err(CgroupError::AncestorTasks {
                 cgroup: fs.absolute(ancestor),
                 limit,
@@ -46,17 +44,17 @@ pub(crate) fn enforce(
         }
     }
     let current = parse_count(PIDS_CURRENT, read(fs, leaf, PIDS_CURRENT)?)?;
-    if current > ceiling {
+    if current > u64::from(ceiling) {
         return Err(CgroupError::LiveWorkerTasks { current, ceiling });
     }
     write(fs, leaf, &ceiling.to_string())?;
-    if parse_count(PIDS_MAX, read(fs, leaf, PIDS_MAX)?)? != ceiling {
+    if parse_count(PIDS_MAX, read(fs, leaf, PIDS_MAX)?)? != u64::from(ceiling) {
         return Err(CgroupError::WorkerTaskReadback { ceiling });
     }
     Ok(())
 }
 
-fn parse_count(file: &'static str, text: String) -> Result<u32, CgroupError> {
+fn parse_count(file: &'static str, text: String) -> Result<u64, CgroupError> {
     text.trim().parse().map_err(|_| CgroupError::Malformed {
         what: file,
         content: text,

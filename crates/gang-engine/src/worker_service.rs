@@ -453,7 +453,7 @@ async fn run_inbound_loop(
 
         if let Some(slots) = frame.effective_max_inflight
             && advertised_slots != Some(slots)
-            && matches!(frame.kind, Some(ref kind) if !matches!(kind, WorkerKind::Register(_)))
+            && matches!(frame.kind, Some(ref kind) if !matches!(kind, WorkerKind::Register(_) | WorkerKind::GoingAway(_)))
         {
             if controller
                 .worker_event(worker_key, WorkerEvent::EffectiveSlots(slots))

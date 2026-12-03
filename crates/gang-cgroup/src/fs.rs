@@ -45,6 +45,8 @@ pub(crate) const CPU_WEIGHT: &str = "cpu.weight";
 pub(crate) const CPU_STAT: &str = "cpu.stat";
 /// Interface file holding the process limit of the cgroup.
 pub(crate) const PIDS_MAX: &str = "pids.max";
+/// Interface file holding the live process and thread count.
+pub(crate) const PIDS_CURRENT: &str = "pids.current";
 
 /// Systemd marker on cgroup directories delegated to unprivileged units.
 #[cfg(target_os = "linux")]
