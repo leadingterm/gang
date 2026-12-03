@@ -50,7 +50,7 @@ async fn exercise(control: Handle, data: Handle) -> TestResult {
     let fake = FakeDynamoDb::start().await?;
     let now = Timestamp::from_unix_millis(1_800_000_000_000);
     let lease = acquire_setup_lease(&fake, control.clone(), now).await?;
-    let database = database(&fake, data.clone(), now)?;
+    let database = database(&fake, control, now)?;
     let public = public_listener(Arc::clone(&database), &data, now).await?;
     observe(public.address).await?;
     renew_while_stalled(&database, &data, &lease, now).await?;

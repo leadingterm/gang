@@ -29,9 +29,9 @@ jobs:
       - uses: ./.github/actions/setup-bazel
         with:
           cache-job: linux-x86_64
-      - name: Reproduce connection reuse race
+      - name: Repeat DynamoDB runtime test
         run: |
-          bazel test --config=ci -c fastbuild //crates/gang-dynamodb:gang_dynamodb_unit_test --test_filter=runtime::public_metadata_pool_keeps_lease_renewal_on_control
+          bazel test --config=ci -c fastbuild --runs_per_test=50 //crates/gang-dynamodb:gang_dynamodb_unit_test
       - name: Run PR preflight
         env:
           BASE: ${{ github.event.pull_request.base.sha }}

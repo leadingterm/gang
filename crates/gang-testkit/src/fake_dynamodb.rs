@@ -131,7 +131,10 @@ impl Drop for FakeDynamoDb {
 
 #[derive(Default)]
 struct StateData {
-    hold: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
+    hold: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     db: Database,
     unavailable: bool,
     requests: u64,
