@@ -1012,7 +1012,7 @@ fn build_controller_routes<
         handle.clone(),
         Arc::clone(&spec.stores.content),
         Arc::clone(&spec.stores.actions),
-        ExecutionServiceConfig::default(),
+        ExecutionServiceConfig::default().with_service_domain(config.service_domain.clone()),
     )
     .with_clock(Arc::clone(&spec.clock))
     .with_handoff(handoff.clone());

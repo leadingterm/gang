@@ -26,6 +26,7 @@ use std::time::Duration;
 use futures::stream::{self, BoxStream};
 use gang_clock::{Clock, SystemClock, Timestamp};
 use gang_reapi::build::bazel::remote::execution::v2::ActionResult;
+use gang_reapi::google::rpc::{Code as RpcCode, Status as RpcStatus};
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::completed::Outcome as CompletedOutcome;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
@@ -35,7 +36,8 @@ use gang_reapi::leadingterm::gang::worker::v1::worker_service_server::{
 };
 use gang_scheduler::{
     AttemptUsage, CompletionStatus, DeclineReason, KillCause, RegisterError, RegistrationError,
-    WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey, WorkerRegistration,
+    WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
+    WorkerFailureDetail, WorkerKey, WorkerRegistration,
 };
 use gang_spi::WorkerCacheStats;
 use gang_types::{
@@ -851,7 +853,6 @@ fn parse_completed_frame(
             };
             let payload = CompletionPayload {
                 result: Some(action_result),
-                status: None,
                 exit_code,
                 error,
             };
@@ -860,34 +861,65 @@ fn parse_completed_frame(
         CompletedOutcome::Status(rpc_status) => {
             let execution_timestamps = meta.and_then(|m| m.timestamps);
             let exit_code = meta.map_or(0, |m| m.exit_code);
-            let message = if rpc_status.message.is_empty() {
-                format!(
-                    "worker completed attempt with status code {}",
-                    rpc_status.code
-                )
-            } else {
-                rpc_status.message.clone()
-            };
             let worker_completed = WorkerCompleted {
                 attempt_id,
-                status: {
-                    let digests = gang_reapi::extract_missing_blobs(&rpc_status);
-                    if digests.is_empty() {
-                        CompletionStatus::Failed { message }
-                    } else {
-                        CompletionStatus::MissingBlobs { digests, message }
-                    }
-                },
+                status: decode_worker_status(rpc_status),
                 execution_timestamps,
             };
             let payload = CompletionPayload {
                 result: None,
-                status: Some(rpc_status),
                 exit_code,
                 error: true,
             };
             Ok((worker_completed, payload))
         }
+    }
+}
+
+pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
+    let code = match RpcCode::try_from(status.code) {
+        Ok(RpcCode::Ok) | Err(_) => {
+            tracing::warn!(
+                code = status.code,
+                "malformed worker completion status code; treating as UNKNOWN"
+            );
+            RpcCode::Unknown
+        }
+        Ok(code) => code,
+    };
+    status.code = code as i32;
+    let digests = gang_reapi::extract_missing_blobs(&status);
+    let failure = WorkerFailure {
+        code: match code {
+            RpcCode::ResourceExhausted => WorkerFailureCode::ResourceExhausted,
+            RpcCode::InvalidArgument
+            | RpcCode::FailedPrecondition
+            | RpcCode::DataLoss
+            | RpcCode::OutOfRange
+            | RpcCode::Unimplemented => WorkerFailureCode::Permanent(status.code),
+            _ => WorkerFailureCode::Retryable(status.code),
+        },
+        message: if status.message.is_empty() {
+            format!(
+                "worker completed attempt with status {}",
+                code.as_str_name()
+            )
+        } else {
+            status.message
+        },
+        details: status
+            .details
+            .into_iter()
+            .map(|detail| WorkerFailureDetail {
+                type_url: detail.type_url,
+                value: detail.value,
+            })
+            .collect(),
+    };
+    if digests.is_empty() {
+        CompletionStatus::Failed(failure)
+    } else {
+        CompletionStatus::MissingBlobs { digests, failure }
     }
 }
 
@@ -1142,10 +1174,10 @@ mod tests {
         let completed = |attempt_id, digest| {
             WorkerEvent::Completed(WorkerCompleted {
                 attempt_id,
-                status: CompletionStatus::MissingBlobs {
-                    digests: vec![digest],
-                    message: "missing".to_owned(),
-                },
+                status: decode_worker_status(gang_reapi::missing_blobs_rpc_status(
+                    &[digest],
+                    "missing",
+                )),
                 execution_timestamps: None,
             })
         };
@@ -1339,7 +1371,59 @@ mod tests {
             outcome: Some(CompletedOutcome::Status(status)),
         };
         let (completed, _) = parse_completed_frame(frame, &mut HashMap::new()).expect("frame");
-        assert!(matches!(completed.status, CompletionStatus::Failed { .. }));
+        assert!(matches!(completed.status, CompletionStatus::Failed(_)));
+    }
+
+    #[test]
+    fn worker_completion_frame_preserves_unavailable_and_opaque_details() {
+        let frame = proto::Completed {
+            input_fetch: None,
+            attempt: AttemptId::from_random_bytes([34; 16]).to_string(),
+            outcome: Some(CompletedOutcome::Status(RpcStatus {
+                code: RpcCode::Unavailable as i32,
+                message: "upstream unavailable".to_owned(),
+                details: vec![prost_types::Any {
+                    type_url: "type.googleapis.com/example.WorkerDetail".to_owned(),
+                    value: vec![0x0a, 0x00],
+                }],
+            })),
+        };
+        let (completed, _) = parse_completed_frame(frame, &mut HashMap::new()).expect("frame");
+        assert_eq!(
+            completed.status,
+            CompletionStatus::Failed(WorkerFailure {
+                code: WorkerFailureCode::Retryable(RpcCode::Unavailable as i32),
+                message: "upstream unavailable".to_owned(),
+                details: vec![WorkerFailureDetail {
+                    type_url: "type.googleapis.com/example.WorkerDetail".to_owned(),
+                    value: vec![0x0a, 0x00],
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_status_fails_only_the_attempt_and_gets_a_diagnostic() {
+        for code in [RpcCode::Ok as i32, i32::MAX] {
+            let frame = proto::Completed {
+                input_fetch: None,
+                attempt: AttemptId::from_random_bytes([35; 16]).to_string(),
+                outcome: Some(CompletedOutcome::Status(RpcStatus {
+                    code,
+                    ..RpcStatus::default()
+                })),
+            };
+            let (completed, _) =
+                parse_completed_frame(frame, &mut HashMap::new()).expect("attempt-local status");
+            let CompletionStatus::Failed(failure) = completed.status else {
+                panic!("malformed status must not succeed");
+            };
+            assert_eq!(
+                failure.code,
+                WorkerFailureCode::Retryable(RpcCode::Unknown as i32)
+            );
+            assert!(!failure.message.is_empty());
+        }
     }
 
     #[test]
@@ -1696,7 +1780,6 @@ mod tests {
         let terminal = wait_terminal(watch).await?;
         assert_eq!(terminal.update, OperationUpdate::Completed);
         assert_eq!(terminal.result, Some(expected_result));
-        assert_eq!(terminal.status, None);
         Ok(())
     }
 

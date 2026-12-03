@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
@@ -103,12 +104,10 @@ pub struct KillDirective {
 pub enum TerminalFailure {
     /// The action references CAS objects that must be uploaded again.
     MissingBlobs {
-        /// Operation name.
-        operation: OperationName,
         /// Absent blobs.
         digests: Vec<Digest>,
-        /// Worker diagnostic.
-        message: String,
+        /// Original worker status, including precondition details.
+        failure: Arc<WorkerFailure>,
     },
     /// Dispatch-stamped `attempt_deadline` passed without execution finishing.
     DeadlineExceeded {
@@ -117,15 +116,8 @@ pub enum TerminalFailure {
     },
     /// Resource kill could not escalate further.
     Escalation(EscalationFailure),
-    /// Generic non-resource failures exhausted `max_job_retries`.
-    GenericRetriesExhausted {
-        /// Operation name.
-        operation: OperationName,
-        /// Number of generic failures recorded.
-        attempts: u32,
-        /// Last worker failure message.
-        message: String,
-    },
+    /// An unretryable worker failure, or the last one after exhausting `max_job_retries`.
+    Worker(Arc<WorkerFailure>),
     /// Worker disconnect / ack-timeout losses exhausted `max_worker_loss_retries`.
     WorkerLossExhausted {
         /// Operation name.
@@ -202,6 +194,37 @@ pub struct ExecutedReport<'a> {
     pub profile: &'a ActionProfile,
 }
 
+/// The status classes the scheduler distinguishes for failed worker completions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerFailureCode {
+    /// A retryable status, including ambiguous failures from older workers.
+    Retryable(i32),
+    /// Worker capacity failure; hold this worker until its next keepalive before reusing it.
+    ResourceExhausted,
+    /// A permanent failure whose wire code is retained for the client.
+    Permanent(i32),
+}
+
+/// An opaque detail attached to a worker's error status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerFailureDetail {
+    /// Type URL identifying the serialized detail.
+    pub type_url: String,
+    /// Serialized detail bytes.
+    pub value: Vec<u8>,
+}
+
+/// Worker error status preserved independently of the RPC binding crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerFailure {
+    /// Worker error code.
+    pub code: WorkerFailureCode,
+    /// Worker diagnostic message.
+    pub message: String,
+    /// Opaque typed details in wire order.
+    pub details: Vec<WorkerFailureDetail>,
+}
+
 /// Worker `Completed` status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompletionStatus {
@@ -211,14 +234,11 @@ pub enum CompletionStatus {
     MissingBlobs {
         /// Absent blobs.
         digests: Vec<Digest>,
-        /// Worker diagnostic.
-        message: String,
+        /// Original worker status, including precondition details.
+        failure: WorkerFailure,
     },
-    /// Non-OK completion not classified as a resource kill.
-    Failed {
-        /// Failure diagnostic message.
-        message: String,
-    },
+    /// Non-OK completion without any validated missing digests.
+    Failed(WorkerFailure),
 }
 
 /// Worker `Completed` event payload for [`Attempts::on_completed`].
@@ -405,7 +425,7 @@ pub enum CompletedOutcome {
         /// Terminal completion event.
         publish: PublishEvent,
     },
-    /// Non-OK completion retried under `max_job_retries` at original `seq`.
+    /// Worker completion retried under `max_job_retries` at original `seq`.
     GenericRetry {
         /// Removed attempt key.
         attempt_key: AttemptKey,
@@ -416,7 +436,7 @@ pub enum CompletedOutcome {
         /// Updated generic retry count.
         retries_used: u32,
     },
-    /// Non-OK completion exhausted `max_job_retries` and terminated the operation.
+    /// A non-retryable completion or expired retry budget terminated the operation.
     Failed {
         /// Removed attempt key.
         attempt_key: AttemptKey,
@@ -911,7 +931,7 @@ impl Attempts {
     }
 
     /// Handles worker `Completed` report: releases disk on the worker ledger, updates completion
-    /// counter, duration/rate estimators, and applies generic `max_job_retries` on non-OK status.
+    /// counter, duration/rate estimators, and applies `max_job_retries` to retryable completions.
     #[allow(
         clippy::too_many_arguments,
         reason = "pure completion requires explicit domain registries and estimators"
@@ -958,30 +978,16 @@ impl Attempts {
         }
 
         match report.status {
-            CompletionStatus::MissingBlobs { digests, message } => {
-                let Some(operation) = operations.get(attempt.operation).map(|op| op.name.clone())
-                else {
-                    return CompletedOutcome::ReleasedDiskOnly {
-                        attempt_key: key,
-                        operation: attempt.operation,
-                        worker: attempt.worker,
-                    };
-                };
-                operations.complete(attempt.operation, queue);
-                CompletedOutcome::Failed {
-                    attempt_key: key,
-                    operation: attempt.operation,
-                    worker: attempt.worker,
-                    publish: PublishEvent::Failed {
-                        operation: attempt.operation,
-                        failure: TerminalFailure::MissingBlobs {
-                            operation,
-                            digests,
-                            message,
-                        },
-                    },
-                }
-            }
+            CompletionStatus::MissingBlobs { digests, failure } => finish_completion_failure(
+                key,
+                &attempt,
+                TerminalFailure::MissingBlobs {
+                    digests,
+                    failure: Arc::new(failure),
+                },
+                operations,
+                queue,
+            ),
             CompletionStatus::Ok => {
                 self.completed_count = self.completed_count.saturating_add(1);
                 record_successful_completion(
@@ -1002,8 +1008,11 @@ impl Attempts {
                     },
                 }
             }
-            CompletionStatus::Failed { message } => {
-                handle_generic_failure(key, &attempt, message, actions, operations, queue)
+            CompletionStatus::Failed(failure) => {
+                if failure.code == WorkerFailureCode::ResourceExhausted {
+                    let _ = workers.set_disk_hold(attempt.worker);
+                }
+                handle_worker_failure(key, &attempt, failure, actions, operations, queue)
             }
         }
     }
@@ -1465,48 +1474,53 @@ fn record_successful_completion(
     );
 }
 
-fn handle_generic_failure(
+fn handle_worker_failure(
     attempt_key: AttemptKey,
     attempt: &Attempt,
-    message: String,
+    failure: WorkerFailure,
     actions: &ActionsConfig,
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> CompletedOutcome {
-    let Some(op) = operations.get_mut(attempt.operation) else {
-        return CompletedOutcome::ReleasedDiskOnly {
-            attempt_key,
-            operation: attempt.operation,
-            worker: attempt.worker,
-        };
-    };
-    if op.retry_counts.generic < actions.max_job_retries.get() {
+    if !matches!(failure.code, WorkerFailureCode::Permanent(_))
+        && let Some(op) = operations.get_mut(attempt.operation)
+        && op.retry_counts.generic < actions.max_job_retries.get()
+    {
         op.retry_counts.generic = op.retry_counts.generic.saturating_add(1);
         let retries_used = op.retry_counts.generic;
         operations.requeue(attempt.operation, queue);
-        CompletedOutcome::GenericRetry {
+        return CompletedOutcome::GenericRetry {
             attempt_key,
             operation: attempt.operation,
             worker: attempt.worker,
             retries_used,
-        }
-    } else {
-        let op_name = op.name.clone();
-        let attempts = op.retry_counts.generic;
-        operations.complete(attempt.operation, queue);
-        CompletedOutcome::Failed {
-            attempt_key,
+        };
+    }
+    finish_completion_failure(
+        attempt_key,
+        attempt,
+        TerminalFailure::Worker(Arc::new(failure)),
+        operations,
+        queue,
+    )
+}
+
+fn finish_completion_failure(
+    attempt_key: AttemptKey,
+    attempt: &Attempt,
+    failure: TerminalFailure,
+    operations: &mut Operations,
+    queue: &mut OperationQueue,
+) -> CompletedOutcome {
+    operations.complete(attempt.operation, queue);
+    CompletedOutcome::Failed {
+        attempt_key,
+        operation: attempt.operation,
+        worker: attempt.worker,
+        publish: PublishEvent::Failed {
             operation: attempt.operation,
-            worker: attempt.worker,
-            publish: PublishEvent::Failed {
-                operation: attempt.operation,
-                failure: TerminalFailure::GenericRetriesExhausted {
-                    operation: op_name,
-                    attempts,
-                    message,
-                },
-            },
-        }
+            failure,
+        },
     }
 }
 
@@ -1777,6 +1791,118 @@ mod tests {
         }
     }
 
+    fn test_failure(code: WorkerFailureCode, message: &str) -> WorkerFailure {
+        WorkerFailure {
+            code,
+            message: message.to_owned(),
+            details: vec![WorkerFailureDetail {
+                type_url: "type.googleapis.com/example.WorkerDetail".to_owned(),
+                value: message.as_bytes().to_vec(),
+            }],
+        }
+    }
+
+    fn complete_failed_attempt(
+        env: &mut TestEnv,
+        op: OperationKey,
+        seed: u8,
+        failure: &WorkerFailure,
+    ) -> CompletedOutcome {
+        let assigned =
+            place_operation(op, &mut env.ops, &mut env.queue, &mut env.workers).expect("place");
+        let id = AttemptId::from_random_bytes([seed; 16]);
+        let dispatch_time = u64::from(seed);
+        env.attempts
+            .dispatch(
+                assigned,
+                id.clone(),
+                now(dispatch_time),
+                Duration::from_secs(10),
+                Duration::from_mins(10),
+            )
+            .expect("dispatch");
+        env.attempts
+            .on_accept(&id, now(dispatch_time + 1), &env.ops);
+        env.attempts.on_completed(
+            CompletedReport {
+                attempt_id: &id,
+                now: now(dispatch_time + 2),
+                status: CompletionStatus::Failed(failure.clone()),
+                execution_timestamps: None,
+            },
+            &env.actions,
+            &mut env.ops,
+            &mut env.queue,
+            &mut env.workers,
+            &mut env.durations,
+            &mut env.rates,
+        )
+    }
+
+    #[test]
+    fn worker_completion_respects_retry_class_and_preserves_terminal_status() {
+        for code in [
+            WorkerFailureCode::Retryable(2),
+            WorkerFailureCode::Retryable(4),
+            WorkerFailureCode::Retryable(13),
+            WorkerFailureCode::Retryable(14),
+            WorkerFailureCode::ResourceExhausted,
+            WorkerFailureCode::Permanent(9),
+            WorkerFailureCode::Permanent(15),
+        ] {
+            let mut env = setup_env();
+            env.actions.max_job_retries = NonZeroU32::MIN;
+            let (op, _) = admit_test_op(
+                &mut env.ops,
+                &mut env.queue,
+                "operations/worker-failure",
+                100,
+                ActionResources {
+                    cpu_millicores: 1_000,
+                    memory: Bytes::gib(1),
+                    disk: Bytes::gib(1),
+                },
+            );
+            let status = test_failure(code, "first failure");
+            let first = complete_failed_attempt(&mut env, op, 2, &status);
+            let permanent = matches!(code, WorkerFailureCode::Permanent(_));
+            let (expected, terminal, retries) = if permanent {
+                (status, first, 0)
+            } else {
+                assert!(matches!(
+                    first,
+                    CompletedOutcome::GenericRetry {
+                        retries_used: 1,
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    env.ops.get(op).expect("operation").stage,
+                    OperationStage::Queued
+                );
+                if code == WorkerFailureCode::ResourceExhausted {
+                    assert_eq!(
+                        env.workers.on_keepalive(env.worker, now(4), None, None),
+                        Some(true),
+                        "capacity retry must hold the worker until keepalive"
+                    );
+                }
+                let last = test_failure(code, "last failure");
+                let terminal = complete_failed_attempt(&mut env, op, 5, &last);
+                (last, terminal, 1)
+            };
+            assert!(
+                matches!(terminal, CompletedOutcome::Failed {
+                publish: PublishEvent::Failed { failure: TerminalFailure::Worker(failure), .. }, ..
+            } if *failure == expected),
+                "worker status {code:?} must be preserved"
+            );
+            let operation = env.ops.get(op).expect("operation");
+            assert_eq!(operation.stage, OperationStage::Completed);
+            assert_eq!(operation.retry_counts.generic, retries);
+        }
+    }
+
     #[test]
     fn missing_blobs_finish_without_retry_and_release_resources() {
         let mut env = setup_env();
@@ -1812,7 +1938,7 @@ mod tests {
                 now: now(4),
                 status: CompletionStatus::MissingBlobs {
                     digests: vec![digest],
-                    message: "missing".to_owned(),
+                    failure: test_failure(WorkerFailureCode::Permanent(9), "missing"),
                 },
                 execution_timestamps: None,
             },
@@ -1906,9 +2032,10 @@ mod tests {
             CompletedReport {
                 attempt_id: &id,
                 now: now(5),
-                status: CompletionStatus::Failed {
-                    message: "timed out".to_owned(),
-                },
+                status: CompletionStatus::Failed(test_failure(
+                    WorkerFailureCode::Retryable(4),
+                    "timed out",
+                )),
                 execution_timestamps: None,
             },
             &env.actions,
@@ -2128,13 +2255,12 @@ mod tests {
             .expect("d2");
 
         // Old attempt aid1 finally completes: releases disk on w_first, does NOT complete `op`.
+        let failure = test_failure(WorkerFailureCode::ResourceExhausted, "killed");
         let c1 = attempts.on_completed(
             CompletedReport {
                 attempt_id: &aid1,
                 now: now(7),
-                status: CompletionStatus::Failed {
-                    message: "killed".to_owned(),
-                },
+                status: CompletionStatus::Failed(failure),
                 execution_timestamps: None,
             },
             &actions,

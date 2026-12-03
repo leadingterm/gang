@@ -22,7 +22,6 @@ use bytes::Bytes as RawBytes;
 use gang_clock::{Clock, Tick, Timestamp};
 use gang_config::ServerConfig;
 use gang_reapi::build::bazel::remote::execution::v2::ActionResult;
-use gang_reapi::google::rpc::Status as RpcStatus;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
 use gang_scheduler::{
@@ -174,8 +173,6 @@ impl ExecuteSpec {
 pub struct CompletionPayload {
     /// Full `REAPI v2` `ActionResult` when execution and upload succeeded.
     pub result: Option<ActionResult>,
-    /// Non-OK `google.rpc.Status` when upload failed or execution did not produce a result.
-    pub status: Option<RpcStatus>,
     /// Action process exit code for build observation recording.
     pub exit_code: i32,
     /// Whether the attempt carried an execution error for build observation recording.
@@ -231,8 +228,6 @@ pub struct OperationWatchState {
     pub update: OperationUpdate,
     /// Terminal `REAPI` `ActionResult` when completed with a result.
     pub result: Option<ActionResult>,
-    /// Terminal `google.rpc.Status` when completed with an error status.
-    pub status: Option<RpcStatus>,
 }
 
 impl OperationWatchState {
@@ -243,7 +238,6 @@ impl OperationWatchState {
             operation,
             update: OperationUpdate::Queued,
             result: None,
-            status: None,
         }
     }
 
@@ -1362,12 +1356,12 @@ impl<C: Clock> ControllerActor<C> {
 
     fn notify_watchers(&mut self, operation: OperationKey, event: OperationUpdate) {
         let terminal = is_terminal_update(&event);
-        let (mut result, status) = if matches!(event, OperationUpdate::Completed) {
+        let mut result = if matches!(event, OperationUpdate::Completed) {
             self.pending_completion
                 .as_mut()
-                .map_or((None, None), |p| (p.result.take(), p.status.take()))
+                .and_then(|payload| payload.result.take())
         } else {
-            (None, None)
+            None
         };
         if let Some(action_result) = result.as_mut()
             && let Some(exec_meta) = action_result.execution_metadata.as_mut()
@@ -1385,7 +1379,6 @@ impl<C: Clock> ControllerActor<C> {
                     operation: op_name.clone(),
                     update: event,
                     result,
-                    status,
                 };
                 if tx.receiver_count() > 0 {
                     tx.send_replace(state.clone());
@@ -1423,7 +1416,6 @@ impl<C: Clock> ControllerActor<C> {
                 operation: op_name,
                 update: event,
                 result,
-                status,
             });
         }
     }

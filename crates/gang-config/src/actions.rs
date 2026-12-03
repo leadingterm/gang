@@ -39,7 +39,7 @@ pub struct ActionsConfig {
     pub history_flush_interval: NonZeroDuration,
     /// Completed-job retention, in whole seconds, at least one second. Default: `60s`.
     pub retain_completed_for: WholeSeconds,
-    /// Generic failure retries, at least one; resource requeues do not consume these. Default: 3.
+    /// Retryable worker completion failures allowed to requeue, at least one. Default: 3.
     pub max_job_retries: NonZeroU32,
     /// Worker-loss retries, at least one. Default: 10.
     pub max_worker_loss_retries: NonZeroU32,

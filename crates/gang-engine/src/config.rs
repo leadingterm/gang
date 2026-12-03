@@ -1,6 +1,7 @@
 //! Configuration for the native execution [`Engine`](crate::Engine) (`§9`).
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use gang_config::{
     CacheAdmissionConfig, DEFAULT_WORKER_TIMEOUT, Http2Config, OpenFileLimit, ServerConfig,
@@ -70,6 +71,8 @@ pub struct EngineConfig {
     pub cache_admission: CacheAdmissionConfig,
     /// The URL workers dial to reach the controller, resolved before construction.
     pub worker_endpoint: Option<Url>,
+    /// The deployment's public hostname for controller-authored error details.
+    pub service_domain: Option<Arc<str>>,
     /// The process open-file limit.
     pub max_open_files: OpenFileLimit,
     /// How long a worker may be silent before the controller drops it.
@@ -104,6 +107,7 @@ impl Default for EngineConfig {
             role: gang_config::ServerRole::Combined,
             cache_admission: CacheAdmissionConfig::default(),
             worker_endpoint: None,
+            service_domain: None,
             max_open_files: OpenFileLimit::default(),
             worker_timeout: DEFAULT_WORKER_TIMEOUT,
             scheduler_queue_depth: DEFAULT_SCHEDULER_QUEUE_DEPTH,
@@ -122,6 +126,13 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
+    /// Uses the resolved public endpoint's host as the controller's error domain.
+    #[must_use]
+    pub fn with_public_endpoint(mut self, endpoint: &Url) -> Self {
+        self.service_domain = endpoint.host_str().map(Arc::from);
+        self
+    }
+
     /// Constructs controller settings from the resolved `worker_endpoint` and `[server]` config.
     #[must_use]
     pub fn for_controller(worker_endpoint: Url, server: &ServerConfig) -> Self {
@@ -138,6 +149,7 @@ impl EngineConfig {
             role: server.role,
             cache_admission: server.cache_admission,
             worker_endpoint: None,
+            service_domain: None,
             max_open_files: server.max_open_files,
             worker_timeout: server.worker_timeout,
             scheduler_queue_depth: server.scheduler_queue_depth,

@@ -290,7 +290,7 @@ where
     fn attempt(&self) -> Result<&AttemptFetch, PortError> {
         self.attempt
             .as_ref()
-            .ok_or_else(|| PortError::config("missing attempt scratch reservation"))
+            .ok_or_else(|| PortError::backend("missing attempt scratch reservation"))
     }
 
     /// Ensures `(digest, executable)` is staged in [`DiskCas`] and protected by an RAII
@@ -1496,6 +1496,23 @@ mod tests {
             Ok(())
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn lease_without_attempt_reservation_reports_backend_failure() -> TestResult {
+        let dir = TempDir::new()?;
+        let ledger = crate::ScratchLedger::new(dir.path().to_owned());
+        let fast = DiskCas::open(dir.path(), 4, ledger).await?;
+        let slow = Arc::new(MockSlowStore::default());
+        let digest = slow.insert(b"hold");
+        let tiered = Tiered::new(fast, slow);
+        let result = tiered.acquire_lease(digest, false).await;
+        assert!(
+            matches!(&result, Err(PortError::Backend(_))),
+            "expected a backend failure, got {:?}",
+            result.err()
+        );
+        Ok(())
     }
 
     #[tokio::test]

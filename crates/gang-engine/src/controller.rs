@@ -1485,7 +1485,6 @@ mod tests {
             3,
             Some(CompletionPayload {
                 result: Some(action_result.clone()),
-                status: None,
                 exit_code: 0,
                 error: false,
             }),
