@@ -852,14 +852,6 @@ impl<Key: IndexKey> ShardedLru<Key> {
         self.remove_inner(key, Some(generation))
     }
 
-    pub(crate) fn remove_with<E>(
-        &self,
-        key: Key,
-        before_remove: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Option<u64>, E> {
-        self.remove_inner_with(key, None, before_remove)
-    }
-
     fn remove_inner(&self, key: Key, generation: Option<u64>) -> Option<u64> {
         self.remove_inner_with(key, generation, || Ok::<_, std::convert::Infallible>(()))
             .unwrap_or_else(|never| match never {})

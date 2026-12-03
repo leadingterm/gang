@@ -1,4 +1,7 @@
 use std::io;
+use std::sync::Arc;
+
+use vfs_mount::ViewError;
 
 /// The physical space owner could not charge the requested bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -26,7 +29,13 @@ pub enum StoreError<Upstream> {
     /// The stream did not match its requested identity and byte length.
     #[error("backing object failed verification")]
     Corrupt,
-    /// The last waiter cancelled, or the storage owner stopped or purged the operation.
+    /// The requested object was purged while this operation was in flight.
+    #[error("backing object purged at generation {generation}")]
+    Purged {
+        /// Monotonic purge generation that fenced this operation.
+        generation: u64,
+    },
+    /// The last waiter cancelled or the caller scope stopped the operation.
     #[error("backing acquisition interrupted")]
     Interrupted,
     /// No charge could be made for the file, verified or temporary.
@@ -38,4 +47,19 @@ pub enum StoreError<Upstream> {
     /// A backing filesystem operation failed.
     #[error("backing storage I/O failed")]
     Io(#[from] io::Error),
+}
+
+impl<Upstream> StoreError<Upstream> {
+    /// Maps a store failure to a mount-facing [`ViewError`].
+    ///
+    /// Purged acquisitions map to [`ViewError::Denied`] (non-retryable `EACCES` in the sandbox)
+    /// and cancellations map to [`ViewError::Interrupted`].
+    #[must_use]
+    pub fn into_view_error(self: Arc<Self>) -> ViewError<Arc<Self>> {
+        match self.as_ref() {
+            Self::Purged { .. } => ViewError::Denied,
+            Self::Interrupted => ViewError::Interrupted,
+            _ => ViewError::Backing(self),
+        }
+    }
 }

@@ -19,7 +19,9 @@ enum FlightStatus {
     #[default]
     Open,
     Closed,
-    Poisoned,
+    Poisoned {
+        generation: u64,
+    },
 }
 
 #[derive(Default)]
@@ -63,9 +65,12 @@ impl<Key: Eq + Hash, Value> Waiter<Key, Value> {
         Arc::clone(&self.flight)
     }
 
-    /// Returns `true` if this flight was poisoned by a purge.
-    pub(crate) fn is_poisoned(&self) -> bool {
-        self.flight.state.lock().status == FlightStatus::Poisoned
+    /// Returns the purge generation if this flight was poisoned by a purge.
+    pub(crate) fn poisoned_generation(&self) -> Option<u64> {
+        match self.flight.state.lock().status {
+            FlightStatus::Poisoned { generation } => Some(generation),
+            FlightStatus::Open | FlightStatus::Closed => None,
+        }
     }
 }
 
@@ -178,16 +183,16 @@ where
         Some(Waiter { flight, scope })
     }
 
-    /// Removes any active or retained flight for `key`, marks it closed and poisoned, and
-    /// cancels its blocking jobs if it has not yet completed.
-    pub(crate) fn poison(&self, key: &Key) -> bool {
+    /// Removes any active or retained flight for `key`, marks it closed and poisoned at
+    /// `generation`, and cancels its blocking jobs if it has not yet completed.
+    pub(crate) fn poison(&self, key: &Key, generation: u64) -> bool {
         let shard = self.shard(key);
         let active = shard.lock().remove(key).and_then(|weak| weak.upgrade());
         let Some(active) = active else {
             return false;
         };
         let mut state = active.state.lock();
-        state.status = FlightStatus::Poisoned;
+        state.status = FlightStatus::Poisoned { generation };
         if !state.completed {
             active.jobs.cancel();
         }
@@ -211,6 +216,25 @@ where
     where
         Run: Future<Output = Value> + Send + 'static,
     {
+        match self.join_if(key, all_jobs, scope, || true, run) {
+            Some(joined) => joined,
+            None => unreachable!("unconditional predicate always allows flight creation"),
+        }
+    }
+
+    /// Joins an existing open flight for `key`, or creates a new one if `allow_create()` returns
+    /// `true` under the shard lock. `run` is never invoked while holding the shard lock.
+    pub(crate) fn join_if<Run>(
+        &self,
+        key: Key,
+        all_jobs: &Arc<BlockingJobs>,
+        scope: WorkScope,
+        allow_create: impl FnOnce() -> bool,
+        run: impl FnOnce(Arc<BlockingJobs>) -> Run + Send + 'static,
+    ) -> Option<(Waiter<Key, Value>, bool)>
+    where
+        Run: Future<Output = Value> + Send + 'static,
+    {
         let shard = self.shard(&key);
         let mut index = loop {
             let mut index = shard.lock();
@@ -221,19 +245,22 @@ where
             if state.status == FlightStatus::Open {
                 state.waiters += 1;
                 drop(state);
-                return (
+                return Some((
                     Waiter {
                         flight: active,
                         scope,
                     },
                     false,
-                );
+                ));
             }
             drop(state);
             index.remove(&key);
             drop(index);
             drop(active);
         };
+        if !allow_create() {
+            return None;
+        }
         let state = Arc::new(Mutex::new(State {
             waiters: 1,
             ..State::default()
@@ -241,14 +268,13 @@ where
         let jobs = all_jobs.child();
         let work_state = Arc::clone(&state);
         let work_jobs = Arc::clone(&jobs);
-        let future = run(work_jobs);
         let active = Arc::new(Flight {
             key: key.clone(),
             index: Arc::downgrade(shard),
             state,
             jobs,
             work: async move {
-                let value = future.await;
+                let value = run(work_jobs).await;
                 work_state.lock().completed = true;
                 Arc::new(value)
             }
@@ -256,13 +282,13 @@ where
             .shared(),
         });
         index.insert(key, Arc::downgrade(&active));
-        (
+        Some((
             Waiter {
                 flight: active,
                 scope,
             },
             true,
-        )
+        ))
     }
 }
 
@@ -411,21 +437,21 @@ mod tests {
             jobs.is_cancelled()
         });
         assert!(created);
-        assert!(!active.is_poisoned());
-        assert!(table.poison(&1));
-        assert!(active.is_poisoned());
-        assert!(!table.poison(&1));
+        assert_eq!(active.poisoned_generation(), None);
+        assert!(table.poison(&1, 7));
+        assert_eq!(active.poisoned_generation(), Some(7));
+        assert!(!table.poison(&1, 8));
         assert!(table.join_existing(&1, WorkScope::default()).is_none());
 
         let (replacement, created) = table.join(1, &all, WorkScope::default(), |_| async { false });
         assert!(created);
-        assert!(!replacement.is_poisoned());
+        assert_eq!(replacement.poisoned_generation(), None);
         assert!(!*replacement.result().await);
 
         let retained = replacement.retain();
         assert!(table.join_existing(&1, WorkScope::default()).is_some());
-        assert!(table.poison(&1));
-        assert!(replacement.is_poisoned());
+        assert!(table.poison(&1, 9));
+        assert_eq!(replacement.poisoned_generation(), Some(9));
         assert!(table.join_existing(&1, WorkScope::default()).is_none());
 
         let _ = send.send(());
@@ -433,5 +459,23 @@ mod tests {
         drop(active);
         drop(replacement);
         drop(retained);
+    }
+
+    #[tokio::test]
+    async fn flights_run_does_not_invoke_constructor_under_shard_lock() {
+        let flights = Arc::new(Flights::<u32, u32>::new());
+        let nested = Arc::clone(&flights);
+        let scope = WorkScope::default();
+        let result = flights
+            .run(1, &scope, move |_| {
+                // Re-entering the same key inside the closure must not deadlock the shard lock.
+                let inner = Arc::clone(&nested);
+                async move {
+                    let _ = inner.run(2, &WorkScope::default(), |_| async { 2 }).await;
+                    1
+                }
+            })
+            .await;
+        assert_eq!(*result, 1);
     }
 }

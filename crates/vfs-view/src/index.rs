@@ -76,6 +76,14 @@ impl<Key: Copy + Eq + Hash, Value> DirectoryIndex<Key, Value> {
         value
     }
 
+    /// Removes `key` from the index, reclaiming its charged bytes.
+    pub fn remove(&mut self, key: Key) -> Option<Value> {
+        let removed = self.entries.remove(&key)?;
+        self.order.remove(&removed.recency);
+        self.used = self.used.saturating_sub(removed.bytes);
+        Some(removed.value)
+    }
+
     /// Returns whether an identity is interned without refreshing recency.
     #[must_use]
     pub fn contains(&self, key: Key) -> bool {
@@ -126,5 +134,18 @@ mod tests {
         assert_eq!(index.intern(4, "uncached", 7), "uncached");
         assert!(!index.contains(4));
         assert_eq!(index.used_bytes(), 5);
+    }
+
+    #[test]
+    fn remove_evicts_entry_and_reclaims_bytes() {
+        let mut index = DirectoryIndex::new(6);
+        assert_eq!(index.intern(1, "first", 3), "first");
+        assert_eq!(index.intern(2, "second", 2), "second");
+        assert_eq!(index.remove(1), Some("first"));
+        assert!(!index.contains(1));
+        assert_eq!(index.remove(1), None);
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.used_bytes(), 2);
+        assert!(index.contains(2));
     }
 }
