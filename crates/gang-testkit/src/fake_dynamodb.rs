@@ -2,13 +2,11 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     routing::post,
 };
@@ -33,8 +31,6 @@ pub enum FakeDynamoError {
 pub struct FakeDynamoDb {
     endpoint: Url,
     state: Arc<Mutex<StateData>>,
-    connections: Arc<AtomicU64>,
-    peers: Arc<Mutex<BTreeSet<SocketAddr>>>,
     task: JoinHandle<()>,
 }
 
@@ -44,8 +40,6 @@ impl FakeDynamoDb {
     /// # Errors
     /// Returns an error if the listener or endpoint URL cannot be created.
     pub async fn start() -> std::result::Result<Self, FakeDynamoError> {
-        use axum::serve::ListenerExt as _;
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = Url::parse(&format!("http://{}", listener.local_addr()?))?;
         let state = Arc::new(Mutex::new(StateData::default()));
@@ -53,24 +47,12 @@ impl FakeDynamoDb {
             .route("/", post(serve))
             .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
             .with_state(Arc::clone(&state));
-        let connections = Arc::new(AtomicU64::new(0));
-        let accepted = Arc::clone(&connections);
-        let peers = Arc::new(Mutex::new(BTreeSet::new()));
-        let accepted_peers = Arc::clone(&peers);
-        let listener = listener.tap_io(move |socket| {
-            accepted.fetch_add(1, AtomicOrdering::Relaxed);
-            if let Ok(peer) = socket.peer_addr() {
-                accepted_peers.lock().insert(peer);
-            }
-        });
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+            let _ = axum::serve(listener, app).await;
         });
         Ok(Self {
             endpoint,
             state,
-            connections,
-            peers,
             task,
         })
     }
@@ -81,35 +63,17 @@ impl FakeDynamoDb {
         self.endpoint.clone()
     }
 
-    /// Number of accepted TCP connections, independently of the number of requests.
-    #[must_use]
-    pub fn connections(&self) -> u64 {
-        self.connections.load(AtomicOrdering::Relaxed)
-    }
-
     /// Holds the next request until released, reporting when it arrives.
     pub fn hold_next_request(
         &self,
     ) -> (
-        tokio::sync::oneshot::Receiver<SocketAddr>,
+        tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
         let (entered, arrival) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         self.state.lock().hold = Some((entered, released));
         (arrival, release)
-    }
-
-    /// Returns the peer of the most recently received request.
-    #[must_use]
-    pub fn last_request_peer(&self) -> Option<SocketAddr> {
-        self.state.lock().last_request_peer
-    }
-
-    /// Returns the peers accepted so far.
-    #[must_use]
-    pub fn connection_peers(&self) -> BTreeSet<SocketAddr> {
-        self.peers.lock().clone()
     }
 
     /// Enables or disables HTTP 500 responses for all requests.
@@ -167,8 +131,7 @@ impl Drop for FakeDynamoDb {
 
 #[derive(Default)]
 struct StateData {
-    hold: Option<(tokio::sync::oneshot::Sender<SocketAddr>, tokio::sync::oneshot::Receiver<()>)>,
-    last_request_peer: Option<SocketAddr>,
+    hold: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     db: Database,
     unavailable: bool,
     requests: u64,
@@ -180,17 +143,12 @@ struct StateData {
 
 async fn serve(
     State(state): State<Arc<Mutex<StateData>>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let hold = {
-        let mut state = state.lock();
-        state.last_request_peer = Some(peer);
-        state.hold.take()
-    };
+    let hold = state.lock().hold.take();
     if let Some((entered, released)) = hold {
-        let _ = entered.send(peer);
+        let _ = entered.send(());
         let _ = released.await;
     }
     let mut state = state.lock();
@@ -1361,7 +1319,6 @@ mod tests {
                 queries: 3,
                 ..StateData::default()
             })),
-            connections: Arc::new(AtomicU64::new(0)),
             task: tokio::spawn(std::future::pending()),
         };
         assert!(fake.item("missing", "p", "one").is_none());
