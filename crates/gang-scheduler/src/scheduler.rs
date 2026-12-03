@@ -2625,7 +2625,7 @@ mod tests {
                 WorkerEvent::Completed(WorkerCompleted {
                     attempt_id,
                     status: CompletionStatus::Failed(WorkerFailure {
-                        code: WorkerFailureCode::Unavailable,
+                        code: WorkerFailureCode::Retryable(13),
                         message: "execution failed".to_owned(),
                         details: Vec::new(),
                     }),

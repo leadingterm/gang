@@ -39,6 +39,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tonic::transport::Channel;
 use vfs_store::BlockingScope;
 
+use crate::reapi_cas::port_error_to_rpc_status;
 use crate::worker_graveyard::{Graveyard, GraveyardError, sweep_work_root};
 use crate::worker_runner::{
     DEFAULT_MAX_OUTPUT_BYTES, ReadOnlyBind, RunOutcome, RunSpec, RunnerError, SideChannelInputs,
@@ -1033,12 +1034,7 @@ where
         ) => result.map(|staged| staged.map_err(|error| staging_error_status(&error))),
     };
 
-    let staged = staged_result.unwrap_or_else(|_| {
-        Err(rpc_status(
-            rpc_proto::Code::DeadlineExceeded,
-            "input staging timed out",
-        ))
-    });
+    let staged = staged_result.unwrap_or_else(|_| Err(staging_timeout_status()));
     let elapsed = runtime.clock.monotonic().saturating_duration_since(started);
     if staged.is_err() {
         blocking.cancel_and_join().await;
@@ -1156,10 +1152,7 @@ where
         }
         Err(_elapsed) => {
             blocking.cancel_and_join().await;
-            completed_status(
-                attempt_id.as_str().to_owned(),
-                rpc_status(rpc_proto::Code::DeadlineExceeded, "output upload timed out"),
-            )
+            completed_status(attempt_id.as_str().to_owned(), upload_timeout_status())
         }
     }
 }
@@ -1413,9 +1406,18 @@ fn staging_error_status(error: &StagingError) -> rpc_proto::Status {
         | StagingError::InvalidTree { .. } => rpc_proto::Code::InvalidArgument,
         StagingError::MissingBlobs { .. } => rpc_proto::Code::FailedPrecondition,
         StagingError::Cancelled => rpc_proto::Code::Cancelled,
-        StagingError::Io { .. } | StagingError::Store(_) => rpc_proto::Code::Internal,
+        StagingError::Io { .. } => rpc_proto::Code::Unavailable,
+        StagingError::Store(error) => return store_error_status(error),
     };
     rpc_status(code, gang_types::error_chain(error).to_string())
+}
+
+fn staging_timeout_status() -> rpc_proto::Status {
+    rpc_status(rpc_proto::Code::Unavailable, "input staging timed out")
+}
+
+fn upload_timeout_status() -> rpc_proto::Status {
+    rpc_status(rpc_proto::Code::Unavailable, "output upload timed out")
 }
 
 fn runner_error_status(error: &RunnerError) -> rpc_proto::Status {
@@ -1424,7 +1426,7 @@ fn runner_error_status(error: &RunnerError) -> rpc_proto::Status {
         | RunnerError::InvalidReadOnlyTree { .. }
         | RunnerError::InvalidWorkingDirectory { .. } => rpc_proto::Code::InvalidArgument,
         RunnerError::Io(_) | RunnerError::Spawn { .. } | RunnerError::Wait { .. } => {
-            rpc_proto::Code::Internal
+            rpc_proto::Code::Unavailable
         }
     };
     rpc_status(code, gang_types::error_chain(error).to_string())
@@ -1437,9 +1439,18 @@ fn upload_error_status(error: &UploadError) -> rpc_proto::Status {
         | UploadError::DigestConversion(_) => rpc_proto::Code::InvalidArgument,
         UploadError::OutputKindMismatch { .. } => rpc_proto::Code::FailedPrecondition,
         UploadError::Cancelled => rpc_proto::Code::Cancelled,
-        UploadError::Io { .. } | UploadError::Store(_) => rpc_proto::Code::Internal,
+        UploadError::Io { .. } => rpc_proto::Code::Unavailable,
+        UploadError::Store(error) => return store_error_status(error),
     };
     rpc_status(code, gang_types::error_chain(error).to_string())
+}
+
+fn store_error_status(error: &PortError) -> rpc_proto::Status {
+    match error {
+        PortError::Config(_) => rpc_status(rpc_proto::Code::FailedPrecondition, error.to_string()),
+        PortError::Backend(_) => rpc_status(rpc_proto::Code::Unknown, error.to_string()),
+        _ => port_error_to_rpc_status(error),
+    }
 }
 
 #[cfg(test)]
@@ -1490,6 +1501,78 @@ pub(crate) mod tests {
 
     const WRITE_OUTPUT_CHILD: ChildTest = ChildTest::new("worker::tests::write_output_child");
     const SLEEP_FOREVER_CHILD: ChildTest = ChildTest::new("worker::tests::sleep_forever_child");
+
+    #[test]
+    fn unavailable_input_store_produces_unavailable_completion() {
+        let error = StagingError::Store(PortError::unavailable("remote CAS unavailable"));
+        assert_eq!(
+            staging_error_status(&error).code,
+            rpc_proto::Code::Unavailable as i32
+        );
+    }
+
+    #[test]
+    fn runner_infrastructure_failures_produce_unavailable_completions() {
+        let errors = [
+            RunnerError::Io(gang_os::PathIo::new(
+                "prepare sandbox",
+                Path::new("/test/sandbox"),
+                std::io::ErrorKind::WouldBlock.into(),
+            )),
+            RunnerError::Spawn {
+                entrypoint: "/test/gang-exec".into(),
+                source: std::io::ErrorKind::WouldBlock.into(),
+            },
+            RunnerError::Wait {
+                entrypoint: "/test/gang-exec".into(),
+                source: std::io::ErrorKind::Interrupted.into(),
+            },
+        ];
+        for error in &errors {
+            assert_eq!(
+                runner_error_status(error).code,
+                rpc_proto::Code::Unavailable as i32
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_output_store_produces_unavailable_completion() {
+        let error = UploadError::Store(PortError::unavailable("remote CAS unavailable"));
+        assert_eq!(
+            upload_error_status(&error).code,
+            rpc_proto::Code::Unavailable as i32
+        );
+    }
+
+    #[test]
+    fn output_store_capacity_rejection_produces_resource_exhausted_completion() {
+        let error = UploadError::Store(PortError::refused(gang_spi::Rejection::ResourceExhausted));
+        assert_eq!(
+            upload_error_status(&error).code,
+            rpc_proto::Code::ResourceExhausted as i32
+        );
+    }
+
+    #[test]
+    fn staging_timeout_is_not_an_action_deadline() {
+        assert_eq!(
+            staging_timeout_status().code,
+            rpc_proto::Code::Unavailable as i32
+        );
+        assert_eq!(
+            attempt_kill_status(proto::KillReason::Timeout).code,
+            rpc_proto::Code::DeadlineExceeded as i32
+        );
+    }
+
+    #[test]
+    fn upload_timeout_is_not_an_action_deadline() {
+        assert_eq!(
+            upload_timeout_status().code,
+            rpc_proto::Code::Unavailable as i32
+        );
+    }
 
     #[ignore = "child test helper producing an output file and stdout"]
     #[test]

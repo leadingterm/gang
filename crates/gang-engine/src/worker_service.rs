@@ -863,7 +863,7 @@ fn parse_completed_frame(
             let exit_code = meta.map_or(0, |m| m.exit_code);
             let worker_completed = WorkerCompleted {
                 attempt_id,
-                status: decode_worker_status(rpc_status).map_err(InboundError::Protocol)?,
+                status: decode_worker_status(rpc_status),
                 execution_timestamps,
             };
             let payload = CompletionPayload {
@@ -876,20 +876,37 @@ fn parse_completed_frame(
     }
 }
 
-pub(super) fn decode_worker_status(status: RpcStatus) -> Result<CompletionStatus, Status> {
+pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
     let code = match RpcCode::try_from(status.code) {
-        Ok(RpcCode::Unavailable) => WorkerFailureCode::Unavailable,
         Ok(RpcCode::Ok) | Err(_) => {
-            return Err(Status::invalid_argument(
-                "Completed status must have a non-OK RPC code",
-            ));
+            tracing::warn!(
+                code = status.code,
+                "malformed worker completion status code; treating as UNKNOWN"
+            );
+            RpcCode::Unknown
         }
-        Ok(_) => WorkerFailureCode::Other(status.code),
+        Ok(code) => code,
     };
+    status.code = code as i32;
     let digests = gang_reapi::extract_missing_blobs(&status);
     let failure = WorkerFailure {
-        code,
-        message: status.message,
+        code: match code {
+            RpcCode::ResourceExhausted => WorkerFailureCode::ResourceExhausted,
+            RpcCode::InvalidArgument
+            | RpcCode::FailedPrecondition
+            | RpcCode::DataLoss
+            | RpcCode::OutOfRange
+            | RpcCode::Unimplemented => WorkerFailureCode::Permanent(status.code),
+            _ => WorkerFailureCode::Retryable(status.code),
+        },
+        message: if status.message.is_empty() {
+            format!(
+                "worker completed attempt with status {}",
+                code.as_str_name()
+            )
+        } else {
+            status.message
+        },
         details: status
             .details
             .into_iter()
@@ -899,11 +916,11 @@ pub(super) fn decode_worker_status(status: RpcStatus) -> Result<CompletionStatus
             })
             .collect(),
     };
-    Ok(if digests.is_empty() {
+    if digests.is_empty() {
         CompletionStatus::Failed(failure)
     } else {
         CompletionStatus::MissingBlobs { digests, failure }
-    })
+    }
 }
 
 fn action_result_timestamps(result: &ActionResult) -> Option<(Timestamp, Timestamp)> {
@@ -1160,8 +1177,7 @@ mod tests {
                 status: decode_worker_status(gang_reapi::missing_blobs_rpc_status(
                     &[digest],
                     "missing",
-                ))
-                .expect("missing blob status"),
+                )),
                 execution_timestamps: None,
             })
         };
@@ -1376,7 +1392,7 @@ mod tests {
         assert_eq!(
             completed.status,
             CompletionStatus::Failed(WorkerFailure {
-                code: WorkerFailureCode::Unavailable,
+                code: WorkerFailureCode::Retryable(RpcCode::Unavailable as i32),
                 message: "upstream unavailable".to_owned(),
                 details: vec![WorkerFailureDetail {
                     type_url: "type.googleapis.com/example.WorkerDetail".to_owned(),
@@ -1387,7 +1403,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_status_cannot_claim_success_or_an_unknown_code() {
+    fn malformed_status_fails_only_the_attempt_and_gets_a_diagnostic() {
         for code in [RpcCode::Ok as i32, i32::MAX] {
             let frame = proto::Completed {
                 input_fetch: None,
@@ -1397,10 +1413,16 @@ mod tests {
                     ..RpcStatus::default()
                 })),
             };
-            assert!(matches!(
-                parse_completed_frame(frame, &mut HashMap::new()),
-                Err(InboundError::Protocol(status)) if status.code() == Code::InvalidArgument
-            ));
+            let (completed, _) =
+                parse_completed_frame(frame, &mut HashMap::new()).expect("attempt-local status");
+            let CompletionStatus::Failed(failure) = completed.status else {
+                panic!("malformed status must not succeed");
+            };
+            assert_eq!(
+                failure.code,
+                WorkerFailureCode::Retryable(RpcCode::Unknown as i32)
+            );
+            assert!(!failure.message.is_empty());
         }
     }
 

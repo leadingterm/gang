@@ -197,10 +197,12 @@ pub struct ExecutedReport<'a> {
 /// The status classes the scheduler distinguishes for failed worker completions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerFailureCode {
-    /// Transient infrastructure failure eligible for `max_job_retries`.
-    Unavailable,
-    /// Another non-OK status, preserved without interpreting its wire code.
-    Other(i32),
+    /// A retryable status, including ambiguous failures from older workers.
+    Retryable(i32),
+    /// Worker capacity failure; hold this worker until its next keepalive before reusing it.
+    ResourceExhausted,
+    /// A permanent failure whose wire code is retained for the client.
+    Permanent(i32),
 }
 
 /// An opaque detail attached to a worker's error status.
@@ -423,7 +425,7 @@ pub enum CompletedOutcome {
         /// Terminal completion event.
         publish: PublishEvent,
     },
-    /// Unavailable completion retried under `max_job_retries` at original `seq`.
+    /// Worker completion retried under `max_job_retries` at original `seq`.
     GenericRetry {
         /// Removed attempt key.
         attempt_key: AttemptKey,
@@ -929,7 +931,7 @@ impl Attempts {
     }
 
     /// Handles worker `Completed` report: releases disk on the worker ledger, updates completion
-    /// counter, duration/rate estimators, and applies `max_job_retries` to unavailable completions.
+    /// counter, duration/rate estimators, and applies `max_job_retries` to retryable completions.
     #[allow(
         clippy::too_many_arguments,
         reason = "pure completion requires explicit domain registries and estimators"
@@ -1007,6 +1009,9 @@ impl Attempts {
                 }
             }
             CompletionStatus::Failed(failure) => {
+                if failure.code == WorkerFailureCode::ResourceExhausted {
+                    let _ = workers.set_disk_hold(attempt.worker);
+                }
                 handle_worker_failure(key, &attempt, failure, actions, operations, queue)
             }
         }
@@ -1477,7 +1482,7 @@ fn handle_worker_failure(
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> CompletedOutcome {
-    if failure.code == WorkerFailureCode::Unavailable
+    if !matches!(failure.code, WorkerFailureCode::Permanent(_))
         && let Some(op) = operations.get_mut(attempt.operation)
         && op.retry_counts.generic < actions.max_job_retries.get()
     {
@@ -1835,12 +1840,15 @@ mod tests {
     }
 
     #[test]
-    fn worker_completion_retries_only_unavailable_and_preserves_terminal_status() {
+    fn worker_completion_respects_retry_class_and_preserves_terminal_status() {
         for code in [
-            WorkerFailureCode::Unavailable,
-            WorkerFailureCode::Other(8),
-            WorkerFailureCode::Other(9),
-            WorkerFailureCode::Other(15),
+            WorkerFailureCode::Retryable(2),
+            WorkerFailureCode::Retryable(4),
+            WorkerFailureCode::Retryable(13),
+            WorkerFailureCode::Retryable(14),
+            WorkerFailureCode::ResourceExhausted,
+            WorkerFailureCode::Permanent(9),
+            WorkerFailureCode::Permanent(15),
         ] {
             let mut env = setup_env();
             env.actions.max_job_retries = NonZeroU32::MIN;
@@ -1857,7 +1865,10 @@ mod tests {
             );
             let status = test_failure(code, "first failure");
             let first = complete_failed_attempt(&mut env, op, 2, &status);
-            let (expected, terminal, retries) = if code == WorkerFailureCode::Unavailable {
+            let permanent = matches!(code, WorkerFailureCode::Permanent(_));
+            let (expected, terminal, retries) = if permanent {
+                (status, first, 0)
+            } else {
                 assert!(matches!(
                     first,
                     CompletedOutcome::GenericRetry {
@@ -1869,11 +1880,16 @@ mod tests {
                     env.ops.get(op).expect("operation").stage,
                     OperationStage::Queued
                 );
+                if code == WorkerFailureCode::ResourceExhausted {
+                    assert_eq!(
+                        env.workers.on_keepalive(env.worker, now(4), None, None),
+                        Some(true),
+                        "capacity retry must hold the worker until keepalive"
+                    );
+                }
                 let last = test_failure(code, "last failure");
                 let terminal = complete_failed_attempt(&mut env, op, 5, &last);
                 (last, terminal, 1)
-            } else {
-                (status, first, 0)
             };
             assert!(
                 matches!(terminal, CompletedOutcome::Failed {
@@ -1922,7 +1938,7 @@ mod tests {
                 now: now(4),
                 status: CompletionStatus::MissingBlobs {
                     digests: vec![digest],
-                    failure: test_failure(WorkerFailureCode::Other(9), "missing"),
+                    failure: test_failure(WorkerFailureCode::Permanent(9), "missing"),
                 },
                 execution_timestamps: None,
             },
@@ -2017,7 +2033,7 @@ mod tests {
                 attempt_id: &id,
                 now: now(5),
                 status: CompletionStatus::Failed(test_failure(
-                    WorkerFailureCode::Other(4),
+                    WorkerFailureCode::Retryable(4),
                     "timed out",
                 )),
                 execution_timestamps: None,
@@ -2239,7 +2255,7 @@ mod tests {
             .expect("d2");
 
         // Old attempt aid1 finally completes: releases disk on w_first, does NOT complete `op`.
-        let failure = test_failure(WorkerFailureCode::Other(8), "killed");
+        let failure = test_failure(WorkerFailureCode::ResourceExhausted, "killed");
         let c1 = attempts.on_completed(
             CompletedReport {
                 attempt_id: &aid1,

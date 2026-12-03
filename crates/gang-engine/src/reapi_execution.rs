@@ -75,17 +75,27 @@ const EXECUTE_RESPONSE_TYPE_URL: &str =
     "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse";
 
 /// Configuration for [`ExecutionService`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionServiceConfig {
     /// Interval at which open `Execute` and `WaitExecution` streams emit a keepalive `Operation`
     /// frame when no stage change has occurred (`§8.1`).
     pub keepalive_interval: NonZeroDuration,
+    /// Hostname of the public endpoint, when configured for this service.
+    pub service_domain: Option<Arc<str>>,
+}
+
+impl ExecutionServiceConfig {
+    pub(crate) fn with_service_domain(mut self, domain: Option<Arc<str>>) -> Self {
+        self.service_domain = domain;
+        self
+    }
 }
 
 impl Default for ExecutionServiceConfig {
     fn default() -> Self {
         Self {
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
+            service_domain: None,
         }
     }
 }
@@ -209,6 +219,7 @@ impl<C: ContentStore, A: ActionStore> ExecutionService<C, A> {
         OperationsService {
             controller: self.controller.clone(),
             registry: Some(Arc::clone(&self.registry)),
+            service_domain: self.config.service_domain.clone(),
         }
     }
 
@@ -227,6 +238,7 @@ impl<C: ContentStore, A: ActionStore> ExecutionService<C, A> {
 pub struct OperationsService {
     controller: ControllerHandle,
     registry: Option<Arc<OperationRegistry>>,
+    service_domain: Option<Arc<str>>,
 }
 
 impl OperationsService {
@@ -236,6 +248,7 @@ impl OperationsService {
         Self {
             controller,
             registry: None,
+            service_domain: None,
         }
     }
 
@@ -459,10 +472,10 @@ fn ok_rpc_status() -> RpcStatus {
     }
 }
 
-fn terminal_failure_status(failure: &TerminalFailure) -> RpcStatus {
+fn terminal_failure_status(failure: &TerminalFailure, service_domain: Option<&str>) -> RpcStatus {
     let (code, message) = match failure {
         TerminalFailure::Worker(failure) | TerminalFailure::MissingBlobs { failure, .. } => {
-            return worker_failure_status(failure);
+            return worker_failure_status(failure, service_domain);
         }
         TerminalFailure::DeadlineExceeded { operation } => (
             RpcCode::DeadlineExceeded,
@@ -481,10 +494,10 @@ fn terminal_failure_status(failure: &TerminalFailure) -> RpcStatus {
     }
 }
 
-fn worker_failure_status(failure: &WorkerFailure) -> RpcStatus {
+fn worker_failure_status(failure: &WorkerFailure, service_domain: Option<&str>) -> RpcStatus {
     let code = match failure.code {
-        WorkerFailureCode::Unavailable => RpcCode::Unavailable as i32,
-        WorkerFailureCode::Other(code) => code,
+        WorkerFailureCode::ResourceExhausted => RpcCode::ResourceExhausted as i32,
+        WorkerFailureCode::Retryable(code) | WorkerFailureCode::Permanent(code) => code,
     };
     let mut details: Vec<_> = failure
         .details
@@ -494,16 +507,17 @@ fn worker_failure_status(failure: &WorkerFailure) -> RpcStatus {
             value: detail.value.clone(),
         })
         .collect();
-    if !details
-        .iter()
-        .any(|detail| detail.type_url.ends_with("/google.rpc.ErrorInfo"))
+    if let Some(domain) = service_domain
+        && !details
+            .iter()
+            .any(|detail| detail.type_url.ends_with("/google.rpc.ErrorInfo"))
     {
         let code = RpcCode::try_from(code).unwrap_or(RpcCode::Unknown);
         details.push(pack_any(
             "type.googleapis.com/google.rpc.ErrorInfo",
             &ErrorInfo {
                 reason: format!("WORKER_{}", code.as_str_name()),
-                domain: "leadingterm.gang".to_owned(),
+                domain: domain.to_owned(),
                 ..ErrorInfo::default()
             },
         ));
@@ -570,6 +584,7 @@ fn build_cache_hit_operation(
 fn build_operation(
     state: &OperationWatchState,
     action_digest: Option<Digest>,
+    service_domain: Option<&str>,
 ) -> Result<Operation, Status> {
     let exec_stage = match &state.update {
         OperationUpdate::Queued => execution_stage::Value::Queued,
@@ -598,7 +613,7 @@ fn build_operation(
             )
         }
         OperationUpdate::Failed(failure) => {
-            let status = terminal_failure_status(failure);
+            let status = terminal_failure_status(failure, service_domain);
             let response = ExecuteResponse {
                 result: state.result.clone(),
                 cached_result: false,
@@ -647,9 +662,16 @@ struct WatchStreamState {
     handoff: Option<HandOff>,
     action_digest: Option<Digest>,
     keepalive_interval: Duration,
+    service_domain: Option<Arc<str>>,
     last_state: OperationWatchState,
     sent_initial: bool,
     finished: bool,
+}
+
+impl WatchStreamState {
+    fn operation(&self, state: &OperationWatchState) -> Result<Operation, Status> {
+        build_operation(state, self.action_digest, self.service_domain.as_deref())
+    }
 }
 
 fn handoff_unavailable() -> Status {
@@ -665,7 +687,7 @@ fn operation_stream(
     clock: Arc<dyn Clock>,
     handoff: Option<HandOff>,
     registry: &OperationRegistry,
-    keepalive_interval: NonZeroDuration,
+    config: &ExecutionServiceConfig,
 ) -> BoxStream<'static, Result<Operation, Status>> {
     let (initial_state, action_digest) = resolve_watch_state(&mut watch, Some(registry));
     let state = WatchStreamState {
@@ -673,7 +695,8 @@ fn operation_stream(
         clock,
         handoff,
         action_digest,
-        keepalive_interval: keepalive_interval.get(),
+        keepalive_interval: config.keepalive_interval.get(),
+        service_domain: config.service_domain.clone(),
         last_state: initial_state,
         sent_initial: false,
         finished: false,
@@ -690,7 +713,7 @@ fn operation_stream(
                 return Some((Err(handoff_unavailable()), state));
             }
             state.finished = state.last_state.is_terminal();
-            let item = build_operation(&state.last_state, state.action_digest);
+            let item = state.operation(&state.last_state);
             return Some((item, state));
         }
 
@@ -703,7 +726,7 @@ fn operation_stream(
                 }
                 state.finished = current.is_terminal();
                 state.last_state = current;
-                let item = build_operation(&state.last_state, state.action_digest);
+                let item = state.operation(&state.last_state);
                 return Some((item, state));
             }
 
@@ -725,7 +748,7 @@ fn operation_stream(
                     if current != state.last_state {
                         state.finished = current.is_terminal();
                         state.last_state = current;
-                        let item = build_operation(&state.last_state, state.action_digest);
+                        let item = state.operation(&state.last_state);
                         return Some((item, state));
                     }
                 }
@@ -737,19 +760,19 @@ fn operation_stream(
                         }
                         state.finished = next_state.is_terminal();
                         state.last_state = next_state;
-                        let item = build_operation(&state.last_state, state.action_digest);
+                        let item = state.operation(&state.last_state);
                         return Some((item, state));
                     }
                     state.finished = true;
                     let current = state.watch.current();
                     if current.is_terminal() && current != state.last_state {
-                        let item = build_operation(&current, state.action_digest);
+                        let item = state.operation(&current);
                         return Some((item, state));
                     }
                     return Some((Err(Status::unavailable("controller actor closed")), state));
                 }
                 () = state.clock.sleep(state.keepalive_interval) => {
-                    let item = build_operation(&state.last_state, state.action_digest);
+                    let item = state.operation(&state.last_state);
                     return Some((item, state));
                 }
             }
@@ -852,7 +875,7 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
             Arc::clone(&self.clock),
             self.handoff.clone(),
             &self.registry,
-            self.config.keepalive_interval,
+            &self.config,
         );
         Ok(Response::new(stream))
     }
@@ -877,7 +900,7 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
             Arc::clone(&self.clock),
             self.handoff.clone(),
             &self.registry,
-            self.config.keepalive_interval,
+            &self.config,
         );
         Ok(Response::new(stream))
     }
@@ -911,7 +934,7 @@ impl Operations for OperationsService {
 
         let (state, action_digest) = resolve_watch_state(&mut watch, self.registry.as_deref());
         watch.close().await;
-        let operation = build_operation(&state, action_digest)?;
+        let operation = build_operation(&state, action_digest, self.service_domain.as_deref())?;
         Ok(Response::new(operation))
     }
 
@@ -973,7 +996,7 @@ mod tests {
             capacity_kb: 1,
             reason: EscalationFailureReason::SoftDiskKill,
         });
-        let status = super::terminal_failure_status(&failure);
+        let status = super::terminal_failure_status(&failure, None);
         assert_eq!(status.code, tonic::Code::FailedPrecondition as i32);
         assert!(status.message.contains("exceeded its disk reservation"));
     }
@@ -984,7 +1007,7 @@ mod tests {
             operation: gang_types::OperationName::try_new("operations/test").expect("operation"),
         };
         assert_eq!(
-            super::terminal_failure_status(&failure).code,
+            super::terminal_failure_status(&failure, None).code,
             tonic::Code::DeadlineExceeded as i32
         );
     }
@@ -1182,6 +1205,13 @@ mod tests {
             Arc::clone(&actions),
             ExecutionServiceConfig {
                 keepalive_interval: NonZeroDuration::from_secs(5),
+                service_domain: crate::EngineConfig::default()
+                    .with_public_endpoint(
+                        &"https://execution.example.test:8443"
+                            .parse()
+                            .expect("public endpoint"),
+                    )
+                    .service_domain,
             },
         )
         .with_clock(Arc::clone(clock) as Arc<dyn gang_clock::Clock>);
@@ -1364,9 +1394,8 @@ mod tests {
                     code: status.code,
                     message: "earlier transient failure".to_owned(),
                     details: Vec::new(),
-                })
-                .expect("retryable status"),
-                Err(status) => decode_worker_status(status.clone()).expect("terminal status"),
+                }),
+                Err(status) => decode_worker_status(status.clone()),
             };
             h.controller
                 .worker_event_with_completion(
@@ -1460,14 +1489,100 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn disconnected_execute_does_not_retry_data_loss_or_capacity() {
+    async fn disconnected_execute_does_not_retry_permanent_statuses() {
         for code in [
             RpcCode::DataLoss,
-            RpcCode::ResourceExhausted,
             RpcCode::FailedPrecondition,
+            RpcCode::InvalidArgument,
+            RpcCode::OutOfRange,
+            RpcCode::Unimplemented,
         ] {
             assert_disconnected_terminal(Err(worker_error(code))).await;
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_internal_and_deadline_statuses_still_retry() {
+        for code in [RpcCode::Internal, RpcCode::DeadlineExceeded] {
+            assert_completion_requeues(code).await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn capacity_failure_places_retry_on_another_worker() {
+        assert_completion_requeues(RpcCode::ResourceExhausted).await;
+    }
+
+    async fn assert_completion_requeues(code: RpcCode) {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
+        let h = setup_service(&clock, None);
+        let mut first = h
+            .controller
+            .register_worker(worker_reg("i-first", 1))
+            .await
+            .expect("worker");
+        let (digest, _) = store_action_and_command(&h.content, &["true"], "x86-64", None, true);
+        let mut stream = h
+            .execution
+            .execute(Request::new(ExecuteRequest {
+                action_digest: Some(to_proto(&digest).expect("digest")),
+                ..Default::default()
+            }))
+            .await
+            .expect("execute")
+            .into_inner();
+        let _ = stream.next().await.expect("queued").expect("operation");
+        let Some(WorkerOutbound::Assign(assign)) = first.outbound.recv().await else {
+            panic!("expected first assignment");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt");
+        h.controller
+            .worker_event(
+                first.key,
+                WorkerEvent::Accept {
+                    attempt_id: attempt_id.clone(),
+                },
+            )
+            .await
+            .expect("accept");
+        h.controller
+            .worker_event(
+                first.key,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id,
+                    status: decode_worker_status(worker_error(code)),
+                    execution_timestamps: None,
+                }),
+            )
+            .await
+            .expect("complete");
+        let mut second = h
+            .controller
+            .register_worker(worker_reg("i-second", 2))
+            .await
+            .expect("worker barrier");
+        if code == RpcCode::ResourceExhausted {
+            let _barrier = h
+                .controller
+                .register_worker(worker_reg("i-barrier", 3))
+                .await
+                .expect("assignment barrier");
+            assert!(
+                first.outbound.try_recv().is_err(),
+                "capacity hold must prevent immediate reuse"
+            );
+            assert!(
+                matches!(second.outbound.try_recv(), Ok(WorkerOutbound::Assign(_))),
+                "replacement worker must receive capacity retry"
+            );
+        } else {
+            assert!(
+                matches!(first.outbound.try_recv(), Ok(WorkerOutbound::Assign(_))),
+                "legacy {code:?} must retry"
+            );
+        }
+        h.controller.shutdown().await.expect("shutdown");
+        h.task.await.expect("actor joined");
     }
 
     fn worker_error(code: RpcCode) -> RpcStatus {
@@ -1774,8 +1889,7 @@ mod tests {
                     status: decode_worker_status(gang_reapi::missing_blobs_rpc_status(
                         &[missing],
                         "missing",
-                    ))
-                    .expect("missing status"),
+                    )),
                     execution_timestamps: None,
                 }),
                 CompletionPayload {
@@ -1804,7 +1918,7 @@ mod tests {
             .expect("ErrorInfo");
         let error_info = ErrorInfo::decode(error_info.value.as_slice()).expect("decode ErrorInfo");
         assert_eq!(error_info.reason, "WORKER_FAILED_PRECONDITION");
-        assert_eq!(error_info.domain, "leadingterm.gang");
+        assert_eq!(error_info.domain, "execution.example.test");
         assert!(worker.outbound.try_recv().is_err());
         h.controller.shutdown().await.expect("shutdown");
         h.task.await.expect("actor joined");

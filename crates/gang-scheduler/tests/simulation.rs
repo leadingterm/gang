@@ -783,7 +783,7 @@ mod harness {
             let status = if self.rng.chance(1, 6) {
                 self.metrics.completed_fail += 1;
                 CompletionStatus::Failed(WorkerFailure {
-                    code: WorkerFailureCode::Unavailable,
+                    code: WorkerFailureCode::Retryable(13),
                     message: "simulated transient upload error".to_owned(),
                     details: Vec::new(),
                 })
