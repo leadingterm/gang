@@ -24,6 +24,8 @@ pub(crate) struct Member {
     pub lifecycle: InstanceLifecycle,
     /// Whether the group protects the instance from scale-in.
     pub protected: bool,
+    /// Whether Auto Scaling reports this member healthy.
+    pub(crate) healthy: bool,
     /// The instance's relation to the group's immutable launch template version.
     pub generation: InstanceGeneration,
 }
@@ -68,6 +70,10 @@ pub(crate) struct Group<'snapshot> {
     pub reuse_on_scale_in: bool,
     /// Whether instances the group launches are protected from scale-in.
     pub protects_new_instances: bool,
+    // AWS SDK AutoScalingGroup reports suspended_processes and capacity_rebalance separately.
+    terminate_suspended: bool,
+    az_rebalance_suspended: bool,
+    capacity_rebalance: bool,
     /// The instances parked in the group's warm pool; `0` without one.
     pub warm: u32,
     /// Complete configured candidate metadata, or `None` when it is not fully known.
@@ -77,16 +83,13 @@ pub(crate) struct Group<'snapshot> {
 impl<'snapshot> Group<'snapshot> {
     /// Reads the group named `name` from a `DescribeAutoScalingGroups` response.
     ///
-    /// A group that reuses warm instances on scale-in must also protect new instances from
-    /// scale-in, or a scale-in could terminate an instance the warm pool expects to keep.
-    ///
     /// Complete candidate metadata is borrowed without changing the immutable response.
     ///
     /// # Errors
     ///
     /// Returns [`AwsError::MissingGroup`] when the response lacks the group,
     /// [`AwsError::MalformedResponse`] when the group or an instance lacks a field the adapter
-    /// needs, and [`AwsError::Config`] when warm-pool reuse is configured without protection.
+    /// needs.
     pub(crate) fn read(
         output: &'snapshot DescribeAutoScalingGroupsOutput,
         name: &str,
@@ -104,14 +107,6 @@ impl<'snapshot> Group<'snapshot> {
         let protects_new_instances = group
             .new_instances_protected_from_scale_in()
             .unwrap_or_default();
-        if reuse_on_scale_in && !protects_new_instances {
-            return Err(AwsError::Config {
-                field: "warm_pool",
-                reason: format!(
-                    "group {name} reuses warm instances on scale in without protecting new instances from scale in"
-                ),
-            });
-        }
         let desired = group
             .desired_capacity()
             .ok_or_else(|| AwsError::malformed(DESCRIBE_GROUPS, "desired capacity"))?;
@@ -138,9 +133,49 @@ impl<'snapshot> Group<'snapshot> {
             members,
             reuse_on_scale_in,
             protects_new_instances,
+            terminate_suspended: group
+                .suspended_processes()
+                .iter()
+                .any(|p| p.process_name() == Some("Terminate")),
+            az_rebalance_suspended: group
+                .suspended_processes()
+                .iter()
+                .any(|p| p.process_name() == Some("AZRebalance")),
+            capacity_rebalance: group.capacity_rebalance().unwrap_or_default(),
             warm,
             launch_candidates,
         })
+    }
+
+    /// Checks the ASG settings required before changing fleet state.
+    pub(crate) fn require_mutation_safety(&self) -> Result<(), AwsError> {
+        let requirement = if !self.terminate_suspended {
+            Some("Terminate must be suspended")
+        } else if !self.az_rebalance_suspended {
+            Some("AZRebalance must be suspended")
+        } else if self.capacity_rebalance {
+            Some("CapacityRebalance must be disabled")
+        } else if !self.protects_new_instances {
+            Some("NewInstancesProtectedFromScaleIn must be enabled")
+        } else {
+            None
+        };
+        if let Some(requirement) = requirement {
+            return Err(AwsError::UnsafeFleetGroup {
+                group: self.name.clone(),
+                requirement,
+            });
+        }
+        Ok(())
+    }
+
+    /// Limits a decrease to capacity for which AWS lists no member yet.
+    pub(crate) fn capacity_target(&self, wanted: u32) -> u32 {
+        if wanted >= self.desired {
+            return wanted;
+        }
+        let members = u32::try_from(self.members.len()).unwrap_or(u32::MAX);
+        wanted.max(self.desired.min(members))
     }
 
     /// The number of instances that are pending or in service; only these count toward capacity.
@@ -184,6 +219,15 @@ impl<'snapshot> Group<'snapshot> {
     /// unprotected and the group is not already lowering (`desired` is at least `live`): such a
     /// member predates scale-in protection, and a lowering would move it into the warm pool.
     pub(crate) fn release_target(&self, releasing: &InstanceId) -> Result<u32, AwsError> {
+        if self.reuse_on_scale_in && !self.protects_new_instances {
+            return Err(AwsError::Config {
+                field: "warm_pool",
+                reason: format!(
+                    "group {} reuses warm instances without protecting new instances from scale in",
+                    self.name
+                ),
+            });
+        }
         let live = self.live();
         if self.desired >= live {
             let unprotected = self.members.iter().find(|member| {
@@ -260,6 +304,9 @@ fn member(
         id,
         lifecycle: lifecycle_of(state),
         protected: instance.protected_from_scale_in().unwrap_or_default(),
+        healthy: instance
+            .health_status()
+            .is_some_and(|state| state.eq_ignore_ascii_case("healthy")),
         generation: template.zip(instance.launch_template()).map_or(
             InstanceGeneration::Unknown,
             |(current, launched)| match (
@@ -884,16 +931,17 @@ mod tests {
     }
 
     #[test]
-    fn reuse_without_protected_new_instances_is_a_config_error() -> TestResult {
+    fn reuse_without_protected_new_instances_remains_readable() -> TestResult {
         let output = snapshot(reuse_group(
             1,
             vec![instance("i-a", "InService", false)],
             false,
         ));
-        let Err(AwsError::Config { reason, .. }) = Group::read(&output, GROUP) else {
-            return Err("expected a config error".into());
-        };
-        assert!(reason.contains(GROUP), "reason {reason:?}");
+        let group = Group::read(&output, GROUP)?;
+        assert!(matches!(
+            group.require_mutation_safety(),
+            Err(AwsError::UnsafeFleetGroup { .. })
+        ));
         Ok(())
     }
 

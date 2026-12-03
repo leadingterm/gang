@@ -22,6 +22,8 @@ use gang_spi::{
 use gang_state::PassStatus;
 use gang_types::{FleetName, InstanceId, InstanceLifecycle, NonZeroDuration, WorkerId};
 use gang_wire::SkipReason;
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 
 use crate::publish::StatePublisher;
 use crate::worker_lifecycle::{Presence, WorkerLifecycle};
@@ -117,6 +119,7 @@ pub(crate) struct ControlLoop<'a, P: PluginSet, F, S, R, C> {
     )>,
     /// Receives the state of each pass and of each recorded event, when set.
     publisher: Option<StatePublisher>,
+    step_outcomes: Counter<u64>,
 }
 
 impl<'a, P, F, S, R, C> ControlLoop<'a, P, F, S, R, C>
@@ -190,6 +193,9 @@ where
             fence,
             lifecycle: None,
             publisher: None,
+            step_outcomes: opentelemetry::global::meter("gang.control")
+                .u64_counter("gang.control.step.outcomes")
+                .build(),
         }
     }
 
@@ -765,6 +771,7 @@ where
     /// Converges then reads each fleet's supply, or returns why the pass must be skipped.
     async fn refresh_supplies(&mut self) -> Result<(), SkipReason> {
         self.configure_fleets()?;
+        let mut converge_failed = false;
         for (config, pass) in self.configs.iter().zip(self.passes.iter_mut()) {
             let provisioner = self.provisioner;
             let fleet = config.fleet();
@@ -782,7 +789,7 @@ where
                     self.pass_error.get_or_insert_with(|| {
                         format!("fleet {} converge: {error}", config.policy.name)
                     });
-                    return Err(SkipReason::ProvisionerUnavailable);
+                    converge_failed = true;
                 }
             }
             if let Err(error) = self
@@ -809,6 +816,9 @@ where
                     format!("fleet {} observation: {error}", config.policy.name)
                 });
             }
+        }
+        if converge_failed {
+            return Err(SkipReason::ProvisionerUnavailable);
         }
         Ok(())
     }
@@ -860,11 +870,8 @@ where
             };
             match result {
                 Ok(()) => {
-                    tracing::info!(
-                        action = action_label(&step.action),
-                        outcome = "ok",
-                        control_step_outcomes = 1
-                    );
+                    self.step_outcomes
+                        .add(1, &step_outcome(&step.action, "ok", "completed"));
                     if let Action::Terminate { instance, .. } = &step.action {
                         self.pending_terminations
                             .retain(|pending| !termination_matches(pending, step.fleet, instance));
@@ -920,7 +927,9 @@ where
                         }
                         self.reconciler.forget_order(step.fleet, instance);
                     }
-                    tracing::warn!(?step, %error, action = action_label(&step.action), outcome = "failed", control_step_outcomes = 1, "control step failed");
+                    self.step_outcomes
+                        .add(1, &step_outcome(&step.action, "failed", "backend"));
+                    tracing::warn!(?step, %error, "control step failed");
                     self.pass_error.get_or_insert_with(|| {
                         format!(
                             "fleet {} {:?}: {error}",
@@ -1133,6 +1142,14 @@ enum ManagedRemoval {
     Pending,
     Authorized,
     Observed,
+}
+
+fn step_outcome(action: &Action, outcome: &'static str, reason: &'static str) -> [KeyValue; 3] {
+    [
+        KeyValue::new("action", action_label(action)),
+        KeyValue::new("outcome", outcome),
+        KeyValue::new("reason", reason),
+    ]
 }
 
 fn action_label(action: &Action) -> &'static str {

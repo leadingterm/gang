@@ -59,6 +59,16 @@ message Register {
   ActionEnvironment environment = 9;
   // The worker can durably stop admission and acknowledge irreversible retirement.
   bool retirement = 10;
+  // Current worker-owned admission state.
+  AdmissionState admission = 11;
+}
+
+// Admission restrictions already applied by the worker.
+message AdmissionState {
+  // Irreversible retirement has been persisted.
+  bool retiring = 1;
+  // Provider evacuation confirmed by the controller.
+  EvacuationReason evacuating = 2;
 }
 
 // Confirms that the worker has admitted an assigned attempt.
@@ -145,6 +155,8 @@ message KeepAlive {
   repeated AttemptUsageUpdate inflight = 4;
   // A provider signal requesting that this worker be drained and replaced.
   EvacuationReason evacuation = 5;
+  // Current worker-owned admission state.
+  AdmissionState admission = 6;
 }
 
 // Worker-wide CPU load derived from consecutive samples.
@@ -210,7 +222,17 @@ message ControllerMessage {
     Rehome rehome = 5;
     // Requests irreversible retirement; sent only to a worker that negotiated it.
     Retirement retire = 6;
+    // Confirms the provider evacuation request for this session.
+    EvacuationConfirmed evacuation_confirmed = 7;
   }
+}
+
+// Confirms a provider evacuation request under the active lease.
+message EvacuationConfirmed {
+  // The confirmed provider signal.
+  EvacuationReason reason = 1;
+  // The active lease epoch associated with this session.
+  uint64 epoch = 2;
 }
 
 // Acknowledges worker registration on the controller.

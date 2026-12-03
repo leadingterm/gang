@@ -336,6 +336,18 @@ pub trait ProvisionerPort: Send + Sync {
         std::time::Duration::ZERO
     }
 
+    /// Reports whether a fresh, complete fleet census excludes this exact incarnation.
+    ///
+    /// # Errors
+    /// Returns a provider failure if its census cannot be used.
+    async fn confirms_worker_absent(
+        &self,
+        incarnation: &FleetIncarnation,
+    ) -> Result<bool, PortError> {
+        let _ = incarnation;
+        Ok(false)
+    }
+
     /// Lists members with independent provider health and exact launch evidence.
     ///
     /// # Errors

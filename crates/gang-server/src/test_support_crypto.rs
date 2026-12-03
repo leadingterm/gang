@@ -10,8 +10,8 @@ use gang_tls::{
     Alpn, ClientIdentity, ConnectorSettings, ServerName, ServerTrust, TlsConnector, TransportError,
 };
 use gang_types::{
-    CertificatePem, CertificateRequestPem, NonZeroDuration, Principal, PrivateKeyPem, ProviderName,
-    TrustDomain,
+    CertificatePem, CertificateRequestPem, Ec2InstanceArn, NonZeroDuration, Principal,
+    PrivateKeyPem, ProviderName, TrustDomain,
 };
 use tokio::io::DuplexStream;
 
@@ -87,6 +87,15 @@ pub async fn client_certificate(
     provider: &str,
     principal: &str,
 ) -> (IssuedCertificate, PrivateKeyPem) {
+    client_certificate_for_instance(authority, provider, principal, None).await
+}
+
+pub(crate) async fn client_certificate_for_instance(
+    authority: &CertificateAuthority<TestSigner, Arc<TestClock>>,
+    provider: &str,
+    principal: &str,
+    instance: Option<&Ec2InstanceArn>,
+) -> (IssuedCertificate, PrivateKeyPem) {
     let key = KeyPair::generate().expect("test key pair generates");
     let csr = key
         .certificate_request()
@@ -98,7 +107,7 @@ pub async fn client_certificate(
             csr: &csr,
             provider: &provider_name,
             principal: &principal_name,
-            instance: None,
+            instance,
             lifetime: CLIENT_CERTIFICATE_LIFETIME,
         })
         .await

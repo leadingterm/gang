@@ -1,119 +1,201 @@
-use aws_sdk_ec2::types::{InstanceStateName, Reservation};
-use aws_smithy_types::retry::RetryConfig;
-use gang_aws_sdk::call_error;
-use gang_clock::Clock;
-use gang_spi::{Fence, FleetIncarnation};
-use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gang_clock::{Tick, Timestamp};
+use gang_spi::FleetIncarnation;
+use gang_types::{Ec2InstanceArn, FleetName, InstanceId};
+use parking_lot::RwLock;
 
 use crate::errors::AwsError;
-use crate::events::Managed;
-use crate::mutation::{self, WriteScope};
 use crate::retirement;
 
-pub(crate) struct Admission<'a> {
-    pub(crate) autoscaling: &'a aws_sdk_autoscaling::Client,
-    pub(crate) ec2: &'a aws_sdk_ec2::Client,
-    pub(crate) clock: &'a dyn Clock,
-    pub(crate) deadline: NonZeroDuration,
-    pub(crate) managed: &'a Managed,
+#[derive(Default)]
+pub(crate) struct Admission {
+    fleets: RwLock<HashMap<FleetName, Census>>,
 }
 
-impl Admission<'_> {
-    pub(crate) async fn admit(
+pub(crate) struct Census {
+    pub(crate) observed: Tick,
+    pub(crate) members: HashMap<InstanceId, Member>,
+}
+
+pub(crate) struct Member {
+    pub(crate) launch: Option<Timestamp>,
+    pub(crate) account: Option<Arc<str>>,
+    pub(crate) ready: bool,
+    pub(crate) protected: bool,
+}
+
+impl Admission {
+    pub(crate) fn observe(&self, fleet: &FleetName, census: Census) {
+        self.fleets.write().insert(fleet.clone(), census);
+    }
+
+    pub(crate) fn confirms_absent(
         &self,
-        fence: &Fence,
+        incarnation: &FleetIncarnation,
+        now: Tick,
+        freshness: Duration,
+    ) -> bool {
+        let fleets = self.fleets.read();
+        fleets.get(&incarnation.fleet).is_some_and(|census| {
+            now.saturating_duration_since(census.observed) <= freshness
+                && census
+                    .members
+                    .get(&incarnation.instance)
+                    .is_none_or(|member| {
+                        member
+                            .launch
+                            .is_some_and(|launch| launch != incarnation.launched_at)
+                    })
+        })
+    }
+
+    pub(crate) fn admit(
+        &self,
         fleet: &FleetName,
         instance: &InstanceId,
         identity: Option<&Ec2InstanceArn>,
+        region: Option<&str>,
+        now: Tick,
+        freshness: Duration,
     ) -> Result<FleetIncarnation, AwsError> {
-        let membership = self
-            .autoscaling
-            .describe_auto_scaling_instances()
-            .instance_ids(instance.as_str())
-            .send()
-            .await
-            .map_err(|error| call_error("DescribeAutoScalingInstances", error))?;
-        let [member] = membership.auto_scaling_instances() else {
-            return Err(AwsError::AdmissionPending);
-        };
-        let Some(group) = member.auto_scaling_group_name() else {
-            return Err(AwsError::AdmissionPending);
-        };
-        if member.instance_id() != Some(instance.as_str())
-            || self.managed.fleet(group).as_deref() != Some(fleet.as_str())
-        {
-            return Err(retirement::identity_mismatch());
-        }
-        if member.lifecycle_state() != Some("InService")
-            || member.health_status() != Some("HEALTHY")
-        {
+        let fleets = self.fleets.read();
+        let census = fleets.get(fleet).ok_or(AwsError::AdmissionPending)?;
+        if now.saturating_duration_since(census.observed) > freshness {
             return Err(AwsError::AdmissionPending);
         }
-
-        let described = self
-            .ec2
-            .describe_instances()
-            .instance_ids(instance.as_str())
-            .send()
-            .await
-            .map_err(|error| call_error("DescribeInstances", error))?;
+        let member = census
+            .members
+            .get(instance)
+            .ok_or(AwsError::AdmissionPending)?;
         if let Some(identity) = identity
             && (identity.instance() != instance
-                || !self
-                    .ec2
-                    .config()
-                    .region()
-                    .is_some_and(|region| region.as_ref() == identity.region())
-                || !described.reservations().iter().any(|reservation| {
-                    reservation.owner_id() == Some(identity.account())
-                        && reservation
-                            .instances()
-                            .iter()
-                            .any(|entry| entry.instance_id() == Some(instance.as_str()))
-                }))
+                || region != Some(identity.region())
+                || member.account.as_deref() != Some(identity.account()))
         {
             return Err(retirement::identity_mismatch());
         }
-        let Some(current) = described
-            .reservations()
-            .iter()
-            .flat_map(Reservation::instances)
-            .find(|current| current.instance_id() == Some(instance.as_str()))
-        else {
+        let launched_at = member.launch.ok_or(AwsError::AdmissionPending)?;
+        if !member.ready || !member.protected {
             return Err(AwsError::AdmissionPending);
-        };
-        let Some(incarnation) = retirement::incarnation(current) else {
-            return Err(AwsError::AdmissionPending);
-        };
-        if current.state().and_then(|state| state.name()) != Some(&InstanceStateName::Running) {
-            return Err(AwsError::AdmissionPending);
-        }
-        if member.protected_from_scale_in() != Some(true) {
-            let request = self
-                .autoscaling
-                .set_instance_protection()
-                .auto_scaling_group_name(group)
-                .instance_ids(instance.as_str())
-                .protected_from_scale_in(true)
-                .customize()
-                .config_override(
-                    aws_sdk_autoscaling::config::Builder::new()
-                        .retry_config(RetryConfig::disabled()),
-                )
-                .send();
-            mutation::send(
-                self.clock,
-                self.deadline,
-                WriteScope::Prepared(fence),
-                "SetInstanceProtection",
-                request,
-            )
-            .await?;
         }
         Ok(FleetIncarnation {
             fleet: fleet.clone(),
             instance: instance.clone(),
-            launched_at: incarnation,
+            launched_at,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_requires_a_fresh_exact_and_protected_membership() -> gang_testkit::TestResult {
+        let admission = Admission::default();
+        let fleet = FleetName::try_new("workers")?;
+        let instance = InstanceId::try_new("i-1234abcd")?;
+        let arn =
+            Ec2InstanceArn::try_from("arn:aws:ec2:eu-north-1:123456789012:instance/i-1234abcd")?;
+        let foreign =
+            Ec2InstanceArn::try_from("arn:aws:ec2:eu-north-1:123456789013:instance/i-1234abcd")?;
+        let now = Tick::ORIGIN;
+        let freshness = Duration::from_secs(5);
+        let launch = Timestamp::from_unix_millis(12_345);
+        let publish = |protected, launch| {
+            admission.observe(
+                &fleet,
+                Census {
+                    observed: now,
+                    members: [(
+                        instance.clone(),
+                        Member {
+                            launch,
+                            account: Some(Arc::from(arn.account())),
+                            ready: true,
+                            protected,
+                        },
+                    )]
+                    .into(),
+                },
+            )
+        };
+        publish(false, Some(launch));
+        assert!(matches!(
+            admission.admit(
+                &fleet,
+                &instance,
+                Some(&arn),
+                Some(arn.region()),
+                now,
+                freshness
+            ),
+            Err(AwsError::AdmissionPending)
+        ));
+        publish(true, None);
+        assert!(matches!(
+            admission.admit(
+                &fleet,
+                &instance,
+                Some(&arn),
+                Some(arn.region()),
+                now,
+                freshness
+            ),
+            Err(AwsError::AdmissionPending)
+        ));
+        publish(true, Some(launch));
+        assert!(matches!(
+            admission.admit(
+                &fleet,
+                &instance,
+                Some(&foreign),
+                Some(arn.region()),
+                now,
+                freshness
+            ),
+            Err(AwsError::RetirementIdentity)
+        ));
+        assert!(matches!(
+            admission.admit(
+                &fleet,
+                &instance,
+                Some(&arn),
+                Some("us-east-1"),
+                now,
+                freshness
+            ),
+            Err(AwsError::RetirementIdentity)
+        ));
+        assert!(matches!(
+            admission.admit(
+                &fleet,
+                &instance,
+                Some(&arn),
+                Some(arn.region()),
+                now + Duration::from_secs(6),
+                freshness
+            ),
+            Err(AwsError::AdmissionPending)
+        ));
+        for identity in [None, Some(&arn)] {
+            assert_eq!(
+                admission
+                    .admit(
+                        &fleet,
+                        &instance,
+                        identity,
+                        Some(arn.region()),
+                        now,
+                        freshness
+                    )?
+                    .launched_at,
+                launch
+            );
+        }
+        Ok(())
     }
 }

@@ -388,6 +388,7 @@ resource "aws_ecs_cluster_capacity_providers" "controller" {
 }
 
 resource "aws_ecs_task_definition" "controller" {
+  depends_on               = [data.aws_iam_policy_document.this]
   count                    = local.service_shape ? 1 : 0
   family                   = var.name
   network_mode             = "host"

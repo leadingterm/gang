@@ -419,6 +419,10 @@ pub(crate) struct FakeGroup {
     pub(crate) template_kind: FakeTemplateKind,
     /// Whether instances entering the group start protected from scale-in.
     pub(crate) new_instances_protected: bool,
+    /// Processes suspended on the group.
+    pub(crate) suspended_processes: Vec<String>,
+    /// Whether capacity rebalancing is enabled; `None` omits the field.
+    pub(crate) capacity_rebalance: Option<bool>,
     /// `None` when the group has no warm pool; `Some(reuse)` when it has one with that reuse flag.
     pub(crate) reuse_on_scale_in: Option<bool>,
     /// Ids of instances parked in the warm pool in `Warmed:Stopped`.
@@ -449,7 +453,9 @@ impl FakeGroup {
             instance_types: Vec::new(),
             stale_instances: Vec::new(),
             template_kind: FakeTemplateKind::Direct,
-            new_instances_protected: false,
+            new_instances_protected: true,
+            suspended_processes: vec!["Terminate".to_owned(), "AZRebalance".to_owned()],
+            capacity_rebalance: None,
             reuse_on_scale_in: None,
             warm_pool: Vec::new(),
             simulate: false,
@@ -1043,6 +1049,14 @@ fn group_xml(group: &FakeGroup) -> String {
         ),
         None => String::new(),
     };
+    let suspended = group
+        .suspended_processes
+        .iter()
+        .map(|process| format!("<member><ProcessName>{process}</ProcessName></member>"))
+        .collect::<String>();
+    let rebalance = group.capacity_rebalance.map_or_else(String::new, |value| {
+        format!("<CapacityRebalance>{value}</CapacityRebalance>")
+    });
     let template = match group.template_kind {
         FakeTemplateKind::Mixed => {
             let overrides = group
@@ -1062,7 +1076,7 @@ fn group_xml(group: &FakeGroup) -> String {
         }
     };
     format!(
-        "<member><AutoScalingGroupName>{name}</AutoScalingGroupName><AvailabilityZones>{availability_zones}</AvailabilityZones><CreatedTime>{CREATED_TIME}</CreatedTime><DefaultCooldown>{DEFAULT_COOLDOWN}</DefaultCooldown><DesiredCapacity>{desired}</DesiredCapacity><MinSize>{min_size}</MinSize><MaxSize>{max_size}</MaxSize><HealthCheckType>EC2</HealthCheckType><Instances>{instances}</Instances><NewInstancesProtectedFromScaleIn>{protected}</NewInstancesProtectedFromScaleIn>{warm_pool}{template}</member>",
+        "<member><AutoScalingGroupName>{name}</AutoScalingGroupName><AvailabilityZones>{availability_zones}</AvailabilityZones><CreatedTime>{CREATED_TIME}</CreatedTime><DefaultCooldown>{DEFAULT_COOLDOWN}</DefaultCooldown><DesiredCapacity>{desired}</DesiredCapacity><MinSize>{min_size}</MinSize><MaxSize>{max_size}</MaxSize><HealthCheckType>EC2</HealthCheckType><Instances>{instances}</Instances><NewInstancesProtectedFromScaleIn>{protected}</NewInstancesProtectedFromScaleIn>{warm_pool}{template}<SuspendedProcesses>{suspended}</SuspendedProcesses>{rebalance}</member>",
         name = group.name,
         desired = group.desired,
         min_size = group.min_size,

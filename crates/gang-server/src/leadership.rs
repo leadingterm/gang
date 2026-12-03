@@ -12,6 +12,9 @@ use gang_spi::{
     LeaseCandidate, PortError, Renewal, Takeover,
 };
 
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Gauge};
+
 /// The `stale_before` under which no lease counts as stale, so only a released lease is free.
 const ONLY_RELEASED: Timestamp = Timestamp::from_unix_millis(0);
 const RENEWAL_RETRIES: u32 = 3;
@@ -72,6 +75,8 @@ pub(crate) struct Leadership<'a, L, C> {
     keeper: Keeper,
     fence: Fence,
     jitter: RandomState,
+    renewal_misses: Counter<u64>,
+    renewal_miss_streak: Gauge<u64>,
 }
 
 impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
@@ -82,6 +87,7 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
         controller: &'a ControllerId,
         config: LeadershipConfig,
     ) -> Self {
+        let meter = opentelemetry::global::meter("gang.leadership");
         let (fence, keeper) =
             Fence::lease(Arc::clone(clock) as Arc<dyn Clock>, config.call_timeout);
         Self {
@@ -92,6 +98,10 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
             keeper,
             fence,
             jitter: RandomState::new(),
+            renewal_misses: meter.u64_counter("gang.leadership.renewal_misses").build(),
+            renewal_miss_streak: meter
+                .u64_gauge("gang.leadership.renewal_miss_streak")
+                .build(),
         }
     }
 
@@ -211,6 +221,7 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
         let interval = self.renew_interval();
         let mut due = self.clock.monotonic() + interval;
         let mut streak = 0_u64;
+        self.renewal_miss_streak.record(streak, &[]);
         let mut warned = false;
         loop {
             self.clock.sleep_until(due).await;
@@ -221,11 +232,8 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
                     *lease = renewed;
                     self.confirm(at);
                     if streak != 0 {
-                        tracing::info!(
-                            renewal_misses = 0_u64,
-                            renewal_miss_streak = 0_u64,
-                            "leader lease renewal recovered"
-                        );
+                        self.renewal_miss_streak.record(0, &[]);
+                        tracing::info!("leader lease renewal recovered");
                     }
                     streak = 0;
                     warned = false;
@@ -235,11 +243,8 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
                     *lease = renewed;
                     self.confirm(at);
                     if streak != 0 {
-                        tracing::info!(
-                            renewal_misses = 0_u64,
-                            renewal_miss_streak = 0_u64,
-                            "leader lease renewal recovered"
-                        );
+                        self.renewal_miss_streak.record(0, &[]);
+                        tracing::info!("leader lease renewal recovered");
                     }
                     return LeaseEnd::YieldRequested;
                 }
@@ -254,12 +259,8 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
                 }
             };
             streak = streak.saturating_add(1);
-            tracing::info!(
-                renewal_misses = 1_u64,
-                renewal_miss_streak = streak,
-                reason = miss,
-                "leader lease renewal missed"
-            );
+            self.renewal_misses.add(1, &[KeyValue::new("reason", miss)]);
+            self.renewal_miss_streak.record(streak, &[]);
             let remaining = self.keeper.valid_until().map_or(Duration::ZERO, |until| {
                 until.saturating_duration_since(self.clock.monotonic())
             });

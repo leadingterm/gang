@@ -133,7 +133,7 @@ impl LegacyWorkerService {
         )?;
         let registered = self
             .controller
-            .register_session(registration, false, proof)
+            .register_session(registration, false, None, proof)
             .await
             .map_err(map_register_error)?;
         let loss = Arc::new(WorkerLossGuard::new(
@@ -190,7 +190,8 @@ impl LegacyWorkerService {
                     Some(
                         WorkerOutbound::Assign(_)
                         | WorkerOutbound::Kill(_)
-                        | WorkerOutbound::Retire(_),
+                        | WorkerOutbound::Retire(_)
+                        | WorkerOutbound::EvacuationConfirmed(_),
                     ) => {
                         tracing::error!("unexpected directive to stale NativeLink worker");
                         guard.inbound_task.abort();

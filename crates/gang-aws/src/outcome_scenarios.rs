@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use gang_clock::{Clock, Timestamp};
 use gang_spi::{
-    Fence, FleetIncarnation, FleetSupply, LeaseEpoch, RemovalCause, RemovalIntent, RemovalProgress,
-    TerminationMode,
+    Fence, FleetIncarnation, FleetSupply, LeaseEpoch, RecordVersion, RemovalCause, RemovalIntent,
+    RemovalProgress, TerminationMode, WorkerRetirementApproval, WorkerRetirementPath,
 };
-use gang_types::{InstanceId, NonZeroDuration};
+use gang_types::{Ec2InstanceArn, InstanceId, NonZeroDuration};
 
+use crate::config::{AwsFleetOptions, Capacity, SpotFallback};
 use crate::errors::AwsError;
-use crate::fleet_harness::{FLEET, Harness, fleet};
+use crate::fleet_harness::{FLEET, Harness, fleet, fleet_with};
 use crate::mutation::WriteScope;
 
 #[tokio::test]
@@ -137,5 +138,171 @@ async fn removal_survives_timeout(
         harness.desired(FLEET),
         Some(i32::from(mode == TerminationMode::Replace))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsafe_group_allows_reads_and_blocks_writes_until_repaired() -> gang_testkit::TestResult {
+    for setting in 0..4 {
+        let harness = Harness::start().await?;
+        let fleet = fleet(FLEET)?;
+        harness.add_group(FLEET, 1, &[]);
+        {
+            let mut state = harness.fake.state();
+            let group = &mut state.groups[0];
+            match setting {
+                0 => group.suspended_processes.retain(|name| name != "Terminate"),
+                1 => group
+                    .suspended_processes
+                    .retain(|name| name != "AZRebalance"),
+                2 => group.capacity_rebalance = Some(true),
+                _ => group.new_instances_protected = false,
+            }
+        }
+        let mut supply = FleetSupply::default();
+        harness.fleets.supply(fleet.view(), &mut supply).await?;
+        assert_eq!(supply.requested, Some(1));
+        let (fence, keeper) = Fence::lease(harness.clock.clone(), NonZeroDuration::from_secs(1));
+        keeper.extend_to(harness.clock.monotonic() + Duration::from_secs(20));
+        assert!(matches!(
+            harness
+                .fleets
+                .set_desired_capacity(WriteScope::Prepared(&fence), fleet.view(), 2)
+                .await,
+            Err(AwsError::UnsafeFleetGroup { .. })
+        ));
+        assert_eq!(harness.requests("SetDesiredCapacity"), 0);
+        assert_eq!(harness.requests("UpdateAutoScalingGroup"), 0);
+        {
+            let mut state = harness.fake.state();
+            let group = &mut state.groups[0];
+            group.suspended_processes = vec!["Terminate".into(), "AZRebalance".into()];
+            group.capacity_rebalance = Some(false);
+            group.new_instances_protected = true;
+        }
+        harness
+            .fleets
+            .set_desired_capacity(WriteScope::Prepared(&fence), fleet.view(), 2)
+            .await?;
+        assert_eq!(harness.desired(FLEET), Some(2));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn withdrawal_counts_pending_and_terminating_members() -> gang_testkit::TestResult {
+    for (desired, expected, writes) in [(5, 3, 1), (2, 2, 0)] {
+        let harness = Harness::start().await?;
+        let fleet = fleet(FLEET)?;
+        harness.add_group(
+            FLEET,
+            desired,
+            &[
+                ("i-1", "InService"),
+                ("i-2", "Pending"),
+                ("i-3", "Terminating:Wait"),
+            ],
+        );
+        let (fence, keeper) = Fence::lease(harness.clock.clone(), NonZeroDuration::from_secs(1));
+        keeper.extend_to(harness.clock.monotonic() + Duration::from_secs(20));
+        harness
+            .fleets
+            .set_desired_capacity(WriteScope::Prepared(&fence), fleet.view(), 0)
+            .await?;
+        assert_eq!(harness.desired(FLEET), Some(expected));
+        assert_eq!(harness.requests("SetDesiredCapacity"), writes);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsafe_group_blocks_detached_instance_cleanup() -> gang_testkit::TestResult {
+    let harness = Harness::start().await?;
+    let fleet = fleet(FLEET)?;
+    let instance = "i-0123456789abcdef0";
+    let launch = "2027-01-15T07:58:00Z";
+    harness.add_group(FLEET, 1, &[]);
+    harness.add_launch(instance, launch);
+    harness.fake.state().groups[0].capacity_rebalance = Some(true);
+    let worker = FleetIncarnation {
+        fleet: fleet.view().name.clone(),
+        instance: InstanceId::try_new(instance)?,
+        launched_at: Timestamp::from_rfc3339(launch)?,
+    };
+    let (fence, keeper) = Fence::lease(harness.clock.clone(), NonZeroDuration::from_secs(1));
+    let epoch = LeaseEpoch::new(1);
+    keeper.bind_epoch(epoch);
+    keeper.extend_to(harness.clock.monotonic() + Duration::from_secs(20));
+    let intent = RemovalIntent {
+        epoch,
+        mode: TerminationMode::Replace,
+        cause: RemovalCause::Acknowledged,
+    };
+    assert!(matches!(
+        harness
+            .fleets
+            .reconcile_removal(&fence, fleet.view(), &worker, intent)
+            .await,
+        Err(AwsError::UnsafeFleetGroup { .. })
+    ));
+    assert_eq!(harness.requests("CreateTags"), 0);
+    assert_eq!(harness.requests("DetachInstances"), 0);
+    assert_eq!(harness.requests("TerminateInstances"), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsafe_twin_blocks_all_fleet_writes() -> gang_testkit::TestResult {
+    let harness = Harness::start().await?;
+    harness.add_group(FLEET, 1, &[]);
+    harness.add_group("gang-fleet-on-demand", 0, &[]);
+    harness.fake.state().groups[1].new_instances_protected = false;
+    let fleet = fleet_with(
+        FLEET,
+        AwsFleetOptions {
+            capacity: Capacity::Spot,
+            machine_class: None,
+            fallback: Some(SpotFallback::default()),
+        },
+    )?;
+    let mut supply = FleetSupply::default();
+    harness.fleets.supply(fleet.view(), &mut supply).await?;
+    let (fence, keeper) = Fence::lease(harness.clock.clone(), NonZeroDuration::from_secs(1));
+    keeper.extend_to(harness.clock.monotonic() + Duration::from_secs(20));
+    assert!(
+        matches!(harness.fleets.set_desired_capacity(WriteScope::Prepared(&fence), fleet.view(), 3).await, Err(AwsError::UnsafeFleetGroup { group, .. }) if group == "gang-fleet-on-demand")
+    );
+    assert_eq!(harness.requests("SetDesiredCapacity"), 0);
+    assert_eq!(harness.requests("UpdateAutoScalingGroup"), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsafe_group_blocks_retirement_verification() -> gang_testkit::TestResult {
+    let harness = Harness::start().await?;
+    let fleet = fleet(FLEET)?;
+    harness.add_group(FLEET, 1, &[("i-0123456789abcdef0", "InService")]);
+    harness.fake.state().groups[0].new_instances_protected = false;
+    let epoch = LeaseEpoch::new(1);
+    let (fence, keeper) = Fence::lease(harness.clock.clone(), NonZeroDuration::from_secs(1));
+    keeper.bind_epoch(epoch);
+    keeper.extend_to(harness.clock.monotonic() + Duration::from_secs(20));
+    let approval = WorkerRetirementApproval {
+        instance: Ec2InstanceArn::try_from(
+            "arn:aws:ec2:us-east-1:123456789012:instance/i-0123456789abcdef0",
+        )?,
+        incarnation: Timestamp::from_rfc3339("2027-01-15T07:58:00Z")?,
+        epoch,
+        path: WorkerRetirementPath::Acknowledged,
+        session_version: RecordVersion::new(1),
+        evacuation: None,
+    };
+    assert!(matches!(
+        harness
+            .fleets
+            .verify_retirement(&fence, fleet.view(), &approval)
+            .await,
+        Err(AwsError::UnsafeFleetGroup { .. })
+    ));
     Ok(())
 }

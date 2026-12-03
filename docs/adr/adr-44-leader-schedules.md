@@ -12,7 +12,7 @@ Status: Accepted, as amended by ADR-59. The AWS fleet mutation fence is partly s
 
 ## Consequences
 - Scheduling and worker streams remain on their original controller during planned handoff. A leader failure can require in-flight work to be retried.
-- During a database partition, a retried action can run on both an isolated old leader and a new leader; fleet changes are fenced.
+- During a database partition, a retried action can run on both an isolated old leader and a new leader. The lease fences fleet dispatch; ADR-65 defines how AWS writes remain safe after dispatch.
 
 ## Rejected alternatives
 - **Multiple independent schedulers:** split worker fleets and competing control loops.

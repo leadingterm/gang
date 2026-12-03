@@ -156,6 +156,10 @@ pub trait TelemetrySource: Send + Sync {
     fn inflight(&self) -> Vec<proto::AttemptUsageUpdate> {
         Vec::new()
     }
+    /// Returns the current worker-owned admission state.
+    fn admission(&self) -> proto::AdmissionState {
+        proto::AdmissionState::default()
+    }
     /// Returns any locally observed provider evacuation request.
     fn evacuation(&self) -> proto::EvacuationReason {
         proto::EvacuationReason::Unspecified
@@ -285,6 +289,8 @@ pub enum SessionEvent {
     SetDraining(bool),
     /// The controller requests durable retirement after all attempts finish.
     Retire(proto::Retirement),
+    /// The controller confirmed a provider evacuation request.
+    EvacuationConfirmed(proto::EvacuationConfirmed),
     /// The controller ended this session with `Rehome`; a fresh session will be dialed.
     Rehome,
     /// The active session ended before reconnect or shutdown.
@@ -481,7 +487,7 @@ async fn run_one_session<T: TelemetrySource, K: Clock>(
     events: &mpsc::Sender<SessionEvent>,
     mut stop: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<LoopControl, SessionError> {
-    let (out_tx, close_tx, flushed_rx, outbound_stream) = open_outbound(config);
+    let (out_tx, close_tx, flushed_rx, outbound_stream) = open_outbound(config, telemetry);
     let max_size = config.max_message_size.get().as_usize();
     let mut client = WorkerServiceClient::new(connected.channel)
         .max_decoding_message_size(max_size)
@@ -567,8 +573,9 @@ async fn run_one_session<T: TelemetrySource, K: Clock>(
     .await
 }
 
-fn open_outbound(
+fn open_outbound<T: TelemetrySource>(
     config: &SessionConfig,
+    telemetry: &T,
 ) -> (
     mpsc::Sender<proto::WorkerMessage>,
     oneshot::Sender<()>,
@@ -578,8 +585,10 @@ fn open_outbound(
     let (out_tx, out_rx) = mpsc::channel::<proto::WorkerMessage>(config.outbound_buffer.get());
     let (close_tx, close_rx) = oneshot::channel::<()>();
     let (flushed_tx, flushed_rx) = oneshot::channel::<()>();
+    let mut register = config.register.clone();
+    register.admission = Some(telemetry.admission());
     let _ = out_tx.try_send(proto::WorkerMessage {
-        kind: Some(WorkerKind::Register(config.register.clone())),
+        kind: Some(WorkerKind::Register(register)),
     });
     let outbound_stream = stream::unfold(
         (out_rx, Some(close_rx), Some(flushed_tx)),
@@ -780,6 +789,7 @@ async fn drive_active_session<T: TelemetrySource, K: Clock>(
                         load: telemetry.cpu_load(),
                         inflight: telemetry.inflight(),
                         evacuation: telemetry.evacuation() as i32,
+                        admission: Some(telemetry.admission()),
                     })),
                 };
                 if out_tx.send(msg).await.is_err() {
@@ -818,6 +828,7 @@ async fn handle_controller_kind(
         ControllerKind::Kill(kill) => SessionEvent::Kill(kill),
         ControllerKind::SetDraining(msg) => SessionEvent::SetDraining(msg.draining),
         ControllerKind::Retire(msg) => SessionEvent::Retire(msg),
+        ControllerKind::EvacuationConfirmed(msg) => SessionEvent::EvacuationConfirmed(msg),
         ControllerKind::Rehome(_) => {
             return Some(match events.send(SessionEvent::Rehome).await {
                 Ok(()) => ActiveOutcome::Rehome,
@@ -1057,6 +1068,7 @@ mod tests {
             max_inflight: 4,
             single_use: false,
             retirement: false,
+            admission: None,
             environment: Some(proto::ActionEnvironment {
                 identity: "host:test".to_owned(),
             }),
@@ -1175,7 +1187,27 @@ mod tests {
             size_bytes: 8192,
             budget_bytes: 65536,
         };
-        let telemetry = move || (stats, Some(4_000_000_000_u64));
+        struct Telemetry {
+            stats: WorkerCacheStats,
+            admission: tokio::sync::watch::Receiver<proto::AdmissionState>,
+        }
+        impl TelemetrySource for Telemetry {
+            fn sample(&self) -> (WorkerCacheStats, Option<u64>) {
+                (self.stats, Some(4_000_000_000))
+            }
+            fn admission(&self) -> proto::AdmissionState {
+                *self.admission.borrow()
+            }
+        }
+        let initial = proto::AdmissionState {
+            retiring: true,
+            evacuating: 0,
+        };
+        let (admission, admission_rx) = tokio::sync::watch::channel(initial);
+        let telemetry = Telemetry {
+            stats,
+            admission: admission_rx,
+        };
         let (events_tx, mut events_rx) = mpsc::channel(config.event_buffer.get());
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let clock = SystemClock::new();
@@ -1201,6 +1233,12 @@ mod tests {
         };
         assert_eq!(reg.instance, "inst-1");
         assert_eq!(reg.fleet, "fleet-a");
+        assert_eq!(reg.admission, Some(initial));
+        let updated = proto::AdmissionState {
+            retiring: true,
+            evacuating: proto::EvacuationReason::SpotInterruption as i32,
+        };
+        admission.send_replace(updated);
 
         session
             .outbound_tx
@@ -1234,6 +1272,7 @@ mod tests {
         };
         assert_eq!(ka.cache, Some(cache_stats_to_proto(stats)));
         assert_eq!(ka.memory_capacity, Some(4_000_000_000));
+        assert_eq!(ka.admission, Some(updated));
 
         let _ = stop_tx.send(());
         task.await??;

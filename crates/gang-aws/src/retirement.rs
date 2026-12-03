@@ -8,7 +8,7 @@ use gang_spi::{Fence, FleetIncarnation, RemovalIntent, RemovalProgress, Terminat
 use gang_types::NonZeroDuration;
 
 use crate::errors::AwsError;
-use crate::mutation::{self, WriteScope};
+use crate::mutation::{self, MutationMetrics, WriteScope};
 
 const MARKER_KEY: &str = "gang-retirement";
 const MARKER_VALUE: &str = "authorized";
@@ -31,6 +31,7 @@ pub(crate) struct Removal<'a> {
     pub(crate) ec2: &'a aws_sdk_ec2::Client,
     pub(crate) clock: &'a dyn Clock,
     pub(crate) deadline: NonZeroDuration,
+    pub(crate) metrics: &'a MutationMetrics,
 }
 
 impl Removal<'_> {
@@ -50,6 +51,9 @@ impl Removal<'_> {
             return Err(identity_mismatch());
         }
         if let Some(member) = member {
+            let Some(instance) = instance else {
+                return Ok(RemovalProgress::Pending);
+            };
             let group = member
                 .auto_scaling_group_name()
                 .ok_or_else(|| AwsError::malformed("DescribeAutoScalingInstances", "group"))?;
@@ -65,7 +69,7 @@ impl Removal<'_> {
             let decrement = lifecycle == "InService"
                 && intent.mode == TerminationMode::ScaleIn
                 && self.can_decrement(group).await?;
-            if instance.as_ref().is_some_and(|instance| !is_gone(instance)) {
+            if !is_gone(&instance) {
                 self.mark(fence, id).await?;
             }
             self.detach(fence, id, group, decrement).await?;
@@ -151,6 +155,7 @@ impl Removal<'_> {
             self.clock,
             self.deadline,
             WriteScope::Prepared(fence),
+            self.metrics,
             "CreateTags",
             request,
         )
@@ -179,6 +184,7 @@ impl Removal<'_> {
             self.clock,
             self.deadline,
             WriteScope::Prepared(fence),
+            self.metrics,
             "DetachInstances",
             request,
         )
@@ -199,6 +205,7 @@ impl Removal<'_> {
             self.clock,
             self.deadline,
             WriteScope::Prepared(fence),
+            self.metrics,
             "TerminateInstances",
             request,
         )

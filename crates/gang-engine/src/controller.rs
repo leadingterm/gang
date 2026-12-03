@@ -60,6 +60,10 @@ pub enum ControllerRegisterError {
     Admission(#[source] PortError),
 }
 
+#[derive(Debug, Error)]
+#[error("resuming a draining session requires a bound worker certificate")]
+struct WorkerAdmissionProofRequired;
+
 #[derive(Debug)]
 enum LearnedSlotState {
     Empty,
@@ -399,15 +403,28 @@ impl ControllerHandle {
         &self,
         registration: WorkerRegistration,
     ) -> Result<RegisteredWorker, ControllerRegisterError> {
-        self.register_session(registration, false, None).await
+        self.register_session(registration, false, None, None).await
     }
 
     pub(crate) async fn register_session(
         &self,
         registration: WorkerRegistration,
         retirement: bool,
+        admission: Option<gang_reapi::leadingterm::gang::worker::v1::AdmissionState>,
         instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
     ) -> Result<RegisteredWorker, ControllerRegisterError> {
+        if self.worker_admission.is_some()
+            && admission.as_ref().is_some_and(|state| {
+                state.retiring
+                    || state.evacuating()
+                        != gang_reapi::leadingterm::gang::worker::v1::EvacuationReason::Unspecified
+            })
+            && instance_proof.is_none()
+        {
+            return Err(ControllerRegisterError::Admission(PortError::unavailable(
+                WorkerAdmissionProofRequired,
+            )));
+        }
         let session_version = match &self.worker_admission {
             Some(gate) => Some(
                 gate.admit(
@@ -425,6 +442,7 @@ impl ControllerHandle {
             .send(WorkerMsg::Register {
                 registration: Box::new(registration),
                 retirement,
+                admission,
                 instance_proof,
                 session_version,
                 reply: reply_tx,
@@ -451,13 +469,18 @@ impl ControllerHandle {
             .map_err(|_| ControllerClosed)
     }
 
-    pub(crate) async fn worker_evacuation(
+    pub(crate) async fn report_worker_admission(
         &self,
         worker: WorkerKey,
-        evacuation: gang_spi::WorkerEvacuation,
+        evacuation: Option<gang_spi::WorkerEvacuation>,
+        admission: Option<gang_reapi::leadingterm::gang::worker::v1::AdmissionState>,
     ) -> Result<(), ControllerClosed> {
         self.worker_tx
-            .send(WorkerMsg::Evacuate { worker, evacuation })
+            .send(WorkerMsg::Admission {
+                worker,
+                evacuation,
+                admission,
+            })
             .await
             .map_err(|_| ControllerClosed)
     }

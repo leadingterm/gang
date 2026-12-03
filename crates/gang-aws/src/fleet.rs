@@ -13,7 +13,7 @@ use aws_config::SdkConfig;
 use aws_sdk_autoscaling::operation::describe_auto_scaling_groups::DescribeAutoScalingGroupsOutput;
 use aws_sdk_autoscaling::types::Filter as ScalingFilter;
 use aws_sdk_ec2::types::builders::FilterBuilder;
-use aws_sdk_ec2::types::{Filter, Instance, InstanceStateName, Reservation};
+use aws_sdk_ec2::types::{Filter, Instance, InstanceStateName};
 use aws_smithy_types::retry::RetryConfig;
 use gang_aws_sdk::call_error;
 use gang_clock::{Clock, Tick, Timestamp};
@@ -24,7 +24,7 @@ use gang_spi::{
 use gang_types::{Fleet, InstanceId, InstanceLifecycle, NonZeroDuration};
 use tokio::sync::Mutex;
 
-use crate::admission::Admission;
+use crate::admission::{self, Admission};
 use crate::config::{
     AwsFleetOptions, CooldownPolicy, DEFAULT_MUTATION_DEADLINE, DEFAULT_MUTATION_GRACE,
     DEFAULT_SUPPLY_POLL_INTERVAL, ON_DEMAND_SUFFIX, SpotFallback,
@@ -34,7 +34,7 @@ use crate::events::Events;
 use crate::fallback::{self, Counts, Tier};
 use crate::group::{DESCRIBE_GROUPS, Group, Member};
 use crate::launch_failure::{Assessment, assess};
-use crate::mutation::{self, WriteScope};
+use crate::mutation::{self, MutationMetrics, WriteScope};
 use crate::retirement::{self, Removal};
 
 const SET_DESIRED_CAPACITY: &str = "SetDesiredCapacity";
@@ -72,19 +72,91 @@ pub(crate) struct Fleets {
     observation: Mutex<Option<Observation>>,
     mutation_deadline: NonZeroDuration,
     mutation_grace: NonZeroDuration,
+    admission: Admission,
+    metrics: MutationMetrics,
     pending_capacity: Mutex<HashMap<String, (Tick, &'static str)>>,
     pending_removals: Mutex<HashMap<InstanceId, (Tick, &'static str)>>,
 }
 
 impl Fleets {
-    pub(crate) fn admission(&self) -> Admission<'_> {
-        Admission {
-            autoscaling: &self.autoscaling,
-            ec2: &self.ec2,
-            clock: self.clock.as_ref(),
-            deadline: self.mutation_deadline,
-            managed: self.events.managed(),
+    pub(crate) fn confirms_worker_absent(&self, incarnation: &FleetIncarnation) -> bool {
+        self.admission.confirms_absent(
+            incarnation,
+            self.clock.monotonic(),
+            self.admission_freshness(),
+        )
+    }
+
+    fn admission_freshness(&self) -> Duration {
+        self.mutation_deadline
+            .get()
+            .saturating_add(self.observation_interval.saturating_mul(2))
+    }
+
+    pub(crate) fn admit(
+        &self,
+        fleet: &gang_types::FleetName,
+        instance: &InstanceId,
+        identity: Option<&gang_types::Ec2InstanceArn>,
+    ) -> Result<FleetIncarnation, AwsError> {
+        self.admission.admit(
+            fleet,
+            instance,
+            identity,
+            self.ec2.config().region().map(AsRef::as_ref),
+            self.clock.monotonic(),
+            self.admission_freshness(),
+        )
+    }
+
+    pub(crate) async fn restore_protection(
+        &self,
+        fence: &Fence,
+        fleet: Fleet<'_, AwsFleetOptions>,
+    ) -> Result<(), AwsError> {
+        const BATCH_LIMIT: usize = 50;
+        let names = GroupNames::of(fleet);
+        let output = self.observe_groups(&names).await?;
+        let groups = FleetGroups::read(&output, &names)?;
+        if let Err(error) = groups.require_mutation_safety() {
+            self.metrics.paused("group_configuration");
+            return Err(error);
         }
+        for group in groups.groups() {
+            let unprotected: Vec<_> = group
+                .members
+                .iter()
+                .filter(|member| {
+                    member.lifecycle == InstanceLifecycle::InService && !member.protected
+                })
+                .map(|member| member.id.as_str().to_owned())
+                .collect();
+            for instances in unprotected.chunks(BATCH_LIMIT) {
+                *self.observation.lock().await = None;
+                let request = self
+                    .autoscaling
+                    .set_instance_protection()
+                    .auto_scaling_group_name(&group.name)
+                    .set_instance_ids(Some(instances.to_vec()))
+                    .protected_from_scale_in(true)
+                    .customize()
+                    .config_override(
+                        aws_sdk_autoscaling::config::Builder::new()
+                            .retry_config(RetryConfig::disabled()),
+                    )
+                    .send();
+                mutation::send(
+                    self.clock.as_ref(),
+                    self.mutation_deadline,
+                    WriteScope::Prepared(fence),
+                    &self.metrics,
+                    SET_INSTANCE_PROTECTION,
+                    request,
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Creates the fleet adapter from the shared SDK config; `clock` stamps instances EC2 does
@@ -107,6 +179,8 @@ impl Fleets {
             observation: Mutex::new(None),
             mutation_deadline: DEFAULT_MUTATION_DEADLINE,
             mutation_grace: DEFAULT_MUTATION_GRACE,
+            admission: Admission::default(),
+            metrics: MutationMetrics::new(),
             pending_capacity: Mutex::new(HashMap::new()),
             pending_removals: Mutex::new(HashMap::new()),
         }
@@ -141,6 +215,7 @@ impl Fleets {
         let names = GroupNames::of(fleet);
         let output = self.describe_groups(names.iter()).await?;
         let groups = FleetGroups::read(&output, &names)?;
+        groups.require_mutation_safety()?;
         let current_member = groups.groups().any(|group| {
             group.member(instance).is_some_and(|member| {
                 member.lifecycle == InstanceLifecycle::InService && member.protected
@@ -202,11 +277,14 @@ impl Fleets {
             return Ok(RemovalProgress::Pending);
         }
         let names = GroupNames::of(fleet);
+        let output = self.describe_groups(names.iter()).await?;
+        FleetGroups::read(&output, &names)?.require_mutation_safety()?;
         let removal = Removal {
             autoscaling: &self.autoscaling,
             ec2: &self.ec2,
             clock: self.clock.as_ref(),
             deadline: self.mutation_deadline,
+            metrics: &self.metrics,
         };
         let result = removal
             .reconcile(fence, worker, intent, |group| {
@@ -216,12 +294,7 @@ impl Fleets {
         if (result.is_ok() || matches!(&result, Err(AwsError::UnknownMutation { .. })))
             && let Some((_, operation)) = pending.remove(&worker.instance)
         {
-            tracing::info!(
-                fleet = names.primary,
-                operation,
-                outcome = "unknown_reconciled",
-                control_step_outcomes = 1
-            );
+            self.metrics.reconciled(operation);
         }
         if let Err(AwsError::UnknownMutation { operation, .. }) = &result {
             pending.insert(
@@ -263,7 +336,7 @@ impl Fleets {
         if members.is_empty() {
             return Ok(());
         }
-        self.visit_group_instances(names.iter(), |current| {
+        self.visit_group_instances(names.iter(), |current, _| {
             let (Some(id), Some(launched_at), Some(state)) = (
                 current.instance_id(),
                 retirement::incarnation(current),
@@ -316,6 +389,7 @@ impl Fleets {
         let names = GroupNames::of(fleet);
         let output = self.observe_groups(&names).await?;
         let groups = FleetGroups::read(&output, &names)?;
+        let launched = self.observe_admission(fleet.name, &names, &groups).await?;
         let (desired, spot_down, abandoned) = match &groups {
             FleetGroups::Plain(group) => (group.reported(), false, 0),
             FleetGroups::Fallback { spot, twin, policy } => {
@@ -343,11 +417,6 @@ impl Fleets {
             }
         }
         let member_count: usize = groups.groups().map(|group| group.members.len()).sum();
-        let launched = if member_count == 0 {
-            HashMap::new()
-        } else {
-            self.launch_times(names.iter()).await?
-        };
         let now = self.clock.wall();
         into.desired = desired;
         into.requested = Some(
@@ -417,6 +486,7 @@ impl Fleets {
         }
         let output = self.describe_groups(names.iter()).await?;
         let groups = FleetGroups::read(&output, &names)?;
+        groups.require_mutation_safety()?;
         self.record_capacity_observation(names.primary, self.clock.monotonic())
             .await;
         let result = self.apply_capacity(scope, fleet, groups, desired).await;
@@ -447,12 +517,7 @@ impl Fleets {
             .is_some_and(|(until, _)| *until <= started)
             && let Some((_, operation)) = pending.remove(fleet)
         {
-            tracing::info!(
-                fleet,
-                operation,
-                outcome = "unknown_reconciled",
-                control_step_outcomes = 1
-            );
+            self.metrics.reconciled(operation);
         }
     }
 
@@ -572,6 +637,10 @@ impl Fleets {
         group: &Group<'_>,
         desired: u32,
     ) -> Result<(), AwsError> {
+        let desired = group.capacity_target(desired);
+        if desired == group.desired {
+            return Ok(());
+        }
         let wanted = i32::try_from(desired).map_err(|_| AwsError::Config {
             field: "desired",
             reason: "exceeds the largest capacity an auto scaling group accepts".to_owned(),
@@ -597,6 +666,7 @@ impl Fleets {
                 self.clock.as_ref(),
                 self.mutation_deadline,
                 scope,
+                &self.metrics,
                 UPDATE_AUTO_SCALING_GROUP,
                 request,
             )
@@ -617,6 +687,7 @@ impl Fleets {
             self.clock.as_ref(),
             self.mutation_deadline,
             scope,
+            &self.metrics,
             SET_DESIRED_CAPACITY,
             request,
         )
@@ -802,29 +873,63 @@ impl Fleets {
             .build())
     }
 
-    /// Maps each EC2 instance of the named groups to its launch time.
-    async fn launch_times<'n>(
+    async fn observe_admission(
         &self,
-        groups: impl Iterator<Item = &'n str>,
+        fleet: &gang_types::FleetName,
+        names: &GroupNames<'_>,
+        groups: &FleetGroups<'_>,
     ) -> Result<HashMap<String, Timestamp>, AwsError> {
+        let mut members: HashMap<_, _> = groups
+            .groups()
+            .flat_map(|group| &group.members)
+            .map(|member| {
+                (
+                    member.id.clone(),
+                    admission::Member {
+                        launch: None,
+                        account: None,
+                        ready: member.healthy && member.lifecycle == InstanceLifecycle::InService,
+                        protected: member.protected,
+                    },
+                )
+            })
+            .collect();
         let mut launches = HashMap::new();
-        self.visit_group_instances(groups, |instance| {
-            if let (Some(id), Some(launched)) = (instance.instance_id(), instance.launch_time()) {
-                let millis = launched
-                    .to_millis()
-                    .map_err(|_| AwsError::malformed(DESCRIBE_INSTANCES, "launch time"))?;
-                launches.insert(id.to_owned(), timestamp_of(millis));
-            }
-            Ok(())
-        })
-        .await?;
+        if !members.is_empty() {
+            self.visit_group_instances(names.iter(), |instance, owner| {
+                if let (Some(id), Some(launched)) = (instance.instance_id(), instance.launch_time())
+                {
+                    let millis = launched
+                        .to_millis()
+                        .map_err(|_| AwsError::malformed(DESCRIBE_INSTANCES, "launch time"))?;
+                    launches.insert(id.to_owned(), timestamp_of(millis));
+                    if let Ok(id) = InstanceId::try_new(id)
+                        && let Some(member) = members.get_mut(&id)
+                    {
+                        member.launch = retirement::incarnation(instance);
+                        member.account = owner.map(Arc::from);
+                        member.ready &= instance.state().and_then(|state| state.name())
+                            == Some(&InstanceStateName::Running);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        self.admission.observe(
+            fleet,
+            admission::Census {
+                observed: self.clock.monotonic(),
+                members,
+            },
+        );
         Ok(launches)
     }
 
     async fn visit_group_instances<'n>(
         &self,
         groups: impl Iterator<Item = &'n str>,
-        mut visit: impl FnMut(&Instance) -> Result<(), AwsError>,
+        mut visit: impl FnMut(&Instance, Option<&str>) -> Result<(), AwsError>,
     ) -> Result<(), AwsError> {
         let filter = groups
             .fold(
@@ -840,8 +945,10 @@ impl Fleets {
             .send();
         while let Some(page) = pages.next().await {
             let page = page.map_err(|e| call_error(DESCRIBE_INSTANCES, e))?;
-            for instance in page.reservations().iter().flat_map(Reservation::instances) {
-                visit(instance)?;
+            for reservation in page.reservations() {
+                for instance in reservation.instances() {
+                    visit(instance, reservation.owner_id())?;
+                }
             }
         }
         Ok(())
@@ -877,7 +984,7 @@ impl<'a> GroupNames<'a> {
 enum FleetGroups<'snapshot> {
     /// A fleet that is its one group.
     Plain(Group<'snapshot>),
-    /// A spot fleet with its on-demand twin; both protect new instances from scale-in.
+    /// A spot fleet with its on-demand twin.
     Fallback {
         spot: Group<'snapshot>,
         twin: Group<'snapshot>,
@@ -888,13 +995,9 @@ enum FleetGroups<'snapshot> {
 impl<'snapshot> FleetGroups<'snapshot> {
     /// Reads a fleet's groups from `output`.
     ///
-    /// An opted-in fleet needs both groups to protect new instances from scale-in: the twin's warm
-    /// pool depends on it as the spot group's does.
-    ///
     /// # Errors
     ///
-    /// Returns the errors of [`Group::read`], and [`AwsError::Config`] naming a group that does not
-    /// protect new instances from scale-in.
+    /// Returns the errors of [`Group::read`].
     fn read(
         output: &'snapshot DescribeAutoScalingGroupsOutput,
         names: &GroupNames<'_>,
@@ -904,22 +1007,18 @@ impl<'snapshot> FleetGroups<'snapshot> {
             return Ok(Self::Plain(spot));
         };
         let twin = Group::read(output, twin_name)?;
-        for group in [&spot, &twin] {
-            if !group.protects_new_instances {
-                return Err(AwsError::Config {
-                    field: "fallback",
-                    reason: format!(
-                        "group {} does not protect new instances from scale in, which spot fallback requires",
-                        group.name
-                    ),
-                });
-            }
-        }
         Ok(Self::Fallback {
             spot,
             twin,
             policy: *policy,
         })
+    }
+
+    fn require_mutation_safety(&self) -> Result<(), AwsError> {
+        for group in self.groups() {
+            group.require_mutation_safety()?;
+        }
+        Ok(())
     }
 
     /// The spot group, or the fleet's one group.

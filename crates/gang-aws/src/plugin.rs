@@ -221,6 +221,23 @@ impl ProvisionerPort for Aws {
         Ok(())
     }
 
+    async fn reconcile_fleet(
+        &self,
+        fence: &gang_spi::Fence,
+        fleet: Fleet<'_, AwsFleetOptions>,
+    ) -> Result<(), PortError> {
+        fence
+            .run(async |held| self.converge(held, fleet).await)
+            .await
+            .map_err(PortError::from)?;
+        self.runtime()
+            .await?
+            .fleets
+            .restore_protection(fence, fleet)
+            .await?;
+        Ok(())
+    }
+
     async fn acknowledge_event(
         &self,
         held: &Held,
@@ -308,12 +325,11 @@ impl ProvisionerPort for Aws {
         instance: &InstanceId,
         identity: Option<&Ec2InstanceArn>,
     ) -> Result<gang_spi::FleetIncarnation, PortError> {
+        fence.active_epoch().ok_or(gang_spi::LeaseLapsed)?;
         self.runtime()
             .await?
             .fleets
-            .admission()
-            .admit(fence, fleet, instance, identity)
-            .await
+            .admit(fleet, instance, identity)
             .map_err(|error| match error {
                 AwsError::RetirementIdentity => {
                     PortError::rejected(gang_spi::Rejection::InvalidProof, error)
@@ -349,6 +365,17 @@ impl ProvisionerPort for Aws {
             .fleets
             .reconcile_removal(fence, fleet, incarnation, intent)
             .await?)
+    }
+
+    async fn confirms_worker_absent(
+        &self,
+        incarnation: &gang_spi::FleetIncarnation,
+    ) -> Result<bool, PortError> {
+        Ok(self
+            .runtime()
+            .await?
+            .fleets
+            .confirms_worker_absent(incarnation))
     }
 
     fn registration_grace(&self) -> Option<gang_types::NonZeroDuration> {

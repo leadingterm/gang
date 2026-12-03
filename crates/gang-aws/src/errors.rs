@@ -42,6 +42,15 @@ pub enum AwsError {
     #[error("auto scaling group {0} does not exist")]
     #[failure(config)]
     MissingGroup(FleetName),
+    /// A group cannot safely accept fleet mutations.
+    #[error("auto scaling group {group} is unsafe: {requirement}")]
+    #[failure(config)]
+    UnsafeFleetGroup {
+        /// The group requiring an operator change.
+        group: String,
+        /// The required provider setting.
+        requirement: &'static str,
+    },
     /// An AWS response lacked a field the adapter needs, or carried an unexpected value.
     #[error("{operation} returned no {what}")]
     MalformedResponse {

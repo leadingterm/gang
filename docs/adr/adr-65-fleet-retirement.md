@@ -10,7 +10,7 @@ Auto Scaling accepts requests without a lease epoch or an expected desired capac
 
 ## Decision
 
-- Protect members before admitting work. Suspend `Terminate` and `AZRebalance`; disable `CapacityRebalance`. Keep launch and health observation active, and do not configure worker instance refresh.
+- Enforce scale-in protection on launch and restore it on takeover. Suspend `Terminate` independently, suspend `AZRebalance`, and disable `CapacityRebalance`. Keep launch and health observation active; do not configure worker instance refresh.
 - Worker-authorized removal requires the certificate's signed EC2 instance attribute, the registered instance, and provider membership to agree. The principal remains the STS role; revoking it still revokes the whole fleet. Role-only certificates can serve until rotation, but cannot authorize removal.
 - A capable worker must irrevocably acknowledge on its authenticated stream, bound to its incarnation and active epoch. The fenced expiring-record store owns each exact provider incarnation's lifecycle: conditional writes move absent to Serving or Retiring, Serving to Retiring, and Retiring to Removed. Admission commits Serving before dispatch; Removed leaves a bounded tombstone. The lease epoch and record sequence fence delayed writes even after tombstone expiry.
 - Involuntary replacement needs sustained stream loss and provider health evidence, or a healthy, never-admitted incarnation beyond the full registration grace (including after takeover). Conditional admission and bootstrap recovery cannot both win. A misclaimed role-only registration can only make omission-based recovery more conservative.
@@ -19,11 +19,11 @@ Auto Scaling accepts requests without a lease epoch or an expected desired capac
 
 ## Consequences
 
-Desired capacity can fall below actual while workers remain protected. Gang, not Auto Scaling, retires the surplus and replaces confirmed dead capacity. Spot interruption and other involuntary loss still cause attempt retries.
+Desired capacity can fall below actual while workers remain protected. A fresh observed live-count floor limits withdrawals of pending capacity but cannot fence a concurrent AWS launch. Protection and `Terminate` suspension are the independent provider-enforced controls. Drift pauses fleet mutations, not serving, on the next reconcile observation; operator removal outside Gang is outside this contract.
 
 During a v0.4.9 ↔ v0.4.10 handoff, v0.4.9 can send an unacknowledged direct termination. If it succeeds, in-flight attempts retry through the ordinary worker-loss path; if it fails under suspension, the new controller reconciles the surplus. Rollback restores the matching v0.4.9 module and controller.
 
-By release-coordinator decision, a v0.4.10 controller may retire a worker that cannot negotiate retirement after it drains and has zero assigned or running attempts for the full settle window. The record and telemetry distinguish `legacy`. A raced attempt retries as worker loss. Remove the path in v0.4.11 ([#136](https://github.com/leadingterm/gang/issues/136)).
+See [ADR-67](adr-67-n1-retirement.md) for the controller's N−1 worker compatibility path.
 
 ## Rejected alternatives
 

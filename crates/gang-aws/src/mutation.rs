@@ -6,6 +6,8 @@ use gang_aws_sdk::call_error;
 use gang_clock::Clock;
 use gang_spi::{Fence, Held, LeaseLapsed, RunError};
 use gang_types::NonZeroDuration;
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Histogram};
 
 use crate::errors::AwsError;
 
@@ -21,10 +23,62 @@ impl<'a> From<&'a Held> for WriteScope<'a> {
     }
 }
 
+pub(crate) struct MutationMetrics {
+    latency: Histogram<f64>,
+    step_outcomes: Counter<u64>,
+    safety_pauses: Counter<u64>,
+}
+
+impl MutationMetrics {
+    pub(crate) fn new() -> Self {
+        let meter = opentelemetry::global::meter("gang.control");
+        Self {
+            latency: meter
+                .f64_histogram("gang.control.fleet_mutation.duration")
+                .with_unit("s")
+                .with_boundaries(vec![
+                    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0,
+                ])
+                .build(),
+            step_outcomes: meter.u64_counter("gang.control.step.outcomes").build(),
+            safety_pauses: meter
+                .u64_counter("gang.control.fleet_mutation.pauses")
+                .build(),
+        }
+    }
+
+    pub(crate) fn reconciled(&self, action: &'static str) {
+        self.step_outcomes.add(
+            1,
+            &[
+                KeyValue::new("action", action),
+                KeyValue::new("outcome", "unknown_reconciled"),
+                KeyValue::new("reason", "fresh_provider_state"),
+            ],
+        );
+    }
+
+    pub(crate) fn paused(&self, reason: &'static str) {
+        self.safety_pauses
+            .add(1, &[KeyValue::new("reason", reason)]);
+    }
+
+    fn observe(&self, seconds: f64, action: &'static str, outcome: &'static str) {
+        self.latency.record(
+            seconds,
+            &[
+                KeyValue::new("action", action),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+    }
+}
+
 pub(crate) async fn send<T, E>(
     clock: &dyn Clock,
     deadline: NonZeroDuration,
     scope: WriteScope<'_>,
+    metrics: &MutationMetrics,
     operation: &'static str,
     request: impl Future<Output = Result<T, SdkError<E, HttpResponse>>> + Send,
 ) -> Result<(), AwsError>
@@ -78,24 +132,13 @@ where
         WriteScope::Held(held) => invoke(held).await,
     };
     if let Some(started) = started {
-        let elapsed = clock
-            .monotonic()
-            .saturating_duration_since(started)
-            .as_millis();
-        let elapsed_ms = u64::try_from(elapsed).unwrap_or(u64::MAX);
-        let latency_bucket_ms = elapsed_ms.checked_next_power_of_two().unwrap_or(u64::MAX);
+        let elapsed = clock.monotonic().saturating_duration_since(started);
         let outcome = match &result {
             Ok(()) => "ok",
             Err(AwsError::UnknownMutation { .. }) => "unknown",
             Err(_) => "failed",
         };
-        tracing::info!(
-            operation,
-            outcome,
-            elapsed_ms,
-            latency_bucket_ms,
-            fleet_mutation_dispatches = 1
-        );
+        metrics.observe(elapsed.as_secs_f64(), operation, outcome);
     }
     result
 }

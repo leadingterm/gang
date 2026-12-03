@@ -323,11 +323,13 @@ impl WorkerService for WorkerGrpcService {
         };
 
         let retirement = register_proto.retirement;
+        let mut register_proto = register_proto;
+        let admission = register_proto.admission.take();
         let registration = parse_register_frame(register_proto)?;
         let proof = authenticate_instance(caller.as_ref(), bound_instance, &registration.instance)?;
         let registered = self
             .controller
-            .register_session(registration, retirement, proof)
+            .register_session(registration, retirement, admission, proof)
             .await
             .map_err(map_register_error)?;
 
@@ -574,9 +576,9 @@ async fn dispatch_inbound_frame(
                     })
                 })
                 .collect::<Result<Vec<_>, InboundError>>()?;
-            if let Some(evacuation) = evacuation {
+            if evacuation.is_some() || keep_alive.admission.is_some() {
                 controller
-                    .worker_evacuation(worker_key, evacuation)
+                    .report_worker_admission(worker_key, evacuation, keep_alive.admission)
                     .await
                     .map_err(|_| InboundError::ControllerClosed)?;
             }
@@ -1121,6 +1123,42 @@ mod tests {
     }
 
     #[test]
+    fn bound_worker_cannot_register_another_instance() -> gang_testkit::TestResult {
+        let instance = gang_types::Ec2InstanceArn::try_from(
+            "arn:aws:ec2:us-east-1:123456789012:instance/i-1234abcd",
+        )?;
+        let identity = gang_types::Identity::new(
+            gang_types::ProviderName::try_new("aws")?,
+            gang_types::Principal::try_new("arn:aws:iam::123456789012:role/worker")?,
+        );
+        let expires = gang_clock::Timestamp::from_unix_millis(10_000);
+        let caller = gang_spi::Authenticated {
+            identity: std::sync::Arc::new(identity),
+            valid_until: Some(expires),
+        };
+        let foreign = gang_types::InstanceId::try_new("i-8765abcd")?;
+        assert_eq!(
+            super::authenticate_instance(Some(&caller), Some(instance.clone()), &foreign)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            super::authenticate_instance(Some(&caller), None, &foreign)?,
+            None
+        );
+        assert_eq!(
+            super::authenticate_instance(
+                Some(&caller),
+                Some(instance.clone()),
+                instance.instance()
+            )?,
+            Some((instance, expires))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn keepalive_interval_is_bounded_by_two_seconds_and_worker_timeout() {
         use super::WorkerServiceConfig;
         use gang_types::NonZeroDuration;
@@ -1654,6 +1692,7 @@ mod tests {
             max_inflight: 4,
             single_use: false,
             retirement: false,
+            admission: None,
             environment: Some(proto::ActionEnvironment {
                 identity: "host:test".to_owned(),
             }),

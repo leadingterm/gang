@@ -134,11 +134,13 @@ pub enum RecordKind {
     ControllerDrain,
     /// Admission or retirement of an exact provider worker incarnation.
     WorkerLifecycle,
+    /// Index of worker lifecycle records with committed removal work.
+    WorkerRetirement,
 }
 
 impl RecordKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::LoginAttempt,
         Self::DeviceCode,
         Self::UserCode,
@@ -150,6 +152,7 @@ impl RecordKind {
         Self::SourceProfile,
         Self::ControllerDrain,
         Self::WorkerLifecycle,
+        Self::WorkerRetirement,
     ];
 
     /// The kind's stable name in storage.
@@ -167,6 +170,7 @@ impl RecordKind {
             Self::SourceProfile => "source-profile",
             Self::ControllerDrain => "controller-drain",
             Self::WorkerLifecycle => "worker-lifecycle",
+            Self::WorkerRetirement => "worker-retirement",
         }
     }
 }

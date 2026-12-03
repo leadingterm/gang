@@ -248,27 +248,26 @@ impl<Conn: SessionConnector> SessionConnector for ChannelCapturingConnector<Conn
     }
 }
 
+fn confirmed_evacuation(
+    epoch: Option<u64>,
+    confirmation: proto::EvacuationConfirmed,
+    signal: Option<gang_spi::WorkerEvacuation>,
+) -> Option<proto::EvacuationReason> {
+    let reason = match signal? {
+        gang_spi::WorkerEvacuation::SpotInterruption => proto::EvacuationReason::SpotInterruption,
+        gang_spi::WorkerEvacuation::RebalanceRecommendation => {
+            proto::EvacuationReason::RebalanceRecommendation
+        }
+    };
+    (epoch == Some(confirmation.epoch) && confirmation.reason == reason as i32).then_some(reason)
+}
+
 struct WorkerTelemetry {
     disk_cas: DiskCas,
     memory_capacity: Option<u64>,
     sampling: SamplingRegistry,
     evacuation: Option<tokio::sync::watch::Receiver<Option<gang_spi::WorkerEvacuation>>>,
-}
-
-impl WorkerTelemetry {
-    fn new(
-        disk_cas: &DiskCas,
-        memory_capacity: Option<u64>,
-        sampling: &SamplingRegistry,
-        evacuation: Option<tokio::sync::watch::Receiver<Option<gang_spi::WorkerEvacuation>>>,
-    ) -> Self {
-        Self {
-            disk_cas: disk_cas.clone(),
-            memory_capacity,
-            sampling: sampling.clone(),
-            evacuation,
-        }
-    }
+    admission: tokio::sync::watch::Receiver<proto::AdmissionState>,
 }
 
 impl TelemetrySource for WorkerTelemetry {
@@ -286,6 +285,10 @@ impl TelemetrySource for WorkerTelemetry {
 
     fn inflight(&self) -> Vec<proto::AttemptUsageUpdate> {
         self.sampling.inflight_updates()
+    }
+
+    fn admission(&self) -> proto::AdmissionState {
+        *self.admission.borrow()
     }
 
     fn evacuation(&self) -> proto::EvacuationReason {
@@ -485,6 +488,8 @@ where
 
     let result = drive_worker_loop(
         &prepared.runtime,
+        prepared.retirement,
+        prepared.admission,
         events_rx,
         &session_stop,
         session_task,
@@ -519,6 +524,8 @@ struct PreparedWorker<C, A, K> {
     runtime: Arc<WorkerRuntime<C, A, K>>,
     sampler: WorkerSampler<SystemProbe>,
     telemetry: WorkerTelemetry,
+    retirement: WorkerRetirement,
+    admission: tokio::sync::watch::Sender<proto::AdmissionState>,
 }
 
 async fn prepare_worker_runtime<C, A, K>(
@@ -609,12 +616,18 @@ where
         SystemProbe::new(Arc::clone(&graveyard_pending)),
     );
 
-    let telemetry = WorkerTelemetry::new(
-        &disk_cas,
+    let retirement = WorkerRetirement::load(spec.retirement_marker.clone())?;
+    let (admission, admission_rx) = tokio::sync::watch::channel(proto::AdmissionState {
+        retiring: retirement.retiring(),
+        evacuating: proto::EvacuationReason::Unspecified as i32,
+    });
+    let telemetry = WorkerTelemetry {
+        disk_cas: disk_cas.clone(),
         memory_capacity,
-        &sampling,
-        spec.evacuation.clone(),
-    );
+        sampling: sampling.clone(),
+        evacuation: spec.evacuation.clone(),
+        admission: admission_rx,
+    };
 
     let runtime = Arc::new(WorkerRuntime {
         spec: spec.clone(),
@@ -636,6 +649,8 @@ where
         runtime,
         sampler,
         telemetry,
+        retirement,
+        admission,
     })
 }
 
@@ -664,9 +679,11 @@ async fn open_optional_tree_cache(
     Ok(Some(cache))
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn drive_worker_loop<C, A, K>(
     runtime: &Arc<WorkerRuntime<C, A, K>>,
+    mut retirement: WorkerRetirement,
+    admission: tokio::sync::watch::Sender<proto::AdmissionState>,
     mut events_rx: mpsc::Receiver<SessionEvent>,
     session_stop: &Notify,
     mut session_task: AbortOnDrop<Result<(), SessionError>>,
@@ -685,7 +702,6 @@ where
     let mut current_outbound: Option<SessionOutbound> = None;
     let mut controller_draining = false;
     let mut cleanup_draining = false;
-    let mut retirement = WorkerRetirement::load(runtime.spec.retirement_marker.clone())?;
     let mut leader_epoch = None;
     let mut single_use_claimed = false;
     let single_use = matches!(runtime.spec.lifetime, WorkerLifetime::SingleUse);
@@ -772,6 +788,13 @@ where
                             cancel_all_attempts(&runtime.active_kills);
                             break;
                         }
+                        admission.send_modify(|state| state.retiring = retirement.retiring());
+                    }
+                    SessionEvent::EvacuationConfirmed(confirmation) => {
+                        let signal = runtime.spec.evacuation.as_ref().and_then(|state| *state.borrow());
+                        if let Some(reason) = confirmed_evacuation(leader_epoch, confirmation, signal) {
+                            admission.send_modify(|state| state.evacuating = reason as i32);
+                        }
                     }
                     SessionEvent::Kill(kill) => {
                         let reason = proto::KillReason::try_from(kill.reason)
@@ -814,7 +837,7 @@ where
                         let Some(worker_id) = current_worker_id.clone() else {
                             continue;
                         };
-                        let evacuating = runtime.spec.evacuation.as_ref().is_some_and(|state| state.borrow().is_some());
+                        let evacuating = admission.borrow().evacuating != proto::EvacuationReason::Unspecified as i32;
                         let draining = controller_draining
                             || runtime.graveyard.cgroup_cordon_required()
                             || retirement.retiring()
@@ -1399,6 +1422,7 @@ fn build_session_config(spec: &WorkerRuntimeSpec) -> SessionConfig {
         single_use,
         environment,
         retirement: spec.retirement_marker.is_some(),
+        admission: None,
     };
 
     let connect_timeout = NonZeroDuration::try_new(spec.worker.connect_timeout.get())
@@ -1763,6 +1787,33 @@ pub(crate) mod tests {
         assert_eq!(
             upload_error_status(&error).code,
             rpc_proto::Code::ResourceExhausted as i32
+        );
+    }
+
+    #[test]
+    fn evacuation_confirmation_requires_current_epoch_and_matching_signal() {
+        let spot = gang_spi::WorkerEvacuation::SpotInterruption;
+        let confirmation = proto::EvacuationConfirmed {
+            reason: proto::EvacuationReason::SpotInterruption as i32,
+            epoch: 7,
+        };
+        assert_eq!(
+            confirmed_evacuation(Some(7), confirmation, Some(spot)),
+            Some(proto::EvacuationReason::SpotInterruption)
+        );
+        assert_eq!(
+            confirmed_evacuation(Some(8), confirmation, Some(spot)),
+            None
+        );
+        assert_eq!(confirmed_evacuation(None, confirmation, Some(spot)), None);
+        assert_eq!(confirmed_evacuation(Some(7), confirmation, None), None);
+        assert_eq!(
+            confirmed_evacuation(
+                Some(7),
+                confirmation,
+                Some(gang_spi::WorkerEvacuation::RebalanceRecommendation),
+            ),
+            None
         );
     }
 

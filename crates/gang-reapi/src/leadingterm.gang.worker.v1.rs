@@ -71,6 +71,19 @@ pub struct Register {
     /// The worker can durably stop admission and acknowledge irreversible retirement.
     #[prost(bool, tag = "10")]
     pub retirement: bool,
+    /// Current worker-owned admission state.
+    #[prost(message, optional, tag = "11")]
+    pub admission: ::core::option::Option<AdmissionState>,
+}
+/// Admission restrictions already applied by the worker.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AdmissionState {
+    /// Irreversible retirement has been persisted.
+    #[prost(bool, tag = "1")]
+    pub retiring: bool,
+    /// Provider evacuation confirmed by the controller.
+    #[prost(enumeration = "EvacuationReason", tag = "2")]
+    pub evacuating: i32,
 }
 /// Confirms that the worker has admitted an assigned attempt.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -193,6 +206,9 @@ pub struct KeepAlive {
     /// A provider signal requesting that this worker be drained and replaced.
     #[prost(enumeration = "EvacuationReason", tag = "5")]
     pub evacuation: i32,
+    /// Current worker-owned admission state.
+    #[prost(message, optional, tag = "6")]
+    pub admission: ::core::option::Option<AdmissionState>,
 }
 /// Worker-wide CPU load derived from consecutive samples.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -261,7 +277,7 @@ pub struct GoingAway {}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControllerMessage {
     /// Payload variant for a controller-to-worker message.
-    #[prost(oneof = "controller_message::Kind", tags = "1, 2, 3, 4, 5, 6")]
+    #[prost(oneof = "controller_message::Kind", tags = "1, 2, 3, 4, 5, 6, 7")]
     pub kind: ::core::option::Option<controller_message::Kind>,
 }
 /// Nested message and enum types in `ControllerMessage`.
@@ -287,7 +303,20 @@ pub mod controller_message {
         /// Requests irreversible retirement; sent only to a worker that negotiated it.
         #[prost(message, tag = "6")]
         Retire(super::Retirement),
+        /// Confirms the provider evacuation request for this session.
+        #[prost(message, tag = "7")]
+        EvacuationConfirmed(super::EvacuationConfirmed),
     }
+}
+/// Confirms a provider evacuation request under the active lease.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EvacuationConfirmed {
+    /// The confirmed provider signal.
+    #[prost(enumeration = "EvacuationReason", tag = "1")]
+    pub reason: i32,
+    /// The active lease epoch associated with this session.
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
 }
 /// Acknowledges worker registration on the controller.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

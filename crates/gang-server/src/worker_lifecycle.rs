@@ -214,7 +214,8 @@ impl WorkerLifecycle {
         let recovery =
             self.discover_failures(fleets, provisioner, repository, presence, interval, start);
         let removal = self.finish_retirements(fleets, provisioner, repository, interval, start);
-        tokio::select! { never = recovery => never, never = removal => never }
+        let cleanup = self.reap_missing_workers(provisioner, repository, interval, start);
+        tokio::select! { never = recovery => never, never = removal => never, never = cleanup => never }
     }
 
     async fn discover_failures<P, F, R>(
@@ -341,6 +342,72 @@ impl WorkerLifecycle {
         Ok(())
     }
 
+    async fn reap_missing_workers<F: ProvisionerPort, R: ExpiringRecordPort>(
+        &self,
+        provisioner: &F,
+        repository: &R,
+        interval: NonZeroDuration,
+        start: Tick,
+    ) -> Infallible {
+        let Some(grace) = provisioner.registration_grace() else {
+            return std::future::pending().await;
+        };
+        let mut ticks = Interval::new(self.clock.as_ref(), start, interval);
+        let mut cursor = None;
+        let mut page = Vec::new();
+        let mut missing = HashMap::new();
+        loop {
+            ticks.tick().await;
+            let now = self.clock.monotonic();
+            let result = self
+                .read_page_of_kind(repository, RecordKind::WorkerLifecycle, cursor, &mut page)
+                .await;
+            let Ok(next) = result else {
+                missing.clear();
+                continue;
+            };
+            cursor = next;
+            for (id, record) in page.drain(..) {
+                let Ok(worker) = serde_json::from_slice::<WorkerRecord>(&record.body) else {
+                    missing.remove(&id);
+                    continue;
+                };
+                if !matches!(worker.state, State::Serving { .. })
+                    || !matches!(
+                        provisioner
+                            .confirms_worker_absent(&worker.incarnation)
+                            .await,
+                        Ok(true)
+                    )
+                {
+                    missing.remove(&id);
+                    continue;
+                }
+                let (version, since) = missing.entry(id).or_insert((record.version, now));
+                if *version != record.version {
+                    *version = record.version;
+                    *since = now;
+                }
+                if now.saturating_duration_since(*since) < grace.get() {
+                    continue;
+                }
+                if let Err(error) = self
+                    .transition(
+                        repository,
+                        worker.incarnation,
+                        Some(record.version),
+                        State::Removed,
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "cannot collect a missing worker lifecycle record");
+                    continue;
+                }
+                missing.remove(&id);
+            }
+        }
+    }
+
     async fn finish_retirements<P, F, R>(
         &self,
         fleets: &Fleets<P>,
@@ -367,45 +434,51 @@ impl WorkerLifecycle {
                     continue;
                 }
             }
-            for (_, record) in page.drain(..) {
-                let value: WorkerRecord = match serde_json::from_slice(&record.body) {
-                    Ok(value) => value,
+            for (id, _) in page.drain(..) {
+                let key = RecordKey {
+                    kind: RecordKind::WorkerLifecycle,
+                    id,
+                };
+                let record = match records::get::<_, WorkerRecord>(
+                    repository,
+                    &key,
+                    self.clock.wall(),
+                )
+                .await
+                {
+                    Ok(Some(record)) => record,
+                    Ok(None) => continue,
                     Err(error) => {
-                        tracing::error!(%error, "invalid durable worker lifecycle record");
+                        tracing::warn!(%error, "cannot load committed worker retirement");
                         continue;
                     }
                 };
-                let State::Retiring(intent) = value.state else {
+                let State::Retiring(intent) = record.value.state else {
                     continue;
                 };
                 let Some(fleet) = fleets
-                    .position(&value.incarnation.fleet)
+                    .position(&record.value.incarnation.fleet)
                     .and_then(|position| fleets.get(position))
                 else {
                     continue;
                 };
                 match provisioner
-                    .reconcile_removal(&self.fence, fleet.fleet(), &value.incarnation, intent)
+                    .reconcile_removal(
+                        &self.fence,
+                        fleet.fleet(),
+                        &record.value.incarnation,
+                        intent,
+                    )
                     .await
                 {
                     Ok(RemovalProgress::Removed) => {
-                        if let Err(error) = self
-                            .removed(
-                                repository,
-                                Stored {
-                                    value,
-                                    version: record.version,
-                                    expires_at: record.expires_at,
-                                },
-                            )
-                            .await
-                        {
+                        if let Err(error) = self.removed(repository, record).await {
                             tracing::warn!(%error, "cannot commit worker removal");
                         }
                     }
                     Ok(RemovalProgress::Pending) => {}
                     Err(error) => {
-                        tracing::warn!(%error, instance = %value.incarnation.instance, "cannot reconcile worker removal")
+                        tracing::warn!(%error, instance = %record.value.incarnation.instance, "cannot reconcile worker removal")
                     }
                 }
             }
@@ -418,15 +491,20 @@ impl WorkerLifecycle {
         cursor: Option<RecordId>,
         page: &mut Vec<(RecordId, Record)>,
     ) -> Result<Option<RecordId>, PortError> {
+        self.read_page_of_kind(repository, RecordKind::WorkerRetirement, cursor, page)
+            .await
+    }
+
+    async fn read_page_of_kind<R: ExpiringRecordPort>(
+        &self,
+        repository: &R,
+        kind: RecordKind,
+        cursor: Option<RecordId>,
+        page: &mut Vec<(RecordId, Record)>,
+    ) -> Result<Option<RecordId>, PortError> {
         const SIZE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(31);
         let more = repository
-            .records(
-                RecordKind::WorkerLifecycle,
-                cursor,
-                SIZE,
-                self.clock.wall(),
-                page,
-            )
+            .records(kind, cursor, SIZE, self.clock.wall(), page)
             .await?;
         if !more {
             return Ok(None);
@@ -471,18 +549,39 @@ impl WorkerLifecycle {
         let body =
             serde_json::to_vec(&WorkerRecord { incarnation, state }).map_err(PortError::backend)?;
         let version = RecordVersion::fresh().map_err(PortError::backend)?;
-        let changes = [RecordChange::PutIfVersion {
+        let conditional = RecordChange::PutIfVersion {
             key,
             expected,
             body: &body,
             expires_at,
-        }];
+        };
+        let index = RecordKey {
+            kind: RecordKind::WorkerRetirement,
+            id: key.id,
+        };
+        let changes = [
+            conditional,
+            match state {
+                State::Serving { .. } => conditional,
+                State::Retiring(_) => RecordChange::Put {
+                    key: index,
+                    body: b"{}",
+                    expires_at,
+                },
+                State::Removed => RecordChange::Delete { key: index },
+            },
+        ];
+        let changes = if matches!(state, State::Serving { .. }) {
+            &changes[..1]
+        } else {
+            &changes[..]
+        };
         let outcome = self
             .fence
             .run(async |held| {
                 held.check()?;
                 self.order
-                    .apply_version(repository, lease, version, now, &changes)
+                    .apply_version(repository, lease, version, now, changes)
                     .await
             })
             .await
@@ -614,7 +713,39 @@ mod tests {
                 ..
             })
         ));
+        let mut queued = Vec::new();
+        successor.read_page(&repository, None, &mut queued).await?;
+        assert_eq!(
+            queued.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [record_key(&worker.incarnation)?.id]
+        );
+        let retired_version = current.version;
         successor.removed(&repository, current).await?;
+        successor.read_page(&repository, None, &mut queued).await?;
+        assert!(
+            queued.is_empty(),
+            "removal leaves a tombstone but no active retirement"
+        );
+        assert_eq!(
+            successor
+                .transition(
+                    &repository,
+                    worker.incarnation.clone(),
+                    Some(retired_version),
+                    State::Retiring(RemovalIntent {
+                        epoch: successor.lease()?.epoch,
+                        mode: TerminationMode::Replace,
+                        cause: RemovalCause::NeverRegistered,
+                    }),
+                )
+                .await?,
+            None,
+            "a delayed transition cannot overwrite the removal tombstone"
+        );
+        assert!(
+            matches!(successor.admit(&repository, worker.incarnation.clone()).await,
+            Err(PortError::Unavailable(error)) if error.is::<LifecycleError>())
+        );
         assert!(matches!(
             successor
                 .status(&repository, &worker.incarnation)

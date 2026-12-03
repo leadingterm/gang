@@ -2986,6 +2986,8 @@ fn worker_registration(
         max_inflight: max,
         single_use: false,
         environment,
+        retirement: false,
+        admission: None,
     })
 }
 
@@ -3418,6 +3420,8 @@ async fn observe_worker_keepalives(server: &WorkerServer, worker: &mut HeldWorke
                 memory_capacity,
                 load: None,
                 inflight: Vec::new(),
+                evacuation: worker_wire::EvacuationReason::Unspecified as i32,
+                admission: None,
             },
         ))?;
         loop {
