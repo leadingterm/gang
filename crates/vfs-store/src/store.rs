@@ -551,9 +551,14 @@ where
     ///   non-retryable [`StoreError::Purged`] without publishing or adopting stale bytes;
     /// - readers already holding open [`FileLease`] descriptors remain unaffected.
     ///
-    /// `Store` intentionally does not retain indefinite digest tombstones across restarts or
-    /// unrelated authorized paths; upstream authorization owns replication-window revocation,
-    /// while non-retryable [`StoreError::Purged`] prevents callers from retrying purged loads.
+    /// # Caller ordering contract
+    ///
+    /// Callers must revoke authority — the affected view generation and the upstream grant or
+    /// blob — **before or together with** calling `purge`. `Store` intentionally does not retain
+    /// indefinite digest tombstones across restarts or unrelated authorized paths; without prior
+    /// or atomic authority revocation, a brand-new post-purge request can legitimately re-fetch
+    /// the object from an upstream that still serves it. Non-retryable [`StoreError::Purged`]
+    /// prevents in-flight callers from retrying a purged load.
     ///
     /// Returns the new monotonic purge generation.
     ///

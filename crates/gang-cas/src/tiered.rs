@@ -543,6 +543,8 @@ pub(crate) fn map_store_error(
         StoreError::Upstream(source) => source.clone().into_port_error(),
         StoreError::Missing => PortError::NotFound(gang_spi::Subject::Blob(digest)),
         StoreError::Corrupt => PortError::rejected(Rejection::DigestMismatch, error),
+        // Non-retryable at the worker/VFS boundary (`ViewError::Denied`); if a future Gang
+        // controller caller invokes `Store::purge`, map `Purged` to a terminal controller code.
         StoreError::Purged { .. } => PortError::rejected(Rejection::PolicyDenied, error),
         StoreError::Interrupted => PortError::unavailable(error),
         StoreError::Capacity(Capacity::Reservation { required }) => PortError::rejected(
