@@ -13,7 +13,7 @@ mod store;
 
 pub use directory::DirectoryCache;
 pub use errors::{Capacity, StoreError};
-pub use files::{FilePolicy, ObjectPath, OwnedFile, PartitionLayout};
+pub use files::{FilePolicy, GroupId, ObjectPath, OwnedFile, PartitionLayout, UnixMode};
 pub use flight::Flights;
 pub use jobs::{BlockingScope, WorkScope};
 pub use lease::{FileLease, FilePin};
