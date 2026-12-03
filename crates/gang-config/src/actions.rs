@@ -1,20 +1,92 @@
 //! Action scheduling, history, and resource policy.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 
 use gang_types::{
-    BoundedDuration, EnvironmentName, HeadroomPercent, NANOS_PER_SECOND, NonZeroBytes,
-    NonZeroDuration, Percent,
+    BoundedBytes, BoundedDuration, EnvironmentName, HeadroomPercent, NANOS_PER_SECOND,
+    NonZeroBytes, NonZeroDuration, Percent,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{ColdStartTuning, CpuTuning, DiskTuning, MemoryTuning};
 
 const NANOS_PER_DAY: u64 = 86_400 * NANOS_PER_SECOND;
 /// A positive whole number of days.
 pub type HistoryWindow = BoundedDuration<NANOS_PER_DAY, 1, { u64::MAX / NANOS_PER_DAY }>;
+/// Resource history budget in bytes, at least 1 MiB to cover fixed sketch storage.
+pub type HistoryMemoryBudget = BoundedBytes<1, { 1 << 20 }, { u64::MAX }>;
 /// A positive whole number of seconds.
 pub type WholeSeconds = BoundedDuration<NANOS_PER_SECOND, 1, { u64::MAX / NANOS_PER_SECOND }>;
+
+/// Limits and sample policy for the derived sibling CPU index.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct SiblingHistoryTuning(SiblingHistoryLimits);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct SiblingHistoryLimits {
+    max_bytes: NonZeroBytes,
+    max_cohorts: NonZeroUsize,
+    min_targets: NonZeroU8,
+    max_targets: NonZeroU8,
+    percentile_cap: Percent,
+}
+
+impl Default for SiblingHistoryLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: NonZeroBytes::mib(1),
+            max_cohorts: NonZeroUsize::MIN.saturating_add(1023),
+            min_targets: NonZeroU8::MIN.saturating_add(4),
+            max_targets: NonZeroU8::MIN.saturating_add(15),
+            percentile_cap: Percent::from_percent(80),
+        }
+    }
+}
+
+impl SiblingHistoryTuning {
+    /// Ceiling on the index's share of the global resource history budget.
+    #[must_use]
+    pub const fn max_bytes(self) -> NonZeroBytes {
+        self.0.max_bytes
+    }
+
+    /// Maximum number of package/mnemonic or mnemonic cohorts.
+    #[must_use]
+    pub const fn max_cohorts(self) -> NonZeroUsize {
+        self.0.max_cohorts
+    }
+
+    /// Minimum number of distinct, measured sibling targets for a fallback.
+    #[must_use]
+    pub const fn min_targets(self) -> NonZeroU8 {
+        self.0.min_targets
+    }
+
+    /// Maximum number of retained targets per cohort, at least `min_targets`.
+    #[must_use]
+    pub const fn max_targets(self) -> NonZeroU8 {
+        self.0.max_targets
+    }
+
+    /// Upper percentile of the sibling distribution used for a fallback.
+    #[must_use]
+    pub const fn percentile_cap(self) -> Percent {
+        self.0.percentile_cap
+    }
+}
+
+impl<'de> Deserialize<'de> for SiblingHistoryTuning {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let limits = SiblingHistoryLimits::deserialize(deserializer)?;
+        if limits.min_targets > limits.max_targets {
+            return Err(serde::de::Error::custom(
+                "min_targets must not exceed max_targets",
+            ));
+        }
+        Ok(Self(limits))
+    }
+}
 
 /// Policy shared by action scheduling and worker enforcement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +105,10 @@ pub struct ActionsConfig {
     pub history_window: HistoryWindow,
     /// Maximum target/mnemonic duration-cache keys, at least one. Default: 65536.
     pub history_keys: NonZeroUsize,
-    /// Resource sketch memory budget in bytes, nonzero. Default: `512MiB`.
-    pub history_memory_budget: NonZeroBytes,
+    /// Total resource sketch memory budget, including the sibling index. Default: `512MiB`.
+    pub history_memory_budget: HistoryMemoryBudget,
+    /// Memory and sampling limits for sibling CPU estimates.
+    pub history_siblings: SiblingHistoryTuning,
     /// History flush interval, nonzero whole milliseconds. Default: `30s`.
     pub history_flush_interval: NonZeroDuration,
     /// Completed-job retention, in whole seconds, at least one second. Default: `60s`.
@@ -64,7 +138,8 @@ impl Default for ActionsConfig {
             cpu_reservation_percentile: Percent::from_percent(50),
             history_window: HistoryWindow::from_units(7),
             history_keys: NonZeroUsize::MIN.saturating_add(65_535),
-            history_memory_budget: NonZeroBytes::mib(512),
+            history_memory_budget: HistoryMemoryBudget::from_units(512 << 20),
+            history_siblings: SiblingHistoryTuning::default(),
             history_flush_interval: NonZeroDuration::from_secs(30),
             retain_completed_for: WholeSeconds::from_units(60),
             max_job_retries: NonZeroU32::MIN.saturating_add(2),

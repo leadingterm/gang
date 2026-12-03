@@ -134,7 +134,9 @@ pub use action_resources::{
     ColdStartTuning, CpuTuning, DiskEnforcement, DiskMinReservation, DiskTuning, EscalationError,
     EscalationPercent, MemoryEnforcement, MemoryTuning, MinReservation, WholeKib,
 };
-pub use actions::{ActionsConfig, HistoryWindow, WholeSeconds};
+pub use actions::{
+    ActionsConfig, HistoryMemoryBudget, HistoryWindow, SiblingHistoryTuning, WholeSeconds,
+};
 pub use authentication_config::AuthenticationConfig;
 pub use builds_config::BuildsConfig;
 pub use ca_pin_setting::CaPinSetting;

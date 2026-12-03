@@ -3,6 +3,41 @@
 use gang_config::{ActionsConfig, DiskEnforcement, MemoryEnforcement};
 
 #[test]
+fn sibling_history_policy_parses_and_fails_closed() {
+    let custom = r#"
+history_memory_budget = "1MiB"
+[history_siblings]
+max_bytes = "8KiB"
+max_cohorts = 3
+min_targets = 2
+max_targets = 4
+percentile_cap = 60
+"#;
+    let config: ActionsConfig = toml::from_str(custom).expect("typed sibling history policy");
+    let encoded = toml::to_string(&config).expect("serialize");
+    assert_eq!(
+        toml::from_str::<ActionsConfig>(&encoded).expect("round trip"),
+        config
+    );
+
+    for text in [
+        "history_memory_budget = '1KiB'",
+        "[history_siblings]\nmax_bytes = '0B'",
+        "[history_siblings]\nmax_cohorts = 0",
+        "[history_siblings]\nmin_targets = 0",
+        "[history_siblings]\nmax_targets = 256",
+        "[history_siblings]\nmin_targets = 8\nmax_targets = 7",
+        "[history_siblings]\npercentile_cap = 101",
+        "[history_siblings]\nunknown = 1",
+    ] {
+        assert!(
+            toml::from_str::<ActionsConfig>(text).is_err(),
+            "accepted {text}"
+        );
+    }
+}
+
+#[test]
 fn cpu_policy_accepts_configured_thresholds() {
     let text = r#"
 [cpu]
@@ -97,7 +132,7 @@ fn all_action_fields_parse_with_nondefault_values() {
     assert_eq!(config.cpu_reservation_percentile.get(), 75);
     assert_eq!(config.history_window.as_units(), 9);
     assert_eq!(config.history_keys.get(), 321);
-    assert_eq!(config.history_memory_budget.as_u64(), 123 * 1024 * 1024);
+    assert_eq!(config.history_memory_budget.as_units(), 123 * 1024 * 1024);
     assert_eq!(config.history_flush_interval.as_millis(), 17_000);
     assert_eq!(config.retain_completed_for.as_units(), 41);
     assert_eq!(config.max_job_retries.get(), 4);

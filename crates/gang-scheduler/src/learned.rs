@@ -14,7 +14,7 @@ use gang_spi::LearnedHistory;
 use crate::durations::ActionDurations;
 use crate::history::Histories;
 use crate::rates::{RatesError, SourceRates};
-use crate::sketch::{Budget, Policy, ResourceSketch, SketchError};
+use crate::sketch::{Policy, ResourceSketch, SketchError};
 
 /// Learned resource estimates, action durations, and source completion rates (`§5.1`, `§6.1`).
 #[derive(Debug)]
@@ -43,8 +43,7 @@ impl Learned {
             reserve_memory: true,
             reserve_disk: true,
         };
-        let budget = Budget::from_bytes(actions.history_memory_budget.as_u64());
-        let resource = ResourceSketch::new(policy, budget, actions.history_window.get());
+        let resource = ResourceSketch::for_actions(policy, actions);
         let durations = ActionDurations::new(actions.history_keys, actions.history_window);
         let histories = Histories::new(resource, durations);
         let rates = SourceRates::new(scaling, fleet_count)?;
