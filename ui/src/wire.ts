@@ -1557,6 +1557,7 @@ export const PATHS = {
   listEvents: "/v1/events",
   listBuilds: "/v1/builds",
   getBuild: "/v1/builds/{build}",
+  getOperationAttribution: "/v1/operations/{operation}/attribution",
   getState: "/v1/state",
   watchState: "/v1/state:watch",
   getSession: "/v1/session",
