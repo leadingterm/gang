@@ -138,7 +138,21 @@ pub fn remove_empty(dir: &Path) -> Result<Removal, PathIo> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Removal, kill, kill_and_remove, of_process, unified_path};
+    use super::{Removal, kill, kill_and_remove, of_process, remove_empty, unified_path};
+
+    #[test]
+    fn remove_empty_reaps_nested_scopes_but_preserves_the_pool() -> gang_testkit::TestResult {
+        let pool = tempfile::tempdir()?;
+        let scope = pool.path().join("scope");
+        std::fs::create_dir_all(scope.join("child/grandchild"))?;
+        std::fs::create_dir(scope.join("sibling"))?;
+
+        assert_eq!(remove_empty(&scope)?, Removal::Removed);
+        assert!(!scope.exists());
+        assert!(pool.path().is_dir());
+        assert_eq!(remove_empty(&scope)?, Removal::Absent);
+        Ok(())
+    }
 
     #[test]
     fn successful_kill_boosts_scope_to_gate_weight() -> gang_testkit::TestResult {

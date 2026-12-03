@@ -160,7 +160,8 @@ in
           Restart = lib.mkForce "no";
           MemoryMax = "1G";
           ExecStart = lib.mkForce "${helper}";
-          Environment = ["GANG=${gang}/bin/gang" "PROBE=${probe}" "ROOTFS=/etc/gang/action-rootfs" "BWRAP=${pkgs.bubblewrap}/bin/bwrap" "PASTA=${pasta}/bin/pasta"];
+          Environment = ["GANG=${gang}/bin/gang" "PROBE=${probe}" "ROOTFS=/etc/gang/action-rootfs" "BWRAP=${pkgs.bubblewrap}/bin/bwrap" "PASTA=${pasta}/bin/pasta" "NOOP_SHELL=${pkgs.runtimeShell}" "NOOP_SLEEP=${pkgs.coreutils}/bin/sleep"];
+          EnvironmentFile = "-/run/gang/action-network-phase";
         };
       };
     };
@@ -180,6 +181,8 @@ in
       worker.succeed("mv /run/gang/action-egress.json /run/gang/action-egress.json.saved")
       worker.succeed("printf x | socat - UNIX-CONNECT:/var/lib/gang-home/network-test/stamp.sock")
       worker.wait_until_succeeds("test -f /var/lib/gang-home/network-test/all-done")
-      worker.succeed("rm -f /run/gang/action-egress.json.saved")
+      worker.succeed("rm -f /run/gang/action-egress.json.saved; echo ACTION_NETWORK_RESTART=1 > /run/gang/action-network-phase")
+      worker.succeed("systemctl restart gang-worker.service")
+      worker.wait_until_succeeds("test -f /var/lib/gang-home/network-test/restart-done")
     '';
   }

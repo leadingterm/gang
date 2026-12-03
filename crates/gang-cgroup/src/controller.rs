@@ -142,12 +142,10 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
             if stale == actions {
                 continue;
             }
-            if let Some(owner) = pool_owner(&stale) {
+            if let Some(owner) = pool_owner(&stale).or_else(|| parse::scope_creator(&stale)) {
                 if self.fs.process_start(owner.pid) == Some(owner.start) {
                     return Err(CgroupError::ForeignPool { pool: stale });
                 }
-                self.dispose(&stale).await?;
-            } else if parse::scope_creator(&stale).is_some() {
                 self.dispose(&stale).await?;
             }
         }
@@ -286,7 +284,7 @@ impl<F: Cgroupfs, C: Clock> Controller<F, C> {
     }
 
     /// Reads usage without modifying the engine-owned scope.
-    pub(crate) fn leave(&self, scope: CgroupScope) -> Result<ActionUsage, CgroupError> {
+    pub(crate) fn leave(&self, scope: &CgroupScope) -> Result<ActionUsage, CgroupError> {
         self.usage(&scope.cgroup)
     }
 

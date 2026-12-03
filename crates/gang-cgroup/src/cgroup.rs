@@ -2,7 +2,9 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use gang_clock::SystemClock;
@@ -36,7 +38,7 @@ impl Plugin for Cgroup {
     fn build(config: Self::Config, context: &PluginContext<'_>) -> Result<Self, PortError> {
         let root = config.cgroup_root.as_path().to_path_buf();
         let join = context.config_path.with_file_name(gang_spi::JOIN_LINK_NAME);
-        let guard_timeout = config.removal_timeout.max(Duration::from_secs(1));
+        let guard_timeout = config.guardian_ready_timeout.get();
         Ok(Self {
             controller: Controller::new(Kernel::new(root), SystemClock::new(), config, join),
             guard: context.config_path.with_file_name(GUARD_LINK_NAME),
@@ -69,7 +71,7 @@ impl ActionLimitsPort for Cgroup {
     }
 
     async fn leave(&self, scope: CgroupScope) -> Result<ActionUsage, PortError> {
-        Ok(self.controller.leave(scope)?)
+        Ok(self.controller.leave(&scope)?)
     }
 
     async fn reap_worker(&self, worker: u32, pool: &Path) -> Result<(), PortError> {
@@ -78,6 +80,30 @@ impl ActionLimitsPort for Cgroup {
 }
 
 fn start_guard(entrypoint: &Path, pool: &Path, timeout: Duration) -> io::Result<()> {
+    let (ready, readiness) = mpsc::sync_channel(1);
+    let entrypoint = entrypoint.to_path_buf();
+    let pool = pool.to_path_buf();
+    thread::Builder::new()
+        .name("gang-guard-wait".to_owned())
+        .spawn(move || match spawn_guard(&entrypoint, &pool, timeout) {
+            Ok(mut child) => {
+                let pid = child.id();
+                if ready.send(Ok(())).is_err() {
+                    let _ = child.kill();
+                }
+                match child.wait() {
+                    Ok(status) => tracing::warn!(%status, pid, pool = %pool.display(), "worker-death guardian exited while worker is alive"),
+                    Err(error) => tracing::warn!(%error, pid, pool = %pool.display(), "cannot reap worker-death guardian"),
+                }
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
+            }
+        })?;
+    readiness.recv().map_err(io::Error::other)?
+}
+
+fn spawn_guard(entrypoint: &Path, pool: &Path, timeout: Duration) -> io::Result<Child> {
     let deadline = Timespec::try_from(timeout).map_err(io::Error::other)?;
     let mut child = Command::new(entrypoint)
         .arg(std::process::id().to_string())
@@ -106,7 +132,7 @@ fn start_guard(entrypoint: &Path, pool: &Path, timeout: Duration) -> io::Result<
         let _ = child.kill();
         let _ = child.wait();
     }
-    result
+    result.map(|()| child)
 }
 
 #[cfg(test)]

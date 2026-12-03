@@ -36,12 +36,14 @@ use gang_types::NonZeroDuration;
 use gang_types::{AttemptId, CpuWeight, property};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
+use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use crate::worker_graveyard::Graveyard;
+use crate::worker_graveyard::{Graveyard, ScopeRetirement};
 use crate::worker_sampling::{
-    AttemptRegistration, AttemptUsage, KillTrigger, KillWaiter, SamplingRegistry,
-    TrackedAttemptGuard, read_attempt_disk, read_cgroup_sample, read_cgroup_side_channel,
+    AttemptCgroupSample, AttemptRegistration, AttemptUsage, KillTrigger, KillWaiter,
+    SamplingRegistry, TrackedAttemptGuard, read_attempt_disk, read_cgroup_sample,
+    read_cgroup_side_channel,
 };
 
 /// Subdirectory under `<work>` holding worker-written, action-unwritable side-channel directories.
@@ -651,7 +653,7 @@ impl RunSpec {
 ///
 /// Always cleans up `.side_channels/<attempt_id>/` and unregisters from `sampler` on completion or
 /// early cancellation/drop. When given a graveyard and action pool, hands off any remaining
-/// cgroup after the runner exits and final usage is collected, even if output capture failed.
+/// cgroup after the wrapper exits, even on supervision failure or cancellation.
 ///
 /// # Errors
 ///
@@ -666,8 +668,110 @@ pub async fn run_attempt<K: Clock>(
     cgroup_cleanup: Option<(&Graveyard, &ActionMemoryPool)>,
 ) -> Result<RunOutcome, RunnerError> {
     let dirs = prepare_attempt_dirs(&spec.work_directory, &spec.attempt, &spec.working_directory)?;
+    let (mut command, side_channel) =
+        wrapper_command(spec, &dirs, cgroup_cleanup.map(|(_, pool)| pool))?;
+    let tracked = sampler.map(|registry| {
+        registry.register(spec.registration(
+            &dirs.attempt_dir,
+            side_channel.dir(),
+            kill_trigger.clone(),
+        ))
+    });
+
+    let started = clock.wall();
+    let child = command.spawn().map_err(|source| RunnerError::Spawn {
+        entrypoint: spec.entrypoint.clone(),
+        source,
+    })?;
+    let mut guard = WrapperGuard::new();
+    let wrapper = guard.live.insert(LiveWrapper {
+        handoff: ScopeHandoff::for_child(child.id(), cgroup_cleanup),
+        group: ProcessGroup::of(&child),
+        child,
+        side_channel,
+    });
+    if let (Some(registry), Some(pid)) = (sampler, wrapper.child.id()) {
+        registry.set_pgid(&spec.attempt, pid);
+    }
+    let stdout_task = wrapper.child.stdout.take().map(|pipe| {
+        PipeTask(tokio::spawn(drain_bounded(
+            pipe,
+            spec.max_output_bytes,
+            dirs.attempt_dir.join("stdout"),
+        )))
+    });
+    let stderr_task = wrapper.child.stderr.take().map(|pipe| {
+        PipeTask(tokio::spawn(drain_bounded(
+            pipe,
+            spec.max_output_bytes,
+            dirs.attempt_dir.join("stderr"),
+        )))
+    });
+
+    let (status, kill_reason) =
+        match supervise_child(wrapper, spec, started, clock, &kill_waiter).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let already_reaped = matches!(&error, RunnerError::Wait { source, .. }
+                if source.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()));
+                if let Some(handoff) = guard.handoff_aborted(already_reaped) {
+                    let _ = handoff.await;
+                }
+                return Err(error);
+            }
+        };
+
+    let finished = clock.wall();
+    if let Some(group) = wrapper.group.take() {
+        // Leader is already reaped by `child.wait()`; disarm before PID/PGID can be reused.
+        group.disarm();
+    }
+
+    let reported_scope = wrapper.side_channel.read_cgroup_path();
+    let retirement = wrapper
+        .handoff
+        .take()
+        .and_then(|handoff| handoff.begin(reported_scope.as_deref()));
+
+    let (stdout, stderr) = tokio::join!(
+        collect_pipe(stdout_task, clock),
+        collect_pipe(stderr_task, clock)
+    );
+    let final_cgroup_sample =
+        final_cgroup_sample(reported_scope.as_deref(), sampler, &spec.attempt);
+    if let Some(retirement) = retirement {
+        retirement.finish(clock).await?;
+    }
+    let (mut usage, kill) = collect_final_usage(
+        final_cgroup_sample,
+        wrapper.side_channel.read_report(),
+        tracked,
+        kill_reason,
+    );
+    if let Ok(Some(bytes)) =
+        tokio::task::spawn_blocking(move || read_attempt_disk(&dirs.attempt_dir)).await
+    {
+        usage.record_disk(bytes);
+    }
+
+    Ok(RunOutcome {
+        exit_code: exit_code_of(status),
+        stdout: stdout?,
+        stderr: stderr?,
+        usage,
+        kill,
+        started,
+        finished,
+    })
+}
+
+fn wrapper_command(
+    spec: &RunSpec,
+    dirs: &AttemptDirs,
+    pool: Option<&ActionMemoryPool>,
+) -> Result<(Command, SideChannelDir), RunnerError> {
     let side_channel = SideChannelDir::create(&dirs.work_root, &spec.attempt, &spec.side_channel)?;
-    if let Some((_, pool)) = cgroup_cleanup {
+    if let Some(pool) = pool {
         side_channel.write_cgroup_pool(&pool.cgroup)?;
     }
     publish_ephemeral_dir(
@@ -685,15 +789,6 @@ pub async fn run_attempt<K: Clock>(
         &spec.platform,
         &side_channel.report_path(),
     );
-
-    let tracked = sampler.map(|registry| {
-        registry.register(spec.registration(
-            &dirs.attempt_dir,
-            side_channel.dir(),
-            kill_trigger.clone(),
-        ))
-    });
-
     let mut command = Command::new(&spec.entrypoint);
     command
         .args(&spec.argv)
@@ -705,120 +800,111 @@ pub async fn run_attempt<K: Clock>(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0);
+    Ok((command, side_channel))
+}
 
-    let started = clock.wall();
-    let mut child = command.spawn().map_err(|source| RunnerError::Spawn {
-        entrypoint: spec.entrypoint.clone(),
-        source,
-    })?;
-    let creator = child.id();
-    let group = ProcessGroup::of(&child);
-    if let (Some(registry), Some(pid)) = (sampler, child.id()) {
-        registry.set_pgid(&spec.attempt, pid);
-    }
-    let stdout_task = child.stdout.take().map(|pipe| {
-        PipeTask(tokio::spawn(drain_bounded(
-            pipe,
-            spec.max_output_bytes,
-            dirs.attempt_dir.join("stdout"),
-        )))
-    });
-    let stderr_task = child.stderr.take().map(|pipe| {
-        PipeTask(tokio::spawn(drain_bounded(
-            pipe,
-            spec.max_output_bytes,
-            dirs.attempt_dir.join("stderr"),
-        )))
-    });
+struct LiveWrapper<'a> {
+    child: Child,
+    group: Option<ProcessGroup>,
+    side_channel: SideChannelDir,
+    handoff: Option<ScopeHandoff<'a>>,
+}
 
-    let (status, kill_reason) = supervise_child(
-        &mut child,
-        group.as_ref(),
-        &side_channel,
-        spec,
-        started,
-        clock,
-        &kill_waiter,
-    )
-    .await?;
+struct WrapperGuard<'a> {
+    live: Option<LiveWrapper<'a>>,
+    runtime: Handle,
+}
 
-    let finished = clock.wall();
-    if let Some(group) = group {
-        // Leader is already reaped by `child.wait()`; disarm before PID/PGID can be reused.
-        group.disarm();
+impl WrapperGuard<'_> {
+    fn new() -> Self {
+        Self {
+            live: None,
+            runtime: Handle::current(),
+        }
     }
 
-    let (stdout, stderr) = tokio::join!(
-        collect_pipe(stdout_task, clock),
-        collect_pipe(stderr_task, clock)
-    );
-    let (usage, kill) = collect_final_usage(
-        dirs.attempt_dir,
-        side_channel,
-        sampler,
-        &spec.attempt,
-        tracked,
-        kill_reason,
-        ScopeHandoff::for_child(creator, cgroup_cleanup, clock),
-    )
-    .await?;
+    fn handoff_aborted(&mut self, already_reaped: bool) -> Option<JoinHandle<()>> {
+        let LiveWrapper {
+            mut child,
+            group,
+            side_channel,
+            handoff,
+        } = self.live.take()?;
+        if child.id().is_some() && !already_reaped {
+            drop(group);
+            kill_wrapper(&mut child);
+        } else if let Some(group) = group {
+            group.disarm();
+        }
+        let handoff = handoff?;
+        if already_reaped {
+            drop(handoff.begin(side_channel.read_cgroup_path().as_deref()));
+            return None;
+        }
+        let graveyard = handoff.graveyard.clone();
+        let pool = handoff.pool.clone();
+        let creator = handoff.creator;
+        Some(self.runtime.spawn(async move {
+            if let Err(error) = child.wait().await
+                && error.raw_os_error() != Some(rustix::io::Errno::CHILD.raw_os_error())
+            {
+                tracing::warn!(wrapper_pid = creator, %error, "cannot wait for aborted wrapper");
+                return;
+            }
+            let handoff = ScopeHandoff {
+                graveyard: &graveyard,
+                pool: &pool,
+                creator,
+            };
+            drop(handoff.begin(side_channel.read_cgroup_path().as_deref()));
+        }))
+    }
+}
 
-    Ok(RunOutcome {
-        exit_code: exit_code_of(status),
-        stdout: stdout?,
-        stderr: stderr?,
-        usage,
-        kill,
-        started,
-        finished,
-    })
+impl Drop for WrapperGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.handoff_aborted(false));
+    }
 }
 
 struct ScopeHandoff<'a> {
     graveyard: &'a Graveyard,
     pool: &'a ActionMemoryPool,
     creator: u32,
-    clock: &'a dyn Clock,
 }
 
 impl<'a> ScopeHandoff<'a> {
     fn for_child(
         creator: Option<u32>,
         cleanup: Option<(&'a Graveyard, &'a ActionMemoryPool)>,
-        clock: &'a dyn Clock,
     ) -> Option<Self> {
         let (graveyard, pool) = cleanup?;
         Some(Self {
             graveyard,
             pool,
             creator: creator?,
-            clock,
         })
     }
-}
 
-async fn retire_completed_scope(
-    scope: Option<PathBuf>,
-    cleanup: Option<ScopeHandoff<'_>>,
-) -> Result<(), RunnerError> {
-    let (
-        Some(scope),
-        Some(ScopeHandoff {
-            graveyard,
-            pool,
-            creator,
-            clock,
-        }),
-    ) = (scope, cleanup)
-    else {
-        return Ok(());
-    };
-    if !scope_belongs_to(&scope, creator) {
-        tracing::warn!(cgroup = %scope.display(), wrapper_pid = creator, "skip action scope reclaim: unexpected creator");
-        return Ok(());
+    fn owns(&self, scope: &Path) -> bool {
+        if !scope_belongs_to(scope, self.creator) {
+            tracing::warn!(cgroup = %scope.display(), wrapper_pid = self.creator, "skip action scope reclaim: unexpected creator");
+            return false;
+        }
+        if scope.parent() != Some(self.pool.cgroup.as_path()) {
+            tracing::warn!(cgroup = %scope.display(), pool = %self.pool.cgroup.display(), "skip action scope reclaim: unexpected parent");
+            return false;
+        }
+        true
     }
-    graveyard.retire_cgroup(pool, scope, clock).await?;
-    Ok(())
+
+    fn begin(&self, scope: Option<&Path>) -> Option<ScopeRetirement<'a>> {
+        let scope = scope.filter(|scope| self.owns(scope))?;
+        Some(
+            self.graveyard
+                .begin_cgroup_retirement(self.pool, scope.to_owned()),
+        )
+    }
 }
 
 fn scope_belongs_to(scope: &Path, creator: u32) -> bool {
@@ -839,28 +925,27 @@ fn scope_belongs_to(scope: &Path, creator: u32) -> bool {
         && serial.parse::<u64>().is_ok()
 }
 
-async fn collect_final_usage(
-    attempt_dir: PathBuf,
-    side_channel: SideChannelDir,
+fn final_cgroup_sample(
+    reported_scope: Option<&Path>,
     sampler: Option<&SamplingRegistry>,
     attempt: &AttemptId,
-    tracked: Option<TrackedAttemptGuard>,
-    mut kill_reason: Option<proto::KillReason>,
-    retirement: Option<ScopeHandoff<'_>>,
-) -> Result<(AttemptUsage, Option<proto::KillReason>), RunnerError> {
-    let reported_scope = side_channel.read_cgroup_path();
+) -> Option<AttemptCgroupSample> {
     let sampled_scope = if reported_scope.is_none() {
         sampler.and_then(|registry| registry.cgroup_path(attempt))
     } else {
         None
     };
-    let final_cgroup_sample = reported_scope
-        .as_deref()
+    reported_scope
         .or(sampled_scope.as_deref())
-        .map(read_cgroup_sample);
-    retire_completed_scope(reported_scope, retirement).await?;
-    let report = side_channel.read_report();
+        .map(read_cgroup_sample)
+}
 
+fn collect_final_usage(
+    final_cgroup_sample: Option<AttemptCgroupSample>,
+    report: Option<SideChannelReport>,
+    tracked: Option<TrackedAttemptGuard>,
+    mut kill_reason: Option<proto::KillReason>,
+) -> (AttemptUsage, Option<proto::KillReason>) {
     let mut usage = tracked.map_or_else(AttemptUsage::default, TrackedAttemptGuard::finish);
     if let Some(sample) = final_cgroup_sample
         && sample.observed()
@@ -894,19 +979,7 @@ async fn collect_final_usage(
     if usage.oom_kills > 0 && kill_reason.is_none() {
         kill_reason = Some(proto::KillReason::Memory);
     }
-    if let Ok(Some(bytes)) =
-        tokio::task::spawn_blocking(move || read_attempt_disk(&attempt_dir)).await
-    {
-        usage.record_disk(bytes);
-    }
-    if let Err(error) = side_channel.cleanup() {
-        tracing::warn!(
-            %attempt,
-            error = %gang_types::error_chain(&error),
-            "failed to clean up attempt side-channel directory"
-        );
-    }
-    Ok((usage, kill_reason))
+    (usage, kill_reason)
 }
 
 #[allow(deprecated)]
@@ -1104,9 +1177,7 @@ fn prepare_attempt_dirs(
 }
 
 async fn supervise_child<K: Clock>(
-    child: &mut Child,
-    group: Option<&ProcessGroup>,
-    side_channel: &SideChannelDir,
+    wrapper: &mut LiveWrapper<'_>,
     spec: &RunSpec,
     started: Timestamp,
     clock: &K,
@@ -1120,7 +1191,7 @@ async fn supervise_child<K: Clock>(
 
     let kill_reason = tokio::select! {
         biased;
-        waited = child.wait() => {
+        waited = wrapper.child.wait() => {
             let status = waited.map_err(|source| RunnerError::Wait {
                 entrypoint: spec.entrypoint.clone(),
                 source,
@@ -1132,26 +1203,18 @@ async fn supervise_child<K: Clock>(
         () = &mut timeout_sleep => proto::KillReason::Timeout,
     };
 
-    let status = escalate_kill(
-        child,
-        group,
-        side_channel,
-        spec.kill_grace.get(),
-        clock,
-        &spec.entrypoint,
-    )
-    .await?;
+    let status = escalate_kill(wrapper, spec.kill_grace.get(), clock, &spec.entrypoint).await?;
     Ok((status, Some(kill_reason)))
 }
 
 async fn escalate_kill<K: Clock>(
-    child: &mut Child,
-    group: Option<&ProcessGroup>,
-    side_channel: &SideChannelDir,
+    wrapper: &mut LiveWrapper<'_>,
     kill_grace: Duration,
     clock: &K,
     entrypoint: &Path,
 ) -> Result<ExitStatus, RunnerError> {
+    let group = wrapper.group.as_ref();
+    let child = &mut wrapper.child;
     // Step 1: graceful SIGTERM to the action's process group, wait up to kill_grace.
     if let Some(group) = group
         && let Err(error) = group.terminate()
@@ -1170,7 +1233,9 @@ async fn escalate_kill<K: Clock>(
 
     // Step 2: prefer cgroup.kill when valid report.cgroup metadata exists so `gang exec` can still
     // leave the scope and emit its final side-channel report.
-    if let Some(cgroup) = side_channel.read_cgroup_path()
+    if let Some(handoff) = &wrapper.handoff
+        && let Some(cgroup) = wrapper.side_channel.read_cgroup_path()
+        && handoff.owns(&cgroup)
         && gang_os::cgroup::kill(&cgroup).is_ok()
     {
         let settle = kill_grace.min(CGROUP_KILL_SETTLE_CAP);
@@ -1189,15 +1254,19 @@ async fn escalate_kill<K: Clock>(
     {
         tracing::warn!(%error, "failed to send SIGKILL to action process group");
     }
-    if let Err(error) = child.start_kill()
-        && error.kind() != io::ErrorKind::InvalidInput
-    {
-        tracing::warn!(%error, "failed to send fallback SIGKILL to action wrapper pid");
-    }
+    kill_wrapper(child);
     child.wait().await.map_err(|source| RunnerError::Wait {
         entrypoint: entrypoint.to_path_buf(),
         source,
     })
+}
+
+fn kill_wrapper(child: &mut Child) {
+    if let Err(error) = child.start_kill()
+        && error.kind() != io::ErrorKind::InvalidInput
+    {
+        tracing::warn!(%error, "failed to send SIGKILL to action wrapper pid");
+    }
 }
 
 async fn sleep_optional<K: Clock>(clock: &K, duration: Option<Duration>) {
@@ -1499,6 +1568,63 @@ mod tests {
         ChildTest::new("worker_runner::tests::report_writer_child");
     const SCRATCH_READER_CHILD: ChildTest =
         ChildTest::new("worker_runner::tests::scratch_reader_child");
+
+    #[test]
+    fn aborted_wrapper_hands_off_a_scope_published_after_spawn() -> gang_testkit::TestResult {
+        run_gated(async {
+            let temp = tempfile::tempdir()?;
+            let root = fs::canonicalize(temp.path())?;
+            let spec = child_spec(&root, "aborted", GRANDCHILD_SLEEPER)?;
+            let dirs = prepare_attempt_dirs(&root, &spec.attempt, Path::new(""))?;
+            let pool = ActionMemoryPool {
+                cgroup: root.join("pool"),
+                capacity: NonZeroBytes::new(gang_types::Bytes::new(1024)).unwrap(),
+                cleanup: gang_spi::CgroupCleanup {
+                    max_retries: 0,
+                    ..Default::default()
+                },
+                completion_drain: Duration::ZERO,
+                removal_poll: NonZeroDuration::from_millis(1),
+            };
+            let graveyard = Graveyard::open(
+                &root,
+                NonZeroUsize::MIN,
+                Arc::new(GraveyardPending::new()),
+                None,
+                pool.cleanup,
+            )
+            .await?;
+            let (mut command, side_channel) = wrapper_command(&spec, &dirs, Some(&pool))?;
+            let child = command.spawn()?;
+            let creator = child.id().ok_or("missing wrapper PID")?;
+            let channel = side_channel.dir().to_path_buf();
+            let mut guard = WrapperGuard::new();
+            guard.live.insert(LiveWrapper {
+                handoff: ScopeHandoff::for_child(Some(creator), Some((&graveyard, &pool))),
+                group: ProcessGroup::of(&child),
+                child,
+                side_channel,
+            });
+
+            let scope = pool.cgroup.join(format!("{creator}-1-0"));
+            fs::create_dir_all(&scope)?;
+            let kill_file = scope.join("cgroup.kill");
+            fs::write(&kill_file, "0")?;
+            fs::write(
+                channel.join(crate::worker_sampling::REPORT_CGROUP_FILE),
+                scope.as_os_str().as_bytes(),
+            )?;
+
+            let handoff = guard
+                .handoff_aborted(false)
+                .ok_or("missing scope handoff")?;
+            tokio::time::timeout(Duration::from_secs(15), handoff).await??;
+            assert_eq!(fs::read_to_string(kill_file)?, "1");
+            assert!(!channel.exists());
+            assert!(guard.handoff_aborted(false).is_none());
+            Ok(())
+        })
+    }
 
     #[test]
     fn retired_scope_requires_the_wrappers_full_scope_name() {

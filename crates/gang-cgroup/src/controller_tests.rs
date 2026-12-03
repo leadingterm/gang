@@ -2,6 +2,7 @@
 //! worker's leaf, creating actions' scopes with their limits, and reclaiming worker pools.
 
 use std::num::NonZeroU32;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -323,7 +324,7 @@ async fn missing_memory_peak_does_not_prevent_prepare_or_usage() {
         )
         .expect("enter");
 
-    let usage = controller.leave(scope).expect("leave");
+    let usage = controller.leave(&scope).expect("leave");
 
     assert_eq!(usage.peak_memory, None);
 }
@@ -337,6 +338,8 @@ fn prepare_removes_scopes_left_by_previous_worker() {
         previous.prepare(Bytes::new(RESERVE)),
     );
     prepared.expect("prepare previous worker");
+    let root = previous.fs.absolute(&action_root());
+    let original_root = std::fs::File::open(&root).unwrap();
     let stale = scope_path(
         &previous
             .enter(
@@ -361,6 +364,10 @@ fn prepare_removes_scopes_left_by_previous_worker() {
     );
 
     result.expect("prepare replacement worker in the same subtree");
+    assert_eq!(
+        std::fs::metadata(root).unwrap().ino(),
+        original_root.metadata().unwrap().ino()
+    );
     assert!(!replacement.fs.exists(&stale));
     assert_eq!(replacement.fs.killed(), [actions()]);
     assert_eq!(pauses, 2);
@@ -391,6 +398,41 @@ fn prepare_fails_when_a_stale_scope_never_empties() {
         matches!(error, CgroupError::StillPopulated { .. }),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn prepare_accepts_a_dead_pool_that_the_previous_guardian_already_reaped() {
+    let stale = action_root().join("actions-99992-1-0");
+    let tree = delegated().removed_by_a_racing_reaper(&stale);
+    tree.mkdir_all(&stale.join("scope"));
+    let controller = controller(tree);
+
+    controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    assert!(!controller.fs.exists(&stale));
+    assert!(controller.fs.exists(&actions()));
+}
+
+#[test]
+fn prepare_does_not_treat_an_empty_but_busy_stale_pool_as_removed() {
+    let config = CgroupConfig {
+        removal_timeout: Duration::from_millis(3),
+        removal_poll_interval: NonZeroDuration::from_millis(1),
+        ..CgroupConfig::default()
+    };
+    let stale = action_root().join("actions-99992-1-0");
+    let tree = delegated();
+    tree.mkdir_all(&stale);
+    tree.reject_scope_removal(&stale);
+    let controller = controller_with(tree, config);
+
+    let (result, pauses) = settled(
+        &controller.clock,
+        Duration::from_millis(1),
+        controller.prepare(Bytes::new(RESERVE)),
+    );
+    assert!(matches!(result, Err(CgroupError::StillPopulated { cgroup, .. }) if cgroup == stale));
+    assert_eq!(pauses, 3);
+    assert!(controller.fs.exists(&stale));
 }
 
 #[tokio::test]
@@ -640,7 +682,7 @@ async fn leave_reports_usage_without_removing_the_scope() {
         .expect("enter");
     let cgroup = scope_path(&scope);
 
-    let usage = controller.leave(scope).expect("leave");
+    let usage = controller.leave(&scope).expect("leave");
 
     assert_eq!(usage.peak_memory, Some(Bytes::new(123_456)));
     assert_eq!(usage.cpu_time, Duration::from_millis(2500));
@@ -665,7 +707,7 @@ async fn leave_handles_missing_and_malformed_oom_counts() {
                 |_| Ok(()),
             )
             .expect("enter");
-        assert_eq!(controller.leave(scope).expect("leave").oom_kills, 0);
+        assert_eq!(controller.leave(&scope).expect("leave").oom_kills, 0);
     }
     let missing = controller(delegated().without_kernel_file("memory.events"));
     missing.prepare(Bytes::new(RESERVE)).await.expect("prepare");
@@ -676,7 +718,7 @@ async fn leave_handles_missing_and_malformed_oom_counts() {
             |_| Ok(()),
         )
         .expect("enter");
-    assert_eq!(missing.leave(scope).expect("leave").oom_kills, 0);
+    assert_eq!(missing.leave(&scope).expect("leave").oom_kills, 0);
 
     for text in ["oom_kill invalid\n", "oom_kill\n"] {
         let controller = controller(delegated().with_memory_events(text));
@@ -693,7 +735,7 @@ async fn leave_handles_missing_and_malformed_oom_counts() {
             .expect("enter");
         let path = scope_path(&scope);
         assert!(matches!(
-            controller.leave(scope),
+            controller.leave(&scope),
             Err(CgroupError::Malformed {
                 what: "memory.events",
                 ..
@@ -720,7 +762,7 @@ async fn successive_enter_leave_cycles_use_distinct_scope_names() {
         )
         .expect("first enter");
     let first_cgroup = scope_path(&first);
-    controller.leave(first).expect("first leave");
+    controller.leave(&first).expect("first leave");
 
     let second = controller
         .enter(
@@ -730,7 +772,7 @@ async fn successive_enter_leave_cycles_use_distinct_scope_names() {
         )
         .expect("second enter");
     let second_cgroup = scope_path(&second);
-    controller.leave(second).expect("second leave");
+    controller.leave(&second).expect("second leave");
 
     let pid = std::process::id();
     assert_eq!(first_cgroup, actions().join(format!("{pid}-{OWN_START}-0")));
@@ -905,7 +947,7 @@ async fn enter_writes_cpu_weight_only_when_requested() {
         trimmed(&controller.fs, &scope_path(&unconstrained), "cpu.weight"),
         None
     );
-    controller.leave(unconstrained).expect("leave");
+    controller.leave(&unconstrained).expect("leave");
 
     for (weight, expected) in [
         (CpuWeight::GATE, "1000"),
@@ -926,7 +968,7 @@ async fn enter_writes_cpu_weight_only_when_requested() {
             trimmed(&controller.fs, &scope_path(&scope), "cpu.weight").as_deref(),
             Some(expected)
         );
-        controller.leave(scope).expect("leave");
+        controller.leave(&scope).expect("leave");
     }
 }
 
@@ -987,7 +1029,7 @@ async fn reap_worker_refuses_live_or_wrong_owner_then_removes_dead_pool() {
             .await,
         Err(CgroupError::ForeignPool { .. })
     ));
-    controller.fs.set_process_start(std::process::id(), None);
+    controller.fs.set_zombie(std::process::id());
     assert!(matches!(
         controller
             .reap_worker(std::process::id() + 1, &pool.cgroup)
@@ -1005,6 +1047,26 @@ async fn reap_worker_refuses_live_or_wrong_owner_then_removes_dead_pool() {
     assert!(!controller.fs.exists(&child));
     assert!(controller.fs.exists(&action_root()));
     assert!(controller.fs.killed().contains(&actions()));
+}
+
+#[tokio::test]
+async fn prepare_does_not_kill_a_legacy_scope_with_a_live_creator() {
+    let tree = delegated();
+    let legacy = action_root().join("99995-1-0");
+    tree.mkdir_all(&legacy);
+    tree.set_process_start(99_995, Some(1));
+    let controller = controller(tree);
+
+    assert!(matches!(
+        controller.prepare(Bytes::new(RESERVE)).await,
+        Err(CgroupError::ForeignPool { pool }) if pool == legacy
+    ));
+    assert!(controller.fs.exists(&legacy));
+    assert!(!controller.fs.killed().contains(&legacy));
+
+    controller.fs.set_process_start(99_995, Some(2));
+    controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    assert!(!controller.fs.exists(&legacy));
 }
 
 #[tokio::test]

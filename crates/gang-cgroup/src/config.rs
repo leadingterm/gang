@@ -13,6 +13,7 @@ const DEFAULT_MAX_PIDS: NonZeroU32 = match NonZeroU32::new(4096) {
     None => NonZeroU32::MIN,
 };
 const DEFAULT_REMOVAL_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_GUARDIAN_READY_TIMEOUT: NonZeroDuration = NonZeroDuration::from_secs(10);
 const DEFAULT_REMOVAL_POLL_INTERVAL: NonZeroDuration = NonZeroDuration::from_millis(10);
 const DEFAULT_COMPLETION_DRAIN: CompletionDrain = CompletionDrain::from_units(150);
 const DEFAULT_SWAP_MAX: Bytes = Bytes::new(0);
@@ -111,6 +112,8 @@ pub struct CgroupConfig {
     /// How long startup and guardian reaping wait for a killed scope to empty. Defaults to 10s.
     #[serde(with = "gang_types::duration")]
     pub removal_timeout: Duration,
+    /// Maximum wait for the worker-death guardian to report ready. Defaults to 10s.
+    pub guardian_ready_timeout: NonZeroDuration,
     /// Pause between removal attempts. Defaults to 10ms.
     pub removal_poll_interval: NonZeroDuration,
     /// Grace to empty an action scope before upload, also capped by `removal_timeout`.
@@ -133,6 +136,7 @@ impl Default for CgroupConfig {
             max_pids: DEFAULT_MAX_PIDS,
             cpu_period: CpuPeriod::DEFAULT,
             removal_timeout: DEFAULT_REMOVAL_TIMEOUT,
+            guardian_ready_timeout: DEFAULT_GUARDIAN_READY_TIMEOUT,
             removal_poll_interval: DEFAULT_REMOVAL_POLL_INTERVAL,
             completion_drain_timeout: DEFAULT_COMPLETION_DRAIN,
             cleanup: CgroupCleanup::default(),
@@ -159,6 +163,7 @@ swap_max = "1GiB"
 max_pids = 128
 cpu_period = "50ms"
 removal_timeout = "3s"
+guardian_ready_timeout = "4s"
 removal_poll_interval = "20ms"
 completion_drain_timeout = "120ms"
 delegation = "trusted"
@@ -175,6 +180,7 @@ cordon_limit = 2
             max_pids: NonZeroU32::new(128).expect("128 is non-zero"),
             cpu_period: CpuPeriod::try_new(Duration::from_millis(50)).expect("50ms is in range"),
             removal_timeout: Duration::from_secs(3),
+            guardian_ready_timeout: NonZeroDuration::from_secs(4),
             removal_poll_interval: NonZeroDuration::from_millis(20),
             completion_drain_timeout: CompletionDrain::from_units(120),
             cleanup: CgroupCleanup {
@@ -196,6 +202,10 @@ cordon_limit = 2
         assert_eq!(config.max_pids.get(), 4096);
         assert_eq!(config.cpu_period.get(), Duration::from_millis(100));
         assert_eq!(config.removal_timeout, Duration::from_secs(10));
+        assert_eq!(
+            config.guardian_ready_timeout,
+            NonZeroDuration::from_secs(10)
+        );
         assert_eq!(
             config.completion_drain_timeout.get(),
             Duration::from_millis(150)
