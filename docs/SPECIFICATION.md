@@ -1307,7 +1307,7 @@ The reusable deploy workflow (§8.5) is not run by Gang's CI.
 
 ### 7.2 Releases
 
-`.github/workflows/release.yml` runs when a tag `v*` is pushed and publishes the GitHub release of that tag. Gang's version has one owner, `Cargo.toml`'s `[workspace.package] version`: Bazel's Rust rules read it through the reproducible module extension in `bazel/version`, and `MODULE.bazel`'s `module()` carries no version. The version bump changes `Cargo.toml` and the lockfiles Cargo derives; the previous-release gate pins must also advance on every release.
+`.github/workflows/release.yml` runs when a tag `v*` is pushed and publishes the GitHub release of that tag. Gang's version has one owner, `Cargo.toml`'s `[workspace.package] version`: Bazel's Rust rules read it through the reproducible module extension in `bazel/version`, and `MODULE.bazel`'s `module()` carries no version. In the same release-preparation commit, bump `Cargo.toml` and its derived lockfiles, advance the previous-release gate pins, and set both the literal `release_tag` and the sample module source `ref` in `infra/terraform/environments/example/main.tf` to the release tag. Real deployments must make that same tag change alongside their image pins.
 
 - Nothing is compiled for a release: CI's platform jobs built each binary and exercised its platform's checks (§7.1). The required binary assets are `gang-x86_64-unknown-linux-musl` (`linux-x86_64-bundle`) and `gang-aarch64-unknown-linux-musl` (`linux-arm64-bundle`); `gang-aarch64-apple-darwin` (`macos`) is optional. Each is a workflow artifact of its job.
 - `locate`, `amis`, `amiscopies` and `publish` run on `ubuntu-24.04-arm`; the image matrix retains both architectures.
