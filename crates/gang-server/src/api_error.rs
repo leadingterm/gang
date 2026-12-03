@@ -95,6 +95,7 @@ pub(crate) fn port_status(error: &PortError) -> Status {
         | PortError::Rejected {
             reason:
                 Rejection::ResourceExhausted
+                | Rejection::DiskShortage
                 | Rejection::AttemptScratchQuota { .. }
                 | Rejection::WorkerRetiring,
             ..

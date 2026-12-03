@@ -1,5 +1,12 @@
 load("//bazel/rust:defs.bzl", "workspace_rust_library")
 
+filegroup(
+    name = "vfs_vm_engine_tests",
+    testonly = True,
+    srcs = [":gang_engine_unit_test"],
+    visibility = ["//e2e:__pkg__"],
+)
+
 workspace_rust_library(
     name = "gang_engine",
     dev_deps = ["//crates/gang-testkit:gang_testkit"],
@@ -13,6 +20,10 @@ workspace_rust_library(
         "//crates/gang-spi:gang_spi",
         "//crates/gang-tls:gang_tls",
         "//crates/gang-types:gang_types",
+        "//crates/unix-ready:unix_ready",
+        "//crates/vfs-fuse:vfs_fuse",
+        "//crates/vfs-mount:vfs_mount",
         "//crates/vfs-store:vfs_store",
+        "//crates/vfs-view:vfs_view",
     ],
 )

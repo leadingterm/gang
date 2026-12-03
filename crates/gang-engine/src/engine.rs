@@ -796,6 +796,7 @@ impl SchedulerPort for Engine {
     ) -> Result<(), PortError> {
         let runtime_spec = WorkerRuntimeSpec {
             actions: Arc::clone(&spec.actions),
+            input_trees: spec.input_trees,
             worker: self.config.worker.clone(),
             memory_pool: spec.memory_pool.clone(),
             instance: spec.instance.clone(),
@@ -1721,6 +1722,7 @@ mod tests {
             evacuation: None,
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(16),
+            input_trees: gang_config::InputTrees::Bind,
             admission_metrics: vfs_store::ResidentAdmissionMetrics::default(),
             trees_directory: None,
             entrypoint: std::env::current_exe()?,
@@ -2137,6 +2139,7 @@ mod tests {
             evacuation: None,
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(32),
+            input_trees: gang_config::InputTrees::Bind,
             admission_metrics: vfs_store::ResidentAdmissionMetrics::default(),
             trees_directory: None,
             entrypoint: std::env::current_exe()?,

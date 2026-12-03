@@ -1,0 +1,33 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+exports_files(["sample/BUILD.bazel"])
+
+sh_test(
+    name = "vfs_linux_vm",
+    size = "enormous",
+    timeout = "eternal",
+    srcs = ["vfs_linux_vm.sh"],
+    data = [
+        "vfs_action.c",
+        "//:flake.lock",
+        "//:gang",
+        "//crates/gang-e2e:vfs_vm_embedded_tests",
+        "//crates/gang-engine:vfs_vm_engine_tests",
+        "//infra/nixos:vfs_vm_sources",
+    ],
+    env = {
+        "VFS_EMBEDDED_TEST": "$(rootpath //crates/gang-e2e:vfs_vm_embedded_tests)",
+        "VFS_ENGINE_TEST": "$(rootpath //crates/gang-engine:vfs_vm_engine_tests)",
+        "VFS_GANG_BINARY": "$(rootpath //:gang)",
+    },
+    tags = [
+        "local",
+        "manual",
+        "no-cache",
+        "requires-network",
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+)

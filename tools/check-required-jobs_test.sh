@@ -35,7 +35,7 @@ reset_fixtures() {
 }
 
 expect success 'current workflow graph' "$guard" "$workflow" "$pr_workflow"
-critical=(nix-vm lint-checks linux-x86_64-shards linux-x86_64-bundle linux-arm64-bundle linux-arm64-checks cross-build e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades)
+critical=(nix-vm vfs-linux-vm lint-checks linux-x86_64-shards linux-x86_64-bundle linux-arm64-bundle linux-arm64-checks cross-build e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades)
 for job in "${critical[@]}"; do
   reset_fixtures
   job="$job" yq -i 'del(.jobs.release-validation.needs[] | select(. == strenv(job)))' "$fixture"
@@ -181,6 +181,18 @@ for previous in v035 n1; do
   previous="$previous" yq -i 'del(.jobs.e2e-published-upgrades.strategy.matrix.previous[] | select(. == strenv(previous)))' "$fixture"
   expect failure "published upgrades cannot drop $previous" "$guard" "$fixture" "$pr_fixture"
 done
+reset_fixtures
+yq -i '(.jobs.vfs-linux-vm.steps[] | select(.name == "Test VFS in Linux VM") | .run) = "true"' "$fixture"
+expect failure 'VFS VM runs the test' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '(.jobs.vfs-linux-vm.steps[] | select(.uses == "./.github/actions/setup-nix") | .with.kvm) = "false"' "$fixture"
+expect failure 'VFS VM requires KVM' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.vfs-linux-vm.runs-on = "ubuntu-24.04-arm"' "$fixture"
+expect failure 'VFS VM requires x86 KVM runner' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.vfs-linux-vm)' "$fixture"
+expect failure 'VFS Linux VM job is required' "$guard" "$fixture" "$pr_fixture"
 for mutation in \
   '--gate 2 --scenario rolling-upgrade' \
   '--previous-pair v035 --gate 2 --scenario rolling-upgrade' \
@@ -237,11 +249,11 @@ expect failure 'preflight cannot override permissions' "$guard" "$fixture" "$pr_
 
 # Execute the actual release result body for every failing or missing dependency.
 yq -o=json '.jobs.release-validation.steps[0].run' "$workflow" | jq -r . >"$scratch/release.sh"
-results=(success success success success success success success success success success)
+results=(success success success success success success success success success success success)
 expect success 'release gate accepts all success' env NEEDS_RESULTS="${results[*]}" bash --noprofile --norc -e -u -o pipefail "$scratch/release.sh"
-for ((i = 0; i < 10; i++)); do
+for ((i = 0; i < 11; i++)); do
   for value in failure cancelled skipped missing; do
-    results=(success success success success success success success success success success)
+    results=(success success success success success success success success success success success)
     if [[ $value == missing ]]; then unset 'results[i]'; else results[i]=$value; fi
     expect failure "release gate rejects $value at $i" env NEEDS_RESULTS="${results[*]}" bash --noprofile --norc -e -u -o pipefail "$scratch/release.sh"
   done

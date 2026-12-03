@@ -57,6 +57,8 @@ pub enum InputTrees {
     Bind,
     /// Stage private action files without binding cached input trees.
     Link,
+    /// Input trees are mounted lazily as files are accessed.
+    Lazy,
 }
 
 #[cfg(test)]
@@ -73,6 +75,13 @@ mod tests {
         let rendered = toml::to_string(&linked)?;
         assert!(rendered.contains("input_trees = \"link\""), "{rendered}");
         assert_eq!(toml::from_str::<ExecutionConfig>(&rendered)?, linked);
+
+        let lazy: ExecutionConfig = toml::from_str("input_trees = \"lazy\"")?;
+        assert_eq!(lazy.input_trees, InputTrees::Lazy);
+        assert_eq!(
+            toml::from_str::<ExecutionConfig>(&toml::to_string(&lazy)?)?,
+            lazy
+        );
 
         assert!(toml::from_str::<ExecutionConfig>("input_trees = \"copy\"").is_err());
         Ok(())

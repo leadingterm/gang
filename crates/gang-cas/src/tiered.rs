@@ -597,10 +597,10 @@ pub(crate) fn map_store_error(digest: Digest, error: StoreError<SharedPortError>
             error,
         ),
         StoreError::Capacity(Capacity::Volume { .. }) => {
-            PortError::rejected(Rejection::ResourceExhausted, error)
+            PortError::rejected(Rejection::DiskShortage, error)
         }
         StoreError::Io(ref cause) if cause.kind() == io::ErrorKind::StorageFull => {
-            PortError::rejected(Rejection::ResourceExhausted, error)
+            PortError::rejected(Rejection::DiskShortage, error)
         }
         StoreError::Io(_) => PortError::backend(error),
     }

@@ -2036,6 +2036,8 @@ dependencies = [
  "toml",
  "tonic",
  "tower",
+ "tracing",
+ "tracing-subscriber",
  "tungstenite",
  "x509-cert 0.3.0",
 ]
@@ -2091,7 +2093,11 @@ dependencies = [
  "tonic-prost",
  "tower",
  "tracing",
+ "unix-ready",
+ "vfs-fuse",
+ "vfs-mount",
  "vfs-store",
+ "vfs-view",
  "zstd",
 ]
 

@@ -62,6 +62,10 @@ pub(crate) enum BwrapError {
     #[error("action directory {} overlaps a protected sandbox path", .0.display())]
     #[failure(config)]
     ActionDirectory(PathBuf),
+    /// A mounted workspace has invalid paths or incompatible eager mounts.
+    #[error("invalid mounted workspace or incompatible eager mounts")]
+    #[failure(config)]
+    InvalidMountedWorkspace,
     /// The per-action overlay directories could not be created.
     #[error("cannot create overlay directory {}", .0.display())]
     #[failure(backend)]

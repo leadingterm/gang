@@ -1137,6 +1137,7 @@ mod tests {
                 min_files: 1,
                 max_trees: 1,
                 tree_pin_percent: Percent::from_percent(100),
+                ..TreeCacheConfig::default()
             },
             move |evicted| graveyard_hook.retire_evicted_tree(evicted),
         )

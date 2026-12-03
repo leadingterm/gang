@@ -56,6 +56,26 @@ jobs:
           NIX_CHECK_RESULTS: ${{ runner.temp }}/nix-check-results
         run: tools/lint.sh --nix-vm
 
+  vfs-linux-vm:
+    if: github.event_name == 'merge_group'
+    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/family=m8i/image=ubuntu24-full-x64/nested-virt', github.run_id) || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          kvm: 'true'
+      - uses: ./.github/actions/setup-bazel
+        with:
+          cache-job: linux-x86_64
+          restore-only: 'true'
+      - name: Test VFS in Linux VM
+        timeout-minutes: 55
+        run: bazel test --config=local --test_env=VFS_NIX="$(command -v nix)" //e2e:vfs_linux_vm
+
   lint-checks:
     if: github.event_name == 'merge_group'
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
@@ -385,7 +405,7 @@ jobs:
 
   release-validation:
     # macOS remains advisory and is not a release prerequisite.
-    needs: [nix-vm, lint-checks, linux-x86_64-shards, linux-x86_64-bundle, linux-arm64-bundle, linux-arm64-checks, cross-build, e2e-gate-1-shards, e2e-gate-2-shards, e2e-published-upgrades]
+    needs: [nix-vm, vfs-linux-vm, lint-checks, linux-x86_64-shards, linux-x86_64-bundle, linux-arm64-bundle, linux-arm64-checks, cross-build, e2e-gate-1-shards, e2e-gate-2-shards, e2e-published-upgrades]
     if: always() && github.event_name == 'merge_group'
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -396,7 +416,7 @@ jobs:
           NEEDS_RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           read -r -a results <<< "$NEEDS_RESULTS"
-          test "${#results[@]}" -eq 10
+          test "${#results[@]}" -eq 11
           for result in "${results[@]}"; do
             test "$result" = success
           done

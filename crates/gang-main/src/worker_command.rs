@@ -122,6 +122,7 @@ async fn serve(
             Ok(SandboxInfo {
                 environment: sandbox.environment().clone(),
                 supports_tree_cache: sandbox.supports_tree_cache(),
+                supports_lazy_inputs: sandbox.supports_lazy_inputs(),
             })
         },
         shutdown,

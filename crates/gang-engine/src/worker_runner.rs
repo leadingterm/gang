@@ -15,8 +15,12 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::hash::BuildHasher;
 use std::io::{self, Read};
+#[cfg(target_os = "linux")]
+use std::os::fd::BorrowedFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio;
@@ -572,9 +576,68 @@ pub async fn run_attempt<K: Clock>(
     kill_trigger: KillTrigger,
     cgroup_cleanup: Option<(&Graveyard, &ActionMemoryPool)>,
 ) -> Result<RunOutcome, RunnerError> {
-    let dirs = prepare_attempt_dirs(&spec.work_directory, &spec.attempt, &spec.working_directory)?;
+    run_attempt_inner(
+        spec,
+        clock,
+        sampler,
+        kill_waiter,
+        kill_trigger,
+        None,
+        cgroup_cleanup,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn run_attempt_in_mount<K: Clock>(
+    spec: &RunSpec,
+    clock: &K,
+    sampler: Option<&SamplingRegistry>,
+    kill_waiter: KillWaiter,
+    kill_trigger: KillTrigger,
+    supervisor: BorrowedFd<'_>,
+    cgroup_cleanup: Option<(&Graveyard, &ActionMemoryPool)>,
+) -> Result<RunOutcome, RunnerError> {
+    let supervisor = supervisor
+        .try_clone_to_owned()
+        .map_err(|source| RunnerError::Spawn {
+            entrypoint: spec.entrypoint.clone(),
+            source,
+        })?;
+    run_attempt_inner(
+        spec,
+        clock,
+        sampler,
+        kill_waiter,
+        kill_trigger,
+        Some(supervisor),
+        cgroup_cleanup,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+type MountSupervisor = Option<OwnedFd>;
+#[cfg(not(target_os = "linux"))]
+type MountSupervisor = Option<()>;
+
+async fn run_attempt_inner<K: Clock>(
+    spec: &RunSpec,
+    clock: &K,
+    sampler: Option<&SamplingRegistry>,
+    kill_waiter: KillWaiter,
+    kill_trigger: KillTrigger,
+    supervisor: MountSupervisor,
+    cgroup_cleanup: Option<(&Graveyard, &ActionMemoryPool)>,
+) -> Result<RunOutcome, RunnerError> {
+    let dirs = prepare_attempt_dirs(
+        &spec.work_directory,
+        &spec.attempt,
+        &spec.working_directory,
+        supervisor.is_some(),
+    )?;
     let (mut command, side_channel) =
-        wrapper_command(spec, &dirs, cgroup_cleanup.map(|(_, pool)| pool))?;
+        wrapper_command(spec, &dirs, cgroup_cleanup.map(|(_, pool)| pool), supervisor)?;
     let tracked = sampler.map(|registry| {
         registry.register(spec.registration(
             &dirs.attempt_dir,
@@ -694,19 +757,22 @@ fn wrapper_command(
     spec: &RunSpec,
     dirs: &AttemptDirs,
     pool: Option<&ActionMemoryPool>,
+    supervisor: MountSupervisor,
 ) -> Result<(Command, SideChannelDir), RunnerError> {
     let side_channel = SideChannelDir::create(&dirs.work_root, &spec.attempt, &spec.side_channel)?;
     if let Some(pool) = pool {
         side_channel.write_cgroup_pool(&pool.cgroup)?;
     }
-    publish_ephemeral_dir(
-        &dirs.attempt_dir,
-        &spec.working_directory,
-        &spec.environment,
-        &spec.output_paths,
-        &spec.side_channel.read_only_trees,
-        side_channel.dir(),
-    );
+    if supervisor.is_none() {
+        publish_ephemeral_dir(
+            &dirs.attempt_dir,
+            &spec.working_directory,
+            &spec.environment,
+            &spec.output_paths,
+            &spec.side_channel.read_only_trees,
+            side_channel.dir(),
+        );
+    }
     let env = build_action_environment(
         &dirs.working_dir,
         &dirs.tmp_dir,
@@ -714,18 +780,7 @@ fn wrapper_command(
         &spec.platform,
         &side_channel.report_path(),
     );
-    let mut command = Command::new(&spec.entrypoint);
-    command
-        .args(&spec.argv)
-        .current_dir(&dirs.working_dir)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
-    Ok((command, side_channel))
+    Ok((build_attempt_command(spec, dirs, env, supervisor), side_channel))
 }
 
 struct LiveWrapper<'a> {
@@ -847,6 +902,43 @@ fn scope_belongs_to(scope: &Path, creator: u32) -> bool {
         && pid.parse() == Ok(creator)
         && start.parse::<u64>().is_ok()
         && serial.parse::<u64>().is_ok()
+}
+
+fn build_attempt_command(
+    spec: &RunSpec,
+    dirs: &AttemptDirs,
+    env: Vec<(OsString, OsString)>,
+    supervisor: MountSupervisor,
+) -> Command {
+    let mut command = Command::new(&spec.entrypoint);
+    #[cfg(target_os = "linux")]
+    if let Some(supervisor) = supervisor {
+        gang_os::restrict_inherited_fds(command.as_std_mut());
+        command.as_std_mut().arg0("gang-vfs-enter");
+        command
+            .arg(std::process::id().to_string())
+            .arg(&spec.entrypoint)
+            .arg(&dirs.working_dir)
+            .current_dir(&dirs.tmp_dir)
+            .stdin(Stdio::from(supervisor));
+    } else {
+        command.current_dir(&dirs.working_dir).stdin(Stdio::null());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = supervisor;
+        command.current_dir(&dirs.working_dir).stdin(Stdio::null());
+    }
+    command
+        .args(&spec.argv)
+        .env_clear()
+        .envs(env)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+
+    command
 }
 
 fn final_cgroup_sample(
@@ -1038,6 +1130,7 @@ fn prepare_attempt_dirs(
     work_directory: &Path,
     attempt: &AttemptId,
     relative_cwd: &Path,
+    mounted: bool,
 ) -> Result<AttemptDirs, RunnerError> {
     if relative_cwd.is_absolute()
         || relative_cwd.components().any(|component| {
@@ -1059,6 +1152,18 @@ fn prepare_attempt_dirs(
     let attempt_dir = work_root.join(attempt.as_str());
     let work_dir = attempt_dir.join("work");
     let tmp_dir = attempt_dir.join("tmp");
+    if mounted {
+        let tmp_dir = fs::canonicalize(&tmp_dir).map_err(gang_os::PathIo::at(
+            "canonicalize action tmp directory",
+            &tmp_dir,
+        ))?;
+        return Ok(AttemptDirs {
+            work_root,
+            attempt_dir,
+            tmp_dir,
+            working_dir: work_dir.join(relative_cwd),
+        });
+    }
     fs::create_dir_all(&work_dir).map_err(gang_os::PathIo::at(
         "create action work directory",
         &work_dir,
@@ -1477,6 +1582,22 @@ mod tests {
         WorkerSampler, kill_channel,
     };
 
+    #[test]
+    fn mounted_attempt_uses_lexical_working_directory() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let attempt = AttemptId::try_new("mounted-attempt")?;
+        let attempt_dir = root.path().join(attempt.as_str());
+        fs::create_dir_all(attempt_dir.join("tmp"))?;
+        let dirs = prepare_attempt_dirs(root.path(), &attempt, Path::new("nested/cwd"), true)?;
+        assert_eq!(dirs.working_dir, dirs.attempt_dir.join("work/nested/cwd"));
+        assert!(!attempt_dir.join("work").exists());
+        assert!(matches!(
+            prepare_attempt_dirs(root.path(), &attempt, Path::new("../escape"), true),
+            Err(RunnerError::InvalidWorkingDirectory { .. })
+        ));
+        Ok(())
+    }
+
     const ENV_DUMP_CHILD: ChildTest = ChildTest::new("worker_runner::tests::env_dump_child");
     const GROUP_SLEEPER_CHILD: ChildTest =
         ChildTest::new("worker_runner::tests::group_sleeper_child");
@@ -1495,7 +1616,7 @@ mod tests {
             let temp = tempfile::tempdir()?;
             let root = fs::canonicalize(temp.path())?;
             let spec = child_spec(&root, "aborted", GRANDCHILD_SLEEPER)?;
-            let dirs = prepare_attempt_dirs(&root, &spec.attempt, Path::new(""))?;
+            let dirs = prepare_attempt_dirs(&root, &spec.attempt, Path::new(""), false)?;
             let pool = ActionMemoryPool {
                 cgroup: root.join("pool"),
                 capacity: NonZeroBytes::new(gang_types::Bytes::new(1024)).unwrap(),
@@ -1514,7 +1635,7 @@ mod tests {
                 pool.cleanup,
             )
             .await?;
-            let (mut command, side_channel) = wrapper_command(&spec, &dirs, Some(&pool))?;
+            let (mut command, side_channel) = wrapper_command(&spec, &dirs, Some(&pool), None)?;
             let child = command.spawn()?;
             let creator = child.id().ok_or("missing wrapper PID")?;
             let channel = side_channel.dir().to_path_buf();

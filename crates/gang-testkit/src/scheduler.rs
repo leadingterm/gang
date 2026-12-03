@@ -279,6 +279,8 @@ pub enum RecordedTls {
 pub struct RecordedSpec {
     /// Action policy passed to the worker.
     pub actions: Arc<gang_config::ActionsConfig>,
+    /// Input tree staging mode received by the worker.
+    pub input_trees: gang_config::InputTrees,
     /// Prepared action memory pool.
     pub memory_pool: Option<gang_spi::ActionMemoryPool>,
     /// The instance the worker runs on.
@@ -1232,6 +1234,7 @@ impl SchedulerPort for FakeScheduler {
             }
             state.specs.push(RecordedSpec {
                 actions: Arc::clone(&spec.actions),
+                input_trees: spec.input_trees,
                 memory_pool: spec.memory_pool.clone(),
                 instance: spec.instance.clone(),
                 properties: spec.properties.clone(),
@@ -1377,6 +1380,7 @@ mod tests {
                 evacuation: None,
                 fast_cas_directory: PathBuf::from("/cas"),
                 fast_cas_budget: Bytes::new(GIB),
+                input_trees: gang_config::InputTrees::Bind,
                 trees_directory: None,
                 entrypoint: PathBuf::from("/usr/bin/gang"),
             }
