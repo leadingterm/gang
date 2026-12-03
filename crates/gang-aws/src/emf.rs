@@ -15,7 +15,9 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Number;
 
-const DIMENSIONS: &[&str] = &["class", "fleet", "reason", "result", "role", "tier"];
+const DIMENSIONS: &[&str] = &[
+    "class", "fleet", "reason", "resource", "result", "role", "tier",
+];
 const MAX_BUCKETS: usize = 100;
 
 /// Exports Gang metrics as raw EMF log records without making AWS API calls.
@@ -470,9 +472,13 @@ mod tests {
             .with_unit("ms")
             .with_boundaries(vec![1.0, 10.0])
             .build();
-        hist.record(0.5, &[KeyValue::new("class", "unary")]);
-        hist.record(0.75, &[KeyValue::new("class", "unary")]);
-        hist.record(12.0, &[KeyValue::new("class", "unary")]);
+        let attributes = [
+            KeyValue::new("class", "unary"),
+            KeyValue::new("resource", "bytes"),
+        ];
+        hist.record(0.5, &attributes);
+        hist.record(0.75, &attributes);
+        hist.record(12.0, &attributes);
         provider.force_flush().expect("initial export");
         provider.shutdown().expect("final export");
 
@@ -510,13 +516,13 @@ mod tests {
                 ]
             }]}, "aggregation": "gauge", "gang.test.gauge": 1.25}),
                 json!({"_aws": {"Timestamp": 0, "CloudWatchMetrics": [{
-                    "Namespace": NAMESPACE, "Dimensions": [["class"]], "Metrics": [
-                        {"Name": "gang.test.hist", "Unit": "Milliseconds", "StorageResolution": 1}
-                    ]
-                }]}, "aggregation": "histogram", "class": "unary", "gang.test.hist": {
-                    "Values": [1.0, 12.0], "Counts": [2, 1], "Min": 0.5, "Max": 12.0,
-                    "Sum": 13.25, "Count": 3
-                }}),
+                    "Namespace": NAMESPACE, "Dimensions": [["class", "resource"]], "Metrics": [
+                            {"Name": "gang.test.hist", "Unit": "Milliseconds", "StorageResolution": 1}
+                        ]
+                }]}, "aggregation": "histogram", "class": "unary", "resource": "bytes", "gang.test.hist": {
+                        "Values": [1.0, 12.0], "Counts": [2, 1], "Min": 0.5, "Max": 12.0,
+                        "Sum": 13.25, "Count": 3
+                    }}),
             ]
         );
     }

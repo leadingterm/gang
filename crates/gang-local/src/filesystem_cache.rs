@@ -17,12 +17,13 @@ use gang_cas::{DiskCas, ScratchLedger};
 use gang_os::PathIo;
 use gang_os::fs::{ensure_private_dir, require_private_dir, space};
 use gang_spi::{
-    ActionStore, BlobStream, ByteRange, CacheStorePort, ContentStore, EngineStore, MeasuredUsage,
-    Plugin, PluginContext, PortError, StoreAccess, StoreKind,
+    ActionRead, ActionStore, BlobStream, ByteRange, CacheStorePort, ContentStore, EngineStore,
+    MeasuredUsage, Plugin, PluginContext, PortError, StoreAccess, StoreKind,
 };
 use gang_types::{AbsolutePathBuf, Bytes, Digest, EnvironmentName, Percent};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt as _;
 
 use crate::errors::LocalError;
 
@@ -348,9 +349,9 @@ impl FilesystemActionStore {
 }
 
 impl ActionStore for FilesystemActionStore {
-    async fn get(&self, action: Digest) -> Result<Option<bytes::Bytes>, PortError> {
+    async fn open(&self, action: Digest) -> Result<Option<ActionRead>, PortError> {
         let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || get_action_sync(&inner, action))
+        tokio::task::spawn_blocking(move || open_action_sync(&inner, action))
             .await
             .map_err(PortError::backend)?
             .map_err(PortError::from)
@@ -374,19 +375,35 @@ impl ActionStore for FilesystemActionStore {
     }
 }
 
-fn get_action_sync(
+fn open_action_sync(
     inner: &ActionStoreInner,
     action: Digest,
-) -> Result<Option<bytes::Bytes>, LocalError> {
+) -> Result<Option<ActionRead>, LocalError> {
     if !inner.state.lock().lru.contains(action) {
         return Ok(None);
     }
 
     let path = action_entry_path(&inner.content_dir, action);
-    match fs::read(&path) {
-        Ok(bytes) => {
+    match fs::File::open(&path) {
+        Ok(file) => {
+            let size = file
+                .metadata()
+                .map_err(|error| LocalError::Io(PathIo::new("stat", &path, error)))?
+                .len();
             let _ = inner.state.lock().lru.touch(action);
-            Ok(Some(bytes::Bytes::from(bytes)))
+            Ok(Some(ActionRead::new(size, async move {
+                let capacity = usize::try_from(size).map_err(PortError::backend)?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(capacity)
+                    .map_err(PortError::backend)?;
+                tokio::fs::File::from_std(file)
+                    .take(size)
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(|error| LocalError::Io(PathIo::new("read", &path, error)))?;
+                Ok(bytes::Bytes::from(bytes))
+            })))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let mut state = inner.state.lock();
@@ -397,7 +414,7 @@ fn get_action_sync(
             }
             Ok(None)
         }
-        Err(error) => Err(LocalError::Io(PathIo::new("read", &path, error))),
+        Err(error) => Err(LocalError::Io(PathIo::new("open", &path, error))),
     }
 }
 

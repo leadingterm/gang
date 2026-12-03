@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use futures::stream::{self, BoxStream};
 use gang_spi::{
-    ActionStore, BlobStream, ByteRange, ContentStore, EngineStore, PortError, Rejection, StoreKind,
+    ActionRead, ActionStore, BlobStream, ByteRange, ContentStore, EngineStore, PortError,
+    Rejection, StoreKind,
 };
 use gang_types::Digest;
 use parking_lot::{Mutex, RwLock};
@@ -493,10 +494,16 @@ impl MemoryActionStore {
 }
 
 impl ActionStore for MemoryActionStore {
-    async fn get(&self, action: Digest) -> Result<Option<Bytes>, PortError> {
+    async fn open(&self, action: Digest) -> Result<Option<ActionRead>, PortError> {
         self.state.get_calls.fetch_add(1, Ordering::Relaxed);
         self.state.faults.lock().get.take()?;
-        Ok(self.state.entries.read().get(&action).cloned())
+        Ok(self
+            .state
+            .entries
+            .read()
+            .get(&action)
+            .cloned()
+            .map(ActionRead::from_bytes))
     }
 
     async fn put(&self, action: Digest, result: Bytes) -> Result<(), PortError> {

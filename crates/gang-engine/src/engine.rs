@@ -836,15 +836,25 @@ fn make_store_usage_fn<C: ContentStore, A: ActionStore, U>(
 fn shared_cache_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
     stores: &ControllerStores<C, A, U>,
     budget: &InflightBlobBudget,
-    cas_config: CasConfig,
-    bytestream_config: ByteStreamConfig,
-    limit: usize,
+    config: &EngineConfig,
 ) -> (Routes, crate::reapi_bytestream::ByteStreamShutdown) {
-    let action_cache =
-        ActionCacheService::new(Arc::clone(&stores.actions), Arc::clone(&stores.content))
-            .into_server()
-            .max_decoding_message_size(limit)
-            .max_encoding_message_size(limit);
+    let limit = config.http2.max_message_size.get().as_usize();
+    let cas_config = CasConfig {
+        max_batch_total_size_bytes: config.http2.max_message_size,
+        ..CasConfig::default()
+    };
+    let bytestream_config = ByteStreamConfig {
+        read_chunk: config.read_chunk,
+        ..ByteStreamConfig::default()
+    };
+    let action_cache = ActionCacheService::new(
+        Arc::clone(&stores.actions),
+        Arc::clone(&stores.content),
+        budget.clone(),
+    )
+    .into_server()
+    .max_decoding_message_size(limit)
+    .max_encoding_message_size(limit);
     let cas = CasService::new(Arc::clone(&stores.content), budget.clone(), cas_config)
         .into_server()
         .max_decoding_message_size(limit)
@@ -852,7 +862,7 @@ fn shared_cache_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
     let bytestream_service = ByteStreamService::new(
         Arc::clone(&stores.content),
         Arc::clone(&stores.uploads),
-        budget.clone(),
+        budget.for_streaming(),
         bytestream_config,
     );
     let bytestream_shutdown = bytestream_service.shutdown_handle();
@@ -894,19 +904,10 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
     raise_open_file_limit(config.max_open_files);
     let budget = InflightBlobBudget::new(config.max_inflight_blob_bytes);
     let limit = config.http2.max_message_size.get().as_usize();
-    let (routes, uploads) = shared_cache_routes(
-        &stores,
-        &budget,
-        CasConfig {
-            max_batch_total_size_bytes: config.http2.max_message_size,
-            ..CasConfig::default()
-        },
-        ByteStreamConfig {
-            read_chunk: config.read_chunk,
-            ..ByteStreamConfig::default()
-        },
-        limit,
-    );
+    let clock = SystemClock::new();
+    let admission = Arc::new(CacheAdmission::new(&config, Arc::new(clock), &budget));
+    let (routes, uploads) =
+        shared_cache_routes(&stores, &budget.with_admission(&admission), &config);
     let capabilities = CapabilitiesService::new(CapabilitiesConfig {
         max_batch_total_size_bytes: config.http2.max_message_size,
         exec_enabled: false,
@@ -914,8 +915,6 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
     .into_server()
     .max_decoding_message_size(limit)
     .max_encoding_message_size(limit);
-    let clock = SystemClock::new();
-    let admission = Arc::new(CacheAdmission::new(&config, Arc::new(clock)));
     let routes = ScopedRoutes {
         shared: limit_cache_routes(routes, admission)
             .merge(
@@ -974,14 +973,6 @@ fn build_controller_routes<
 ) {
     let limit = config.http2.max_message_size.get().as_usize();
     let budget = InflightBlobBudget::new(config.max_inflight_blob_bytes);
-    let cas_config = CasConfig {
-        max_batch_total_size_bytes: config.http2.max_message_size,
-        ..CasConfig::default()
-    };
-    let bytestream_config = ByteStreamConfig {
-        read_chunk: config.read_chunk,
-        ..ByteStreamConfig::default()
-    };
     let capabilities_config = CapabilitiesConfig {
         max_batch_total_size_bytes: config.http2.max_message_size,
         exec_enabled: true,
@@ -995,10 +986,14 @@ fn build_controller_routes<
     let public_cache = if config.role == gang_config::ServerRole::Scheduler {
         Router::new()
     } else {
+        let admission = Arc::new(CacheAdmission::new(
+            config,
+            Arc::clone(&spec.clock),
+            &budget,
+        ));
         let (routes, shutdown) =
-            shared_cache_routes(&spec.stores, &budget, cas_config, bytestream_config, limit);
+            shared_cache_routes(&spec.stores, &budget.with_admission(&admission), config);
         bytestream_shutdowns.push(shutdown);
-        let admission = Arc::new(CacheAdmission::new(config, Arc::clone(&spec.clock)));
         limit_cache_routes(routes, admission)
     };
     let public_shared = public_cache
@@ -1037,9 +1032,11 @@ fn build_controller_routes<
         .layer(BuildObserverLayer::new(spec.observations.clone()));
 
     let (worker_cache_routes, worker_bs_shutdown) =
-        shared_cache_routes(&spec.stores, &budget, cas_config, bytestream_config, limit);
+        shared_cache_routes(&spec.stores, &budget, config);
     bytestream_shutdowns.push(worker_bs_shutdown);
-    let worker_shared = worker_cache_routes.into_axum_router();
+    let worker_shared = worker_cache_routes
+        .into_axum_router()
+        .layer(axum::middleware::from_fn(cache_limit::retain_payload));
     let worker_svc = WorkerGrpcService::with_clock(
         handle.clone(),
         WorkerServiceConfig::from_worker_timeout(NonZeroDuration::from(config.worker_timeout)),
@@ -1531,8 +1528,8 @@ mod tests {
     }
 
     impl ActionStore for UsageActionStore {
-        async fn get(&self, action: Digest) -> Result<Option<Bytes>, PortError> {
-            self.inner.get(action).await
+        async fn open(&self, action: Digest) -> Result<Option<gang_spi::ActionRead>, PortError> {
+            self.inner.open(action).await
         }
 
         async fn put(&self, action: Digest, result: Bytes) -> Result<(), PortError> {
@@ -2428,8 +2425,8 @@ mod tests {
             let serving = tokio::spawn(serve_cache(
                 EngineConfig {
                     cache_admission: gang_config::CacheAdmissionConfig {
-                        max_unary_rpcs: Some(NonZeroUsize::MIN),
-                        max_streaming_rpcs: Some(NonZeroUsize::MIN),
+                        max_unary_rpcs: NonZeroUsize::MIN,
+                        max_streaming_rpcs: NonZeroUsize::MIN,
                         ..gang_config::CacheAdmissionConfig::default()
                     },
                     ..EngineConfig::default()
@@ -2487,7 +2484,8 @@ mod tests {
             let serving = tokio::spawn(serve_cache(
                 EngineConfig {
                     cache_admission: gang_config::CacheAdmissionConfig {
-                        max_unary_rpcs: Some(NonZeroUsize::MIN),
+                        max_unary_rpcs: NonZeroUsize::MIN,
+                        wait_timeout: gang_config::CacheAdmissionWait::from_units(50),
                         ..gang_config::CacheAdmissionConfig::default()
                     },
                     ..EngineConfig::default()

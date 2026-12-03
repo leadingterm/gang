@@ -24,7 +24,7 @@ use gang_reapi::google::bytestream::{ReadRequest, WriteRequest};
 use gang_reapi::google::rpc::{Code as RpcCode, Status as RpcStatus};
 use gang_reapi::{from_proto, to_proto};
 use gang_spi::{
-    ActionStore, BlobStream, ByteRange, ContentStore, EngineStore, PortError, Rejection,
+    ActionRead, ActionStore, BlobStream, ByteRange, ContentStore, EngineStore, PortError, Rejection,
 };
 use gang_types::Digest;
 use prost::Message as _;
@@ -423,7 +423,7 @@ impl ContentStore for RemoteCas {
 }
 
 impl ActionStore for RemoteCas {
-    async fn get(&self, action: Digest) -> Result<Option<Bytes>, PortError> {
+    async fn open(&self, action: Digest) -> Result<Option<ActionRead>, PortError> {
         let action_digest = to_proto(&action)
             .map_err(|err| PortError::rejected(Rejection::MalformedRequest, err))?;
         let mut client = ActionCacheClient::new(self.channel.clone());
@@ -443,7 +443,10 @@ impl ActionStore for RemoteCas {
             Err(status) => return Err(map_grpc_status(status)),
         };
 
-        Ok(Some(Bytes::from(response.encode_to_vec())))
+        Ok(Some(ActionRead::new(
+            response.encoded_len() as u64,
+            async move { Ok(Bytes::from(response.encode_to_vec())) },
+        )))
     }
 
     async fn put(&self, action: Digest, result: Bytes) -> Result<(), PortError> {

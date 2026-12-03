@@ -16,20 +16,28 @@ use gang_spi::{ActionStore, ContentStore, PortError};
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
-use crate::reapi_cas::{map_port_error, parse_proto_digest, validate_sha256_function};
+use crate::reapi_cas::{
+    InflightBlobBudget, budgeted_response, map_port_error, parse_proto_digest,
+    validate_sha256_function,
+};
 
 /// `REAPI v2` `ActionCache` gRPC server backed by an [`ActionStore`].
 #[derive(Debug, Clone)]
 pub struct ActionCacheService<C, A> {
     actions: Arc<A>,
     content: Arc<C>,
+    budget: InflightBlobBudget,
 }
 
 impl<C: ContentStore, A: ActionStore> ActionCacheService<C, A> {
-    /// Creates an [`ActionCacheService`] backed by `actions`.
+    /// Creates an [`ActionCacheService`] with a shared payload budget.
     #[must_use]
-    pub const fn new(actions: Arc<A>, content: Arc<C>) -> Self {
-        Self { actions, content }
+    pub const fn new(actions: Arc<A>, content: Arc<C>, budget: InflightBlobBudget) -> Self {
+        Self {
+            actions,
+            content,
+            budget,
+        }
     }
 
     /// Wraps this service in a tonic [`ActionCacheServer`].
@@ -100,9 +108,9 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
         validate_sha256_function(req.digest_function)?;
         let digest = parse_proto_digest(req.action_digest.as_ref(), "action_digest")?;
 
-        let Some(raw) = self
+        let Some(read) = self
             .actions
-            .get(digest)
+            .open(digest)
             .await
             .map_err(|err| map_port_error(&err))?
         else {
@@ -111,6 +119,10 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
             )));
         };
 
+        let size = read.size();
+        let bytes = (req.encoded_len() as u64).saturating_add(size.saturating_mul(2));
+        let mut permit = self.budget.acquire(bytes).await?;
+        let raw = read.collect().await.map_err(|err| map_port_error(&err))?;
         let mut result = ActionResult::decode(raw)
             .map_err(|err| Status::internal(format!("corrupt cached ActionResult: {err}")))?;
         if !action_result_is_complete(self.content.as_ref(), &result)
@@ -122,7 +134,8 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
             )));
         }
         apply_inline_hints(&mut result, &req);
-        Ok(Response::new(result))
+        permit.shrink(size);
+        Ok(budgeted_response(result, permit))
     }
 
     async fn update_action_result(
@@ -132,45 +145,159 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
         let req = request.into_inner();
         validate_sha256_function(req.digest_function)?;
         let digest = parse_proto_digest(req.action_digest.as_ref(), "action_digest")?;
+        let request_bytes = req.encoded_len() as u64;
         let action_result = req
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action_result"))?;
 
+        let size = action_result.encoded_len() as u64;
+        let mut permit = self
+            .budget
+            .acquire(request_bytes.saturating_add(size))
+            .await?;
         let encoded = Bytes::from(action_result.encode_to_vec());
         self.actions
             .put(digest, encoded)
             .await
             .map_err(|err| map_port_error(&err))?;
 
-        Ok(Response::new(action_result))
+        permit.shrink(size);
+        Ok(budgeted_response(action_result, permit))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use bytes::Bytes;
+    use gang_clock::TestClock;
     use gang_reapi::build::bazel::remote::execution::v2::action_cache_server::ActionCache;
     use gang_reapi::build::bazel::remote::execution::v2::{
         ActionResult, Digest as ProtoDigest, GetActionResultRequest, OutputFile,
         UpdateActionResultRequest, digest_function,
     };
     use gang_reapi::to_proto;
-    use gang_spi::PortError;
-    use gang_testkit::MemoryActionStore;
-    use gang_types::Digest;
+    use gang_spi::{ActionRead, ActionStore, EngineStore, PortError};
+    use gang_testkit::{MemoryActionStore, MemoryContentStore, TestResult};
+    use gang_types::{Digest, NonZeroBytes};
     use prost::Message as _;
     use tonic::{Code, Request};
 
-    use super::ActionCacheService;
+    use super::{ActionCacheService, InflightBlobBudget};
+    use crate::cache_limit::CacheAdmission;
+    use crate::config::EngineConfig;
+
+    fn test_budget() -> InflightBlobBudget {
+        InflightBlobBudget::new(NonZeroBytes::mib(16))
+    }
+
+    #[derive(Debug)]
+    struct ObservedAction {
+        reads: Arc<AtomicUsize>,
+        result: Bytes,
+    }
+
+    impl ActionStore for ObservedAction {
+        async fn open(&self, _: Digest) -> Result<Option<ActionRead>, PortError> {
+            let reads = Arc::clone(&self.reads);
+            let result = self.result.clone();
+            Ok(Some(ActionRead::new(result.len() as u64, async move {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Ok(result)
+            })))
+        }
+
+        async fn put(&self, _: Digest, _: Bytes) -> Result<(), PortError> {
+            Err(PortError::Unsupported {
+                operation: "writing the read fixture",
+            })
+        }
+
+        fn usage(&self) -> Option<EngineStore> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn action_read_admits_real_bytes_before_materializing_and_returns_retry_info()
+    -> TestResult {
+        let result = ActionResult {
+            stdout_raw: vec![42; 128].into(),
+            ..ActionResult::default()
+        };
+        let bytes = Bytes::from(result.encode_to_vec());
+        let result_size = bytes.len() as u64;
+        let request = GetActionResultRequest {
+            action_digest: Some(to_proto(&Digest::from_bytes(b"action"))?),
+            ..GetActionResultRequest::default()
+        };
+        let capacity = NonZeroBytes::new((request.encoded_len() as u64 + result_size * 2).into())
+            .ok_or("positive action payload")?;
+        let config = EngineConfig {
+            max_inflight_blob_bytes: capacity,
+            ..EngineConfig::default()
+        };
+        let budget = InflightBlobBudget::new(capacity);
+        let clock = Arc::new(TestClock::default());
+        let admission = Arc::new(CacheAdmission::new(&config, clock.clone(), &budget));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let service = ActionCacheService::new(
+            Arc::new(ObservedAction {
+                reads: Arc::clone(&reads),
+                result: bytes,
+            }),
+            Arc::new(MemoryContentStore::new()),
+            budget.with_admission(&admission),
+        );
+        let held = budget.acquire(1).await?;
+        let mut attempt = Box::pin(service.get_action_result(Request::new(request.clone())));
+        assert!(futures::poll!(&mut attempt).is_pending());
+        clock.advance(Duration::from_millis(999));
+        assert!(futures::poll!(&mut attempt).is_pending());
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "must not read before acquiring the payload budget"
+        );
+        clock.advance(Duration::from_millis(1));
+        let std::task::Poll::Ready(Err(refusal)) = futures::poll!(&mut attempt) else {
+            panic!("exhausted byte budget must refuse at the deadline");
+        };
+        assert_eq!(refusal.code(), Code::ResourceExhausted);
+        let rich = gang_reapi::google::rpc::Status::decode(refusal.details())?;
+        assert_eq!(
+            rich.details[0].type_url,
+            "type.googleapis.com/google.rpc.RetryInfo"
+        );
+        let retry = gang_reapi::google::rpc::RetryInfo::decode(rich.details[0].value.as_slice())?;
+        assert_eq!(
+            retry.retry_delay,
+            Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0
+            })
+        );
+        assert_eq!(budget.available(), budget.capacity() - 1);
+        drop(held);
+        let response = service.get_action_result(Request::new(request)).await?;
+        assert_eq!(response.get_ref(), &result);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(budget.available(), budget.capacity() - result_size);
+        drop(response);
+        assert_eq!(budget.available(), budget.capacity());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn get_rejects_missing_outputs_and_accepts_complete_results() {
         use gang_reapi::build::bazel::remote::execution::v2::OutputDirectory;
         let actions = Arc::new(MemoryActionStore::new());
         let content = Arc::new(gang_testkit::MemoryContentStore::new());
-        let service = ActionCacheService::new(Arc::clone(&actions), Arc::clone(&content));
+        let service =
+            ActionCacheService::new(Arc::clone(&actions), Arc::clone(&content), test_budget());
         let action = Digest::from_bytes(b"action");
         let blob = Digest::from_bytes(b"output");
         let proto = to_proto(&blob).expect("digest");
@@ -238,7 +365,7 @@ mod tests {
     async fn get_and_update_roundtrip_and_handle_misses_and_invalid_digests() {
         let store = Arc::new(MemoryActionStore::new());
         let content = Arc::new(gang_testkit::MemoryContentStore::new());
-        let svc = ActionCacheService::new(Arc::clone(&store), Arc::clone(&content));
+        let svc = ActionCacheService::new(Arc::clone(&store), Arc::clone(&content), test_budget());
         let action_digest = Digest::from_bytes(b"action-1");
         let proto_digest = to_proto(&action_digest).expect("digest");
 
@@ -330,6 +457,7 @@ mod tests {
         let svc = ActionCacheService::new(
             Arc::clone(&store),
             Arc::new(gang_testkit::MemoryContentStore::new()),
+            test_budget(),
         );
         let action_digest = Digest::from_bytes(b"action-2");
 

@@ -168,8 +168,11 @@ impl ContentStore for TrackedContentStore {
 struct TrackedActionStore(MemoryActionStore);
 
 impl ActionStore for TrackedActionStore {
-    async fn get(&self, action: gang_types::Digest) -> Result<Option<bytes::Bytes>, PortError> {
-        self.0.get(action).await
+    async fn open(
+        &self,
+        action: gang_types::Digest,
+    ) -> Result<Option<gang_spi::ActionRead>, PortError> {
+        self.0.open(action).await
     }
 
     async fn put(&self, action: gang_types::Digest, result: bytes::Bytes) -> Result<(), PortError> {
