@@ -13,6 +13,7 @@ use crate::attempts::{
     AckTimeoutOutcome, AttemptDeadlineOutcome, Attempts, BackfillRevocation, KillDirective,
     PublishEvent, WorkerLossOutcome,
 };
+use crate::backfill::BackfillStop;
 use crate::operations::{ClientLessExpiry, Now, OperationKey, OperationStage, Operations};
 use crate::queue::OperationQueue;
 use crate::workers::{WorkerKey, WorkerRegistry};
@@ -198,7 +199,7 @@ pub struct TimerEffects {
     /// Workers disconnected due to `worker_timeout`.
     pub timed_out_workers: Vec<WorkerKey>,
     pub(crate) backfill_fences: Vec<WorkerKey>,
-    pub(crate) backfill_preemptions: u64,
+    pub(crate) backfill_preemptions: [u64; BackfillStop::ALL.len()],
     pub(crate) backfill_requeued: Vec<OperationKey>,
     pub(crate) backfill_wasted_cpu: Duration,
     /// Operations requeued due to ack timeout or worker timeout.
@@ -328,7 +329,7 @@ pub fn on_timer(
                         attempt_key,
                         now.tick,
                         now.tick.max(lease.shadow) + queue.backfill_cleanup_grace(),
-                        Some(crate::KillReason::AckTimeout),
+                        BackfillStop::AckTimeout,
                         timers,
                         attempts,
                         operations,
@@ -368,7 +369,7 @@ pub fn on_timer(
                     attempt_key,
                     now.tick,
                     now.tick.max(item.deadline) + queue.backfill_cleanup_grace(),
-                    None,
+                    BackfillStop::Shadow,
                     timers,
                     attempts,
                     operations,
@@ -422,7 +423,7 @@ fn expire_backfill(
     key: crate::attempts::AttemptKey,
     now: Tick,
     cleanup_at: Tick,
-    reason: Option<crate::KillReason>,
+    reason: BackfillStop,
     timers: &mut TimerQueue,
     attempts: &mut Attempts,
     operations: &mut Operations,
@@ -441,7 +442,7 @@ fn expire_backfill(
     if attempt.backfill_lease().is_none() {
         return;
     }
-    let Some(revocation) = attempts.preempt_backfill(key, cleanup_at, operations) else {
+    let Some(revocation) = attempts.preempt_backfill(key, cleanup_at, reason, operations) else {
         return;
     };
     timers.disarm_attempt(key);
@@ -450,11 +451,8 @@ fn expire_backfill(
     } else {
         timers.arm(TimerSubject::Backfill(key), cleanup_at);
     }
-    if let BackfillRevocation::Kill(mut kill) = revocation {
-        if let Some(reason) = reason {
-            kill.reason = reason;
-        }
-        effects.backfill_preemptions += 1;
+    if let BackfillRevocation::Kill(kill) = revocation {
+        effects.backfill_preemptions[reason as usize] += 1;
         effects.kills.push(kill);
     }
 }

@@ -350,7 +350,7 @@ pub struct Operation {
     pub retry_counts: RetryCounts,
     /// Speculative backfills interrupted before this operation completed.
     pub(crate) backfill_preemptions: u32,
-    pub(crate) pending_block: Option<crate::pending::Block>,
+    pub(crate) pending_block: Option<crate::pending::PendingBlock>,
 }
 
 /// Outcome of admitting an operation through [`Operations::admit`].
@@ -937,37 +937,55 @@ mod tests {
     }
 
     #[test]
-    fn scan_frontier_overwrites_an_old_resource_reason_and_dispatch_clears_it() {
+    fn a_new_scan_invalidates_all_unvisited_reasons_in_its_fleet() {
         use crate::pending::Block;
         use crate::qos::PriorityTier;
         use crate::queue::QueueKey;
 
         let mut ops = Operations::new();
-        let mut queue = OperationQueue::new(1).expect("queue");
-        let AdmitOutcome::Inserted { key, seq } = ops.admit(
-            new_op("operations/frontier", b"frontier", 200),
-            now(0),
-            &mut queue,
-        ) else {
-            panic!("operation should enter the queue");
-        };
-        queue.record_block(&mut ops, QueueKey::new(200, seq, key), Block::Disk);
+        let mut queue = OperationQueue::new(2).expect("queue");
+        let entries = [0, 0, 0, 1].map(|fleet| {
+            let name = format!("operations/scan-{}", ops.len());
+            let mut spec = new_op(&name, name.as_bytes(), 200);
+            spec.candidates = FleetSet::try_from_indices([fleet]).unwrap();
+            let AdmitOutcome::Inserted { key, seq, .. } = ops.admit(spec, now(0), &mut queue)
+            else {
+                panic!("operation should enter the queue");
+            };
+            let entry = QueueKey::new(200, seq, key);
+            queue.record_block(&mut ops, entry, Some(fleet), Block::Disk);
+            entry
+        });
 
-        queue.mark_scan_limit(&mut ops, 0, &[None; PriorityTier::DISPATCH_ORDER.len()]);
+        queue.begin_scan(0);
+        queue.record_block(&mut ops, entries[0], Some(0), Block::CpuSaturation);
 
+        let reason = |entry: QueueKey| queue.pending_block(ops.get(entry.key).unwrap());
         assert_eq!(
-            ops.get(key).unwrap().pending_block,
-            Some(Block::BeyondScanLimit)
+            entries.map(reason),
+            [
+                Some(Block::CpuSaturation),
+                Some(Block::BeyondScanLimit),
+                Some(Block::BeyondScanLimit),
+                Some(Block::Disk)
+            ]
         );
+        let counts: Vec<_> = queue
+            .pending_counts()
+            .filter(|(_, _, count)| *count > 0)
+            .collect();
         assert_eq!(
-            queue
-                .pending_counts()
-                .filter(|(_, _, count)| *count > 0)
-                .collect::<Vec<_>>(),
-            vec![(PriorityTier::Gate, "beyond_scan_limit", 1)]
+            counts,
+            vec![
+                (PriorityTier::Gate, "disk", 1),
+                (PriorityTier::Gate, "cpu_saturation", 1),
+                (PriorityTier::Gate, "beyond_scan_limit", 2)
+            ]
         );
-        assert!(ops.mark_running(key, &mut queue));
-        assert_eq!(ops.get(key).unwrap().pending_block, None);
+        for entry in entries {
+            assert!(ops.mark_running(entry.key, &mut queue));
+            assert_eq!(queue.pending_block(ops.get(entry.key).unwrap()), None);
+        }
         assert!(queue.pending_counts().all(|(_, _, count)| count == 0));
     }
 

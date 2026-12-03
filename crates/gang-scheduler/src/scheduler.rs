@@ -30,7 +30,7 @@ use crate::attempts::{
     AcceptOutcome, AttemptKey, AttemptUsage, Attempts, CompletedOutcome, CompletedReport,
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport, PublishEvent,
 };
-use crate::backfill::{Backfill, BackfillKind, BackfillLease, Release};
+use crate::backfill::{Backfill, BackfillKind, BackfillLease, BackfillStop, Release};
 use crate::capacity::{CapacityCatalog, CapacityError};
 use crate::cordons::{Census, CordonError, CordonRegistry};
 use crate::escalation::KillCause;
@@ -781,8 +781,13 @@ impl Scheduler {
             out.push(Effect::RecordAttempt { operation, attempt });
         }
         let mut affected_workers = Vec::new();
-        if effects.backfill_preemptions != 0 {
-            out.push(Effect::BackfillPreemptions(effects.backfill_preemptions));
+        for (reason, count) in BackfillStop::ALL
+            .into_iter()
+            .zip(effects.backfill_preemptions)
+        {
+            if count != 0 {
+                out.push(Effect::BackfillPreemptions { reason, count });
+            }
         }
         for kill in effects.kills {
             affected_workers.push(kill.worker);
@@ -827,11 +832,7 @@ impl Scheduler {
             .instance_state(record.fleet, &instance)
             .map_or_else(|| vec![worker], |state| state.generations.clone());
         if let Err(error) = self.cordons.replace(&fleet, &instance, &mut self.workers) {
-            for key in generations {
-                self.workers.set_paused(key, true);
-            }
             out.push(Effect::BackfillFenceRefused { worker, error });
-            return;
         }
         for key in generations {
             out.push(Effect::CloseWorker { worker: key });
@@ -1501,22 +1502,30 @@ impl Scheduler {
             .map(|lease| lease.shadow)
             .max();
         let successor = holder.zip(inherited).map(|(head, inherited)| {
-            let shadow = self.queue.backfill_shadow(fleet, head).unwrap_or_else(|| {
-                let mut backfill = Backfill {
-                    now,
-                    budget: self.policy.attempt_budget,
-                    attempts: &self.attempts,
-                    durations: self.learned.histories_mut().durations_mut(),
-                    releases: &mut self.backfill_scratch,
-                };
-                backfill
-                    .projected_start(&self.operations, head, worker, record)
-                    .unwrap_or(inherited)
-            });
-            self.queue.record_backfill_shadow(fleet, head, shadow);
+            let bound = self
+                .queue
+                .backfill_lease_bound(fleet, head)
+                .unwrap_or_else(|| {
+                    let mut backfill = Backfill {
+                        now,
+                        budget: self.policy.attempt_budget,
+                        attempts: &self.attempts,
+                        durations: self.learned.histories_mut().durations_mut(),
+                        releases: &mut self.backfill_scratch,
+                    };
+                    if let Some(shadow) =
+                        backfill.projected_start(&self.operations, head, worker, record)
+                    {
+                        self.queue.record_backfill_shadow(fleet, head, shadow);
+                        shadow
+                    } else {
+                        self.queue.record_inherited_backfill(fleet, head, inherited);
+                        inherited
+                    }
+                });
             BackfillLease {
                 holder: head.key,
-                shadow,
+                shadow: bound,
             }
         });
         if let Some(head) = holder

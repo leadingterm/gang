@@ -20,7 +20,7 @@ use gang_types::{
 };
 
 use crate::admission::ActionProfile;
-use crate::backfill::{BackfillKind, BackfillLease};
+use crate::backfill::{BackfillKind, BackfillLease, BackfillStop};
 use crate::capacity::CapacityCatalog;
 use crate::durations::ActionDurations;
 use crate::escalation::{
@@ -1383,6 +1383,7 @@ impl Attempts {
         &mut self,
         attempt_key: AttemptKey,
         cleanup_deadline: Tick,
+        reason: BackfillStop,
         operations: &mut Operations,
     ) -> Option<BackfillRevocation> {
         let attempt = self
@@ -1393,7 +1394,8 @@ impl Attempts {
         }
         attempt.backfill_lease = None;
         attempt.backfill_cleanup_deadline = Some(cleanup_deadline);
-        if attempt.owns_operation
+        if reason == BackfillStop::Shadow
+            && attempt.owns_operation
             && let Some(op) = operations.get_mut(attempt.operation)
             && op.stage == OperationStage::Running
         {
@@ -1406,7 +1408,10 @@ impl Attempts {
             worker: attempt.worker,
             attempt_key,
             attempt_id: attempt.id.clone(),
-            reason: KillReason::Cancelled,
+            reason: match reason {
+                BackfillStop::Shadow => KillReason::Cancelled,
+                BackfillStop::AckTimeout => KillReason::AckTimeout,
+            },
         }))
     }
 
@@ -2402,7 +2407,7 @@ mod tests {
             .expect("dispatch");
         assert!(
             env.attempts
-                .preempt_backfill(key, now(12).tick, &mut env.ops)
+                .preempt_backfill(key, now(12).tick, BackfillStop::Shadow, &mut env.ops)
                 .is_some()
         );
         let loss =
@@ -2453,12 +2458,12 @@ mod tests {
         let (op, profile, id, key) = dispatch_test_backfill(&mut env, res);
         assert!(
             env.attempts
-                .preempt_backfill(key, now(12).tick, &mut env.ops)
+                .preempt_backfill(key, now(12).tick, BackfillStop::Shadow, &mut env.ops)
                 .is_some()
         );
         assert!(
             env.attempts
-                .preempt_backfill(key, now(12).tick, &mut env.ops)
+                .preempt_backfill(key, now(12).tick, BackfillStop::Shadow, &mut env.ops)
                 .is_none()
         );
         assert_eq!(env.ops.get(op).expect("op").backfill_preemptions, 1);

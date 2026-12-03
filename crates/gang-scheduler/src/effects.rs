@@ -159,8 +159,13 @@ pub enum Effect {
         attempt: gang_spi::AttemptAttribution,
     },
     /// Speculative leases revoked in a timer pass.
-    BackfillPreemptions(u64),
-    /// Replacement cordon failed; the generation remains paused.
+    BackfillPreemptions {
+        /// Why the speculative attempts stopped.
+        reason: crate::BackfillStop,
+        /// Number of attempts stopped for this reason.
+        count: u64,
+    },
+    /// Replacement cordon failed despite a registered worker; its connection is closed.
     BackfillFenceRefused {
         /// Worker that failed to acknowledge speculative cleanup.
         worker: WorkerKey,

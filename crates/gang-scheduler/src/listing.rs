@@ -83,7 +83,9 @@ pub fn fill_actions(
             queued_since: op.queued_since.wall,
             candidates: op.candidates,
             refusal,
-            pending_reason: op.pending_block.and_then(|block| block.reason(operations)),
+            pending_reason: queue
+                .pending_block(op)
+                .and_then(|block| block.reason(operations)),
         });
     };
     let mut remaining = limits.queued;

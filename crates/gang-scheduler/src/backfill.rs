@@ -35,6 +35,28 @@ pub struct BackfillLease {
     pub shadow: Tick,
 }
 
+/// Why a speculative assignment was stopped before completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillStop {
+    /// The assignment reached the hold's shadow deadline.
+    Shadow,
+    /// The worker did not acknowledge the assignment in time.
+    AckTimeout,
+}
+
+impl BackfillStop {
+    pub(crate) const ALL: [Self; 2] = [Self::Shadow, Self::AckTimeout];
+
+    /// Stable metric label for this stop reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::AckTimeout => "ack_timeout",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Release {
     at: Tick,
@@ -65,6 +87,12 @@ impl Backfill<'_> {
         let Some(record) = workers.get(worker) else {
             return Err(blocked);
         };
+        if queue
+            .inherited_backfill_deadline(record.fleet, head)
+            .is_some()
+        {
+            return Err(blocked);
+        }
         if operations.get(head.key).is_none_or(|holder| {
             (record.has_inflight_slot() && record.ledger.fits(holder.reservation))
                 || crate::placement::is_eligible(record, holder)

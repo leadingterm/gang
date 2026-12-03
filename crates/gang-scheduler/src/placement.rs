@@ -471,7 +471,11 @@ pub(crate) fn place_with_backfill(
             Ok(worker) => worker,
             Err(reason) => {
                 let _ = hold_headroom(entry, op, queue, workers, None);
-                queue.record_block(operations, entry, reason);
+                let fleet = match reason {
+                    Block::HeldBy { worker, .. } => workers.get(worker).map(|worker| worker.fleet),
+                    _ => None,
+                };
+                queue.record_block(operations, entry, fleet, reason);
                 return None;
             }
         };
@@ -673,6 +677,7 @@ pub(crate) fn scan_queue(
     let Some(fleet) = target.fleet(workers) else {
         return;
     };
+    queue.begin_scan(fleet);
     protect_aged_heads(fleet, queue, operations, workers);
     let mut target = target;
     for tier in qos::PriorityTier::DISPATCH_ORDER {
@@ -688,11 +693,11 @@ pub(crate) fn scan_queue(
             .ok_or(Block::NoFittingWorker)
             .and_then(|(worker, op)| check_worker(worker, op));
         if let Err(reason) = worker_check {
-            queue.record_block(operations, head, reason);
+            queue.record_block(operations, head, Some(fleet), reason);
             continue;
         }
         if !queue.allows_dispatch_on_fleet(fleet, head.priority.0) {
-            queue.record_block(operations, head, Block::NoTierCredit);
+            queue.record_block(operations, head, Some(fleet), Block::NoTierCredit);
             target = ScanTarget::Fleet(fleet);
             continue;
         }
@@ -723,10 +728,9 @@ pub(crate) fn scan_queue(
                 if !*seen && hold_headroom(entry, op, queue, workers, Some(fleet)) {
                     *seen = true;
                 }
-                queue.record_block(operations, entry, reason);
+                queue.record_block(operations, entry, Some(fleet), reason);
                 skipped = skipped.saturating_add(1);
                 if skipped >= scan_limit {
-                    queue.mark_scan_limit(operations, fleet, &previous);
                     queue.yield_scan(fleet, entry.priority.0);
                     break;
                 }
@@ -2574,7 +2578,7 @@ mod tests {
         );
         assert!(place_operation(waits, &mut ops, &mut queue, &mut workers).is_none());
         assert_eq!(
-            ops.get(waits).unwrap().pending_block,
+            queue.pending_block(ops.get(waits).unwrap()),
             Some(Block::CpuSaturation)
         );
     }

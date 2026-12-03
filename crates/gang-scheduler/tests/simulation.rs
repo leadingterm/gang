@@ -1119,7 +1119,7 @@ mod harness {
                     | Effect::RehomeWorker { .. }
                     | Effect::RecordObservation(_)
                     | Effect::RecordAttempt { .. }
-                    | Effect::BackfillPreemptions(_)
+                    | Effect::BackfillPreemptions { .. }
                     | Effect::BackfillFenceRefused { .. }
                     | Effect::BackfillWastedCpu(_)
                     | Effect::BackfillHeadStarted { .. } => {}
@@ -1316,20 +1316,17 @@ mod harness {
                         .expect("every speculative lease must have a live hold");
                     assert!(
                         lease.shadow
-                            <= queue.backfill_shadow(fleet, holder).expect("active shadow")
+                            <= queue
+                                .backfill_lease_bound(fleet, holder)
+                                .expect("lease bound")
                     );
                 }
                 if context == "on_timer"
                     && let Some(cleanup) = att.backfill_cleanup_deadline()
                 {
                     assert!(
-                        cleanup > self.now().tick
-                            || workers
-                                .get(att.worker)
-                                .expect("worker")
-                                .drain
-                                .blocks_assignment(),
-                        "seed={}: overdue cleanup is still charged to an eligible worker",
+                        cleanup > self.now().tick,
+                        "seed={}: overdue cleanup is still charged to a connected worker",
                         self.seed
                     );
                 }
@@ -2366,7 +2363,7 @@ mod harness {
         assert!(
             !sim.effects
                 .iter()
-                .any(|effect| matches!(effect, Effect::BackfillPreemptions(_)))
+                .any(|effect| matches!(effect, Effect::BackfillPreemptions { .. }))
         );
     }
 
@@ -2421,6 +2418,27 @@ mod harness {
     }
 
     #[test]
+    fn unprojectable_successor_inherits_deadlines_but_cannot_grant_new_leases() {
+        let (mut sim, worker, _, _) = easy_fixture_with_policy(true, 100, Duration::from_secs(20));
+        let first = submit_backfill(&mut sim, "operations/first", "ShortBackfill", 10);
+        let old = lease(&sim, first).expect("original lease");
+        let unknown = submit_backfill(&mut sim, "operations/uncertain-blocker", "UnknownGate", 200);
+        assert_eq!(running_attempt(&sim, unknown).0, worker);
+
+        let gate = sim
+            .execute_request(headroom_request("operations/unknown-drain", 200, 60))
+            .unwrap();
+        let (holder, pinned) = sim.scheduler.queue().headroom(0).unwrap();
+        assert_eq!((holder.key, pinned), (gate, worker));
+        let inherited = lease(&sim, first).expect("inherited lease");
+        assert_eq!((inherited.holder, inherited.shadow), (gate, old.shadow));
+        assert_eq!(sim.scheduler.queue().backfill_shadow(0, holder), None);
+
+        let new = submit_backfill(&mut sim, "operations/no-projection", "ShortBackfill", 100);
+        assert!(sim.scheduler.attempts().active_for_operation(new).is_none());
+    }
+
+    #[test]
     fn speculative_offers_keep_the_ack_timeout_and_the_reservation() {
         let ack_timeout = Duration::from_secs(3);
         let (mut sim, worker, _, blocker) =
@@ -2439,7 +2457,7 @@ mod harness {
             "ShortBackfill",
             100,
         );
-        let lease = lease(&sim, fill).expect("speculative assignment");
+        let initial = lease(&sim, fill).expect("speculative assignment");
         let (_, attempt) = running_attempt(&sim, fill);
         let reserved = sim
             .scheduler
@@ -2449,9 +2467,16 @@ mod harness {
             .ledger
             .reserved();
         sim.advance_to_tick(sim.now().tick + ack_timeout);
-        assert!(sim.now().tick < lease.shadow);
+        assert!(sim.now().tick < initial.shadow);
         sim.action_timer_sweep();
         assert!(sim.effects.iter().any(|effect| matches!(effect, Effect::KillWorker { attempt_id, reason: gang_scheduler::KillReason::AckTimeout, .. } if *attempt_id == attempt)));
+        assert!(sim.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::BackfillPreemptions {
+                reason: gang_scheduler::BackfillStop::AckTimeout,
+                count: 1
+            }
+        )));
         assert_eq!(
             sim.scheduler
                 .workers()
@@ -2460,6 +2485,20 @@ mod harness {
                 .ledger
                 .reserved(),
             reserved
+        );
+        sim.deliver_worker_event(
+            worker,
+            WorkerEvent::Decline {
+                attempt_id: attempt.clone(),
+                reason: DeclineReason::Draining,
+            },
+            "unacknowledged offer declined",
+            true,
+        );
+        assert_ne!(running_attempt(&sim, fill).1, attempt);
+        assert!(
+            lease(&sim, fill).is_some(),
+            "an unacknowledged offer must not spend the speculative chance"
         );
     }
 

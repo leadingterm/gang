@@ -45,7 +45,7 @@ pub use attempts::{
     KillDirective, KillReason, PublishEvent, TerminalFailure, WorkerFailure, WorkerFailureCode,
     WorkerFailureDetail, WorkerLossOutcome,
 };
-pub use backfill::{BackfillKind, BackfillLease};
+pub use backfill::{BackfillKind, BackfillLease, BackfillStop};
 pub use capacity::{CapacityCatalog, CapacityError, FleetCapacity};
 pub use cordons::{Census, CordonError, CordonRegistry};
 pub use durations::ActionDurations;

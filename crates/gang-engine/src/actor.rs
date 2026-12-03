@@ -1577,10 +1577,12 @@ impl<C: Clock> ControllerActor<C> {
                 self.record_observation(obs);
             }
             Effect::RecordAttempt { operation, attempt } => self.record_attempt(operation, attempt),
-            Effect::BackfillPreemptions(count) => self.backfill_preemptions.add(count, &[]),
+            Effect::BackfillPreemptions { reason, count } => self
+                .backfill_preemptions
+                .add(count, &[KeyValue::new("reason", reason.as_str())]),
             Effect::BackfillFenceRefused { worker, error } => {
                 self.backfill_fence_refused.add(1, &[]);
-                tracing::error!(?worker, %error, "speculative cleanup fence kept the worker paused after replacement cordon failed");
+                tracing::error!(?worker, %error, "registered worker's fleet missing from replacement cordons; closing worker after speculative cleanup timeout");
             }
             Effect::BackfillWastedCpu(cpu) => self.backfill_wasted_cpu.add(cpu.as_secs_f64(), &[]),
             Effect::BackfillHeadStarted { wait, overrun } => {
