@@ -208,10 +208,22 @@ fn open_owned_dir(
     trusted: &Path,
     create: bool,
 ) -> Result<OpenedDir, PathIo> {
-    let absolute = std::path::absolute(path).map_err(PathIo::at("resolve directory", path))?;
     let root = Path::new("/");
     let root_step = open_step(None, root, root)?;
     let root_owner = root_step.stat.st_uid;
+    walk_owned_dir(path, owner, trusted, create, &root_step, root_owner)
+}
+
+fn walk_owned_dir(
+    path: &Path,
+    owner: Uid,
+    trusted: &Path,
+    create: bool,
+    root_step: &Step,
+    root_owner: u32,
+) -> Result<OpenedDir, PathIo> {
+    let absolute = std::path::absolute(path).map_err(PathIo::at("resolve directory", path))?;
+    let root = root_step.path.as_path();
     let mut current = Step {
         directory: root_step
             .directory
@@ -1799,7 +1811,7 @@ mod tests {
     }
 
     #[test]
-    fn require_private_dir_refuses_a_link_whose_ancestor_another_user_owns() -> TestResult {
+    fn directory_walk_refuses_a_link_whose_ancestor_another_user_owns() -> TestResult {
         let root = tempfile::tempdir()?;
         let trusted = fs::canonicalize(root.path())?;
         let target = trusted.join("target");
@@ -1808,15 +1820,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link)?;
         fs::set_permissions(&target, Permissions::from_mode(0o700))?;
 
-        let err = require_private_dir_as(&link, other_uid(), &trusted)
-            .expect_err("another user owns the ancestor");
-        match err {
-            PrivateDirError::Io(e) => {
-                assert_eq!(e.path, trusted);
-                assert_eq!(e.kind(), ErrorKind::PermissionDenied);
-            }
-            other @ PrivateDirError::NotPrivate { .. } => panic!("expected io error, got {other}"),
-        }
+        assert_foreign_directory_refused(&link, &trusted)?;
         Ok(())
     }
 
@@ -1930,11 +1934,22 @@ mod tests {
         Uid::from_raw(rustix::process::geteuid().as_raw().wrapping_add(1))
     }
 
+    fn assert_foreign_directory_refused(path: &Path, foreign: &Path) -> TestResult {
+        let fixture_uid = fs::metadata(foreign)?.uid();
+        let owner = Uid::from_raw(fixture_uid.wrapping_add(1));
+        let root_owner = fixture_uid.wrapping_add(2);
+        let root = Path::new("/");
+        let root_step = open_step(None, root, root)?;
+        let error = walk_owned_dir(path, owner, foreign, true, &root_step, root_owner)
+            .map(|_| ())
+            .expect_err("foreign directory must be refused");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(error.path, foreign);
+        Ok(())
+    }
+
     #[test]
     fn foreign_intermediate_is_refused_before_creation() -> TestResult {
-        if rustix::process::geteuid().as_raw() == 0 {
-            return Ok(());
-        }
         let root = tempfile::tempdir()?;
         let sticky = fs::canonicalize(root.path())?.join("sticky");
         fs::create_dir(&sticky)?;
@@ -1942,19 +1957,13 @@ mod tests {
         let foreign = sticky.join("foreign");
         fs::create_dir(&foreign)?;
         let child = foreign.join("new");
-        let error =
-            ensure_private_dir_as(&child, other_uid(), &foreign).expect_err("foreign owner");
+        assert_foreign_directory_refused(&child, &foreign)?;
         assert!(!child.exists(), "foreign intermediate permitted creation");
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        assert_eq!(error.path, foreign);
         Ok(())
     }
 
     #[test]
     fn parent_component_does_not_erase_foreign_traversal() -> TestResult {
-        if rustix::process::geteuid().as_raw() == 0 {
-            return Ok(());
-        }
         let root = tempfile::tempdir()?;
         let sticky = fs::canonicalize(root.path())?.join("sticky");
         fs::create_dir(&sticky)?;
@@ -1966,10 +1975,7 @@ mod tests {
         fs::create_dir(mine.join("target"))?;
         std::os::unix::fs::symlink("target", mine.join("link"))?;
         let path = foreign.join("..").join("mine").join("link");
-        let error = ensure_private_dir_as(&path, other_uid(), &foreign).expect_err("foreign owner");
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        assert!(error.path == foreign, "foreign traversal was not refused");
-        Ok(())
+        assert_foreign_directory_refused(&path, &foreign)
     }
 
     #[test]
