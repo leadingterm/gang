@@ -13,7 +13,7 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
 use gang_cas::{
-    Compression, DEFAULT_ZSTD_LEVEL, ResourceName, ZstdDecoder, compress_zstd_stream,
+    Compression, DEFAULT_ZSTD_LEVEL, FrameBudget, ResourceName, ZstdDecoder, compress_zstd_stream,
     decompress_zstd_bounded,
 };
 use gang_reapi::google::bytestream::byte_stream_server::{ByteStream, ByteStreamServer};
@@ -87,7 +87,9 @@ struct UploadProgress {
     buffer: UploadBuffer,
     initial_offset: u64,
     wire_offset: i64,
+    // `decoder` precedes `decoder_permit` so libzstd buffers drop before releasing budget bytes.
     decoder: Option<ZstdDecoder>,
+    decoder_permit: Option<BlobPermit>,
 }
 
 /// Shutdown handle for waiting for [`ByteStreamService`] uploads after transport drain.
@@ -313,6 +315,48 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         }
     }
 
+    async fn reserve_decoder_frame(
+        &self,
+        progress: &mut UploadProgress,
+        data: &mut Bytes,
+    ) -> Result<bool, Status> {
+        let Some(decoder) = progress.decoder.as_mut() else {
+            return Ok(true);
+        };
+        let (consumed, required_bytes) = match decoder
+            .prepare_frame(data)
+            .map_err(|error| map_port_error(&error))?
+        {
+            FrameBudget::NeedMore { consumed } => {
+                *data = data.slice(consumed..);
+                return Ok(false);
+            }
+            FrameBudget::Ready {
+                consumed,
+                required_bytes,
+            } => (consumed, required_bytes),
+        };
+        *data = data.slice(consumed..);
+        let reserved = progress
+            .decoder_permit
+            .as_ref()
+            .map_or(0, BlobPermit::bytes);
+        if required_bytes > reserved {
+            let extra = required_bytes - reserved;
+            if let Some(permit) = self.budget.try_acquire(extra)? {
+                merge_permit(&mut progress.decoder_permit, permit);
+            } else {
+                if !progress.buffer.bytes.is_empty() {
+                    let length = progress.buffer.bytes.len();
+                    self.flush_upload(progress, length).await?;
+                }
+                let permit = self.budget.acquire(extra).await?;
+                merge_permit(&mut progress.decoder_permit, permit);
+            }
+        }
+        Ok(true)
+    }
+
     async fn stage_request(
         &self,
         progress: &mut UploadProgress,
@@ -322,6 +366,11 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         let stage_target = stage_target(&self.budget);
         let chunk_size = stage_chunk_size(&self.budget);
         loop {
+            if progress.decoder.is_some()
+                && !self.reserve_decoder_frame(progress, &mut data).await?
+            {
+                return Ok(());
+            }
             let remaining = digest.size().saturating_sub(progress.decoded_offset);
             if progress.decoder.is_none()
                 && u64::try_from(data.len()).unwrap_or(u64::MAX) > remaining
@@ -342,15 +391,16 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             } else {
                 Some(self.reserve_upload(progress, need, stage_target).await?)
             };
-            let (consumed, plain, drain) = if let Some(decoder) = &mut progress.decoder {
+            let (consumed, plain, drain, next_header) = if let Some(decoder) = &mut progress.decoder
+            {
                 let (consumed, plain) = decoder
                     .decode(&data)
                     .map_err(|error| map_port_error(&error))?;
                 let plain = Bytes::copy_from_slice(plain);
                 let drain = !plain.is_empty() && !decoder.frame_complete();
-                (consumed, plain, drain)
+                (consumed, plain, drain, decoder.needs_header())
             } else {
-                (need, data.slice(..need), false)
+                (need, data.slice(..need), false, false)
             };
             let produced = plain.len();
             if u64::try_from(produced).unwrap_or(u64::MAX) > remaining {
@@ -372,7 +422,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             if data.is_empty() && !drain {
                 return Ok(());
             }
-            if consumed == 0 && produced == 0 {
+            if consumed == 0 && produced == 0 && !next_header {
                 return Err(Status::invalid_argument(
                     "compressed upload made no progress",
                 ));
@@ -462,6 +512,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             wire_offset: first_offset,
             decoder: upload_decoder(key.compression, key.digest.size() - offset, &self.budget)
                 .map_err(|error| map_port_error(&error))?,
+            decoder_permit: None,
         };
         if resume_offset > 0 {
             self.flush_upload(&mut progress, 0).await?;
@@ -612,14 +663,20 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         session: Digest,
     ) -> Result<WriteResponse, Status> {
         let mut progress = self.upload_progress(session, key, 0).await?;
+        let wire_len = first.data.len();
+        let mut data = first.data;
         let result = async {
+            if progress.decoder.is_some() {
+                let _ = self.reserve_decoder_frame(&mut progress, &mut data).await?;
+            }
             tokio::time::timeout(self.idle_final_timeout, upload_eof(stream))
                 .await
                 .map_err(|_| stalled_upload_eof())??;
             let body = direct_upload_body(
-                first.data.clone(),
+                data,
                 key.digest.size(),
                 progress.decoder.take(),
+                progress.decoder_permit.take(),
                 self.budget.clone(),
             );
             self.store
@@ -634,7 +691,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
             .await
             .map_err(|error| map_port_error(&error))?;
         Ok(WriteResponse {
-            committed_size: i64::try_from(first.data.len())
+            committed_size: i64::try_from(wire_len)
                 .map_err(|_| Status::out_of_range("chunk length overflow"))?,
         })
     }
@@ -949,73 +1006,134 @@ fn upload_decoder(
     }
 }
 
+fn merge_permit(slot: &mut Option<BlobPermit>, permit: BlobPermit) {
+    if let Some(held) = slot {
+        held.merge(permit);
+    } else {
+        *slot = Some(permit);
+    }
+}
+
+struct DirectUploadState {
+    data: Bytes,
+    // `decoder` precedes `decoder_permit` so libzstd buffers drop before releasing budget.
+    decoder: Option<ZstdDecoder>,
+    decoder_permit: Option<BlobPermit>,
+    decoded_offset: u64,
+    budget: InflightBlobBudget,
+    chunk_permit: Option<BlobPermit>,
+}
+
+impl DirectUploadState {
+    async fn prepare_next_frame(&mut self) -> Result<(), PortError> {
+        let Some(decoder) = &mut self.decoder else {
+            return Ok(());
+        };
+        if !decoder.needs_header() || self.data.is_empty() {
+            return Ok(());
+        }
+        match decoder.prepare_frame(&self.data)? {
+            FrameBudget::NeedMore { consumed } => {
+                self.data = self.data.slice(consumed..);
+            }
+            FrameBudget::Ready {
+                consumed,
+                required_bytes,
+            } => {
+                self.data = self.data.slice(consumed..);
+                let reserved = self.decoder_permit.as_ref().map_or(0, BlobPermit::bytes);
+                if required_bytes > reserved {
+                    let permit = self
+                        .budget
+                        .acquire(required_bytes - reserved)
+                        .await
+                        .map_err(PortError::unavailable)?;
+                    merge_permit(&mut self.decoder_permit, permit);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn direct_upload_body(
     data: Bytes,
     size: u64,
     decoder: Option<ZstdDecoder>,
+    decoder_permit: Option<BlobPermit>,
     budget: InflightBlobBudget,
 ) -> BlobStream {
     let chunk_size = stage_chunk_size(&budget);
-    let chunks = stream::try_unfold(
-        (data, decoder, 0_u64, budget, None::<BlobPermit>),
-        move |(mut data, mut decoder, mut decoded_offset, budget, permit)| async move {
-            drop(permit);
-            loop {
-                let remaining = size.saturating_sub(decoded_offset);
-                let need = if decoder.is_some() {
-                    usize::try_from(remaining)
-                        .unwrap_or(usize::MAX)
-                        .min(chunk_size)
-                } else {
-                    data.len().min(chunk_size)
-                };
-                let mut permit = if remaining == 0 && decoder.is_some() {
-                    None
-                } else {
-                    Some(
-                        budget
-                            .acquire(u64::try_from(need).unwrap_or(u64::MAX))
-                            .await
-                            .map_err(PortError::unavailable)?,
-                    )
-                };
-                let (consumed, plain) = if let Some(decoder) = &mut decoder {
-                    let (consumed, plain) = decoder.decode(&data)?;
-                    (consumed, Bytes::copy_from_slice(plain))
-                } else {
-                    (need, data.slice(..need))
-                };
-                data = data.slice(consumed..);
-                let produced = u64::try_from(plain.len()).unwrap_or(u64::MAX);
-                if produced > remaining {
-                    return Err(PortError::refused(Rejection::DigestMismatch));
-                }
-                decoded_offset += produced;
-                if let Some(held) = &mut permit {
-                    held.shrink(produced);
-                }
-                if !plain.is_empty() {
-                    return Ok(Some((
-                        plain,
-                        (data, decoder, decoded_offset, budget, permit),
-                    )));
-                }
-                if data.is_empty() {
-                    if decoded_offset != size
-                        || decoder
-                            .as_ref()
-                            .is_some_and(|decoder| !decoder.frame_complete())
-                    {
-                        return Err(PortError::refused(Rejection::DigestMismatch));
-                    }
-                    return Ok(None);
-                }
-                if consumed == 0 {
-                    return Err(PortError::refused(Rejection::DigestMismatch));
-                }
+    let state = DirectUploadState {
+        data,
+        decoder,
+        decoder_permit,
+        decoded_offset: 0,
+        budget,
+        chunk_permit: None,
+    };
+    let chunks = stream::try_unfold(state, move |mut state| async move {
+        state.chunk_permit = None;
+        loop {
+            state.prepare_next_frame().await?;
+            let remaining = size.saturating_sub(state.decoded_offset);
+            let need = if state.decoder.is_some() {
+                usize::try_from(remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(chunk_size)
+            } else {
+                state.data.len().min(chunk_size)
+            };
+            let mut permit = if remaining == 0 && state.decoder.is_some() {
+                None
+            } else {
+                Some(
+                    state
+                        .budget
+                        .acquire(u64::try_from(need).unwrap_or(u64::MAX))
+                        .await
+                        .map_err(PortError::unavailable)?,
+                )
+            };
+            let (consumed, plain, next_header) = if let Some(decoder) = &mut state.decoder {
+                let (consumed, plain) = decoder.decode(&state.data)?;
+                (
+                    consumed,
+                    Bytes::copy_from_slice(plain),
+                    decoder.needs_header(),
+                )
+            } else {
+                (need, state.data.slice(..need), false)
+            };
+            state.data = state.data.slice(consumed..);
+            let produced = u64::try_from(plain.len()).unwrap_or(u64::MAX);
+            if produced > remaining {
+                return Err(PortError::refused(Rejection::DigestMismatch));
             }
-        },
-    );
+            state.decoded_offset += produced;
+            if let Some(held) = &mut permit {
+                held.shrink(produced);
+            }
+            if !plain.is_empty() {
+                state.chunk_permit = permit;
+                return Ok(Some((plain, state)));
+            }
+            if state.data.is_empty() {
+                if state.decoded_offset != size
+                    || state
+                        .decoder
+                        .as_ref()
+                        .is_some_and(|decoder| !decoder.frame_complete())
+                {
+                    return Err(PortError::refused(Rejection::DigestMismatch));
+                }
+                return Ok(None);
+            }
+            if consumed == 0 && !next_header {
+                return Err(PortError::refused(Rejection::DigestMismatch));
+            }
+        }
+    });
     BlobStream {
         size,
         chunks: Box::pin(chunks),
@@ -1511,7 +1629,23 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_compressed_writes_account_for_expansion() {
-        let budget = InflightBlobBudget::new(NonZeroBytes::kib(64));
+        let sample = Bytes::from(vec![41; 512 * 1024]);
+        let sample_wire = compress_zstd(&sample, DEFAULT_ZSTD_LEVEL).expect("compress sample");
+        let mut probe = gang_cas::ZstdDecoder::new(
+            sample.len() as u64,
+            NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
+        )
+        .expect("probe decoder");
+        let gang_cas::FrameBudget::Ready {
+            required_bytes: decoder_bytes,
+            ..
+        } = probe.prepare_frame(&sample_wire).expect("frame header")
+        else {
+            panic!("complete frame must yield decoder budget");
+        };
+        let budget = InflightBlobBudget::new(
+            NonZeroBytes::new(gang_types::Bytes::new(decoder_bytes + 64 * 1024)).expect("budget"),
+        );
         let store = Arc::new(BudgetedStore {
             inner: MemoryContentStore::new(),
             budget: budget.clone(),
@@ -1963,7 +2097,11 @@ mod tests {
 
     async fn check_resume_offsets(compression: Compression) {
         let store = Arc::new(MemoryContentStore::new());
-        let (channel, _budget, handle) = spawn_service(Arc::clone(&store), 4096, 64).await;
+        let budget_bytes = match compression {
+            Compression::Identity => 4096,
+            Compression::Zstd => 256 * 1024,
+        };
+        let (channel, _budget, handle) = spawn_service(Arc::clone(&store), budget_bytes, 64).await;
         let mut client = ByteStreamClient::new(channel);
         let payload = Bytes::from_static(b"hello-resumable-bytestream-payload");
         let digest = Digest::from_bytes(&payload);
@@ -2125,7 +2263,7 @@ mod tests {
     #[tokio::test]
     async fn write_zstd_rejects_bomb_and_short_circuits_empty() {
         let store = Arc::new(MemoryContentStore::new());
-        let (channel, budget, handle) = spawn_service(Arc::clone(&store), 4096, 64).await;
+        let (channel, budget, handle) = spawn_service(Arc::clone(&store), 1024 * 1024, 64).await;
         let mut client = ByteStreamClient::new(channel);
 
         // ZSTD upload works, and ZSTD size+1 bomb is rejected with INVALID_ARGUMENT.
@@ -2551,7 +2689,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(30), async {
             for compression in [Compression::Identity, Compression::Zstd] {
                 for length in [16 * 1024, 256 * 1024, super::STAGE_CHUNK_BYTES] {
-                    let capacity = u64::try_from(length.max(1024 * 1024)).expect("capacity");
+                    let capacity = match compression {
+                        Compression::Identity => u64::try_from(length.max(1024 * 1024)),
+                        Compression::Zstd => u64::try_from(length * 2 + 2 * 1024 * 1024),
+                    }
+                    .expect("capacity");
                     let upload = CountedUpload::new(capacity, false).await;
                     let payload = upload_payload(length, 11);
                     let digest = Digest::from_bytes(&payload);
@@ -3208,8 +3350,26 @@ mod tests {
     async fn saturated_publication_failure_preserves_monotonic_status() {
         tokio::time::timeout(Duration::from_secs(10), async {
             for compression in [Compression::Identity, Compression::Zstd] {
-                let upload = CountedUpload::new(1, true).await;
                 let payload = Bytes::from_static(b"abc");
+                let wire = upload_bytes(compression, payload.slice(1..));
+                let capacity = match compression {
+                    Compression::Identity => 1,
+                    Compression::Zstd => {
+                        let mut probe = gang_cas::ZstdDecoder::new(
+                            2,
+                            NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
+                        )
+                        .expect("probe");
+                        let gang_cas::FrameBudget::Ready { required_bytes, .. } =
+                            probe.prepare_frame(&wire).expect("frame header")
+                        else {
+                            panic!("complete frame");
+                        };
+                        // Leave exact `upload_chunk_size` (64 KiB) so any retained tail saturates replay.
+                        required_bytes + 64 * 1024
+                    }
+                };
+                let upload = CountedUpload::new(capacity, true).await;
                 let name = ResourceName::upload(
                     "",
                     "saturated-retry",
@@ -3233,13 +3393,12 @@ mod tests {
                     seeded.committed_size, 1,
                     "acknowledge the durable prefix before failure"
                 );
-                let wire = upload_bytes(compression, payload.slice(1..));
                 let error = client
                     .write(stream::iter(upload_requests(&name, &wire, 1, 1)))
                     .await
                     .expect_err("publication fails after releasing the full tail");
                 assert_eq!(error.code(), Code::Unavailable);
-                assert_eq!(upload.budget.available(), 1);
+                assert_eq!(upload.budget.available(), capacity);
                 let session = Digest::from_bytes(name.as_bytes());
                 assert_eq!(
                     upload
@@ -3398,7 +3557,11 @@ mod tests {
     async fn concurrent_multiframe_uploads_release_tight_budgets() {
         tokio::time::timeout(Duration::from_secs(15), async {
             for compression in [Compression::Identity, Compression::Zstd] {
-                let upload = CountedUpload::new(64 * 1024, false).await;
+                let capacity = match compression {
+                    Compression::Identity => 64 * 1024,
+                    Compression::Zstd => 768 * 1024,
+                };
+                let upload = CountedUpload::new(capacity, false).await;
                 let first = upload_payload(256 * 1024, 29);
                 let second = upload_payload(256 * 1024, 31);
                 let write = |payload: Bytes, id: &'static str| {
@@ -3458,14 +3621,16 @@ mod tests {
             drop(buffer);
             assert_eq!(upload.budget.available(), upload.budget.capacity());
 
+            let upload_e2e = CountedUpload::new(768 * 1024, false).await;
+            assert_eq!(super::stage_target(&upload_e2e.budget), 512 * 1024);
             let name = ResourceName::upload("", "non-pow2-zstd", Compression::Zstd, digest)
                 .expect("name")
                 .to_string();
-            ByteStreamClient::new(upload.channel.clone())
+            ByteStreamClient::new(upload_e2e.channel.clone())
                 .write(stream::iter(upload_requests(&name, &wire, 8 * 1024, 0)))
                 .await
                 .expect("non-power-of-two zstd upload");
-            upload.assert_stored(&payload);
+            upload_e2e.assert_stored(&payload);
         })
         .await
         .expect("non-power-of-two zstd deadline");
@@ -3475,7 +3640,11 @@ mod tests {
     async fn resumed_upload_replays_with_a_one_byte_budget() {
         tokio::time::timeout(Duration::from_secs(10), async {
             for compression in [Compression::Identity, Compression::Zstd] {
-                let upload = CountedUpload::new(1, false).await;
+                let capacity = match compression {
+                    Compression::Identity => 1,
+                    Compression::Zstd => 256 * 1024,
+                };
+                let upload = CountedUpload::new(capacity, false).await;
                 let payload = Bytes::from_static(b"abc");
                 let digest = Digest::from_bytes(&payload);
                 let name = ResourceName::upload("", "one-byte", compression, digest)

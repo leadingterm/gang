@@ -31,9 +31,165 @@ const STREAMING_MIN_WINDOW_LOG: u32 = 23;
 /// `ZSTD_WINDOWLOG_LIMIT_DEFAULT`) so large blobs never widen the decoder past libzstd's default.
 const STREAMING_MAX_WINDOW_LOG: u32 = 27;
 
+/// Upper bound on libzstd's fixed `ZSTD_DCtx` allocation (verified by unit test against
+/// `ZSTD_sizeof_DCtx`).
+const ZSTD_DCTX_FIXED_BYTES: u64 = 160 * 1024;
+
+const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+const ZSTD_SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0;
+const ZSTD_SKIPPABLE_MAGIC_START: u32 = 0x184D_2A50;
+const ZSTD_MAX_HEADER_BYTES: usize = 18;
+const ZSTD_SKIPPABLE_HEADER_BYTES: usize = 8;
+const ZSTD_WINDOW_LOG_MIN: u32 = 10;
+const ZSTD_WINDOW_LOG_MAX: u32 = 31;
+
 fn streaming_window_log(decoded_size: u64) -> u32 {
     let log = u64::BITS - decoded_size.saturating_sub(1).leading_zeros();
     log.clamp(STREAMING_MIN_WINDOW_LOG, STREAMING_MAX_WINDOW_LOG)
+}
+
+/// Exact dynamic `inBuff + outBuff` bytes libzstd allocates in `ZSTD_decompressStream`
+/// (`zstd_decompress.c`: `neededInBuffSize + neededOutBuffSize`).
+fn streaming_frame_buffer_bytes(effective_window: u64, frame_content_size: Option<u64>) -> u64 {
+    let block = effective_window.min(128 * 1024);
+    let in_buf = block.max(4);
+    let ring_buf = effective_window
+        .saturating_add(block.saturating_mul(2))
+        .saturating_add(64);
+    let out_buf = frame_content_size.map_or(ring_buf, |fcs| fcs.min(ring_buf));
+    in_buf.saturating_add(out_buf)
+}
+
+enum HeaderParse {
+    NeedMore(usize),
+    Skippable,
+    Frame {
+        window_size: u64,
+        frame_content_size: Option<u64>,
+    },
+}
+
+fn is_valid_magic_prefix(buf: &[u8]) -> bool {
+    let zstd = ZSTD_MAGIC.to_le_bytes();
+    if buf
+        .iter()
+        .zip(zstd)
+        .all(|(byte, expected)| *byte == expected)
+    {
+        return true;
+    }
+    let skippable = ZSTD_SKIPPABLE_MAGIC_START.to_le_bytes();
+    buf.iter().enumerate().all(|(index, byte)| {
+        if index == 0 {
+            (*byte & 0xF0) == skippable[0]
+        } else {
+            *byte == skippable[index]
+        }
+    })
+}
+
+fn parse_zstd_header(buf: &[u8]) -> Result<HeaderParse, PortError> {
+    if buf.is_empty() {
+        return Ok(HeaderParse::NeedMore(5));
+    }
+    if buf.len() < 4 {
+        if !is_valid_magic_prefix(buf) {
+            return Err(PortError::refused(Rejection::DigestMismatch));
+        }
+        return Ok(HeaderParse::NeedMore(4));
+    }
+    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if (magic & ZSTD_SKIPPABLE_MAGIC_MASK) == ZSTD_SKIPPABLE_MAGIC_START {
+        if buf.len() < ZSTD_SKIPPABLE_HEADER_BYTES {
+            return Ok(HeaderParse::NeedMore(ZSTD_SKIPPABLE_HEADER_BYTES));
+        }
+        return Ok(HeaderParse::Skippable);
+    }
+    if magic != ZSTD_MAGIC {
+        return Err(PortError::refused(Rejection::DigestMismatch));
+    }
+    if buf.len() < 5 {
+        return Ok(HeaderParse::NeedMore(5));
+    }
+    let fhd = buf[4];
+    if (fhd & 0x08) != 0 {
+        return Err(PortError::refused(Rejection::DigestMismatch));
+    }
+    let did_size = [0, 1, 2, 4][usize::from(fhd & 0b11)];
+    let single_segment = (fhd >> 5) & 1 != 0;
+    let fcs_size = match (fhd >> 6, single_segment) {
+        (0, false) => 0,
+        (0, true) => 1,
+        (1, _) => 2,
+        (2, _) => 4,
+        _ => 8,
+    };
+    let window_desc_size = usize::from(!single_segment);
+    let header_len = 5 + window_desc_size + did_size + fcs_size;
+    if buf.len() < header_len {
+        return Ok(HeaderParse::NeedMore(header_len));
+    }
+    let mut pos = 5;
+    let mut window_size = 0_u64;
+    if !single_segment {
+        let wl = buf[pos];
+        pos += 1;
+        let window_log = u32::from(wl >> 3) + ZSTD_WINDOW_LOG_MIN;
+        if window_log > ZSTD_WINDOW_LOG_MAX {
+            return Err(PortError::refused(Rejection::DigestMismatch));
+        }
+        let base = 1_u64 << window_log;
+        window_size = base + (base >> 3) * u64::from(wl & 0b111);
+    }
+    pos += did_size;
+    let frame_content_size = match fcs_size {
+        0 => None,
+        1 => Some(u64::from(buf[pos])),
+        2 => Some(u64::from(u16::from_le_bytes([buf[pos], buf[pos + 1]])) + 256),
+        4 => Some(u64::from(u32::from_le_bytes([
+            buf[pos],
+            buf[pos + 1],
+            buf[pos + 2],
+            buf[pos + 3],
+        ]))),
+        _ => Some(u64::from_le_bytes([
+            buf[pos],
+            buf[pos + 1],
+            buf[pos + 2],
+            buf[pos + 3],
+            buf[pos + 4],
+            buf[pos + 5],
+            buf[pos + 6],
+            buf[pos + 7],
+        ])),
+    };
+    if single_segment {
+        window_size = frame_content_size.unwrap_or(0);
+    }
+    Ok(HeaderParse::Frame {
+        window_size,
+        frame_content_size,
+    })
+}
+
+/// Result of inspecting incoming compressed bytes at a ZSTD frame boundary before decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBudget {
+    /// More header bytes are needed before the frame header is complete; `consumed` prefix bytes
+    /// were buffered by the decoder.
+    NeedMore {
+        /// Number of prefix bytes from `input` buffered by the decoder.
+        consumed: usize,
+    },
+    /// The frame header is parsed and validated; the caller must hold at least `required_bytes`
+    /// of memory budget (fixed decoder state plus active frame buffers) before decoding the
+    /// remaining input after `consumed` bytes.
+    Ready {
+        /// Number of prefix bytes from `input` buffered by the decoder (zero when unsplit).
+        consumed: usize,
+        /// Total memory budget in bytes required by this decoder for the active frame.
+        required_bytes: u64,
+    },
 }
 
 /// Transport compression format supported by Gang CAS streams and batch RPCs.
@@ -163,41 +319,186 @@ fn finish_encoder(encoder: &mut Encoder<'static>, scratch: &mut [u8]) -> Result<
 /// A resumed compressed upload starts a fresh decoder at its decoded prefix offset.
 /// Digest verification belongs to the complete canonical byte stream, not this suffix.
 pub struct ZstdDecoder {
-    decoder: Decoder<'static>,
+    decoder: Option<Decoder<'static>>,
     scratch: Vec<u8>,
+    scratch_cap: usize,
     decoded_bytes: u64,
     limit: u64,
     frame_remaining: usize,
     started: bool,
+    header_buf: [u8; ZSTD_MAX_HEADER_BYTES],
+    header_len: usize,
+    header_pos: usize,
+    awaiting_header: bool,
+    allocated_frame_bytes: u64,
 }
 
 impl ZstdDecoder {
     /// Creates a decoder that rejects output beyond `limit`, emitting at most `chunk_size`
     /// bytes per step.
     ///
+    /// Underlying libzstd context and scratch buffers are allocated lazily on first decode so
+    /// callers can inspect frame headers via [`Self::prepare_frame`] and reserve memory before
+    /// allocating decoder state.
+    ///
     /// # Errors
     /// Returns a backend error if ZSTD initialization fails.
     pub fn new(limit: u64, chunk_size: std::num::NonZeroUsize) -> Result<Self, PortError> {
-        let mut decoder = Decoder::new().map_err(PortError::backend)?;
-        decoder
-            .set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
-                streaming_window_log(limit),
-            ))
-            .map_err(PortError::backend)?;
+        let scratch_cap = chunk_size
+            .get()
+            .min(STREAM_CHUNK_BYTES)
+            .min(usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX));
         Ok(Self {
-            decoder,
-            scratch: vec![
-                0;
-                chunk_size
-                    .get()
-                    .min(STREAM_CHUNK_BYTES)
-                    .min(usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX))
-            ],
+            decoder: None,
+            scratch: Vec::new(),
+            scratch_cap,
             decoded_bytes: 0,
             limit,
             frame_remaining: 0,
             started: false,
+            header_buf: [0; ZSTD_MAX_HEADER_BYTES],
+            header_len: 0,
+            header_pos: 0,
+            awaiting_header: true,
+            allocated_frame_bytes: 0,
         })
+    }
+
+    /// Fixed memory cost of this decoder's libzstd context and scratch buffer, excluding
+    /// per-frame window and streaming buffers.
+    #[must_use]
+    pub const fn fixed_state_bytes(&self) -> u64 {
+        ZSTD_DCTX_FIXED_BYTES + self.scratch_cap as u64
+    }
+
+    /// Total memory budget (fixed state plus largest seen frame buffers) required so far.
+    #[must_use]
+    pub const fn required_memory_bytes(&self) -> u64 {
+        self.fixed_state_bytes()
+            .saturating_add(self.allocated_frame_bytes)
+    }
+
+    /// Whether the decoder is positioned at a frame boundary and needs [`Self::prepare_frame`]
+    /// on the next non-empty input before decoding.
+    #[must_use]
+    pub const fn needs_header(&self) -> bool {
+        self.awaiting_header
+    }
+
+    /// Inspects incoming compressed bytes at a frame boundary before decoding.
+    ///
+    /// Buffers split frame headers (at most 18 bytes) until complete, validates the declared
+    /// window against the decoder's streaming limit, and returns the total memory budget
+    /// (fixed decoder state plus active frame buffers) required before calling [`Self::decode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Rejected`] with [`Rejection::DigestMismatch`] on malformed headers or
+    /// frames declaring a window above the streaming limit.
+    pub fn prepare_frame(&mut self, input: &[u8]) -> Result<FrameBudget, PortError> {
+        if !self.awaiting_header {
+            return Ok(FrameBudget::Ready {
+                consumed: 0,
+                required_bytes: self.required_memory_bytes(),
+            });
+        }
+        if input.is_empty() {
+            return Ok(FrameBudget::NeedMore { consumed: 0 });
+        }
+        if self.header_len == 0 {
+            match parse_zstd_header(input)? {
+                HeaderParse::NeedMore(_) => {
+                    let take = input.len().min(ZSTD_MAX_HEADER_BYTES);
+                    self.header_buf[..take].copy_from_slice(&input[..take]);
+                    self.header_len = take;
+                    self.header_pos = 0;
+                    return Ok(FrameBudget::NeedMore { consumed: take });
+                }
+                HeaderParse::Skippable => {
+                    self.awaiting_header = false;
+                    return Ok(FrameBudget::Ready {
+                        consumed: 0,
+                        required_bytes: self.required_memory_bytes(),
+                    });
+                }
+                HeaderParse::Frame {
+                    window_size,
+                    frame_content_size,
+                } => {
+                    self.accept_frame_window(window_size, frame_content_size)?;
+                    self.awaiting_header = false;
+                    return Ok(FrameBudget::Ready {
+                        consumed: 0,
+                        required_bytes: self.required_memory_bytes(),
+                    });
+                }
+            }
+        }
+
+        let mut consumed = 0;
+        loop {
+            match parse_zstd_header(&self.header_buf[..self.header_len])? {
+                HeaderParse::NeedMore(wanted) => {
+                    let missing = wanted.saturating_sub(self.header_len);
+                    let remaining = &input[consumed..];
+                    if remaining.is_empty() {
+                        return Ok(FrameBudget::NeedMore { consumed });
+                    }
+                    let take = missing.min(remaining.len());
+                    self.header_buf[self.header_len..self.header_len + take]
+                        .copy_from_slice(&remaining[..take]);
+                    self.header_len += take;
+                    consumed += take;
+                }
+                HeaderParse::Skippable => {
+                    self.awaiting_header = false;
+                    return Ok(FrameBudget::Ready {
+                        consumed,
+                        required_bytes: self.required_memory_bytes(),
+                    });
+                }
+                HeaderParse::Frame {
+                    window_size,
+                    frame_content_size,
+                } => {
+                    self.accept_frame_window(window_size, frame_content_size)?;
+                    self.awaiting_header = false;
+                    return Ok(FrameBudget::Ready {
+                        consumed,
+                        required_bytes: self.required_memory_bytes(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn accept_frame_window(
+        &mut self,
+        window_size: u64,
+        frame_content_size: Option<u64>,
+    ) -> Result<(), PortError> {
+        let effective_window = window_size.max(1_u64 << ZSTD_WINDOW_LOG_MIN);
+        let max_window = 1_u64 << streaming_window_log(self.limit);
+        if effective_window > max_window {
+            return Err(PortError::refused(Rejection::DigestMismatch));
+        }
+        let frame_bytes = streaming_frame_buffer_bytes(effective_window, frame_content_size);
+        self.allocated_frame_bytes = self.allocated_frame_bytes.max(frame_bytes);
+        Ok(())
+    }
+
+    fn ensure_initialized(&mut self) -> Result<(), PortError> {
+        if self.decoder.is_none() {
+            let mut decoder = Decoder::new().map_err(PortError::backend)?;
+            decoder
+                .set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+                    streaming_window_log(self.limit),
+                ))
+                .map_err(PortError::backend)?;
+            self.scratch = vec![0; self.scratch_cap];
+            self.decoder = Some(decoder);
+        }
+        Ok(())
     }
 
     /// Consumes part of `input` and returns its consumed length and bounded decoded output.
@@ -207,23 +508,64 @@ impl ZstdDecoder {
     /// # Errors
     /// Rejects malformed data and output exceeding the configured limit.
     pub fn decode<'a>(&'a mut self, input: &[u8]) -> Result<(usize, &'a [u8]), PortError> {
+        let has_buffered = self.header_pos < self.header_len;
         // Empty input can drain pending output, but at a boundary it must not start
         // waiting for another frame header and invalidate the completed frame.
-        if input.is_empty() && (!self.started || self.frame_complete()) {
+        if input.is_empty() && !has_buffered && (!self.started || self.frame_complete()) {
             return Ok((0, &[]));
         }
-        self.started |= !input.is_empty();
-        let mut in_buf = InBuffer::around(input);
+        self.started |= !input.is_empty() || has_buffered;
+        self.ensure_initialized()?;
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Err(PortError::backend("zstd decoder failed to initialize"));
+        };
         let allow = allowed_write_len(
             self.decoded_bytes,
             self.limit.saturating_add(1),
             self.scratch.len(),
         );
         let mut out_buf = OutBuffer::around(&mut self.scratch[..allow]);
-        self.frame_remaining = self
-            .decoder
-            .run(&mut in_buf, &mut out_buf)
-            .map_err(map_zstd_decode_err)?;
+
+        while self.header_pos < self.header_len {
+            let mut hdr_in = InBuffer::around(&self.header_buf[self.header_pos..self.header_len]);
+            self.frame_remaining = decoder
+                .run(&mut hdr_in, &mut out_buf)
+                .map_err(map_zstd_decode_err)?;
+            self.header_pos += hdr_in.pos();
+            if self.header_pos == self.header_len {
+                self.header_pos = 0;
+                self.header_len = 0;
+            }
+            if out_buf.pos() > 0 || hdr_in.pos() == 0 {
+                break;
+            }
+        }
+        if self.started && self.frame_remaining == 0 && self.header_pos == self.header_len {
+            self.awaiting_header = true;
+        }
+
+        let mut consumed = 0;
+        if self.header_pos == self.header_len
+            && (!self.awaiting_header || !has_buffered)
+            && out_buf.pos() < allow
+            && !input.is_empty()
+        {
+            let mut in_buf = InBuffer::around(input);
+            self.frame_remaining = decoder
+                .run(&mut in_buf, &mut out_buf)
+                .map_err(map_zstd_decode_err)?;
+            consumed = in_buf.pos();
+            self.awaiting_header = self.frame_remaining == 0;
+        } else if self.header_pos == self.header_len && input.is_empty() && out_buf.pos() == 0 {
+            let mut in_buf = InBuffer::around(&[]);
+            self.frame_remaining = decoder
+                .run(&mut in_buf, &mut out_buf)
+                .map_err(map_zstd_decode_err)?;
+            if self.frame_remaining == 0 {
+                self.awaiting_header = true;
+            }
+        }
+
         let produced = out_buf.pos();
         self.decoded_bytes = self
             .decoded_bytes
@@ -231,13 +573,13 @@ impl ZstdDecoder {
         if self.decoded_bytes > self.limit {
             return Err(PortError::refused(Rejection::DigestMismatch));
         }
-        Ok((in_buf.pos(), &self.scratch[..produced]))
+        Ok((consumed, &self.scratch[..produced]))
     }
 
     /// Whether at least one complete frame has been received with no incomplete trailing frame.
     #[must_use]
     pub fn frame_complete(&self) -> bool {
-        self.started && self.frame_remaining == 0
+        self.started && self.frame_remaining == 0 && self.header_len == 0
     }
 }
 
@@ -506,6 +848,75 @@ mod tests {
             ),
             "expected Rejection::DigestMismatch, got {result:?}"
         );
+    }
+
+    #[test]
+    fn prepare_frame_bounds_fixed_state_and_window_for_split_and_sized_frames() {
+        let actual_dctx = zstd::zstd_safe::DCtx::create().sizeof() as u64;
+        assert!(
+            actual_dctx <= super::ZSTD_DCTX_FIXED_BYTES,
+            "ZSTD_DCTX_FIXED_BYTES ({}) must cover ZSTD_sizeof_DCtx ({actual_dctx})",
+            super::ZSTD_DCTX_FIXED_BYTES
+        );
+
+        let chunk = std::num::NonZeroUsize::MIN.saturating_add(64 * 1024 - 1);
+
+        // Unsized 8 MiB window frame fed 1 byte at a time: reserves full 8 MiB window + buffers.
+        let mut unsized_decoder = super::ZstdDecoder::new(1, chunk).expect("decoder");
+        let unsized_frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x68, 9, 0, 0, b'x'];
+        for byte in &unsized_frame[..5] {
+            assert_eq!(
+                unsized_decoder
+                    .prepare_frame(std::slice::from_ref(byte))
+                    .expect("prefix byte"),
+                super::FrameBudget::NeedMore { consumed: 1 }
+            );
+            assert!(unsized_decoder.decoder.is_none());
+        }
+        let super::FrameBudget::Ready {
+            consumed,
+            required_bytes,
+        } = unsized_decoder
+            .prepare_frame(&unsized_frame[5..])
+            .expect("header ready")
+        else {
+            panic!("expected header ready");
+        };
+        assert_eq!(consumed, 1);
+        assert!(required_bytes > 8 * 1024 * 1024);
+        assert!(unsized_decoder.decoder.is_none());
+        let (dec_consumed, plain) = unsized_decoder
+            .decode(&unsized_frame[6..])
+            .expect("decode split frame");
+        assert_eq!(dec_consumed, 4);
+        assert_eq!(plain, b"x");
+        assert!(unsized_decoder.frame_complete());
+
+        // Frame with explicit content size (1 byte) and 8 MiB window: bounded by content size.
+        let mut sized_decoder = super::ZstdDecoder::new(1, chunk).expect("decoder");
+        // fhd: fcs_flag = 1 (2-byte fcs = raw + 256 -> not 1 byte), single_segment = 0,
+        // wait: use single_segment = 0 with fcs_flag = 1 (256-byte content size) + 8 MiB window.
+        let sized_header = [0x28, 0xb5, 0x2f, 0xfd, 0x40, 0x68, 0x00, 0x00];
+        let super::FrameBudget::Ready {
+            consumed,
+            required_bytes: sized_bytes,
+        } = sized_decoder
+            .prepare_frame(&sized_header)
+            .expect("sized header")
+        else {
+            panic!("expected sized header ready");
+        };
+        assert_eq!(consumed, 0);
+        assert!(
+            sized_bytes < 512 * 1024,
+            "content-sized frame should not reserve 8 MiB window: {sized_bytes}"
+        );
+
+        // Oversized window (16 MiB on 1-byte limit) is refused before decoder allocation.
+        let mut rejected = super::ZstdDecoder::new(1, chunk).expect("decoder");
+        let oversized_frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x70, 9, 0, 0, b'x'];
+        assert_digest_mismatch(&rejected.prepare_frame(&oversized_frame));
+        assert!(rejected.decoder.is_none());
     }
 
     #[tokio::test]

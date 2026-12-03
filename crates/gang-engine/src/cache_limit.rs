@@ -723,6 +723,213 @@ mod tests {
         );
     }
 
+    fn probe_zstd_window(digest: Digest, wire: &[u8]) -> u64 {
+        let mut probe = gang_cas::ZstdDecoder::new(
+            digest.size(),
+            NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
+        )
+        .expect("probe decoder");
+        let gang_cas::FrameBudget::Ready { required_bytes, .. } =
+            probe.prepare_frame(wire).expect("frame header")
+        else {
+            panic!("complete frame must yield decoder budget");
+        };
+        required_bytes
+    }
+
+    fn zstd_write_fixture(
+        capacity: NonZeroBytes,
+        wait_ms: u64,
+        meter: &Meter,
+    ) -> (
+        Router,
+        Arc<TestClock>,
+        Arc<MemoryContentStore>,
+        InflightBlobBudget,
+    ) {
+        let mut config = EngineConfig {
+            max_inflight_blob_bytes: capacity,
+            ..Default::default()
+        };
+        config.cache_admission.wait_timeout = CacheAdmissionWait::from_units(wait_ms);
+        let clock = Arc::new(TestClock::default());
+        let store = Arc::new(MemoryContentStore::new());
+        let budget = InflightBlobBudget::new(capacity);
+        let admission = Arc::new(CacheAdmission::with_meter(
+            &config,
+            clock.clone(),
+            &budget,
+            meter,
+        ));
+        let service = ByteStreamService::with_defaults(
+            Arc::clone(&store),
+            Arc::new(MemoryUploadSessionStore::default()),
+            budget.with_admission(&admission).for_streaming(),
+        );
+        let router = Routes::new(service.into_server())
+            .into_axum_router()
+            .layer(axum::middleware::from_fn_with_state(admission, admit));
+        (router, clock, store, budget)
+    }
+
+    #[tokio::test]
+    async fn compressed_write_reserves_decoder_window_and_refuses_when_budget_full() {
+        let payload = Bytes::from_static(b"compressed-window-budget");
+        let digest = Digest::from_bytes(&payload);
+        let wire = Bytes::from(
+            zstd::stream::encode_all(payload.as_ref(), gang_cas::DEFAULT_ZSTD_LEVEL)
+                .expect("streaming zstd frame"),
+        );
+        let window_bytes = probe_zstd_window(digest, &wire);
+        assert!(window_bytes > 2 * 1024 * 1024);
+
+        let capacity =
+            NonZeroBytes::new((window_bytes + 64 * 1024).into()).expect("nonzero capacity");
+        let samples = Samples::default();
+        let provider = samples.provider();
+        let (router, clock, store, budget) =
+            zstd_write_fixture(capacity, 50, &provider.meter("gang.cache.admission"));
+
+        // 1. Start the first compressed Write with the frame header and hold it open.
+        let split = 8.min(wire.len());
+        let (send_first, recv_first) =
+            futures::channel::mpsc::unbounded::<Result<Bytes, Infallible>>();
+        send_first
+            .unbounded_send(Ok(frame_message(&WriteRequest {
+                resource_name: format!("uploads/win-1/compressed-blobs/zstd/{digest}"),
+                write_offset: 0,
+                data: wire.slice(..split),
+                finish_write: false,
+            })))
+            .expect("send first header");
+        let mut first = std::pin::pin!(router.clone().oneshot(grpc_request(
+            BYTESTREAM_WRITE,
+            Body::from_stream(recv_first)
+        )));
+        assert!(poll!(first.as_mut()).is_pending());
+        assert!(budget.granted() >= window_bytes);
+
+        // 2. A second concurrent compressed Write waits on the admitted lane and expires
+        //    at wait_timeout without polling further payload frames.
+        let polls = Arc::new(AtomicU64::new(0));
+        let polls_ref = Arc::clone(&polls);
+        let second_first = frame_message(&WriteRequest {
+            resource_name: format!("uploads/win-2/compressed-blobs/zstd/{digest}"),
+            write_offset: 0,
+            data: wire.slice(..split),
+            finish_write: false,
+        });
+        let second_rest = frame_message(&WriteRequest {
+            resource_name: String::new(),
+            write_offset: i64::try_from(split).expect("offset"),
+            data: wire.slice(split..),
+            finish_write: true,
+        });
+        let second_body = Body::from_stream(
+            stream::iter([Ok::<_, Infallible>(second_first)]).chain(stream::once(async move {
+                polls_ref.fetch_add(1, Ordering::Relaxed);
+                Ok(second_rest)
+            })),
+        );
+        let mut second = std::pin::pin!(
+            router
+                .clone()
+                .oneshot(grpc_request(BYTESTREAM_WRITE, second_body))
+        );
+        assert!(poll!(second.as_mut()).is_pending());
+        clock.advance(Duration::from_millis(49));
+        assert!(poll!(second.as_mut()).is_pending());
+        clock.advance(Duration::from_millis(1));
+        let Poll::Ready(Ok(refused)) = poll!(second.as_mut()) else {
+            panic!("second compressed Write did not expire at wait_timeout");
+        };
+        assert_retry(&refused);
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+        provider.force_flush().expect("collect refusal");
+        samples.assert_refusal("streaming", "bytes", "expired");
+
+        // 3. Complete the first Write and verify its window bytes are returned.
+        send_first
+            .unbounded_send(Ok(frame_message(&WriteRequest {
+                resource_name: String::new(),
+                write_offset: i64::try_from(split).expect("offset"),
+                data: wire.slice(split..),
+                finish_write: true,
+            })))
+            .expect("send first remainder");
+        drop(send_first);
+        let Poll::Ready(Ok(mut response)) = poll!(first.as_mut()) else {
+            panic!("first compressed Write did not complete");
+        };
+        assert_admitted(&response);
+        let uploaded: WriteResponse = expect_message(response.body_mut()).await;
+        assert_eq!(
+            uploaded.committed_size,
+            i64::try_from(wire.len()).expect("wire len")
+        );
+        assert!(store.contains(digest));
+        drop(response);
+        assert_eq!(budget.granted(), 0);
+        assert_eq!(budget.available(), budget.capacity());
+    }
+
+    #[tokio::test]
+    async fn compressed_write_completes_when_window_fits_and_rejects_oversized_window() {
+        let payload = Bytes::from_static(b"second-fits-now");
+        let digest = Digest::from_bytes(&payload);
+        let wire = Bytes::from(
+            zstd::stream::encode_all(payload.as_ref(), gang_cas::DEFAULT_ZSTD_LEVEL)
+                .expect("streaming zstd frame"),
+        );
+        let window_bytes = probe_zstd_window(digest, &wire);
+        let capacity =
+            NonZeroBytes::new((window_bytes + 64 * 1024).into()).expect("nonzero capacity");
+        let (router, _, store, budget) =
+            zstd_write_fixture(capacity, 50, &global::meter("gang.cache.admission"));
+
+        let fits = router
+            .clone()
+            .oneshot(grpc_request(
+                BYTESTREAM_WRITE,
+                Body::from(frame_message(&WriteRequest {
+                    resource_name: format!("uploads/win-fit/compressed-blobs/zstd/{digest}"),
+                    write_offset: 0,
+                    data: wire,
+                    finish_write: true,
+                })),
+            ))
+            .await
+            .expect("compressed Write that fits");
+        assert_admitted(&fits);
+        assert!(store.contains(digest));
+        drop(fits);
+        assert_eq!(budget.granted(), 0);
+        assert_eq!(budget.available(), budget.capacity());
+
+        // A frame declaring a window above streaming_window_log (16 MiB on 1-byte blob) is refused.
+        let one_digest = Digest::from_bytes(b"x");
+        let oversized = Bytes::from_static(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0x70, 9, 0, 0, b'x']);
+        let rejected = router
+            .oneshot(grpc_request(
+                BYTESTREAM_WRITE,
+                Body::from(frame_message(&WriteRequest {
+                    resource_name: format!("uploads/win-over/compressed-blobs/zstd/{one_digest}"),
+                    write_offset: 0,
+                    data: oversized,
+                    finish_write: true,
+                })),
+            ))
+            .await
+            .expect("oversized window response");
+        assert_eq!(
+            Status::from_header_map(rejected.headers())
+                .expect("status")
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(budget.granted(), 0);
+    }
+
     #[tokio::test]
     async fn cache_body_deadline_releases_slots_and_bytes_before_and_after_header() {
         for (with_prefix, client, seconds) in [
