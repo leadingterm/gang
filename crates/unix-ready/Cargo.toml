@@ -5,10 +5,6 @@ license.workspace = true
 publish.workspace = true
 version.workspace = true
 
-[package.metadata.architecture]
-ring = "0_kernel"
-tier = 2
-
 [lints]
 workspace = true
 
