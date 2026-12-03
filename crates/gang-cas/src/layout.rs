@@ -8,9 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gang_types::Digest;
-use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
-use rustix::process::Gid;
-use vfs_store::{FilePolicy, ObjectPath, PartitionLayout};
+use rustix::fs::{AtFlags, Mode, OFlags, RawMode, fchmod, openat, renameat, unlinkat};
+use vfs_store::{FilePolicy, GroupId, ObjectPath, PartitionLayout, UnixMode};
 
 #[cfg(target_os = "linux")]
 use rustix::fs::ioctl_ficlone;
@@ -40,17 +39,21 @@ impl PartitionLayout for GangLayout {
     }
 
     fn file_policy(&self, key: &CacheKey) -> FilePolicy {
+        let mode = match key.mode {
+            BlobMode::Plain => UnixMode::READ_ALL,
+            BlobMode::Executable => UnixMode::READ_EXEC_ALL,
+        };
         FilePolicy {
-            mode: file_mode(key.mode),
+            mode,
             timestamp: Some(deterministic_mtime()),
         }
     }
 
-    fn directory_mode(&self) -> Mode {
-        Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH
+    fn directory_mode(&self) -> UnixMode {
+        UnixMode::DIR_ALL
     }
 
-    fn group(&self) -> Option<Gid> {
+    fn group(&self) -> Option<GroupId> {
         None
     }
 }
@@ -266,7 +269,8 @@ fn scan_shard_batch(shards: &[(String, PathBuf)]) -> io::Result<ScanReport> {
     let mut report = ScanReport::default();
     for (shard_name, shard_path) in shards {
         let shard = open_dir(shard_path)?;
-        let mode = GangLayout.directory_mode();
+        let raw_mode = RawMode::try_from(GangLayout.directory_mode().bits()).unwrap_or(0);
+        let mode = Mode::from_raw_mode(raw_mode);
         if Mode::from_raw_mode(rustix::fs::fstat(&shard)?.st_mode) != mode {
             fchmod(&shard, mode)?;
         }

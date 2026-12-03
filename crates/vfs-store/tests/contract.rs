@@ -10,14 +10,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{poll, stream};
-use rustix::fs::Mode;
-use rustix::process::Gid;
 use tokio::sync::{Mutex, oneshot};
 use vfs_mount::ContentLease as _;
 use vfs_store::{
-    Capacity, DirectoryCache, FileLease, FilePolicy, IndexKey, ObjectKey, ObjectPath, ObjectSource,
-    ObjectStream, ObjectVerifier, PartitionLayout, Quota, QuotaCharge, Store, StoreError,
-    WorkScope,
+    Capacity, DirectoryCache, FileLease, FilePolicy, GroupId, IndexKey, ObjectKey, ObjectPath,
+    ObjectSource, ObjectStream, ObjectVerifier, PartitionLayout, Quota, QuotaCharge, Store,
+    StoreError, UnixMode, WorkScope,
 };
 use vfs_testkit::{QuotaLedger, Reply, ScriptedSource};
 use vfs_view::{Directory, Entry, EntryKind, MountGeneration, NodeIds};
@@ -96,16 +94,16 @@ impl PartitionLayout for Layout {
 
     fn file_policy(&self, _: &Key) -> FilePolicy {
         FilePolicy {
-            mode: Mode::RUSR,
+            mode: UnixMode::READ_USER,
             timestamp: None,
         }
     }
 
-    fn directory_mode(&self) -> Mode {
-        Mode::RWXU
+    fn directory_mode(&self) -> UnixMode {
+        UnixMode::DIR_USER
     }
 
-    fn group(&self) -> Option<Gid> {
+    fn group(&self) -> Option<GroupId> {
         None
     }
 }

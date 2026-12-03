@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{File, FileTimes};
 use std::io::{self, Write as _};
 use std::path::Path;
@@ -7,8 +8,8 @@ use std::time::SystemTime;
 
 use parking_lot::Mutex;
 use rustix::fs::{
-    AtFlags, Dev, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, fchown, flock, fstat,
-    linkat, mkdirat, openat, renameat, statat, unlinkat,
+    AtFlags, Dev, Dir, FileType, FlockOperation, Mode, OFlags, RawMode, fchmod, fchown, flock,
+    fstat, linkat, mkdirat, openat, renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::process::Gid;
@@ -54,11 +55,96 @@ fn valid_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.bytes().any(|byte| matches!(byte, b'/' | 0))
 }
 
+/// Validated Unix permission bits (`0o0000..=0o7777`), excluding file-type bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UnixMode(u32);
+
+impl UnixMode {
+    /// Mask covering all Unix permission and special mode bits (`0o7777`).
+    pub const PERMISSION_BITS: u32 = 0o7777;
+    /// Read-only for owner (`0400`).
+    pub const READ_USER: Self = Self(0o0400);
+    /// Read-only for owner and group (`0440`).
+    pub const READ_GROUP: Self = Self(0o0440);
+    /// Read-only for all users (`0444`).
+    pub const READ_ALL: Self = Self(0o0444);
+    /// Read and execute for all users (`0555`).
+    pub const READ_EXEC_ALL: Self = Self(0o0555);
+    /// Owner-only directory (`0700`).
+    pub const DIR_USER: Self = Self(0o0700);
+    /// Owner read/write/traverse and group read/traverse directory (`0750`).
+    pub const DIR_GROUP: Self = Self(0o0750);
+    /// Owner read/write/traverse and world read/traverse directory (`0755`).
+    pub const DIR_ALL: Self = Self(0o0755);
+    /// Mask covering user, group, and other write permission bits (`0o0222`).
+    const WRITE_BITS: u32 = 0o0222;
+
+    /// Constructs a [`UnixMode`] if `bits` contains only permission bits (`0o0000..=0o7777`).
+    #[must_use]
+    pub const fn try_new(bits: u32) -> Option<Self> {
+        if (bits & !Self::PERMISSION_BITS) != 0 {
+            return None;
+        }
+        Some(Self(bits))
+    }
+
+    /// Returns the raw validated permission bits (`0o0000..=0o7777`).
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if any user, group, or other write bit is set.
+    #[must_use]
+    pub const fn is_writable(self) -> bool {
+        (self.0 & Self::WRITE_BITS) != 0
+    }
+
+    pub(crate) fn to_rustix(self) -> Mode {
+        let raw = RawMode::try_from(self.0).unwrap_or(0);
+        Mode::from_raw_mode(raw)
+    }
+}
+
+impl fmt::Display for UnixMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04o}", self.0)
+    }
+}
+
+/// Portable numeric POSIX group identifier (`gid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GroupId(u32);
+
+impl GroupId {
+    /// Constructs a [`GroupId`] from its raw numeric `gid`.
+    #[must_use]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw numeric `gid`.
+    #[must_use]
+    pub const fn as_raw(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) fn to_rustix(self) -> Gid {
+        Gid::from_raw(self.0)
+    }
+}
+
+impl fmt::Display for GroupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// The immutable file attributes expected at publication and reopen.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilePolicy {
     /// Unix permission bits. The store rejects writable published modes.
-    pub mode: Mode,
+    pub mode: UnixMode,
     /// Fixed atime and mtime if the product requires deterministic attributes.
     pub timestamp: Option<SystemTime>,
 }
@@ -82,10 +168,10 @@ pub trait PartitionLayout: Send + Sync + 'static {
     fn file_policy(&self, key: &Self::Key) -> FilePolicy;
 
     /// Returns the mode expected on public shard directories.
-    fn directory_mode(&self) -> Mode;
+    fn directory_mode(&self) -> UnixMode;
 
     /// Returns the required group of the partition and its objects, if applicable.
-    fn group(&self) -> Option<Gid>;
+    fn group(&self) -> Option<GroupId>;
 }
 
 pub(crate) struct Files {
@@ -105,7 +191,13 @@ pub(crate) enum OpenFile {
 }
 
 impl Files {
-    pub(crate) fn new(root: File, directory_mode: Mode, group: Option<Gid>) -> io::Result<Self> {
+    pub(crate) fn new(
+        root: File,
+        directory_mode: UnixMode,
+        group: Option<GroupId>,
+    ) -> io::Result<Self> {
+        let directory_mode = directory_mode.to_rustix();
+        let group = group.map(GroupId::to_rustix);
         let stat = fstat(&root)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
             || !group_matches(&stat, group)
@@ -322,7 +414,7 @@ impl Staging<'_> {
     }
 
     pub(crate) fn set_policy(&self, policy: FilePolicy, group: Option<Gid>) -> io::Result<()> {
-        if policy.mode.intersects(Mode::WUSR | Mode::WGRP | Mode::WOTH) {
+        if policy.mode.is_writable() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "writable backing mode",
@@ -331,7 +423,7 @@ impl Staging<'_> {
         if let Some(group) = group {
             fchown(&self.writer, None, Some(group))?;
         }
-        fchmod(&self.writer, policy.mode)?;
+        fchmod(&self.writer, policy.mode.to_rustix())?;
         if let Some(stamp) = policy.timestamp {
             self.writer
                 .set_times(FileTimes::new().set_accessed(stamp).set_modified(stamp))?;
@@ -447,16 +539,52 @@ fn check_file(
     device: Dev,
 ) -> io::Result<bool> {
     let stat = fstat(file)?;
-    let writable = Mode::WUSR | Mode::WGRP | Mode::WOTH;
     Ok(
         !(FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
             || stat.st_dev != device
             || !group_matches(&stat, group)
-            || policy.mode.intersects(writable)
-            || Mode::from_raw_mode(stat.st_mode) != policy.mode),
+            || policy.mode.is_writable()
+            || Mode::from_raw_mode(stat.st_mode) != policy.mode.to_rustix()),
     )
 }
 
 fn group_matches(stat: &rustix::fs::Stat, group: Option<Gid>) -> bool {
     group.is_none_or(|required| stat.st_gid == required.as_raw())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GroupId, UnixMode};
+
+    #[test]
+    fn unix_mode_accepts_permission_bits_and_rejects_file_type_bits() {
+        assert_eq!(UnixMode::try_new(0o0000).map(UnixMode::bits), Some(0o0000));
+        assert_eq!(UnixMode::try_new(0o0440).map(UnixMode::bits), Some(0o0440));
+        assert_eq!(UnixMode::try_new(0o0755).map(UnixMode::bits), Some(0o0755));
+        assert_eq!(UnixMode::try_new(0o7777).map(UnixMode::bits), Some(0o7777));
+        assert_eq!(UnixMode::try_new(0o10000), None);
+        assert_eq!(UnixMode::try_new(0o100_644), None);
+        assert_eq!(UnixMode::try_new(u32::MAX), None);
+
+        let Some(ro) = UnixMode::try_new(0o0440) else {
+            panic!("0440 must be a valid mode");
+        };
+        assert!(!ro.is_writable());
+        assert_eq!(ro.to_string(), "0440");
+        assert_eq!(ro, UnixMode::READ_GROUP);
+
+        let Some(rw) = UnixMode::try_new(0o0640) else {
+            panic!("0640 must be a valid mode");
+        };
+        assert!(rw.is_writable());
+        assert_eq!(rw.to_string(), "0640");
+    }
+
+    #[test]
+    fn group_id_round_trips_raw_gid() {
+        let gid = GroupId::new(42);
+        assert_eq!(gid.as_raw(), 42);
+        assert_eq!(gid.to_string(), "42");
+        assert_eq!(gid.to_rustix().as_raw(), 42);
+    }
 }
