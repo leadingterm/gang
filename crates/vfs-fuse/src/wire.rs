@@ -3,9 +3,10 @@ use std::mem::size_of;
 use std::os::fd::AsFd;
 
 use polyfuse_kernel::{
-    FUSE_ASYNC_READ, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_NOTIFY_INVAL_INODE,
-    fuse_batch_forget_in, fuse_dirent, fuse_forget_one, fuse_in_header, fuse_init_in,
-    fuse_init_out, fuse_notify_inval_inode_out, fuse_opcode, fuse_out_header,
+    FUSE_ASYNC_READ, FUSE_CACHE_SYMLINKS, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION,
+    FUSE_NOTIFY_INVAL_INODE, FUSE_PARALLEL_DIROPS, fuse_batch_forget_in, fuse_dirent,
+    fuse_forget_one, fuse_in_header, fuse_init_in, fuse_init_out, fuse_notify_inval_inode_out,
+    fuse_opcode, fuse_out_header,
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -73,7 +74,7 @@ pub(crate) fn init_reply(req: &Request<'_>) -> io::Result<fuse_init_out> {
     }
     Ok(fuse_init_out {
         max_readahead: init.max_readahead.min(MAX_READ),
-        flags: init.flags & FUSE_ASYNC_READ,
+        flags: init.flags & (FUSE_ASYNC_READ | FUSE_PARALLEL_DIROPS | FUSE_CACHE_SYMLINKS),
         max_background: 16,
         congestion_threshold: 12,
         max_write: 4096,
@@ -170,9 +171,10 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     use polyfuse_kernel::{
-        FUSE_ASYNC_READ, FUSE_DO_READDIRPLUS, FUSE_INIT, FUSE_NOTIFY_INVAL_INODE,
-        fuse_batch_forget_in, fuse_dirent, fuse_forget_one, fuse_in_header, fuse_init_in,
-        fuse_notify_inval_inode_out, fuse_out_header,
+        FUSE_ASYNC_READ, FUSE_CACHE_SYMLINKS, FUSE_DO_READDIRPLUS, FUSE_INIT,
+        FUSE_NOTIFY_INVAL_INODE, FUSE_PARALLEL_DIROPS, fuse_batch_forget_in, fuse_dirent,
+        fuse_forget_one, fuse_in_header, fuse_init_in, fuse_notify_inval_inode_out,
+        fuse_out_header,
     };
     use zerocopy::{FromBytes, IntoBytes};
 
@@ -253,11 +255,12 @@ mod tests {
 
     #[test]
     fn init_negotiates_only_supported_capabilities() {
+        let supported = FUSE_ASYNC_READ | FUSE_PARALLEL_DIROPS | FUSE_CACHE_SYMLINKS;
         let mut init = fuse_init_in {
             major: 7,
             minor: 32,
             max_readahead: u32::MAX,
-            flags: FUSE_ASYNC_READ | FUSE_DO_READDIRPLUS,
+            flags: supported | FUSE_DO_READDIRPLUS,
         };
         let bytes = frame(FUSE_INIT, init.as_bytes());
         let out = init_reply(&Request::parse(&bytes).unwrap()).unwrap();
@@ -269,7 +272,7 @@ mod tests {
                 out.max_background,
                 out.time_gran
             ),
-            (7, 31, FUSE_ASYNC_READ, 16, 1)
+            (7, 31, supported, 16, 1)
         );
         init.flags = 0;
         let bytes = frame(FUSE_INIT, init.as_bytes());

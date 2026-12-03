@@ -69,7 +69,6 @@ unwrap_used = "deny"
 allocation-counter = "0.8.1"
 anstream = "1.0"
 anstyle = "1.0"
-async-io = "2.6.0"
 aws-config = { default-features = false, features = [
     "behavior-version-latest",
     "rt-tokio",

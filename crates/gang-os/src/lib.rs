@@ -32,7 +32,7 @@ pub use process::{
     spawn_logged, spawn_logged_piped, terminate_process,
 };
 pub use signal::{TerminationsBlocked, block_terminations, clear_mask, shutdown_signal};
-pub use sys::PipeReader;
 #[cfg(target_os = "macos")]
 pub use sys::ProcessExitQueue;
 pub use sys::physical_memory;
+pub use sys::{AsyncDescriptor, PipeReader};

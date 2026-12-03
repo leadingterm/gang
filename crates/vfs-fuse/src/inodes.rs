@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use parking_lot::Mutex;
+use tokio::sync::OnceCell;
 use vfs_mount::{ReadOnlyView, ResolvedDirectory};
 use vfs_view::{Entry, MountGeneration, NodeId, NodeIds};
 
@@ -21,9 +23,28 @@ pub(crate) struct Inode<View: ReadOnlyView> {
     id: NodeId,
     parent: u64,
     located: Option<Located<View>>,
+    open: Mutex<Weak<OpenInode<View>>>,
+}
+
+pub(crate) struct OpenInode<View: ReadOnlyView> {
+    pub(crate) inode: Arc<Inode<View>>,
+    pub(crate) lease: OnceCell<Arc<View::Lease>>,
 }
 
 impl<View: ReadOnlyView> Inode<View> {
+    pub(crate) fn open(self: &Arc<Self>) -> Arc<OpenInode<View>> {
+        let mut current = self.open.lock();
+        if let Some(open) = current.upgrade() {
+            return open;
+        }
+        let open = Arc::new(OpenInode {
+            inode: Arc::clone(self),
+            lease: OnceCell::new(),
+        });
+        *current = Arc::downgrade(&open);
+        open
+    }
+
     pub(crate) fn number(&self) -> u64 {
         self.number
     }
@@ -70,6 +91,7 @@ impl<View: ReadOnlyView> Inodes<View> {
             id: ids.root(),
             parent: 1,
             located: None,
+            open: Mutex::default(),
         });
         let mut nodes = HashMap::new();
         nodes.insert(
@@ -124,6 +146,7 @@ impl<View: ReadOnlyView> Inodes<View> {
             id,
             parent: parent.number,
             located: Some(Located { directory, index }),
+            open: Mutex::default(),
         });
         self.nodes.insert(
             number,

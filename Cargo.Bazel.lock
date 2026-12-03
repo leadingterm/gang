@@ -1,5 +1,5 @@
 {
-  "checksum": "a55182a49bb49221b0f11e65b8b7ccd5ca1d5622082affe4b35a0898d1971c91",
+  "checksum": "4c781a1f0b763a06107632cf5561df9fe36e5576642d45dd76c618210fff4a77",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -794,127 +794,6 @@
         "MIT"
       ],
       "license_file": "LICENSE"
-    },
-    "async-io 2.6.0": {
-      "name": "async-io",
-      "version": "2.6.0",
-      "package_url": "https://github.com/smol-rs/async-io",
-      "repository": {
-        "Http": {
-          "url": "https://static.crates.io/crates/async-io/2.6.0/download",
-          "sha256": "456b8a8feb6f42d237746d4b3e9a178494627745c3c56c6ea55d92ba50d026fc"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "async_io",
-            "crate_root": "src/lib.rs",
-            "srcs": {
-              "allow_empty": true,
-              "include": [
-                "**/*.rs"
-              ]
-            }
-          }
-        },
-        {
-          "BuildScript": {
-            "crate_name": "build_script_build",
-            "crate_root": "build.rs",
-            "srcs": {
-              "allow_empty": true,
-              "include": [
-                "**/*.rs"
-              ]
-            }
-          }
-        }
-      ],
-      "library_target_name": "async_io",
-      "common_attrs": {
-        "compile_data_glob": [
-          "**"
-        ],
-        "deps": {
-          "common": [
-            {
-              "id": "cfg-if 1.0.5",
-              "target": "cfg_if"
-            },
-            {
-              "id": "concurrent-queue 2.5.0",
-              "target": "concurrent_queue"
-            },
-            {
-              "id": "futures-io 0.3.34",
-              "target": "futures_io"
-            },
-            {
-              "id": "futures-lite 2.7.0",
-              "target": "futures_lite"
-            },
-            {
-              "id": "parking 2.2.1",
-              "target": "parking"
-            },
-            {
-              "id": "polling 3.11.0",
-              "target": "polling"
-            },
-            {
-              "id": "rustix 1.1.6",
-              "target": "rustix"
-            },
-            {
-              "id": "slab 0.4.12",
-              "target": "slab"
-            }
-          ],
-          "selects": {
-            "cfg(windows)": [
-              {
-                "id": "windows-sys 0.61.2",
-                "target": "windows_sys"
-              }
-            ]
-          }
-        },
-        "extra_deps": {
-          "common": [
-            ":build_script_build"
-          ],
-          "selects": {}
-        },
-        "edition": "2021",
-        "version": "2.6.0"
-      },
-      "build_script_attrs": {
-        "compile_data_glob": [
-          "**"
-        ],
-        "compile_data_glob_excludes": [
-          "**/*.rs"
-        ],
-        "data_glob": [
-          "**"
-        ],
-        "deps": {
-          "common": [
-            {
-              "id": "autocfg 1.5.1",
-              "target": "autocfg"
-            }
-          ],
-          "selects": {}
-        }
-      },
-      "license": "Apache-2.0 OR MIT",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "license_file": "LICENSE-APACHE"
     },
     "async-trait 0.1.92": {
       "name": "async-trait",
@@ -5874,61 +5753,6 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "concurrent-queue 2.5.0": {
-      "name": "concurrent-queue",
-      "version": "2.5.0",
-      "package_url": "https://github.com/smol-rs/concurrent-queue",
-      "repository": {
-        "Http": {
-          "url": "https://static.crates.io/crates/concurrent-queue/2.5.0/download",
-          "sha256": "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "concurrent_queue",
-            "crate_root": "src/lib.rs",
-            "srcs": {
-              "allow_empty": true,
-              "include": [
-                "**/*.rs"
-              ]
-            }
-          }
-        }
-      ],
-      "library_target_name": "concurrent_queue",
-      "common_attrs": {
-        "compile_data_glob": [
-          "**"
-        ],
-        "crate_features": {
-          "common": [
-            "default",
-            "std"
-          ],
-          "selects": {}
-        },
-        "deps": {
-          "common": [
-            {
-              "id": "crossbeam-utils 0.8.23",
-              "target": "crossbeam_utils"
-            }
-          ],
-          "selects": {}
-        },
-        "edition": "2021",
-        "version": "2.5.0"
-      },
-      "license": "Apache-2.0 OR MIT",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "license_file": "LICENSE-APACHE"
-    },
     "const-oid 0.9.6": {
       "name": "const-oid",
       "version": "0.9.6",
@@ -9713,58 +9537,6 @@
         "version": "0.3.34"
       },
       "license": "MIT OR Apache-2.0",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "license_file": "LICENSE-APACHE"
-    },
-    "futures-lite 2.7.0": {
-      "name": "futures-lite",
-      "version": "2.7.0",
-      "package_url": "https://github.com/smol-rs/futures-lite",
-      "repository": {
-        "Http": {
-          "url": "https://static.crates.io/crates/futures-lite/2.7.0/download",
-          "sha256": "28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "futures_lite",
-            "crate_root": "src/lib.rs",
-            "srcs": {
-              "allow_empty": true,
-              "include": [
-                "**/*.rs"
-              ]
-            }
-          }
-        }
-      ],
-      "library_target_name": "futures_lite",
-      "common_attrs": {
-        "compile_data_glob": [
-          "**"
-        ],
-        "deps": {
-          "common": [
-            {
-              "id": "futures-core 0.3.34",
-              "target": "futures_core"
-            },
-            {
-              "id": "pin-project-lite 0.2.17",
-              "target": "pin_project_lite"
-            }
-          ],
-          "selects": {}
-        },
-        "edition": "2021",
-        "version": "2.7.0"
-      },
-      "license": "Apache-2.0 OR MIT",
       "license_ids": [
         "Apache-2.0",
         "MIT"
@@ -14208,45 +13980,6 @@
         ],
         "edition": "2021",
         "version": "0.5.0"
-      },
-      "license": "MIT OR Apache-2.0",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "license_file": "LICENSE-APACHE"
-    },
-    "hermit-abi 0.5.3": {
-      "name": "hermit-abi",
-      "version": "0.5.3",
-      "package_url": "https://github.com/hermit-os/hermit-rs",
-      "repository": {
-        "Http": {
-          "url": "https://static.crates.io/crates/hermit-abi/0.5.3/download",
-          "sha256": "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "hermit_abi",
-            "crate_root": "src/lib.rs",
-            "srcs": {
-              "allow_empty": true,
-              "include": [
-                "**/*.rs"
-              ]
-            }
-          }
-        }
-      ],
-      "library_target_name": "hermit_abi",
-      "common_attrs": {
-        "compile_data_glob": [
-          "**"
-        ],
-        "edition": "2021",
-        "version": "0.5.3"
       },
       "license": "MIT OR Apache-2.0",
       "license_ids": [
@@ -19944,45 +19677,6 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "parking 2.2.1": {
-      "name": "parking",
-      "version": "2.2.1",
-      "package_url": "https://github.com/smol-rs/parking",
-      "repository": {
-        "Http": {
-          "url": "https://static.crates.io/crates/parking/2.2.1/download",
-          "sha256": "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "parking",
-            "crate_root": "src/lib.rs",
-            "srcs": {
-              "allow_empty": true,
-              "include": [
-                "**/*.rs"
-              ]
-            }
-          }
-        }
-      ],
-      "library_target_name": "parking",
-      "common_attrs": {
-        "compile_data_glob": [
-          "**"
-        ],
-        "edition": "2018",
-        "version": "2.2.1"
-      },
-      "license": "Apache-2.0 OR MIT",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "license_file": "LICENSE-APACHE"
-    },
     "parking_lot 0.12.5": {
       "name": "parking_lot",
       "version": "0.12.5",
@@ -20935,81 +20629,6 @@
         "version": "0.3.34"
       },
       "license": "MIT OR Apache-2.0",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "license_file": "LICENSE-APACHE"
-    },
-    "polling 3.11.0": {
-      "name": "polling",
-      "version": "3.11.0",
-      "package_url": "https://github.com/smol-rs/polling",
-      "repository": {
-        "Http": {
-          "url": "https://static.crates.io/crates/polling/3.11.0/download",
-          "sha256": "5d0e4f59085d47d8241c88ead0f274e8a0cb551f3625263c05eb8dd897c34218"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "polling",
-            "crate_root": "src/lib.rs",
-            "srcs": {
-              "allow_empty": true,
-              "include": [
-                "**/*.rs"
-              ]
-            }
-          }
-        }
-      ],
-      "library_target_name": "polling",
-      "common_attrs": {
-        "compile_data_glob": [
-          "**"
-        ],
-        "deps": {
-          "common": [
-            {
-              "id": "cfg-if 1.0.5",
-              "target": "cfg_if"
-            }
-          ],
-          "selects": {
-            "cfg(any(unix, target_os = \"fuchsia\", target_os = \"vxworks\"))": [
-              {
-                "id": "rustix 1.1.6",
-                "target": "rustix"
-              }
-            ],
-            "cfg(target_os = \"hermit\")": [
-              {
-                "id": "hermit-abi 0.5.3",
-                "target": "hermit_abi"
-              }
-            ],
-            "cfg(windows)": [
-              {
-                "id": "concurrent-queue 2.5.0",
-                "target": "concurrent_queue"
-              },
-              {
-                "id": "pin-project-lite 0.2.17",
-                "target": "pin_project_lite"
-              },
-              {
-                "id": "windows-sys 0.61.2",
-                "target": "windows_sys"
-              }
-            ]
-          }
-        },
-        "edition": "2021",
-        "version": "3.11.0"
-      },
-      "license": "Apache-2.0 OR MIT",
       "license_ids": [
         "Apache-2.0",
         "MIT"
@@ -24256,24 +23875,7 @@
             "stdio",
             "termios"
           ],
-          "selects": {
-            "aarch64-apple-darwin": [
-              "pipe",
-              "time"
-            ],
-            "aarch64-unknown-linux-gnu": [
-              "pipe",
-              "time"
-            ],
-            "x86_64-unknown-linux-gnu": [
-              "pipe",
-              "time"
-            ],
-            "x86_64-unknown-nixos-gnu": [
-              "pipe",
-              "time"
-            ]
-          }
+          "selects": {}
         },
         "deps": {
           "common": [
@@ -31274,10 +30876,6 @@
         "deps": {
           "common": [
             {
-              "id": "async-io 2.6.0",
-              "target": "async_io"
-            },
-            {
               "id": "bytes 1.12.1",
               "target": "bytes"
             },
@@ -31312,6 +30910,15 @@
             {
               "id": "zerocopy 0.8.63",
               "target": "zerocopy"
+            }
+          ],
+          "selects": {}
+        },
+        "deps_dev": {
+          "common": [
+            {
+              "id": "tempfile 3.27.0",
+              "target": "tempfile"
             }
           ],
           "selects": {}
@@ -35810,12 +35417,6 @@
     "cfg(any(target_os = \"macos\", target_os = \"openbsd\", target_os = \"vita\", target_os = \"emscripten\"))": [
       "aarch64-apple-darwin"
     ],
-    "cfg(any(unix, target_os = \"fuchsia\", target_os = \"vxworks\"))": [
-      "aarch64-apple-darwin",
-      "aarch64-unknown-linux-gnu",
-      "x86_64-unknown-linux-gnu",
-      "x86_64-unknown-nixos-gnu"
-    ],
     "cfg(any(unix, target_os = \"hermit\", target_os = \"wasi\"))": [
       "aarch64-apple-darwin",
       "aarch64-unknown-linux-gnu",
@@ -35914,7 +35515,6 @@
   "direct_deps": [
     "anstream 1.0.0",
     "anstyle 1.0.14",
-    "async-io 2.6.0",
     "aws-config 1.13.0",
     "aws-runtime 1.10.4",
     "aws-sdk-autoscaling 1.140.0",

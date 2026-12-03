@@ -5,18 +5,17 @@ use std::sync::Arc;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use polyfuse_kernel::{
-    fuse_access_in, fuse_attr, fuse_attr_out, fuse_entry_out, fuse_flush_in, fuse_fsync_in,
-    fuse_getxattr_in, fuse_getxattr_out, fuse_kstatfs, fuse_opcode, fuse_open_in, fuse_open_out,
-    fuse_read_in, fuse_release_in, fuse_statfs_out,
+    FOPEN_KEEP_CACHE, fuse_access_in, fuse_attr, fuse_attr_out, fuse_entry_out, fuse_flush_in,
+    fuse_fsync_in, fuse_getxattr_in, fuse_getxattr_out, fuse_kstatfs, fuse_opcode, fuse_open_in,
+    fuse_open_out, fuse_read_in, fuse_release_in, fuse_statfs_out,
 };
 use rustix::io::Errno;
-use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use vfs_mount::{ContentLease, OpenFile, ReadOnlyView, ResolvedDirectory, ViewError};
 use vfs_view::{Attributes, DirectoryCookie, Entry, EntryKind};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::inodes::{Inode, Inodes};
+use crate::inodes::{Inode, Inodes, OpenInode};
 use crate::session::{Failure, Limits, Owner, RequestError};
 use crate::wire::{self, Request};
 
@@ -27,10 +26,7 @@ type Directory<View> = ResolvedDirectory<
 >;
 type ResultFor<View, T> = Result<T, RequestError<<View as vfs_mount::ContentLeases>::Failure>>;
 
-struct File<View: ReadOnlyView> {
-    inode: Arc<Inode<View>>,
-    lease: OnceCell<Arc<View::Lease>>,
-}
+const IMMUTABLE_TTL_SECS: u64 = 3600;
 
 #[derive(Clone, Copy)]
 enum Position {
@@ -48,7 +44,7 @@ struct Dir<View: ReadOnlyView> {
 }
 
 enum Handle<View: ReadOnlyView> {
-    File(Arc<File<View>>),
+    File(Arc<OpenInode<View>>),
     Dir(Dir<View>),
 }
 
@@ -86,19 +82,19 @@ fn attr<View: ReadOnlyView>(inode: &Inode<View>, uid: u32, gid: u32) -> fuse_att
     let attributes = inode
         .entry()
         .map_or(Attributes::Directory, Entry::attributes);
-    let (mode, size, nlink) = match attributes {
-        Attributes::Directory => (0o040_755, 0, 2),
+    let (mode, size) = match attributes {
+        Attributes::Directory => (0o040_755, 0),
         Attributes::File { length, executable } => {
-            (if executable { 0o100_755 } else { 0o100_644 }, length, 1)
+            (if executable { 0o100_755 } else { 0o100_644 }, length)
         }
-        Attributes::Symlink { length } => (0o120_777, length, 1),
+        Attributes::Symlink { length } => (0o120_777, length),
     };
     fuse_attr {
         ino: inode.number(),
         size,
         blocks: size.div_ceil(512),
         mode,
-        nlink,
+        nlink: 1,
         uid,
         gid,
         blksize: 4096,
@@ -166,7 +162,7 @@ impl<View: ReadOnlyView> Dispatch<View> {
     fn insert(&self, handle: Handle<View>) -> ResultFor<View, u64> {
         let mut state = self.state.lock();
         if state.handles.len() >= state.max_handles.get() {
-            return Err(RequestError::Failure(Failure::Capacity));
+            return Err(errno(Errno::MFILE));
         }
         let id = state
             .next_handle
@@ -203,7 +199,7 @@ impl<View: ReadOnlyView> Dispatch<View> {
             Some(FUSE_GETATTR) => {
                 let node = self.inode(ino)?;
                 Ok(encoded(&fuse_attr_out {
-                    attr_valid: 1,
+                    attr_valid: IMMUTABLE_TTL_SECS,
                     attr: attr(&node, self.owner.uid, self.owner.gid),
                     ..fuse_attr_out::default()
                 }))
@@ -270,8 +266,8 @@ impl<View: ReadOnlyView> Dispatch<View> {
         Ok(encoded(&fuse_entry_out {
             nodeid: node.number(),
             generation: 1,
-            entry_valid: 1,
-            attr_valid: 1,
+            entry_valid: IMMUTABLE_TTL_SECS,
+            attr_valid: IMMUTABLE_TTL_SECS,
             attr: attr(&node, self.owner.uid, self.owner.gid),
             ..fuse_entry_out::default()
         }))
@@ -307,12 +303,10 @@ impl<View: ReadOnlyView> Dispatch<View> {
         {
             return Err(errno(Errno::ISDIR));
         }
-        let fh = self.insert(Handle::File(Arc::new(File {
-            inode,
-            lease: OnceCell::new(),
-        })))?;
+        let fh = self.insert(Handle::File(inode.open()))?;
         Ok(encoded(&fuse_open_out {
             fh,
+            open_flags: FOPEN_KEEP_CACHE,
             ..fuse_open_out::default()
         }))
     }
@@ -554,8 +548,8 @@ mod tests {
     use std::sync::Arc;
 
     use polyfuse_kernel::{
-        FUSE_OPENDIR, FUSE_READDIR, fuse_dirent, fuse_in_header, fuse_open_in, fuse_open_out,
-        fuse_read_in,
+        FUSE_OPENDIR, FUSE_READDIR, FUSE_RELEASEDIR, fuse_dirent, fuse_in_header, fuse_open_in,
+        fuse_open_out, fuse_read_in, fuse_release_in,
     };
     use vfs_mount::{ContentLease, ContentLeases, ReadOnlyView, ResolvedDirectory, ViewError};
     use vfs_view::{Directory, Entry, EntryKind, MountGeneration, NodeId};
@@ -624,6 +618,49 @@ mod tests {
             body,
         }
     }
+    #[tokio::test]
+    async fn handle_limit_returns_emfile_and_recovers_after_release() {
+        let handles = NonZeroUsize::new(16_385).unwrap();
+        let dispatch = Dispatch::new(
+            View,
+            Limits {
+                handles,
+                ..limits()
+            },
+            Owner { uid: 42, gid: 43 },
+        );
+        let cancel = CancellationToken::new();
+        let open = fuse_open_in::default();
+        let mut fh = 0;
+        for _ in 0..handles.get() {
+            let reply = dispatch
+                .run(&request(FUSE_OPENDIR, open.as_bytes()), &cancel)
+                .await
+                .unwrap();
+            fh = fuse_open_out::read_from_bytes(&reply).unwrap().fh;
+        }
+        assert!(matches!(
+            dispatch
+                .run(&request(FUSE_OPENDIR, open.as_bytes()), &cancel)
+                .await,
+            Err(RequestError::Errno(rustix::io::Errno::MFILE))
+        ));
+        let release = fuse_release_in {
+            fh,
+            ..fuse_release_in::default()
+        };
+        dispatch
+            .run(&request(FUSE_RELEASEDIR, release.as_bytes()), &cancel)
+            .await
+            .unwrap();
+        assert!(
+            dispatch
+                .run(&request(FUSE_OPENDIR, open.as_bytes()), &cancel)
+                .await
+                .is_ok()
+        );
+    }
+
     #[tokio::test]
     async fn directory_offsets_are_bounded_reusable_and_handle_scoped() {
         let dispatch = Dispatch::new(View, limits(), Owner { uid: 42, gid: 43 });

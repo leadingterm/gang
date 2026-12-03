@@ -2,18 +2,19 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io;
 use std::num::NonZeroUsize;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
-use async_io::Async;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
+use gang_os::AsyncDescriptor;
 use polyfuse_kernel::fuse_opcode::{
     FUSE_BATCH_FORGET, FUSE_DESTROY, FUSE_FORGET, FUSE_INIT, FUSE_INTERRUPT, FUSE_READ,
 };
 use polyfuse_kernel::{fuse_forget_in, fuse_interrupt_in};
 use rustix::io::{Errno, FdFlags, fcntl_getfd};
+use tokio::io::Interest;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -30,7 +31,7 @@ pub struct Limits {
     pub inodes: NonZeroUsize,
     /// Simultaneously open file and directory handles.
     pub handles: NonZeroUsize,
-    /// Simultaneous ordinary FUSE requests, excluding interruption and forget.
+    /// Simultaneous ordinary FUSE requests. The kernel queues work above this bound.
     pub requests: NonZeroUsize,
 }
 
@@ -55,7 +56,7 @@ pub enum Failure<Backing: Error + 'static> {
     /// The kernel connection failed outside of an orderly teardown.
     #[error("virtual filesystem kernel connection failed")]
     Transport(#[source] io::Error),
-    /// The session could not accept another live request, inode or handle.
+    /// The session ran out of inode state or exhausted an identifier space.
     #[error("virtual filesystem session capacity exhausted")]
     Capacity,
 }
@@ -75,7 +76,7 @@ struct Counters {
 
 /// A supervised FUSE connection. The caller owns mounting and unmounting the lower.
 pub struct Session<Backing: Error + Send + Sync + 'static> {
-    connection: Weak<Async<OwnedFd>>,
+    connection: Weak<AsyncDescriptor>,
     failure: Latch<Backing>,
     counters: Arc<Counters>,
     cancel: CancellationToken,
@@ -107,7 +108,7 @@ impl<Backing: Error + Send + Sync + 'static> Session<Backing> {
                 "FUSE descriptor is missing close-on-exec",
             ));
         }
-        let fd = Arc::new(Async::new(fd)?);
+        let fd = Arc::new(AsyncDescriptor::new(fd)?);
         let connection = Arc::downgrade(&fd);
         let cancel = CancellationToken::new();
         let failure = Latch::default();
@@ -172,7 +173,7 @@ impl<Backing: Error + Send + Sync + 'static> Session<Backing> {
     /// Returns a kernel error if the connection has ended or the notification fails.
     pub fn invalidate_inode(&self, ino: u64) -> io::Result<()> {
         let fd = self.connection.upgrade().ok_or(Errno::NODEV)?;
-        wire::invalidate_inode(fd.get_ref(), ino)
+        wire::invalidate_inode(fd.as_fd(), ino)
     }
 
     /// Cancels live requests and joins the connection after the merged root is drained.
@@ -195,19 +196,14 @@ fn latch<Backing: Error + 'static>(failure: &Latch<Backing>, cause: Failure<Back
     let _ = failure.set(Arc::new(cause));
 }
 
-async fn receive(fd: &Async<OwnedFd>, buffer: &mut [u8]) -> io::Result<usize> {
-    fd.read_with(|fd| {
-        loop {
-            match rustix::io::read(fd, &mut *buffer) {
-                Err(Errno::INTR) => {}
-                result => break result.map_err(Into::into),
-            }
-        }
+async fn receive(fd: &AsyncDescriptor, buffer: &mut [u8]) -> io::Result<usize> {
+    fd.io(Interest::READABLE, |fd| {
+        rustix::io::read(fd, &mut *buffer).map_err(Into::into)
     })
     .await
 }
 
-fn send(fd: &OwnedFd, unique: u64, error: Option<Errno>, body: &[u8]) -> io::Result<bool> {
+fn send(fd: BorrowedFd<'_>, unique: u64, error: Option<Errno>, body: &[u8]) -> io::Result<bool> {
     loop {
         match wire::reply(fd, unique, error, body) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -220,7 +216,7 @@ fn send(fd: &OwnedFd, unique: u64, error: Option<Errno>, body: &[u8]) -> io::Res
 }
 
 async fn initialize(
-    fd: &Async<OwnedFd>,
+    fd: &AsyncDescriptor,
     buffer: &mut [u8],
     stop: &CancellationToken,
 ) -> io::Result<()> {
@@ -236,14 +232,14 @@ async fn initialize(
         ));
     }
     let response = wire::init_reply(&init)?;
-    if !send(fd.get_ref(), init.header.unique, None, response.as_bytes())? {
+    if !send(fd.as_fd(), init.header.unique, None, response.as_bytes())? {
         return Err(Errno::NODEV.into());
     }
     Ok(())
 }
 
 async fn run<View: ReadOnlyView>(
-    fd: &Async<OwnedFd>,
+    fd: &AsyncDescriptor,
     dispatch: Dispatch<View>,
     limits: Limits,
     stop: &CancellationToken,
@@ -271,17 +267,17 @@ where
             Some((unique, opcode, result)) = pending.next() => {
                 interrupts.remove(&unique);
                 let sent = match result {
-                    Ok(body) => send(fd.get_ref(), unique, None, bytes::Bytes::as_ref(&body)).map(|sent| {
+                    Ok(body) => send(fd.as_fd(), unique, None, bytes::Bytes::as_ref(&body)).map(|sent| {
                         if !sent {
                             dispatch.retract(opcode, &body);
                         } else if opcode == Some(FUSE_READ) {
                             counters.read_bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
                         }
                     }),
-                    Err(RequestError::Errno(errno)) => send(fd.get_ref(), unique, Some(errno), &[]).map(drop),
+                    Err(RequestError::Errno(errno)) => send(fd.as_fd(), unique, Some(errno), &[]).map(drop),
                     Err(RequestError::Failure(cause)) => {
                         latch(failure, cause);
-                        send(fd.get_ref(), unique, Some(Errno::IO), &[]).map(drop)
+                        send(fd.as_fd(), unique, Some(Errno::IO), &[]).map(drop)
                     }
                 };
                 if let Err(error) = sent {
@@ -289,7 +285,7 @@ where
                 }
                 continue;
             }
-            incoming = receive(fd, &mut buffer) => incoming,
+            incoming = receive(fd, &mut buffer), if pending.len() < limits.requests.get() => incoming,
         };
 
         let (count, request) = match incoming
@@ -300,18 +296,11 @@ where
         };
         let unique = request.header.unique;
         let opcode = request.opcode();
-        match control(fd.get_ref(), dispatch, &request, &interrupts) {
+        match control(fd.as_fd(), dispatch, &request, &interrupts) {
             Ok(Control::Continue) => continue,
             Ok(Control::Stop) => break Ok(()),
             Ok(Control::Dispatch) => {}
             Err(error) => break Err(error),
-        }
-        if interrupts.len() >= limits.requests.get() {
-            latch(failure, Failure::Capacity);
-            if let Err(error) = send(fd.get_ref(), unique, Some(Errno::IO), &[]) {
-                break Err(error);
-            }
-            continue;
         }
         let cancel = stop.child_token();
         interrupts.insert(unique, cancel.clone());
@@ -332,7 +321,7 @@ where
         if let Err(RequestError::Failure(cause)) = result {
             latch(failure, cause);
         }
-        let _ = send(fd.get_ref(), unique, Some(Errno::INTR), &[]);
+        let _ = send(fd.as_fd(), unique, Some(Errno::INTR), &[]);
     }
     outcome
 }
@@ -344,7 +333,7 @@ enum Control {
 }
 
 fn control<View: ReadOnlyView>(
-    fd: &OwnedFd,
+    fd: BorrowedFd<'_>,
     dispatch: &Dispatch<View>,
     request: &Request<'_>,
     pending: &HashMap<u64, CancellationToken>,
@@ -379,13 +368,14 @@ fn control<View: ReadOnlyView>(
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::mem::size_of;
-    use std::os::fd::BorrowedFd;
+    use std::time::Duration;
 
-    use polyfuse_kernel::fuse_opcode::{FUSE_LOOKUP, FUSE_OPEN, FUSE_READ};
+    use polyfuse_kernel::fuse_opcode::{FUSE_LOOKUP, FUSE_OPEN, FUSE_READ, FUSE_RELEASE};
     use polyfuse_kernel::{
-        fuse_entry_out, fuse_in_header, fuse_init_in, fuse_open_in, fuse_open_out, fuse_out_header,
-        fuse_read_in,
+        FOPEN_KEEP_CACHE, fuse_entry_out, fuse_in_header, fuse_init_in, fuse_open_in,
+        fuse_open_out, fuse_out_header, fuse_read_in, fuse_release_in,
     };
     use tokio::net::UnixDatagram;
     use vfs_mount::{ContentLease, ContentLeases, DirectoryResolution, ViewError};
@@ -398,13 +388,15 @@ mod tests {
     struct Lower {
         source: Arc<ScriptedSource<()>>,
         directory: Arc<Directory<(), (), ()>>,
+        metadata_gate: Option<CancellationToken>,
+        content: Option<Arc<File>>,
     }
 
-    enum Lease {}
+    struct Lease(Arc<File>);
 
     impl ContentLease for Lease {
         fn fd(&self) -> BorrowedFd<'_> {
-            match *self {}
+            self.0.as_fd()
         }
     }
 
@@ -415,7 +407,10 @@ mod tests {
 
         async fn acquire(&self, key: &(), _: bool) -> Result<Lease, ViewError<io::Error>> {
             self.source.get(key).await.map_err(ViewError::Backing)?;
-            Err(ViewError::Backing(io::ErrorKind::InvalidData.into()))
+            self.content
+                .clone()
+                .map(Lease)
+                .ok_or_else(|| ViewError::Backing(io::ErrorKind::InvalidData.into()))
         }
     }
 
@@ -432,6 +427,9 @@ mod tests {
         }
 
         async fn resolve_directory(&self, (): &()) -> DirectoryResolution<Self> {
+            if let Some(gate) = &self.metadata_gate {
+                gate.cancelled().await;
+            }
             Ok(Arc::clone(&self.directory))
         }
 
@@ -491,6 +489,8 @@ mod tests {
         let view = Lower {
             source: Arc::clone(&source),
             directory: Arc::new(Directory::new([file].into()).unwrap()),
+            metadata_gate: None,
+            content: None,
         };
         let (kernel, service) = UnixDatagram::pair().unwrap();
         let fd: OwnedFd = service.into_std().unwrap().into();
@@ -513,6 +513,7 @@ mod tests {
         send_request(&kernel, FUSE_LOOKUP, 2, 1, b"file\0").await;
         let entry = fuse_entry_out::read_from_bytes(&response(&kernel, 2, None).await).unwrap();
         assert_eq!((entry.attr.uid, entry.attr.gid), (42, 43));
+        assert!(entry.entry_valid >= 3600 && entry.attr_valid >= 3600);
         let node = entry.nodeid;
         send_request(
             &kernel,
@@ -523,6 +524,7 @@ mod tests {
         )
         .await;
         let open = fuse_open_out::read_from_bytes(&response(&kernel, 3, None).await).unwrap();
+        assert_eq!(open.open_flags & FOPEN_KEEP_CACHE, FOPEN_KEEP_CACHE);
         assert_eq!(source.gets(&()), 0);
 
         let read = fuse_read_in {
@@ -545,5 +547,176 @@ mod tests {
         );
         assert_eq!(source.gets(&()), 2);
         assert!(session.shutdown().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn full_request_queue_waits_for_dispatch_capacity() {
+        const REQUESTS: usize = 257;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (kernel, service) = UnixDatagram::pair().unwrap();
+            rustix::net::sockopt::set_socket_recv_buffer_size(&kernel, 512 * 1024).unwrap();
+            let fd = AsyncDescriptor::new(OwnedFd::from(service.into_std().unwrap())).unwrap();
+            let gate = CancellationToken::new();
+            let view = Lower {
+                source: Arc::new(ScriptedSource::new([])),
+                directory: Arc::new(Directory::new([].into()).unwrap()),
+                metadata_gate: Some(gate.clone()),
+                content: None,
+            };
+            let limits = Limits {
+                inodes: NonZeroUsize::MIN,
+                handles: NonZeroUsize::MIN,
+                requests: NonZeroUsize::new(REQUESTS - 1).unwrap(),
+            };
+            let stop = CancellationToken::new();
+            let failure = Latch::default();
+            let counters = Counters::default();
+            let (ready, initialized) = oneshot::channel();
+            let init = fuse_init_in {
+                major: 7,
+                minor: 31,
+                ..fuse_init_in::default()
+            };
+            send_request(&kernel, FUSE_INIT, 1, 0, init.as_bytes()).await;
+            let session = run(
+                &fd,
+                Dispatch::new(view, limits, Owner { uid: 42, gid: 43 }),
+                limits,
+                &stop,
+                &failure,
+                &counters,
+                ready,
+            );
+            tokio::pin!(session);
+            fd.io(Interest::READABLE, |_| Ok(())).await.unwrap();
+            assert!(futures::poll!(&mut session).is_pending());
+            initialized.await.unwrap().unwrap();
+            response(&kernel, 1, None).await;
+
+            for unique in 2..2 + REQUESTS as u64 {
+                send_request(&kernel, FUSE_LOOKUP, unique, 1, b"missing\0").await;
+                fd.io(Interest::READABLE, |_| Ok(())).await.unwrap();
+                assert!(futures::poll!(&mut session).is_pending());
+            }
+            assert!(failure.get().is_none(), "a full queue is not a failure");
+            assert_eq!(
+                kernel.try_recv(&mut [0; 512]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+
+            gate.cancel();
+            let kernel = async {
+                let mut got = [false; REQUESTS];
+                let mut bytes = [0; 512];
+                for _ in 0..REQUESTS {
+                    let length = kernel.recv(&mut bytes).await.unwrap();
+                    let header = fuse_out_header::read_from_bytes(&bytes[..length]).unwrap();
+                    assert_eq!(header.error, -Errno::NOENT.raw_os_error());
+                    let index = usize::try_from(header.unique - 2).unwrap();
+                    assert!(!std::mem::replace(&mut got[index], true));
+                }
+                assert!(got.into_iter().all(|seen| seen));
+                stop.cancel();
+            };
+            let (result, ()) = tokio::join!(session, kernel);
+            result.unwrap();
+            assert!(failure.get().is_none());
+        })
+        .await
+        .expect("FUSE queue test timed out");
+    }
+
+    #[tokio::test]
+    async fn live_handles_share_one_lease_and_last_release_drops_it() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let source = Arc::new(ScriptedSource::new((0..2).map(|_| {
+                (
+                    (),
+                    Reply::Present {
+                        declared_size: 1,
+                        chunks: Vec::new(),
+                    },
+                )
+            })));
+            let file = tempfile::tempfile().unwrap();
+            assert_eq!(rustix::io::write(&file, b"x").unwrap(), 1);
+            let file = Arc::new(file);
+            let entry = Entry::new(
+                b"file".as_slice().into(),
+                EntryKind::File {
+                    content: (),
+                    length: 1,
+                    executable: false,
+                },
+            )
+            .unwrap();
+            let view = Lower {
+                source: Arc::clone(&source),
+                directory: Arc::new(Directory::new([entry].into()).unwrap()),
+                metadata_gate: None,
+                content: Some(Arc::clone(&file)),
+            };
+            let (kernel, service) = UnixDatagram::pair().unwrap();
+            let fd: OwnedFd = service.into_std().unwrap().into();
+            let limits = Limits {
+                inodes: NonZeroUsize::MAX,
+                handles: NonZeroUsize::MAX,
+                requests: NonZeroUsize::MAX,
+            };
+            let init = fuse_init_in {
+                major: 7,
+                minor: 31,
+                ..fuse_init_in::default()
+            };
+            send_request(&kernel, FUSE_INIT, 1, 0, init.as_bytes()).await;
+            let session = Session::start(fd, view, limits, Owner { uid: 42, gid: 43 })
+                .await
+                .unwrap();
+            response(&kernel, 1, None).await;
+            send_request(&kernel, FUSE_LOOKUP, 2, 1, b"file\0").await;
+            let node = fuse_entry_out::read_from_bytes(&response(&kernel, 2, None).await)
+                .unwrap()
+                .nodeid;
+
+            let mut handles = Vec::new();
+            for unique in 3..=4 {
+                send_request(
+                    &kernel,
+                    FUSE_OPEN,
+                    unique,
+                    node,
+                    fuse_open_in::default().as_bytes(),
+                )
+                .await;
+                let reply = response(&kernel, unique, None).await;
+                handles.push(fuse_open_out::read_from_bytes(&reply).unwrap().fh);
+            }
+            assert_eq!(source.gets(&()), 0);
+            for (index, &fh) in handles.iter().enumerate() {
+                let read = fuse_read_in {
+                    fh,
+                    size: 1,
+                    ..fuse_read_in::default()
+                };
+                let unique = 5 + index as u64;
+                send_request(&kernel, FUSE_READ, unique, node, read.as_bytes()).await;
+                assert_eq!(response(&kernel, unique, None).await, b"x");
+            }
+            assert_eq!(source.gets(&()), 1);
+            assert_eq!(Arc::strong_count(&file), 3);
+            for (index, fh) in handles.into_iter().enumerate() {
+                let release = fuse_release_in {
+                    fh,
+                    ..fuse_release_in::default()
+                };
+                let unique = 7 + index as u64;
+                send_request(&kernel, FUSE_RELEASE, unique, node, release.as_bytes()).await;
+                response(&kernel, unique, None).await;
+                assert_eq!(Arc::strong_count(&file), if index == 0 { 3 } else { 2 });
+            }
+            assert!(session.shutdown().await.is_none());
+        })
+        .await
+        .expect("FUSE inode lease test timed out");
     }
 }

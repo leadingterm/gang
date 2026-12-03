@@ -6,8 +6,11 @@
 use std::ffi::CStr;
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr;
+
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 
 /// Returns the operating system's reported physical memory in bytes.
 ///
@@ -59,13 +62,11 @@ pub fn physical_memory() -> io::Result<gang_types::Bytes> {
     Ok(gang_types::Bytes::new(total))
 }
 
-/// An asynchronously readable owned pipe. Dropping the reader closes its descriptor.
-pub struct PipeReader {
-    fd: tokio::io::unix::AsyncFd<OwnedFd>,
-}
+/// An owned nonblocking Unix descriptor registered with the Tokio reactor.
+pub struct AsyncDescriptor(AsyncFd<OwnedFd>);
 
-impl PipeReader {
-    /// Configures and registers an owned pipe for asynchronous reads.
+impl AsyncDescriptor {
+    /// Registers an owned descriptor without allowing it to be replaced while registered.
     ///
     /// # Errors
     ///
@@ -75,8 +76,46 @@ impl PipeReader {
         rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)?;
         // SAFETY: The owned descriptor remains open and unchanged until AsyncFd deregisters
         // on drop. It never escapes this type, and neither get_mut nor into_inner is used.
-        let fd = unsafe { tokio::io::unix::AsyncFd::register(fd) }?;
-        Ok(Self { fd })
+        let fd = unsafe { AsyncFd::register(fd) }?;
+        Ok(Self(fd))
+    }
+
+    /// Waits for a single readiness interest and performs a nonblocking operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors from readiness or the operation, retrying interruption and would-block.
+    pub async fn io<T>(
+        &self,
+        interest: Interest,
+        mut operation: impl FnMut(BorrowedFd<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            match self.0.async_io(interest, |fd| operation(fd.as_fd())).await {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+impl AsFd for AsyncDescriptor {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.get_ref().as_fd()
+    }
+}
+
+/// An asynchronously readable owned pipe. Dropping the reader closes its descriptor.
+pub struct PipeReader(AsyncDescriptor);
+
+impl PipeReader {
+    /// Configures and registers an owned pipe for asynchronous reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if configuring or registering the descriptor fails.
+    pub fn new(fd: OwnedFd) -> io::Result<Self> {
+        AsyncDescriptor::new(fd).map(Self)
     }
 
     /// Reads into `buffer` without blocking an executor thread.
@@ -90,21 +129,11 @@ impl PipeReader {
         if buffer.is_empty() {
             return Ok(0);
         }
-        loop {
-            let mut ready = match self.fd.readable().await {
-                Ok(ready) => ready,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            };
-            match ready
-                .try_io(|fd| rustix::io::read(fd.get_ref(), &mut *buffer).map_err(io::Error::from))
-            {
-                Ok(Ok(count)) => return Ok(count),
-                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) => {}
-            }
-        }
+        self.0
+            .io(Interest::READABLE, |fd| {
+                rustix::io::read(fd, &mut *buffer).map_err(Into::into)
+            })
+            .await
     }
 }
 
