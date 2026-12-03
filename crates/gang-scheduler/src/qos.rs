@@ -28,7 +28,8 @@ pub enum PriorityTier {
 }
 
 impl PriorityTier {
-    pub(crate) const DISPATCH_ORDER: [Self; 3] = [Self::Gate, Self::Interactive, Self::Background];
+    /// All tiers in descending priority order.
+    pub const DISPATCH_ORDER: [Self; 3] = [Self::Gate, Self::Interactive, Self::Background];
 
     /// Index in descending priority order, used for cumulative CPU admission accounting.
     #[must_use]

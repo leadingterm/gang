@@ -2,15 +2,14 @@
 //!
 //! No packing or placement configuration knob exists:
 //! - **Operation-driven:** selects the highest-preference candidate fleet with an eligible worker;
-//!   within that fleet picks the worker with the lowest reserved CPU fraction (exact integer
-//!   cross-product), then fewest running gate-tier attempts, then least recently assigned, then
-//!   ascending `WorkerId`.
+//!   within that fleet prefers workers not held for other heads, then the lowest CPU load
+//!   fraction (exact integer cross-product), fewest running gate-tier attempts, least recently
+//!   assigned, then ascending `WorkerId`.
 //! - **Queued dispatch:** shares each fleet across priority tiers with weighted round robin,
 //!   preserving `(Reverse(priority), seq, OperationKey)` within each tier. Worker-driven scans
 //!   use the same order and skip budget as fleet-wide scans.
-//! - **Headroom:** the fleet's first feasible action in fair order may hold a worker when blocked by
-//!   occupancy. Established holds retain priority/FIFO protection until dispatch or removal;
-//!   lower-ranked backfill continues on the other workers.
+//! - **Headroom:** an aged tier head can drain one worker while other workers continue backfill.
+//!   The first feasible fair candidate may also take an eager hold.
 
 use std::cmp::Ordering;
 
@@ -19,7 +18,7 @@ use gang_types::ActionResources;
 use crate::ledger::WorkerLedger;
 use crate::operations::{Operation, OperationKey, OperationStage, Operations};
 use crate::qos;
-use crate::queue::{OperationQueue, QueueKey};
+use crate::queue::{HeadroomRelease, OperationQueue, QueueKey};
 use crate::workers::{Worker, WorkerKey, WorkerRegistry};
 
 /// A committed assignment emitted by operation-driven or worker-driven placement.
@@ -106,6 +105,9 @@ fn select_worker(
         return None;
     }
     for fleet in op.candidates {
+        if queued.is_some_and(|(queue, entry)| !allows_held_dispatch(queue, op, entry, fleet)) {
+            continue;
+        }
         if let Some(worker) = select_fleet_worker(op, fleet, workers, queued) {
             return Some(worker);
         }
@@ -143,49 +145,71 @@ fn select_fleet_worker(
     workers: &WorkerRegistry,
     queued: Option<(&OperationQueue, QueueKey)>,
 ) -> Option<WorkerKey> {
-    let mut best: Option<(WorkerKey, &Worker)> = None;
+    let mut best: Option<(WorkerKey, &Worker, bool)> = None;
     for &worker_key in workers.fleet_workers(fleet) {
         let Some(worker) = workers.get(worker_key) else {
             continue;
         };
-        if !is_eligible(worker, op)
-            || queued
-                .is_some_and(|(queue, entry)| !allows_backfill(queue, entry, worker_key, workers))
+        if !is_eligible(worker, op) {
+            continue;
+        }
+        let held = queued.and_then(|(queue, entry)| other_head(queue, entry, worker_key, fleet));
+        if let Some((_, entry)) = queued
+            && held.is_some_and(|head| entry.tier() <= head.tier())
         {
             continue;
         }
-        if best.is_none_or(|(_, current)| compare_workers(worker, current).is_lt()) {
-            best = Some((worker_key, worker));
+        if best.is_none_or(|(_, current, current_held)| {
+            held.is_some()
+                .cmp(&current_held)
+                .then_with(|| compare_workers(worker, current))
+                .is_lt()
+        }) {
+            best = Some((worker_key, worker, held.is_some()));
         }
     }
-    best.map(|(key, _)| key)
+    best.map(|(key, _, _)| key)
 }
 
 fn fits_total(worker: &Worker, op: &Operation) -> bool {
-    if worker.drain.blocks_assignment()
-        || !worker.is_compatible()
-        || worker.has_disk_hold()
-        || worker.is_single_use_exhausted()
-        || (worker.is_single_use() && worker.inflight_attempts > 0)
-    {
-        return false;
-    }
-    op.candidates.contains(worker.fleet)
+    can_drain(worker)
+        && op.candidates.contains(worker.fleet)
         && WorkerLedger::new(worker.ledger.capacity()).fits(op.reservation)
 }
 
-fn allows_backfill(
+fn can_drain(worker: &Worker) -> bool {
+    !worker.drain.blocks_assignment()
+        && worker.is_compatible()
+        && (!worker.is_single_use()
+            || (!worker.is_single_use_exhausted() && worker.inflight_attempts == 0))
+}
+
+fn can_start_drain(worker: &Worker, op: &Operation) -> bool {
+    !worker.has_disk_hold() && fits_total(worker, op)
+}
+
+fn other_head(
     queue: &OperationQueue,
     entry: QueueKey,
     worker_key: WorkerKey,
-    workers: &WorkerRegistry,
-) -> bool {
-    let Some(worker) = workers.get(worker_key) else {
-        return false;
-    };
+    fleet: usize,
+) -> Option<QueueKey> {
     queue
-        .headroom(worker.fleet)
-        .is_none_or(|(head, held)| held != worker_key || entry <= head)
+        .headrooms(fleet)
+        .find_map(|(head, held)| (held == worker_key && head != entry).then_some(head))
+}
+
+fn allows_held_dispatch(
+    queue: &OperationQueue,
+    op: &Operation,
+    entry: QueueKey,
+    fleet: usize,
+) -> bool {
+    queue.allows_dispatch_on_fleet(fleet, entry.priority.0) || !already_held(queue, entry, op)
+}
+
+fn protects_cpu(op: &Operation) -> bool {
+    op.has_explicit_cpu_floor && qos::classify(op.priority) != qos::PriorityTier::Background
 }
 
 /// Hold one worker for a blocked runnable action. Reuse the same worker until it drains;
@@ -204,59 +228,182 @@ fn hold_headroom(
         return false;
     }
     if let Some(fleet) = scanned_fleet
-        && queue.headroom(fleet).is_some_and(|(head, _)| head == entry)
+        && queue.headrooms(fleet).any(|(head, _)| head == entry)
     {
         return true;
     }
-    if op
-        .candidates
-        .iter()
-        .any(|fleet| queue.headroom(fleet).is_some_and(|(head, _)| head == entry))
-    {
+    if already_held(queue, entry, op) {
         return false;
     }
     let mut feasible_on_scanned = false;
     for fleet in op.candidates {
-        let mut best: Option<(WorkerKey, &Worker)> = None;
-        for &key in workers.fleet_workers(fleet) {
-            let Some(worker) = workers.get(key) else {
-                continue;
-            };
-            if !fits_total(worker, op) {
-                continue;
-            }
-            if best.is_none_or(|(_, current)| compare_workers(worker, current).is_lt()) {
-                best = Some((key, worker));
-            }
-        }
-        let Some((key, _)) = best else {
+        let eligible = workers
+            .fleet_workers(fleet)
+            .iter()
+            .filter_map(|&key| workers.get(key))
+            .any(|worker| can_start_drain(worker, op));
+        if !eligible {
             continue;
-        };
+        }
         let is_scanned = scanned_fleet == Some(fleet);
         if is_scanned {
             feasible_on_scanned = true;
         }
-        if queue.hold_headroom(fleet, entry, key, !is_scanned) {
+        if (entry.tier().is_gate() || queue.headroom(fleet).is_none())
+            && (is_scanned || queue.is_eager_head(fleet, entry))
+            && start_headroom(fleet, entry, op, queue, workers)
+        {
             return feasible_on_scanned;
         }
     }
     feasible_on_scanned
 }
 
+fn already_held(queue: &OperationQueue, entry: QueueKey, op: &Operation) -> bool {
+    op.candidates.into_iter().any(|fleet| {
+        queue
+            .tier_hold(fleet, entry.tier())
+            .is_some_and(|(head, _)| head == entry)
+    })
+}
+
+fn fleet_hold_limit(fleet: usize, workers: &WorkerRegistry) -> usize {
+    workers
+        .fleet_workers(fleet)
+        .iter()
+        .filter_map(|&key| workers.get(key))
+        .filter(|worker| can_drain(worker))
+        .count()
+        .saturating_sub(1)
+        .max(1)
+}
+
+fn start_headroom(
+    fleet: usize,
+    head: QueueKey,
+    op: &Operation,
+    queue: &mut OperationQueue,
+    workers: &WorkerRegistry,
+) -> bool {
+    let tier = head.tier();
+    if !queue.can_hold_headroom(fleet, tier)
+        || !queue.allows_dispatch_on_fleet(fleet, head.priority.0)
+    {
+        return false;
+    }
+    let capped = queue.headroom(fleet).is_some()
+        && queue.headrooms(fleet).count() >= fleet_hold_limit(fleet, workers);
+    if capped && !tier.is_gate() {
+        return false;
+    }
+    let occupied = |key| {
+        queue
+            .headrooms(fleet)
+            .find_map(|(held, worker)| (worker == key).then(|| held.tier()))
+    };
+    let best = workers
+        .fleet_workers(fleet)
+        .iter()
+        .copied()
+        .filter_map(|key| workers.get(key).map(|worker| (key, worker, occupied(key))))
+        .filter(|(_, worker, held)| {
+            can_start_drain(worker, op) && (held.is_none() || tier.is_gate())
+        })
+        .min_by(|(_, left, left_held), (_, right, right_held)| {
+            left_held
+                .is_some()
+                .cmp(&right_held.is_some())
+                .then_with(|| compare_workers(left, right))
+        });
+    let Some((key, _, occupied_tier)) = best else {
+        return false;
+    };
+    let displaced = occupied_tier.or_else(|| {
+        capped
+            .then(|| queue.headrooms(fleet).last().map(|(held, _)| held.tier()))
+            .flatten()
+    });
+    if let Some(displaced) = displaced {
+        queue.clear_headroom(fleet, displaced, HeadroomRelease::Displaced);
+    }
+    queue.hold_headroom(fleet, head, key);
+    true
+}
+
 fn refresh_headroom(queue: &mut OperationQueue, operations: &Operations, workers: &WorkerRegistry) {
     for fleet in 0..queue.fleet_count() {
-        let Some((head, reserved_worker)) = queue.headroom(fleet) else {
-            continue;
-        };
-        let valid = operations.get(head.key).is_some_and(|op| {
-            op.stage == OperationStage::Queued
-                && workers
-                    .get(reserved_worker)
-                    .is_some_and(|worker| fits_total(worker, op))
-        });
-        if !valid {
-            queue.clear_headroom(fleet);
+        let singleton = workers.fleet_workers(fleet).len() == 1;
+        for tier in qos::PriorityTier::DISPATCH_ORDER {
+            let Some((head, pinned_worker)) = queue.tier_hold(fleet, tier) else {
+                continue;
+            };
+            let feasible = operations
+                .get(head.key)
+                .zip(workers.get(pinned_worker))
+                .is_some_and(|(op, worker)| {
+                    op.stage == OperationStage::Queued && fits_total(worker, op)
+                });
+            if !feasible {
+                queue.clear_headroom(fleet, tier, HeadroomRelease::Ineligible);
+            } else if singleton && !queue.allows_dispatch_on_fleet(fleet, head.priority.0) {
+                queue.clear_headroom(fleet, tier, HeadroomRelease::Yielded);
+            }
         }
+        let hold_count = queue.headrooms(fleet).count();
+        if hold_count > 1 {
+            let excess = hold_count.saturating_sub(fleet_hold_limit(fleet, workers));
+            for _ in 0..excess {
+                let Some((head, _)) = queue.headrooms(fleet).last() else {
+                    break;
+                };
+                queue.clear_headroom(fleet, head.tier(), HeadroomRelease::Capacity);
+            }
+        }
+    }
+}
+
+fn protect_aged_heads(
+    fleet: usize,
+    queue: &mut OperationQueue,
+    operations: &Operations,
+    workers: &WorkerRegistry,
+) {
+    for tier in qos::PriorityTier::DISPATCH_ORDER {
+        protect_aged_head(fleet, tier, queue, operations, workers);
+    }
+}
+
+fn protect_aged_head(
+    fleet: usize,
+    tier: qos::PriorityTier,
+    queue: &mut OperationQueue,
+    operations: &Operations,
+    workers: &WorkerRegistry,
+) {
+    let head = queue
+        .can_hold_headroom(fleet, tier)
+        .then(|| {
+            queue.aging_candidates(fleet, tier).find_map(|head| {
+                let op = operations.get(head.key)?;
+                (queue.allows_dispatch_on_fleet(fleet, head.priority.0)
+                    && !already_held(queue, head, op)
+                    && workers
+                        .fleet_workers(fleet)
+                        .iter()
+                        .filter_map(|&key| workers.get(key))
+                        .any(|worker| can_start_drain(worker, op)))
+                .then_some((head, op))
+            })
+        })
+        .flatten();
+    if !queue.can_age_head(fleet, tier, head.map(|(_, op)| op.queued_since.tick)) {
+        return;
+    }
+    let Some((head, op)) = head else {
+        return;
+    };
+    if select_worker_for_operation(op, workers).is_none() {
+        start_headroom(fleet, head, op, queue, workers);
     }
 }
 
@@ -273,6 +420,9 @@ pub fn place_operation(
     refresh_headroom(queue, operations, workers);
     let op = operations.get(op_key)?;
     let entry = QueueKey::new(op.priority, op.seq, op_key);
+    for fleet in op.candidates {
+        protect_aged_heads(fleet, queue, operations, workers);
+    }
     let Some(worker_key) = select_worker(op, workers, Some((queue, entry))) else {
         let _ = hold_headroom(entry, op, queue, workers, None);
         return None;
@@ -292,7 +442,9 @@ fn commit_operation(
     let priority = op.priority;
     let cpu_weight = op.cpu_weight;
     let tier = qos::classify(priority);
-    let guaranteed = op.has_explicit_cpu_floor && tier != qos::PriorityTier::Background;
+    let guaranteed = protects_cpu(op);
+    let candidates = op.candidates;
+    let entry = QueueKey::new(priority, op.seq, op_key);
 
     if workers
         .commit_assignment(worker_key, reservation, tier, guaranteed)
@@ -301,6 +453,7 @@ fn commit_operation(
         return None;
     }
     queue.record_dispatch(workers.get(worker_key)?.fleet, priority);
+    queue.fulfill_headroom(entry, candidates);
     operations.mark_running(op_key, queue);
     let assign_seq = workers.get(worker_key)?.last_assigned_seq;
 
@@ -380,12 +533,24 @@ impl ScanTarget {
         entry: QueueKey,
     ) -> Option<WorkerKey> {
         match self {
-            Self::Worker(key) => workers
-                .get(key)
-                .filter(|worker| {
-                    is_eligible(worker, op) && allows_backfill(queue, entry, key, workers)
-                })
-                .map(|_| key),
+            Self::Worker(key) => {
+                let worker = workers.get(key)?;
+                let fleet = worker.fleet;
+                if !is_eligible(worker, op) {
+                    return None;
+                }
+                match other_head(queue, entry, key, fleet) {
+                    Some(head) if entry.tier() > head.tier() => {
+                        select_fleet_worker(op, fleet, workers, Some((queue, entry)))
+                            .filter(|&candidate| {
+                                other_head(queue, entry, candidate, fleet).is_none()
+                            })
+                            .or(Some(key))
+                    }
+                    Some(_) => None,
+                    None => Some(key),
+                }
+            }
             Self::Fleet(fleet) => select_worker_up_to_fleet(op, fleet, workers, queue, entry),
         }
     }
@@ -419,8 +584,32 @@ fn scan_queue(
     let Some(fleet) = target.fleet(workers) else {
         return;
     };
+    protect_aged_heads(fleet, queue, operations, workers);
+    let mut target = target;
+    for tier in qos::PriorityTier::DISPATCH_ORDER {
+        let Some((head, worker)) = queue.tier_hold(fleet, tier) else {
+            continue;
+        };
+        if matches!(target, ScanTarget::Worker(key) if key != worker) {
+            continue;
+        }
+        if !operations.get(head.key).is_some_and(|op| {
+            workers
+                .get(worker)
+                .is_some_and(|worker| is_eligible(worker, op))
+        }) {
+            continue;
+        }
+        if !queue.allows_dispatch_on_fleet(fleet, head.priority.0) {
+            target = ScanTarget::Fleet(fleet);
+            continue;
+        }
+        if let Some(assignment) = commit_operation(head.key, worker, operations, queue, workers) {
+            out.push(assignment);
+        }
+    }
     let mut skipped = 0_usize;
-    let mut saw_feasible_blocked = false;
+    let mut saw_feasible = [false; 2];
     let mut previous = [None; qos::PriorityTier::DISPATCH_ORDER.len()];
     while let Some(entry) = queue.fleet_next_for_dispatch(fleet, &previous) {
         previous[qos::PriorityTier::from_priority(entry.priority.0).dispatch_index()] = Some(entry);
@@ -428,8 +617,9 @@ fn scan_queue(
             continue;
         };
         let Some(worker_key) = target.select_worker(op, workers, queue, entry) else {
-            if !saw_feasible_blocked && hold_headroom(entry, op, queue, workers, Some(fleet)) {
-                saw_feasible_blocked = true;
+            let seen = &mut saw_feasible[usize::from(entry.tier().is_gate())];
+            if !*seen && hold_headroom(entry, op, queue, workers, Some(fleet)) {
+                *seen = true;
             }
             skipped = skipped.saturating_add(1);
             if skipped >= scan_limit {
@@ -581,6 +771,10 @@ mod tests {
 
     impl TierStream {
         fn new(priorities: &[i32]) -> Self {
+            Self::with_workers(priorities, 12)
+        }
+
+        fn with_workers(priorities: &[i32], worker_count: u8) -> Self {
             let catalog = two_fleet_catalog();
             let mut stream = Self {
                 operations: Operations::new(),
@@ -589,7 +783,7 @@ mod tests {
                 running: Vec::new(),
                 serial: 0,
             };
-            for seed in 1..=12 {
+            for seed in 1..=worker_count {
                 let worker = register_worker(
                     &mut stream.workers,
                     "preferred",
@@ -910,6 +1104,10 @@ mod tests {
         }
 
         fn with_gate_memory(memory_gib: u64) -> Self {
+            Self::with_initial_head(200, memory_gib)
+        }
+
+        fn with_initial_head(priority: i32, memory_gib: u64) -> Self {
             let cat = two_fleet_catalog();
             let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
             let held = register_worker(&mut workers, "preferred", "held", 1, 8_000, 8);
@@ -931,7 +1129,7 @@ mod tests {
                 &mut queue,
                 "operations/whole",
                 &[0],
-                200,
+                priority,
                 8_000,
                 memory_gib,
             );
@@ -1035,6 +1233,198 @@ mod tests {
     }
 
     #[test]
+    fn held_gate_worker_refuses_protected_interactive_refill() {
+        let mut fleet = HeldFleet::new();
+        let refill = fleet.enqueue("operations/protected-refill", 100, 4);
+        fleet
+            .operations
+            .get_mut(refill)
+            .expect("refill")
+            .has_explicit_cpu_floor = true;
+        let assignment = fleet.place(refill).expect("refill on the unheld worker");
+        assert!(assignment.guaranteed);
+        assert_eq!(assignment.worker, fleet.backfill);
+        fleet.drain_holder();
+    }
+
+    #[test]
+    fn headroom_survives_transient_disk_hold() {
+        let mut fleet = HeldFleet::new();
+        assert!(fleet.workers.set_disk_hold(fleet.held));
+        assert!(fleet.scan_held().is_empty());
+        assert_eq!(
+            fleet
+                .queue
+                .headroom(0)
+                .map(|(head, worker)| (head.key, worker)),
+            Some((fleet.gate, fleet.held)),
+            "a keepalive-cleared disk hold must not move the pinned head"
+        );
+        assert_eq!(
+            fleet.workers.on_keepalive(fleet.held, now(1), None, None),
+            Some(true)
+        );
+        fleet.drain_holder();
+    }
+
+    #[test]
+    fn worker_scan_prefers_eligible_unheld_worker_for_gate_backfill() {
+        let mut fleet = HeldFleet::with_initial_head(100, 8);
+        let gate = fleet.enqueue("operations/small-gate", 200, 4);
+        let out = fleet.scan_held();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].operation, gate);
+        assert_eq!(out[0].worker, fleet.backfill);
+    }
+
+    #[test]
+    fn ready_held_head_waits_for_new_tier_credit() {
+        let mut fleet = HeldFleet::new();
+        let background = fleet.enqueue("operations/background-turn", 10, 4);
+        for _ in 0..qos::PriorityTier::Gate.dispatch_weight() {
+            fleet.queue.record_dispatch(0, 200);
+        }
+        fleet
+            .workers
+            .on_attempt_aborted(
+                fleet.held,
+                fleet.occupied,
+                qos::PriorityTier::Background,
+                false,
+                0,
+            )
+            .expect("drained");
+        let out = fleet.scan_held();
+        let order: Vec<_> = out.iter().map(|assignment| assignment.operation).collect();
+        assert_eq!(
+            order,
+            [background, fleet.gate],
+            "a worker scan cannot spend the background turn"
+        );
+        assert_eq!(out[0].worker, fleet.backfill);
+    }
+
+    #[test]
+    fn ready_held_head_can_use_its_fallback_turn_when_credited_work_cannot_fit() {
+        let mut fleet = HeldFleet::new();
+        fleet.enqueue("operations/blocked-background", 10, 8);
+        for round in 0..10 {
+            fleet.backfill_round(round);
+        }
+        fleet.drain_holder();
+    }
+
+    #[test]
+    fn eager_gate_uses_its_tier_slot_without_holding_every_worker() {
+        let mut fleet = HeldFleet::with_initial_head(100, 8);
+        assert_eq!(
+            fleet.queue.headroom(0).expect("interactive hold").0.key,
+            fleet.gate
+        );
+        let gate = fleet.enqueue("operations/gate-at-cap", 200, 8);
+        assert!(fleet.place(gate).is_none());
+        let holds: Vec<_> = fleet.queue.headrooms(0).collect();
+        assert_eq!(holds.len(), 1, "the two-worker fleet leaves one unheld");
+        assert_eq!(
+            holds[0].0.key, gate,
+            "the interactive hold cannot suppress Gate"
+        );
+        assert_eq!(
+            fleet.queue.take_headroom_events()[qos::PriorityTier::Interactive.dispatch_index()]
+                .displaced,
+            1
+        );
+    }
+
+    #[test]
+    fn aging_skips_an_infeasible_tier_head_without_holding_the_whole_fleet() {
+        let mut fleet = HeldFleet::new();
+        let third = register_worker(&mut fleet.workers, "preferred", "third", 3, 8_000, 8);
+        fleet
+            .workers
+            .commit_assignment(third, fleet.occupied, qos::PriorityTier::Background, false)
+            .expect("busy");
+        fleet.enqueue("operations/impossible-interactive", 155, 16);
+        let interactive = fleet.enqueue("operations/feasible-interactive", 100, 8);
+        fleet.enqueue("operations/whole-background", 10, 8);
+        fleet.queue.advance_headroom(now(31).tick);
+        assert!(fleet.scan_held().is_empty());
+        let holds: Vec<_> = fleet.queue.headrooms(0).collect();
+        assert_eq!(holds.len(), 2, "headroom must leave one worker for refill");
+        assert!(
+            holds.iter().any(|(head, _)| head.key == interactive),
+            "age the first feasible entry"
+        );
+    }
+
+    #[test]
+    fn aged_gate_backlog_does_not_chain_holds_past_its_dispatch_share() {
+        let mut stream = TierStream::with_workers(&[200], 1);
+        for (priority, count) in [(200, 16), (100, 3), (10, 1)] {
+            for _ in 0..count {
+                stream.enqueue(priority);
+            }
+        }
+        stream.queue.advance_headroom(now(31).tick);
+        let dispatches: Vec<_> = (0..14).map(|_| stream.dispatch(0)).collect();
+        assert_eq!(&dispatches[..10], &[200; 10]);
+        assert_eq!(&dispatches[10..], &[100, 100, 100, 10]);
+    }
+
+    #[test]
+    fn singleton_aged_gate_hold_yields_to_newly_queued_background_credit() {
+        let mut stream = TierStream::with_workers(&[200], 1);
+        stream
+            .workers
+            .get_mut(stream.running[0].worker)
+            .expect("singleton worker")
+            .max_inflight = Some(NonZeroU32::MIN);
+        let interactive = stream.enqueue(100);
+        stream.queue.advance_headroom(now(31).tick);
+        for _ in 0..10 {
+            assert_eq!(stream.dispatch(0), 200);
+        }
+        assert!(stream.operations.complete(interactive, &mut stream.queue));
+
+        let gate_refill = stream.enqueue(200);
+        assert!(
+            place_operation(
+                gate_refill,
+                &mut stream.operations,
+                &mut stream.queue,
+                &mut stream.workers
+            )
+            .is_none()
+        );
+        let (holder, worker) = stream
+            .queue
+            .headroom(0)
+            .expect("aged Gate reclaims its hold while other tiers are empty");
+        assert_eq!(holder.tier(), qos::PriorityTier::Gate);
+        assert_eq!(worker, stream.running[0].worker);
+
+        stream.enqueue(10);
+        assert_eq!(
+            stream.dispatch(0),
+            10,
+            "an uncredited Gate hold must not spend the newly queued Background turn"
+        );
+        stream.enqueue(100);
+        let mut waited = 0;
+        for _ in 0..42 {
+            if stream.dispatch(0) == 10 {
+                waited = 0;
+            } else {
+                waited += 1;
+            }
+            assert!(
+                waited <= 13,
+                "Background waits for no more than 13 assignments"
+            );
+        }
+    }
+
+    #[test]
     fn gate_headroom_survives_a_full_backfill_credit_round() {
         let mut fleet = HeldFleet::new();
         for priority in [150, 100, 10] {
@@ -1044,7 +1434,26 @@ mod tests {
         for round in 0..12 {
             fleet.backfill_round(round);
         }
-        fleet.drain_holder();
+        fleet
+            .workers
+            .on_attempt_aborted(
+                fleet.held,
+                fleet.occupied,
+                qos::PriorityTier::Background,
+                false,
+                0,
+            )
+            .expect("drained");
+        let priorities: Vec<_> = fleet
+            .scan_held()
+            .iter()
+            .map(|assignment| assignment.priority)
+            .collect();
+        assert_eq!(
+            priorities,
+            [100, 200],
+            "Interactive takes the remaining unheld capacity before the ready holder dispatches"
+        );
     }
 
     #[test]
@@ -1062,7 +1471,7 @@ mod tests {
         for priority in [100, 10] {
             fleet.enqueue(&format!("operations/lower-{priority}"), priority, 4);
         }
-        for round in 0..10 {
+        for round in 0..9 {
             fleet.backfill_round(round);
         }
         let mut successor = None;

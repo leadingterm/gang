@@ -381,7 +381,8 @@ impl Scheduler {
             });
         }
 
-        let queue = OperationQueue::new(catalog.len())?;
+        let mut queue = OperationQueue::new(catalog.len())?;
+        queue.set_headroom_tuning(policy.actions.headroom, policy.dispatch_scan_limit);
         let mut workers = WorkerRegistry::from_catalog(catalog)?;
         workers.set_cpu_tuning(policy.actions.cpu);
         let cordons = CordonRegistry::from_catalog(catalog)?;
@@ -719,6 +720,7 @@ impl Scheduler {
     /// Fires all timers due at `now.tick` (ack timeouts, attempt deadlines, worker keepalive
     /// timeouts, and client-less expiries) and attempts placement for any requeued operations.
     pub fn on_timer(&mut self, now: Now, out: &mut Effects) {
+        self.queue.advance_headroom(now.tick);
         let effects = sweep_timers(
             now,
             self.policy.actions.max_worker_loss_retries,
@@ -762,7 +764,25 @@ impl Scheduler {
     /// Returns the earliest armed monotonic deadline, or `None` when idle.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Tick> {
-        self.timers.next_deadline()
+        let headroom = self
+            .handoff
+            .allows_dispatch()
+            .then(|| self.queue.headroom_deadline())
+            .flatten();
+        self.timers
+            .next_deadline()
+            .into_iter()
+            .chain(headroom)
+            .min()
+    }
+
+    /// Drains per-tier headroom counters accumulated since the last collection, in dispatch order.
+    pub fn take_headroom_events(
+        &mut self,
+    ) -> impl Iterator<Item = (crate::PriorityTier, crate::HeadroomEvents)> + use<> {
+        crate::PriorityTier::DISPATCH_ORDER
+            .into_iter()
+            .zip(self.queue.take_headroom_events())
     }
 
     /// Sets or clears persistent physical drain intent for `(fleet, instance)` and synchronizes
@@ -1230,6 +1250,7 @@ impl Scheduler {
         if !self.handoff.allows_dispatch() {
             return;
         }
+        self.queue.advance_headroom(now.tick);
         let mut batch = std::mem::take(&mut self.placement_scratch);
         for fleet in 0..self.queue.fleet_count() {
             scan_queue_for_fleet(
@@ -1251,6 +1272,7 @@ impl Scheduler {
         if !self.handoff.allows_dispatch() {
             return false;
         }
+        self.queue.advance_headroom(now.tick);
         let Some(assignment) = place_operation(
             op_key,
             &mut self.operations,
@@ -1266,6 +1288,7 @@ impl Scheduler {
         if !self.handoff.allows_dispatch() {
             return;
         }
+        self.queue.advance_headroom(now.tick);
         let mut batch = std::mem::take(&mut self.placement_scratch);
         scan_queue_for_worker(
             worker_key,

@@ -39,6 +39,8 @@ use gang_types::{
     ActionResources, AttemptId, Bytes, CpuWeight, Identity, InstanceId, NonZeroDuration,
     OperationName, WorkerId,
 };
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Gauge};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::controller::LearnedSlot;
@@ -661,6 +663,9 @@ struct ControllerActor<C> {
     op_watches: HashMap<OperationKey, watch::Sender<OperationWatchState>>,
     op_meta: HashMap<OperationKey, OperationShellMeta>,
     effects: Effects,
+    headroom_holds: Counter<u64>,
+    headroom_workers: Gauge<u64>,
+    headroom_age: Gauge<f64>,
     effect_scratch: Effects,
     terminal_cleanup: Vec<OperationKey>,
     terminal_operations: HashMap<OperationName, RetainedOperation>,
@@ -678,6 +683,7 @@ impl<C: Clock> ControllerActor<C> {
         runtime: ControllerRuntime,
         inboxes: ActorInboxes,
     ) -> Self {
+        let meter = opentelemetry::global::meter("gang.scheduler");
         Self {
             scheduler,
             clock,
@@ -696,6 +702,19 @@ impl<C: Clock> ControllerActor<C> {
             op_watches: HashMap::new(),
             op_meta: HashMap::new(),
             effects: Effects::with_capacity(64),
+            headroom_holds: meter
+                .u64_counter("gang.scheduler.headroom.holds")
+                .with_description("Worker headroom hold transitions")
+                .build(),
+            headroom_workers: meter
+                .u64_gauge("gang.scheduler.headroom.held_workers")
+                .with_description("Workers held for queue heads by fleet and priority tier")
+                .build(),
+            headroom_age: meter
+                .f64_gauge("gang.scheduler.headroom.age")
+                .with_unit("s")
+                .with_description("Time a worker has been held for a queue head")
+                .build(),
             effect_scratch: Effects::with_capacity(64),
             terminal_cleanup: Vec::new(),
             terminal_operations: HashMap::new(),
@@ -714,6 +733,7 @@ impl<C: Clock> ControllerActor<C> {
     }
 
     async fn run_loop(&mut self) {
+        self.record_headroom_workers(self.now().tick);
         while !(self.control_closed && self.worker_closed && self.client_closed) {
             if self.run_iteration().await {
                 break;
@@ -810,6 +830,7 @@ impl<C: Clock> ControllerActor<C> {
             ControlMsg::Snapshot { mut into, reply } => {
                 self.advance_due_timers(now);
                 self.scheduler.snapshot(now, &mut into);
+                self.record_headroom_workers(now.tick);
                 let _ = reply.send(into);
             }
             ControlMsg::Actions {
@@ -1179,6 +1200,46 @@ impl<C: Clock> ControllerActor<C> {
             self.pending_audit.clear();
         }
         self.effect_scratch = batch;
+        let mut changed = false;
+        for (tier, events) in self.scheduler.take_headroom_events() {
+            for (result, count) in events.counts() {
+                if count != 0 {
+                    changed = true;
+                    let tier = tier.as_str();
+                    self.headroom_holds.add(
+                        count,
+                        &[KeyValue::new("tier", tier), KeyValue::new("result", result)],
+                    );
+                    tracing::info!(target: "gang::scheduler::headroom", tier, result, count, "headroom hold transitions");
+                }
+            }
+        }
+        if changed {
+            self.record_headroom_workers(now.tick);
+        }
+    }
+
+    fn record_headroom_workers(&self, now: Tick) {
+        for (index, fleet) in self
+            .scheduler
+            .capacity()
+            .current()
+            .fleets()
+            .iter()
+            .enumerate()
+        {
+            for tier in gang_scheduler::PriorityTier::DISPATCH_ORDER {
+                let age = self.scheduler.queue().headroom_age(index, tier, now);
+                let labels = [
+                    KeyValue::new("fleet", fleet.name().to_owned()),
+                    KeyValue::new("tier", tier.as_str()),
+                ];
+                self.headroom_workers
+                    .record(u64::from(age.is_some()), &labels);
+                self.headroom_age
+                    .record(age.unwrap_or_default().as_secs_f64(), &labels);
+            }
+        }
     }
 
     fn apply_effect(&mut self, now: Now, effect: Effect) {
