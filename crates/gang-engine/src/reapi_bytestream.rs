@@ -1,8 +1,8 @@
 //! `google.bytestream.ByteStream` gRPC service over [`gang_spi::ContentStore`].
 //!
-//! Supports streaming `Read` (identity and `compressed-blobs/zstd`, honoring `read_offset` and
-//! `read_limit` in `read_chunk` frames), resumable streaming `Write` (with sequential
-//! `write_offset`, `finish_write`, and bounded `size + 1` ZSTD decompression), and
+//! Supports streaming `Read` (identity ranges and ZSTD suffixes at uncompressed offsets),
+//! resumable streaming `Write` (with sequential `write_offset`, `finish_write`,
+//! and bounded `size + 1` ZSTD decompression), and
 //! `QueryWriteStatus`, all bounded by [`InflightBlobBudget`] (`max_inflight_blob_bytes`).
 
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -13,8 +13,8 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
 use gang_cas::{
-    Compression, DEFAULT_ZSTD_LEVEL, ResourceName, ZstdDecoder, compress_zstd,
-    compress_zstd_stream, decompress_zstd_bounded,
+    Compression, DEFAULT_ZSTD_LEVEL, ResourceName, ZstdDecoder, compress_zstd_stream,
+    decompress_zstd_bounded,
 };
 use gang_reapi::google::bytestream::byte_stream_server::{ByteStream, ByteStreamServer};
 use gang_reapi::google::bytestream::{
@@ -250,45 +250,33 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         &self,
         digest: Digest,
         offset: u64,
-        limit: Option<NonZeroU64>,
     ) -> Result<BoxStream<'static, Result<ReadResponse, Status>>, Status> {
-        if digest.is_empty() {
-            let compressed =
-                compress_zstd(&[], DEFAULT_ZSTD_LEVEL).map_err(|err| map_port_error(&err))?;
-            let total = u64::try_from(compressed.len()).unwrap_or(u64::MAX);
-            if offset > total {
-                return Err(Status::out_of_range(format!(
-                    "read_offset {offset} exceeds compressed empty blob size {total}"
-                )));
-            }
-            if offset == total {
-                return Ok(Box::pin(stream::empty()));
-            }
-            let start = usize::try_from(offset).unwrap_or(usize::MAX);
-            let available = total - offset;
-            let len = limit.map_or(available, |lim| available.min(lim.get()));
-            let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
-            let slice = compressed.slice(start..start.saturating_add(len_usize));
-            return Ok(rechunk_and_budget_stream(
-                Box::pin(stream::once(std::future::ready(Ok(slice)))),
-                self.effective_read_chunk(),
-                self.budget.clone(),
-            ));
+        if offset > digest.size() {
+            return Err(Status::out_of_range(format!(
+                "read_offset {offset} exceeds uncompressed blob size {}",
+                digest.size()
+            )));
         }
 
-        let Some(blob_stream) = self
-            .store
-            .read(digest, ByteRange::FULL)
-            .await
-            .map_err(|err| map_port_error(&err))?
-        else {
-            return Err(Status::not_found(format!("blob {digest} not found")));
+        let blob_stream = if digest.is_empty() {
+            BlobStream::empty()
+        } else {
+            self.store
+                .read(
+                    digest,
+                    ByteRange {
+                        offset,
+                        limit: None,
+                    },
+                )
+                .await
+                .map_err(|err| map_port_error(&err))?
+                .ok_or_else(|| Status::not_found(format!("blob {digest} not found")))?
         };
 
         let compressed_stream = compress_zstd_stream(blob_stream.chunks, DEFAULT_ZSTD_LEVEL);
-        let ranged = slice_compressed_stream(compressed_stream, offset, limit);
         Ok(rechunk_and_budget_stream(
-            ranged,
+            compressed_stream,
             self.effective_read_chunk(),
             self.budget.clone(),
         ))
@@ -1096,83 +1084,6 @@ fn replay_upload(
     }))
 }
 
-fn slice_compressed_stream(
-    input: BoxStream<'static, Result<Bytes, PortError>>,
-    offset: u64,
-    limit: Option<NonZeroU64>,
-) -> BoxStream<'static, Result<Bytes, PortError>> {
-    struct State {
-        input: BoxStream<'static, Result<Bytes, PortError>>,
-        offset: u64,
-        seen: u64,
-        remaining: Option<u64>,
-        done: bool,
-    }
-
-    if offset == 0 && limit.is_none() {
-        return input;
-    }
-
-    let state = State {
-        input,
-        offset,
-        seen: 0,
-        remaining: limit.map(NonZeroU64::get),
-        done: false,
-    };
-
-    Box::pin(stream::unfold(state, |mut state| async move {
-        if state.done {
-            return None;
-        }
-        while let Some(next) = state.input.next().await {
-            let chunk = match next {
-                Ok(chunk) => chunk,
-                Err(err) => {
-                    state.done = true;
-                    return Some((Err(err), state));
-                }
-            };
-            if chunk.is_empty() {
-                continue;
-            }
-            let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-            let chunk_start = state.seen;
-            let chunk_end = state.seen.saturating_add(len);
-            state.seen = chunk_end;
-
-            if chunk_end <= state.offset {
-                continue;
-            }
-            let skip = usize::try_from(state.offset.saturating_sub(chunk_start)).unwrap_or(0);
-            let mut slice = chunk.slice(skip..);
-            if let Some(rem) = state.remaining {
-                if rem == 0 {
-                    return None;
-                }
-                let slice_len = u64::try_from(slice.len()).unwrap_or(u64::MAX);
-                if slice_len >= rem {
-                    let take = usize::try_from(rem).unwrap_or(slice.len());
-                    slice = slice.slice(..take);
-                    state.remaining = Some(0);
-                    state.done = true;
-                } else {
-                    state.remaining = Some(rem - slice_len);
-                }
-            }
-            if !slice.is_empty() {
-                return Some((Ok(slice), state));
-            }
-        }
-
-        state.done = true;
-        if state.seen < state.offset {
-            return Some((Err(PortError::refused(Rejection::OutOfRange)), state));
-        }
-        None
-    }))
-}
-
 fn rechunk_and_budget_stream(
     input: BoxStream<'static, Result<Bytes, PortError>>,
     chunk_size: usize,
@@ -1335,23 +1246,22 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStream for ByteStreamService<C,
             ));
         };
 
-        if req.read_offset < 0 {
-            return Err(Status::out_of_range("read_offset cannot be negative"));
-        }
-        if req.read_limit < 0 {
-            return Err(Status::invalid_argument("read_limit cannot be negative"));
+        if compression == Compression::Zstd && req.read_limit != 0 {
+            return Err(Status::invalid_argument(
+                "read_limit must be zero for compressed reads",
+            ));
         }
         let offset = u64::try_from(req.read_offset)
-            .map_err(|_| Status::out_of_range("read_offset out of range"))?;
-        let limit = if req.read_limit == 0 {
-            None
-        } else {
-            NonZeroU64::new(u64::try_from(req.read_limit).unwrap_or(0))
-        };
+            .map_err(|_| Status::out_of_range("read_offset cannot be negative"))?;
+        let limit = u64::try_from(req.read_limit)
+            .map_err(|_| Status::invalid_argument("read_limit cannot be negative"))?;
 
         let stream = match compression {
-            Compression::Identity => self.read_identity(digest, offset, limit).await?,
-            Compression::Zstd => self.read_zstd(digest, offset, limit).await?,
+            Compression::Identity => {
+                self.read_identity(digest, offset, NonZeroU64::new(limit))
+                    .await?
+            }
+            Compression::Zstd => self.read_zstd(digest, offset).await?,
         };
         Ok(Response::new(stream))
     }
@@ -1452,6 +1362,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStream for ByteStreamService<C,
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1473,9 +1384,9 @@ mod tests {
     use gang_types::{Digest, NonZeroBytes};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
-    use tonic::Code;
     use tonic::transport::server::TcpIncoming;
     use tonic::transport::{Channel, Endpoint};
+    use tonic::{Code, Status};
 
     use super::{ByteStreamConfig, ByteStreamService};
     use crate::reapi_cas::InflightBlobBudget;
@@ -1793,6 +1704,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compressed_read_offsets_are_uncompressed() {
+        let store = Arc::new(MemoryContentStore::new());
+        let payload = Bytes::from(b"0123456789abcdefghijklmnopqrstuvwxyz".repeat(4096));
+        let digest = store.insert(payload.clone());
+        let (channel, _, handle) = spawn_service(store, 65536, 65536).await;
+        let mut client = ByteStreamClient::new(channel);
+
+        for offset in [0, 17, 65536, payload.len() - 1, payload.len()] {
+            let wire = collect_compressed_read(&mut client, compressed_read(digest, offset, 0))
+                .await
+                .unwrap_or_else(|error| panic!("read at {offset}: {error}"));
+            let suffix = &payload[offset..];
+            let decoded = decompress_zstd_bounded(Digest::from_bytes(suffix), &wire)
+                .unwrap_or_else(|error| panic!("decode fresh frame at {offset}: {error}"));
+            assert_eq!(&decoded[..], suffix, "uncompressed offset {offset}");
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn compressed_read_rejects_limits_and_offsets_past_end() {
+        let store = Arc::new(MemoryContentStore::new());
+        let digest = store.insert(Bytes::from_static(b"this is a compressed read"));
+        let (channel, _, handle) = spawn_service(store, 65536, 65536).await;
+        let mut client = ByteStreamClient::new(channel);
+
+        for digest in [digest, Digest::EMPTY] {
+            for limit in [10, -1] {
+                let error = collect_compressed_read(&mut client, compressed_read(digest, 0, limit))
+                    .await
+                    .expect_err("compressed reads must reject nonzero limits");
+                assert_eq!(
+                    error.code(),
+                    Code::InvalidArgument,
+                    "{digest}, limit {limit}"
+                );
+            }
+            let size = usize::try_from(digest.size()).expect("size");
+            let error = collect_compressed_read(&mut client, compressed_read(digest, size + 1, 0))
+                .await
+                .expect_err("compressed reads must reject offsets beyond decoded size");
+            assert_eq!(error.code(), Code::OutOfRange, "{digest}");
+        }
+
+        let wire = collect_compressed_read(&mut client, compressed_read(Digest::EMPTY, 0, 0))
+            .await
+            .expect("read empty blob");
+        assert!(
+            decompress_zstd_bounded(Digest::EMPTY, &wire)
+                .expect("decode empty frame")
+                .is_empty()
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn compressed_read_resumes_multiple_times() {
+        let store = Arc::new(MemoryContentStore::new());
+        let payload = Bytes::from_static(
+            b"This is a test message that should survive multiple interrupted and resumed downloads",
+        );
+        let digest = store.insert(payload.clone());
+        let (channel, _, handle) = spawn_service(store, 65536, 65536).await;
+        let mut client = ByteStreamClient::new(channel);
+
+        let mut downloaded = Vec::new();
+        for offsets in [0, 13, 47, payload.len()].windows(2) {
+            let offset = offsets[0];
+            let wire = collect_compressed_read(&mut client, compressed_read(digest, offset, 0))
+                .await
+                .expect("read compressed suffix");
+            let decoded = zstd::stream::decode_all(&wire[..]).expect("decode fresh frame");
+            let consumed = offsets[1] - offset;
+            assert!(decoded.len() >= consumed);
+            downloaded.extend_from_slice(&decoded[..consumed]);
+        }
+        assert_eq!(downloaded.len(), payload.len());
+        assert_eq!(Digest::from_bytes(&downloaded), digest);
+        assert_eq!(&downloaded[..], &payload[..]);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn interrupted_compressed_read_resumes_over_grpc() {
+        let store = Arc::new(MemoryContentStore::new());
+        let payload = Bytes::from(b"0123456789abcdefghijklmnopqrstuvwxyz".repeat(16 * 1024));
+        let digest = store.insert(payload.clone());
+        let (channel, _, handle) = spawn_service(store, 65536, 64).await;
+        let mut client = ByteStreamClient::new(channel);
+
+        let mut first = client
+            .read(compressed_read(digest, 0, 0))
+            .await
+            .expect("initial read")
+            .into_inner();
+        let mut decoder = zstd::stream::write::Decoder::new(Vec::new()).expect("initial decoder");
+        while decoder.get_ref().is_empty() {
+            let frame = first.message().await.expect("frame").expect("progress");
+            decoder.write_all(&frame.data).expect("decode prefix");
+        }
+        drop(first);
+        let mut downloaded = decoder.into_inner();
+        let offset = downloaded.len();
+        assert!(offset < payload.len(), "the first attempt must be partial");
+        assert_eq!(&downloaded[..], &payload[..offset]);
+
+        let wire = collect_compressed_read(&mut client, compressed_read(digest, offset, 0))
+            .await
+            .expect("resume at the number of decoded bytes");
+        downloaded.extend(zstd::stream::decode_all(&wire[..]).expect("decode resumed frame"));
+        assert_eq!(&downloaded[..], &payload[..]);
+
+        handle.abort();
+    }
+
+    fn compressed_read(digest: Digest, offset: usize, limit: i64) -> ReadRequest {
+        ReadRequest {
+            resource_name: ResourceName::blob("", Compression::Zstd, digest)
+                .expect("name")
+                .to_string(),
+            read_offset: i64::try_from(offset).expect("offset"),
+            read_limit: limit,
+        }
+    }
+
+    async fn collect_compressed_read(
+        client: &mut ByteStreamClient<Channel>,
+        request: ReadRequest,
+    ) -> Result<Vec<u8>, Status> {
+        let mut stream = client.read(request).await?.into_inner();
+        let mut compressed = Vec::new();
+        while let Some(frame) = stream.message().await? {
+            compressed.extend_from_slice(&frame.data);
+        }
+        Ok(compressed)
+    }
+
+    #[tokio::test]
     async fn write_raw_zstd_resumable_and_rejects_bomb_and_bad_offsets() {
         let store = Arc::new(MemoryContentStore::new());
         let (channel, _budget, handle) = spawn_service(Arc::clone(&store), 4096, 64).await;
@@ -1978,29 +2030,76 @@ mod tests {
             .await
             .expect("re-query settled prefix")
             .into_inner();
-        client
-            .write(futures::stream::iter([WriteRequest {
-                resource_name: name.clone(),
-                write_offset: settled.committed_size,
-                finish_write: true,
-                data: upload_bytes(compression, payload.slice(12..)),
-            }]))
-            .await
-            .expect("retry at settled offset");
+        finish_resumed_upload(
+            &mut client,
+            name,
+            compression,
+            settled.committed_size,
+            payload.slice(12..),
+        )
+        .await;
         assert_eq!(store.get_bytes(digest), Some(payload));
+        handle.abort();
+    }
+
+    async fn finish_resumed_upload(
+        client: &mut ByteStreamClient<Channel>,
+        name: String,
+        compression: Compression,
+        offset: i64,
+        suffix: Bytes,
+    ) {
+        let decoded_size = offset + i64::try_from(suffix.len()).expect("suffix length");
+        let wire = upload_bytes(compression, suffix);
+        let split = wire.len() / 2;
+        let next_offset = offset + i64::try_from(split).expect("wire chunk length");
+        let final_offset = offset + i64::try_from(wire.len()).expect("wire length");
+        let response = client
+            .write(futures::stream::iter([
+                WriteRequest {
+                    resource_name: name.clone(),
+                    write_offset: offset,
+                    finish_write: false,
+                    data: wire.slice(..split),
+                },
+                WriteRequest {
+                    resource_name: String::new(),
+                    write_offset: next_offset,
+                    finish_write: true,
+                    data: wire.slice(split..),
+                },
+            ]))
+            .await
+            .expect("retry at settled offset")
+            .into_inner();
+        assert_eq!(response.committed_size, final_offset);
         let complete = client
             .query_write_status(QueryWriteStatusRequest {
-                resource_name: name,
+                resource_name: name.clone(),
             })
             .await
             .expect("committed blob")
             .into_inner();
         assert!(complete.complete);
+        assert_eq!(complete.committed_size, decoded_size);
+        let deduplicated = client
+            .write(futures::stream::iter([WriteRequest {
+                resource_name: name,
+                write_offset: 0,
+                finish_write: false,
+                data: Bytes::new(),
+            }]))
+            .await
+            .expect("write already committed")
+            .into_inner();
         assert_eq!(
-            complete.committed_size,
-            i64::try_from(digest.size()).expect("size")
+            deduplicated.committed_size,
+            if compression == Compression::Zstd {
+                -1
+            } else {
+                complete.committed_size
+            }
         );
-        handle.abort();
     }
 
     #[tokio::test]
