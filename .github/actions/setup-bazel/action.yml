@@ -57,10 +57,11 @@ runs:
           echo "pr-inputs=$platform-pr${PR_NUMBER}-$INPUTS-"
           echo "pr=$platform-pr${PR_NUMBER}-"
         } >> "$GITHUB_OUTPUT"
-    # The runner's home rc, read by every Bazel command of the job, nested ones included. Actions run
-    # without HOME, so zig's default cache /tmp/zig-cache would live in the sandbox's per-action /tmp
-    # and every C compile and link would rebuild the C runtimes: zig gets one persistent directory,
-    # writable inside the sandbox.
+    # The runner's home rc also applies to nested Bazel calls. With no override, the generated Zig
+    # wrapper sets ZIG_GLOBAL_CACHE_DIR to /tmp/zig-cache on Linux and /var/tmp/zig-cache on Darwin.
+    # sandbox_writable_path exposes that runner-owned directory to each local sandbox.
+    # Two local actions fit the 16 GB runner: a measured opt EC2 compile used 10.1 GiB, other
+    # actions at most 2.6 GiB and the Bazel server 1.5 GiB.
     - name: Configure Bazel for this runner
       shell: bash
       env:
@@ -72,6 +73,7 @@ runs:
         cat > "$HOME/.bazelrc" <<EOF
         build --config=$BAZEL_CONFIG
         build --config=local
+        build --local_resources=cpu=2
         build --disk_cache=$BAZEL_DISK_CACHE
         build --repository_cache=$BAZEL_REPOSITORY_CACHE
         build --sandbox_writable_path=$zig_cache
