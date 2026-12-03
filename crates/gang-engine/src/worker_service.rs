@@ -39,7 +39,7 @@ use gang_scheduler::{
     WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
     WorkerFailureDetail, WorkerKey, WorkerRegistration,
 };
-use gang_spi::WorkerCacheStats;
+use gang_spi::{InputHydration, InputSource, WorkerCacheStats};
 use gang_types::{
     ActionEnvironment, ActionResources, AttemptId, Bytes, FleetName, InstanceId, NonZeroBytes,
     NonZeroDuration, WorkerId,
@@ -179,7 +179,7 @@ pub const fn cache_stats_from_proto(stats: proto::CacheStats) -> WorkerCacheStat
 struct ExecutedMeta {
     timestamps: Option<(Timestamp, Timestamp)>,
     exit_code: i32,
-    had_error_status: bool,
+    execution_error_code: Option<i32>,
 }
 
 /// Shared exact-once notifier ensuring [`ControllerHandle::worker_lost`] fires at most once across
@@ -609,7 +609,7 @@ fn parse_reported_completion(
     worker_id: &WorkerId,
 ) -> Result<(WorkerCompleted, CompletionPayload), InboundError> {
     let input_fetch = completed.input_fetch;
-    let parsed = parse_completed_frame(completed, executed_meta)?;
+    let mut parsed = parse_completed_frame(completed, executed_meta)?;
     if let Some(stats) = input_fetch {
         let remote_source = proto::InputFetchSource::try_from(stats.remote_source)
             .map_or("UNKNOWN", |source| source.as_str_name());
@@ -624,6 +624,18 @@ fn parse_reported_completion(
             remote_source,
             "worker input hydration finished"
         );
+        parsed.1.input_fetch = Some(InputHydration {
+            elapsed_millis: stats.elapsed_millis,
+            local_blobs: stats.local_blobs,
+            local_bytes: stats.local_bytes,
+            remote_blobs: stats.remote_blobs,
+            remote_bytes: stats.remote_bytes,
+            source: match proto::InputFetchSource::try_from(stats.remote_source) {
+                Ok(proto::InputFetchSource::Direct) => InputSource::Direct,
+                Ok(proto::InputFetchSource::Controller) => InputSource::Controller,
+                _ => InputSource::Unknown,
+            },
+        });
     }
     Ok(parsed)
 }
@@ -760,7 +772,11 @@ fn parse_executed_frame(
         };
 
     let kill = parse_executed_kill(executed.kill.as_ref(), &attempt_id, oom_kills)?;
-    let had_error_status = executed.status.as_ref().is_some_and(|st| st.code != 0);
+    let execution_error_code = executed
+        .status
+        .as_ref()
+        .map(|status| status.code)
+        .filter(|&code| code != 0);
 
     let worker_executed = WorkerExecuted {
         attempt_id,
@@ -784,7 +800,7 @@ fn parse_executed_frame(
     let meta = ExecutedMeta {
         timestamps,
         exit_code: executed.exit_code,
-        had_error_status,
+        execution_error_code,
     };
     Ok((worker_executed, meta))
 }
@@ -846,7 +862,7 @@ fn parse_completed_frame(
                 .and_then(|m| m.timestamps)
                 .or_else(|| action_result_timestamps(&action_result));
             let exit_code = action_result.exit_code;
-            let error = meta.is_some_and(|m| m.had_error_status);
+            let execution_error_code = meta.and_then(|m| m.execution_error_code);
             let worker_completed = WorkerCompleted {
                 attempt_id,
                 status: CompletionStatus::Ok,
@@ -855,7 +871,9 @@ fn parse_completed_frame(
             let payload = CompletionPayload {
                 result: Some(action_result),
                 exit_code,
-                error,
+                error: execution_error_code.is_some(),
+                execution_error_code,
+                input_fetch: None,
             };
             Ok((worker_completed, payload))
         }
@@ -871,6 +889,8 @@ fn parse_completed_frame(
                 result: None,
                 exit_code,
                 error: true,
+                execution_error_code: meta.and_then(|m| m.execution_error_code),
+                input_fetch: None,
             };
             Ok((worker_completed, payload))
         }
@@ -1044,7 +1064,7 @@ mod tests {
     use gang_types::{
         BuildId, BuildKey, Bytes, Digest, FleetActionPolicy, FleetCatalog, FleetName,
         FleetProperties, Identity, InstanceId, InvocationId, Isa, Mnemonic, NonZeroBytes,
-        OperationName, Principal, ProviderName, Resources, SourceId, TargetLabel, property,
+        Principal, ProviderName, Resources, SourceId, TargetLabel, property,
     };
     use tokio::net::TcpListener;
     use tokio::sync::{Notify, mpsc};
@@ -1544,7 +1564,7 @@ mod tests {
 
     fn exec_spec(name: &str, seed: &[u8], origin: Option<Origin>) -> ExecuteSpec {
         let request = AdmissionRequest {
-            name: OperationName::try_new(name).expect("op"),
+            name: crate::actor::test_operation_name(name),
             action_digest: Digest::from_bytes(seed),
             command_digest: format!("cmd-{name}"),
             platform_properties: [(property::ISA.to_owned(), "x86-64".to_owned())]
@@ -1819,6 +1839,35 @@ mod tests {
         Ok(())
     }
 
+    async fn assert_attempt_attribution(
+        controller: &ControllerHandle,
+        name: &gang_types::OperationName,
+    ) -> TestResult {
+        let mut operation = controller
+            .operation_attribution(name.id().expect("operation id"))
+            .await?
+            .ok_or("operation retained")?;
+        assert_eq!(operation.attempts.len(), 1);
+        let attempt = operation.attempts.pop_front().expect("finished attempt");
+        assert_eq!(attempt.outcome, gang_spi::AttemptOutcome::ExitCode(0));
+        assert_eq!(
+            attempt.times.executing.map(|phase| phase.duration()),
+            Some(Duration::from_millis(2_500))
+        );
+        assert_eq!(
+            attempt.input_fetch,
+            Some(InputHydration {
+                elapsed_millis: 10,
+                local_blobs: 2,
+                local_bytes: 100,
+                remote_blobs: 1,
+                remote_bytes: 50,
+                source: InputSource::Direct,
+            })
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn older_native_worker_completes_execution_over_grpc() -> TestResult {
         let (obs_sink, mut obs_rx) = ObservationSink::channel(
@@ -1874,13 +1923,14 @@ mod tests {
         let SessionEvent::Assign(assign) = recv_event(&mut worker.events).await? else {
             return Err("expected SessionEvent::Assign".into());
         };
-        assert_eq!(assign.operation, "operations/e2e-1");
+        assert_eq!(assign.operation, watch.name().as_str());
         assert_eq!(assign.action.as_deref(), Some(&b"inline-action"[..]));
         assert_eq!(assign.command.as_deref(), Some(&b"inline-command"[..]));
         assert_eq!(assign.target, "//app:bin");
         assert_eq!(assign.mnemonic, "Rustc");
 
         complete_attempt_and_check_result(&outbound, assign.attempt, &mut watch).await?;
+        assert_attempt_attribution(&controller, watch.name()).await?;
         assert_execution_observed(&mut obs_rx, worker_id).await?;
 
         // Stop worker cleanly (sends GoingAway + closes stream) -> controller removes worker.
@@ -1966,7 +2016,10 @@ mod tests {
         let SessionEvent::Assign(assign2) = recv_event(&mut ev2_rx).await? else {
             return Err("expected requeued Assign on worker 2".into());
         };
-        assert_eq!(assign2.operation, "operations/decline-op");
+        assert_eq!(
+            assign2.operation,
+            crate::actor::test_operation_name("operations/decline-op").as_str()
+        );
         out2.accept(&assign2.attempt).await?;
         let _ = tokio::time::timeout(Duration::from_secs(5), watch1.changed()).await??;
 
@@ -2227,7 +2280,10 @@ mod tests {
         let SessionEvent::Assign(rescue_assign) = recv_event(&mut rescue.events).await? else {
             return Err("expected rescue Assign".into());
         };
-        assert_eq!(rescue_assign.operation, "operations/crash-op");
+        assert_eq!(
+            rescue_assign.operation,
+            crate::actor::test_operation_name("operations/crash-op").as_str()
+        );
         outbound.accept(&rescue_assign.attempt).await?;
         outbound
             .executed(proto::Executed {

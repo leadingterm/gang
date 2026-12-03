@@ -656,6 +656,16 @@ impl Engine {
 }
 
 impl SchedulerPort for Engine {
+    async fn operation_attribution(
+        &self,
+        id: gang_types::OperationId,
+    ) -> Result<Option<gang_spi::OperationAttribution>, PortError> {
+        self.live_controller()?
+            .handle
+            .operation_attribution(id)
+            .await
+    }
+
     fn learned_history_byte_limit(&self) -> Result<NonZeroUsize, PortError> {
         Self::learned_history_byte_limit(self)
     }

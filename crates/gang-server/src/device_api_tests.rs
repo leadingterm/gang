@@ -71,6 +71,7 @@ impl Fixture {
             )),
             dashboard: None,
             builds: crate::builds::BuildsCell::new(&gang_config::BuildsConfig::default()),
+            operations: crate::operation::empty_lookup(),
             login_provider: harness.routes.login_provider().cloned(),
             device: mounted,
         });

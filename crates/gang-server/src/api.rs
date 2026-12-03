@@ -93,6 +93,8 @@ pub(crate) struct ApiParts<K: Stack> {
     pub(crate) dashboard: Option<ApiDashboard>,
     /// The live builds served independently of the dashboard.
     pub(crate) builds: BuildsCell,
+    /// The scheduler's live and retained operation attribution lookup.
+    pub(crate) operations: crate::operation::OperationLookup,
     /// The identity provider the browser signs in with, which `GET /v1/session` reports; `None`
     /// when the browser sign-in is not mounted.
     pub(crate) login_provider: Option<ProviderName>,
@@ -175,6 +177,7 @@ impl<K: Stack> Api<K> {
             route.id,
             RouteId::ListBuilds
                 | RouteId::GetBuild
+                | RouteId::GetOperationAttribution
                 | RouteId::GetState
                 | RouteId::WatchState
                 | RouteId::RevokeCertificate
@@ -236,6 +239,7 @@ impl<K: Stack> Api<K> {
             RouteId::ListEvents => Operation::ListEvents,
             RouteId::ListBuilds => Operation::ListBuilds,
             RouteId::GetBuild => Operation::GetBuild(raw?),
+            RouteId::GetOperationAttribution => Operation::GetAttribution(raw?),
             RouteId::GetState => Operation::GetState(shared.dashboard.as_ref()?),
             RouteId::WatchState => Operation::WatchState {
                 dashboard: shared.dashboard.as_ref()?,
@@ -275,6 +279,7 @@ impl<K: Stack> Api<K> {
             Operation::ListEvents => outcome(self.list_events(query).await),
             Operation::ListBuilds => outcome(self.list_builds(query)),
             Operation::GetBuild(raw) => outcome(self.get_build(raw)),
+            Operation::GetAttribution(raw) => outcome(self.get_operation_attribution(raw).await),
             Operation::GetState(dashboard) => state(dashboard),
             Operation::WatchState { dashboard, caller } => self.watch_state(dashboard, caller),
             Operation::GetSession => json(StatusCode::OK, &self.session(caller)),
@@ -614,6 +619,21 @@ impl<K: Stack> Api<K> {
             .ok_or_else(not_found)
     }
 
+    async fn get_operation_attribution(
+        &self,
+        raw: &str,
+    ) -> Result<gang_wire::OperationAttribution, Status> {
+        let id = id_of::<name::Operations>(raw, "operation")?;
+        let name = name::operation_attribution(id);
+        let Some(attribution) = (self.0.operations)(id).await.or_status()? else {
+            return Err(status_of(
+                ErrorReason::OperationAttributionNotFound,
+                [("operationAttribution", name)],
+            ));
+        };
+        Ok(crate::operation::view(name, attribution))
+    }
+
     /// The caller's session. An anonymous caller has a session too: one without a principal.
     fn session(&self, caller: &Caller) -> Session {
         let authenticated = caller.as_authenticated();
@@ -826,6 +846,8 @@ enum Operation<'a, K: Stack> {
     ListBuilds,
     /// `GET /v1/builds/{build}`: one full live build.
     GetBuild(&'a str),
+    /// `GET /v1/operations/{operation}/attribution`: the attribution singleton.
+    GetAttribution(&'a str),
     /// `GET /v1/state`: the latest state, from the mounted dashboard.
     GetState(&'a ApiDashboard),
     /// `GET /v1/state:watch`: the live state stream, for an authenticated caller.

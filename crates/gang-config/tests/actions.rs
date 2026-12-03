@@ -71,6 +71,7 @@ history_keys = 321
 history_memory_budget = "123MiB"
 history_flush_interval = "17s"
 retain_completed_for = "41s"
+retained_operations_memory_budget = "245MiB"
 max_job_retries = 4
 max_worker_loss_retries = 6
 timeout = "13m"
@@ -135,6 +136,10 @@ fn all_action_fields_parse_with_nondefault_values() {
     assert_eq!(config.history_memory_budget.as_units(), 123 * 1024 * 1024);
     assert_eq!(config.history_flush_interval.as_millis(), 17_000);
     assert_eq!(config.retain_completed_for.as_units(), 41);
+    assert_eq!(
+        config.retained_operations_memory_budget.as_u64(),
+        245 * 1024 * 1024
+    );
     assert_eq!(config.max_job_retries.get(), 4);
     assert_eq!(config.max_worker_loss_retries.get(), 6);
     assert_eq!(config.timeout.as_units(), 780);
@@ -199,6 +204,7 @@ fn invalid_values_and_removed_fields_are_rejected() {
         "history_memory_budget = \"0B\"",
         "history_flush_interval = \"0ms\"",
         "retain_completed_for = \"1500ms\"",
+        "retained_operations_memory_budget = \"0B\"",
         "max_job_retries = 0",
         "max_worker_loss_retries = 0",
         "timeout = \"0s\"",

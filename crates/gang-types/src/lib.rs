@@ -77,7 +77,9 @@ pub use action_policy::{
     FleetActionPolicy, NetworkRequest, PUBLIC_IPV6, PublicEgressPolicy, ResourceCeilings,
     is_public_destination,
 };
-pub use attempt::{AttemptId, AttemptIdError, OperationName, OperationNameError};
+pub use attempt::{
+    AttemptId, AttemptIdError, OperationId, OperationIdError, OperationName, OperationNameError,
+};
 pub use authentication::AuthenticationSettings;
 pub use bearer::parse_bearer;
 pub use bounded_bytes::{BoundedBytes, BoundedBytesError};

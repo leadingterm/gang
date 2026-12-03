@@ -127,8 +127,10 @@ pub struct ActionsConfig {
     pub history_siblings: SiblingHistoryTuning,
     /// History flush interval, nonzero whole milliseconds. Default: `30s`.
     pub history_flush_interval: NonZeroDuration,
-    /// Completed-job retention, in whole seconds, at least one second. Default: `60s`.
+    /// Completed-operation retention, in whole seconds, subject to the memory budget. Default: `1h`.
     pub retain_completed_for: WholeSeconds,
+    /// Byte ceiling for terminal operation results and diagnostics. Default: `384MiB`.
+    pub retained_operations_memory_budget: NonZeroBytes,
     /// Retryable worker completion failures allowed to requeue, at least one. Default: 3.
     pub max_job_retries: NonZeroU32,
     /// Worker-loss retries, at least one. Default: 10.
@@ -159,7 +161,8 @@ impl Default for ActionsConfig {
             history_memory_budget: HistoryMemoryBudget::from_units(512 << 20),
             history_siblings: SiblingHistoryTuning::default(),
             history_flush_interval: NonZeroDuration::from_secs(30),
-            retain_completed_for: WholeSeconds::from_units(60),
+            retain_completed_for: WholeSeconds::from_units(3600),
+            retained_operations_memory_budget: NonZeroBytes::mib(384),
             max_job_retries: NonZeroU32::MIN.saturating_add(2),
             max_worker_loss_retries: NonZeroU32::MIN.saturating_add(9),
             timeout: WholeSeconds::from_units(1200),

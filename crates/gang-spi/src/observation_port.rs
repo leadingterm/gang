@@ -112,7 +112,7 @@ impl Phase {
 }
 
 /// Execution phases, when the worker reported both endpoints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExecutionTimes {
     /// From queuing until the worker started.
     pub queued: Option<Phase>,

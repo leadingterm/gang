@@ -238,6 +238,7 @@ async fn leader_api_refuses_before_handlers_and_preserves_decision_precedence() 
         limits: settings.limits,
         dashboard: None,
         builds: crate::builds::BuildsCell::new(&gang_config::BuildsConfig::default()),
+        operations: crate::operation::empty_lookup(),
         limiter: Arc::new(RateLimiter::new(
             &settings.rate_limit,
             core.host.clock.clone(),
@@ -263,6 +264,7 @@ async fn leader_api_refuses_before_handlers_and_preserves_decision_precedence() 
         limits: settings.limits,
         dashboard: Some(dashboard.api()),
         builds: crate::builds::BuildsCell::new(&gang_config::BuildsConfig::default()),
+        operations: crate::operation::empty_lookup(),
         limiter: Arc::new(RateLimiter::new(&rate_limit, core.host.clock.clone())),
         login_provider: None,
         device: None,
@@ -445,6 +447,7 @@ async fn idempotent_principal_operations_leave_the_live_epoch_unchanged() {
         limits: tls_settings().limits,
         dashboard: None,
         builds: crate::builds::BuildsCell::new(&gang_config::BuildsConfig::default()),
+        operations: crate::operation::empty_lookup(),
         limiter: Arc::new(RateLimiter::new(
             &tls_settings().rate_limit,
             core.host.clock.clone(),

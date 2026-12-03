@@ -459,6 +459,24 @@ impl ControllerHandle {
             .map_err(|_| ControllerClosed)
     }
 
+    /// Looks up live or retained attribution on the execution client lane.
+    ///
+    /// # Errors
+    /// Returns [`PortError::Unavailable`] if the controller cannot answer.
+    pub async fn operation_attribution(
+        &self,
+        id: gang_types::OperationId,
+    ) -> Result<Option<gang_spi::OperationAttribution>, PortError> {
+        let (reply, response) = oneshot::channel();
+        self.client_tx
+            .send(ClientMsg::OperationAttribution { id, reply })
+            .await
+            .map_err(|_| PortError::unavailable(ControllerClosed))?;
+        response
+            .await
+            .map_err(|_| PortError::unavailable(ControllerClosed))
+    }
+
     // ---- Control-plane methods (WP D6: engine.rs / SchedulerPort) ----
 
     /// Projects current scheduler state into `into`, reusing its buffers.
@@ -828,8 +846,7 @@ mod tests {
     use gang_types::{
         ActionResources, AttemptId, BuildId, BuildKey, Bytes, CpuWeight, Digest, FleetActionPolicy,
         FleetCatalog, FleetName, FleetProperties, Identity, InstanceId, InvocationId, Isa,
-        Mnemonic, OperationName, Principal, ProviderName, Resources, SourceId, TargetLabel,
-        property,
+        Mnemonic, Principal, ProviderName, Resources, SourceId, TargetLabel, property,
     };
     use tokio::sync::oneshot;
 
@@ -908,7 +925,7 @@ mod tests {
 
     fn exec_req(name: &str, digest_seed: &[u8], priority: i32) -> AdmissionRequest {
         AdmissionRequest {
-            name: OperationName::try_new(name).expect("op"),
+            name: crate::actor::test_operation_name(name),
             action_digest: Digest::from_bytes(digest_seed),
             command_digest: format!("cmd-{name}"),
             platform_properties: [(property::ISA.to_owned(), "x86-64".to_owned())]
@@ -962,6 +979,37 @@ mod tests {
         let (a, c) = select_inline_payload(None, Bytes::new(64));
         assert!(a.is_none());
         assert!(c.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn operation_attribution_does_not_wait_on_the_control_inbox() {
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        let (worker_tx, _worker_rx) = mpsc::channel(1);
+        let (client_tx, mut client_rx) = mpsc::channel(1);
+        let (reply, _response) = oneshot::channel();
+        control_tx
+            .try_send(ControlMsg::Shutdown { reply })
+            .expect("fill control inbox");
+        let handle = ControllerHandle {
+            control_tx,
+            worker_tx,
+            client_tx,
+            learned: LearnedSlot::empty(),
+            clock: Arc::new(TestClock::new(Timestamp::UNIX_EPOCH)),
+            control_acquire_timeout: None,
+        };
+        let requested = gang_types::OperationId::from_random_bytes([1; 16]);
+        let response = handle.operation_attribution(requested);
+        tokio::pin!(response);
+        assert!(futures::poll!(&mut response).is_pending());
+        let ClientMsg::OperationAttribution { id, reply } =
+            client_rx.try_recv().expect("lookup on client lane")
+        else {
+            panic!("expected attribution request");
+        };
+        assert_eq!(id, requested);
+        reply.send(None).expect("send absent attribution");
+        assert!(response.await.expect("lookup response").is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1450,14 +1498,17 @@ mod tests {
         };
 
         let mut watch = handle.execute(spec).await.expect("execute");
-        assert_eq!(watch.name().as_str(), "operations/gate-e2e");
+        assert_eq!(
+            watch.name(),
+            &crate::actor::test_operation_name("operations/gate-e2e")
+        );
         assert_eq!(watch.current().update, OperationUpdate::Queued);
 
         // Verify Assign frame carries inline pair, cpu_weight == GATE, and keeps platform clean.
         let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
             panic!("expected Assign");
         };
-        assert_eq!(assign.operation, "operations/gate-e2e");
+        assert_eq!(assign.operation, watch.name().as_str());
         assert_eq!(
             assign.cpu_weight,
             CpuWeight::for_priority_and_millicores(250, 2_000).get()
@@ -1487,6 +1538,7 @@ mod tests {
                 result: Some(action_result.clone()),
                 exit_code: 0,
                 error: false,
+                ..CompletionPayload::default()
             }),
         )
         .await;
