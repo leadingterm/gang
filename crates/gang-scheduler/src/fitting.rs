@@ -222,8 +222,8 @@ impl LearnedBounds {
     }
 }
 
-/// Resolves exact target or unlabeled history, then falls back to package and mnemonic CPU
-/// history for named targets before using the configured cold-start policy (§5.3 step 4).
+/// Resolves each dimension from exact history or its cold default, with package and mnemonic
+/// CPU fallbacks for named targets (§5.3 step 4).
 #[must_use]
 pub fn lookup_learned_or_cold_start(
     sketch: &mut ResourceSketch,
@@ -274,19 +274,34 @@ pub(crate) fn lookup_bounded_history(
             command.map(|command| SketchKey::for_attempt(None, None, command)),
         ]
     };
-    let learned = exact_keys.into_iter().flatten().find_map(|key| {
-        let mut entry = sketch.lookup(&key, now_s)?;
+    let mut cpu = 0;
+    let mut memory_kb = 0;
+    let mut disk_kb = 0;
+    for key in exact_keys.into_iter().flatten() {
+        let Some(mut entry) = sketch.lookup(&key, now_s) else {
+            continue;
+        };
         entry.clamp_memory_ceiling(bounds.memory_ceiling_kb);
-        let mut shaped = sketch.shape(&entry);
-        if let Some(ceiling) = bounds.memory_ceiling_kb {
-            shaped.memory_kb = shaped.memory_kb.min(ceiling);
+        let shaped = sketch.shape(&entry);
+        if cpu == 0 {
+            cpu = shaped.cpu_count;
         }
-        (!shaped.is_empty()).then_some(shaped)
-    });
-    let cpu = if let Some(shape) = learned.as_ref().filter(|shape| shape.cpu_count > 0) {
-        shape.cpu_count
-    } else if let (Some(target), Some(mnemonic)) = (target, mnemonic) {
-        SketchKey::cpu_fallbacks(target, mnemonic)
+        if memory_kb == 0 {
+            memory_kb = shaped
+                .memory_kb
+                .min(bounds.memory_ceiling_kb.unwrap_or(u64::MAX));
+        }
+        if disk_kb == 0 {
+            disk_kb = shaped.disk_kb;
+        }
+        if cpu > 0 && memory_kb > 0 && disk_kb > 0 {
+            break;
+        }
+    }
+    if cpu == 0
+        && let (Some(target), Some(mnemonic)) = (target, mnemonic)
+    {
+        cpu = SketchKey::cpu_fallbacks(target, mnemonic)
             .into_iter()
             .flatten()
             .find_map(|key| {
@@ -294,43 +309,32 @@ pub(crate) fn lookup_bounded_history(
                 let cpu = sketch.shape(&entry).cpu_count;
                 (cpu > 0).then_some(cpu)
             })
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let cpu = if cpu == 0 && cold_start.enabled && bounds.floors.cpu_millicores.is_none() {
-        u64::from(cold_start.cpu_millicores.get())
-    } else {
-        cpu
-    };
-    if let Some(shaped) = learned {
-        return ActionResources {
-            cpu_millicores: cpu,
-            memory: Bytes::kib(shaped.memory_kb),
-            disk: Bytes::kib(shaped.disk_kb),
-        };
+            .unwrap_or(0);
     }
-
+    let with_cold_default = |learned, floor: Option<u64>, default| {
+        if learned == 0 && cold_start.enabled && floor.is_none() {
+            default
+        } else {
+            learned
+        }
+    };
     let floors = bounds.floors;
-    if cold_start.enabled {
-        ActionResources {
-            cpu_millicores: cpu,
-            memory: if floors.memory_kb.is_some() {
-                Bytes::new(0)
-            } else {
-                Bytes::kib(cold_start.memory.as_units())
-            },
-            disk: if floors.disk_kb.is_some() {
-                Bytes::new(0)
-            } else {
-                Bytes::kib(cold_start.disk.as_units())
-            },
-        }
-    } else {
-        ActionResources {
-            cpu_millicores: cpu,
-            ..ActionResources::default()
-        }
+    ActionResources {
+        cpu_millicores: with_cold_default(
+            cpu,
+            floors.cpu_millicores,
+            u64::from(cold_start.cpu_millicores.get()),
+        ),
+        memory: Bytes::kib(with_cold_default(
+            memory_kb,
+            floors.memory_kb,
+            cold_start.memory.as_units(),
+        )),
+        disk: Bytes::kib(with_cold_default(
+            disk_kb,
+            floors.disk_kb,
+            cold_start.disk.as_units(),
+        )),
     }
 }
 
@@ -863,6 +867,71 @@ mod tests {
             Bytes::kib(cold.memory.as_units()),
             "cross-target CPU history must not replace the memory default"
         );
+    }
+
+    #[test]
+    fn targetless_actions_keep_command_history_and_cold_defaults_after_named_siblings() {
+        let mut sketch = test_sketch();
+        let cold = ColdStartTuning::default();
+        let command = SketchKey::for_attempt(None, None, "cmd1");
+        let command_sample = Observation {
+            cpu_millicores: Some(1_000),
+            peak_memory_kb: 100_000,
+            now_s: 10,
+            ..Observation::default()
+        };
+        assert!(!sketch.observe(command.clone(), &command_sample));
+        assert!(sketch.observe(command, &command_sample));
+        for target in ["//pkg:cell_a", "//pkg:cell_b"] {
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some(target), Some("Tlc"), ""),
+                &Observation {
+                    cpu_millicores: Some(8_000),
+                    now_s: 10,
+                    ..Observation::default()
+                },
+            ));
+        }
+        let mut estimate = |command| {
+            lookup_learned_or_cold_start(
+                &mut sketch,
+                None,
+                Some("Tlc"),
+                command,
+                11,
+                &cold,
+                ClientFloors::default(),
+            )
+        };
+        let known = estimate("cmd1");
+        assert_eq!(known.cpu_millicores, 1_200);
+        assert_eq!(known.memory, Bytes::kib(120_000));
+        assert_eq!(known.disk, Bytes::gib(4));
+        let unknown = estimate("cmd2");
+        assert_eq!(unknown.cpu_millicores, 250);
+        assert_eq!(unknown.memory, Bytes::gib(4));
+        assert_eq!(unknown.disk, Bytes::gib(4));
+
+        assert!(sketch.observe(
+            SketchKey::for_attempt(None, Some("Tlc"), ""),
+            &Observation {
+                peak_disk_kb: 200_000,
+                now_s: 11,
+                ..Observation::default()
+            },
+        ));
+        let combined = lookup_learned_or_cold_start(
+            &mut sketch,
+            None,
+            Some("Tlc"),
+            "cmd1",
+            12,
+            &cold,
+            ClientFloors::default(),
+        );
+        assert_eq!(combined.cpu_millicores, 1_200);
+        assert_eq!(combined.memory, Bytes::kib(120_000));
+        assert_eq!(combined.disk, Bytes::kib(240_000));
     }
 
     #[test]

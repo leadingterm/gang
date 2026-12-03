@@ -400,8 +400,13 @@ pub enum SketchKey {
         /// Action mnemonic.
         mnemonic: Arc<str>,
     },
-    /// Mnemonic-wide CPU history and exact memory/disk history for unlabeled requests.
+    /// Exact resource history for target-less requests.
     Mnemonic {
+        /// Action mnemonic.
+        mnemonic: Arc<str>,
+    },
+    /// CPU distribution of named targets with the same mnemonic.
+    MnemonicCpu {
         /// Action mnemonic.
         mnemonic: Arc<str>,
     },
@@ -438,7 +443,9 @@ impl SketchKey {
     pub const fn family(&self) -> Family {
         match self {
             Self::Target { .. } => Family::Target,
-            Self::Package { .. } | Self::Mnemonic { .. } => Family::Mnemonic,
+            Self::Package { .. } | Self::Mnemonic { .. } | Self::MnemonicCpu { .. } => {
+                Family::Mnemonic
+            }
             Self::Command { .. } => Family::Command,
         }
     }
@@ -460,7 +467,7 @@ impl SketchKey {
         });
         [
             package,
-            Some(Self::Mnemonic {
+            Some(Self::MnemonicCpu {
                 mnemonic: Arc::clone(mnemonic),
             }),
         ]
@@ -472,7 +479,7 @@ impl SketchKey {
 pub enum Family {
     /// Target-keyed entries.
     Target,
-    /// Package/mnemonic and mnemonic-wide aggregate entries.
+    /// Exact mnemonic entries and package/mnemonic CPU aggregates.
     Mnemonic,
     /// Command-digest entries.
     Command,
@@ -747,7 +754,9 @@ fn key_bytes(key: &SketchKey) -> u64 {
             (target.len() + mnemonic.as_ref().map_or(0, |m| m.len())) as u64
         }
         SketchKey::Package { package, mnemonic } => (package.len() + mnemonic.len()) as u64,
-        SketchKey::Mnemonic { mnemonic } => mnemonic.len() as u64,
+        SketchKey::Mnemonic { mnemonic } | SketchKey::MnemonicCpu { mnemonic } => {
+            mnemonic.len() as u64
+        }
         SketchKey::Command { digest } => digest.len() as u64,
     }
 }
@@ -770,7 +779,9 @@ impl Inner {
                         .as_ref()
                         .is_none_or(|value| u32::try_from(value.len()).is_ok())
             }
-            SketchKey::Mnemonic { mnemonic } => u32::try_from(mnemonic.len()).is_ok(),
+            SketchKey::Mnemonic { mnemonic } | SketchKey::MnemonicCpu { mnemonic } => {
+                u32::try_from(mnemonic.len()).is_ok()
+            }
             SketchKey::Package { package, mnemonic } => {
                 u32::try_from(package.len()).is_ok() && u32::try_from(mnemonic.len()).is_ok()
             }
@@ -1281,7 +1292,11 @@ impl ResourceSketch {
         let recorded: HashSet<_> = entries
             .iter()
             .filter_map(|(key, _)| {
-                matches!(key, SketchKey::Package { .. } | SketchKey::Mnemonic { .. }).then_some(key)
+                matches!(
+                    key,
+                    SketchKey::Package { .. } | SketchKey::MnemonicCpu { .. }
+                )
+                .then_some(key)
             })
             .collect();
         for (key, entry) in entries {
@@ -1751,6 +1766,7 @@ impl Snapshot {
                     package: r.str()?,
                     mnemonic: r.str()?,
                 },
+                4 => SketchKey::MnemonicCpu { mnemonic: r.str()? },
                 tag => return Err(SketchError::UnknownKeyTag { tag }),
             };
             let samples = r.u32()?;
@@ -1908,6 +1924,10 @@ fn encode_entry(out: &mut Vec<u8>, key: &SketchKey, entry: &Entry) {
         SketchKey::Package { package, mnemonic } => {
             out.push(3);
             put_str(out, package);
+            put_str(out, mnemonic);
+        }
+        SketchKey::MnemonicCpu { mnemonic } => {
+            out.push(4);
             put_str(out, mnemonic);
         }
     }
@@ -2175,7 +2195,9 @@ mod tests {
         let target = SketchKey::for_attempt(Some("//pkg:tgt"), Some("Rustc"), "");
         assert!(sketch.observe(target.clone(), &obs));
         assert!(sketch.lookup(&target, 100).is_some());
-        let mnemonic = SketchKey::for_attempt(None, Some("Rustc"), "");
+        let [_, Some(mnemonic)] = SketchKey::cpu_fallbacks("//pkg:tgt", "Rustc") else {
+            panic!("missing mnemonic CPU aggregate key");
+        };
         let mnemonic_cpu = sketch.lookup(&mnemonic, 100).expect("mnemonic CPU history");
         assert_eq!(sketch.shape(&mnemonic_cpu).cpu_count, 1_800);
         assert_eq!(mnemonic_cpu.memory_samples(), 0);
@@ -2200,6 +2222,32 @@ mod tests {
                 .killed_peak_memory_kb,
             122 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn sibling_cpu_aggregates_are_not_exact_mnemonic_history() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(0, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(100),
+            1,
+        );
+        assert!(sketch.observe(
+            SketchKey::for_attempt(Some("//pkg:cell_a"), Some("Tlc"), ""),
+            &Observation {
+                cpu_millicores: Some(8_000),
+                now_s: 10,
+                ..Observation::default()
+            },
+        ));
+        let exact = SketchKey::for_attempt(None, Some("Tlc"), "");
+        assert!(sketch.lookup(&exact, 11).is_none());
+        for key in SketchKey::cpu_fallbacks("//pkg:cell_b", "Tlc")
+            .into_iter()
+            .flatten()
+        {
+            assert!(sketch.lookup(&key, 11).is_some());
+        }
     }
 
     #[test]

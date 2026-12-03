@@ -50,6 +50,7 @@ pub fn resource_key(key: &SketchKey) -> RecordKey {
         SketchKey::Mnemonic { mnemonic } => history_id(2, &[mnemonic]),
         SketchKey::Command { digest } => history_id(3, &[digest]),
         SketchKey::Package { package, mnemonic } => history_id(4, &[package, mnemonic]),
+        SketchKey::MnemonicCpu { mnemonic } => history_id(5, &[mnemonic]),
     };
     RecordKey {
         kind: RecordKind::ResourceHistory,
@@ -292,6 +293,7 @@ mod tests {
     fn restore_warms_cpu_siblings_without_recounting_persisted_aggregates() {
         let mut source = histories(86_400, 8);
         let target = SketchKey::for_attempt(Some("@repo//pkg:known"), Some("Tlc"), "");
+        let exact_mnemonic = SketchKey::for_attempt(None, Some("Tlc"), "");
         source.resource_mut().observe(
             target.clone(),
             &Observation {
@@ -301,12 +303,29 @@ mod tests {
                 ..Observation::default()
             },
         );
+        source.resource_mut().observe(
+            exact_mnemonic.clone(),
+            &Observation {
+                cpu_millicores: Some(1_000),
+                peak_memory_kb: 8_000,
+                now_s: 10,
+                ..Observation::default()
+            },
+        );
         let mut records = Vec::new();
         source.snapshot(time(11), &mut records);
-        records.retain(|record| record.key == resource_key(&target));
+        records.retain(|record| {
+            record.key == resource_key(&target) || record.key == resource_key(&exact_mnemonic)
+        });
         let mut restored = histories(86_400, 8);
         for now in [12, 13] {
             restored.restore(time(now), &records).expect("restore");
+            let exact = restored
+                .resource_mut()
+                .lookup(&exact_mnemonic, now)
+                .expect("exact mnemonic history");
+            assert_eq!(exact.max_cpu_millicores(), 1_000);
+            assert_eq!(exact.memory_samples(), 1);
             for key in SketchKey::cpu_fallbacks("@repo//pkg:new", "Tlc")
                 .into_iter()
                 .flatten()
