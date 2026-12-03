@@ -2274,7 +2274,7 @@ mod harness {
         let mut policy = sim_policy(125);
         policy.completion_timeout = completion_timeout;
         policy.worker_timeout = Duration::from_mins(5);
-        policy.attempt_budget = Duration::from_secs(60);
+        policy.attempt_budget = Duration::from_mins(1);
         policy.dispatch_ack_timeout = ack_timeout;
         policy.client_action_timeout = Duration::from_mins(5);
         let mut learned =
