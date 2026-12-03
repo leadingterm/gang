@@ -64,6 +64,29 @@ pub(crate) fn tail(bytes: &[u8], limit: usize) -> String {
     String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned()
 }
 
+#[cfg(target_os = "linux")]
+/// Watches the parent: a removed cgroup can stay referenced without delivering `DELETE_SELF`.
+fn watch_cgroup_removal(cgroup: &Path) -> Result<Option<std::os::fd::OwnedFd>> {
+    use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
+    use rustix::io::Errno;
+
+    let parent = cgroup
+        .parent()
+        .ok_or_else(|| E2eError::system(format!("cgroup {} has no parent", cgroup.display())))?;
+    let observing =
+        |error| E2eError::system(format!("observing cgroup {}: {error}", cgroup.display()));
+    let fd = init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(observing)?;
+    let flags = WatchFlags::DELETE
+        | WatchFlags::MOVED_FROM
+        | WatchFlags::DELETE_SELF
+        | WatchFlags::MOVE_SELF;
+    match add_watch(&fd, parent, flags) {
+        Ok(_) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(observing(error)),
+    }
+}
+
 /// The [`Execution`] observer of a real [`Stack`].
 pub(crate) struct Observer {
     journal: Journal,
@@ -262,21 +285,23 @@ impl Execution for Observer {
             use std::time::Instant;
 
             use rustix::event::{PollFd, PollFlags, Timespec, poll};
-            use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
             use rustix::io::Errno;
 
             let observing =
                 |error| E2eError::system(format!("observing cgroup {}: {error}", cgroup.display()));
-            let fd = init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(observing)?;
-            match add_watch(&fd, cgroup, WatchFlags::DELETE_SELF) {
-                Ok(_) => {}
-                Err(Errno::NOENT) => return Ok(true),
-                Err(error) => return Err(observing(error)),
-            }
+            let Some(fd) = watch_cgroup_removal(cgroup)? else {
+                return Ok(!self.cgroup_exists(cgroup)?);
+            };
             let deadline = Instant::now() + timeout;
             let mut fds = [PollFd::new(&fd, PollFlags::IN)];
             loop {
+                if !self.cgroup_exists(cgroup)? {
+                    return Ok(true);
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
                 let timeout = Timespec {
                     tv_sec: i64::try_from(remaining.as_secs())
                         .map_err(|_| E2eError::system("cgroup removal timeout is too large"))?,
@@ -285,7 +310,11 @@ impl Execution for Observer {
                 match poll(&mut fds, Some(&timeout)) {
                     Err(Errno::INTR) => {}
                     Err(error) => return Err(observing(error)),
-                    Ok(_) => return Ok(!self.cgroup_exists(cgroup)?),
+                    Ok(0) => return Ok(!self.cgroup_exists(cgroup)?),
+                    Ok(_) => match rustix::io::read(&fd, &mut [0_u8; 4096][..]) {
+                        Ok(_) | Err(Errno::INTR | Errno::WOULDBLOCK) => {}
+                        Err(error) => return Err(observing(error)),
+                    },
                 }
             }
         }
@@ -564,5 +593,27 @@ impl Execution for Observer {
 
     fn worker_logs(&self) -> Result<String> {
         worker_logs(&self.state_dir)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    use super::*;
+
+    #[test]
+    fn parent_watch_reports_removal_while_the_child_is_open() -> gang_testkit::TestResult {
+        let parent = tempfile::tempdir()?;
+        let cgroup = parent.path().join("scope");
+        fs::create_dir(&cgroup)?;
+        let pinned = fs::File::open(&cgroup)?;
+        let watch = watch_cgroup_removal(&cgroup)?.expect("watched parent exists");
+        let mut events = [PollFd::new(&watch, PollFlags::IN)];
+        fs::remove_dir(&cgroup)?;
+        assert_eq!(poll(&mut events, Some(&Timespec::default()))?, 1);
+        assert!(events[0].revents().contains(PollFlags::IN));
+        drop(pinned);
+        Ok(())
     }
 }
