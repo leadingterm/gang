@@ -10,6 +10,7 @@ _GO_SDK = select({
 exports_files([
     "archive.go",
     "defs.bzl",
+    "modules.lock.json",
 ])
 
 toolchain_type(
