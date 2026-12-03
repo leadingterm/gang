@@ -6460,8 +6460,9 @@ mod tests {
     }
 
     fn short_expiration_s3_client(expiration: Timestamp) -> aws_sdk_s3::Client {
-        use aws_sdk_s3::config::{BehaviorVersion, Region, RetryConfig};
+        use aws_sdk_s3::config::{BehaviorVersion, Region};
         use aws_smithy_http_client::test_util::infallible_client_fn;
+        use aws_smithy_types::retry::RetryConfig;
         use axum::http::{Method, Response};
 
         let transport = infallible_client_fn(move |request| {
@@ -6485,7 +6486,7 @@ mod tests {
                         .headers_mut()
                         .insert(header::ETAG, HeaderValue::from_static("\"test\""));
                 }
-                Method::PUT if query.is_empty() => {
+                Method::PUT if query == "x-id=PutObject" => {
                     insert_expiration_header(response.headers_mut(), Some(expiration));
                 }
                 _ => panic!("unexpected S3 request: {} {}", request.method(), request.uri()),
