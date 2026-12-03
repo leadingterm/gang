@@ -18,6 +18,7 @@ use prost::Message as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Code, Status};
 
+use crate::cache_frame::CacheFrame;
 use crate::config::EngineConfig;
 use crate::reapi_cas::{BlobPermit, InflightBlobBudget};
 use crate::standing::hold;
@@ -25,6 +26,36 @@ use crate::standing::hold;
 const HOLD_BUCKET_MS: [f64; 10] = [1., 5., 10., 25., 50., 100., 250., 500., 1000., 5000.];
 const LIMIT_MESSAGE: &str = "public cache RPC limit reached";
 const RETRY_INFO_TYPE: &str = "type.googleapis.com/google.rpc.RetryInfo";
+const BYTESTREAM_WRITE: &str = "/google.bytestream.ByteStream/Write";
+
+#[derive(Clone, Copy)]
+enum WaitResource {
+    Slots,
+    Bytes,
+}
+
+impl WaitResource {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Slots => "slots",
+            Self::Bytes => "bytes",
+        }
+    }
+}
+
+enum RefusalReason {
+    QueueFull,
+    Expired,
+}
+
+impl RefusalReason {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::Expired => "expired",
+        }
+    }
+}
 
 pub(crate) struct CacheAdmission {
     unary: Arc<Pool>,
@@ -37,6 +68,8 @@ pub(crate) struct CacheAdmission {
     wait: Duration,
     retry_details: Bytes,
     clock: Arc<dyn Clock>,
+    budget: InflightBlobBudget,
+    message_limit: usize,
 }
 
 impl CacheAdmission {
@@ -79,6 +112,8 @@ impl CacheAdmission {
             wait: policy.wait_timeout.get(),
             retry_details: retry_details(policy.wait_timeout),
             clock,
+            budget: budget.clone(),
+            message_limit: config.http2.max_message_size.get().as_usize(),
         };
         admission.observe(meter, "gang.cache.admission.permit_limit", |pool| {
             pool.capacity as u64
@@ -92,6 +127,12 @@ impl CacheAdmission {
         admission.observe(meter, "gang.cache.admission.peak_permits_in_use", |pool| {
             pool.peak.load(Ordering::Relaxed)
         });
+        let capacity = budget.capacity();
+        meter
+            .u64_observable_gauge("gang.cache.admission.byte_capacity")
+            .with_unit("By")
+            .with_callback(move |observer| observer.observe(capacity, &[]))
+            .build();
         let budget = budget.clone();
         meter
             .u64_observable_gauge("gang.cache.admission.bytes_in_use")
@@ -122,25 +163,33 @@ impl CacheAdmission {
             .build();
     }
 
-    async fn slot(&self, class: CacheClass) -> Option<OwnedSemaphorePermit> {
+    async fn slot(&self, class: CacheClass) -> Result<OwnedSemaphorePermit, Status> {
         let pool = self.pool(class);
         if let Ok(permit) = Arc::clone(&pool.permits).try_acquire_owned() {
-            return Some(permit);
+            return Ok(permit);
         }
-        let _queued = pool.waiters.try_acquire().ok()?;
-        self.bounded_wait(class, "slots", Arc::clone(&pool.permits).acquire_owned())
-            .await?
-            .ok()
+        let _queued = pool
+            .waiters
+            .try_acquire()
+            .map_err(|_| self.refuse(class, WaitResource::Slots, RefusalReason::QueueFull))?;
+        self.bounded_wait(
+            class,
+            WaitResource::Slots,
+            Arc::clone(&pool.permits).acquire_owned(),
+        )
+        .await
+        .ok_or_else(|| self.refuse(class, WaitResource::Slots, RefusalReason::Expired))?
+        .map_err(|_| Status::unavailable("public cache slot pool closed"))
     }
 
     async fn bounded_wait<T>(
         &self,
         class: CacheClass,
-        resource: &'static str,
+        resource: WaitResource,
         future: impl Future<Output = T>,
     ) -> Option<T> {
         let [class] = self.pool(class).attributes.clone();
-        let labels = [class, KeyValue::new("resource", resource)];
+        let labels = [class, KeyValue::new("resource", resource.label())];
         self.queued.add(1, &labels);
         let started = self.clock.monotonic();
         let result = Clock::timeout(&self.clock, self.wait, future).await;
@@ -152,15 +201,23 @@ impl CacheAdmission {
     pub(crate) async fn wait_for_bytes(
         &self,
         class: CacheClass,
-        reservation: impl Future<Output = BlobPermit>,
+        reservation: impl Future<Output = Result<BlobPermit, Status>>,
     ) -> Result<BlobPermit, Status> {
-        self.bounded_wait(class, "bytes", reservation)
+        self.bounded_wait(class, WaitResource::Bytes, reservation)
             .await
-            .ok_or_else(|| self.refuse(class))
+            .ok_or_else(|| self.refuse(class, WaitResource::Bytes, RefusalReason::Expired))?
     }
 
-    pub(crate) fn refuse(&self, class: CacheClass) -> Status {
-        self.rejected.add(1, &self.pool(class).attributes);
+    fn refuse(&self, class: CacheClass, resource: WaitResource, reason: RefusalReason) -> Status {
+        let [class] = self.pool(class).attributes.clone();
+        self.rejected.add(
+            1,
+            &[
+                class,
+                KeyValue::new("resource", resource.label()),
+                KeyValue::new("reason", reason.label()),
+            ],
+        );
         Status::with_details(
             Code::ResourceExhausted,
             LIMIT_MESSAGE,
@@ -216,7 +273,7 @@ impl CacheClass {
     fn for_path(path: &str) -> Self {
         match path {
             "/google.bytestream.ByteStream/Read"
-            | "/google.bytestream.ByteStream/Write"
+            | BYTESTREAM_WRITE
             | "/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree" => {
                 Self::Streaming
             }
@@ -253,22 +310,49 @@ pub(crate) async fn admit(
     next: Next,
 ) -> Response {
     let class = CacheClass::for_path(request.uri().path());
+    let streaming_request = request.uri().path() == BYTESTREAM_WRITE;
     let pool = admission.pool(class);
-    let Some(permit) = admission.slot(class).await else {
-        return admission.refuse(class).into_http();
+    let permit = match admission.slot(class).await {
+        Ok(permit) => permit,
+        Err(status) => return status.into_http(),
     };
     admission.admitted.add(1, &pool.attributes);
     let active = pool.active.fetch_add(1, Ordering::Relaxed) + 1;
     pool.peak.fetch_max(active, Ordering::Relaxed);
     let permit = HeldPermit {
         started: admission.clock.monotonic(),
-        admission,
+        admission: Arc::clone(&admission),
         class,
         _permit: permit,
     };
+    let (request, request_bytes) = if streaming_request {
+        (request, None)
+    } else {
+        match admit_message(&admission, class, request).await {
+            Ok((request, bytes)) => (request, Some(bytes)),
+            Err(status) => return status.into_http(),
+        }
+    };
     let mut response = next.run(request).await;
     let payload = response.extensions_mut().remove::<Arc<BlobPermit>>();
-    hold(response, (permit, payload))
+    hold(response, (permit, request_bytes, payload))
+}
+
+async fn admit_message(
+    admission: &Arc<CacheAdmission>,
+    class: CacheClass,
+    request: Request,
+) -> Result<(Request, BlobPermit), Status> {
+    let (parts, body) = request.into_parts();
+    let frame = CacheFrame::read_prefix(body).await?;
+    if frame.len() > admission.message_limit {
+        return Err(Status::out_of_range(
+            "gRPC request exceeds the message size limit",
+        ));
+    }
+    let budget = admission.budget.with_admission(admission).for_class(class);
+    let permit = budget.acquire(frame.len() as u64).await?;
+    Ok((Request::from_parts(parts, frame.into_body()), permit))
 }
 
 pub(crate) async fn retain_payload(request: Request, next: Next) -> Response {
@@ -291,14 +375,15 @@ mod tests {
     use axum::body::Body;
     use axum::routing::get;
     use bytes::{BufMut as _, BytesMut};
-    use futures::poll;
+    use futures::{StreamExt as _, poll, stream};
     use gang_clock::TestClock;
     use gang_config::CacheAdmissionConfig;
     use gang_reapi::build::bazel::remote::execution::v2::{
-        FindMissingBlobsRequest, FindMissingBlobsResponse,
+        BatchUpdateBlobsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
+        batch_update_blobs_request,
     };
     use gang_testkit::MemoryContentStore;
-    use gang_types::Digest;
+    use gang_types::{Digest, NonZeroBytes};
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::error::OTelSdkResult;
     use opentelemetry_sdk::metrics::data::{
@@ -317,6 +402,89 @@ mod tests {
     const WRITE_STATUS: &str = "/google.bytestream.ByteStream/QueryWriteStatus";
     const FIND_MISSING: &str =
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs";
+    const BATCH_UPDATE: &str =
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs";
+
+    #[tokio::test]
+    async fn second_batch_update_is_refused_before_polling_its_payload() {
+        let data = Bytes::from(vec![42; 4 * 1024 * 1024 - 128]);
+        let request = BatchUpdateBlobsRequest {
+            requests: vec![batch_update_blobs_request::Request {
+                digest: Some(gang_reapi::to_proto(&Digest::from_bytes(&data)).expect("digest")),
+                data,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let len = u32::try_from(request.encoded_len()).expect("gRPC length");
+        let capacity = NonZeroBytes::new((u64::from(len) + 1024).into()).expect("budget");
+        let mut config = EngineConfig {
+            max_inflight_blob_bytes: capacity,
+            ..EngineConfig::default()
+        };
+        config.http2.max_message_size = NonZeroBytes::new(u64::from(len).into()).expect("limit");
+        config.cache_admission.wait_timeout = CacheAdmissionWait::from_units(50);
+        let clock = Arc::new(TestClock::default());
+        let budget = InflightBlobBudget::new(capacity);
+        let samples = Samples::default();
+        let provider = samples.provider();
+        let admission = Arc::new(CacheAdmission::with_meter(
+            &config,
+            clock.clone(),
+            &budget,
+            &provider.meter("gang.cache.admission"),
+        ));
+        let store = Arc::new(MemoryContentStore::new());
+        let service =
+            CasService::with_defaults(Arc::clone(&store), budget.with_admission(&admission));
+        let router = Routes::new(
+            service
+                .into_server()
+                .max_decoding_message_size(len as usize),
+        )
+        .into_axum_router()
+        .layer(axum::middleware::from_fn_with_state(admission, admit));
+        let payload = Bytes::from(request.encode_to_vec());
+        let reads = Arc::new(AtomicU64::new(0));
+        let make_request = || {
+            let header = Bytes::copy_from_slice(&len.to_be_bytes());
+            let prefix = stream::iter([Ok::<_, Infallible>(Bytes::from_static(&[0])), Ok(header)]);
+            let reads = Arc::clone(&reads);
+            let payload = payload.clone();
+            let body = Body::from_stream(prefix.chain(stream::once(async move {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Ok(payload)
+            })));
+            http::Request::post(BATCH_UPDATE)
+                .header(http::header::CONTENT_TYPE, "application/grpc")
+                .body(body)
+                .expect("request")
+        };
+        let first = router.clone().oneshot(make_request()).await.expect("first");
+        assert_admitted(&first);
+        let mut second = Box::pin(router.oneshot(make_request()));
+        assert!(poll!(second.as_mut()).is_pending());
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            1,
+            "polled the waiting request body"
+        );
+        clock.advance(Duration::from_millis(50));
+        let Poll::Ready(Ok(refused)) = poll!(second.as_mut()) else {
+            panic!("byte admission did not expire");
+        };
+        assert_retry(&refused);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(store.write_calls(), 1);
+        drop(first);
+        assert_eq!(budget.available(), budget.capacity());
+        provider.force_flush().expect("collect byte refusal");
+        samples.assert_refusal("unary", "bytes", "expired");
+        assert_eq!(
+            samples.0.lock().counts["gang.cache.admission.byte_capacity"],
+            budget.capacity()
+        );
+    }
 
     async fn pending_body() -> Body {
         Body::from_stream(futures::stream::pending::<Result<Bytes, Infallible>>())
@@ -348,13 +516,31 @@ mod tests {
 
     fn request(path: &str) -> Request {
         http::Request::get(path)
-            .body(Body::empty())
+            .body(Body::from(Bytes::from_static(&[0; 5])))
             .expect("request")
     }
 
     fn assert_admitted(response: &Response) {
         assert_eq!(response.status(), http::StatusCode::OK);
         assert!(Status::from_header_map(response.headers()).is_none());
+    }
+
+    #[tokio::test]
+    async fn oversize_frame_is_nonretryable_and_never_polls_payload() {
+        let (router, _) = fixture(&global::meter("gang.cache.admission"));
+        let len = EngineConfig::default().http2.max_message_size.as_u64() + 1;
+        let mut header = BytesMut::new();
+        header.put_u8(0);
+        header.put_u32(u32::try_from(len).expect("gRPC length"));
+        let body = stream::once(future::ready(Ok::<_, Infallible>(header.freeze())))
+            .chain(stream::once(async { panic!("polled oversize payload") }));
+        let response = router
+            .oneshot(request(WRITE_STATUS).map(|_| Body::from_stream(body)))
+            .await
+            .expect("router");
+        let status = Status::from_header_map(response.headers()).expect("gRPC status");
+        assert_eq!(status.code(), Code::OutOfRange);
+        assert!(status.details().is_empty());
     }
 
     #[tokio::test]
@@ -379,7 +565,7 @@ mod tests {
         let response = FindMissingBlobsResponse {
             missing_blob_digests: vec![missing],
         };
-        let response_bytes = response.encoded_len() as u64;
+        let in_flight_bytes = (response.encoded_len() + request.encoded_len()) as u64;
         let mut body = BytesMut::new();
         body.put_u8(0);
         body.put_u32(u32::try_from(request.encoded_len()).expect("tiny request"));
@@ -400,7 +586,7 @@ mod tests {
         }
         assert_eq!(
             budget.capacity() - budget.available(),
-            BURST * response_bytes
+            BURST * in_flight_bytes
         );
         drop(responses);
         assert_eq!(budget.available(), budget.capacity());
@@ -427,13 +613,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_response_stream_releases_its_rpc_permit() {
         let metrics = Samples::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(
-                PeriodicReader::builder(metrics.clone())
-                    .with_interval(Duration::from_hours(1))
-                    .build(),
-            )
-            .build();
+        let provider = metrics.provider();
         let (router, clock) = fixture(&provider.meter("gang.cache.admission"));
         let first = router
             .clone()
@@ -443,7 +623,15 @@ mod tests {
         assert_admitted(&first);
         let mut queued = Box::pin(router.clone().oneshot(request(READ)));
         assert!(poll!(queued.as_mut()).is_pending());
+        assert_retry(
+            &router
+                .clone()
+                .oneshot(request(READ))
+                .await
+                .expect("full queue"),
+        );
         provider.force_flush().expect("collect active RPCs");
+        metrics.assert_refusal("streaming", "slots", "queue_full");
         {
             let samples = metrics.0.lock();
             assert_eq!(samples.counts["gang.cache.admission.permit_limit"], 1);
@@ -461,6 +649,7 @@ mod tests {
         assert_retry(&denied);
         drop(first);
         provider.force_flush().expect("collect completed RPCs");
+        metrics.assert_refusal("streaming", "slots", "expired");
         {
             let samples = metrics.0.lock();
             assert_eq!(samples.counts["gang.cache.admission.waiters"], 0);
@@ -485,12 +674,42 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Samples(Arc<Mutex<StreamingSamples>>);
+    struct Samples(Arc<Mutex<AdmissionSamples>>);
+
+    impl Samples {
+        fn provider(&self) -> SdkMeterProvider {
+            SdkMeterProvider::builder()
+                .with_reader(
+                    PeriodicReader::builder(self.clone())
+                        .with_interval(Duration::from_hours(1))
+                        .build(),
+                )
+                .build()
+        }
+
+        fn assert_refusal(
+            &self,
+            class: &'static str,
+            resource: &'static str,
+            reason: &'static str,
+        ) {
+            let samples = self.0.lock();
+            let [(labels, count)] = samples.refusals.as_slice() else {
+                panic!("expected exactly one refusal series");
+            };
+            assert_eq!(*count, 1);
+            assert_eq!(labels.len(), 3);
+            assert!(labels.contains(&KeyValue::new("class", class)));
+            assert!(labels.contains(&KeyValue::new("resource", resource)));
+            assert!(labels.contains(&KeyValue::new("reason", reason)));
+        }
+    }
 
     #[derive(Default)]
-    struct StreamingSamples {
+    struct AdmissionSamples {
         counts: BTreeMap<String, u64>,
         bucket_counts: BTreeMap<String, Vec<u64>>,
+        refusals: Vec<(Vec<KeyValue>, u64)>,
     }
 
     fn streaming<'a>(mut attributes: impl Iterator<Item = &'a KeyValue>) -> bool {
@@ -504,12 +723,22 @@ mod tests {
                 let value = match metric.data() {
                     AggregatedMetrics::U64(MetricData::Gauge(gauge)) => gauge
                         .data_points()
-                        .find(|point| streaming(point.attributes()))
+                        .find(|point| {
+                            metric.name() == "gang.cache.admission.byte_capacity"
+                                || streaming(point.attributes())
+                        })
                         .map(opentelemetry_sdk::metrics::data::GaugeDataPoint::value),
-                    AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
-                        .data_points()
-                        .find(|point| streaming(point.attributes()))
-                        .map(opentelemetry_sdk::metrics::data::SumDataPoint::value),
+                    AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                        if metric.name() == "gang.cache.admission.rejected" {
+                            samples.refusals = sum
+                                .data_points()
+                                .map(|point| (point.attributes().cloned().collect(), point.value()))
+                                .collect();
+                        }
+                        sum.data_points()
+                            .find(|point| streaming(point.attributes()))
+                            .map(opentelemetry_sdk::metrics::data::SumDataPoint::value)
+                    }
                     AggregatedMetrics::F64(MetricData::Histogram(hist)) => {
                         if let Some(point) = hist
                             .data_points()

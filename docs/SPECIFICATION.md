@@ -1099,22 +1099,34 @@ When `health_listen` is configured, every controller binds the plaintext health 
   mitigation limits: the burst that exhausted the old slots used at most 55% controller CPU.
   Counts do not change with message size, read chunk size, or byte budget.
 
-  One `max_inflight_blob_bytes` budget charges cache payload bytes independently of slots.
-  CAS batches reserve request and blob payload bytes for their work, including compressed
-  output bounded from the requested blob lengths. Unary result bytes remain reserved
-  through trailers. Find-missing reserves from the supplied digests and
-  releases unused response space. An action-cache hit reserves from the stored length before
-  reading the body, allowing both encoded and decoded payloads during conversion. A write
-  accounts for its decoded input and encoded store payload. Streams reserve working
-  chunks or pages, not the whole transfer. Socket windows, gRPC decoding buffers, and the
-  upload writer limit remain separately bounded.
+  One FIFO `max_inflight_blob_bytes` budget charges cache payload bytes independently of
+  slots. For RPCs with one request message, admission reads the five-byte gRPC prefix and
+  reserves the declared payload length before polling the rest of the message or passing
+  it to the gRPC decoder. The request and unary response reservations stay through the
+  response trailers or cancellation. The separate HTTP/2 flow-control window can still
+  receive data while admission waits; admission does not buffer the whole message.
+
+  Handlers reserve additional working and response space. A CAS batch read reserves raw
+  data and, for Zstd, output capacity bounded by the requested blob lengths. A batch update
+  reserves decompression and bounded per-item response space before writing any blobs.
+  Find-missing reserves response space from the supplied digests and releases unused space.
+  An action-cache hit reserves from the stored length before reading the body, allowing
+  both encoded and decoded payloads during conversion. An action-cache write reserves
+  space for the encoded store payload separately from the incoming message. ByteStream
+  writes and streamed responses use working chunk or page reservations, not the whole
+  transfer. Transport buffers, codec overhead, and the upload writer limit are separate.
+
+  Startup rejects a budget smaller than one maximum gRPC request plus its largest
+  supported working reservation, including BatchRead's codec output and response metadata.
+  Reservations are byte-precise while the semaphore count can represent them; larger
+  budgets round each charge up and effective capacity down in KiB or larger units.
 
   Each class accepts at most one slot waiter per active slot, in semaphore order.
-  A request already holding a slot can wait for bytes. Each wait stops at `wait_timeout`.
-  A full slot queue or a payload that cannot fit in the byte budget refuses immediately;
-  these refusals and wait expiry return gRPC `RESOURCE_EXHAUSTED` with
-  `google.rpc.RetryInfo.retry_delay` equal to `wait_timeout`. Cancellation drops the
-  request's slot, queue position and payload reservations.
+  A request already holding a slot can wait for bytes in arrival order. Each wait stops
+  at `wait_timeout`. A full slot queue or an expired slot or byte wait returns gRPC
+  `RESOURCE_EXHAUSTED` with `google.rpc.RetryInfo.retry_delay` equal to `wait_timeout`.
+  A frame over the message limit or a reservation that cannot fit at all does not get a
+  retry hint. Cancellation drops the request's slot, queue position and payload reservations.
 
   The shared [metrics pipeline](#641-metrics) reports slots, payload bytes and admission
   outcomes. Slot hold time excludes waiting for a slot and includes any wait for bytes.
@@ -1186,8 +1198,9 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.cache.admission.peak_permits_in_use` | Gauge | Count | `class` | Highest concurrent use since the pool was created. |
 | `gang.cache.admission.admitted` | Counter | Count | `class` | Requests granted a serving slot. |
 | `gang.cache.admission.queued` | Counter | Count | `class`, `resource` | Waits entered for `slots` or `bytes`. |
-| `gang.cache.admission.rejected` | Counter | Count | `class` | Refusals because the slot queue was full, the payload did not fit, or a wait expired. |
-| `gang.cache.admission.bytes_in_use` | Gauge | Bytes | — | Current payload reservations in the shared controller byte budget. |
+| `gang.cache.admission.rejected` | Counter | Count | `class`, `resource`, `reason` | `slots` or `bytes` refusals: `queue_full` for a full slot queue, `expired` for a timed-out wait. |
+| `gang.cache.admission.bytes_in_use` | Gauge | Bytes | — | Current payload reservations, including permits assigned to a FIFO waiter. |
+| `gang.cache.admission.byte_capacity` | Gauge | Bytes | — | Total usable capacity of the shared controller byte budget. |
 | `gang.cache.admission.wait` | Histogram | Milliseconds | `class`, `resource` | Completed waits for `slots` or `bytes`, including expiry. |
 | `gang.cache.admission.hold` | Histogram | Milliseconds | `class` | Time from admission until the response releases its slot, including on cancellation. |
 

@@ -27,17 +27,27 @@ pub struct ActionCacheService<C, A> {
     actions: Arc<A>,
     content: Arc<C>,
     budget: InflightBlobBudget,
+    message_limit: u64,
 }
 
 impl<C: ContentStore, A: ActionStore> ActionCacheService<C, A> {
     /// Creates an [`ActionCacheService`] with a shared payload budget.
     #[must_use]
-    pub const fn new(actions: Arc<A>, content: Arc<C>, budget: InflightBlobBudget) -> Self {
+    pub fn new(actions: Arc<A>, content: Arc<C>, budget: InflightBlobBudget) -> Self {
+        let message_limit = gang_config::Http2Config::default()
+            .max_message_size
+            .as_u64();
         Self {
             actions,
             content,
             budget,
+            message_limit,
         }
+    }
+
+    pub(crate) const fn with_message_limit(mut self, limit: u64) -> Self {
+        self.message_limit = limit;
+        self
     }
 
     /// Wraps this service in a tonic [`ActionCacheServer`].
@@ -120,8 +130,12 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
         };
 
         let size = read.size();
-        let bytes = (req.encoded_len() as u64).saturating_add(size.saturating_mul(2));
-        let mut permit = self.budget.acquire(bytes).await?;
+        if size > self.message_limit {
+            return Err(Status::failed_precondition(
+                "cached action result exceeds the message size limit",
+            ));
+        }
+        let mut permit = self.budget.acquire(size.saturating_mul(2)).await?;
         let raw = read.collect().await.map_err(|err| map_port_error(&err))?;
         let mut result = ActionResult::decode(raw)
             .map_err(|err| Status::internal(format!("corrupt cached ActionResult: {err}")))?;
@@ -145,23 +159,18 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
         let req = request.into_inner();
         validate_sha256_function(req.digest_function)?;
         let digest = parse_proto_digest(req.action_digest.as_ref(), "action_digest")?;
-        let request_bytes = req.encoded_len() as u64;
         let action_result = req
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action_result"))?;
 
         let size = action_result.encoded_len() as u64;
-        let mut permit = self
-            .budget
-            .acquire(request_bytes.saturating_add(size))
-            .await?;
+        let permit = self.budget.acquire(size).await?;
         let encoded = Bytes::from(action_result.encode_to_vec());
         self.actions
             .put(digest, encoded)
             .await
             .map_err(|err| map_port_error(&err))?;
 
-        permit.shrink(size);
         Ok(budgeted_response(action_result, permit))
     }
 }
@@ -234,8 +243,8 @@ mod tests {
             action_digest: Some(to_proto(&Digest::from_bytes(b"action"))?),
             ..GetActionResultRequest::default()
         };
-        let capacity = NonZeroBytes::new((request.encoded_len() as u64 + result_size * 2).into())
-            .ok_or("positive action payload")?;
+        let capacity =
+            NonZeroBytes::new((result_size * 2).into()).ok_or("positive action payload")?;
         let config = EngineConfig {
             max_inflight_blob_bytes: capacity,
             ..EngineConfig::default()

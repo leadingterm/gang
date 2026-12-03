@@ -852,6 +852,7 @@ fn shared_cache_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
         Arc::clone(&stores.content),
         budget.clone(),
     )
+    .with_message_limit(config.http2.max_message_size.as_u64())
     .into_server()
     .max_decoding_message_size(limit)
     .max_encoding_message_size(limit);

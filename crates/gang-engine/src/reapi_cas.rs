@@ -30,9 +30,8 @@ use gang_reapi::google::rpc::{Code as RpcCode, Status as RpcStatus};
 use gang_reapi::{from_proto, to_proto};
 use gang_spi::{BlobStream, ByteRange, ContentStore, PortError, Rejection};
 use gang_types::{Digest, NonZeroBytes};
-use parking_lot::Mutex;
 use prost::Message as _;
-use tokio::sync::Notify;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::cache_limit::{CacheAdmission, CacheClass};
@@ -44,15 +43,28 @@ const DEFAULT_MAX_TREE_DIRECTORIES: NonZeroUsize = NonZeroUsize::MIN.saturating_
 /// Maximum number of CAS store operations polled concurrently per request.
 const BATCH_IO_CONCURRENCY: usize = 16;
 const TREE_MISSING_WINDOW: usize = 64;
+const MIN_BATCH_DIGEST_FIELD_BYTES: u64 = 68;
+const MAX_BATCH_STATUS_MESSAGE_BYTES: usize = 96;
+const MAX_BATCH_RESPONSE_ITEM_OVERHEAD: u64 = 200;
+const MAX_MISSING_DIGEST_FIELD_BYTES: u64 = 78;
 
 const TREE_TOKEN_PREFIX: &str = "v1:";
 const TREE_TOKEN_BYTES: usize = 48;
 
+pub(crate) fn max_cache_working_bytes(message_limit: u64) -> u64 {
+    let items = message_limit / MIN_BATCH_DIGEST_FIELD_BYTES;
+    message_limit + zstd_bound(message_limit) + items * (64 + MAX_BATCH_RESPONSE_ITEM_OVERHEAD)
+}
+
+fn zstd_bound(bytes: u64) -> u64 {
+    zstd::zstd_safe::compress_bound(usize::try_from(bytes).unwrap_or(usize::MAX)) as u64
+}
+
 #[derive(Debug)]
 struct BudgetInner {
     capacity: u64,
-    available: Mutex<u64>,
-    notify: Notify,
+    unit: u64,
+    permits: Arc<Semaphore>,
 }
 
 /// Shared byte-level semaphore bounding cache payload bytes held in flight concurrently.
@@ -84,8 +96,9 @@ impl std::fmt::Debug for PublicByteWait {
 /// Dropping the permit returns its reserved bytes to the budget and wakes waiting callers.
 #[derive(Debug)]
 pub struct BlobPermit {
-    inner: Arc<BudgetInner>,
     bytes: u64,
+    unit: u64,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl BlobPermit {
@@ -96,10 +109,15 @@ impl BlobPermit {
     }
 
     /// Combines reservations from the same budget without releasing bytes.
-    pub(crate) fn merge(&mut self, mut other: Self) {
-        debug_assert!(Arc::ptr_eq(&self.inner, &other.inner));
+    pub(crate) fn merge(&mut self, other: Self) {
         self.bytes = self.bytes.saturating_add(other.bytes);
-        other.bytes = 0;
+        if let Some(other) = other.permit {
+            if let Some(permit) = self.permit.as_mut() {
+                permit.merge(other);
+            } else {
+                self.permit = Some(other);
+            }
+        }
     }
 
     /// Releases the reservation above `new_bytes`, retaining at most the current size.
@@ -107,19 +125,37 @@ impl BlobPermit {
         if new_bytes >= self.bytes {
             return;
         }
-        let released = self.bytes - new_bytes;
         self.bytes = new_bytes;
-        {
-            let mut available = self.inner.available.lock();
-            *available = available.saturating_add(released).min(self.inner.capacity);
+        if let Some(permit) = &mut self.permit {
+            let wanted = usize::try_from(new_bytes.div_ceil(self.unit)).unwrap_or(usize::MAX);
+            let released = permit.num_permits().saturating_sub(wanted);
+            if released != 0 {
+                drop(permit.split(released));
+            }
         }
-        self.inner.notify.notify_waiters();
     }
 }
 
-impl Drop for BlobPermit {
-    fn drop(&mut self) {
-        self.shrink(0);
+impl BudgetInner {
+    fn unit(capacity: u64) -> u64 {
+        let max_permits = u64::from(u32::MAX).min(Semaphore::MAX_PERMITS as u64);
+        let mut unit = 1;
+        while capacity / unit > max_permits {
+            unit *= 1024;
+        }
+        unit
+    }
+
+    fn units_for(&self, bytes: u64) -> Result<u32, Status> {
+        if bytes > self.capacity {
+            return Err(Status::failed_precondition(format!(
+                "requested {bytes} in-flight blob bytes exceeds budget capacity of {} bytes",
+                self.capacity
+            )));
+        }
+        u32::try_from(bytes.div_ceil(self.unit)).map_err(|_| {
+            Status::failed_precondition("in-flight byte reservation exceeds semaphore capacity")
+        })
     }
 }
 
@@ -128,11 +164,13 @@ impl InflightBlobBudget {
     #[must_use]
     pub fn new(max_inflight_blob_bytes: NonZeroBytes) -> Self {
         let capacity = max_inflight_blob_bytes.as_u64();
+        let unit = BudgetInner::unit(capacity);
+        let units = usize::try_from(capacity / unit).unwrap_or(Semaphore::MAX_PERMITS);
         Self {
             inner: Arc::new(BudgetInner {
-                capacity,
-                available: Mutex::new(capacity),
-                notify: Notify::new(),
+                capacity: (units as u64) * unit,
+                unit,
+                permits: Arc::new(Semaphore::new(units)),
             }),
             public: None,
         }
@@ -149,9 +187,13 @@ impl InflightBlobBudget {
     }
 
     pub(crate) fn for_streaming(&self) -> Self {
+        self.for_class(CacheClass::Streaming)
+    }
+
+    pub(crate) fn for_class(&self, class: CacheClass) -> Self {
         let mut budget = self.clone();
         if let Some(public) = &mut budget.public {
-            public.class = CacheClass::Streaming;
+            public.class = class;
         }
         budget
     }
@@ -165,20 +207,27 @@ impl InflightBlobBudget {
     /// Returns the currently unreserved byte capacity.
     #[must_use]
     pub fn available(&self) -> u64 {
-        *self.inner.available.lock()
+        (self.inner.permits.available_permits() as u64) * self.inner.unit
     }
 
     /// Reserves `bytes` from the budget, waiting if another in-flight operation currently holds them.
     ///
     /// # Errors
     ///
-    /// Returns [`Status::resource_exhausted`] immediately if `bytes` exceeds the total budget
-    /// [`capacity`](Self::capacity).
+    /// Returns [`Status::failed_precondition`] if `bytes` exceeds the total budget and
+    /// [`Status::resource_exhausted`] if the public admission wait expires.
     pub async fn acquire(&self, bytes: u64) -> Result<BlobPermit, Status> {
         if let Some(permit) = self.try_acquire(bytes)? {
             return Ok(permit);
         }
-        let reservation = self.reserve_when_available(bytes);
+        let units = self.inner.units_for(bytes)?;
+        let reservation = async {
+            let permit = Arc::clone(&self.inner.permits)
+                .acquire_many_owned(units)
+                .await
+                .map_err(|_| Status::unavailable("in-flight byte pool closed"))?;
+            Ok(self.wrap(bytes, Some(permit)))
+        };
         match &self.public {
             Some(public) => {
                 public
@@ -186,29 +235,21 @@ impl InflightBlobBudget {
                     .wait_for_bytes(public.class, reservation)
                     .await
             }
-            None => Ok(reservation.await),
+            None => reservation.await,
         }
     }
 
-    async fn reserve_when_available(&self, bytes: u64) -> BlobPermit {
-        loop {
-            let notified = self.inner.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            {
-                let mut available = self.inner.available.lock();
-                if *available >= bytes {
-                    *available -= bytes;
-                    return BlobPermit {
-                        inner: Arc::clone(&self.inner),
-                        bytes,
-                    };
-                }
-            }
-
-            notified.await;
+    fn wrap(&self, bytes: u64, permit: Option<OwnedSemaphorePermit>) -> BlobPermit {
+        BlobPermit {
+            bytes,
+            unit: self.inner.unit,
+            permit,
         }
+    }
+
+    pub(crate) fn required_capacity(configured: u64, request: u64, extra: u64) -> u64 {
+        let unit = BudgetInner::unit(configured);
+        (request.div_ceil(unit) + extra.div_ceil(unit)) * unit
     }
 
     /// Attempts to reserve `bytes` immediately without waiting.
@@ -217,32 +258,16 @@ impl InflightBlobBudget {
     ///
     /// # Errors
     ///
-    /// Returns [`Status::resource_exhausted`] if `bytes` exceeds [`capacity`](Self::capacity).
+    /// Returns [`Status::failed_precondition`] if `bytes` exceeds [`capacity`](Self::capacity).
     pub fn try_acquire(&self, bytes: u64) -> Result<Option<BlobPermit>, Status> {
         if bytes == 0 {
-            return Ok(Some(BlobPermit {
-                inner: Arc::clone(&self.inner),
-                bytes: 0,
-            }));
+            return Ok(Some(self.wrap(0, None)));
         }
-        if bytes > self.inner.capacity {
-            if let Some(public) = &self.public {
-                return Err(public.admission.refuse(public.class));
-            }
-            return Err(Status::resource_exhausted(format!(
-                "requested {bytes} in-flight blob bytes exceeds budget capacity of {} bytes",
-                self.inner.capacity
-            )));
-        }
-        let mut available = self.inner.available.lock();
-        if *available >= bytes {
-            *available -= bytes;
-            Ok(Some(BlobPermit {
-                inner: Arc::clone(&self.inner),
-                bytes,
-            }))
-        } else {
-            Ok(None)
+        let units = self.inner.units_for(bytes)?;
+        match Arc::clone(&self.inner.permits).try_acquire_many_owned(units) {
+            Ok(permit) => Ok(Some(self.wrap(bytes, Some(permit)))),
+            Err(TryAcquireError::NoPermits) => Ok(None),
+            Err(TryAcquireError::Closed) => Err(Status::unavailable("in-flight byte pool closed")),
         }
     }
 }
@@ -418,6 +443,18 @@ fn not_found_rpc_status(message: impl Into<String>) -> RpcStatus {
         message: message.into(),
         details: Vec::new(),
     }
+}
+
+fn bound_batch_status(mut status: RpcStatus) -> RpcStatus {
+    if status.message.len() > MAX_BATCH_STATUS_MESSAGE_BYTES {
+        status.message.truncate(
+            status
+                .message
+                .floor_char_boundary(MAX_BATCH_STATUS_MESSAGE_BYTES),
+        );
+        status.message.shrink_to_fit();
+    }
+    status
 }
 
 fn parse_batch_compressor(value: i32) -> Result<Compression, String> {
@@ -755,11 +792,6 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
         let req = request.into_inner();
         validate_sha256_function(req.digest_function)?;
-        let mut permit = self
-            .budget
-            .acquire((req.encoded_len() as u64).saturating_mul(2))
-            .await?;
-
         let mut seen = HashSet::with_capacity(req.blob_digests.len());
         let mut query = Vec::with_capacity(req.blob_digests.len());
         for proto in &req.blob_digests {
@@ -775,6 +807,10 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             }));
         }
 
+        let mut permit = self
+            .budget
+            .acquire(query.len() as u64 * MAX_MISSING_DIGEST_FIELD_BYTES)
+            .await?;
         let mut missing = Vec::new();
         self.store
             .find_missing(&query, &mut missing)
@@ -805,20 +841,21 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
         let max_batch = self.config.max_batch_total_size_bytes.as_u64();
         let mut total_wire_bytes = 0_u64;
         let mut total_uncompressed_bytes = 0_u64;
-        let mut total_inflight_bytes = req.encoded_len() as u64;
+        let response_bound = req.requests.len() as u64 * MAX_BATCH_RESPONSE_ITEM_OVERHEAD;
+        let mut decompressed_bytes = 0_u64;
         let mut parsed_items = Vec::with_capacity(req.requests.len());
 
         for item in req.requests {
             let proto = item
                 .digest
-                .clone()
                 .ok_or_else(|| Status::invalid_argument("missing request digest"))?;
             let digest = parse_proto_digest(Some(&proto), "request.digest")?;
             let wire_len = u64::try_from(item.data.len()).unwrap_or(u64::MAX);
             total_wire_bytes = total_wire_bytes.saturating_add(wire_len);
             total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(digest.size());
             if item.compressor == compressor::Value::Zstd as i32 {
-                total_inflight_bytes = total_inflight_bytes.saturating_add(digest.size());
+                decompressed_bytes =
+                    decompressed_bytes.saturating_add(digest.size().saturating_add(1));
             }
             parsed_items.push((proto, digest, item.compressor, item.data));
         }
@@ -829,7 +866,10 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             )));
         }
 
-        let mut permit = self.budget.acquire(total_inflight_bytes).await?;
+        let mut permit = self
+            .budget
+            .acquire(response_bound + decompressed_bytes)
+            .await?;
 
         let responses = stream::iter(parsed_items)
             .map(|(proto, digest, compressor_id, data)| async move {
@@ -852,7 +892,7 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
                 };
                 batch_update_blobs_response::Response {
                     digest: Some(proto),
-                    status: Some(status),
+                    status: Some(bound_batch_status(status)),
                 }
             })
             .buffered(BATCH_IO_CONCURRENCY)
@@ -860,13 +900,7 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             .await;
 
         let response = BatchUpdateBlobsResponse { responses };
-        let response_bytes = response.encoded_len() as u64;
-        if response_bytes > permit.bytes() {
-            drop(permit);
-            permit = self.budget.acquire(response_bytes).await?;
-        } else {
-            permit.shrink(response_bytes);
-        }
+        permit.shrink(response.encoded_len() as u64);
         Ok(budgeted_response(response, permit))
     }
 
@@ -877,7 +911,6 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
         let req = request.into_inner();
         validate_sha256_function(req.digest_function)?;
 
-        let request_bytes = req.encoded_len() as u64;
         let use_zstd = req
             .acceptable_compressors
             .contains(&(compressor::Value::Zstd as i32));
@@ -899,17 +932,22 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
             )));
         }
 
-        let mut reservation = request_bytes.saturating_add(total_bytes);
+        let mut retained_bytes = digests.len() as u64 * MAX_BATCH_RESPONSE_ITEM_OVERHEAD;
+        let mut workspace_bytes = 0;
         if use_zstd {
             for (_, digest) in &digests {
                 if !digest.is_empty() {
-                    let raw_size = usize::try_from(digest.size()).unwrap_or(usize::MAX);
-                    let bound = zstd::zstd_safe::compress_bound(raw_size);
-                    reservation = reservation.saturating_add(bound as u64);
+                    retained_bytes = retained_bytes.saturating_add(zstd_bound(digest.size()));
                 }
             }
+            workspace_bytes = total_bytes;
+        } else {
+            retained_bytes = retained_bytes.saturating_add(total_bytes);
         }
-        let mut permit = self.budget.acquire(reservation).await?;
+        let mut permit = self
+            .budget
+            .acquire(retained_bytes.saturating_add(workspace_bytes))
+            .await?;
         let responses = stream::iter(digests)
             .map(|(proto, digest)| async move {
                 let result = if digest.is_empty() {
@@ -935,20 +973,20 @@ impl<C: ContentStore> ContentAddressableStorage for CasService<C> {
                     digest: Some(proto),
                     data,
                     compressor,
-                    status: Some(status),
+                    status: Some(bound_batch_status(status)),
                 }
             })
             .buffered(BATCH_IO_CONCURRENCY)
             .collect()
             .await;
 
-        if use_zstd {
-            permit.shrink(reservation - total_bytes);
-        }
-        Ok(budgeted_response(
-            BatchReadBlobsResponse { responses },
-            permit,
-        ))
+        let response = BatchReadBlobsResponse { responses };
+        permit.shrink(if use_zstd {
+            retained_bytes
+        } else {
+            response.encoded_len() as u64
+        });
+        Ok(budgeted_response(response, permit))
     }
 
     async fn get_tree(
@@ -1634,7 +1672,8 @@ mod tests {
     async fn batch_read_reserves_the_entire_batch_before_reading() {
         let store = Arc::new(MemoryContentStore::new());
         let digest = store.insert(vec![42; 400]);
-        let (svc, budget) = service_with(Arc::clone(&store), 1024);
+        let capacity = 2 * (digest.size() + super::MAX_BATCH_RESPONSE_ITEM_OVERHEAD);
+        let (svc, budget) = service_with(Arc::clone(&store), capacity);
         let held = budget.acquire(500).await.expect("reserve");
         let request = || {
             Request::new(BatchReadBlobsRequest {
@@ -1668,7 +1707,7 @@ mod tests {
                 .len(),
             2
         );
-        assert_eq!(budget.available(), 1024);
+        assert_eq!(budget.available(), capacity);
     }
 
     #[tokio::test]
@@ -1684,7 +1723,8 @@ mod tests {
             }))
             .await
             .expect_err("batch exceeds budget");
-        assert_eq!(error.code(), Code::ResourceExhausted);
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.details().is_empty());
         assert_eq!(store.read_calls(), 0);
     }
 
@@ -1697,13 +1737,13 @@ mod tests {
             acceptable_compressors: vec![compressor::Value::Zstd as i32],
             ..Default::default()
         };
-        let capacity = request.encoded_len() as u64 + digest.size();
+        let capacity = super::MAX_BATCH_RESPONSE_ITEM_OVERHEAD + digest.size();
         let (svc, _) = service_with(Arc::clone(&store), capacity);
         let error = svc
             .batch_read_blobs(Request::new(request))
             .await
             .expect_err("raw bytes fit, but raw and compressed buffers cannot coexist");
-        assert_eq!(error.code(), Code::ResourceExhausted);
+        assert_eq!(error.code(), Code::FailedPrecondition);
         assert_eq!(store.read_calls(), 0);
     }
 
@@ -2351,7 +2391,7 @@ mod tests {
             digest_function: digest_function::Value::Sha256 as i32,
         };
         let request = update(Bytes::from_static(b"blob payload"));
-        let capacity = request.encoded_len() as u64;
+        let capacity = super::MAX_BATCH_RESPONSE_ITEM_OVERHEAD;
         let (svc, budget) = service_with(Arc::clone(&store), capacity);
         let held = budget
             .acquire(1)
@@ -2385,12 +2425,58 @@ mod tests {
         drop(resp);
         assert_eq!(budget.available(), capacity);
 
+        let mut oversized = update(Bytes::from_static(b"second payload"));
+        oversized.requests.push(oversized.requests[0].clone());
         let err = svc
-            .batch_update_blobs(Request::new(update(Bytes::from_static(
-                b"blob payload plus one byte",
-            ))))
+            .batch_update_blobs(Request::new(oversized))
             .await
             .expect_err("exceeds budget capacity");
-        assert_eq!(err.code(), Code::ResourceExhausted);
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(
+            store.write_calls(),
+            1,
+            "no writes before reserving response space"
+        );
+    }
+
+    #[tokio::test]
+    async fn large_byte_waiter_is_not_overtaken_by_smaller_reservations() {
+        let budget = InflightBlobBudget::new(NonZeroBytes::new(10_u64.into()).expect("budget"));
+        let held = budget.acquire(8).await.expect("initial reservation");
+        let large = budget.acquire(10);
+        tokio::pin!(large);
+        assert!(futures::poll!(&mut large).is_pending());
+
+        let mut small = (0..4)
+            .map(|_| Box::pin(budget.acquire(1)))
+            .collect::<Vec<_>>();
+        for waiter in &mut small {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+        assert!(budget.try_acquire(1).expect("fits budget").is_none());
+        drop(held);
+        for waiter in &mut small {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+        let large = large.await.expect("first waiter");
+        assert_eq!(large.bytes(), 10);
+        drop(large);
+        for waiter in small {
+            assert_eq!(waiter.await.expect("small waiter").bytes(), 1);
+        }
+        assert_eq!(budget.available(), budget.capacity());
+    }
+
+    #[tokio::test]
+    async fn budget_beyond_u32_bytes_rounds_reservations_up_and_capacity_down() {
+        let bytes = u64::from(u32::MAX) + 2;
+        let budget = InflightBlobBudget::new(NonZeroBytes::new(bytes.into()).expect("budget"));
+        assert!(budget.capacity() <= bytes);
+        let mut permit = budget.acquire(1025).await.expect("two KiB");
+        assert_eq!(budget.capacity() - budget.available(), 2048);
+        permit.shrink(1);
+        assert_eq!(budget.capacity() - budget.available(), 1024);
+        drop(permit);
+        assert_eq!(budget.available(), budget.capacity());
     }
 }

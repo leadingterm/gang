@@ -13,6 +13,7 @@ use crate::actor::{
     DEFAULT_ASSIGN_INLINE_MAX, DEFAULT_SCHEDULER_BATCH, DEFAULT_SCHEDULER_QUEUE_DEPTH,
     DEFAULT_WORKER_OUTBOUND_DEPTH,
 };
+use crate::reapi_cas::{InflightBlobBudget, max_cache_working_bytes};
 
 /// Default timeout before an unacknowledged `Assign` triggers worker-loss retry (`10s`).
 const DEFAULT_DISPATCH_ACK_TIMEOUT: NonZeroDuration = NonZeroDuration::from_secs(10);
@@ -27,12 +28,33 @@ const DEFAULT_MAX_INFLIGHT_BLOB_BYTES: NonZeroBytes = NonZeroBytes::gib(1);
 const DEFAULT_READ_CHUNK: NonZeroBytes = NonZeroBytes::kib(64);
 
 /// Errors validating or resolving [`EngineConfig`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, gang_spi::PortFailure)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, gang_spi::PortFailure, gang_types::Fix)]
 pub enum EngineConfigError {
     /// The configured RPC budget exceeds Tokio's supported semaphore capacity.
     #[error("a [server.cache_admission] RPC limit exceeds the runtime semaphore capacity")]
     #[failure(config)]
     CacheRpcLimit,
+
+    /// The gRPC request prefix cannot express the configured message length.
+    #[error("[server.http2] max_message_size exceeds the gRPC frame length range")]
+    #[fix("set server.http2.max_message_size to at most 4294967295B")]
+    #[failure(config)]
+    CacheMessageLimit,
+
+    /// The shared byte budget cannot admit the largest supported cache request and its work.
+    #[error(
+        "[server] max_inflight_blob_bytes is {configured}B; at least {required}B is needed for one cache request and its working bytes"
+    )]
+    #[fix(
+        "raise server.max_inflight_blob_bytes to at least {required}B or lower server.http2.max_message_size"
+    )]
+    #[failure(config)]
+    CacheByteBudget {
+        /// Configured byte budget.
+        configured: u64,
+        /// Minimum byte budget at the configured gRPC message limit.
+        required: u64,
+    },
 
     /// Only `grpc` and `grpcs` schemes can be dialed by workers.
     #[error("{endpoint} must use grpc or grpcs, not `{scheme}`")]
@@ -191,6 +213,22 @@ impl EngineConfig {
         if max_cache_rpcs.get() > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(EngineConfigError::CacheRpcLimit);
         }
+        let message_limit = self.http2.max_message_size.as_u64();
+        if message_limit > u64::from(u32::MAX) {
+            return Err(EngineConfigError::CacheMessageLimit);
+        }
+        let configured = self.max_inflight_blob_bytes.as_u64();
+        let required = InflightBlobBudget::required_capacity(
+            configured,
+            message_limit,
+            max_cache_working_bytes(message_limit),
+        );
+        if configured < required {
+            return Err(EngineConfigError::CacheByteBudget {
+                configured,
+                required,
+            });
+        }
         if let Some(url) = &self.worker_endpoint {
             if !matches!(url.scheme(), "grpc" | "grpcs") {
                 return Err(EngineConfigError::EndpointScheme {
@@ -248,6 +286,36 @@ mod tests {
         config.cache_admission.max_unary_rpcs = NonZeroUsize::MIN;
         config.cache_admission.max_streaming_rpcs = NonZeroUsize::MAX;
         assert_eq!(config.validate(), Err(EngineConfigError::CacheRpcLimit));
+    }
+
+    #[test]
+    fn cache_budget_fits_the_largest_request_and_extra_work() {
+        use gang_types::Fix as _;
+
+        let mut config = EngineConfig {
+            max_inflight_blob_bytes: NonZeroBytes::mib(4),
+            ..Default::default()
+        };
+        let error = config
+            .validate()
+            .expect_err("message alone fits but working bytes do not");
+        let EngineConfigError::CacheByteBudget { required, .. } = error else {
+            panic!("expected a typed byte budget error");
+        };
+        assert!(
+            error
+                .fix()
+                .expect("operator hint")
+                .contains(&format!("{required}B"))
+        );
+        config.max_inflight_blob_bytes =
+            NonZeroBytes::new(Bytes::new(required - 1)).expect("budget");
+        assert!(matches!(
+            config.validate(),
+            Err(EngineConfigError::CacheByteBudget { .. })
+        ));
+        config.max_inflight_blob_bytes = NonZeroBytes::new(Bytes::new(required)).expect("budget");
+        assert_eq!(config.validate(), Ok(()));
     }
 
     #[test]
