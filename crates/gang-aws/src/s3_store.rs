@@ -6399,7 +6399,7 @@ mod tests {
     }
 
     async fn write_rejects_short_expiration() -> TestResult {
-        let clock = test_clock();
+        let clock: Arc<dyn Clock> = test_clock();
         let client = short_expiration_s3_client(clock.wall() + Duration::from_mins(1));
         let mut config: S3CacheConfig = serde_json::from_value(json!({
             "region": "us-east-1",
