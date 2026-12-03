@@ -1,7 +1,6 @@
 //! The public `[limits.cgroup]` plugin.
 
 use std::io::{self, Read};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -32,8 +31,8 @@ impl Plugin for Cgroup {
     type Config = CgroupConfig;
 
     /// Builds the controller over the real kernel cgroup filesystem. Nothing is created or moved
-    /// until the worker prepares. The `gang-join` link sits beside `config_path`, where the sandbox
-    /// file is.
+    /// until the worker prepares. The `gang-join` and `gang-guard` links sit beside `config_path`,
+    /// the rendered sandbox file.
     fn build(config: Self::Config, context: &PluginContext<'_>) -> Result<Self, PortError> {
         let root = config.cgroup_root.as_path().to_path_buf();
         let join = context.config_path.with_file_name(gang_spi::JOIN_LINK_NAME);
@@ -80,8 +79,7 @@ impl ActionLimitsPort for Cgroup {
 
 fn start_guard(entrypoint: &Path, pool: &Path, timeout: Duration) -> io::Result<()> {
     let deadline = Timespec::try_from(timeout).map_err(io::Error::other)?;
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg0(entrypoint)
+    let mut child = Command::new(entrypoint)
         .arg(std::process::id().to_string())
         .arg(pool)
         .env_clear()
