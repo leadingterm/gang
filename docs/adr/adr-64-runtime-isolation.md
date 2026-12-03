@@ -19,8 +19,9 @@ remain schedulable while this happens. Cache frontends also need no scheduler st
   pooled drivers belong to control, while S3 has separate public/data and worker/control
   pools. Constructing and polling each Smithy connector enters its pool's owner runtime;
   the request future stays owned by its caller for cancellation.
-- One public cache RPC semaphore bounds metadata and streaming work through response
-  completion, independently of byte, socket and HTTP/2 stream budgets.
+- Public cache admission bounds metadata and streaming work through response completion,
+  independently of byte, socket and HTTP/2 stream budgets. The specification owns the
+  admission policy.
 - Server roles select combined services, scheduler/execution with private worker
   cache access, or a stateless cache frontend with process-readiness admission.
 - Authentication verification has its own host contract; credential issuance retains

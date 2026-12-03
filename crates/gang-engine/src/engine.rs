@@ -40,6 +40,7 @@ use tonic::transport::Endpoint;
 use tower::{Service, service_fn};
 
 use crate::actor::{ActorConfig, ControllerRuntime};
+use crate::cache_limit::{self, CacheAdmission};
 use crate::config::{EngineConfig, EngineConfigError};
 use crate::controller::{ControllerHandle, LearnedSlot, spawn_controller};
 use crate::handoff::HandOff;
@@ -857,13 +858,13 @@ fn shared_cache_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
     (routes, bytestream_shutdown)
 }
 
-fn limit_cache_routes(routes: Routes, limit: NonZeroUsize) -> Router {
+fn limit_cache_routes(routes: Routes, admission: Arc<CacheAdmission>) -> Router {
     routes
         .into_axum_router()
         .reset_fallback()
         .layer(axum::middleware::from_fn_with_state(
-            Arc::new(tokio::sync::Semaphore::new(limit.get())),
-            crate::cache_limit::admit,
+            admission,
+            cache_limit::admit,
         ))
 }
 
@@ -903,8 +904,10 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
     .into_server()
     .max_decoding_message_size(limit)
     .max_encoding_message_size(limit);
+    let clock = SystemClock::new();
+    let admission = Arc::new(CacheAdmission::new(&config, Arc::new(clock)));
     let routes = ScopedRoutes {
-        shared: limit_cache_routes(routes, config.max_concurrent_cache_rpcs)
+        shared: limit_cache_routes(routes, Arc::clone(&admission))
             .merge(
                 Routes::builder()
                     .routes()
@@ -922,13 +925,14 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
         &config.http2,
         Listener::Public,
         config.http2.max_connections,
-        SystemClock::new(),
+        clock,
         ServeShutdown {
             ended,
             handoff: handoff.clone(),
             observations: None,
         },
     );
+    let serving = cache_limit::observe(Some(&admission), serving);
     tokio::pin!(serving);
     ready.signal();
     let result = tokio::select! {
@@ -943,6 +947,11 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
     result
 }
 
+struct PublicRoutes {
+    scoped: ScopedRoutes,
+    cache_admission: Option<Arc<CacheAdmission>>,
+}
+
 fn build_controller_routes<
     C: ContentStore,
     A: ActionStore,
@@ -955,7 +964,7 @@ fn build_controller_routes<
     handoff: &HandOff,
     api: Api,
 ) -> (
-    ScopedRoutes,
+    PublicRoutes,
     ScopedRoutes,
     Vec<crate::reapi_bytestream::ByteStreamShutdown>,
 ) {
@@ -979,14 +988,16 @@ fn build_controller_routes<
         .max_decoding_message_size(limit)
         .max_encoding_message_size(limit);
     let mut bytestream_shutdowns = Vec::with_capacity(2);
-    let public_cache = if config.role == gang_config::ServerRole::Scheduler {
-        Router::new()
-    } else {
-        let (routes, shutdown) =
-            shared_cache_routes(&spec.stores, &budget, cas_config, bytestream_config, limit);
-        bytestream_shutdowns.push(shutdown);
-        limit_cache_routes(routes, config.max_concurrent_cache_rpcs)
-    };
+    let cache_admission = (config.role != gang_config::ServerRole::Scheduler)
+        .then(|| Arc::new(CacheAdmission::new(config, Arc::clone(&spec.clock))));
+    let public_cache = cache_admission
+        .as_ref()
+        .map_or_else(Router::new, |admission| {
+            let (routes, shutdown) =
+                shared_cache_routes(&spec.stores, &budget, cas_config, bytestream_config, limit);
+            bytestream_shutdowns.push(shutdown);
+            limit_cache_routes(routes, Arc::clone(admission))
+        });
     let public_shared = public_cache
         .merge(
             Routes::builder()
@@ -1046,9 +1057,12 @@ fn build_controller_routes<
         .into_axum_router();
 
     (
-        ScopedRoutes {
-            shared: public_shared,
-            leader: public_leader,
+        PublicRoutes {
+            scoped: ScopedRoutes {
+                shared: public_shared,
+                leader: public_leader,
+            },
+            cache_admission,
         },
         ScopedRoutes {
             shared: worker_shared,
@@ -1064,7 +1078,7 @@ async fn serve_controller<P: RequestGate, W: RequestGate>(
     data_plane: tokio::runtime::Handle,
     public: gang_spi::Listening<P>,
     worker: gang_spi::Listening<W>,
-    public_routes: ScopedRoutes,
+    public_routes: PublicRoutes,
     worker_routes: ScopedRoutes,
     limits: ConnectionLimits,
     clock: Arc<dyn Clock>,
@@ -1084,16 +1098,16 @@ async fn serve_controller<P: RequestGate, W: RequestGate>(
     let public_shutdown = shutdown.clone();
     public_task.spawn_on(
         async move {
-            serve(
+            let serving = serve(
                 public,
-                public_routes,
+                public_routes.scoped,
                 &tuning,
                 Listener::Public,
                 limits.public,
                 public_clock,
                 public_shutdown,
-            )
-            .await
+            );
+            cache_limit::observe(public_routes.cache_admission.as_deref(), serving).await
         },
         &data_plane,
     );
@@ -1429,6 +1443,7 @@ mod tests {
         budget: u64,
         shutdown_count: AtomicU64,
         missing_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
+        read_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
     }
 
     impl UsageContentStore {
@@ -1439,6 +1454,7 @@ mod tests {
                 budget,
                 shutdown_count: AtomicU64::new(0),
                 missing_barrier: None,
+                read_barrier: None,
             }
         }
     }
@@ -1465,6 +1481,14 @@ mod tests {
             digest: Digest,
             range: ByteRange,
         ) -> Result<Option<BlobStream>, PortError> {
+            if let Some((entered, release)) = &self.read_barrier {
+                entered.notify_one();
+                release
+                    .acquire()
+                    .await
+                    .map_err(PortError::backend)?
+                    .forget();
+            }
             self.inner.read(digest, range).await
         }
 
@@ -2380,6 +2404,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn held_public_cache_stream_does_not_starve_metadata() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use gang_reapi::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            let mut content = UsageContentStore::new(1024);
+            content.read_barrier = Some((Arc::clone(&entered), Arc::clone(&release)));
+            let data = Bytes::from_static(b"held read");
+            let digest = Digest::from_bytes(&data);
+            content
+                .write(digest, BlobStream::from_bytes(data.clone()))
+                .await?;
+            let stores = ControllerStores {
+                content: Arc::new(content),
+                actions: Arc::new(MemoryActionStore::new()),
+                uploads: Arc::new(gang_testkit::MemoryUploadSessionStore::default()),
+            };
+            let (stop, stopped) = oneshot::channel();
+            let (ready, readiness) = ControllerReady::channel();
+            let serving = tokio::spawn(serve_cache(
+                EngineConfig {
+                    cache_admission: gang_config::CacheAdmissionConfig {
+                        max_unary_rpcs: Some(NonZeroUsize::MIN),
+                        max_streaming_rpcs: Some(NonZeroUsize::MIN),
+                        ..gang_config::CacheAdmissionConfig::default()
+                    },
+                    ..EngineConfig::default()
+                },
+                stores,
+                tcp_listening(listener, stopped),
+                FallbackApi,
+                ready,
+            ));
+            readiness.await?;
+            let channel = Endpoint::from_shared(format!("http://{address}"))?
+                .connect()
+                .await?;
+            let mut reader = ByteStreamClient::new(channel.clone());
+            let reading = tokio::spawn(async move {
+                read_via_bytestream(&mut reader, digest)
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+            entered.notified().await;
+            let metadata = ContentAddressableStorageClient::new(channel)
+                .find_missing_blobs(FindMissingBlobsRequest {
+                    blob_digests: vec![to_proto(&Digest::from_bytes(b"absent"))?],
+                    ..Default::default()
+                })
+                .await;
+            release.add_permits(1);
+            assert_eq!(reading.await??, data.as_ref());
+            let _ = stop.send(());
+            serving.await??;
+            assert_eq!(metadata?.into_inner().missing_blob_digests.len(), 1);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn cache_rpc_limit_rejects_metadata_fanout_and_recovers_permits() -> TestResult {
         tokio::time::timeout(Duration::from_secs(10), async {
             use gang_reapi::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
@@ -2399,7 +2486,10 @@ mod tests {
             let (ready, readiness) = ControllerReady::channel();
             let serving = tokio::spawn(serve_cache(
                 EngineConfig {
-                    max_concurrent_cache_rpcs: NonZeroUsize::MIN,
+                    cache_admission: gang_config::CacheAdmissionConfig {
+                        max_unary_rpcs: Some(NonZeroUsize::MIN),
+                        ..gang_config::CacheAdmissionConfig::default()
+                    },
                     ..EngineConfig::default()
                 },
                 stores,
@@ -2421,12 +2511,21 @@ mod tests {
                 tokio::spawn(async move { first.find_missing_blobs(first_request).await });
             entered.notified().await;
             let mut next = ContentAddressableStorageClient::new(channel.clone());
+            let refusal = next
+                .find_missing_blobs(request.clone())
+                .await
+                .expect_err("saturated RPC budget");
+            assert_eq!(refusal.code(), tonic::Code::ResourceExhausted);
+            let rich = gang_reapi::google::rpc::Status::decode(refusal.details())?;
+            assert_eq!(rich.details.len(), 1);
+            let hint =
+                gang_reapi::google::rpc::RetryInfo::decode(rich.details[0].value.as_slice())?;
             assert_eq!(
-                next.find_missing_blobs(request.clone())
-                    .await
-                    .expect_err("saturated RPC budget")
-                    .code(),
-                tonic::Code::ResourceExhausted
+                hint.retry_delay,
+                Some(prost_types::Duration {
+                    seconds: 0,
+                    nanos: 50_000_000
+                })
             );
             release.add_permits(1);
             assert_eq!(running.await??.into_inner().missing_blob_digests.len(), 1);

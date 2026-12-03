@@ -1047,11 +1047,39 @@ When `health_listen` is configured, every controller binds the plaintext health 
   when a public request observes a principal. S3 uses distinct pools for public/data and
   worker/control traffic; both socket registration and driver spawning use each pool's owner.
   Both runtimes shut down after graceful drain.
-- **Cache RPC admission.** `[server] max_concurrent_cache_rpcs` is a positive integer,
-  default 1024. One process-wide public cache semaphore covers CAS, ActionCache and ByteStream,
-  holding permits through response trailers and releasing them on completion or cancellation.
-  Saturation returns `RESOURCE_EXHAUSTED` immediately. Worker cache traffic and execution
-  use their existing bounds independently; the byte budget remains separate.
+- **Cache RPC admission.** Each public cache listener has two independent process-wide pools.
+  `ByteStream.Read`, `ByteStream.Write`, and CAS `GetTree` use the streaming pool. Unary
+  calls, including `FindMissingBlobs`, `BatchReadBlobs`, `BatchUpdateBlobs`, `GetActionResult`,
+  and `QueryWriteStatus`, use the unary pool. A permit is held from admission through response
+  trailers and released on completion or cancellation. Streaming requests cannot consume
+  unary permits. Worker cache RPCs and execution keep their existing admission policies.
+
+  `[server.cache_admission]` configures the pools:
+
+  | Key | Type and default |
+  | --- | --- |
+  | `max_unary_rpcs` | Positive integer; omitted uses `max(1, max_inflight_blob_bytes / http2.max_message_size)`, 256 with the default sizes. |
+  | `max_streaming_rpcs` | Positive integer; omitted uses `max(1, max_inflight_blob_bytes / (8 × read_chunk))`, 2048 with the default sizes. |
+  | `wait_timeout` | Whole milliseconds from `1ms` to `1s`, default `50ms`. |
+
+  Division rounds down. A unary slot is sized against one maximum-size message; streaming
+  slots are sized against eight read chunks to allow for multiple buffers per stream. These
+  ratios size concurrency, not reserved memory. Actual blob allocations still use the shared
+  `max_inflight_blob_bytes` budget; socket windows, gRPC decoding, and the upload writer limit
+  remain separate. Replace any explicit former `max_concurrent_cache_rpcs` override with the
+  class-specific settings.
+
+  When saturated, a class accepts at most one waiting request per active slot, in semaphore
+  order. Admission stops waiting after `wait_timeout`; requests arriving when the wait queue
+  is full do not wait. Both refusal paths return gRPC `RESOURCE_EXHAUSTED` with
+  `google.rpc.RetryInfo.retry_delay` equal to `wait_timeout`. A cancelled waiter immediately
+  frees its queue position without consuming a serving permit.
+
+  Every ten seconds and at graceful exit, Gang exports `public cache admission metrics`
+  through its structured log sink. Each record identifies the class, its permit limit,
+  current and peak permits in use, queued waiters, rejection totals, and a histogram of
+  permit hold times (excluding admission wait). Totals count from pool creation. Histogram
+  buckets are disjoint, with inclusive upper bounds in milliseconds and a final overflow bucket.
 - **`Server::prepare`** (`crates/gang-server/src/server.rs`) prepares the server without listening:
   - checks the transport against the endpoint (§1.2): under `tls`, that `endpoint` is an https URL and that no `mtls` plugin is configured without it; under `plaintext`, that `endpoint` is an http or https URL;
   - establishes the certificate authority over the signer (`CertificateAuthority::establish`);
