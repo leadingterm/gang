@@ -204,6 +204,7 @@ pub fn tls_settings() -> ServerSettings {
         scaling: Arc::new(gang_config::ScalingConfig::default()),
         proxy_protocol: None,
         leadership: gang_config::LeadershipConfig::default(),
+        worker_lifecycle: gang_config::WorkerLifecycleConfig::default(),
         attempt_budget: gang_config::WorkerConfig::default()
             .attempt_budget(gang_config::ActionsConfig::default().timeout),
         stop_timeout: NonZeroDuration::from_secs(2460),

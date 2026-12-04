@@ -314,6 +314,8 @@ struct Failing {
     actions: bool,
     /// `run_controller`, which fails at once.
     controller: bool,
+    /// Cancelling a drain after the worker has entered irreversible retirement.
+    cancel_drain: Option<(FleetName, InstanceId)>,
 }
 
 type DrainRetention = (Tick, Duration, Vec<(FleetName, InstanceId)>);
@@ -804,6 +806,11 @@ impl FakeScheduler {
         self.state.lock().draining_calls.clone()
     }
 
+    /// Refuses attempts to resume assignments as if retirement were outstanding.
+    pub fn refuse_drain_cancellation(&self, fleet: FleetName, instance: InstanceId) {
+        self.state.lock().failing.cancel_drain = Some((fleet, instance));
+    }
+
     /// Complete census retention requests in call order, including the supplied clock and grace.
     #[must_use]
     pub fn retain_drains_calls(&self) -> Vec<DrainRetention> {
@@ -935,8 +942,19 @@ impl SchedulerPort for FakeScheduler {
         draining: bool,
     ) -> Result<(), PortError> {
         let _acquisition = self.acquire_control().await?;
-        self.state
-            .lock()
+        let mut state = self.state.lock();
+        if !draining
+            && state
+                .failing
+                .cancel_drain
+                .as_ref()
+                .is_some_and(|(retiring_fleet, retiring)| {
+                    retiring_fleet == fleet && retiring == instance
+                })
+        {
+            return Err(PortError::refused(Rejection::WorkerRetiring));
+        }
+        state
             .draining_calls
             .push((fleet.clone(), instance.clone(), draining));
         Ok(())
@@ -1355,6 +1373,8 @@ mod tests {
                 properties: self.properties.clone(),
                 lifetime: WorkerLifetime::LongLived,
                 work_directory: PathBuf::from("/work"),
+                retirement_marker: None,
+                evacuation: None,
                 fast_cas_directory: PathBuf::from("/cas"),
                 fast_cas_budget: Bytes::new(GIB),
                 trees_directory: None,
@@ -2280,6 +2300,8 @@ mod tests {
             scaling: Arc::new(gang_config::ScalingConfig::default()),
             clock: Arc::new(gang_clock::TestClock::new(Timestamp::UNIX_EPOCH)),
             control_acquire_timeout: NonZeroDuration::from_secs(1),
+            retirement_fence: None,
+            worker_admission: None,
             fleets: &catalog,
             max_workers: 8,
             client_action_timeout: std::time::Duration::from_mins(1),
@@ -2311,24 +2333,7 @@ mod tests {
             assert!(run.as_mut().now_or_never().is_none());
             assert!(readiness.try_recv().is_ok());
             assert_eq!(scheduler.controller_runs().get(), last + 1);
-            let (other_ready, _) = ControllerReady::channel();
-            let other = ControllerConnections {
-                public: Listening {
-                    connections: futures::stream::pending().boxed(),
-                    gate: AdmitAll,
-                },
-                worker: Listening {
-                    connections: futures::stream::pending().boxed(),
-                    gate: AdmitAll,
-                },
-                api: EmptyApi,
-            };
-            assert!(matches!(
-                scheduler
-                    .run_controller(&spec, other, test_stores(), other_ready)
-                    .await,
-                Err(PortError::Config(_))
-            ));
+            assert_second_controller_rejected(&scheduler, &spec).await;
 
             let controller = scheduler
                 .controller()
@@ -2370,6 +2375,30 @@ mod tests {
         assert_readiness_cancellation_drain(&scheduler, &spec).await;
         assert_cancellation_unpublishes(&scheduler, &spec);
         Ok(())
+    }
+
+    async fn assert_second_controller_rejected(
+        scheduler: &FakeScheduler,
+        spec: &ControllerSpec<'_>,
+    ) {
+        let (ready, _) = ControllerReady::channel();
+        let connections = ControllerConnections {
+            public: Listening {
+                connections: futures::stream::pending().boxed(),
+                gate: AdmitAll,
+            },
+            worker: Listening {
+                connections: futures::stream::pending().boxed(),
+                gate: AdmitAll,
+            },
+            api: EmptyApi,
+        };
+        assert!(matches!(
+            scheduler
+                .run_controller(spec, connections, test_stores(), ready)
+                .await,
+            Err(PortError::Config(_))
+        ));
     }
 
     async fn assert_readiness_hold_cases(
@@ -2520,6 +2549,8 @@ mod tests {
             scaling: Arc::new(gang_config::ScalingConfig::default()),
             clock: Arc::new(gang_clock::TestClock::new(Timestamp::UNIX_EPOCH)),
             control_acquire_timeout: NonZeroDuration::from_secs(1),
+            retirement_fence: None,
+            worker_admission: None,
             fleets: &catalog,
             max_workers: 8,
             client_action_timeout: std::time::Duration::from_mins(1),
@@ -2566,6 +2597,8 @@ mod tests {
             scaling: Arc::new(gang_config::ScalingConfig::default()),
             clock: Arc::new(gang_clock::TestClock::new(Timestamp::UNIX_EPOCH)),
             control_acquire_timeout: NonZeroDuration::from_secs(1),
+            retirement_fence: None,
+            worker_admission: None,
             fleets: &catalog,
             max_workers: 8,
             client_action_timeout: std::time::Duration::from_mins(1),

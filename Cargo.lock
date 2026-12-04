@@ -2404,6 +2404,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "lru",
+ "opentelemetry",
  "p256 0.14.0",
  "parking_lot",
  "proxy-header",

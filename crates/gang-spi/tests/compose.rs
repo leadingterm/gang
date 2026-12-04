@@ -696,6 +696,8 @@ fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
         actions: Arc::new(gang_config::ActionsConfig::default()),
         scaling: Arc::new(gang_config::ScalingConfig::default()),
         control_acquire_timeout: gang_types::NonZeroDuration::from_secs(1),
+        retirement_fence: None,
+        worker_admission: None,
         clock: Arc::new(gang_clock::TestClock::new(
             gang_clock::Timestamp::UNIX_EPOCH,
         )),
@@ -736,6 +738,8 @@ fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
         fast_cas_budget: Bytes::new(1024),
         trees_directory: None,
         entrypoint: PathBuf::from("/usr/bin/gang"),
+        retirement_marker: None,
+        evacuation: None,
     };
     let worker_stores = WorkerStores::<CacheContent, CacheActions>::ViaController;
     ready(scheduler.run_worker(

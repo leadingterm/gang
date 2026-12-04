@@ -403,6 +403,57 @@ async fn missing_principal_claim_is_policy_denied() {
 }
 
 #[tokio::test]
+async fn verified_ec2_claim_preserves_role_and_requires_signed_instance() {
+    let clock = new_clock();
+    let issuer = TestIssuer::start(&clock).await;
+    let role = "arn:aws:iam::123456789012:role/worker";
+    let arn = "arn:aws:ec2:us-east-1:123456789012:instance/i-1234abcd";
+    let provider = provider_with(&issuer, &clock, |config| {
+        config.principal_claim = "sub".into();
+        config.required_claims.insert("sub".into(), json!(role));
+    });
+    let mut claims = user_claims(&issuer, &clock);
+    claims["sub"] = json!(role);
+    for value in [
+        json!(null),
+        json!({}),
+        json!({"ec2_source_instance_arn": "bad"}),
+    ] {
+        claims["https://sts.amazonaws.com/"] = value;
+        assert!(
+            provider
+                .verify_ec2_instance(&Proof::new(issuer.mint(&claims)))
+                .await
+                .is_err()
+        );
+    }
+    claims["https://sts.amazonaws.com/"] = json!({"ec2_source_instance_arn": arn});
+    let worker = provider
+        .verify_ec2_instance(&Proof::new(issuer.mint(&claims)))
+        .await
+        .unwrap();
+    assert_eq!(worker.principal.as_str(), role);
+    assert_eq!(worker.instance.as_str(), arn);
+    claims["sub"] = json!("other-role");
+    assert!(matches!(
+        provider
+            .verify_ec2_instance(&Proof::new(issuer.mint(&claims)))
+            .await,
+        Err(PortError::Rejected {
+            reason: Rejection::PolicyDenied,
+            ..
+        })
+    ));
+    claims["sub"] = json!(role);
+    assert!(
+        provider
+            .verify_ec2_instance(&Proof::new(unpublished_key_token(&claims)))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn required_claims_must_match_exactly() {
     let clock = new_clock();
     let issuer = TestIssuer::start(&clock).await;

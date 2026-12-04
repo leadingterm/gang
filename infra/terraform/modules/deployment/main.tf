@@ -233,6 +233,11 @@ module "controller" {
   tags                          = var.tags
   iam_name_prefix               = var.iam_name_prefix
   iam_permissions_boundary_arn  = var.iam_permissions_boundary_arn
+
+  worker_fleet_tag = {
+    key    = var.fleet_tag_key
+    values = toset([for fleet in var.fleets : fleet.name])
+  }
 }
 
 output "controller_config_digest" {

@@ -128,6 +128,9 @@ pub enum Rejection {
     /// The backend does not have sufficient storage capacity to admit the request.
     #[error("the backend storage capacity is exhausted")]
     ResourceExhausted,
+    /// The worker has entered retirement and cannot resume assignments.
+    #[error("the worker is retiring")]
+    WorkerRetiring,
     /// An attempt could not increase its own scratch reservation.
     #[error("the attempt needs {required_bytes} bytes of scratch")]
     AttemptScratchQuota {

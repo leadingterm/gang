@@ -6,6 +6,7 @@ use const_oid::AssociatedOid;
 use const_oid::db::rfc5280::{ID_KP_CLIENT_AUTH, ID_KP_SERVER_AUTH};
 use der::Encode;
 use der::asn1::{Ia5String, OctetString};
+use gang_types::Ec2InstanceArn;
 use sha2::{Digest, Sha256};
 use spki::SubjectPublicKeyInfoOwned;
 use x509_cert::ext::Extension;
@@ -59,19 +60,23 @@ pub(crate) fn client_extensions(
     subject_key_id: &[u8],
     authority_key_id: &[u8],
     spiffe_id: &str,
+    instance: Option<&Ec2InstanceArn>,
 ) -> Result<Vec<Extension>, MtlsError> {
+    let mut names = vec![GeneralName::UniformResourceIdentifier(Ia5String::new(
+        spiffe_id,
+    )?)];
+    if let Some(instance) = instance {
+        names.push(GeneralName::UniformResourceIdentifier(Ia5String::new(
+            instance.as_str(),
+        )?));
+    }
     Ok(vec![
         extension(&end_entity_constraints(), true)?,
         extension(&KeyUsage(KeyUsages::DigitalSignature.into()), true)?,
         extension(&ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH]), false)?,
         extension(&subject_key_identifier(subject_key_id)?, false)?,
         extension(&authority_key_identifier(authority_key_id)?, false)?,
-        extension(
-            &SubjectAltName(vec![GeneralName::UniformResourceIdentifier(
-                Ia5String::new(spiffe_id)?,
-            )]),
-            false,
-        )?,
+        extension(&SubjectAltName(names), false)?,
     ])
 }
 

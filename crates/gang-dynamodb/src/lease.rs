@@ -397,6 +397,13 @@ impl LeaderLeasePort for DynamoDb {
             {
                 Ok(Renewal::Lost)
             }
+            Err(error)
+                if error
+                    .as_service_error()
+                    .is_some_and(UpdateItemError::is_transaction_conflict_exception) =>
+            {
+                Ok(Renewal::Contended)
+            }
             Err(error) => Err(DynamoError::from(call_error(UPDATE_ITEM, error)).into()),
         }
     }

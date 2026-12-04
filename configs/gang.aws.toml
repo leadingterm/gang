@@ -95,11 +95,12 @@ providers = ["google","github-actions"]
 
 [authentication.workers.mtls]
 provider = "aws-workers"
+instance_identity = "aws_ec2"
 
 [identity.providers.aws-workers.oidc]
 issuer_url = "https://issuer.example.com/123456789012"
 audience = "gang"
-# The AWS worker identity is the STS subject.
+# The role admits the request; the signed EC2 instance ARN identifies the worker.
 principal_claim = "sub"
 required_claims = { sub = "arn:aws:iam::000000000000:role/gang-worker" }
 

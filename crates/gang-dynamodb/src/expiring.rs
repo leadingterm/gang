@@ -106,7 +106,9 @@ impl ExpiringRecordPort for DynamoDb {
         checked_timestamp(now)?;
         validate_record_changes(changes).map_err(PortError::backend)?;
         for change in changes {
-            if let RecordChange::Put { expires_at, .. } = change {
+            if let RecordChange::Put { expires_at, .. }
+            | RecordChange::PutIfVersion { expires_at, .. } = change
+            {
                 checked_timestamp(*expires_at)?;
             }
         }
@@ -132,6 +134,12 @@ impl ExpiringRecordPort for DynamoDb {
                     key,
                     body,
                     expires_at,
+                }
+                | RecordChange::PutIfVersion {
+                    key,
+                    body,
+                    expires_at,
+                    ..
                 } => {
                     let mut item = item_key(key);
                     item.insert("body".into(), b(body));
@@ -141,9 +149,21 @@ impl ExpiringRecordPort for DynamoDb {
                         "ttl".into(),
                         n(expires_at.as_unix_millis().div_ceil(MILLIS_PER_SECOND)),
                     );
-                    let put = Put::builder()
-                        .table_name(self.table())
-                        .set_item(Some(item))
+                    let mut put = Put::builder().table_name(self.table()).set_item(Some(item));
+                    if let RecordChange::PutIfVersion { expected, .. } = change {
+                        put = match expected {
+                            None => put
+                                .condition_expression("attribute_not_exists(#pk)")
+                                .expression_attribute_names("#pk", "pk"),
+                            Some(expected) => put
+                                .condition_expression("#version = :expected AND #expires > :now")
+                                .expression_attribute_names("#version", "version")
+                                .expression_attribute_names("#expires", "expires_at")
+                                .expression_attribute_values(":expected", n(expected.get()))
+                                .expression_attribute_values(":now", n(now.as_unix_millis())),
+                        };
+                    }
+                    let put = put
                         .build()
                         .map_err(|_| DynamoError::Malformed { attribute: "put" })?;
                     writes.push(TransactWriteItem::builder().put(put).build());

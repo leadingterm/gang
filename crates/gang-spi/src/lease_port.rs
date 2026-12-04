@@ -110,6 +110,8 @@ impl fmt::Display for ControllerId {
 counter!(
     /// Counts the takings of the lease: every acquisition stores the next epoch, so a holder's
     /// renewal or release never touches a lease taken after its own.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(transparent)]
     LeaseEpoch
 );
 
@@ -169,4 +171,6 @@ pub enum Renewal {
     YieldRequested(Lease),
     /// Another taking replaced the lease, or it was released: the caller no longer holds it.
     Lost,
+    /// A concurrent transaction prevented this attempt from updating the lease.
+    Contended,
 }

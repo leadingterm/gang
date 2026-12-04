@@ -30,6 +30,7 @@ variables {
   cache_bucket_arn              = null
   ca_key_arn                    = "arn:aws:kms:eu-north-1:000000000000:key/00000000-0000-0000-0000-000000000000"
   worker_fleet_names            = ["gang-worker"]
+  worker_fleet_tag              = { key = "gang-fleet", values = ["gang-worker"] }
   secret_parameters             = { z = "/gang/z", a = "/gang/a" }
   secret_parameters_kms_key_arn = "arn:aws:kms:eu-north-1:000000000000:key/00000000-0000-0000-0000-000000000001"
   target_groups = {

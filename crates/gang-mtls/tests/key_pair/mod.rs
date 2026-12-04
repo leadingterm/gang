@@ -143,6 +143,7 @@ async fn authority_issues_certificate_for_generated_request() {
             csr: &request,
             provider: &provider,
             principal: &principal,
+            instance: None,
             lifetime: NonZeroDuration::from_hours(1),
         })
         .await

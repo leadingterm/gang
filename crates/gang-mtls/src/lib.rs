@@ -35,5 +35,5 @@ pub use authority::{
 pub use csr::{VerifiedCsr, verify_csr};
 pub use errors::{CsrError, MtlsError};
 pub use key_pair::KeyPair;
-pub use spiffe::spiffe_id;
+pub use spiffe::{ec2_instance, spiffe_id};
 pub use subject_name::SubjectName;

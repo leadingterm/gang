@@ -56,6 +56,9 @@ pub(crate) async fn admit<G: RequestGate>(
                         standing.prove();
                     }
                     parts.extensions.insert(authenticated);
+                    if let Some(instance) = &peer.instance {
+                        parts.extensions.insert(instance.clone());
+                    }
                 }
                 let mut response = next.run(Request::from_parts(parts, body)).await;
                 if response

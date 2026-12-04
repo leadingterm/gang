@@ -25,6 +25,7 @@ gang-types = { workspace = true }
 gang-ui = { workspace = true }
 gang-wire = { workspace = true }
 http = { workspace = true }
+opentelemetry = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["server", "http1"] }

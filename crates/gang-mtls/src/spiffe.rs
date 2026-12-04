@@ -1,7 +1,35 @@
 //! SPIFFE identifiers for client certificates.
 
-use gang_types::{Principal, ProviderName, TrustDomain};
+use der::Decode;
+use gang_types::{Ec2InstanceArn, Principal, ProviderName, TrustDomain};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use x509_cert::Certificate;
+use x509_cert::ext::pkix::SubjectAltName;
+use x509_cert::ext::pkix::name::GeneralName;
+
+/// Extracts the unique EC2 instance ARN from a verified leaf certificate's URI SANs.
+/// Returns none for malformed certificates or ambiguous instance identities.
+#[must_use]
+pub fn ec2_instance(certificate_der: &[u8]) -> Option<Ec2InstanceArn> {
+    let cert = Certificate::from_der(certificate_der).ok()?;
+    let (_, san) = cert
+        .tbs_certificate()
+        .get_extension::<SubjectAltName>()
+        .ok()??;
+    let mut found = None;
+    for name in san.0 {
+        if let GeneralName::UniformResourceIdentifier(uri) = name {
+            let text = uri.as_str();
+            if text.starts_with("arn:") {
+                let instance = Ec2InstanceArn::try_from(text).ok()?;
+                if found.replace(instance).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    found
+}
 
 /// Every byte except the RFC 3986 unreserved characters, so a principal is always one path segment.
 const PRINCIPAL_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -29,6 +57,66 @@ pub fn spiffe_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use const_oid::AssociatedOid as _;
+    use der::Encode as _;
+    use der::asn1::{Ia5String, OctetString};
+    use gang_spi::CertificateSignerPort as _;
+    use gang_testkit::TestSigner;
+    use spki::SubjectPublicKeyInfoOwned;
+    use x509_cert::ext::Extension;
+    use x509_cert::serial_number::SerialNumber;
+    use x509_cert::time::Validity;
+
+    use crate::{certificate, time};
+
+    async fn certificate_with_uris(uris: &[&str]) -> Vec<u8> {
+        let signer = TestSigner::authority().unwrap();
+        let public_key =
+            SubjectPublicKeyInfoOwned::from_der(&signer.public_key().await.unwrap()).unwrap();
+        let subject = certificate::common_name("worker").unwrap();
+        let names = uris
+            .iter()
+            .map(|uri| GeneralName::UniformResourceIdentifier(Ia5String::new(*uri).unwrap()))
+            .collect();
+        let san = Extension {
+            extn_id: SubjectAltName::OID,
+            critical: false,
+            extn_value: OctetString::new(SubjectAltName(names).to_der().unwrap()).unwrap(),
+        };
+        let tbs = certificate::tbs_certificate(
+            &SerialNumber::from(1u32),
+            &subject,
+            &subject,
+            &Validity::new(time::epoch().unwrap(), time::never_expires().unwrap()),
+            &public_key,
+            &[san],
+        )
+        .unwrap();
+        let pem = certificate::sign_certificate(&signer, &signer.verifying_key(), &tbs)
+            .await
+            .unwrap();
+        der::pem::decode_vec(pem.as_str().as_bytes()).unwrap().1
+    }
+
+    #[tokio::test]
+    async fn instance_binding_rejects_ambiguous_arns() {
+        let role = "spiffe://gang.example/alpha/worker";
+        let first = "arn:aws:ec2:us-east-1:123456789012:instance/i-1234abcd";
+        let second = "arn:aws:ec2:us-east-1:123456789012:instance/i-8765abcd";
+        assert_eq!(
+            ec2_instance(&certificate_with_uris(&[role, first]).await),
+            Some(Ec2InstanceArn::try_from(first).unwrap())
+        );
+        assert_eq!(
+            ec2_instance(&certificate_with_uris(&[role, first, second]).await),
+            None
+        );
+        assert_eq!(
+            ec2_instance(&certificate_with_uris(&[role, first, first]).await),
+            None
+        );
+    }
 
     fn domain() -> TrustDomain {
         TrustDomain::try_new("gang.example").expect("valid trust domain")

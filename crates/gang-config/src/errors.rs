@@ -244,6 +244,19 @@ pub enum ConfigError {
         /// Clock skew allowance.
         clock_skew: Duration,
     },
+    /// The provider mutation needs more time than a lease can guarantee between renewals.
+    #[error(
+        "provisioner.aws.mutation_deadline {deadline:?} exceeds the leadership mutation budget {budget:?}"
+    )]
+    #[fix(
+        "lower provisioner.aws.mutation_deadline to fit within ttl minus clock_skew and renew_interval"
+    )]
+    FleetMutationExceedsLease {
+        /// Configured provider mutation deadline.
+        deadline: Duration,
+        /// Available lease time after renewal and skew.
+        budget: Duration,
+    },
     /// Bazel drops a frozen controller after the keepalive timeout; its reconnect must find the
     /// new leader healthy.
     #[error(

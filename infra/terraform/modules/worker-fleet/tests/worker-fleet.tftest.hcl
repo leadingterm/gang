@@ -117,14 +117,21 @@ run "one_spot_asg_per_fleet" {
 
   assert {
     condition = alltrue([
+      for group in aws_autoscaling_group.this :
+      group.protect_from_scale_in && !group.capacity_rebalance && toset(group.suspended_processes) == toset(["AZRebalance", "Terminate"])
+    ])
+    error_message = "Worker groups must prevent automatic retirement without suspending Launch or HealthCheck."
+  }
+
+  assert {
+    condition = alltrue([
       for fleet in var.fleets :
       aws_autoscaling_group.this[fleet.name].mixed_instances_policy[0].instances_distribution[0].on_demand_base_capacity == 0
       && aws_autoscaling_group.this[fleet.name].mixed_instances_policy[0].instances_distribution[0].on_demand_percentage_above_base_capacity == 0
       && aws_autoscaling_group.this[fleet.name].mixed_instances_policy[0].instances_distribution[0].spot_allocation_strategy == "price-capacity-optimized"
-      && aws_autoscaling_group.this[fleet.name].capacity_rebalance
       if fleet.capacity == "spot"
     ])
-    error_message = "Each spot fleet must be spot-only with price-capacity-optimized allocation and capacity rebalancing."
+    error_message = "Each spot fleet must be spot-only with price-capacity-optimized allocation."
   }
 
   assert {
@@ -799,10 +806,6 @@ run "plain_spot_fleet_has_one_unprotected_group_and_no_pool" {
     error_message = "A plain spot fleet must plan exactly one Auto Scaling group named after the fleet."
   }
   assert {
-    condition     = !aws_autoscaling_group.this["gang-worker-x86-64"].protect_from_scale_in
-    error_message = "A plain spot fleet must not be protected from scale-in."
-  }
-  assert {
     condition     = length(aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool) == 0 && !aws_autoscaling_group.this["gang-worker-x86-64"].force_delete_warm_pool
     error_message = "A plain spot fleet must plan no warm pool."
   }
@@ -827,8 +830,8 @@ run "fallback_fleet_plans_spot_group_and_on_demand_twin" {
     error_message = "A fallback fleet must plan its spot group followed by the on-demand twin."
   }
   assert {
-    condition     = aws_autoscaling_group.this["gang-worker-x86-64"].mixed_instances_policy[0].instances_distribution[0].on_demand_percentage_above_base_capacity == 0 && aws_autoscaling_group.this["gang-worker-x86-64"].capacity_rebalance && aws_autoscaling_group.this["gang-worker-x86-64"].max_size == 4
-    error_message = "The spot group of a fallback fleet must stay spot-only with capacity rebalancing."
+    condition     = aws_autoscaling_group.this["gang-worker-x86-64"].mixed_instances_policy[0].instances_distribution[0].on_demand_percentage_above_base_capacity == 0 && aws_autoscaling_group.this["gang-worker-x86-64"].max_size == 4
+    error_message = "The spot group of a fallback fleet must stay spot-only with the logical maximum."
   }
   assert {
     condition     = aws_autoscaling_group.this["gang-worker-x86-64-on-demand"].mixed_instances_policy[0].instances_distribution[0].on_demand_percentage_above_base_capacity == 100 && !aws_autoscaling_group.this["gang-worker-x86-64-on-demand"].capacity_rebalance
@@ -885,8 +888,8 @@ run "on_demand_fleet_warm_pool_is_stopped_and_reused" {
     error_message = "An on-demand fleet with warm_pool_size must plan one warm pool on its group."
   }
   assert {
-    condition     = aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool[0].pool_state == "Stopped" && aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool[0].min_size == 2 && aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool[0].max_group_prepared_capacity == 2 && aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool[0].instance_reuse_policy[0].reuse_on_scale_in
-    error_message = "The warm pool must hold stopped instances, keep min and prepared capacity at warm_pool_size, and reuse instances on scale-in."
+    condition     = aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool[0].pool_state == "Stopped" && aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool[0].min_size == 2 && aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool[0].max_group_prepared_capacity == 2 && !aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool[0].instance_reuse_policy[0].reuse_on_scale_in
+    error_message = "The warm pool must hold stopped instances at warm_pool_size without recycling retired instances."
   }
   assert {
     condition     = aws_autoscaling_group.this["gang-worker-x86-64"].force_delete_warm_pool && aws_autoscaling_group.this["gang-worker-x86-64"].protect_from_scale_in
@@ -942,8 +945,8 @@ run "warm_pool_size_zero_plans_no_pool" {
     ]
   }
   assert {
-    condition     = length(aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool) == 0 && !aws_autoscaling_group.this["gang-worker-x86-64"].force_delete_warm_pool && !aws_autoscaling_group.this["gang-worker-x86-64"].protect_from_scale_in
-    error_message = "warm_pool_size 0 must plan no warm pool and no scale-in protection."
+    condition     = length(aws_autoscaling_group.this["gang-worker-x86-64"].warm_pool) == 0 && !aws_autoscaling_group.this["gang-worker-x86-64"].force_delete_warm_pool && aws_autoscaling_group.this["gang-worker-x86-64"].protect_from_scale_in
+    error_message = "Disabling a warm pool must not disable worker scale-in protection."
   }
 }
 

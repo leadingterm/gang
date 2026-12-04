@@ -5,17 +5,91 @@ use std::net::SocketAddr;
 
 use futures::future::BoxFuture;
 use gang_clock::Timestamp;
-use gang_types::{Fleet, InstanceId, InstanceLifecycle, Url, WorkerLifetime};
+use gang_types::{Fleet, FleetName, InstanceId, InstanceLifecycle, Url, WorkerLifetime};
+use serde::{Deserialize, Serialize};
 
-use crate::{Held, InfrastructureEvent, PortError, port};
+use crate::{
+    BoxedError, Fence, Held, InfrastructureEvent, PortError, WorkerRetirementApproval, port,
+};
+
+/// A fleet write needs another observation before the controller can decide what to do next.
+#[derive(Debug, thiserror::Error)]
+#[error("fleet mutation awaits provider reconciliation")]
+pub struct FleetMutationUnsettled(#[source] pub Option<BoxedError>);
 
 /// Whether a removed instance may be reused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TerminationMode {
     /// Ordinary scale-in may retain the instance in standby.
     ScaleIn,
     /// Replacement must physically destroy the instance, never returning it to standby.
     Replace,
+}
+
+/// The provider incarnation of a worker within a configured deployment fleet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetIncarnation {
+    /// The configured fleet that owns this instance.
+    pub fleet: FleetName,
+    /// The identifier reported by the provider.
+    pub instance: InstanceId,
+    /// The launch time reported by the provider, not the registration time.
+    pub launched_at: Timestamp,
+}
+
+/// Why an incarnation can enter irreversible retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalCause {
+    /// A capable worker has irreversibly acknowledged retirement.
+    Acknowledged,
+    /// An N-1 worker has remained drained and idle for the full settle interval.
+    Legacy,
+    /// The provider proves the instance has failed and its stream is gone.
+    ProviderDead,
+    /// A healthy instance has never been admitted past its bootstrap grace.
+    NeverRegistered,
+    /// A provider Spot interruption ends the instance's availability.
+    SpotInterruption,
+}
+
+/// Committed authority to finish removing a provider incarnation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalIntent {
+    /// The leader epoch that authorized the irreversible transition.
+    pub epoch: crate::LeaseEpoch,
+    /// Whether removing this member satisfies a reduction in desired capacity.
+    pub mode: TerminationMode,
+    /// The observed authorization for the transition.
+    pub cause: RemovalCause,
+}
+
+/// What a fresh provider read establishes about a committed retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovalProgress {
+    /// The incarnation remains or the provider has not settled the last request.
+    Pending,
+    /// The provider no longer runs this incarnation or holds it in the group.
+    Removed,
+}
+
+/// Independent provider evidence about a member's health; neither case proves stream loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryHealth {
+    /// The provider proves the member is running and healthy.
+    Healthy,
+    /// The provider proves the member is unhealthy or ending.
+    Dead,
+}
+
+/// A member that may be considered for either bootstrap or dead-capacity recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryMember {
+    /// Provider-owned identity and incarnation.
+    pub incarnation: FleetIncarnation,
+    /// Provider-owned health of the exact incarnation.
+    pub health: RecoveryHealth,
 }
 
 /// The worker fleets, on the compute backend that runs the instances.
@@ -129,6 +203,21 @@ pub trait ProvisionerPort: Send + Sync {
         Ok(())
     }
 
+    /// Reconciles provider-owned lifecycle state, budgeting observation and mutation separately.
+    ///
+    /// # Errors
+    /// Returns an error when this fleet cannot be reconciled under the current lease.
+    async fn reconcile_fleet(
+        &self,
+        fence: &Fence,
+        fleet: Fleet<'_, Self::FleetOptions>,
+    ) -> Result<(), PortError> {
+        fence
+            .run(async |held| self.converge(held, fleet).await)
+            .await
+            .map_err(PortError::from)
+    }
+
     /// Sets the instances the fleet asks for, each [`Fleet::instance`] in size. A higher
     /// `desired` raises the request; a lower one withdraws requested instances that do not exist
     /// yet, never below the instances that exist (pending or in service, not terminating). It
@@ -138,13 +227,34 @@ pub trait ProvisionerPort: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`PortError`] when the provisioner rejects the request.
+    /// [`PortError`] when the provisioner rejects the request; unsupported by default.
     async fn set_desired_capacity(
         &self,
         held: &Held,
         fleet: Fleet<'_, Self::FleetOptions>,
         desired: u32,
-    ) -> Result<(), PortError>;
+    ) -> Result<(), PortError> {
+        let _ = (held, fleet, desired);
+        Err(PortError::Unsupported {
+            operation: "set desired capacity",
+        })
+    }
+
+    /// Reconciles desired capacity, allowing observations before the write budget begins.
+    ///
+    /// # Errors
+    /// Returns an error if the fleet cannot be observed or changed under current authority.
+    async fn reconcile_capacity(
+        &self,
+        fence: &Fence,
+        fleet: Fleet<'_, Self::FleetOptions>,
+        desired: u32,
+    ) -> Result<(), PortError> {
+        fence
+            .run(async |held| self.set_desired_capacity(held, fleet, desired).await)
+            .await
+            .map_err(PortError::from)
+    }
 
     /// Removes one instance from the fleet and lowers the desired capacity with it. The mode
     /// controls whether the instance may be retained in a standby pool. `Ok` when the instance
@@ -155,14 +265,110 @@ pub trait ProvisionerPort: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`PortError`] when the provisioner cannot terminate the instance.
+    /// [`PortError`] when the provisioner cannot terminate the instance; unsupported by default.
     async fn terminate(
         &self,
         held: &Held,
         fleet: Fleet<'_, Self::FleetOptions>,
         instance: &InstanceId,
         mode: TerminationMode,
-    ) -> Result<(), PortError>;
+    ) -> Result<(), PortError> {
+        let _ = (held, fleet, instance, mode);
+        Err(PortError::Unsupported {
+            operation: "unmanaged fleet termination",
+        })
+    }
+
+    /// Whether voluntary removal of a live member requires a worker retirement approval.
+    fn requires_retirement_approval(&self) -> bool {
+        false
+    }
+
+    /// Confirms the registering instance's actual incarnation and protects it before dispatch.
+    ///
+    /// # Errors
+    /// Returns a rejection, an unavailable provider, or a lapsed lease.
+    async fn prepare_worker(
+        &self,
+        fence: &Fence,
+        fleet: &gang_types::FleetName,
+        instance: &InstanceId,
+        identity: Option<&gang_types::Ec2InstanceArn>,
+    ) -> Result<FleetIncarnation, PortError> {
+        let _ = (fence, fleet, instance, identity);
+        Err(PortError::Unsupported {
+            operation: "prepare_worker",
+        })
+    }
+
+    /// Verifies that the voluntary approval matches the exact live provider member.
+    ///
+    /// # Errors
+    /// Rejects unsupported providers, an old epoch, or a provider identity mismatch.
+    async fn verify_retirement(
+        &self,
+        fence: &Fence,
+        fleet: Fleet<'_, Self::FleetOptions>,
+        approval: &WorkerRetirementApproval,
+    ) -> Result<FleetIncarnation, PortError> {
+        let _ = (fence, fleet, approval);
+        Err(PortError::Unsupported {
+            operation: "verify_retirement",
+        })
+    }
+
+    /// Reconciles physical removal from a committed retirement intent, not from a provider tag.
+    ///
+    /// # Errors
+    /// Rejects unsupported providers, a lapsed lease, or a provider identity mismatch.
+    async fn reconcile_removal(
+        &self,
+        fence: &Fence,
+        fleet: Fleet<'_, Self::FleetOptions>,
+        incarnation: &FleetIncarnation,
+        intent: RemovalIntent,
+    ) -> Result<RemovalProgress, PortError> {
+        let _ = (fence, fleet, incarnation, intent);
+        Err(PortError::Unsupported {
+            operation: "reconcile_removal",
+        })
+    }
+
+    /// The minimum age for replacing an instance that could not register, if supported.
+    fn registration_grace(&self) -> Option<gang_types::NonZeroDuration> {
+        None
+    }
+
+    /// Best-effort grace before this controller begins its fleet mutation loop.
+    fn takeover_grace(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    /// Reports whether a fresh, complete fleet census excludes this exact incarnation.
+    ///
+    /// # Errors
+    /// Returns a provider failure if its census cannot be used.
+    async fn confirms_worker_absent(
+        &self,
+        incarnation: &FleetIncarnation,
+    ) -> Result<bool, PortError> {
+        let _ = incarnation;
+        Ok(false)
+    }
+
+    /// Lists members with independent provider health and exact launch evidence.
+    ///
+    /// # Errors
+    /// Returns a provider read failure. No mutation is attempted.
+    async fn recovery_members(
+        &self,
+        fleet: Fleet<'_, Self::FleetOptions>,
+        into: &mut Vec<RecoveryMember>,
+    ) -> Result<(), PortError> {
+        let _ = fleet;
+        into.clear();
+        Ok(())
+    }
 
     /// Whether the workers it starts serve many actions or exactly one. Does no I/O. A
     /// provisioner whose workers could reuse volumes returns

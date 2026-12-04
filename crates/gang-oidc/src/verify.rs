@@ -1,5 +1,5 @@
-use gang_spi::{PortError, ProofVerifierPort};
-use gang_types::{Principal, Proof};
+use gang_spi::{PortError, ProofVerifierPort, VerifiedEc2Worker};
+use gang_types::{Ec2InstanceArn, Principal, Proof};
 use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
 
 use crate::claims::{Claims, check_nonce, check_time};
@@ -65,6 +65,11 @@ impl Provider {
         token: &str,
         nonce: Option<&str>,
     ) -> Result<Principal, OidcError> {
+        let claims = self.verify_claims(token, nonce).await?;
+        self.policy().admit(&claims)
+    }
+
+    async fn verify_claims(&self, token: &str, nonce: Option<&str>) -> Result<Claims, OidcError> {
         let header = decode_header(token).map_err(OidcError::Token)?;
         let algorithm = AllowedAlgorithm::of(header.alg).ok_or(OidcError::DisallowedAlgorithm)?;
         let discovery = self.discovery().await?;
@@ -89,7 +94,7 @@ impl Provider {
         if let Some(expected) = nonce {
             check_nonce(&claims, expected)?;
         }
-        self.policy().admit(&claims)
+        Ok(claims)
     }
 }
 
@@ -98,6 +103,24 @@ impl ProofVerifierPort for Provider {
         self.verify_id_token(proof.expose(), None)
             .await
             .map_err(PortError::from)
+    }
+
+    async fn verify_ec2_instance(&self, proof: &Proof) -> Result<VerifiedEc2Worker, PortError> {
+        let claims = self
+            .verify_claims(proof.expose(), None)
+            .await
+            .map_err(PortError::from)?;
+        let principal = self.policy().admit(&claims).map_err(PortError::from)?;
+        let instance = claims
+            .get("https://sts.amazonaws.com/")
+            .and_then(|value| value.get("ec2_source_instance_arn"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| Ec2InstanceArn::try_from(value).ok())
+            .ok_or_else(|| PortError::from(OidcError::MissingClaim("ec2_source_instance_arn")))?;
+        Ok(VerifiedEc2Worker {
+            principal,
+            instance,
+        })
     }
 }
 

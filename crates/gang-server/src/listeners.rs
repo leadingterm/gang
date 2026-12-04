@@ -16,11 +16,10 @@ use gang_config::ProxyProtocolConfig;
 use gang_mtls::{CertificateAuthority, KeyPair, ServerCertificateRequest, SubjectName};
 use gang_spi::{Accepted, CertificateSignerPort, Peer};
 use gang_tls::{
-    AcceptorSettings, Alpn, ClientAuth, IncomingSettings, Listener, RevocableStream, RevocationSet,
-    TlsAcceptor, accept_retrying,
+    AcceptorSettings, Alpn, ClientAuth, IncomingSettings, Listener, RevocationSet, TlsAcceptor,
+    accept_retrying,
 };
 use gang_types::{NonZeroDuration, Percent};
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::errors::ServerError;
@@ -147,6 +146,7 @@ impl<L: Listener, S: CertificateSignerPort, C: Clock + 'static> Endpoint<L, S, C
                     connection: Box::new(io),
                     peer: Peer {
                         certificate: None,
+                        instance: None,
                         address: ProxyListener::<L, C>::peer_ip(&addr),
                     },
                 })
@@ -359,7 +359,17 @@ where
         },
         |failure| tracing::debug!(?failure, "a connection did not complete its handshake"),
     );
-    let established: Established = Box::pin(StreamExt::map(incoming, to_accepted));
+    let established: Established = Box::pin(StreamExt::map(incoming, |stream| {
+        let peer = Peer {
+            certificate: stream.peer_serial().cloned(),
+            instance: stream.peer_leaf_der().and_then(gang_mtls::ec2_instance),
+            address: stream.address(),
+        };
+        Accepted {
+            connection: Box::new(stream),
+            peer,
+        }
+    }));
     Ok((
         Acceptor {
             incoming: established,
@@ -367,20 +377,6 @@ where
         },
         rotate_at,
     ))
-}
-
-fn to_accepted<IO>(stream: RevocableStream<IO>) -> Accepted
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let peer = Peer {
-        certificate: stream.peer_serial().cloned(),
-        address: stream.address(),
-    };
-    Accepted {
-        connection: Box::new(stream),
-        peer,
-    }
 }
 
 /// A listener shared by the acceptors built over it; it stops accepting once `retired` ends.

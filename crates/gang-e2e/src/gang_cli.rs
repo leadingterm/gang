@@ -35,6 +35,13 @@ impl GangCli {
         command
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn worker(&self) -> Command {
+        let mut command = self.command();
+        command.arg("worker").arg("--config").arg(&self.config);
+        command
+    }
+
     /// The `login` command for a workload, which reads its token from the file at `token`.
     ///
     /// `ca_pin` is the pin of the certificate authority the server's certificate chains to, and

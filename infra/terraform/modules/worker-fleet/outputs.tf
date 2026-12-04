@@ -1,6 +1,7 @@
 output "asg_names" {
   description = "Names of the worker Auto Scaling groups in fleet order: each fleet's group, then its on-demand twin when it has one."
   value       = local.group_names
+  depends_on  = [aws_autoscaling_group.this]
 }
 
 output "log_group_name" {

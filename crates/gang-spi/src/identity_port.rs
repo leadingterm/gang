@@ -1,8 +1,17 @@
 //! Identity providers: verifying proofs on the server, obtaining them on the client.
 
-use gang_types::{LoginSession, Principal, Proof, RefreshToken, Url};
+use gang_types::{Ec2InstanceArn, LoginSession, Principal, Proof, RefreshToken, Url};
 
 use crate::{PortError, port};
+
+/// A verified worker role and the instance that supplied its proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedEc2Worker {
+    /// The provider's authenticated principal.
+    pub principal: Principal,
+    /// The instance named by the verified proof.
+    pub instance: Ec2InstanceArn,
+}
 
 /// The server side of an identity provider.
 #[port]
@@ -14,6 +23,13 @@ pub trait ProofVerifierPort: Send + Sync {
     /// [`PortError::Rejected`] when the proof fails verification, other [`PortError`] variants
     /// when the provider cannot be reached or fails.
     async fn verify(&self, proof: &Proof) -> Result<Principal, PortError>;
+
+    /// Verifies an EC2 worker proof, when supported by the provider.
+    ///
+    /// # Errors
+    /// Returns a verification failure or unsupported.
+    #[optional]
+    async fn verify_ec2_instance(&self, proof: &Proof) -> Result<VerifiedEc2Worker, PortError>;
 }
 
 /// The client side of an identity provider: an interactive login in two steps, and renewal.

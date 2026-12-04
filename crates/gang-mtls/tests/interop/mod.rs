@@ -57,6 +57,7 @@ async fn issue_client(
             csr: &csr,
             provider: &support::fixtures::provider(),
             principal: &support::fixtures::principal(),
+            instance: None,
             lifetime: LIFETIME,
         })
         .await
