@@ -84,6 +84,7 @@ fn run(
     let endpoint = format!("http://{}", cloud.address());
     server
         .env("AWS_ENDPOINT_URL", &endpoint)
+        .env("AWS_EC2_METADATA_SERVICE_ENDPOINT", &endpoint)
         .env("GANG_LOG", "info,gang_engine::worker_service=debug");
     stack.start_server_command(server)?;
 

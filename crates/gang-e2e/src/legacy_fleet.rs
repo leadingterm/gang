@@ -10,7 +10,7 @@ use std::time::Duration;
 use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use gang_clock::{Clock, SystemClock};
 use parking_lot::Mutex;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
@@ -23,6 +23,10 @@ pub(crate) const LEGACY: &str = "i-00000000000000001";
 pub(crate) const CURRENT: &str = "i-00000000000000002";
 const ACCOUNT: &str = "000000000000";
 const SECRET: &str = "qualification-instance-secret";
+const CONTROLLER: &str = "i-00000000000000003";
+const IMDS_TOKEN: &str = "qualification-controller-metadata";
+const IMDS_TOKEN_HEADER: &str = "x-aws-ec2-metadata-token";
+const IMDS_TTL_HEADER: &str = "x-aws-ec2-metadata-token-ttl-seconds";
 const ASG: &str = "http://autoscaling.amazonaws.com/doc/2011-01-01/";
 const EC2: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
 
@@ -126,6 +130,7 @@ impl Fleet {
                 let address = socket.local_addr()?;
                 let router = axum::Router::new()
                     .route("/", post(query))
+                    .route("/latest/api/token", put(imds_token))
                     .route("/latest/dynamic/instance-identity/document", get(identity))
                     .route("/latest/meta-data/gang/workload-token", get(token))
                     .with_state(cloud.clone());
@@ -225,6 +230,15 @@ fn member(issuer: &TestIssuer, id: &str, version: u8) -> Result<Member> {
 
 async fn identity(State(cloud): State<Cloud>, headers: HeaderMap) -> Response {
     let inventory = cloud.inventory.lock();
+    if let Some(token) = headers.get(IMDS_TOKEN_HEADER) {
+        if token != IMDS_TOKEN {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        return axum::Json(serde_json::json!({
+            "instanceId": CONTROLLER, "pendingTime": inventory.launch,
+        }))
+        .into_response();
+    }
     let Some(id) = identified(&headers, &inventory) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -232,6 +246,13 @@ async fn identity(State(cloud): State<Cloud>, headers: HeaderMap) -> Response {
         "instanceId": id, "fleet": inventory.name, "architecture": inventory.isa,
     }))
     .into_response()
+}
+
+async fn imds_token(headers: HeaderMap) -> Response {
+    let Some(ttl) = headers.get(IMDS_TTL_HEADER) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    ([(IMDS_TTL_HEADER, ttl.clone())], IMDS_TOKEN).into_response()
 }
 
 async fn token(State(cloud): State<Cloud>, headers: HeaderMap) -> Response {
