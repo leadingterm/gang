@@ -72,6 +72,7 @@ fn run(
     let fleet = first_fleet(&mut controller)?;
     let name = required_string(fleet, "name")?.to_owned();
     let isa = required_string(fleet, "isa")?.to_owned();
+    let old = worker_template(&fixture.local_config, fleet)?;
     let cloud = Fleet::start(name.clone(), isa, mode, issuer)?;
     configure_controller(&mut controller, issuer, mode)?;
     write_config(&path, &controller)?;
@@ -83,15 +84,7 @@ fn run(
         .env("AWS_ENDPOINT_URL_EC2", &endpoint);
     stack.start_server_command(server)?;
 
-    let mut legacy = spawn_worker(
-        stack,
-        previous,
-        &fixture.local_config,
-        &cloud,
-        &name,
-        LEGACY,
-        "legacy",
-    )?;
+    let mut legacy = spawn_worker(stack, previous, &old, &cloud, &name, LEGACY, "legacy")?;
     let mut replacement = if matches!(mode, Mode::Replace) {
         Some(spawn_worker(
             stack,
@@ -160,6 +153,22 @@ fn configure_controller(config: &mut toml::Table, issuer: &TestIssuer, mode: Mod
     Ok(())
 }
 
+fn worker_template(previous: &str, staged_fleet: &toml::Table) -> Result<String> {
+    let mut config: toml::Table = toml::from_str(previous).map_err(template_error)?;
+    let fleet = first_fleet(&mut config)?;
+    for key in [
+        "vcpus_per_instance",
+        "memory_per_instance",
+        "disk_per_instance",
+    ] {
+        let value = staged_fleet
+            .get(key)
+            .ok_or_else(|| template_error(format!("missing {key} in the staged fleet")))?;
+        fleet.insert(key.into(), value.clone());
+    }
+    toml::to_string(&config).map_err(template_error)
+}
+
 fn spawn_worker(
     stack: &Stack<'_>,
     binary: &Path,
@@ -181,7 +190,13 @@ fn spawn_worker(
         cloud.address().to_string().into(),
     );
     let cache = at(&mut config, &["cache", "filesystem"])?;
-    cache.insert("path".into(), root.join(label).display().to_string().into());
+    cache.insert(
+        "path".into(),
+        root.join(format!("{label}-cache"))
+            .display()
+            .to_string()
+            .into(),
+    );
     let server = at(&mut config, &["server"])?;
     server.insert("ca_pin".into(), stack.ca_pin()?.to_string().into());
     config.insert("endpoint".into(), stack.endpoint()?.as_str().into());
@@ -191,7 +206,10 @@ fn spawn_worker(
     );
     let config_path = root.join(format!("{label}.toml"));
     write_config(&config_path, &config)?;
-    let cli = GangCli::new(binary.to_path_buf(), config_path, root.join(label));
+    let home = root.join(label);
+    gang_os::fs::ensure_private_dir(&home)
+        .map_err(E2eError::system_from("creating the worker home"))?;
+    let cli = GangCli::new(binary.to_path_buf(), config_path, home);
     let mut command = cli.worker();
     command.env("GANG_LOCAL_INSTANCE", instance).env(
         "GANG_LOCAL_INSTANCE_SECRET",
