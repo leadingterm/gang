@@ -1527,16 +1527,20 @@ impl<'a> Cluster<'a> {
                 database_link.address.port()
             ),
         };
-        doc["database"] =
-            toml::from_str(&database_config).map_err(crate::template::template_error)?;
-        doc["cache"] = toml::from_str(&format!("[s3]\nregion = \"{REGION}\"\nbucket = \"{BUCKET}\"\nforce_path_style = true\nendpoint = \"{}\"\n", self.s3.endpoint())).map_err(crate::template::template_error)?;
+        root.insert(
+            "database".into(),
+            toml::from_str(&database_config).map_err(crate::template::template_error)?,
+        );
+        let cache_config = format!(
+            "[s3]\nregion = \"{REGION}\"\nbucket = \"{BUCKET}\"\nforce_path_style = true\nendpoint = \"{}\"\n",
+            self.s3.endpoint()
+        );
+        root.insert(
+            "cache".into(),
+            toml::from_str(&cache_config).map_err(crate::template::template_error)?,
+        );
         let worker_config = self.stack.placement().root().join("controller-0.toml");
-        if config != worker_config {
-            let path = worker_config
-                .to_str()
-                .ok_or_else(|| E2eError::system("worker configuration path is not UTF-8"))?;
-            doc["provisioner"]["local"]["worker_config"] = toml::Value::String(path.to_owned());
-        }
+        use_shared_worker_config(root, config, &worker_config)?;
         let rendered = toml::to_string(&doc).map_err(crate::template::template_error)?;
         fs::write(config, rendered)
             .map_err(E2eError::io(format!("writing {}", config.display())))?;
@@ -2319,6 +2323,33 @@ fn copy_local_fields(
     Ok(())
 }
 
+fn use_shared_worker_config(
+    root: &mut toml::Table,
+    controller_config: &Path,
+    worker_config: &Path,
+) -> Result<()> {
+    if controller_config == worker_config {
+        return Ok(());
+    }
+    let Some(provisioner) = root.get_mut("provisioner") else {
+        return Ok(());
+    };
+    let provisioner = provisioner
+        .as_table_mut()
+        .ok_or_else(|| crate::template::template_error("provisioner is not a table"))?;
+    let Some(local) = provisioner.get_mut("local") else {
+        return Ok(());
+    };
+    let local = local
+        .as_table_mut()
+        .ok_or_else(|| crate::template::template_error("provisioner.local is not a table"))?;
+    let path = worker_config
+        .to_str()
+        .ok_or_else(|| crate::template::template_error("worker configuration path is not UTF-8"))?;
+    local.insert("worker_config".into(), toml::Value::String(path.to_owned()));
+    Ok(())
+}
+
 fn adapt_release_config(
     doc: &mut toml::Value,
     local: &toml::Value,
@@ -2642,6 +2673,7 @@ impl Drop for Cluster<'_> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
     use std::time::Duration;
 
     use gang_testkit::TestResult;
@@ -2654,6 +2686,47 @@ mod tests {
     const DEADLINE: Duration = Duration::from_secs(5);
 
     const CONTROLLER_ID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn follower_shares_launch_config_only_with_local_provisioning() -> TestResult {
+        let leader = Path::new("/cluster/controller-0.toml");
+        let follower = Path::new("/cluster/controller-1.toml");
+        for source in ["", "[provisioner.aws]"] {
+            let original: toml::Table = toml::from_str(source)?;
+            let mut rendered = original.clone();
+            super::use_shared_worker_config(&mut rendered, follower, leader)?;
+            assert_eq!(rendered, original);
+        }
+
+        let mut local: toml::Table = toml::from_str(
+            "[provisioner.local]\nstate_dir = '/cluster/state'\nmock_imds_listen = '127.0.0.1:54321'",
+        )?;
+        super::use_shared_worker_config(&mut local, leader, leader)?;
+        let leader_config: gang_local::LocalConfig =
+            local["provisioner"]["local"].clone().try_into()?;
+        assert_eq!(leader_config.worker_config, None);
+        super::use_shared_worker_config(&mut local, follower, leader)?;
+        let follower_config: gang_local::LocalConfig =
+            local["provisioner"]["local"].clone().try_into()?;
+        assert_eq!(follower_config.worker_config.as_deref(), Some(leader));
+        Ok(())
+    }
+
+    #[test]
+    fn follower_reports_a_malformed_provisioner_table() -> TestResult {
+        for source in ["provisioner = false", "[provisioner]\nlocal = false"] {
+            let mut config = toml::from_str(source)?;
+            assert!(matches!(
+                super::use_shared_worker_config(
+                    &mut config,
+                    Path::new("/cluster/controller-1.toml"),
+                    Path::new("/cluster/controller-0.toml"),
+                ),
+                Err(crate::errors::E2eError::Template(_))
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn local_adaptation_preserves_the_selected_generation_maximum() -> TestResult {
@@ -3111,6 +3184,11 @@ providers = ["local-workers"]
         )?;
         let mut staged = local.clone();
         staged["sandbox"]["bwrap"]["root"] = toml::Value::String("/staged-root".into());
+        super::use_shared_worker_config(
+            staged.as_table_mut().ok_or("missing staged root")?,
+            Path::new("/cluster/controller-1.toml"),
+            Path::new("/cluster/controller-0.toml"),
+        )?;
         let identity = staged
             .get_mut("identity")
             .and_then(|v| v.get_mut("providers"))
@@ -3157,6 +3235,7 @@ providers = ["local-workers"]
             assert_environment_schema(&doc, modern);
             assert!(fleet.get("options").is_none());
             assert!(doc.get("limits").is_none());
+            assert!(doc["provisioner"]["local"].get("worker_config").is_none());
             assert_eq!(doc["worker_endpoint"].as_str(), Some(worker.as_str()));
             assert!(doc.get("scheduler").is_none());
         }
