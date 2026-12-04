@@ -29,6 +29,17 @@ impl LoadedConfig {
         Self::load_with(path, |key| std::env::var_os(key))
     }
 
+    /// Loads the daemon configuration and logs any startup deprecations once.
+    pub(crate) fn load_for_startup(path: &Path) -> Result<Self> {
+        let loaded = Self::load(path)?;
+        if loaded.config.execution.has_legacy_input_links() {
+            tracing::warn!(
+                "execution.input_links is deprecated and ignored by this version; keep \"break\" until all v0.4.9 workers are replaced"
+            );
+        }
+        Ok(loaded)
+    }
+
     /// Reads and validates the configuration at `path`, with the environment supplied by `env`
     /// for resolving a relative `path` against `BUILD_WORKING_DIRECTORY`. The file is read from,
     /// and reported under, that same absolute path.

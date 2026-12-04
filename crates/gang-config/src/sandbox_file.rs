@@ -16,6 +16,10 @@ pub const SANDBOX_FILE_NAME: &str = "sandbox.toml";
 /// Why a sandbox file cannot be parsed, validated, or rendered.
 #[derive(Debug, thiserror::Error, gang_types::Fix)]
 pub enum SandboxFileError {
+    /// The shared input-links setting is unsafe during an upgrade.
+    #[error(transparent)]
+    #[fix(source)]
+    UnsafeInputLinks(#[from] crate::execution_config::InputLinksError),
     /// The sandbox file text is not valid TOML or does not match its schema; unknown sandbox
     /// plugins and unknown fields are reported here with the accepted keys.
     #[error("invalid sandbox file")]
@@ -83,6 +87,7 @@ impl<P: PluginSet> SandboxFile<P> {
 
     /// Checks the references between sections that serde cannot express.
     fn validate(self) -> Result<Self, SandboxFileError> {
+        self.execution.validate_input_links()?;
         if !self.sandbox.is_configured(self.selected) {
             return Err(SandboxFileError::SelectedNotConfigured(
                 self.selected.to_string(),

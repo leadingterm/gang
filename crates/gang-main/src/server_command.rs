@@ -72,7 +72,7 @@ fn controller_id() -> Result<ControllerId> {
 /// Runs `gang server` with the configuration at `config` until shutdown.
 pub(crate) fn run(config: &Path, out: &Output) -> Result<ExitCode> {
     logging::init(out.stderr_ansi())?;
-    let loaded = LoadedConfig::load(config)?;
+    let loaded = LoadedConfig::load_for_startup(config)?;
     let metrics = loaded.config.metrics.clone();
     logging::with_metrics(logging::MetricsRole::Server, &metrics, || {
         let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
