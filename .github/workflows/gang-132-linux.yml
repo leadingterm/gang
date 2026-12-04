@@ -1,0 +1,34 @@
+name: Gang 132 final merged-tree proof
+
+on:
+  push:
+    branches: [t3-checks/gang-132-ef9c16f]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the exact PR merge tree
+        run: |
+          git checkout --detach HEAD^
+          git log -1 --format='%H %P %T'
+      - uses: ./.github/actions/setup-nix
+      - uses: ./.github/actions/setup-bazel
+        with:
+          cache-job: linux-x86_64
+          restore-only: 'true'
+      - name: Test the affected packages
+        shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+        run: |
+          trap 'bazel shutdown' EXIT
+          bazel test --config=ci -c fastbuild --jobs=2 --keep_going --remote_upload_local_results=false \
+            //crates/gang-aws:all //crates/gang-engine:all //crates/gang-server:all \
+            //crates/gang-spi:all //crates/gang-testkit:all
