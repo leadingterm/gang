@@ -1240,6 +1240,7 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.control.worker.losses` | Counter | Count | `reason` | Committed replacements for `provider_dead`, `spot_interruption`, or `never_registered`. |
 | `gang.control.worker.stranded_capacity` | Counter | Instance-seconds | `reason` | Time sampled between fresh observations of still-attached `provider_dead` or `never_registered` members after replacement is authorized. Missing observations and term changes are not extrapolated. |
 | `gang.control.worker.unbound_sessions` | Counter | Count | — | Admitted sessions without a certificate-bound instance; they may serve but cannot approve retirement. |
+| `gang.control.worker.identity_mismatches` | Counter | Count | `reason` | Invalid certificate instance proof during registration (`register`) or identity disagreement with authoritative fleet inventory (`provider`). |
 | `gang.leadership.renewal_misses` | Counter | Count | `reason` | Renewal intervals exhausted without renewing the lease, after bounded retries. |
 | `gang.leadership.renewal_miss_streak` | Gauge | Count | — | Consecutive missed renewal intervals; resets on renewal or when a new term starts. |
 

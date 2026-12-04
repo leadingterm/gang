@@ -6,6 +6,7 @@ use gang_aws_sdk::call_error;
 use gang_clock::{Clock, Timestamp};
 use gang_spi::{Fence, FleetIncarnation, RemovalIntent, RemovalProgress, TerminationMode};
 use gang_types::NonZeroDuration;
+use opentelemetry::KeyValue;
 
 use crate::errors::AwsError;
 use crate::mutation::{self, MutationMetrics};
@@ -14,10 +15,11 @@ const MARKER_KEY: &str = "gang-retirement";
 const MARKER_VALUE: &str = "authorized";
 
 pub(crate) fn identity_mismatch() -> AwsError {
-    tracing::warn!(
-        worker_instance_mismatches = 1,
-        "worker removal authorization rejected"
-    );
+    opentelemetry::global::meter("gang.control")
+        .u64_counter("gang.control.worker.identity_mismatches")
+        .build()
+        .add(1, &[KeyValue::new("reason", "provider")]);
+    tracing::warn!("worker fleet identity rejected");
     AwsError::RetirementIdentity
 }
 

@@ -44,6 +44,7 @@ use gang_types::{
     ActionEnvironment, ActionResources, AttemptId, Bytes, Ec2InstanceArn, FleetName, InstanceId,
     NonZeroBytes, NonZeroDuration, WorkerId,
 };
+use opentelemetry::KeyValue;
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -693,10 +694,11 @@ pub(crate) fn authenticate_instance(
     match (bound_instance, caller.valid_until) {
         (Some(arn), Some(expires)) if arn.instance() == instance => Ok(Some((arn, expires))),
         (Some(_), _) => {
-            tracing::warn!(
-                worker_instance_mismatches = 1,
-                "worker registration rejected"
-            );
+            opentelemetry::global::meter("gang.control")
+                .u64_counter("gang.control.worker.identity_mismatches")
+                .build()
+                .add(1, &[KeyValue::new("reason", "register")]);
+            tracing::warn!("worker registration rejected: invalid instance proof");
             Err(Status::permission_denied(
                 WorkerInstanceMismatch.to_string(),
             ))
