@@ -608,11 +608,7 @@ fn reports_limits_setup_and_usage_read_failures_distinctly() -> Result<(), Box<d
     let fixture = Fixture::new()?;
     fs::write(
         fixture.entrypoint.with_file_name("sandbox.toml"),
-        sandbox_file(
-            &fixture.root,
-            "trusted",
-            Some(TestLimits { max_pids: 1 }),
-        )?,
+        sandbox_file(&fixture.root, "trusted", Some(TestLimits { max_pids: 1 }))?,
     )?;
     let path = fixture.root.join(".side_channels/a1/report");
     fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
@@ -634,19 +630,16 @@ fn reports_limits_setup_and_usage_read_failures_distinctly() -> Result<(), Box<d
             || Ok(()),
         ))?;
         let report = ActionReport::decode(&fs::read(&path)?)?;
-        match step {
-            LimitsStep::Enter => {
-                assert!(matches!(error, ExecError::Limits(_)));
-                assert!(
-                    matches!(report.outcome, ReportedAction::LimitsSetupFailed { cause } if !cause.is_empty())
-                );
-            }
-            _ => {
-                assert!(matches!(error, ExecError::LimitsUsage(_)));
-                assert!(
-                    matches!(report.outcome, ReportedAction::UsageReadFailed { cause } if !cause.is_empty())
-                );
-            }
+        if step == LimitsStep::Enter {
+            assert!(matches!(error, ExecError::Limits(_)));
+            assert!(
+                matches!(report.outcome, ReportedAction::LimitsSetupFailed { cause } if !cause.is_empty())
+            );
+        } else {
+            assert!(matches!(error, ExecError::LimitsUsage(_)));
+            assert!(
+                matches!(report.outcome, ReportedAction::UsageReadFailed { cause } if !cause.is_empty())
+            );
         }
         fs::remove_file(&path)?;
     }
