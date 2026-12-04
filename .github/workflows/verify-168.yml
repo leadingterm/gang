@@ -1,0 +1,37 @@
+name: Verify issue 168
+on:
+  push:
+    branches: [verify/issue-168]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the candidate without this workflow
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          git diff --exit-code
+      - uses: ./.github/actions/setup-nix
+      - uses: ./.github/actions/setup-bazel
+        with:
+          cache-job: linux-x86_64
+          restore-only: 'true'
+      - name: Test exact deployment rendering
+        shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+        run: |
+          trap 'bazel shutdown' EXIT
+          bazel test --config=ci -c fastbuild --jobs=2 --keep_going --remote_upload_local_results=false \
+            //infra/terraform/modules/deployment:deployment_contract \
+            //infra/terraform/environments/example:example_contract
+      - name: Report cases
+        if: always()
+        shell: bash
+        run: |
+          grep -Rh '^Success!' bazel-testlogs/infra --include=test.log || true
