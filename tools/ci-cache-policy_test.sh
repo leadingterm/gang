@@ -171,7 +171,10 @@ partial_snapshot() {
   printf marker >"$checksum/id-test"
   MODE=checkpoint bash "$bazel_prepare_body" >&2 || return 1
   local checkpoint="$RUNNER_TEMP/bazel-preflight.tar.zst"
-  grep -qx "Bazel snapshot: $(wc -c <"$checkpoint" | tr -d ' ') compressed bytes (budget 4096); key: bazel-preflight-checks-1-2" "$GITHUB_STEP_SUMMARY" || return 1
+  local archive_bytes before_bytes
+  archive_bytes=$(wc -c <"$checkpoint" | tr -d ' ')
+  before_bytes=$(sed -n "s/^Bazel snapshot: compressed bytes before=\([0-9]*\) after=$archive_bytes limit=4096; key: bazel-preflight-checks-1-2$/\1/p" "$GITHUB_STEP_SUMMARY")
+  [[ -n $before_bytes ]] && (( before_bytes > 4096 && archive_bytes <= 4096 )) || return 1
   mkdir -p "$RUNNER_TEMP/bazel-preflight-restore" "$BAZEL_CACHE_SNAPSHOT/disk/cas/00"
   mv "$checkpoint" "$RUNNER_TEMP/bazel-preflight-restore"
   printf baseline >"$BAZEL_CACHE_SNAPSHOT/disk/cas/00/$baseline"
@@ -179,7 +182,12 @@ partial_snapshot() {
   grep -qx 'has-snapshot=true' "$GITHUB_OUTPUT" &&
     [[ -f $BAZEL_DISK_CACHE/cas/00/$baseline && -f $BAZEL_DISK_CACHE/ac/00/$previous && -f $BAZEL_DISK_CACHE/cas/00/$current ]] &&
     [[ -f $checksum/file && ! -e $BAZEL_CACHE_SNAPSHOT/repository/content_addressable/sha256/$archive ]] &&
-    [[ $(<"$BAZEL_CACHE_SNAPSHOT/disk/cas/00/$baseline") == baseline && -f $BAZEL_CACHE_SNAPSHOT/disk/ac/00/$previous && -f $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$current ]]
+    [[ $(<"$BAZEL_CACHE_SNAPSHOT/disk/cas/00/$baseline") == baseline && -f $BAZEL_CACHE_SNAPSHOT/disk/ac/00/$previous && -f $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$current ]] || return 1
+  RUNNER_TEMP="$HOME/refused"
+  mkdir "$RUNNER_TEMP"
+  if MODE=checkpoint SNAPSHOT_BUDGET=1 bash "$bazel_prepare_body" >&2; then return 1; fi
+  grep -qx 'Bazel snapshot refused: could not prepare an archive within 1 compressed bytes; key: bazel-preflight-checks-1-2' "$GITHUB_STEP_SUMMARY" &&
+    [[ ! -e $RUNNER_TEMP/bazel-preflight.tar.zst ]]
 }
 
 find_checkpoint() {
