@@ -25,7 +25,7 @@
    - No stored secrets: developers hold their own login; CI jobs and workers use credentials their provisioner mints per job or per instance; the CA signing key lives in AWS KMS (`[signer.kms]`) and never exists on disk.
    - Loopback-only mock IMDS: `mock_imds_listen` must be a loopback address, and `gang.toml` parsing rejects any other. Each worker presents a per-instance secret; there are no sessions.
    - Key files are written atomically with mode `0600` (temp file, fsync, hard link) inside a `0700` directory owned by the running user, checked at start.
-   - CAS input integrity: with `[execution] input_links = "break"`, `gang exec` gives each action private input inodes, so an action cannot alter a cached input that a later action sees (SPEC §3.7).
+   - CAS input integrity: writable action input paths always have private inodes; shared storage is only visible through immutable views (SPEC §3.7).
    - Bounded worker caches: the worker's fast CAS evicts against a budget derived from the scratch volume's capacity.
    - Per-action kernel limits: `gang-cgroup` bounds each action's memory, CPU, and process count and kills its leftovers on exit (SPEC §3.8).
 
@@ -233,7 +233,7 @@ No stored secrets; `Proof` stays opaque and the proof ports are unchanged (ADR-0
 
 - **Kubernetes.** `principal_claim = "sub"` yields the service account, which all pods share, as the shared IAM role does on AWS.
 - **Slurm.** `unmunge` gives single use per credential. `squeue` must show the job RUNNING on the credential's host, owned by the submit user, with comment `gang:<fleet>`. The principal is `slurm:{cluster}:{jobid}`.
-- **Sandbox.** `noop` is for environments where the pod, job or host already isolates the worker: macOS Local Mode, Kubernetes pods, HPC jobs. Such environments omit `[limits.cgroup]`, and `input_links = "break"` is pointless for single-use workers.
+- **Sandbox.** `noop` runs as the worker user without host isolation and is restricted to trusted, loopback-only Local Mode. Non-local fleets require an isolating sandbox (SPEC §3.6).
 
 ### Per-action cost
 

@@ -43,10 +43,32 @@ pub enum StoreError<Upstream> {
     Capacity(#[from] Capacity),
     /// The source failed with a product-provided typed cause.
     #[error("upstream object read failed")]
-    Upstream(#[source] Upstream),
+    Upstream(#[source] Arc<Upstream>),
     /// A backing filesystem operation failed.
     #[error("backing storage I/O failed")]
-    Io(#[from] io::Error),
+    Io(#[source] Arc<io::Error>),
+}
+
+impl<Upstream> From<io::Error> for StoreError<Upstream> {
+    fn from(error: io::Error) -> Self {
+        Self::Io(Arc::new(error))
+    }
+}
+
+impl<Upstream> Clone for StoreError<Upstream> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Missing => Self::Missing,
+            Self::Corrupt => Self::Corrupt,
+            Self::Purged { generation } => Self::Purged {
+                generation: *generation,
+            },
+            Self::Interrupted => Self::Interrupted,
+            Self::Capacity(capacity) => Self::Capacity(*capacity),
+            Self::Upstream(error) => Self::Upstream(Arc::clone(error)),
+            Self::Io(error) => Self::Io(Arc::clone(error)),
+        }
+    }
 }
 
 impl<Upstream> StoreError<Upstream> {
@@ -55,8 +77,8 @@ impl<Upstream> StoreError<Upstream> {
     /// Purged acquisitions map to [`ViewError::Denied`] (non-retryable `EACCES` in the sandbox)
     /// and cancellations map to [`ViewError::Interrupted`].
     #[must_use]
-    pub fn into_view_error(self: Arc<Self>) -> ViewError<Arc<Self>> {
-        match self.as_ref() {
+    pub fn into_view_error(self) -> ViewError<Self> {
+        match self {
             Self::Purged { .. } => ViewError::Denied,
             Self::Interrupted => ViewError::Interrupted,
             _ => ViewError::Backing(self),

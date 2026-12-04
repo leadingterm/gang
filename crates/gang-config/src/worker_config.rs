@@ -11,6 +11,8 @@ use crate::{OpenFileLimit, WholeSeconds};
 /// The default share of the scratch volume given to the fast CAS: 50 percent.
 const DEFAULT_FAST_CAS_PERCENT: Percent = Percent::from_percent(50);
 
+const DEFAULT_SCRATCH_WAIT: NonZeroDuration = NonZeroDuration::from_millis(100);
+
 /// The default point in a certificate's lifetime at which it is refreshed: 75 percent.
 const DEFAULT_CERTIFICATE_REFRESH_PERCENT: Percent = Percent::from_percent(75);
 
@@ -67,6 +69,9 @@ pub struct WorkerConfig {
     /// The share of the scratch volume's capacity given to the worker's fast CAS as its
     /// eviction budget, in percent from 1 to 100. Defaults to 50.
     pub fast_cas_percent: Percent,
+    /// Maximum wait for physical CAS scratch space after eviction, before retrying the attempt.
+    /// Defaults to 100 milliseconds. Upload admission does not wait.
+    pub scratch_wait: NonZeroDuration,
     /// The worker refreshes its certificate once this percent of its lifetime has elapsed,
     /// in percent from 1 to 100. Defaults to 75.
     pub certificate_refresh_percent: Percent,
@@ -154,6 +159,7 @@ impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             fast_cas_percent: DEFAULT_FAST_CAS_PERCENT,
+            scratch_wait: DEFAULT_SCRATCH_WAIT,
             certificate_refresh_percent: DEFAULT_CERTIFICATE_REFRESH_PERCENT,
             preemption_margin: DEFAULT_PREEMPTION_MARGIN,
             lifecycle_poll_interval: DEFAULT_LIFECYCLE_POLL_INTERVAL,
@@ -231,6 +237,10 @@ mod tests {
     fn native_worker_tuning_defaults_and_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let default: WorkerConfig = toml::from_str("")?;
         assert_eq!(default.download_concurrency.get(), 64);
+        assert_eq!(
+            default.scratch_wait,
+            gang_types::NonZeroDuration::from_millis(100)
+        );
         assert_eq!(default.batch_blob_max, NonZeroBytes::mib(1));
         assert_eq!(default.hash_concurrency, None);
         assert_eq!(default.compress_min_size, Bytes::kib(4));
@@ -243,6 +253,7 @@ mod tests {
         let custom: WorkerConfig = toml::from_str(
             "\
 download_concurrency = 16
+scratch_wait = '45ms'
 batch_blob_max = '512KiB'
 hash_concurrency = 6
 compress_min_size = '0B'
@@ -254,6 +265,10 @@ graveyard_workers = 4
 ",
         )?;
         assert_eq!(custom.download_concurrency.get(), 16);
+        assert_eq!(
+            custom.scratch_wait,
+            gang_types::NonZeroDuration::from_millis(45)
+        );
         assert_eq!(custom.batch_blob_max, NonZeroBytes::kib(512));
         assert_eq!(
             custom.hash_concurrency,

@@ -224,21 +224,11 @@ pub fn cache_hit(outcome: &BuildOutcome, actions: u32, stderr_tail_lines: usize)
     )
 }
 
-/// Whether a modified cached input reached a later action, as `links` predicts.
-///
-/// With [`InputLinks::Break`] the later action must not see the modification; with
-/// [`InputLinks::Keep`] it must, which proves the modification is observable at all.
+/// Checks that staged input modifications never reach the next action in either link mode.
 pub fn input_integrity(links: InputLinks, victim: &VictimReport) -> Check {
-    match links {
-        InputLinks::Break => {
-            Check::expect(names::integrity::NO_ALTERATION, !victim.poisoned, || {
-                "a later action saw the modified input".to_owned()
-            })
-        }
-        InputLinks::Keep => Check::expect(names::integrity::KEEP_CONTROL, victim.poisoned, || {
-            "the later action reported `poisoned = no`".to_owned()
-        }),
-    }
+    Check::expect(names::integrity::NO_ALTERATION, !victim.poisoned, || {
+        format!("a later action saw the modified input with {links:?} input links")
+    })
 }
 
 /// Whether an action whose command runs below its input root reads every input: its input lies

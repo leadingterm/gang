@@ -1,3 +1,6 @@
+use futures::future::BoxFuture;
+use tokio::sync::Notify;
+
 use crate::errors::Capacity;
 
 /// Lifetime charge, initially a promise against available storage.
@@ -30,4 +33,14 @@ pub trait Quota: Sync {
     ///
     /// Returns [`Capacity`] if the requested space is unavailable.
     fn reserve(&self, bytes: u64) -> Result<Self::Charge, Capacity>;
+
+    /// Notification shared by the volume's charge owners. Without one, refusal is immediate.
+    fn space_changed(&self) -> Option<&Notify> {
+        None
+    }
+
+    /// Starts the deadline for one fetch's wait after an initial space refusal.
+    fn scratch_deadline(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }

@@ -34,12 +34,13 @@ use gang_types::{
     AttemptId, CpuWeight, Digest, FleetProperties, InstanceId, WorkerId, WorkerLifetime, property,
 };
 use gang_types::{NonZeroBytes, NonZeroDuration};
+use opentelemetry::KeyValue;
 use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tonic::transport::Channel;
-use vfs_store::BlockingScope;
+use vfs_store::{BlockingScope, ResidentAdmissionMetrics};
 
 use crate::reapi_cas::port_error_to_rpc_status;
 use crate::worker_graveyard::{Graveyard, GraveyardError, sweep_work_root};
@@ -89,6 +90,8 @@ pub struct WorkerRuntimeSpec {
     pub fast_cas_directory: PathBuf,
     /// Eviction budget in bytes for [`DiskCas`].
     pub fast_cas_budget: gang_types::Bytes,
+    /// Admission counters shared by successive generations of this worker process.
+    pub admission_metrics: ResidentAdmissionMetrics,
     /// Optional immutable input tree cache directory; active iff `Some`.
     pub trees_directory: Option<PathBuf>,
     /// Absolute path to the action entrypoint (`gang-exec`).
@@ -241,6 +244,16 @@ struct WorkerTelemetry {
     sampling: SamplingRegistry,
 }
 
+impl WorkerTelemetry {
+    fn new(disk_cas: &DiskCas, memory_capacity: Option<u64>, sampling: &SamplingRegistry) -> Self {
+        Self {
+            disk_cas: disk_cas.clone(),
+            memory_capacity,
+            sampling: sampling.clone(),
+        }
+    }
+}
+
 impl TelemetrySource for WorkerTelemetry {
     fn start_session(&self) {
         self.sampling.start_session();
@@ -257,6 +270,36 @@ impl TelemetrySource for WorkerTelemetry {
     fn inflight(&self) -> Vec<proto::AttemptUsageUpdate> {
         self.sampling.inflight_updates()
     }
+}
+
+pub(crate) fn register_admission_metrics() -> ResidentAdmissionMetrics {
+    let store = ResidentAdmissionMetrics::default();
+    let meter = opentelemetry::global::meter("gang.worker.cas");
+    let gauge = store.clone();
+    meter
+        .u64_observable_gauge("gang.worker.cas.reserved_bytes")
+        .with_description("Resident cache bytes reserved for in-flight publications")
+        .with_unit("By")
+        .with_callback(move |observer| observer.observe(gauge.sample().reserved_bytes, &[]))
+        .build();
+    let failures = store.clone();
+    meter
+        .u64_observable_counter("gang.worker.cas.reservation_failures")
+        .with_description("Resident cache or scratch reservations refused")
+        .with_callback(move |observer| {
+            let stats = failures.sample();
+            for (reason, count) in [
+                ("oversized", stats.oversized),
+                ("resident_full", stats.resident_full),
+                ("key_reserved", stats.key_reserved),
+                ("scratch_full", stats.scratch_full),
+                ("upload_scratch_full", stats.upload_scratch_full),
+            ] {
+                observer.observe(count, &[KeyValue::new("reason", reason)]);
+            }
+        })
+        .build();
+    store
 }
 
 struct AbortOnDrop<T>(JoinHandle<T>);
@@ -477,11 +520,13 @@ where
     )
     .await?;
 
-    let disk_reservations = ScratchLedger::new(spec.work_directory.clone());
-    let disk_cas = DiskCas::open(
+    let disk_reservations = ScratchLedger::new(spec.work_directory.clone())
+        .with_scratch_wait(clock.clone(), spec.worker.scratch_wait.get());
+    let disk_cas = DiskCas::open_with_admission_metrics(
         &spec.fast_cas_directory,
         spec.fast_cas_budget.get(),
         disk_reservations.clone(),
+        spec.admission_metrics.clone(),
     )
     .await?;
     let tree_cache = open_optional_tree_cache(spec, &graveyard, &disk_cas).await?;
@@ -535,11 +580,7 @@ where
         SystemProbe::new(Arc::clone(&graveyard_pending)),
     );
 
-    let telemetry = WorkerTelemetry {
-        disk_cas: disk_cas.clone(),
-        memory_capacity,
-        sampling: sampling.clone(),
-    };
+    let telemetry = WorkerTelemetry::new(&disk_cas, memory_capacity, &sampling);
 
     let runtime = Arc::new(WorkerRuntime {
         spec: spec.clone(),
@@ -1884,6 +1925,7 @@ pub(crate) mod tests {
             work_directory: root.join("work"),
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(32),
+            admission_metrics: ResidentAdmissionMetrics::default(),
             trees_directory: with_trees.then(|| root.join("trees")),
             entrypoint: std::env::current_exe()?,
             instance_name: String::new(),

@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs::{File, FileTimes};
 use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -14,7 +15,8 @@ use rustix::fs::{
 use rustix::io::Errno;
 use rustix::process::Gid;
 
-use crate::lru::IndexKey;
+use crate::jobs::BlockingJobs;
+use crate::lru::{IndexKey, SharedCharge};
 use crate::object::ObjectKey;
 
 const DIRECTORY: OFlags = OFlags::RDONLY
@@ -231,8 +233,7 @@ impl Files {
         directory: &'directory File,
     ) -> io::Result<Staging<'directory>> {
         loop {
-            let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-            let name = format!("stage-{}-{sequence}", std::process::id());
+            let name = self.next_stage_name();
             let create =
                 OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             match openat(directory, name.as_str(), create, Mode::RUSR | Mode::WUSR) {
@@ -250,6 +251,68 @@ impl Files {
         }
     }
 
+    fn next_stage_name(&self) -> String {
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        format!("stage-{}-{sequence}", std::process::id())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clone_at<'directory>(
+        &self,
+        directory: &'directory File,
+        source: &File,
+    ) -> io::Result<Staging<'directory>> {
+        let staging = self.stage_at(directory)?;
+        rustix::fs::ioctl_ficlone(&staging.writer, source)?;
+        Ok(staging)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clone_at<'directory>(
+        &self,
+        directory: &'directory File,
+        source: &File,
+    ) -> io::Result<Staging<'directory>> {
+        loop {
+            let name = self.next_stage_name();
+            match rustix::fs::fclonefileat(
+                source,
+                directory,
+                &*name,
+                rustix::fs::CloneFlags::empty(),
+            ) {
+                Ok(()) => {
+                    let writer = openat(directory, &*name, READ_ONLY, Mode::empty());
+                    match writer {
+                        Ok(fd) => {
+                            return Ok(Staging {
+                                directory,
+                                name,
+                                writer: File::from(fd),
+                                unlinked: false,
+                            });
+                        }
+                        Err(error) => {
+                            let _ = unlinkat(directory, &*name, AtFlags::empty());
+                            return Err(error.into());
+                        }
+                    }
+                }
+                Err(Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn clone_at<'directory>(
+        &self,
+        _directory: &'directory File,
+        _source: &File,
+    ) -> io::Result<Staging<'directory>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     pub(crate) fn prepare_shard(&self, path: &ObjectPath) -> io::Result<File> {
         let _creation = self.shard_creation.lock();
         ensure_directory(
@@ -264,6 +327,11 @@ impl Files {
     pub(crate) fn publish(&self, staging: &Staging<'_>, path: &ObjectPath) -> io::Result<()> {
         let shard = self.prepare_shard(path)?;
         staging.link(&shard, Path::new(&*path.file))
+    }
+
+    pub(crate) fn promote(&self, temporary: &TempName, path: &ObjectPath) -> io::Result<()> {
+        let shard = self.prepare_shard(path)?;
+        temporary.link(&shard, Path::new(&*path.file))
     }
 
     pub(crate) fn finish(&self, staging: &Staging<'_>, policy: FilePolicy) -> io::Result<File> {
@@ -397,10 +465,59 @@ pub(crate) struct Staging<'directory> {
     unlinked: bool,
 }
 
+pub(crate) struct TempName {
+    files: Arc<Files>,
+    name: String,
+    jobs: Arc<BlockingJobs>,
+    runtime: tokio::runtime::Handle,
+    charge: Arc<SharedCharge>,
+}
+
+impl TempName {
+    pub(crate) fn charge(&self) -> &Arc<SharedCharge> {
+        &self.charge
+    }
+
+    pub(crate) fn link(&self, directory: &File, name: &Path) -> io::Result<()> {
+        Ok(linkat(
+            &self.files.temp,
+            &*self.name,
+            directory,
+            name,
+            AtFlags::empty(),
+        )?)
+    }
+}
+
+impl Drop for TempName {
+    fn drop(&mut self) {
+        let files = Arc::clone(&self.files);
+        let name = std::mem::take(&mut self.name);
+        let charge = Arc::clone(&self.charge);
+        let _runtime = self.runtime.enter();
+        drop(self.jobs.spawn(move || {
+            let _ = unlinkat(&files.temp, &*name, AtFlags::empty());
+            drop(charge);
+        }));
+    }
+}
+
+/// Keeps any private copy charged until the owned file retires.
+pub struct OwnedCharge<Charge> {
+    _copy: Option<Charge>,
+}
+
+impl<Charge> OwnedCharge<Charge> {
+    pub(crate) fn new(copy: Option<Charge>) -> Self {
+        Self { _copy: copy }
+    }
+}
+
 /// A newly published owned file not yet accepted by its caller.
 pub struct OwnedFile<Charge> {
     cleanup: OwnedName,
     charge: Charge,
+    supplied_source: bool,
 }
 
 struct OwnedName {
@@ -418,7 +535,19 @@ impl<Charge> OwnedFile<Charge> {
                 armed: true,
             },
             charge,
+            supplied_source: false,
         }
+    }
+
+    pub(crate) fn with_source(mut self, supplied_source: bool) -> Self {
+        self.supplied_source = supplied_source;
+        self
+    }
+
+    /// Reports whether this waiter supplied the source used to fetch the object.
+    #[must_use]
+    pub const fn supplied_source(&self) -> bool {
+        self.supplied_source
     }
 
     /// Accepts the file and passes responsibility for its lifetime and quota to the caller.
@@ -475,7 +604,7 @@ impl Staging<'_> {
         Ok(file)
     }
 
-    fn link(&self, directory: &File, name: &Path) -> io::Result<()> {
+    pub(crate) fn link(&self, directory: &File, name: &Path) -> io::Result<()> {
         linkat(
             self.directory,
             &*self.name,
@@ -486,10 +615,20 @@ impl Staging<'_> {
         Ok(())
     }
 
-    pub(crate) fn adopt(mut self, name: &Path) -> io::Result<()> {
-        renameat(self.directory, &*self.name, self.directory, name)?;
+    pub(crate) fn retain(
+        mut self,
+        files: Arc<Files>,
+        jobs: Arc<BlockingJobs>,
+        charge: Arc<SharedCharge>,
+    ) -> TempName {
         self.unlinked = true;
-        Ok(())
+        TempName {
+            files,
+            name: std::mem::take(&mut self.name),
+            jobs,
+            runtime: tokio::runtime::Handle::current(),
+            charge,
+        }
     }
 
     pub(crate) fn unlink(mut self) -> io::Result<()> {

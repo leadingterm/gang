@@ -1,5 +1,6 @@
 //! Verified filesystem storage scoped to one authorized backing partition.
 
+mod admission;
 mod directory;
 mod errors;
 mod files;
@@ -12,9 +13,12 @@ mod purge;
 mod quota;
 mod store;
 
+pub use admission::{ResidentAdmissionMetrics, ResidentAdmissionStats};
 pub use directory::{DirectoryCache, DirectoryError};
 pub use errors::{Capacity, StoreError};
-pub use files::{FilePolicy, GroupId, ObjectPath, OwnedFile, PartitionLayout, UnixMode};
+pub use files::{
+    FilePolicy, GroupId, ObjectPath, OwnedCharge, OwnedFile, PartitionLayout, UnixMode,
+};
 pub use flight::Flights;
 pub use jobs::{BlockingScope, WorkScope};
 pub use lease::{FileLease, FilePin};

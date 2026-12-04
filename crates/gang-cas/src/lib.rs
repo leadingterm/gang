@@ -30,8 +30,8 @@ pub use fastcdc::{
 pub use flight::SingleFlight;
 pub use layout::{
     DETERMINISTIC_MTIME_SECS, ScanReport, ScannedEntry, TMP_DIR_NAME, blob_path,
-    deterministic_mtime, entry_file_name, file_mode, hardlink_or_reflink_file, parse_entry_name,
-    scan_cas_root, shard_dir_name,
+    deterministic_mtime, entry_file_name, file_mode, parse_entry_name, scan_cas_root,
+    shard_dir_name,
 };
 pub use lru::{BlobMode, CacheKey, EvictedEntry, InsertOutcome, PinKind, SHARD_COUNT, ShardedLru};
 pub use pins::CasPin;

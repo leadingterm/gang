@@ -180,9 +180,6 @@ pub mod integrity {
     /// A later action does not see the modification.
     pub const NO_ALTERATION: &str =
         "an action cannot alter a cached input that a later action sees";
-    /// With input links kept, a later action does see the modification.
-    pub const KEEP_CONTROL: &str =
-        "control: with input_links = keep a modified input reaches the later action";
     /// A cached input subtree is writable without changing the next action's input.
     pub const BOUND_TREE_ISOLATED: &str = "a cached input tree is writable and stays isolated";
 }

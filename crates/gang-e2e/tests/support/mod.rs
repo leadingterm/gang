@@ -14,7 +14,7 @@ use gang_clock::Timestamp;
 use gang_e2e::{
     AUDIENCE, Admission, AttemptRecord, BoundTreeReport, BuildOutcome, Channel, ChannelEvent,
     Control, Credentials, DiskNeighbourReport, E2eError, EventStream, FleetLayout, HOLD_CPU_COUNT,
-    Host, Identity, InputLinks, IsolationReport, Issuance, LARGE_FLEET, LIMIT_CPU_PERIOD_MICROS,
+    Host, Identity, IsolationReport, Issuance, LARGE_FLEET, LIMIT_CPU_PERIOD_MICROS,
     LIMIT_MAX_PIDS, NOOP_FLEET, Namespaces, ORGANIZATION, PermitNetwork, PoisonReport, Presenting,
     PressureObservation, Probe, ProbeReport, Reply, Result, Run, SMALL_FLEET, Sandbox, ScopeFacts,
     SessionCookie, Settings, Signalled, System, TokenSpec, Variant, VictimReport,
@@ -745,9 +745,7 @@ impl Simulation {
     /// Whether a later action sees a modification of a cached input.
     fn victim_sees_modification(&self) -> bool {
         match self.behaviour.integrity {
-            Integrity::Intact | Integrity::Refused => {
-                matches!(self.variant.input_links, InputLinks::Keep)
-            }
+            Integrity::Intact | Integrity::Refused => false,
             Integrity::Poisoned => true,
         }
     }

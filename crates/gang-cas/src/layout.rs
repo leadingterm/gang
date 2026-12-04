@@ -4,19 +4,11 @@ use std::fs::{self, File, FileTimes};
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gang_types::Digest;
-use rustix::fs::{AtFlags, Mode, OFlags, RawMode, fchmod, openat, renameat, unlinkat};
+use rustix::fs::{Mode, OFlags, RawMode, fchmod, openat};
 use vfs_store::{FilePolicy, GroupId, ObjectPath, PartitionLayout, UnixMode};
-
-#[cfg(target_os = "linux")]
-use rustix::fs::ioctl_ficlone;
-#[cfg(target_os = "macos")]
-use rustix::fs::{CloneFlags, fclonefileat};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use rustix::io::Errno;
 
 use crate::lru::{BlobMode, CacheKey};
 
@@ -66,8 +58,6 @@ pub const TMP_DIR_NAME: &str = "tmp";
 
 /// Legacy temporary directory name also cleaned during startup scan.
 const DOT_TMP_DIR_NAME: &str = ".tmp";
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Returns the deterministic [`SystemTime`] (`2000-01-01T00:00:00Z`).
 #[must_use]
@@ -341,89 +331,6 @@ fn remove_unknown_path(path: &Path) -> io::Result<()> {
     }
 }
 
-/// RAII guard removing a temporary file unless [`TempFileGuard::persist`] is called.
-struct TempFileGuard {
-    dir: rustix::fd::OwnedFd,
-    name: String,
-    persisted: bool,
-}
-
-impl TempFileGuard {
-    fn persist(mut self) {
-        self.persisted = true;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if !self.persisted {
-            let _ = unlinkat(&self.dir, self.name.as_str(), AtFlags::empty());
-        }
-    }
-}
-
-/// Hard-links `src` to `dest` (`§6.3`), falling back to a `CoW` reflink on `EMLINK` (Linux
-/// `ioctl_ficlone` / macOS `fclonefileat`), and finally to a metadata-preserving copy when
-/// hard-linking or reflinking is unsupported (`EXDEV`, `EMLINK` without `CoW`).
-///
-/// # Errors
-///
-/// Returns any filesystem error creating `dest`.
-pub fn hardlink_or_reflink_file(src: &Path, dest: &Path, mode: BlobMode) -> io::Result<()> {
-    match fs::hard_link(src, dest) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            match fs::hard_link(src, dest) {
-                Ok(()) => return Ok(()),
-                Err(retry_err) if is_hardlink_fallback_errno(&retry_err) => {}
-                Err(retry_err) => return Err(retry_err),
-            }
-        }
-        Err(error) if is_hardlink_fallback_errno(&error) => {}
-        Err(error) => return Err(error),
-    }
-
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if try_linux_ficlone(src, dest, mode)? {
-            return Ok(());
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if try_macos_clonefile(src, dest, mode)? {
-            return Ok(());
-        }
-    }
-
-    copy_with_metadata(src, dest, mode)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn is_hardlink_fallback_errno(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(code)
-            if code == Errno::MLINK.raw_os_error()
-                || code == Errno::XDEV.raw_os_error()
-                || code == Errno::OPNOTSUPP.raw_os_error()
-                || code == Errno::PERM.raw_os_error()
-    )
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn is_hardlink_fallback_errno(_error: &io::Error) -> bool {
-    false
-}
-
 /// Creates an empty file at `dest` with `mode` and deterministic `mtime = 2000-01-01T00:00:00Z`.
 ///
 /// # Errors
@@ -441,113 +348,6 @@ pub fn create_empty_file(dest: &Path, mode: BlobMode) -> io::Result<()> {
     Ok(())
 }
 
-/// Copies `src` to a new file `dest` with `mode` and deterministic `mtime = 2000-01-01T00:00:00Z`.
-///
-/// # Errors
-///
-/// Returns any filesystem error reading `src` or writing `dest`.
-pub fn copy_with_metadata(src: &Path, dest: &Path, mode: BlobMode) -> io::Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let parent = dest.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "destination path has no parent directory",
-        )
-    })?;
-    let dest_name = dest
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "destination filename is missing or non-UTF-8",
-            )
-        })?;
-    let parent_dir = open_dir(parent)?;
-    let tmp_name = unique_temp_name("copy");
-    let (mut dest_file, guard) = create_exclusive_temp(&parent_dir, &tmp_name)?;
-    let mut src_file = File::open(src)?;
-    io::copy(&mut src_file, &mut dest_file)?;
-    normalize_file(&dest_file, mode)?;
-    drop(dest_file);
-    renameat(&parent_dir, tmp_name.as_str(), &parent_dir, dest_name)?;
-    guard.persist();
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn try_linux_ficlone(src: &Path, dest: &Path, mode: BlobMode) -> io::Result<bool> {
-    let src_file = File::open(src)?;
-    let parent = dest.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "destination path has no parent directory",
-        )
-    })?;
-    let dest_name = dest
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "destination filename is missing or non-UTF-8",
-            )
-        })?;
-    let parent_dir = open_dir(parent)?;
-    let dest_file = File::from(openat(
-        &parent_dir,
-        dest_name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    if ioctl_ficlone(&dest_file, &src_file).is_ok() {
-        normalize_file(&dest_file, mode)?;
-        return Ok(true);
-    }
-    drop(dest_file);
-    let _ = unlinkat(&parent_dir, dest_name, AtFlags::empty());
-    Ok(false)
-}
-
-#[cfg(target_os = "macos")]
-fn try_macos_clonefile(src: &Path, dest: &Path, mode: BlobMode) -> io::Result<bool> {
-    let src_file = File::open(src)?;
-    let parent = dest.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "destination path has no parent directory",
-        )
-    })?;
-    let dest_name = dest
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "destination filename is missing or non-UTF-8",
-            )
-        })?;
-    let parent_dir = open_dir(parent)?;
-    match fclonefileat(&src_file, &parent_dir, dest_name, CloneFlags::empty()) {
-        Ok(()) => {
-            if let Ok(fd) = openat(
-                &parent_dir,
-                dest_name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                let cloned = File::from(fd);
-                normalize_file(&cloned, mode)?;
-            }
-            Ok(true)
-        }
-        Err(Errno::NOTSUP | Errno::XDEV | Errno::ACCESS) => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn open_dir(path: &Path) -> io::Result<rustix::fd::OwnedFd> {
     Ok(openat(
         rustix::fs::CWD,
@@ -555,30 +355,6 @@ fn open_dir(path: &Path) -> io::Result<rustix::fd::OwnedFd> {
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?)
-}
-
-fn create_exclusive_temp(
-    dir: &rustix::fd::OwnedFd,
-    name: &str,
-) -> io::Result<(File, TempFileGuard)> {
-    let fd = openat(
-        dir,
-        name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?;
-    let dir_dup = rustix::io::fcntl_dupfd_cloexec(dir, 0)?;
-    let guard = TempFileGuard {
-        dir: dir_dup,
-        name: name.to_owned(),
-        persisted: false,
-    };
-    Ok((File::from(fd), guard))
-}
-
-fn unique_temp_name(prefix: &str) -> String {
-    let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    format!(".{prefix}-{}-{seq}", std::process::id())
 }
 
 #[cfg(test)]
@@ -612,33 +388,5 @@ mod tests {
             )),
             None
         );
-    }
-
-    #[test]
-    fn temp_file_guard_persist_closes_dup_fd_without_leaking() -> std::io::Result<()> {
-        use std::os::fd::AsRawFd as _;
-
-        let dir = tempfile::tempdir()?;
-        let root = super::open_dir(dir.path())?;
-        let probe_before = super::open_dir(dir.path())?;
-        let baseline_fd = probe_before.as_raw_fd();
-        drop(probe_before);
-
-        for i in 0..256_u32 {
-            let name = format!("tmp-{i}");
-            let (file, guard) = super::create_exclusive_temp(&root, &name)?;
-            drop(file);
-            guard.persist();
-        }
-
-        let probe_after = super::open_dir(dir.path())?;
-        let after_fd = probe_after.as_raw_fd();
-        drop(probe_after);
-
-        assert!(
-            after_fd < baseline_fd + 64,
-            "TempFileGuard::persist leaked file descriptors: baseline={baseline_fd}, after={after_fd}"
-        );
-        Ok(())
     }
 }

@@ -3,7 +3,7 @@
 use std::borrow::Borrow;
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
@@ -17,7 +17,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 use vfs_mount::{ContentLeases, ViewError};
 use vfs_store::{
-    BlockingScope, Capacity, FileLease, ObjectSource, ObjectStream, Quota, StoreError, WorkScope,
+    BlockingScope, Capacity, FileLease, ObjectSource, ObjectStream, OwnedCharge, Quota, StoreError,
+    WorkScope,
 };
 
 use crate::disk::{Charge, DiskCas, WriteOutcome};
@@ -37,9 +38,10 @@ pub enum FetchOutcome {
     Cached(CasPin),
     /// The blob could not fit in [`DiskCas`] even after evicting all unpinned entries.
     ///
-    /// Callers should stream directly into the action directory via [`Tiered::fetch_direct_to`]
-    /// on the owned destination's volume.
+    /// Callers can adopt a verified transient file via [`Tiered::fetch_direct_to`].
     Bypassed,
+    /// A concurrent caller already fetched a transient backing. Keep the lease until adoption.
+    Transient(FileLease),
     /// The blob was absent from both [`DiskCas`] and the slow store.
     Missing,
 }
@@ -104,7 +106,7 @@ impl std::error::Error for SharedPortError {
 
 /// The scratch charge backing a verified file adopted into an eager attempt directory.
 pub struct OwnedInput {
-    _charge: Charge,
+    _charge: Option<OwnedCharge<Charge>>,
 }
 
 impl fmt::Debug for OwnedInput {
@@ -302,8 +304,8 @@ where
     ///   and records a slow read, while waiting followers acquire local pins and record local
     ///   reads.
     /// - If the blob cannot fit in [`DiskCas`] even after evicting all unpinned entries, returns
-    ///   [`FetchOutcome::Bypassed`] so callers can stream directly to the action directory via
-    ///   [`Self::fetch_direct_to`].
+    ///   [`FetchOutcome::Bypassed`] before downloading, or [`FetchOutcome::Transient`] if a
+    ///   concurrent caller already started a transient fetch.
     ///
     /// # Errors
     ///
@@ -326,20 +328,21 @@ where
             return Ok(FetchOutcome::Cached(CasPin::from_verified(key, pin)));
         }
         match self.acquire_resident(key).await {
-            Ok(Some(lease)) => {
+            Ok(Some(lease)) if lease.is_resident() => {
                 self.record_delivery(&lease, digest.size());
                 let pin = lease.into_resident_pin().ok_or_else(|| {
                     PortError::unavailable("resident acquisition returned a transient lease")
                 })?;
                 Ok(FetchOutcome::Cached(CasPin::from_verified(key, pin)))
             }
+            Ok(Some(lease)) => Ok(FetchOutcome::Transient(lease)),
             Ok(None) => Ok(FetchOutcome::Bypassed),
             Err(error) if matches!(&error, PortError::NotFound(_)) => Ok(FetchOutcome::Missing),
             Err(error) => Err(error),
         }
     }
 
-    /// Verifies `digest` on the owned destination's volume after resident admission is refused.
+    /// Adopts a verified backing after resident admission is refused.
     ///
     /// Returns a charge to hold until the file's attempt is retired, or `None` if absent upstream.
     ///
@@ -353,21 +356,75 @@ where
         dest: &Path,
         executable: bool,
     ) -> Result<Option<OwnedInput>, PortError> {
+        match self
+            .fetch_direct_to_many(digest, vec![dest.to_owned()], executable)
+            .await
+        {
+            Ok(mut owned) => Ok(owned.pop()),
+            Err(PortError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Adopts one verified backing into all attempt paths for this digest and mode.
+    ///
+    /// # Errors
+    /// Returns storage, verification or acquisition failures, including a missing backing.
+    pub async fn fetch_direct_to_many(
+        &self,
+        digest: Digest,
+        destinations: Vec<PathBuf>,
+        executable: bool,
+    ) -> Result<Vec<OwnedInput>, PortError> {
         let attempt = self.attempt()?;
         let key = CacheKey::new(digest, BlobMode::from_executable(executable));
         let store = self.disk().verified();
         let result = tokio::select! {
             biased;
             () = self.inner.scope.cancelled() => return Err(PortError::unavailable("cache fetch cancelled")),
-            result = store.fetch_owned(key, dest, attempt.clone(), TierSource(self.clone()), &attempt.work) => result,
+            result = store.fetch_owned_many(key, destinations, attempt.clone(), TierSource::new(self), &attempt.work) => result,
         };
-        match result {
-            Ok(owned) => Ok(Some(OwnedInput {
-                _charge: owned.adopt(),
-            })),
-            Err(StoreError::Missing) => Ok(None),
-            Err(error) => Err(map_store_error(digest, Arc::new(error))),
+        let owned = result.map_err(|error| map_store_error(digest, error))?;
+        if let Some(first) = owned.first() {
+            if first.supplied_source() {
+                self.record_remote_read(digest.size());
+            } else {
+                self.record_cached_read(digest.size());
+            }
         }
+        Ok(owned
+            .into_iter()
+            .map(|file| OwnedInput {
+                _charge: Some(file.adopt()),
+            })
+            .collect())
+    }
+
+    /// Stages a resident object into a private action inode without fetching it again.
+    /// Returns `None` if the object is absent from the resident cache.
+    ///
+    /// # Errors
+    /// Returns storage, capacity, or cancellation errors.
+    pub fn materialize_input(
+        &self,
+        digest: Digest,
+        destination: &Path,
+        executable: bool,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<OwnedInput>, PortError> {
+        if digest.is_empty() {
+            crate::layout::create_empty_file(destination, BlobMode::from_executable(executable))
+                .map_err(PortError::backend)?;
+            self.disk().stats().record_local_read(0);
+            return Ok(Some(OwnedInput { _charge: None }));
+        }
+        self.disk()
+            .materialize_input(digest, executable, destination, self.attempt()?, cancelled)
+            .map(|charge| {
+                charge.map(|charge| OwnedInput {
+                    _charge: Some(charge),
+                })
+            })
     }
 
     async fn acquire_resident(&self, key: CacheKey) -> Result<Option<FileLease>, PortError> {
@@ -384,6 +441,20 @@ where
         }
     }
 
+    async fn acquire_verified(&self, key: CacheKey) -> Result<FileLease, PortError> {
+        let scope = self
+            .attempt
+            .as_ref()
+            .map_or(self.inner.scope.work(), |attempt| &attempt.work);
+        tokio::select! {
+            biased;
+            () = self.inner.scope.cancelled() => Err(PortError::unavailable("cache fetch cancelled")),
+            result = self.disk().verified().acquire(key, TierSource::new(self), scope) => {
+                result.map_err(|error| map_store_error(key.digest, error))
+            }
+        }
+    }
+
     /// Acquires a whole verified backing for a previously authorized lower-view content key.
     ///
     /// # Errors
@@ -394,15 +465,9 @@ where
         digest: Digest,
         executable: bool,
     ) -> Result<FileLease, PortError> {
-        let attempt = self.attempt()?;
+        self.attempt()?;
         let key = CacheKey::new(digest, BlobMode::from_executable(executable));
-        let result = tokio::select! {
-            biased;
-            () = self.inner.scope.cancelled() => return Err(PortError::unavailable("cache fetch cancelled")),
-            result = self.disk().verified().acquire(
-                key, TierSource::new(self), &attempt.work,
-            ) => result.map_err(|error| map_store_error(digest, error)),
-        }?;
+        let result = self.acquire_verified(key).await?;
         self.record_delivery(&result, digest.size());
         Ok(result)
     }
@@ -418,18 +483,6 @@ where
         } else {
             self.record_cached_read(bytes);
         }
-    }
-
-    async fn read_slow(
-        &self,
-        digest: Digest,
-        range: ByteRange,
-    ) -> Result<Option<BlobStream>, PortError> {
-        let stream = self.inner.slow.read(digest, range).await?;
-        if let Some(stream) = &stream {
-            self.record_remote_read(stream.size);
-        }
-        Ok(stream)
     }
 }
 
@@ -483,12 +536,6 @@ impl<F, S> TierSource<F, S> {
     }
 }
 
-impl<F, S> Clone for TierSource<F, S> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
 impl<F, S> ObjectSource<CacheKey> for TierSource<F, S>
 where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
@@ -518,14 +565,13 @@ where
             .await
             .map_err(SharedPortError::new)?
         {
-            if self.0.reads.is_some() {
-                self.0.record_cached_read(stream.size);
-            }
             return Ok(Some(convert(stream).from_local_cache()));
         }
         let stream = self
             .0
-            .read_slow(digest, ByteRange::FULL)
+            .inner
+            .slow
+            .read(digest, ByteRange::FULL)
             .await
             .map_err(SharedPortError::new)?;
         if let Some(stream) = &stream {
@@ -535,12 +581,9 @@ where
     }
 }
 
-pub(crate) fn map_store_error(
-    digest: Digest,
-    error: Arc<StoreError<SharedPortError>>,
-) -> PortError {
-    match error.as_ref() {
-        StoreError::Upstream(source) => source.clone().into_port_error(),
+pub(crate) fn map_store_error(digest: Digest, error: StoreError<SharedPortError>) -> PortError {
+    match error {
+        StoreError::Upstream(source) => (*source).clone().into_port_error(),
         StoreError::Missing => PortError::NotFound(gang_spi::Subject::Blob(digest)),
         StoreError::Corrupt => PortError::rejected(Rejection::DigestMismatch, error),
         // Non-retryable at the worker/VFS boundary (`ViewError::Denied`); if a future Gang
@@ -549,14 +592,14 @@ pub(crate) fn map_store_error(
         StoreError::Interrupted => PortError::unavailable(error),
         StoreError::Capacity(Capacity::Reservation { required }) => PortError::rejected(
             Rejection::AttemptScratchQuota {
-                required_bytes: *required,
+                required_bytes: required,
             },
             error,
         ),
         StoreError::Capacity(Capacity::Volume { .. }) => {
             PortError::rejected(Rejection::ResourceExhausted, error)
         }
-        StoreError::Io(cause) if cause.kind() == io::ErrorKind::StorageFull => {
+        StoreError::Io(ref cause) if cause.kind() == io::ErrorKind::StorageFull => {
             PortError::rejected(Rejection::ResourceExhausted, error)
         }
         StoreError::Io(_) => PortError::backend(error),
@@ -609,8 +652,8 @@ where
             return Err(PortError::refused(Rejection::OutOfRange));
         }
         let key = CacheKey::new(digest, BlobMode::Plain);
-        match self.acquire_resident(key).await {
-            Ok(Some(lease)) => {
+        match self.acquire_verified(key).await {
+            Ok(lease) => {
                 let remote = lease.supplied_source();
                 let stream = lease_stream(lease, digest, range)?;
                 if remote {
@@ -619,13 +662,6 @@ where
                     self.record_cached_read(stream.size);
                 }
                 Ok(Some(stream))
-            }
-            Ok(None) => {
-                let stream = self.read_slow(digest, range).await?;
-                if let Some(stream) = &stream {
-                    disk.stats().record_slow_read(stream.size);
-                }
-                Ok(stream)
             }
             Err(PortError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
@@ -847,7 +883,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::{FetchOutcome, ReadStats, TestQuota, Tiered};
-    use crate::disk::DiskCas;
+    use crate::disk::{DiskCas, WriteOutcome};
 
     struct TempDir {
         directory: tempfile::TempDir,
@@ -1289,7 +1325,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eager_read_streams_oversized_content_without_transient_storage() -> TestResult {
+    async fn competing_eager_streams_do_not_refetch_the_reserved_object() -> TestResult {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let root = TempDir::new()?;
+            let slow = Arc::new(MockSlowStore::default());
+            let first = slow.insert(b"first object");
+            let second = slow.insert(b"second object");
+            let disk = DiskCas::open(
+                root.path(),
+                second.size(),
+                crate::ScratchLedger::new(root.path().to_owned()),
+            )
+            .await?;
+            let tiered = Tiered::new(disk.clone(), Arc::clone(&slow));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            slow.set_read_gate(Arc::clone(&entered), Arc::clone(&release));
+            let mut first_read = Box::pin(tiered.read(first, ByteRange::FULL));
+            tokio::select! {
+                () = entered.notified() => {},
+                _ = &mut first_read => panic!("first GET escaped its gate"),
+            }
+            assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+            slow.clear_read_gate();
+            let mut second_body = tiered
+                .read(second, ByteRange::FULL)
+                .await?
+                .ok_or("second object was missing")?;
+            assert_eq!(slow.read_calls.load(Ordering::SeqCst), 2);
+            release.notify_one();
+            let mut first_body = first_read.await?.ok_or("first object was missing")?;
+
+            assert_eq!(slow.read_calls.load(Ordering::SeqCst), 2);
+            assert!(disk.pin_attempt(first, false).is_some());
+            assert!(disk.pin_attempt(second, false).is_none());
+            assert_eq!(
+                first_body.chunks.next().await.transpose()?.as_deref(),
+                Some(&b"first object"[..])
+            );
+            assert_eq!(
+                second_body.chunks.next().await.transpose()?.as_deref(),
+                Some(&b"second object"[..])
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn eager_read_streams_from_verified_transient_storage() -> TestResult {
         let dir = TempDir::new()?;
         let ledger = crate::ScratchLedger::new(dir.path().to_owned());
         let fast = DiskCas::open(dir.path(), 4, ledger.clone()).await?;
@@ -1302,7 +1386,7 @@ mod tests {
             .read(digest, ByteRange::FULL)
             .await?
             .ok_or("oversized slow object missing")?;
-        assert_eq!(ledger.store_usage().peak, 0);
+        assert_eq!(ledger.store_usage().peak, digest.size());
         assert_eq!(
             body.chunks.next().await.transpose()?.as_deref(),
             Some(&b"larger than the resident budget"[..])
@@ -1453,7 +1537,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_flight_fetch_adopts_a_concurrently_published_residency() -> TestResult {
+    async fn same_key_upload_leaves_an_in_flight_fetch_to_publish() -> TestResult {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             use vfs_mount::ContentLease as _;
 
@@ -1474,21 +1558,26 @@ mod tests {
                 result = &mut fetch => panic!("fetch escaped gate: {result:?}"),
             }
             assert_eq!(ledger.store_usage().promised, digest.size());
-            disk.write_with_mode(
-                digest,
-                BlobStream::from_bytes(Bytes::from_static(data)),
-                false,
-            )
-            .await?;
+            assert_eq!(
+                disk.write_with_mode(
+                    digest,
+                    BlobStream::from_bytes(Bytes::from_static(data)),
+                    false,
+                )
+                .await?,
+                WriteOutcome::Bypassed
+            );
+            assert_eq!(disk.resident_admission_metrics().sample().key_reserved, 1);
             let path = crate::blob_path(
                 disk.root(),
                 crate::CacheKey::new(digest, crate::BlobMode::Plain),
             );
-            let published = fs::metadata(path)?.ino();
+            assert!(!path.exists());
             release.notify_one();
 
             let lease = fetch.await?;
             assert!(lease.is_resident());
+            let published = fs::metadata(path)?.ino();
             assert_eq!(
                 fs::File::from(lease.fd().try_clone_to_owned()?)
                     .metadata()?
@@ -1496,6 +1585,7 @@ mod tests {
                 published
             );
             assert_eq!(slow.read_calls.load(Ordering::SeqCst), 1);
+            drop(lease);
             assert_eq!(
                 ledger.store_usage().promised + ledger.store_usage().owned,
                 0
@@ -1601,7 +1691,7 @@ mod tests {
         ));
         assert_eq!(slow.read_calls.load(Ordering::SeqCst), 0);
 
-        // Direct bypass streams directly into action directory with executable permissions.
+        // A verified backing is linked into the action directory with executable permissions.
         let action_bin = dir.path().join("work/attempt-1/bin/tool");
         let owned = tiered
             .fetch_direct_to(big_digest, &action_bin, true)
@@ -1619,7 +1709,7 @@ mod tests {
         // Fast `small_digest` remained untouched in `DiskCas`.
         assert!(fast.read(small_digest, ByteRange::FULL).await?.is_some());
 
-        // `ContentStore::read` also falls back to slow store when bypassed.
+        // `ContentStore::read` also supports a transient backing.
         let read_back = tiered
             .read(big_digest, ByteRange::FULL)
             .await?
@@ -1633,10 +1723,8 @@ mod tests {
     #[test]
     fn purged_store_error_maps_to_non_retryable_policy_denied() {
         let digest = Digest::from_bytes(b"purged");
-        let purged = super::map_store_error(
-            digest,
-            Arc::new(vfs_store::StoreError::Purged { generation: 42 }),
-        );
+        let purged =
+            super::map_store_error(digest, vfs_store::StoreError::Purged { generation: 42 });
         assert!(matches!(
             purged,
             PortError::Rejected {
@@ -1644,8 +1732,7 @@ mod tests {
                 ..
             }
         ));
-        let interrupted =
-            super::map_store_error(digest, Arc::new(vfs_store::StoreError::Interrupted));
+        let interrupted = super::map_store_error(digest, vfs_store::StoreError::Interrupted);
         assert!(matches!(interrupted, PortError::Unavailable { .. }));
     }
 }
