@@ -761,6 +761,48 @@ async fn eager_promotes_a_live_transient_without_another_get() {
     .unwrap();
 }
 
+#[test]
+fn scope_drains_last_transient_unlink() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(DEADLINE, async {
+            let (_root, source, store, quota) = open_store([(FIRST, good(FIRST))], 0).unwrap();
+            let first_scope = WorkScope::default();
+            let last_scope = WorkScope::default();
+            let first = store.acquire(FIRST, source.clone(), &first_scope).await.unwrap();
+            let last = store.acquire(FIRST, source.clone(), &last_scope).await.unwrap();
+            assert!(!first.is_resident() && !last.is_resident());
+            assert_eq!(source.0.gets(&FIRST), 1);
+
+            let (resume, blocked) = oneshot::channel();
+            let (started, ready) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = blocked.blocking_recv();
+            });
+            ready.await.unwrap();
+
+            drop(first);
+            assert!(poll!(Box::pin(first_scope.drain())).is_ready());
+            assert_eq!(quota.used(), FIRST.byte_len());
+            drop(last);
+            assert_eq!(quota.used(), FIRST.byte_len());
+            let mut drain = Box::pin(last_scope.drain());
+            assert!(poll!(&mut drain).is_pending(), "scope returned before transient cleanup");
+            resume.send(()).unwrap();
+            drain.await;
+            assert_eq!(quota.used(), 0);
+            blocker.await.unwrap();
+        })
+        .await
+        .unwrap();
+    });
+}
+
 #[tokio::test]
 async fn fdless_pin_retains_resident_charge_and_prevents_eviction() {
     tokio::time::timeout(DEADLINE, async {
