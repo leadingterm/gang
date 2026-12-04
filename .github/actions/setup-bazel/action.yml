@@ -13,6 +13,9 @@ inputs:
   compilation-mode:
     description: Bazel compilation mode (fastbuild for checks, opt for release bundles).
     default: fastbuild
+  pr-checkpoint:
+    description: PR preflight phase to restore from a prior attempt of this run.
+    default: ''
 runs:
   using: composite
   steps:
@@ -98,13 +101,44 @@ runs:
         echo "BAZEL_BASE_MANIFEST=$manifest" >> "$GITHUB_ENV"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: pr
-      if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && github.event_name == 'pull_request'
+      if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && github.event_name == 'pull_request' && inputs.pr-checkpoint == ''
       env:
         TAR_OPTIONS: --skip-old-files
       with:
         path: ${{ env.BAZEL_CACHE_SNAPSHOT }}
         key: ${{ env.BAZEL_DISK_CACHE_KEY }}
         restore-keys: ${{ steps.name.outputs.pr-run }}
+    - name: Find the latest phase checkpoint
+      id: checkpoint
+      if: inputs.pr-checkpoint != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt != 1
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PHASE: ${{ inputs.pr-checkpoint }}
+      run: |
+        set -euo pipefail
+        gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --paginate |
+          jq -sr --arg phase "$PHASE" --argjson attempt "$GITHUB_RUN_ATTEMPT" '
+            [.[].artifacts[] | select(.expired == false) as $artifact |
+              (try ($artifact.name | capture("^bazel-preflight-(?<phase>[a-z0-9-]+)-(?<attempt>[1-9][0-9]*)$"))) as $key |
+              select(($key.phase == $phase or $key.phase == "binary") and ($key.attempt | tonumber) < $attempt) |
+              {artifact: $artifact, own: ($key.phase == $phase), attempt: ($key.attempt | tonumber)}] |
+            max_by([.own, .attempt]) | .artifact // empty |
+            "id=\(.id)\nkey=\(.name)\nbytes=\(.size_in_bytes)"
+          ' >> "$GITHUB_OUTPUT"
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      if: steps.checkpoint.outputs.id != ''
+      with:
+        artifact-ids: ${{ steps.checkpoint.outputs.id }}
+        path: ${{ runner.temp }}/bazel-preflight-restore
+        github-token: ${{ github.token }}
+    - name: Overlay the phase checkpoint
+      if: steps.checkpoint.outputs.id != ''
+      shell: bash
+      run: |
+        mkdir -p -- "$BAZEL_CACHE_SNAPSHOT"
+        tar --zstd --extract --skip-old-files --no-overwrite-dir --no-same-owner --no-same-permissions \
+          -C "$BAZEL_CACHE_SNAPSHOT" -f "$RUNNER_TEMP/bazel-preflight-restore/bazel-preflight.tar.zst"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: restore
       if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && github.event_name != 'pull_request'
@@ -144,9 +178,12 @@ runs:
         RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
         BASE_KEY: ${{ steps.base.outputs.cache-matched-key }}
         PR_KEY: ${{ steps.pr.outputs.cache-matched-key }}
+        CHECKPOINT_KEY: ${{ steps.checkpoint.outputs.key }}
+        CHECKPOINT_BYTES: ${{ steps.checkpoint.outputs.bytes }}
       run: |
         echo "BAZEL_DISK_CACHE_SAVE=$SAVE" >> "$GITHUB_ENV"
         echo "BAZEL_CURRENT_CACHE_HIT=$CURRENT_CACHE_HIT" >> "$GITHUB_ENV"
         echo "Bazel caches restored: base=${BASE_KEY:-none}, PR=${PR_KEY:-none}, current=${RESTORED_KEY:-none}" | tee -a "$GITHUB_STEP_SUMMARY"
+        echo "Bazel phase checkpoint restored: ${CHECKPOINT_KEY:-none}, bytes=${CHECKPOINT_BYTES:-0}" | tee -a "$GITHUB_STEP_SUMMARY"
         echo "BAZEL_DISK_CACHE_EPOCH_SECONDS=$(date +%s)" >> "$GITHUB_ENV"
         touch "$BAZEL_DISK_CACHE_EPOCH"

@@ -12,6 +12,10 @@ set -euo pipefail
 printf 'lint %s\n' "$*" >> "$LOG"
 [[ ${FAIL_LINT:-0} != 1 ]]
 SH
+cat > "$scratch/repo/tools/check-ci-cache.sh" <<'SH'
+printf 'cache probe\n' >> "$LOG"
+[[ ${FAIL_PROBE:-0} != 1 ]]
+SH
 cat > "$scratch/repo/tools/ci_pr_targets.py" <<'PY'
 import os
 import sys
@@ -69,6 +73,7 @@ for shard in 1 2 3 4; do
 done
 cat > "$scratch/expected" <<'EOF'
 lint --portable
+cache probe
 selector base head
 bazel build
 selector base head
@@ -116,7 +121,7 @@ done <<'EOF'
 not json
 EOF
 export MANIFEST='{"lint":["//:root_clippy_test"],"unit":[],"build_binary":true}'
-for phase_failure in 'portable FAIL_LINT' 'binary FAIL_SELECTOR' 'binary FAIL_BAZEL' 'checks-1 FAIL_BAZEL'; do
+for phase_failure in 'portable FAIL_LINT' 'portable FAIL_PROBE' 'binary FAIL_SELECTOR' 'binary FAIL_BAZEL' 'checks-1 FAIL_BAZEL'; do
   read -r phase failure <<<"$phase_failure"
   : > "$LOG"
   if env "$failure=1" "$script" base head "$phase"; then
