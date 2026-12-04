@@ -207,6 +207,24 @@ impl ProcessExitQueue {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "macos")]
+pub(crate) fn wait_for_zombie(pid: rustix::process::Pid) -> io::Result<()> {
+    let id = pid.as_raw_pid().unsigned_abs();
+    let mut info = MaybeUninit::uninit();
+    let options = libc::WEXITED | libc::WNOWAIT;
+    loop {
+        // SAFETY: P_PID selects our child, and info can hold the returned siginfo_t.
+        if unsafe { libc::waitid(libc::P_PID, id, info.as_mut_ptr(), options) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn contains_signal(set: &libc::sigset_t, signal: libc::c_int) -> bool {
     // SAFETY: set points to a live initialized signal set; signal is passed by value.
     unsafe { libc::sigismember(ptr::from_ref(set), signal) == 1 }
