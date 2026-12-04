@@ -304,14 +304,19 @@ cp -pR "$scratch/repository-before" "$cold_stage"
 mkdir -p "$cold_stage/disk/ac/00" "$cold_stage/disk/cas/00"
 printf 'compiled action result\n' >"$cold_stage/disk/ac/00/$key1"
 printf 'compiled action output\n' >"$cold_stage/disk/cas/00/$key2"
-check 'cold PR stage fits by evicting cheap downloads first' "$cache" limit "$cold_stage" 65536
+cold_archive="$scratch/cold-pr.tar.zst"
+check 'cold PR stage fits by evicting cheap downloads first' "$cache" limit "$cold_stage" 65536 "$cold_archive"
 check 'cold PR keeps action result' test -f "$cold_stage/disk/ac/00/$key1"
 check 'cold PR keeps action output' test -f "$cold_stage/disk/cas/00/$key2"
 check 'cold PR drops repository checksum as a unit' test ! -e "$cold_stage/repository/content_addressable/sha256/$key1"
-check 'cold PR stage fits compressed budget' test "$(compressed_size "$cold_stage")" -le 65536
+check 'cold PR archive fits compressed budget' test "$(stat -c %s "$cold_archive")" -le 65536
+mkdir "$scratch/cold-archive-restored"
+check 'cold PR archive can be extracted' tar --zstd -xf "$cold_archive" -C "$scratch/cold-archive-restored"
+check 'cold PR archive contains exactly the pruned stage' diff -r "$cold_stage" "$scratch/cold-archive-restored"
 
 reject 'limit requires a budget' "$cache" limit "$scratch/limit-under-budget"
-reject 'limit rejects extra arguments' "$cache" limit "$scratch/limit-under-budget" 65536 extra
+reject 'limit rejects extra arguments' "$cache" limit "$scratch/limit-under-budget" 65536 "$scratch/unexpected.tar.zst" extra
+check 'invalid limit invocation creates no archive' test ! -e "$scratch/unexpected.tar.zst"
 reject 'limit rejects zero budget' "$cache" limit "$scratch/limit-under-budget" 0
 reject 'limit rejects negative budget' "$cache" limit "$scratch/limit-under-budget" -1
 reject 'limit rejects non-integer budget' "$cache" limit "$scratch/limit-under-budget" 1.5
