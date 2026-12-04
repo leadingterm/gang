@@ -10,6 +10,7 @@ use gang_types::{Ec2InstanceArn, InstanceId, NonZeroDuration};
 
 use crate::config::{AwsFleetOptions, Capacity, SpotFallback};
 use crate::errors::AwsError;
+use crate::fake_aws::FakeFailure;
 use crate::fleet_harness::{FLEET, Harness, fleet, fleet_with};
 
 #[tokio::test]
@@ -66,6 +67,61 @@ async fn successor_resumes_after_ambiguous_marker_before_detach() -> gang_testki
 #[tokio::test]
 async fn successor_terminates_one_orphan_after_ambiguous_detach() -> gang_testkit::TestResult {
     removal_survives_timeout("DetachInstances", TerminationMode::Replace).await
+}
+
+#[tokio::test]
+async fn ec2_not_found_detaches_without_decrementing_or_terminating() -> gang_testkit::TestResult {
+    let harness = Harness::start().await?;
+    let fleet = fleet(FLEET)?;
+    let instance = "i-0123456789abcdef0";
+    let worker = FleetIncarnation {
+        fleet: fleet.view().name.clone(),
+        instance: InstanceId::try_new(instance)?,
+        launched_at: Timestamp::from_rfc3339("2027-01-15T07:58:00Z")?,
+    };
+    harness.add_group(FLEET, 1, &[(instance, "InService")]);
+    let fence = gang_testkit::fence::valid_fence();
+    let intent = RemovalIntent {
+        epoch: LeaseEpoch::new(1),
+        mode: TerminationMode::ScaleIn,
+        cause: RemovalCause::Acknowledged,
+    };
+    assert_eq!(
+        harness
+            .fleets
+            .reconcile_removal(&fence, fleet.view(), &worker, intent)
+            .await?,
+        RemovalProgress::Pending
+    );
+    assert_eq!(harness.requests("DetachInstances"), 0);
+
+    harness.fail(
+        "DescribeInstances",
+        FakeFailure {
+            status: 400,
+            code: "InvalidInstanceID.NotFound",
+            message: "instance has been reclaimed",
+        },
+    );
+    assert_eq!(
+        harness
+            .fleets
+            .reconcile_removal(&fence, fleet.view(), &worker, intent)
+            .await?,
+        RemovalProgress::Pending
+    );
+    assert_eq!(harness.requests("DetachInstances"), 1);
+    assert_eq!(harness.desired(FLEET), Some(1));
+    assert_eq!(harness.requests("CreateTags"), 0);
+    assert_eq!(harness.requests("TerminateInstances"), 0);
+    assert_eq!(
+        harness
+            .fleets
+            .reconcile_removal(&fence, fleet.view(), &worker, intent)
+            .await?,
+        RemovalProgress::Removed
+    );
+    Ok(())
 }
 
 async fn removal_survives_timeout(

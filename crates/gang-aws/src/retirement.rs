@@ -1,5 +1,8 @@
+use std::sync::LazyLock;
+
 use aws_sdk_autoscaling::types::{AutoScalingGroup, AutoScalingInstanceDetails};
 use aws_sdk_ec2::error::ProvideErrorMetadata;
+use aws_sdk_ec2::operation::describe_instances::DescribeInstancesOutput;
 use aws_sdk_ec2::types::{Instance, InstanceStateName, Reservation, Tag};
 use aws_smithy_types::retry::RetryConfig;
 use gang_aws_sdk::call_error;
@@ -7,6 +10,7 @@ use gang_clock::{Clock, Timestamp};
 use gang_spi::{Fence, FleetIncarnation, RemovalIntent, RemovalProgress, TerminationMode};
 use gang_types::NonZeroDuration;
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 
 use crate::errors::AwsError;
 use crate::mutation::{self, MutationMetrics};
@@ -15,10 +19,12 @@ const MARKER_KEY: &str = "gang-retirement";
 const MARKER_VALUE: &str = "authorized";
 
 pub(crate) fn identity_mismatch() -> AwsError {
-    opentelemetry::global::meter("gang.control")
-        .u64_counter("gang.control.worker.identity_mismatches")
-        .build()
-        .add(1, &[KeyValue::new("reason", "provider")]);
+    static MISMATCHES: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        opentelemetry::global::meter("gang.control")
+            .u64_counter("gang.control.worker.identity_mismatches")
+            .build()
+    });
+    MISMATCHES.add(1, &[KeyValue::new("reason", "provider")]);
     tracing::warn!("worker fleet identity rejected");
     AwsError::RetirementIdentity
 }
@@ -46,16 +52,20 @@ impl Removal<'_> {
     ) -> Result<RemovalProgress, AwsError> {
         let id = worker.instance.as_str();
         let member = self.membership(id).await?;
-        let instance = self.instance(id).await?;
-        if let Some(instance) = &instance
+        let observation = self.describe_instance(id).await?;
+        let instance = observation.as_ref().and_then(|response| {
+            response
+                .reservations()
+                .iter()
+                .flat_map(Reservation::instances)
+                .find(|instance| instance.instance_id() == Some(id))
+        });
+        if let Some(instance) = instance
             && incarnation(instance) != Some(worker.launched_at)
         {
             return Err(identity_mismatch());
         }
         if let Some(member) = member {
-            let Some(instance) = instance else {
-                return Ok(RemovalProgress::Pending);
-            };
             let group = member
                 .auto_scaling_group_name()
                 .ok_or_else(|| AwsError::malformed("DescribeAutoScalingInstances", "group"))?;
@@ -68,10 +78,16 @@ impl Removal<'_> {
             if !matches!(lifecycle, "InService" | "Standby" | "Retained") {
                 return Ok(RemovalProgress::Pending);
             }
+            let Some(instance) = instance else {
+                if observation.is_none() {
+                    self.detach(fence, id, group, false).await?;
+                }
+                return Ok(RemovalProgress::Pending);
+            };
             let decrement = lifecycle == "InService"
                 && intent.mode == TerminationMode::ScaleIn
                 && self.can_decrement(group).await?;
-            if !is_gone(&instance) {
+            if !is_gone(instance) {
                 self.mark(fence, id).await?;
             }
             self.detach(fence, id, group, decrement).await?;
@@ -80,7 +96,7 @@ impl Removal<'_> {
         let Some(instance) = instance else {
             return Ok(RemovalProgress::Removed);
         };
-        if is_gone(&instance) {
+        if is_gone(instance) {
             return Ok(RemovalProgress::Removed);
         }
         self.mark(fence, id).await?;
@@ -106,14 +122,12 @@ impl Removal<'_> {
         }
     }
 
-    async fn instance(&self, id: &str) -> Result<Option<Instance>, AwsError> {
+    async fn describe_instance(
+        &self,
+        id: &str,
+    ) -> Result<Option<DescribeInstancesOutput>, AwsError> {
         match self.ec2.describe_instances().instance_ids(id).send().await {
-            Ok(response) => Ok(response
-                .reservations()
-                .iter()
-                .flat_map(Reservation::instances)
-                .find(|instance| instance.instance_id() == Some(id))
-                .cloned()),
+            Ok(response) => Ok(Some(response)),
             Err(error)
                 if error
                     .as_service_error()

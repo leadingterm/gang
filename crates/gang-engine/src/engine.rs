@@ -428,7 +428,8 @@ impl Engine {
     /// # Errors
     ///
     /// Returns [`PortError::Unavailable`] when the controller is not serving or control acquisition
-    /// times out, or [`PortError::Backend`] if `fleet` is unknown.
+    /// times out, or [`PortError::Backend`] if `fleet` is unknown. Returns [`PortError::Rejected`]
+    /// if retirement prevents the worker from resuming assignments.
     pub async fn set_draining(
         &self,
         fleet: &FleetName,

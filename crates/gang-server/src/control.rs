@@ -15,9 +15,9 @@ use gang_reconciler::{
 use gang_spi::{
     ExpiringRecordPort, Fence, FleetInfrastructureEvent, FleetMutationUnsettled, FleetSupply,
     InfrastructureEventKind, Insert, LeaseLapsed, PortError, ProvisionerPort, Record, RecordId,
-    RecordKey, RecordKind, RecordVersion, RecordedScalingEvent, RemovalCause, RemovalIntent,
-    ScalingAuditEvent, ScalingEventKind, SchedulerPort, SchedulerSnapshot, StateRepositoryPort,
-    Subject, WorkerRetirementPath, WorkerState,
+    RecordKey, RecordKind, RecordVersion, RecordedScalingEvent, Rejection, RemovalCause,
+    RemovalIntent, ScalingAuditEvent, ScalingEventKind, SchedulerPort, SchedulerSnapshot,
+    StateRepositoryPort, Subject, WorkerRetirementPath, WorkerState,
 };
 use gang_state::PassStatus;
 use gang_types::{FleetName, InstanceId, InstanceLifecycle, NonZeroDuration, WorkerId};
@@ -875,6 +875,13 @@ where
                 Err(PortError::NotFound(Subject::Worker(worker))) => {
                     tracing::debug!(worker = ?worker, "worker not found; skipping drain step");
                 }
+                Err(PortError::Rejected {
+                    reason: Rejection::WorkerRetiring,
+                    ..
+                }) => {
+                    self.step_outcomes
+                        .add(1, &step_outcome(&step.action, "refused", "worker_retiring"));
+                }
                 Err(PortError::Unavailable(error)) if error.is::<FleetMutationUnsettled>() => {}
                 Err(PortError::Unavailable(error))
                     if matches!(
@@ -1300,6 +1307,35 @@ mod tests {
             },
             gang_testkit::fence::valid_fence(),
         )
+    }
+
+    #[tokio::test]
+    async fn outstanding_retirement_refusal_is_not_audited_as_cancellation()
+    -> gang_testkit::TestResult {
+        let fleets = crate::test_support::fleets_of(vec![("first", 4)]);
+        let provisioner = gang_testkit::FakeProvisioner::default();
+        let scheduler = gang_testkit::FakeScheduler::new()?;
+        scheduler.refuse_drain_cancellations();
+        let repository = gang_testkit::FakeRepository::default();
+        let clock = crate::test_support::clock_at(1_000_000);
+        let instance = InstanceId::try_new("local-1")?;
+        let mut control = control(&fleets, &provisioner, &scheduler, &repository, &clock);
+        control.plan.steps = vec![PlanStep {
+            fleet: 0,
+            action: Action::CancelDrain(
+                gang_testkit::worker_on(&instance)?,
+                gang_reconciler::NeedCause::Demand,
+            ),
+        }];
+        assert_eq!(
+            control.apply_plan().await,
+            PassOutcome::Completed {
+                applied: 0,
+                failed: 0
+            }
+        );
+        assert!(repository.scaling_events().is_empty());
+        Ok(())
     }
 
     #[tokio::test]

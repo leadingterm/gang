@@ -19,8 +19,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::num::NonZeroU32;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures::stream::{self, BoxStream};
@@ -45,6 +45,7 @@ use gang_types::{
     NonZeroBytes, NonZeroDuration, WorkerId,
 };
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -694,10 +695,12 @@ pub(crate) fn authenticate_instance(
     match (bound_instance, caller.valid_until) {
         (Some(arn), Some(expires)) if arn.instance() == instance => Ok(Some((arn, expires))),
         (Some(_), _) => {
-            opentelemetry::global::meter("gang.control")
-                .u64_counter("gang.control.worker.identity_mismatches")
-                .build()
-                .add(1, &[KeyValue::new("reason", "register")]);
+            static MISMATCHES: LazyLock<Counter<u64>> = LazyLock::new(|| {
+                opentelemetry::global::meter("gang.control")
+                    .u64_counter("gang.control.worker.identity_mismatches")
+                    .build()
+            });
+            MISMATCHES.add(1, &[KeyValue::new("reason", "register")]);
             tracing::warn!("worker registration rejected: invalid instance proof");
             Err(Status::permission_denied(
                 WorkerInstanceMismatch.to_string(),

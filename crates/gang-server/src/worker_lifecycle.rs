@@ -28,6 +28,8 @@ pub(crate) struct Presence {
     pub(crate) live: HashSet<(FleetName, InstanceId)>,
 }
 
+type RecoveryKey = (FleetName, InstanceId, Timestamp);
+
 struct ObservedAbsence {
     since: Tick,
     stranded: Option<(RemovalCause, Tick)>,
@@ -46,6 +48,31 @@ impl ObservedAbsence {
         (reason == Some(previous_reason) && !elapsed.is_zero() && elapsed <= limit)
             .then_some((previous_reason, elapsed))
     }
+}
+
+fn observe_absence<'a>(
+    absence: &'a mut HashMap<RecoveryKey, ObservedAbsence>,
+    member: RecoveryKey,
+    presence: Option<&Presence>,
+    now: Tick,
+    freshness: Duration,
+) -> Option<(Tick, Timestamp, &'a mut ObservedAbsence)> {
+    let presence = presence?;
+    if now.saturating_duration_since(presence.at) > freshness {
+        return None;
+    }
+    if presence
+        .live
+        .contains(&(member.0.clone(), member.1.clone()))
+    {
+        absence.remove(&member);
+        return None;
+    }
+    let observation = absence.entry(member).or_insert(ObservedAbsence {
+        since: presence.at,
+        stranded: None,
+    });
+    Some((presence.at, presence.wall, observation))
 }
 
 fn stranded_reason(cause: RemovalCause) -> Option<&'static str> {
@@ -303,6 +330,7 @@ impl WorkerLifecycle {
         let mut ticks = Interval::new(self.clock.as_ref(), start, interval);
         let mut absent = HashMap::new();
         let mut observed = Vec::new();
+        let freshness = interval.get().saturating_mul(2);
         loop {
             ticks.tick().await;
             let mut current = HashSet::new();
@@ -321,27 +349,15 @@ impl WorkerLifecycle {
                         member.incarnation.launched_at,
                     );
                     current.insert(id.clone());
-                    let visible = presence.borrow().as_ref().map(|state| {
-                        (
-                            state.at,
-                            state.wall,
-                            state.live.contains(&(id.0.clone(), id.1.clone())),
-                        )
-                    });
-                    let Some((at, wall, false)) = visible else {
-                        absent.remove(&id);
+                    let Some((at, wall, observation)) = observe_absence(
+                        &mut absent,
+                        id,
+                        presence.borrow().as_ref(),
+                        self.clock.monotonic(),
+                        freshness,
+                    ) else {
                         continue;
                     };
-                    if self.clock.monotonic().saturating_duration_since(at)
-                        > interval.get().saturating_mul(2)
-                    {
-                        absent.remove(&id);
-                        continue;
-                    }
-                    let observation = absent.entry(id).or_insert(ObservedAbsence {
-                        since: at,
-                        stranded: None,
-                    });
                     let no_stream_for = at.saturating_duration_since(observation.since);
                     let stranded = match self
                         .recover(repository, member, wall, no_stream_for, grace)
@@ -354,7 +370,7 @@ impl WorkerLifecycle {
                         }
                     };
                     if let Some((cause, elapsed)) =
-                        observation.observe_stranded(stranded, at, interval.get().saturating_mul(2))
+                        observation.observe_stranded(stranded, at, freshness)
                         && let Some(reason) = stranded_reason(cause)
                     {
                         self.stranded_capacity
@@ -757,6 +773,62 @@ mod tests {
             },
             health,
         })
+    }
+
+    #[tokio::test]
+    async fn slow_control_pass_freezes_recovery_without_resetting_absence() -> TestResult {
+        let repository = FakeRepository::default();
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(200_000)));
+        let (lifecycle, _, _keeper) = term(&repository, &clock, "leader").await?;
+        let worker = member(RecoveryHealth::Healthy)?;
+        let key = (
+            worker.incarnation.fleet.clone(),
+            worker.incarnation.instance.clone(),
+            worker.incarnation.launched_at,
+        );
+        let mut absent = HashMap::new();
+        let freshness = Duration::from_secs(4);
+        let snapshot = || Presence {
+            at: clock.monotonic(),
+            wall: clock.wall(),
+            live: HashSet::new(),
+        };
+        let first = snapshot();
+        observe_absence(&mut absent, key.clone(), Some(&first), first.at, freshness)
+            .ok_or("initial absence was not observed")?;
+        clock.advance(GRACE.get() - Duration::from_secs(2));
+        let last = snapshot();
+        observe_absence(&mut absent, key.clone(), Some(&last), last.at, freshness)
+            .ok_or("absence was not observed before the slow pass")?;
+        clock.advance(Duration::from_secs(5));
+        assert!(
+            observe_absence(
+                &mut absent,
+                key.clone(),
+                Some(&last),
+                clock.monotonic(),
+                freshness
+            )
+            .is_none()
+        );
+
+        let fresh = snapshot();
+        let (at, wall, observation) =
+            observe_absence(&mut absent, key, Some(&fresh), fresh.at, freshness)
+                .ok_or("absence was not observed after the slow pass")?;
+        assert_eq!(
+            lifecycle
+                .recover(
+                    &repository,
+                    worker,
+                    wall,
+                    at.saturating_duration_since(observation.since),
+                    GRACE
+                )
+                .await?,
+            Some(RemovalCause::NeverRegistered)
+        );
+        Ok(())
     }
 
     #[tokio::test]

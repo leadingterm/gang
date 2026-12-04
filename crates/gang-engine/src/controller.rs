@@ -624,7 +624,8 @@ impl ControllerHandle {
     /// # Errors
     ///
     /// Returns [`PortError::Unavailable`] if the actor has stopped or enqueueing times out, or
-    /// [`PortError::Backend`] if `fleet` is unknown.
+    /// [`PortError::Backend`] if `fleet` is unknown. Returns [`PortError::Rejected`] if
+    /// retirement prevents the worker from resuming assignments.
     pub async fn set_draining(
         &self,
         fleet: &FleetName,
@@ -642,7 +643,6 @@ impl ControllerHandle {
         reply_rx
             .await
             .map_err(|_| PortError::unavailable(ControllerClosed))?
-            .map_err(PortError::backend)
     }
 
     /// Installs permanent physical replacement intent.

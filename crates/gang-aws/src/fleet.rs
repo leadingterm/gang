@@ -268,11 +268,13 @@ impl Fleets {
         if fleet.name != &worker.fleet {
             return Err(retirement::identity_mismatch());
         }
-        let mut pending = self.pending_removals.lock().await;
-        if pending
+        let unsettled = self
+            .pending_removals
+            .lock()
+            .await
             .get(&worker.instance)
-            .is_some_and(|(until, _)| self.clock.monotonic() < *until)
-        {
+            .is_some_and(|(until, _)| self.clock.monotonic() < *until);
+        if unsettled {
             return Ok(RemovalProgress::Pending);
         }
         let names = GroupNames::of(fleet);
@@ -290,6 +292,7 @@ impl Fleets {
                 names.iter().any(|owned| owned == group)
             })
             .await;
+        let mut pending = self.pending_removals.lock().await;
         if (result.is_ok() || matches!(&result, Err(AwsError::UnknownMutation { .. })))
             && let Some((_, operation)) = pending.remove(&worker.instance)
         {

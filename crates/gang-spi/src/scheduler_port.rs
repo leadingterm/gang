@@ -134,6 +134,7 @@ pub trait SchedulerPort: Send + Sync {
     /// # Errors
     ///
     /// [`PortError::Unavailable`] while the controller is not serving or acquisition times out.
+    /// [`PortError::Rejected`] when the worker cannot resume assignments because it is retiring.
     /// An acquisition timeout occurs before any control mutation starts. A backend error may
     /// occur when a connected worker could not be updated; a failed update retains the intent.
     async fn set_draining(

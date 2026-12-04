@@ -34,8 +34,8 @@ use gang_scheduler::{
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
     ExecutionTimes, Fence, FleetResourceCapacity, InputHydration, LearnedHistory, LeaseEpoch,
-    ListingLimits, Observation, ObservationSink, OperationAttribution, Origin, Phase,
-    RecordVersion, SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval,
+    ListingLimits, Observation, ObservationSink, OperationAttribution, Origin, Phase, PortError,
+    RecordVersion, Rejection, SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval,
     WorkerRetirementPath,
 };
 use gang_types::{
@@ -408,8 +408,8 @@ pub enum ControlMsg {
         instance: InstanceId,
         /// Desired draining state.
         draining: bool,
-        /// Reply channel reporting success or [`CordonError`].
-        reply: oneshot::Sender<Result<(), CordonError>>,
+        /// Reply channel reporting whether the drain intent was applied.
+        reply: oneshot::Sender<Result<(), PortError>>,
     },
     /// Permanently drain one instance for replacement.
     ReplaceInstance {
@@ -1174,13 +1174,14 @@ impl<C: Clock> ControllerActor<C> {
         fleet: &gang_types::FleetName,
         instance: &InstanceId,
         draining: bool,
-        reply: oneshot::Sender<Result<(), CordonError>>,
+        reply: oneshot::Sender<Result<(), PortError>>,
     ) {
         let res = if !draining && !self.can_cancel_drain(fleet, instance) {
-            Ok(())
+            Err(PortError::refused(Rejection::WorkerRetiring))
         } else {
             self.scheduler
                 .set_draining(now, fleet, instance, draining, &mut self.effects)
+                .map_err(PortError::backend)
         };
         self.drain_effects(now);
         let _ = reply.send(res);
@@ -2623,7 +2624,11 @@ mod tests {
         receiver.try_recv().expect("reply").expect("registered")
     }
 
-    fn set_draining(actor: &mut ControllerActor<TestClock>, key: WorkerKey, draining: bool) {
+    fn drain_reply(
+        actor: &mut ControllerActor<TestClock>,
+        key: WorkerKey,
+        draining: bool,
+    ) -> Result<(), PortError> {
         let worker = actor.scheduler.workers().get(key).expect("worker");
         let (reply, mut result) = oneshot::channel();
         actor.handle_control_msg(ControlMsg::SetDraining {
@@ -2632,7 +2637,21 @@ mod tests {
             draining,
             reply,
         });
-        result.try_recv().expect("reply").expect("set draining");
+        result.try_recv().expect("reply")
+    }
+
+    fn set_draining(actor: &mut ControllerActor<TestClock>, key: WorkerKey, draining: bool) {
+        drain_reply(actor, key, draining).expect("set draining");
+    }
+
+    fn assert_retiring(result: Result<(), PortError>) {
+        assert!(matches!(
+            result,
+            Err(PortError::Rejected {
+                reason: Rejection::WorkerRetiring,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -2662,7 +2681,7 @@ mod tests {
                 .drain
                 .is_cordoned()
         );
-        set_draining(&mut actor, worker.key, false);
+        assert_retiring(drain_reply(&mut actor, worker.key, false));
         assert!(
             !actor
                 .scheduler
@@ -2715,7 +2734,7 @@ mod tests {
         );
         let member = actor.scheduler.workers().get(worker.key).expect("worker");
         assert!(!actor.can_cancel_drain(&member.fleet_name, &member.instance));
-        set_draining(&mut actor, worker.key, false);
+        assert_retiring(drain_reply(&mut actor, worker.key, false));
         assert!(
             actor
                 .scheduler
@@ -2880,7 +2899,12 @@ mod tests {
                 actor.can_cancel_drain(&member.fleet_name, &member.instance),
                 !bound
             );
-            set_draining(&mut actor, worker.key, false);
+            let result = drain_reply(&mut actor, worker.key, false);
+            if bound {
+                assert_retiring(result);
+            } else {
+                result.expect("unconfirmed evacuation does not own drain intent");
+            }
             assert_eq!(
                 actor
                     .scheduler
