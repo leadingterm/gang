@@ -38,6 +38,29 @@ SH
 chmod +x "$scratch/repo/tools/lint.sh" "$scratch/bazel"
 export LOG="$scratch/log" BAZEL="$scratch/bazel" TMPDIR="$scratch/tmp"
 script="$scratch/repo/tools/ci-pr.sh"
+export MANIFEST='{"lint":["//bazel/opentofu/runner:runner_clippy_test","//crates/gang-e2e:local_clippy_test","//crates/gang-server:gang_server_clippy_test"],"unit":["//crates/gang-e2e:local_unit_test","//crates/gang-server:gang_server_unit_test"],"build_binary":true}'
+for phase in checks-1 checks-2 checks-3 checks-4 checks-fixtures; do
+  : > "$LOG"
+  "$script" base head "$phase"
+  awk '/^\/\// { print }' "$LOG" > "$scratch/$phase"
+done
+cat > "$scratch/expected-fixtures" <<'EOF'
+//bazel/opentofu/runner:runner_clippy_test
+//crates/gang-e2e:local_clippy_test
+//crates/gang-e2e:local_unit_test
+EOF
+cat > "$scratch/expected-regular" <<'EOF'
+//crates/gang-server:gang_server_clippy_test
+//crates/gang-server:gang_server_unit_test
+EOF
+cmp "$scratch/expected-fixtures" "$scratch/checks-fixtures"
+cat "$scratch/checks-"[1-4] | LC_ALL=C sort > "$scratch/regular"
+cmp "$scratch/expected-regular" "$scratch/regular"
+printf '//crates/gang-server:gang_server_clippy_test\n' > "$scratch/expected-checks-4"
+printf '//crates/gang-server:gang_server_unit_test\n' > "$scratch/expected-checks-1"
+cmp "$scratch/expected-checks-4" "$scratch/checks-4"
+cmp "$scratch/expected-checks-1" "$scratch/checks-1"
+: > "$LOG"
 export MANIFEST='{"lint":["//crate:crate_clippy_test","//crate:crate_rustfmt_test"],"unit":["//crate:crate_unit_test"],"build_binary":true}'
 "$script" base head portable
 "$script" base head binary
