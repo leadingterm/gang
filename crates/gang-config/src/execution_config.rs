@@ -6,12 +6,46 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionConfig {
+    /// Deprecated no-op retained to protect v0.4.9 workers during a rollout; remove in #173.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_links: Option<LegacyInputLinks>,
     /// How read-only input trees are staged into an action directory. Defaults to `bind`.
     #[serde(default)]
     pub input_trees: InputTrees,
     /// Public egress policy, required by fleets that grant network access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<gang_types::PublicEgressPolicy>,
+}
+
+impl ExecutionConfig {
+    /// Whether the validated configuration explicitly uses the deprecated `input_links` key.
+    #[must_use]
+    pub fn has_legacy_input_links(&self) -> bool {
+        self.input_links.is_some()
+    }
+
+    pub(crate) fn validate_input_links(&self) -> Result<(), InputLinksError> {
+        if self.input_links == Some(LegacyInputLinks::Keep) {
+            return Err(InputLinksError::Keep);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LegacyInputLinks {
+    Break,
+    Keep,
+}
+
+/// An unsafe value for the deprecated `execution.input_links` option.
+#[derive(Debug, thiserror::Error, gang_types::Fix)]
+pub enum InputLinksError {
+    /// Previous-version workers can share writable CAS inodes when `keep` is set.
+    #[error("execution.input_links = \"keep\" is unsafe for previous-version workers")]
+    #[fix("set [execution] input_links = \"break\" throughout the v0.4.10 rollout")]
+    Keep,
 }
 
 /// How read-only input trees are staged into an action directory.
