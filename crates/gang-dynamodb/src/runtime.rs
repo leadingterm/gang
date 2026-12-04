@@ -1,11 +1,18 @@
 //! Pooled connections opened by public traffic cannot lend data-runtime drivers to leases.
 
+use std::future::{self, Future};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use aws_credential_types::Credentials;
 use aws_sdk_dynamodb::config::{BehaviorVersion, Region};
+use aws_smithy_runtime_api::client::http::{
+    HttpClient as _, HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
+};
+use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::get;
@@ -18,7 +25,7 @@ use gang_testkit::{FakeDynamoDb, TestResult};
 use gang_types::{Identity, InstanceId, Principal, ProviderName};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::runtime::Handle;
+use tokio::runtime::{Handle, Id};
 use tokio::sync::oneshot;
 
 use crate::{DynamoDb, DynamoDbConfig, TableName};
@@ -50,27 +57,28 @@ async fn exercise(control: Handle, data: Handle) -> TestResult {
     let fake = FakeDynamoDb::start().await?;
     let now = Timestamp::from_unix_millis(1_800_000_000_000);
     let lease = acquire_setup_lease(&fake, control.clone(), now).await?;
-    let before = fake.connections();
-    let database = database(&fake, control, now)?;
+    let control_id = control.id();
+    let data_id = data.id();
+    let (events, recorded) = mpsc::channel();
+    let database = database(&fake, control, now, events)?;
     let public = public_listener(Arc::clone(&database), &data, now).await?;
-    // These real HTTP requests execute Host::observe's repository operation on the data runtime.
-    // They are the first calls on `database`, so they establish its shared SDK pooled socket.
     observe(public.address).await?;
-    observe(public.address).await?;
-    assert_eq!(
-        fake.connections() - before,
-        1,
-        "public metadata did not reuse its database connection"
-    );
-    // Let the single-threaded control runtime poll Hyper's connection driver so the socket is
-    // back in the idle pool before issuing the single-request lease renewal.
-    tokio::task::yield_now().await;
+    assert_runtime(&recorded, control_id, data_id);
     renew_while_stalled(&database, &data, &lease, now).await?;
-    assert_eq!(
-        fake.connections() - before,
-        1,
-        "renewal bypassed the existing pooled connection"
-    );
+    assert_runtime(&recorded, control_id, data_id);
+    // Hold public metadata's connection while renewal runs with the data runtime stalled.
+    let (arrival, release) = fake.hold_next_request();
+    let first = observe(public.address);
+    let second = async {
+        arrival.await?;
+        let result = renew_while_stalled(&database, &data, &lease, now).await;
+        let _ = release.send(());
+        result
+    };
+    let (first, second) = tokio::join!(first, second);
+    first?;
+    second?;
+    assert_runtime(&recorded, control_id, data_id);
     let _ = public.stop.send(());
     public.serving.await??;
     Ok(())
@@ -81,7 +89,8 @@ async fn acquire_setup_lease(
     control: Handle,
     now: Timestamp,
 ) -> TestResult<gang_spi::Lease> {
-    let setup = database(fake, control, now)?;
+    let (events, _recorded) = mpsc::channel();
+    let setup = database(fake, control, now, events)?;
     let candidate = setup
         .register_candidate(
             &ControllerId::new("controller"),
@@ -103,13 +112,78 @@ async fn acquire_setup_lease(
     Ok(lease)
 }
 
-fn database(fake: &FakeDynamoDb, control: Handle, now: Timestamp) -> TestResult<Arc<DynamoDb>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    Call,
+    Poll,
+}
+
+#[derive(Debug)]
+struct RecordingConnector {
+    inner: SharedHttpConnector,
+    events: mpsc::Sender<(Operation, Id)>,
+}
+
+impl HttpConnector for RecordingConnector {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let _ = self.events.send((Operation::Call, Handle::current().id()));
+        let mut response = self.inner.call(request);
+        let events = self.events.clone();
+        HttpConnectorFuture::new(future::poll_fn(move |context| {
+            let _ = events.send((Operation::Poll, Handle::current().id()));
+            Pin::new(&mut response).poll(context)
+        }))
+    }
+}
+
+fn assert_runtime(recorded: &mpsc::Receiver<(Operation, Id)>, control: Id, data: Id) {
+    let events: Vec<_> = recorded.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .any(|(operation, _)| *operation == Operation::Call),
+        "missing connector call"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(operation, _)| *operation == Operation::Poll),
+        "missing connector poll"
+    );
+    assert!(
+        events.iter().all(|(_, id)| *id == control),
+        "unexpected connector runtime: {events:?}"
+    );
+    assert!(events.iter().all(|(_, id)| *id != data));
+}
+
+fn database(
+    fake: &FakeDynamoDb,
+    control: Handle,
+    now: Timestamp,
+    events: mpsc::Sender<(Operation, Id)>,
+) -> TestResult<Arc<DynamoDb>> {
+    let tls = aws_smithy_http_client::tls::TlsContext::builder()
+        .with_trust_store(aws_smithy_http_client::tls::TrustStore::empty())
+        .build()?;
+    let sdk = aws_smithy_http_client::Builder::new()
+        .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
+            aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
+        ))
+        .tls_context(tls)
+        .build_https();
+    let inner = http_client_fn(move |settings, components| {
+        SharedHttpConnector::new(RecordingConnector {
+            inner: sdk.http_connector(settings, components),
+            events: events.clone(),
+        })
+    });
     let client = aws_sdk_dynamodb::Client::from_conf(
         aws_sdk_dynamodb::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
             .credentials_provider(Credentials::new("test", "test", None, None, "runtime-test"))
-            .http_client(gang_aws_sdk::http_client_on(control))
+            .http_client(gang_aws_sdk::http_client_on(control, inner))
             .endpoint_url(fake.endpoint().as_str())
             .build(),
     );

@@ -17,11 +17,20 @@ use aws_smithy_runtime_api::client::runtime_components::{
 use aws_smithy_types::config_bag::ConfigBag;
 use tokio::runtime::Handle;
 
-/// Builds a ring-backed HTTP pool whose I/O and connection drivers belong to `owner`.
-/// Requests may originate on another runtime without transferring ownership of pooled sockets.
+/// Builds a ring-backed SDK HTTP client without binding it to a runtime.
 #[must_use]
-pub fn http_client_on(owner: Handle) -> SharedHttpClient {
-    SharedHttpClient::new(OwnedClient::new(owner))
+pub fn default_http_client() -> SharedHttpClient {
+    aws_smithy_http_client::Builder::new()
+        .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
+            aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
+        ))
+        .build_https()
+}
+
+/// Runs a client's connector calls and polls in `owner`'s runtime context.
+#[must_use]
+pub fn http_client_on(owner: Handle, inner: SharedHttpClient) -> SharedHttpClient {
+    SharedHttpClient::new(OwnedClient { inner, owner })
 }
 
 /// Builds separate pools for two runtimes, selecting by the runtime making each request.
@@ -29,7 +38,16 @@ pub fn http_client_on(owner: Handle) -> SharedHttpClient {
 #[must_use]
 pub fn http_client_for_runtimes(first: Handle, second: Handle) -> SharedHttpClient {
     SharedHttpClient::new(RuntimeClients {
-        clients: [OwnedClient::new(first), OwnedClient::new(second)],
+        clients: [
+            OwnedClient {
+                inner: default_http_client(),
+                owner: first,
+            },
+            OwnedClient {
+                inner: default_http_client(),
+                owner: second,
+            },
+        ],
     })
 }
 
@@ -37,17 +55,6 @@ pub fn http_client_for_runtimes(first: Handle, second: Handle) -> SharedHttpClie
 struct OwnedClient {
     inner: SharedHttpClient,
     owner: Handle,
-}
-
-impl OwnedClient {
-    fn new(owner: Handle) -> Self {
-        let inner = aws_smithy_http_client::Builder::new()
-            .tls_provider(aws_smithy_http_client::tls::Provider::rustls(
-                aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
-            ))
-            .build_https();
-        Self { inner, owner }
-    }
 }
 
 impl HttpClient for OwnedClient {

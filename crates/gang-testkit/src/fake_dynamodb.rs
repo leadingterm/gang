@@ -3,7 +3,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use axum::{
     Json, Router,
@@ -32,7 +31,6 @@ pub enum FakeDynamoError {
 pub struct FakeDynamoDb {
     endpoint: Url,
     state: Arc<Mutex<StateData>>,
-    connections: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
@@ -42,8 +40,6 @@ impl FakeDynamoDb {
     /// # Errors
     /// Returns an error if the listener or endpoint URL cannot be created.
     pub async fn start() -> std::result::Result<Self, FakeDynamoError> {
-        use axum::serve::ListenerExt as _;
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = Url::parse(&format!("http://{}", listener.local_addr()?))?;
         let state = Arc::new(Mutex::new(StateData::default()));
@@ -51,18 +47,12 @@ impl FakeDynamoDb {
             .route("/", post(serve))
             .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
             .with_state(Arc::clone(&state));
-        let connections = Arc::new(AtomicU64::new(0));
-        let accepted = Arc::clone(&connections);
-        let listener = listener.tap_io(move |_| {
-            accepted.fetch_add(1, AtomicOrdering::Relaxed);
-        });
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
         Ok(Self {
             endpoint,
             state,
-            connections,
             task,
         })
     }
@@ -73,10 +63,18 @@ impl FakeDynamoDb {
         self.endpoint.clone()
     }
 
-    /// Number of accepted TCP connections, independently of the number of requests.
+    /// Holds the next request until released, reporting when it arrives.
     #[must_use]
-    pub fn connections(&self) -> u64 {
-        self.connections.load(AtomicOrdering::Relaxed)
+    pub fn hold_next_request(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, arrival) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        self.state.lock().hold = Some((entered, released));
+        (arrival, release)
     }
 
     /// Enables or disables HTTP 500 responses for all requests.
@@ -134,6 +132,10 @@ impl Drop for FakeDynamoDb {
 
 #[derive(Default)]
 struct StateData {
+    hold: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     db: Database,
     unavailable: bool,
     requests: u64,
@@ -148,6 +150,11 @@ async fn serve(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
+    let hold = state.lock().hold.take();
+    if let Some((entered, released)) = hold {
+        let _ = entered.send(());
+        let _ = released.await;
+    }
     let mut state = state.lock();
     state.requests = state.requests.saturating_add(1);
     if state
@@ -1316,7 +1323,6 @@ mod tests {
                 queries: 3,
                 ..StateData::default()
             })),
-            connections: Arc::new(AtomicU64::new(0)),
             task: tokio::spawn(std::future::pending()),
         };
         assert!(fake.item("missing", "p", "one").is_none());
