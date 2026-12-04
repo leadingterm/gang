@@ -59,6 +59,7 @@ setup_case() {
   export HOME="$case_dir/home" RUNNER_TEMP="$case_dir/runner"
   export BAZEL_DISK_CACHE="$HOME/.cache/bazel-disk"
   export BAZEL_REPOSITORY_CACHE="$HOME/.cache/bazel-repository"
+  export BAZEL_CACHE_SNAPSHOT="$HOME/.cache/bazel-snapshot"
   export GITHUB_OUTPUT="$case_dir/output" GITHUB_STEP_SUMMARY="$case_dir/summary"
   export GITHUB_ENV="$case_dir/env"
   export MERGE_PATH="$case_dir/download" MODE=merge SNAPSHOT_BUDGET=1000000
@@ -88,18 +89,19 @@ run_prepare() {
 }
 
 assert_snapshot() {
+  local disk="$BAZEL_CACHE_SNAPSHOT/disk" repository="$BAZEL_CACHE_SNAPSHOT/repository"
   [[ $(<"$GITHUB_OUTPUT") == $'has-snapshot=false\nhas-snapshot=true' ]]
-  cmp "$fixture/disk/ac/00/$key1" "$BAZEL_DISK_CACHE/ac/00/$key1"
+  cmp "$fixture/disk/ac/00/$key1" "$disk/ac/00/$key1"
   cmp "$fixture/repository/content_addressable/sha256/$key2/file" \
-    "$BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key2/file"
+    "$repository/content_addressable/sha256/$key2/file"
   cmp "$fixture/repository/content_addressable/sha256/$key2/id-test" \
-    "$BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key2/id-test"
-  [[ $(<"$BAZEL_DISK_CACHE/cas/00/$key3") == 'used restored CAS' ]]
-  [[ -f $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key3/file ]]
-  [[ -f $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key3/id-used ]]
-  [[ ! -e $BAZEL_DISK_CACHE/cas/00/$key4 ]]
-  [[ ! -e $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key4 ]]
-  [[ ! -e $BAZEL_DISK_CACHE/live-base ]]
+    "$repository/content_addressable/sha256/$key2/id-test"
+  [[ $(<"$disk/cas/00/$key3") == 'used restored CAS' ]]
+  [[ -f $repository/content_addressable/sha256/$key3/file ]]
+  [[ -f $repository/content_addressable/sha256/$key3/id-used ]]
+  [[ ! -e $disk/cas/00/$key4 ]]
+  [[ ! -e $repository/content_addressable/sha256/$key4 ]]
+  [[ ! -e $disk/live-base && -f $BAZEL_DISK_CACHE/live-base ]]
 }
 
 zero="$scratch/zero"
@@ -147,8 +149,8 @@ printf '%s\0' "disk/cas/00/$key5" >>"$five/download/bazel-working-set-x86-lint/u
 printf '%s\0' "repository/content_addressable/sha256/$key6/file" >>"$five/download/bazel-working-set-x86-4/used"
 run_prepare "$five"
 assert_snapshot
-[[ $(<"$BAZEL_DISK_CACHE/cas/00/$key5") == 'lint output' ]]
-[[ $(<"$BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key6/file") == 'shard output' ]]
+[[ $(<"$BAZEL_CACHE_SNAPSHOT/disk/cas/00/$key5") == 'lint output' ]]
+[[ $(<"$BAZEL_CACHE_SNAPSHOT/repository/content_addressable/sha256/$key6/file") == 'shard output' ]]
 
 trusted="$scratch/trusted"
 mkdir -p "$trusted/download"
@@ -159,11 +161,11 @@ printf '%s\0' "disk/cas/00/$key3" \
 export BAZEL_BASE_MANIFEST="$trusted/base"
 bash -euo pipefail "$body"
 [[ $(<"$GITHUB_OUTPUT") == $'has-snapshot=false\nhas-snapshot=true' ]]
-[[ -f $BAZEL_DISK_CACHE/ac/00/$key1 ]]
-[[ -f $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key2/file ]]
-[[ ! -e $BAZEL_DISK_CACHE/cas/00/$key3 ]]
-[[ ! -e $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key3 ]]
-[[ ! -e $BAZEL_DISK_CACHE/cas/00/$key4 ]]
+[[ -f $BAZEL_CACHE_SNAPSHOT/disk/ac/00/$key1 ]]
+[[ -f $BAZEL_CACHE_SNAPSHOT/repository/content_addressable/sha256/$key2/file ]]
+[[ ! -e $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$key3 ]]
+[[ ! -e $BAZEL_CACHE_SNAPSHOT/repository/content_addressable/sha256/$key3 ]]
+[[ ! -e $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$key4 ]]
 
 metadata="$scratch/metadata"
 for child in shard-a shard-b; do

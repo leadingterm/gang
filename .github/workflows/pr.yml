@@ -19,6 +19,10 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [portable, binary, checks-1, checks-2, checks-3, checks-4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,19 +30,27 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-nix
+        with:
+          cache-save: ${{ matrix.phase == 'binary' }}
       - uses: ./.github/actions/setup-bazel
         with:
           cache-job: linux-x86_64
+          restore-only: ${{ matrix.phase != 'binary' }}
       - name: Run PR preflight
         timeout-minutes: 24
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.sha }}
+          PHASE: ${{ matrix.phase }}
         run: |
-          tools/ci-pr.sh "$BASE" "$HEAD"
-          echo 'PR preflight passed: portable lint, build, generated Clippy/rustfmt and affected unit tests. Full platform and E2E coverage runs in the merge queue.' >> "$GITHUB_STEP_SUMMARY"
+          timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh "$BASE" "$HEAD" "$PHASE"
+          printf 'PR preflight %s passed. Full platform and E2E coverage runs in the merge queue.\n' "$PHASE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check x86 disk-cache action digests
+        if: matrix.phase == 'portable'
+        timeout-minutes: 20
+        run: bash tools/check-ci-cache.sh
       - name: Save the Bazel cache
-        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        if: always() && matrix.phase == 'binary' && github.event.pull_request.head.repo.full_name == github.repository
         uses: ./.github/actions/save-bazel-cache
         with:
           mode: save

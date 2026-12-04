@@ -3,6 +3,7 @@
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
+cd "$script_dir/.."
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/gang-ci-cache-policy.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 scratch=$(cd "$scratch" && pwd -P)
@@ -25,6 +26,7 @@ translate() {
   expr=${expr//github.repository/"\"\$REPO\""}
   expr=${expr//github.job/"\"\$JOB\""}
   expr=${expr//runner.arch/"\"\$ARCH\""}
+  expr=${expr//matrix.phase/"\"\$PHASE\""}
   expr=${expr//env.BAZEL_CACHE_JOB/"\"\$BAZEL_CACHE_JOB\""}
   expr=${expr//env.BAZEL_CURRENT_CACHE_HIT/"\"\$CURRENT_CACHE_HIT\""}
   expr=${expr//env.BAZEL_DISK_CACHE_SAVE/"\"\$SAVE\""}
@@ -90,6 +92,8 @@ configure_body="$scratch/configure-bazel.sh"
 yq -er '.runs.steps[] | select(.name == "Configure Bazel for this runner") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$configure_body"
 name_body="$scratch/name-bazel.sh"
 yq -er '.runs.steps[] | select(.id == "name") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$name_body"
+restore_body="$scratch/install-snapshot.sh"
+yq -er '.runs.steps[] | select(.name == "Record restored Bazel cache") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$restore_body"
 bazel_base=$(yq -er '.runs.steps[] | select(.id == "base") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
 bazel_pr=$(yq -er '.runs.steps[] | select(.id == "pr") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
 bazel_restore=$(yq -er '.runs.steps[] | select(.id == "restore") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
@@ -127,33 +131,53 @@ check() {
   fi
 }
 
-partial_snapshot() (
-  cd "$script_dir/.."
-  export HOME="$scratch/snapshot-$STATUS" RUNNER_TEMP="$scratch/snapshot-$STATUS/tmp"
-  export BAZEL_DISK_CACHE="$HOME/.cache/bazel-disk" BAZEL_REPOSITORY_CACHE="$HOME/.cache/bazel-repository"
-  export BAZEL_BASE_MANIFEST="$RUNNER_TEMP/base" BAZEL_RESTORED_MANIFEST="$RUNNER_TEMP/restored"
-  export GITHUB_OUTPUT="$RUNNER_TEMP/output" GITHUB_STEP_SUMMARY="$RUNNER_TEMP/summary"
-  export BAZEL_DISK_CACHE_EPOCH_SECONDS=1704067200 BAZEL_DISK_CACHE_KEY=pr-attempt SNAPSHOT_BUDGET=
-  local baseline previous current
+partial_snapshot() {
+  local -x HOME="$scratch/snapshot-$STATUS" RUNNER_TEMP="$scratch/snapshot-$STATUS/tmp"
+  local -x BAZEL_DISK_CACHE="$HOME/.cache/bazel-disk" BAZEL_REPOSITORY_CACHE="$HOME/.cache/bazel-repository"
+  local -x BAZEL_CACHE_SNAPSHOT="$HOME/.cache/bazel-snapshot"
+  local -x BAZEL_BASE_MANIFEST="$RUNNER_TEMP/base" BAZEL_RESTORED_MANIFEST="$RUNNER_TEMP/restored"
+  local -x GITHUB_OUTPUT="$RUNNER_TEMP/output" GITHUB_STEP_SUMMARY="$RUNNER_TEMP/summary"
+  local -x BAZEL_DISK_CACHE_EPOCH_SECONDS=1704067200 BAZEL_DISK_CACHE_KEY=pr-attempt SNAPSHOT_BUDGET=4096
+  local baseline previous current archive
   printf -v baseline '%064x' 1
   printf -v previous '%064x' 2
   printf -v current '%064x' 3
-  mkdir -p "$RUNNER_TEMP" "$BAZEL_DISK_CACHE/cas/00"
+  printf -v archive '%064x' 4
+  mkdir -p "$RUNNER_TEMP" "$BAZEL_DISK_CACHE/cas/00" "$BAZEL_DISK_CACHE/ac/00"
   printf baseline >"$BAZEL_DISK_CACHE/cas/00/$baseline"
-  printf previous >"$BAZEL_DISK_CACHE/cas/00/$previous"
-  touch -t 202312300000 "$BAZEL_DISK_CACHE/cas/00/$previous"
+  printf previous >"$BAZEL_DISK_CACHE/ac/00/$previous"
+  touch -t 202312300000 "$BAZEL_DISK_CACHE/ac/00/$previous"
   printf 'disk/cas/00/%s\0' "$baseline" >"$BAZEL_BASE_MANIFEST"
   tools/ci-cache.sh manifest "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" >"$BAZEL_RESTORED_MANIFEST"
   MODE=save bash "$bazel_prepare_body" >&2 || return 1
   [[ $(cat "$GITHUB_OUTPUT") == has-snapshot=false ]] || return 1
-  export RUNNER_TEMP="$HOME/retry"
+  RUNNER_TEMP="$HOME/retry"
   mkdir "$RUNNER_TEMP"
   : >"$GITHUB_OUTPUT"
   printf current >"$BAZEL_DISK_CACHE/cas/00/$current"
+  local checksum="$BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$archive"
+  mkdir -p "$checksum"
+  python3 -c 'import hashlib, sys; sys.stdout.buffer.write(b"".join(hashlib.sha256(str(index).encode()).digest() for index in range(256)))' >"$checksum/file"
+  printf marker >"$checksum/id-test"
   MODE=save bash "$bazel_prepare_body" >&2 || return 1
   grep -qx 'has-snapshot=true' "$GITHUB_OUTPUT" &&
-    [[ ! -e $BAZEL_DISK_CACHE/cas/00/$baseline && -f $BAZEL_DISK_CACHE/cas/00/$previous && -f $BAZEL_DISK_CACHE/cas/00/$current ]]
-)
+    [[ -f $BAZEL_DISK_CACHE/cas/00/$baseline && -f $BAZEL_DISK_CACHE/ac/00/$previous && -f $BAZEL_DISK_CACHE/cas/00/$current ]] &&
+    [[ -f $checksum/file && ! -e $BAZEL_CACHE_SNAPSHOT/repository/content_addressable/sha256/$archive ]] &&
+    [[ ! -e $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$baseline && -f $BAZEL_CACHE_SNAPSHOT/disk/ac/00/$previous && -f $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$current ]]
+}
+
+install_snapshot() {
+  local -x HOME="$scratch/install" RUNNER_TEMP="$scratch/install/tmp" GITHUB_ENV="$scratch/install/env" BASE_PRESENT=true
+  local -x BAZEL_DISK_CACHE="$HOME/.cache/bazel-disk" BAZEL_REPOSITORY_CACHE="$HOME/.cache/bazel-repository"
+  local -x BAZEL_CACHE_SNAPSHOT="$HOME/.cache/bazel-snapshot"
+  local key
+  printf -v key '%064x' 1
+  mkdir -p "$RUNNER_TEMP" "$BAZEL_CACHE_SNAPSHOT/disk/ac/00" "$BAZEL_CACHE_SNAPSHOT/repository/content_addressable/sha256/$key"
+  printf action >"$BAZEL_CACHE_SNAPSHOT/disk/ac/00/$key"
+  printf archive >"$BAZEL_CACHE_SNAPSHOT/repository/content_addressable/sha256/$key/file"
+  bash -euc 'nix() { shift 2; "$@"; }; source "$1"' bash "$restore_body"
+  [[ ! -e $BAZEL_CACHE_SNAPSHOT && -f $BAZEL_DISK_CACHE/ac/00/$key && -f $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key/file ]]
+}
 
 check_current_hit() {
   local expected=$1 actual output name value emitted=missing
@@ -252,6 +276,7 @@ export JOB=cache-x86_64 BAZEL_CACHE_JOB=linux-x86_64
 export CACHE_HIT=false PR_CACHE_HIT=false RESTORE_ONLY=false CACHE_SAVE=true CACHE_SHELL=
 export STATUS=success SHUTDOWN_OUTCOME=success PREPARE_OUTCOME=success HAS_SNAPSHOT=true
 export MODE=save PRUNE=true VALIDATE_OUTCOME=success SAVE=true
+export PHASE=binary
 
 mkdir "$scratch/bazel-home"
 for event_mode in 'pull_request fastbuild ci' 'merge_group fastbuild ci' 'merge_group opt release' 'push fastbuild ci' 'push opt release'; do
@@ -292,14 +317,17 @@ done
 for STATUS in failure cancelled; do
   HEAD_REPO=$REPO SAVE=true MODE=save PRUNE=true VALIDATE_OUTCOME=success
   check "Same-repo PR runs save after $STATUS" "$preflight_save" true
+  PHASE=checks-1
+  check "Read-only PR test shard skips save after $STATUS" "$preflight_save" false
+  PHASE=binary
   check "Bazel shuts down before saving after $STATUS" "$bazel_shutdown" true
   check "Bazel prepares a partial snapshot after $STATUS" "$bazel_prepare" true
   check "Bazel uploads a partial PR snapshot after $STATUS" "$bazel_save" true
   if partial_snapshot >"$scratch/snapshot-output" 2>&1; then
-    check "Partial $STATUS snapshot keeps earlier and new PR progress, not the baseline" true true
+    check "Partial $STATUS snapshot keeps earlier AC and new CAS ahead of repository archives" true true
   else
     cat "$scratch/snapshot-output" >&2
-    check "Partial $STATUS snapshot keeps earlier and new PR progress, not the baseline" false true
+    check "Partial $STATUS snapshot keeps earlier AC and new CAS ahead of repository archives" false true
   fi
   HAS_SNAPSHOT=false
   check "Bazel skips the upload without a snapshot after $STATUS" "$bazel_save" false
@@ -310,6 +338,11 @@ for STATUS in failure cancelled; do
   check "Fork PR skips save after $STATUS" "$preflight_save" false
 done
 STATUS=success HEAD_REPO=$REPO
+if install_snapshot; then
+  check 'Bazel installs the restored cache and frees its staging path' true true
+else
+  check 'Bazel installs the restored cache and frees its staging path' false true
+fi
 
 check 'Bazel same-repository PR saves' "$bazel" true
 check 'Nix same-repository PR saves' "$nix" true

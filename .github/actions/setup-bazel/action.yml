@@ -46,6 +46,7 @@ runs:
         {
           echo "BAZEL_DISK_CACHE=$HOME/.cache/bazel-disk"
           echo "BAZEL_REPOSITORY_CACHE=$HOME/.cache/bazel-repository"
+          echo "BAZEL_CACHE_SNAPSHOT=$HOME/.cache/bazel-snapshot"
           echo "BAZEL_DISK_CACHE_KEY=$platform-$scope-$INPUTS-$suffix"
           echo "BAZEL_CACHE_JOB=$CACHE_JOB"
           echo "BAZEL_CONFIG=$config"
@@ -85,9 +86,7 @@ runs:
       id: base
       if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && github.event_name == 'pull_request'
       with:
-        path: |
-          ${{ env.BAZEL_DISK_CACHE }}
-          ${{ env.BAZEL_REPOSITORY_CACHE }}/content_addressable
+        path: ${{ env.BAZEL_CACHE_SNAPSHOT }}
         key: ${{ steps.name.outputs.default-inputs }}baseline
         restore-keys: |
           ${{ steps.name.outputs.default-inputs }}
@@ -97,7 +96,7 @@ runs:
       shell: bash
       run: |
         manifest="$RUNNER_TEMP/bazel-base-manifest"
-        nix develop -c tools/ci-cache.sh manifest "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" > "$manifest"
+        nix develop -c tools/ci-cache.sh manifest "$BAZEL_CACHE_SNAPSHOT/disk" "$BAZEL_CACHE_SNAPSHOT/repository" > "$manifest"
         echo "BAZEL_BASE_MANIFEST=$manifest" >> "$GITHUB_ENV"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: pr
@@ -105,9 +104,7 @@ runs:
       env:
         TAR_OPTIONS: --skip-old-files
       with:
-        path: |
-          ${{ env.BAZEL_DISK_CACHE }}
-          ${{ env.BAZEL_REPOSITORY_CACHE }}/content_addressable
+        path: ${{ env.BAZEL_CACHE_SNAPSHOT }}
         key: ${{ env.BAZEL_DISK_CACHE_KEY }}
         restore-keys: |
           ${{ steps.name.outputs.pr-revision }}
@@ -117,9 +114,7 @@ runs:
       id: restore
       if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && github.event_name != 'pull_request'
       with:
-        path: |
-          ${{ env.BAZEL_DISK_CACHE }}
-          ${{ env.BAZEL_REPOSITORY_CACHE }}/content_addressable
+        path: ${{ env.BAZEL_CACHE_SNAPSHOT }}
         key: ${{ env.BAZEL_DISK_CACHE_KEY }}
         restore-keys: |
           ${{ steps.name.outputs.default-inputs }}
@@ -130,6 +125,15 @@ runs:
       env:
         BASE_PRESENT: ${{ steps.base.outputs.cache-matched-key != '' }}
       run: |
+        if [[ -d $BAZEL_CACHE_SNAPSHOT ]]; then
+          if [[ -d $BAZEL_CACHE_SNAPSHOT/disk ]]; then
+            mv -T -- "$BAZEL_CACHE_SNAPSHOT/disk" "$BAZEL_DISK_CACHE"
+          fi
+          if [[ -d $BAZEL_CACHE_SNAPSHOT/repository ]]; then
+            mv -T -- "$BAZEL_CACHE_SNAPSHOT/repository" "$BAZEL_REPOSITORY_CACHE"
+          fi
+          rmdir -- "$BAZEL_CACHE_SNAPSHOT"
+        fi
         manifest="$RUNNER_TEMP/bazel-restored-manifest"
         nix develop -c tools/ci-cache.sh manifest "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" > "$manifest"
         echo "BAZEL_RESTORED_MANIFEST=$manifest" >> "$GITHUB_ENV"
