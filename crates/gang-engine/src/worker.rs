@@ -1514,7 +1514,9 @@ fn runner_error_status(error: &RunnerError) -> rpc_proto::Status {
         | RunnerError::InvalidReadOnlyTree { .. }
         | RunnerError::InvalidWorkingDirectory { .. } => rpc_proto::Code::InvalidArgument,
         RunnerError::Io(_)
-        | RunnerError::Limits
+        | RunnerError::LimitsSetup { .. }
+        | RunnerError::UsageRead { .. }
+        | RunnerError::Wrapper { .. }
         | RunnerError::Spawn { .. }
         | RunnerError::Wait { .. } => rpc_proto::Code::Unavailable,
     };
@@ -1669,7 +1671,15 @@ pub(crate) mod tests {
     #[test]
     fn runner_infrastructure_failures_produce_unavailable_completions() {
         let errors = [
-            RunnerError::Limits,
+            RunnerError::LimitsSetup {
+                cause: "setup failed".into(),
+            },
+            RunnerError::UsageRead {
+                cause: "usage unavailable".into(),
+            },
+            RunnerError::Wrapper {
+                cause: "no sandbox result".into(),
+            },
             RunnerError::Io(gang_os::PathIo::new(
                 "prepare sandbox",
                 Path::new("/test/sandbox"),
@@ -1763,6 +1773,11 @@ pub(crate) mod tests {
             let count: usize = count.parse()?;
             std::io::stderr().lock().write_all(&vec![b'x'; count])?;
         }
+        let path =
+            std::env::var_os(gang_spi::SIDE_CHANNEL_FILE_ENV).ok_or("missing report path")?;
+        let report =
+            gang_spi::ActionReport::new(gang_spi::ReportedAction::ActionExited { code: 0 }, None);
+        fs::write(path, report.encode()?)?;
         WRITE_OUTPUT_CHILD.complete();
         Ok(())
     }

@@ -1,18 +1,13 @@
 //! The `gang exec` handler: runs one action in its configured sandbox.
 //!
-//! The action owns stdout and stderr. The handler reports wrapper errors to stderr and uses a
-//! distinct exit status for retryable limits failures on the worker link. The executor owns the
-//! action runtime.
+//! The action owns stdout and stderr. The handler reports wrapper errors to stderr; the executor
+//! owns the action runtime and the worker report.
 
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::ExitCode;
 
-use gang_exec::ExecError;
-use gang_spi::{EXEC_LINK_NAME, LIMITS_FAILURE_EXIT_CODE};
-
-use crate::errors::{MainError, Result};
-use crate::output::Output;
+use crate::errors::Result;
 use crate::plugins::{Limits, Plugins, Sandbox};
 
 /// Runs `argv` in the sandbox described beside `entrypoint` and returns the action's exit status.
@@ -23,24 +18,6 @@ pub(crate) fn run(entrypoint: &Path, argv: &[OsString]) -> Result<ExitCode> {
         |key, plugin, context| Sandbox::build(key, plugin, context).map_err(|error| error.source),
         |config, context| Limits::build(config, context).map_err(|error| error.source),
     )?)
-}
-
-/// Runs the worker link and preserves the distinction between action exits and limits failures.
-pub(crate) fn run_link(entrypoint: &Path, argv: &[OsString]) -> ExitCode {
-    match run(entrypoint, argv) {
-        Ok(code) => code,
-        Err(error) => {
-            let fallback = Output::from_environment().failure(EXEC_LINK_NAME, &error);
-            if matches!(
-                error,
-                MainError::Exec(ExecError::Limits(_) | ExecError::LimitsUsage(_))
-            ) {
-                ExitCode::from(LIMITS_FAILURE_EXIT_CODE)
-            } else {
-                fallback
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -76,18 +53,21 @@ mod worker_link_tests {
     use std::process::ExitCode;
     use std::time::Duration;
 
-    use gang_spi::{EXEC_LINK_NAME, LIMITS_FAILURE_EXIT_CODE};
+    use gang_spi::{ActionReport, EXEC_LINK_NAME, ReportedAction, SIDE_CHANNEL_FILE_ENV};
     use gang_testkit::{ChildTest, TestResult};
 
     const MISSING_POOL: ChildTest =
         ChildTest::new("exec_command::worker_link_tests::missing_pool_child");
 
     #[tokio::test]
-    async fn action_without_a_worker_pool_exits_with_retryable_status() -> TestResult {
+    async fn action_without_a_worker_pool_reports_limits_setup_failure() -> TestResult {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let working = root.join("attempt/work");
         fs::create_dir_all(&working)?;
+        let channel = root.join(".side_channels/attempt");
+        fs::create_dir_all(&channel)?;
+        let report = channel.join("report");
         let link = root.join(EXEC_LINK_NAME);
         fs::write(
             root.join("sandbox.toml"),
@@ -99,10 +79,15 @@ mod worker_link_tests {
         command
             .env_clear()
             .env("TEST_EXEC_LINK", link)
+            .env(SIDE_CHANNEL_FILE_ENV, &report)
             .current_dir(working)
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(15), command.output()).await??;
         MISSING_POOL.assert_completed(&output);
+        assert!(matches!(
+            ActionReport::decode(&fs::read(report)?)?.outcome,
+            ReportedAction::LimitsSetupFailed { cause } if !cause.is_empty()
+        ));
         Ok(())
     }
 
@@ -111,7 +96,7 @@ mod worker_link_tests {
     fn missing_pool_child() -> TestResult {
         let link = std::env::var_os("TEST_EXEC_LINK").ok_or("missing exec link")?;
         let status = crate::dispatch::run(&[link, "nonexistent-action".into()]);
-        assert_eq!(status, ExitCode::from(LIMITS_FAILURE_EXIT_CODE));
+        assert_eq!(status, ExitCode::FAILURE);
         MISSING_POOL.complete();
         Ok(())
     }

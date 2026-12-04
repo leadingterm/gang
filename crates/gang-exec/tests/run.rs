@@ -15,12 +15,12 @@ use gang_config::{ExecutionConfig, SandboxFile};
 use gang_exec::{ExecError, Invocation, run_with};
 use gang_spi::{
     ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, ActionLimits,
-    ActionLimitsPort, ActionMemoryPool, ActionScope, ActionUsage, CPU_COUNT_ENV, MEMORY_KB_ENV,
-    NETWORK_ENV, PortError, SIDE_CHANNEL_FILE_ENV, SandboxedAction,
+    ActionLimitsPort, ActionMemoryPool, ActionReport, ActionScope, ActionUsage, CPU_COUNT_ENV,
+    MEMORY_KB_ENV, NETWORK_ENV, PortError, ReportedAction, SIDE_CHANNEL_FILE_ENV, SandboxedAction,
 };
 use gang_testkit::{
-    CallLog, Opaque, RecordedScope, RecordingLimits, SandboxConfig, SandboxKey, ScriptedSandbox,
-    TestLimits, TestPlugins,
+    CallLog, LimitsStep, Opaque, RecordedScope, RecordingLimits, SandboxConfig, SandboxKey,
+    ScriptedSandbox, TestLimits, TestPlugins,
 };
 use gang_types::{Bytes, NonZeroBytes, NonZeroDuration};
 use gang_types::{Capability, CpuWeight, FleetActionPolicy, PublicEgressPolicy};
@@ -489,10 +489,10 @@ fn reports_oom_without_exposing_path_or_changing_status() -> Result<(), Box<dyn 
         &calls,
     )?;
     assert_eq!(status, ExitCode::SUCCESS);
-    assert_eq!(
-        fs::read(&path)?,
-        br#"{"failure":"memory","peak_memory_kb":4}"#
-    );
+    let report = ActionReport::decode(&fs::read(&path)?)?;
+    assert_eq!(report.outcome, ReportedAction::ActionExited { code: 0 });
+    assert!(report.oom_killed);
+    assert_eq!(report.peak_memory_kb, Some(4));
     let sandbox = started.lock()[0].1.clone();
     assert_eq!(
         sandbox.started()[0].environment,
@@ -528,20 +528,26 @@ fn oom_report_preserves_nonzero_action_status() -> Result<(), Box<dyn Error>> {
         environment: &environment,
         working_directory: &fixture.working_directory,
     };
-    let status = run_with::<TestPlugins, ScriptedSandbox, RecordingLimits>(
-        &invocation,
-        |_, _, _| {
-            ScriptedSandbox::try_exiting(&CallLog::default(), ActionExecutionOutcome::Signaled(9))
-                .map_err(PortError::backend)
-        },
-        |_, _| Ok(RecordingLimits::new(&CallLog::default()).with_oom_kills(1)),
-        || Ok(()),
-    )?;
-    assert_eq!(status, ExitCode::from(137));
-    assert_eq!(
-        fs::read(path)?,
-        br#"{"failure":"memory","peak_memory_kb":4}"#
-    );
+    for (outcome, code) in [
+        (ActionExecutionOutcome::Signaled(9), 137),
+        (ActionExecutionOutcome::Exited(75), 75),
+    ] {
+        let status = run_with::<TestPlugins, ScriptedSandbox, RecordingLimits>(
+            &invocation,
+            |_, _, _| {
+                ScriptedSandbox::try_exiting(&CallLog::default(), outcome)
+                    .map_err(PortError::backend)
+            },
+            |_, _| Ok(RecordingLimits::new(&CallLog::default()).with_oom_kills(1)),
+            || Ok(()),
+        )?;
+        assert_eq!(status, ExitCode::SUCCESS);
+        let report = ActionReport::decode(&fs::read(&path)?)?;
+        assert_eq!(report.outcome, ReportedAction::ActionExited { code });
+        assert!(report.oom_killed);
+        assert_eq!(report.peak_memory_kb, Some(4));
+        fs::remove_file(&path)?;
+    }
     Ok(())
 }
 
@@ -566,10 +572,7 @@ fn setup_failure_reports_scope_usage_and_keeps_original_error() -> Result<(), Bo
         working_directory: &fixture.working_directory,
     };
     let log = CallLog::default();
-    for (kills, expected) in [
-        (1, br#"{"failure":"memory","peak_memory_kb":4}"#.as_slice()),
-        (0, br#"{"peak_memory_kb":4}"#.as_slice()),
-    ] {
+    for kills in [1, 0] {
         let sandbox = ScriptedSandbox::try_failing_to_start(&log)?;
         let error = error_of(run_with::<TestPlugins, ScriptedSandbox, RecordingLimits>(
             &invocation,
@@ -578,7 +581,12 @@ fn setup_failure_reports_scope_usage_and_keeps_original_error() -> Result<(), Bo
             || Ok(()),
         ))?;
         assert!(matches!(error, ExecError::Sandbox(_)));
-        assert_eq!(fs::read(&path)?, expected);
+        let report = ActionReport::decode(&fs::read(&path)?)?;
+        assert!(
+            matches!(report.outcome, ReportedAction::WrapperFailed { cause } if !cause.is_empty())
+        );
+        assert_eq!(report.oom_killed, kills > 0);
+        assert_eq!(report.peak_memory_kb, Some(4));
         fs::remove_file(&path)?;
     }
     let target = fixture.base.join("victim");
@@ -592,6 +600,56 @@ fn setup_failure_reports_scope_usage_and_keeps_original_error() -> Result<(), Bo
     ))?;
     assert!(matches!(error, ExecError::Sandbox(_)));
     assert!(!target.exists());
+    Ok(())
+}
+
+#[test]
+fn reports_limits_setup_and_usage_read_failures_distinctly() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    fs::write(
+        fixture.entrypoint.with_file_name("sandbox.toml"),
+        sandbox_file(
+            &fixture.root,
+            "trusted",
+            Some(TestLimits { max_pids: 1 }),
+        )?,
+    )?;
+    let path = fixture.root.join(".side_channels/a1/report");
+    fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
+    let args = argv();
+    let environment = [(SIDE_CHANNEL_FILE_ENV.into(), path.clone().into_os_string())];
+    let invocation = Invocation {
+        entrypoint: &fixture.entrypoint,
+        argv: &args,
+        environment: &environment,
+        working_directory: &fixture.working_directory,
+    };
+    for step in [LimitsStep::Enter, LimitsStep::Leave] {
+        let log = CallLog::default();
+        let sandbox = ScriptedSandbox::try_exiting(&log, ActionExecutionOutcome::Exited(0))?;
+        let error = error_of(run_with::<TestPlugins, _, _>(
+            &invocation,
+            |_, _, _| Ok(sandbox),
+            |_, _| Ok(RecordingLimits::new(&log).failing(step)),
+            || Ok(()),
+        ))?;
+        let report = ActionReport::decode(&fs::read(&path)?)?;
+        match step {
+            LimitsStep::Enter => {
+                assert!(matches!(error, ExecError::Limits(_)));
+                assert!(
+                    matches!(report.outcome, ReportedAction::LimitsSetupFailed { cause } if !cause.is_empty())
+                );
+            }
+            _ => {
+                assert!(matches!(error, ExecError::LimitsUsage(_)));
+                assert!(
+                    matches!(report.outcome, ReportedAction::UsageReadFailed { cause } if !cause.is_empty())
+                );
+            }
+        }
+        fs::remove_file(&path)?;
+    }
     Ok(())
 }
 
@@ -747,7 +805,9 @@ fn publishes_scope_metadata_before_start_with_aliased_work_root() -> Result<(), 
         || Ok(()),
     )?;
     assert_eq!(status, ExitCode::SUCCESS);
-    assert_eq!(fs::read(&path)?, br#"{"peak_memory_kb":4}"#);
+    let report = ActionReport::decode(&fs::read(&path)?)?;
+    assert_eq!(report.outcome, ReportedAction::ActionExited { code: 0 });
+    assert_eq!(report.peak_memory_kb, Some(4));
     assert_eq!(fs::read(path.with_file_name("report.pid"))?, b"12345");
     Ok(())
 }

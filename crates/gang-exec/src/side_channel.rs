@@ -8,8 +8,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use gang_spi::{
-    ACTION_EXIT_CODE_FIELD, ActionUsage, CGROUP_POOL_FILE, LIMITS_FAILURE_EXIT_CODE,
-    MAX_EPHEMERAL_DIRS, MAX_RO_BINDS, OVERLAY_WORK_DIR, SIDE_CHANNEL_FILE_ENV,
+    ActionReport, CGROUP_POOL_FILE, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS, OVERLAY_WORK_DIR,
+    SIDE_CHANNEL_FILE_ENV,
 };
 use gang_types::CpuWeight;
 use rustix::fs;
@@ -368,42 +368,18 @@ pub(crate) fn publish_cgroup(
     result.map_err(Into::into)
 }
 
-/// Reports measured kernel usage and disambiguates an action exit matching the wrapper's code.
-pub(crate) fn report(
-    environment: &[(OsString, OsString)],
-    action: &Path,
-    usage: Option<ActionUsage>,
-    action_exit_code: Option<u8>,
-) {
-    use std::fmt::Write as _;
-
-    let Some(path) = channel_path(environment) else {
-        return;
-    };
-    let memory_failure = usage.as_ref().is_some_and(|usage| usage.oom_kills > 0);
-    let peak = usage.and_then(|usage| usage.peak_memory.map(|bytes| bytes.get().div_ceil(1024)));
-    let action_exit_code = action_exit_code.filter(|&code| code == LIMITS_FAILURE_EXIT_CODE);
-    if !memory_failure && peak.is_none() && action_exit_code.is_none() {
-        return;
-    }
-    let mut contents = String::from("{");
-    if memory_failure {
-        contents.push_str("\"failure\":\"memory\",");
-    }
-    if let Some(peak) = peak {
-        let _ = write!(contents, "\"peak_memory_kb\":{peak},");
-    }
-    if let Some(code) = action_exit_code {
-        let _ = write!(contents, "\"{ACTION_EXIT_CODE_FIELD}\":{code},");
-    }
-    let _ = contents.pop();
-    contents.push('}');
-    if let Err(error) = write_file(action, path, "report", contents.as_bytes()) {
+/// Writes the final outcome and usage once to the protected report.
+pub(crate) fn report(action: &Path, path: &Path, report: &ActionReport) {
+    let written = report
+        .encode()
+        .map_err(io::Error::other)
+        .and_then(|bytes| write_file(action, path, "report", &bytes));
+    if let Err(error) = written {
         tracing::warn!(%error, "cannot write action report");
     }
 }
 
-fn channel_path(environment: &[(OsString, OsString)]) -> Option<&Path> {
+pub(crate) fn channel_path(environment: &[(OsString, OsString)]) -> Option<&Path> {
     environment
         .iter()
         .find(|(name, _)| name == SIDE_CHANNEL_FILE_ENV)
@@ -455,6 +431,7 @@ fn write_file(action: &Path, path: &Path, name: &str, contents: &[u8]) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gang_spi::{ActionUsage, ReportedAction};
     use gang_types::Bytes;
     use std::time::Duration;
 
@@ -473,40 +450,24 @@ mod tests {
         let dir = root.path().join(".side_channels/a17");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("report");
-        let env = [(SIDE_CHANNEL_FILE_ENV.into(), path.clone().into_os_string())];
-        report(&env, &action, Some(usage(None, 0)), None);
-        assert!(!path.exists());
-        for (peak, kills, expected) in [
-            (Some(1025), 0, "{\"peak_memory_kb\":2}"),
-            (
-                Some(2050),
-                3,
-                "{\"failure\":\"memory\",\"peak_memory_kb\":3}",
-            ),
-            (None, 2, "{\"failure\":\"memory\"}"),
+        for (peak, kills, expected_peak) in [
+            (None, 0, None),
+            (Some(1025), 0, Some(2)),
+            (Some(2050), 3, Some(3)),
+            (None, 2, None),
         ] {
-            report(&env, &action, Some(usage(peak, kills)), None);
-            assert_eq!(std::fs::read_to_string(&path)?, expected);
+            let outcome = ReportedAction::ActionExited { code: 75 };
+            report(
+                &action,
+                &path,
+                &ActionReport::new(outcome.clone(), Some(usage(peak, kills))),
+            );
+            let decoded = ActionReport::decode(&std::fs::read(&path)?)?;
+            assert_eq!(decoded.outcome, outcome);
+            assert_eq!(decoded.oom_killed, kills > 0);
+            assert_eq!(decoded.peak_memory_kb, expected_peak);
             std::fs::remove_file(&path)?;
         }
-        Ok(())
-    }
-
-    #[test]
-    fn reports_the_action_exit_that_matches_a_limits_failure() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let work = temp.path().canonicalize()?;
-        let action = work.join("a17");
-        let dir = work.join(".side_channels/a17");
-        std::fs::create_dir_all(&action)?;
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join("report");
-        let env = [(SIDE_CHANNEL_FILE_ENV.into(), path.clone().into_os_string())];
-
-        report(&env, &action, None, Some(1));
-        assert!(!path.exists());
-        report(&env, &action, None, Some(LIMITS_FAILURE_EXIT_CODE));
-        assert_eq!(std::fs::read_to_string(path)?, r#"{"action_exit_code":75}"#);
         Ok(())
     }
 

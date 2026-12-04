@@ -27,6 +27,7 @@
 //! assert!(Echo::build(EchoConfig {}, &context).is_ok());
 //! ```
 
+mod action_report;
 mod authentication_port;
 mod blob_store;
 mod cache_port;
@@ -58,6 +59,7 @@ mod signer_port;
 mod stored_scaling;
 mod upload_store;
 
+pub use action_report::{ActionReport, ReportedAction};
 pub use authentication_port::{
     Authenticated, AuthenticationHost, AuthenticationPort, AuthenticationVerifier,
     AuthorityRequest, Capabilities, CertificateIssue, CertificateTarget, ClientCertificates,
@@ -98,10 +100,9 @@ pub use lease_port::{
 };
 pub use lifecycle_port::{InstanceIdentity, NodeLifecyclePort, PreemptionNotice};
 pub use limits_port::{
-    ACTION_CGROUP_ROOT, ACTION_EXIT_CODE_FIELD, ACTION_POOL_PREFIX, ActionLimits, ActionLimitsPort,
-    ActionMemoryPool, ActionScope, ActionUsage, CGROUP_POOL_FILE, CPU_COUNT_ENV, CgroupCleanup,
-    CgroupRetryInterval, GUARD_LINK_NAME, GUARD_READY, JOIN_LINK_NAME, LIMITS_FAILURE_EXIT_CODE,
-    MEMORY_KB_ENV, SIDE_CHANNEL_FILE_ENV,
+    ACTION_CGROUP_ROOT, ACTION_POOL_PREFIX, ActionLimits, ActionLimitsPort, ActionMemoryPool,
+    ActionScope, ActionUsage, CGROUP_POOL_FILE, CPU_COUNT_ENV, CgroupCleanup, CgroupRetryInterval,
+    GUARD_LINK_NAME, GUARD_READY, JOIN_LINK_NAME, MEMORY_KB_ENV, SIDE_CHANNEL_FILE_ENV,
 };
 pub use observation_port::{
     Call, CallOutcome, ConnectionCounts, Delivery, Executed, ExecutionTimes, Observation,

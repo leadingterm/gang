@@ -22,12 +22,6 @@ pub const MEMORY_KB_ENV: &str = "GANG_MEMORY_KB";
 /// Worker-provided side-channel path, withheld from the action.
 pub const SIDE_CHANNEL_FILE_ENV: &str = "GANG_SIDE_CHANNEL_FILE";
 
-/// Wrapper exit code for retryable limits failures. A matching action exit needs a report.
-pub const LIMITS_FAILURE_EXIT_CODE: u8 = 75;
-
-/// Protected report field distinguishing an action exit from the wrapper's failure code.
-pub const ACTION_EXIT_CODE_FIELD: &str = "action_exit_code";
-
 /// The worker's action pool path, in the protected attempt side channel.
 pub const CGROUP_POOL_FILE: &str = "cgroup_pool";
 

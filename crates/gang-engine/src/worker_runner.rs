@@ -17,10 +17,9 @@ use std::hash::BuildHasher;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::pin;
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use gang_clock::{Clock, Timestamp};
@@ -29,9 +28,8 @@ use gang_os::fs::{PRIVATE_FILE, ensure_private_dir, remove_dir_optional};
 use gang_reapi::google::rpc as rpc_proto;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_spi::{
-    ACTION_EXIT_CODE_FIELD, ActionMemoryPool, CGROUP_POOL_FILE, CPU_COUNT_ENV,
-    LIMITS_FAILURE_EXIT_CODE, MAX_RO_BINDS, MEMORY_KB_ENV, NETWORK_ENV, OVERLAY_WORK_DIR,
-    SIDE_CHANNEL_FILE_ENV,
+    ActionMemoryPool, ActionReport, CGROUP_POOL_FILE, CPU_COUNT_ENV, MAX_RO_BINDS, MEMORY_KB_ENV,
+    NETWORK_ENV, OVERLAY_WORK_DIR, ReportedAction, SIDE_CHANNEL_FILE_ENV,
 };
 use gang_types::NonZeroDuration;
 use gang_types::{AttemptId, CpuWeight, property};
@@ -99,17 +97,6 @@ pub struct SideChannelInputs {
     pub read_only_trees: Vec<ReadOnlyBind>,
 }
 
-/// Final facts parsed from `gang exec`'s side-channel `report` file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SideChannelReport {
-    /// `true` when `gang exec` recorded `"failure":"memory"` (kernel `OOM` kill in scope).
-    pub memory_failure: bool,
-    /// Peak memory reported in whole `KiB`, when present.
-    pub peak_memory_kb: Option<u64>,
-    /// Actual action exit when it equals the wrapper's limits-failure code.
-    pub action_exit_code: Option<u8>,
-}
-
 /// Errors returned by [`SideChannelDir`], [`encode_read_only_trees`], and [`run_attempt`].
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
@@ -140,9 +127,24 @@ pub enum RunnerError {
     /// A filesystem preparation or side-channel I/O operation failed.
     #[error(transparent)]
     Io(#[from] gang_os::PathIo),
-    /// The wrapper failed to configure the action scope or read its usage.
-    #[error("action wrapper failed to configure kernel limits or read scope usage")]
-    Limits,
+    /// The wrapper could not establish the action limits.
+    #[error("action limits setup failed: {cause}")]
+    LimitsSetup {
+        /// Diagnostic chain recorded by the wrapper.
+        cause: String,
+    },
+    /// The wrapper could not read scope usage after the action returned.
+    #[error("action scope usage read failed: {cause}")]
+    UsageRead {
+        /// Diagnostic chain recorded by the wrapper.
+        cause: String,
+    },
+    /// The wrapper did not obtain an action result.
+    #[error("action wrapper failed: {cause}")]
+    Wrapper {
+        /// Diagnostic chain recorded by the wrapper.
+        cause: String,
+    },
     /// Spawning the action entrypoint failed.
     #[error("failed to spawn action entrypoint `{}`", entrypoint.display())]
     Spawn {
@@ -310,42 +312,28 @@ impl SideChannelDir {
         read_cgroup_side_channel(&self.dir)
     }
 
-    /// Reads and parses `report` written by `gang exec`, returning `Ok(None)` if absent.
+    /// Reads the final outcome written by `gang exec`.
     ///
-    /// Malformed or oversized reports are logged and treated as `Ok(None)` so a corrupt report
-    /// never discards an otherwise valid execution outcome.
-    #[must_use]
-    pub fn read_report(&self) -> Option<SideChannelReport> {
+    /// # Errors
+    ///
+    /// Returns an infrastructure I/O error if the report is missing, oversized or invalid.
+    pub fn read_report(&self) -> Result<ActionReport, RunnerError> {
         let path = self.report_path();
-        let file = match fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "cannot open side-channel report");
-                return None;
-            }
-        };
+        let read_error = |source| gang_os::PathIo::new("read action report", &path, source);
+        let file = fs::File::open(&path).map_err(read_error)?;
         let mut bytes = Vec::new();
-        if let Err(error) =
-            Read::take(file, MAX_REPORT_BYTES.saturating_add(1)).read_to_end(&mut bytes)
-        {
-            tracing::warn!(path = %path.display(), %error, "cannot read side-channel report");
-            return None;
-        }
+        Read::take(file, MAX_REPORT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(read_error)?;
         if u64::try_from(bytes.len()).is_ok_and(|len| len > MAX_REPORT_BYTES) {
-            tracing::warn!(path = %path.display(), "side-channel report exceeds size bound");
-            return None;
+            return Err(read_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "action report exceeds its size bound",
+            ))
+            .into());
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            tracing::warn!(path = %path.display(), "side-channel report is not valid UTF-8");
-            return None;
-        };
-        if let Some(report) = parse_side_channel_report(text) {
-            Some(report)
-        } else {
-            tracing::warn!(path = %path.display(), "ignoring malformed side-channel report");
-            None
-        }
+        Ok(ActionReport::decode(&bytes)
+            .map_err(|error| read_error(io::Error::new(io::ErrorKind::InvalidData, error)))?)
     }
 
     /// Explicitly removes `<work>/.side_channels/<attempt_id>/`.
@@ -372,103 +360,6 @@ impl Drop for SideChannelDir {
                 );
             }
         }
-    }
-}
-
-/// Parses the compact `JSON` object written by `gang-exec/src/side_channel.rs`.
-#[must_use]
-pub fn parse_side_channel_report(text: &str) -> Option<SideChannelReport> {
-    let trimmed = text.trim();
-    let body = trimmed.strip_prefix('{')?.strip_suffix('}')?.trim();
-    if body.is_empty() {
-        return Some(SideChannelReport::default());
-    }
-    let mut report = SideChannelReport::default();
-    let mut rest = body;
-    loop {
-        rest = rest.trim_start();
-        let (key, after_key) = parse_json_string(rest)?;
-        let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
-        let remaining = match key.as_str() {
-            "failure" => {
-                let (value, tail) = parse_json_string(after_colon)?;
-                if value == "memory" {
-                    report.memory_failure = true;
-                }
-                tail
-            }
-            "peak_memory_kb" => {
-                let (value, tail) = parse_json_u64(after_colon)?;
-                report.peak_memory_kb = Some(value);
-                tail
-            }
-            ACTION_EXIT_CODE_FIELD => {
-                let (value, tail) = parse_json_u64(after_colon)?;
-                report.action_exit_code = Some(u8::try_from(value).ok()?);
-                tail
-            }
-            _ => {
-                // Skip unknown scalar JSON values defensively.
-                skip_json_scalar(after_colon)?
-            }
-        };
-        let remaining = remaining.trim_start();
-        if remaining.is_empty() {
-            return Some(report);
-        }
-        rest = remaining.strip_prefix(',')?;
-    }
-}
-
-fn parse_json_string(input: &str) -> Option<(String, &str)> {
-    let mut chars = input.strip_prefix('"')?.char_indices();
-    let mut out = String::new();
-    while let Some((index, ch)) = chars.next() {
-        match ch {
-            '"' => return Some((out, &input[index + 2..])),
-            '\\' => {
-                let (_, escaped) = chars.next()?;
-                match escaped {
-                    '"' | '\\' | '/' => out.push(escaped),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    _ => return None,
-                }
-            }
-            ch if ch.is_control() => return None,
-            ch => out.push(ch),
-        }
-    }
-    None
-}
-
-fn parse_json_u64(input: &str) -> Option<(u64, &str)> {
-    let len = input.bytes().take_while(u8::is_ascii_digit).count();
-    if len == 0 {
-        return None;
-    }
-    let value = input[..len].parse::<u64>().ok()?;
-    Some((value, &input[len..]))
-}
-
-fn skip_json_scalar(input: &str) -> Option<&str> {
-    if input.starts_with('"') {
-        parse_json_string(input).map(|(_, tail)| tail)
-    } else if let Some(tail) = input
-        .strip_prefix("true")
-        .or_else(|| input.strip_prefix("false"))
-        .or_else(|| input.strip_prefix("null"))
-    {
-        Some(tail)
-    } else {
-        let len = input
-            .bytes()
-            .take_while(|byte| {
-                byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E')
-            })
-            .count();
-        (len > 0).then(|| &input[len..])
     }
 }
 
@@ -549,7 +440,7 @@ pub struct ExecutionTimestamps {
 /// output upload starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutcome {
-    /// Process exit code (`128 + signal` when terminated by a signal).
+    /// Reported action exit code (`128 + signal`), or zero when a classified kill prevented it.
     pub exit_code: i32,
     /// Captured standard output.
     pub stdout: CapturedOutput,
@@ -718,18 +609,17 @@ pub async fn run_attempt<K: Clock>(
         )))
     });
 
-    let (status, kill_reason) =
-        match supervise_child(wrapper, spec, started, clock, &kill_waiter).await {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let already_reaped = matches!(&error, RunnerError::Wait { source, .. }
+    let kill_reason = match supervise_child(wrapper, spec, started, clock, &kill_waiter).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let already_reaped = matches!(&error, RunnerError::Wait { source, .. }
                 if source.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()));
-                if let Some(handoff) = guard.handoff_aborted(already_reaped) {
-                    let _ = handoff.await;
-                }
-                return Err(error);
+            if let Some(handoff) = guard.handoff_aborted(already_reaped) {
+                let _ = handoff.await;
             }
-        };
+            return Err(error);
+        }
+    };
 
     let finished = clock.wall();
     if let Some(group) = wrapper.group.take() {
@@ -753,15 +643,13 @@ pub async fn run_attempt<K: Clock>(
         retirement.finish(clock).await?;
     }
     let report = wrapper.side_channel.read_report();
-    let reported_action_exit = report.as_ref().and_then(|report| report.action_exit_code);
-    let (mut usage, kill) = collect_final_usage(final_cgroup_sample, report, tracked, kill_reason);
-    let exit_code = exit_code_of(status);
-    if kill.is_none()
-        && exit_code == i32::from(LIMITS_FAILURE_EXIT_CODE)
-        && reported_action_exit != Some(LIMITS_FAILURE_EXIT_CODE)
-    {
-        return Err(RunnerError::Limits);
-    }
+    let (mut usage, kill) = collect_final_usage(
+        final_cgroup_sample,
+        report.as_ref().ok(),
+        tracked,
+        kill_reason,
+    );
+    let exit_code = reported_exit_code(report, kill)?;
     if let Ok(Some(bytes)) =
         tokio::task::spawn_blocking(move || read_attempt_disk(&dirs.attempt_dir)).await
     {
@@ -777,6 +665,20 @@ pub async fn run_attempt<K: Clock>(
         started,
         finished,
     })
+}
+
+fn reported_exit_code(
+    report: Result<ActionReport, RunnerError>,
+    kill: Option<proto::KillReason>,
+) -> Result<i32, RunnerError> {
+    match report.map(|report| report.outcome) {
+        Ok(ReportedAction::ActionExited { code }) => Ok(i32::from(code)),
+        _ if kill.is_some() => Ok(0),
+        Ok(ReportedAction::LimitsSetupFailed { cause }) => Err(RunnerError::LimitsSetup { cause }),
+        Ok(ReportedAction::UsageReadFailed { cause }) => Err(RunnerError::UsageRead { cause }),
+        Ok(ReportedAction::WrapperFailed { cause }) => Err(RunnerError::Wrapper { cause }),
+        Err(error) => Err(error),
+    }
 }
 
 fn wrapper_command(
@@ -955,7 +857,7 @@ fn final_cgroup_sample(
 
 fn collect_final_usage(
     final_cgroup_sample: Option<AttemptCgroupSample>,
-    report: Option<SideChannelReport>,
+    report: Option<&ActionReport>,
     tracked: Option<TrackedAttemptGuard>,
     mut kill_reason: Option<proto::KillReason>,
 ) -> (AttemptUsage, Option<proto::KillReason>) {
@@ -982,7 +884,7 @@ fn collect_final_usage(
         if let Some(peak_kb) = report.peak_memory_kb {
             usage.record_memory(peak_kb.saturating_mul(1024));
         }
-        if report.memory_failure {
+        if report.oom_killed {
             usage.record_oom_kills(1);
             if kill_reason.is_none() {
                 kill_reason = Some(proto::KillReason::Memory);
@@ -1195,7 +1097,7 @@ async fn supervise_child<K: Clock>(
     started: Timestamp,
     clock: &K,
     kill_waiter: &KillWaiter,
-) -> Result<(ExitStatus, Option<proto::KillReason>), RunnerError> {
+) -> Result<Option<proto::KillReason>, RunnerError> {
     let deadline_remaining = spec
         .attempt_deadline
         .map(|deadline| deadline.saturating_duration_since(started));
@@ -1205,19 +1107,19 @@ async fn supervise_child<K: Clock>(
     let kill_reason = tokio::select! {
         biased;
         waited = wrapper.child.wait() => {
-            let status = waited.map_err(|source| RunnerError::Wait {
+            waited.map_err(|source| RunnerError::Wait {
                 entrypoint: spec.entrypoint.clone(),
                 source,
             })?;
-            return Ok((status, kill_waiter.reason()));
+            return Ok(kill_waiter.reason());
         }
         reason = kill_waiter.wait() => reason,
         () = &mut deadline_sleep => proto::KillReason::DeadlineExceeded,
         () = &mut timeout_sleep => proto::KillReason::Timeout,
     };
 
-    let status = escalate_kill(wrapper, spec.kill_grace.get(), clock, &spec.entrypoint).await?;
-    Ok((status, Some(kill_reason)))
+    escalate_kill(wrapper, spec.kill_grace.get(), clock, &spec.entrypoint).await?;
+    Ok(Some(kill_reason))
 }
 
 async fn escalate_kill<K: Clock>(
@@ -1225,7 +1127,7 @@ async fn escalate_kill<K: Clock>(
     kill_grace: Duration,
     clock: &K,
     entrypoint: &Path,
-) -> Result<ExitStatus, RunnerError> {
+) -> Result<(), RunnerError> {
     let group = wrapper.group.as_ref();
     let child = &mut wrapper.child;
     // Step 1: graceful SIGTERM to the action's process group, wait up to kill_grace.
@@ -1238,7 +1140,7 @@ async fn escalate_kill<K: Clock>(
         if let Some(group) = group {
             let _ = group.kill();
         }
-        return waited.map_err(|source| RunnerError::Wait {
+        return waited.map(|_| ()).map_err(|source| RunnerError::Wait {
             entrypoint: entrypoint.to_path_buf(),
             source,
         });
@@ -1253,7 +1155,7 @@ async fn escalate_kill<K: Clock>(
     {
         let settle = kill_grace.min(CGROUP_KILL_SETTLE_CAP);
         if let Ok(waited) = clock.timeout(settle, child.wait()).await {
-            return waited.map_err(|source| RunnerError::Wait {
+            return waited.map(|_| ()).map_err(|source| RunnerError::Wait {
                 entrypoint: entrypoint.to_path_buf(),
                 source,
             });
@@ -1268,10 +1170,14 @@ async fn escalate_kill<K: Clock>(
         tracing::warn!(%error, "failed to send SIGKILL to action process group");
     }
     kill_wrapper(child);
-    child.wait().await.map_err(|source| RunnerError::Wait {
-        entrypoint: entrypoint.to_path_buf(),
-        source,
-    })
+    child
+        .wait()
+        .await
+        .map(|_| ())
+        .map_err(|source| RunnerError::Wait {
+            entrypoint: entrypoint.to_path_buf(),
+            source,
+        })
 }
 
 fn kill_wrapper(child: &mut Child) {
@@ -1372,16 +1278,6 @@ async fn collect_pipe<K: Clock>(
         }
     };
     Err(gang_os::PathIo::new("collect action output", Path::new("stdout/stderr"), source).into())
-}
-
-fn exit_code_of(status: ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        code
-    } else if let Some(signal) = status.signal() {
-        128_i32.saturating_add(signal)
-    } else {
-        1
-    }
 }
 
 fn timestamp_to_proto(timestamp: Timestamp) -> prost_types::Timestamp {
@@ -1579,8 +1475,8 @@ mod tests {
         ChildTest::new("worker_runner::tests::grandchild_sleeper");
     const REPORT_WRITER_CHILD: ChildTest =
         ChildTest::new("worker_runner::tests::report_writer_child");
-    const LIMITS_STATUS_CHILD: ChildTest =
-        ChildTest::new("worker_runner::tests::limits_status_child");
+    const ACTION_REPORT_CHILD: ChildTest =
+        ChildTest::new("worker_runner::tests::action_report_child");
     const SCRATCH_READER_CHILD: ChildTest =
         ChildTest::new("worker_runner::tests::scratch_reader_child");
 
@@ -1666,6 +1562,10 @@ mod tests {
             PathBuf::from(std::env::var_os(SIDE_CHANNEL_FILE_ENV).ok_or("missing report")?);
         assert!(!report.with_file_name("ephemeral_dirs").exists());
         fs::write(scratch.join("output"), [0x5a; 8192])?;
+        write_action_report(&ActionReport::new(
+            ReportedAction::ActionExited { code: 0 },
+            None,
+        ))?;
         SCRATCH_READER_CHILD.complete();
         Ok(())
     }
@@ -1799,6 +1699,10 @@ mod tests {
         for (key, value) in vars {
             println!("ENV:{}={}", key.to_string_lossy(), value.to_string_lossy());
         }
+        write_action_report(&ActionReport::new(
+            ReportedAction::ActionExited { code: 0 },
+            None,
+        ))?;
         ENV_DUMP_CHILD.complete();
         Ok(())
     }
@@ -1914,10 +1818,11 @@ mod tests {
             report_path.with_file_name("report.cgroup"),
             scope.as_os_str().as_bytes(),
         )?;
-        fs::write(
-            &report_path,
-            br#"{"failure":"memory","peak_memory_kb":4096}"#,
-        )?;
+        write_action_report(&ActionReport {
+            outcome: ReportedAction::ActionExited { code: 137 },
+            oom_killed: true,
+            peak_memory_kb: Some(4096),
+        })?;
         REPORT_WRITER_CHILD.complete();
         Ok(())
     }
@@ -2331,7 +2236,6 @@ mod tests {
             let (leader_pid, grandchild_pid) = wait_for_pids(&pid_file).await?;
             let outcome = handle.await??;
             assert_eq!(outcome.kill, Some(KillReason::Timeout));
-            assert_ne!(outcome.exit_code, 0);
 
             // Give the kernel a brief moment to finish tearing down the killed grandchild.
             for _ in 0..40 {
@@ -2444,37 +2348,85 @@ mod tests {
     }
 
     #[test]
-    fn retries_limits_failure_but_preserves_the_same_action_exit_code() -> gang_testkit::TestResult
-    {
+    fn reported_action_exit_is_independent_of_wrapper_exit() -> gang_testkit::TestResult {
         run_gated(async {
-            let work = tempfile::tempdir()?;
-            let canonical_work = work.path().canonicalize()?;
-            let mut spec = child_spec(&canonical_work, "limits-status", LIMITS_STATUS_CHILD)?;
-            let (tx, rx) = kill_channel();
-            let clock = SystemClock::new();
-            let result = run_attempt(&spec, &clock, None, rx, tx, None).await;
-            assert!(
-                matches!(result, Err(RunnerError::Limits)),
-                "wrapper limits failure did not become a retryable runner error: {result:?}"
-            );
-
-            spec.environment
-                .push(("TEST_ACTION_EXIT".into(), "yes".into()));
-            let (tx, rx) = kill_channel();
-            let outcome = run_attempt(&spec, &clock, None, rx, tx, None).await?;
+            let report = ActionReport::new(ReportedAction::ActionExited { code: 75 }, None);
+            let outcome = run_report_fixture(Some(report.encode()?)).await??;
             assert_eq!(outcome.exit_code, 75);
             Ok(())
         })
     }
 
-    #[ignore = "child test helper for wrapper status and protected report"]
     #[test]
-    fn limits_status_child() -> gang_testkit::TestResult {
-        if std::env::var_os("TEST_ACTION_EXIT").is_some() {
-            let report = std::env::var_os(SIDE_CHANNEL_FILE_ENV).ok_or("missing report path")?;
-            fs::write(report, br#"{"action_exit_code":75}"#)?;
+    fn retries_reported_setup_and_usage_failures() -> gang_testkit::TestResult {
+        run_gated(async {
+            let cause = "fixture failure".to_owned();
+            let setup = ReportedAction::LimitsSetupFailed {
+                cause: cause.clone(),
+            };
+            let usage = ReportedAction::UsageReadFailed {
+                cause: cause.clone(),
+            };
+            let setup_result =
+                run_report_fixture(Some(ActionReport::new(setup, None).encode()?)).await?;
+            let usage_result =
+                run_report_fixture(Some(ActionReport::new(usage, None).encode()?)).await?;
+            assert!(
+                matches!(setup_result, Err(RunnerError::LimitsSetup { cause: observed }) if observed == cause)
+            );
+            assert!(
+                matches!(usage_result, Err(RunnerError::UsageRead { cause: observed }) if observed == cause)
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn retries_a_missing_or_invalid_report() -> gang_testkit::TestResult {
+        run_gated(async {
+            for (report, kind) in [
+                (None, io::ErrorKind::NotFound),
+                (Some(b"{}".to_vec()), io::ErrorKind::InvalidData),
+            ] {
+                let result = run_report_fixture(report).await?;
+                assert!(
+                    matches!(result, Err(RunnerError::Io(error)) if error.source.kind() == kind)
+                );
+            }
+            Ok(())
+        })
+    }
+
+    async fn run_report_fixture(
+        report: Option<Vec<u8>>,
+    ) -> Result<Result<RunOutcome, RunnerError>, Box<dyn std::error::Error>> {
+        let work = tempfile::tempdir()?;
+        let canonical_work = work.path().canonicalize()?;
+        let mut spec = child_spec(&canonical_work, "outcome", ACTION_REPORT_CHILD)?;
+        if let Some(bytes) = report {
+            spec.environment.push((
+                "TEST_ACTION_REPORT".into(),
+                String::from_utf8(bytes)?.into(),
+            ));
         }
-        std::process::exit(75);
+        let (trigger, waiter) = kill_channel();
+        Ok(run_attempt(&spec, &SystemClock::new(), None, waiter, trigger, None).await)
+    }
+
+    #[ignore = "child test helper for final outcome publication"]
+    #[test]
+    fn action_report_child() -> gang_testkit::TestResult {
+        if let Ok(contents) = std::env::var("TEST_ACTION_REPORT") {
+            let path = std::env::var_os(SIDE_CHANNEL_FILE_ENV).ok_or("missing report path")?;
+            fs::write(path, contents)?;
+        }
+        Ok(())
+    }
+
+    fn write_action_report(report: &ActionReport) -> gang_testkit::TestResult {
+        let path = std::env::var_os(SIDE_CHANNEL_FILE_ENV).ok_or("missing report path")?;
+        fs::write(path, report.encode()?)?;
+        Ok(())
     }
 
     #[test]
@@ -2579,32 +2531,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_side_channel_report_variants_and_proc_stat() {
-        assert_eq!(
-            parse_side_channel_report(r#"{"failure":"memory","peak_memory_kb":3}"#),
-            Some(SideChannelReport {
-                memory_failure: true,
-                peak_memory_kb: Some(3),
-                action_exit_code: None,
-            })
-        );
-        assert_eq!(
-            parse_side_channel_report(r#"{"failure":"memory"}"#),
-            Some(SideChannelReport {
-                memory_failure: true,
-                peak_memory_kb: None,
-                action_exit_code: None,
-            })
-        );
-        assert_eq!(
-            parse_side_channel_report(r#"{"peak_memory_kb":2}"#),
-            Some(SideChannelReport {
-                memory_failure: false,
-                peak_memory_kb: Some(2),
-                action_exit_code: None,
-            })
-        );
-        assert_eq!(parse_side_channel_report("not json"), None);
+    fn parses_proc_stat_and_preserves_raw_tree_bytes() {
         assert_eq!(
             parse_proc_state_and_ppid("123 (foo (bar)) Z 42 123 123 0"),
             Some(('Z', 42))

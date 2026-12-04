@@ -1,3 +1,3 @@
 ### Fixed
 
-- Requeue action attempts when the wrapper cannot set up the limits scope or read its usage. A real action exit retains its original exit code.
+- Take action exit codes from the wrapper's final report. Requeue attempts when the wrapper fails, including limits setup and usage-read errors, or produces no readable outcome.
