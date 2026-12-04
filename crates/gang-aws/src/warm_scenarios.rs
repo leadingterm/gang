@@ -134,13 +134,10 @@ async fn warm_start_is_counted_as_capacity_after_a_raise_draws_the_pool_first() 
     harness.add_group_with(group);
     let test_fleet = fleet(FLEET)?;
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), test_fleet.view(), 3)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), test_fleet.view(), 3)
+        .await?;
 
     assert_eq!(harness.desired(FLEET), Some(3));
     assert!(harness.warm_ids(FLEET).is_empty());

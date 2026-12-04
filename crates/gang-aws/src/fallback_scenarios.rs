@@ -166,13 +166,10 @@ async fn rollout_grows_the_selected_spot_or_fallback_group() -> TestResult {
             harness.add_activity(FLEET, "Failed", &rfc3339_ago(30));
         }
         let fleet = fleet_with(FLEET, fallback_options(true)?)?;
-        gang_testkit::fence::with_held(async |_held| {
-            harness
-                .fleets
-                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 4)
-                .await
-        })
-        .await?;
+        harness
+            .fleets
+            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 4)
+            .await?;
         let expected_group = if down { TWIN } else { FLEET };
         let log = harness.request_log();
         let mutations: Vec<_> = log
@@ -214,13 +211,10 @@ async fn lowering_withdraws_twin_before_spot_and_keeps_live_members() -> TestRes
     ])
     .await?;
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 3)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 3)
+        .await?;
     assert_eq!(writes(&harness), vec![write(TWIN, "1"), write(FLEET, "2")]);
     Ok(())
 }
@@ -288,13 +282,10 @@ async fn pending_spot_prevents_abandonment_until_launch_settles() -> TestResult 
     assert_eq!(supply.desired, 4);
     assert_eq!(supply.abandoned, 0);
     assert!(supply.launch_failure.is_none());
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 5)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 5)
+        .await?;
     assert_eq!(writes(&harness), vec![write(FLEET, "5")]);
     assert_eq!(harness.desired(TWIN), Some(0));
 
@@ -333,13 +324,10 @@ async fn partial_candidate_failure_warns_without_abandoning_spot_or_raising_twin
         &event.kind,
         InfrastructureEventKind::CapacityUnavailable { reason } if reason == REASON
     )));
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 5)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 5)
+        .await?;
     assert_eq!(writes(&harness), vec![write(FLEET, "5")]);
     assert_eq!(harness.desired(TWIN), Some(0));
     Ok(())
@@ -370,13 +358,10 @@ async fn unattributed_or_foreign_stockout_warns_without_fallback() -> TestResult
             &event.kind,
             InfrastructureEventKind::CapacityUnavailable { reason } if reason == SPOT_FAILURE
         )));
-        gang_testkit::fence::with_held(async |_held| {
-            harness
-                .fleets
-                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 5)
-                .await
-        })
-        .await?;
+        harness
+            .fleets
+            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 5)
+            .await?;
         assert_eq!(writes(&harness), vec![write(FLEET, "5")]);
         assert_eq!(harness.desired(TWIN), Some(0));
     }
@@ -405,13 +390,10 @@ async fn zonal_stockouts_require_all_zones_before_fallback() -> TestResult {
     harness.fleets.supply(fleet.view(), &mut supply).await?;
     assert_eq!(supply.desired, 0);
     assert_eq!(supply.abandoned, 4);
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 4)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 4)
+        .await?;
     assert_eq!(writes(&harness), vec![write(TWIN, "4")]);
     assert_eq!(harness.desired(FLEET), Some(4));
     assert_eq!(harness.desired(TWIN), Some(4));
@@ -433,13 +415,10 @@ async fn newer_launch_progress_clears_zonal_stockouts() -> TestResult {
         assert_eq!(supply.desired, 4);
         assert_eq!(supply.abandoned, 0);
         assert!(supply.launch_failure.is_none());
-        gang_testkit::fence::with_held(async |_held| {
-            harness
-                .fleets
-                .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 5)
-                .await
-        })
-        .await?;
+        harness
+            .fleets
+            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 5)
+            .await?;
         assert_eq!(writes(&harness), vec![write(FLEET, "5")]);
         assert_eq!(harness.desired(TWIN), Some(0));
     }
@@ -466,13 +445,10 @@ async fn met_plain_spot_fleet_skips_capacity_probes_and_twin() -> TestResult {
     let mut into = FleetSupply::default();
 
     harness.fleets.supply(fleet.view(), &mut into).await?;
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 8)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 8)
+        .await?;
 
     assert_eq!(harness.requests("DescribeScalingActivities"), 1);
     assert!(harness.request_log().iter().all(|(_, parameters)| {
@@ -506,13 +482,10 @@ async fn healthy_spot_raise_goes_to_spot_only() -> TestResult {
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
     let mut into = FleetSupply::default();
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await?;
     assert_eq!(writes(&harness), vec![write(FLEET, "10")]);
     assert_eq!(harness.desired(TWIN), Some(0));
 
@@ -553,13 +526,10 @@ async fn set_desired_capacity_withdraws_a_down_spot_request_at_the_reported_capa
     let harness = harness_with(vec![protected(FLEET, 4, &[]), protected(TWIN, 0, &[])]).await?;
     harness.add_activity(FLEET, "Failed", &rfc3339_ago(30));
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 0)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 0)
+        .await?;
     assert_eq!(
         writes(&harness),
         vec![write(FLEET, "0")],
@@ -580,12 +550,11 @@ async fn a_failed_spot_withdrawal_fails_only_its_own_call() -> TestResult {
     let mut into = FleetSupply::default();
     harness.fleets.supply(fleet.view(), &mut into).await?;
     assert!(
-        gang_testkit::fence::with_held(async |_held| harness
+        harness
             .fleets
             .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 0)
-            .await)
-        .await
-        .is_err(),
+            .await
+            .is_err(),
         "cooldown must reject the planned withdrawal"
     );
     Ok(())
@@ -603,12 +572,11 @@ async fn a_fallback_raise_writes_only_the_twin_and_succeeds_while_spot_is_in_coo
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
 
     assert!(
-        gang_testkit::fence::with_held(async |_held| harness
+        harness
             .fleets
             .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 2)
-            .await)
-        .await
-        .is_ok(),
+            .await
+            .is_ok(),
         "the raise took effect, so the call succeeds"
     );
     assert_eq!(
@@ -633,13 +601,10 @@ async fn lowering_while_down_lowers_only_the_twin() -> TestResult {
     .await?;
     harness.add_activity(FLEET, "Failed", &rfc3339_ago(30));
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 3)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 3)
+        .await?;
     assert_eq!(
         writes(&harness),
         vec![write(TWIN, "2")],
@@ -676,20 +641,14 @@ async fn first_failure_withdraws_spot_then_raises_on_demand() -> TestResult {
     assert_eq!(into.desired, 6);
     assert!(writes(&harness).is_empty());
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 6)
-            .await
-    })
-    .await?;
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 6)
+        .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await?;
     assert_eq!(writes(&harness), vec![write(FLEET, "6"), write(TWIN, "4")]);
 
     let activities_before = harness.requests("DescribeScalingActivities");
@@ -731,20 +690,14 @@ async fn restart_before_any_failure_reports_booting_capacity() -> TestResult {
     assert_eq!(into.desired, 10);
     assert!(writes(&harness).is_empty());
     harness.add_activity(FLEET, "Failed", &rfc3339_ago(30));
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 6)
-            .await
-    })
-    .await?;
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 6)
+        .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await?;
     assert_eq!(writes(&harness), vec![write(FLEET, "6"), write(TWIN, "4")]);
     Ok(())
 }
@@ -777,13 +730,10 @@ async fn restart_after_withdraw_raises_on_demand_without_a_spot_write() -> TestR
     harness.fleets.supply(fleet.view(), &mut into).await?;
     assert_eq!(into.desired, 6);
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await?;
     assert_eq!(writes(&harness), vec![write(TWIN, "4")]);
     assert!(writes(&harness).iter().all(|(group, _)| group != FLEET));
     Ok(())
@@ -825,13 +775,10 @@ async fn restart_after_both_writes_repeats_nothing() -> TestResult {
     harness.fleets.supply(fleet.view(), &mut into).await?;
     assert_eq!(into.desired, 10);
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await?;
     assert!(writes(&harness).is_empty());
     Ok(())
 }
@@ -861,13 +808,10 @@ async fn growth_one_second_inside_retry_window_goes_on_demand() -> TestResult {
         .advance(RETRY_SPOT_AFTER.saturating_sub(Duration::from_secs(1)));
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await?;
 
     assert_eq!(writes(&harness), vec![write(TWIN, "4")]);
     Ok(())
@@ -898,13 +842,10 @@ async fn growth_one_second_past_retry_window_goes_to_spot() -> TestResult {
         .advance(RETRY_SPOT_AFTER + Duration::from_secs(1));
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await?;
 
     assert_eq!(writes(&harness), vec![write(FLEET, "10")]);
     assert_eq!(harness.desired(TWIN), Some(0));
@@ -936,13 +877,10 @@ async fn recovered_spot_keeps_growing_on_spot() -> TestResult {
         .clock
         .advance(RETRY_SPOT_AFTER + Duration::from_secs(1));
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await?;
 
     {
         let mut state = harness.fake.state();
@@ -963,13 +901,10 @@ async fn recovered_spot_keeps_growing_on_spot() -> TestResult {
     harness.fleets.supply(fleet.view(), &mut into).await?;
     assert_eq!(into.desired, 10);
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 12)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 12)
+        .await?;
     assert_eq!(
         writes(&harness),
         vec![write(FLEET, "10"), write(FLEET, "12")]
@@ -1004,20 +939,14 @@ async fn interrupted_spot_with_failed_replacement_falls_back() -> TestResult {
     assert_eq!(into.desired, 5);
     assert!(writes(&harness).is_empty());
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 5)
-            .await
-    })
-    .await?;
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 6)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 5)
+        .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 6)
+        .await?;
     assert_eq!(writes(&harness), vec![write(FLEET, "5"), write(TWIN, "1")]);
     Ok(())
 }
@@ -1048,13 +977,10 @@ async fn failure_older_than_window_counts_gap_as_booting() -> TestResult {
     harness.fleets.supply(fleet.view(), &mut into).await?;
     assert_eq!(into.desired, 6);
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 7)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 7)
+        .await?;
     assert_eq!(writes(&harness), vec![write(FLEET, "7")]);
     Ok(())
 }
@@ -1065,15 +991,12 @@ async fn opt_in_without_twin_group_is_missing_group() -> TestResult {
     let harness = harness_with(vec![protected(FLEET, 6, &[("i-spot-1", "InService")])]).await?;
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
 
-    let error = gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await
-    .err()
-    .ok_or("the raise must be refused")?;
+    let error = harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await
+        .err()
+        .ok_or("the raise must be refused")?;
 
     assert!(matches!(
         error,
@@ -1095,15 +1018,12 @@ async fn opt_in_with_unprotected_spot_group_is_config_error() -> TestResult {
     harness.fake.state().groups[0].new_instances_protected = false;
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
 
-    let error = gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await
-    .err()
-    .ok_or("the raise must be refused")?;
+    let error = harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await
+        .err()
+        .ok_or("the raise must be refused")?;
 
     assert!(matches!(
         error,
@@ -1125,15 +1045,12 @@ async fn opt_in_with_unprotected_twin_group_is_config_error() -> TestResult {
     harness.fake.state().groups[1].new_instances_protected = false;
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
 
-    let error = gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await
-    .err()
-    .ok_or("the raise must be refused")?;
+    let error = harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await
+        .err()
+        .ok_or("the raise must be refused")?;
 
     assert!(matches!(
         error,
@@ -1177,15 +1094,12 @@ async fn throttled_activities_make_raise_transient_and_write_nothing() -> TestRe
     harness.fail("DescribeScalingActivities", throttled());
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
 
-    let error = gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 12)
-            .await
-    })
-    .await
-    .err()
-    .ok_or("the raise must fail")?;
+    let error = harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 12)
+        .await
+        .err()
+        .ok_or("the raise must fail")?;
 
     assert!(matches!(
         error,
@@ -1312,13 +1226,10 @@ async fn supply_after_fallback_raise_reports_at_least_the_target() -> TestResult
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
     let mut into = FleetSupply::default();
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await?;
     harness.fleets.supply(fleet.view(), &mut into).await?;
 
     assert!(into.desired >= 10);
@@ -1347,13 +1258,10 @@ async fn supply_after_spot_raise_reports_at_least_the_target() -> TestResult {
     let fleet = fleet_with(FLEET, fallback_options(true)?)?;
     let mut into = FleetSupply::default();
 
-    gang_testkit::fence::with_held(async |_held| {
-        harness
-            .fleets
-            .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
-            .await
-    })
-    .await?;
+    harness
+        .fleets
+        .set_desired_capacity(&gang_testkit::fence::valid_fence(), fleet.view(), 10)
+        .await?;
     harness.fleets.supply(fleet.view(), &mut into).await?;
 
     assert!(into.desired >= 10);
