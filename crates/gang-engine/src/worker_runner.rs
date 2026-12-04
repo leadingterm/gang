@@ -2430,7 +2430,8 @@ mod tests {
     }
 
     #[test]
-    fn retries_limits_failure_but_preserves_the_same_action_exit_code() -> gang_testkit::TestResult {
+    fn retries_limits_failure_but_preserves_the_same_action_exit_code() -> gang_testkit::TestResult
+    {
         run_gated(async {
             let work = tempfile::tempdir()?;
             let canonical_work = work.path().canonicalize()?;
@@ -2438,9 +2439,13 @@ mod tests {
             let (tx, rx) = kill_channel();
             let clock = SystemClock::new();
             let result = run_attempt(&spec, &clock, None, rx, tx, None).await;
-            assert!(result.is_err(), "wrapper limits failure became an action exit");
+            assert!(
+                result.is_err(),
+                "wrapper limits failure became an action exit"
+            );
 
-            spec.environment.push(("TEST_ACTION_EXIT".into(), "yes".into()));
+            spec.environment
+                .push(("TEST_ACTION_EXIT".into(), "yes".into()));
             let (tx, rx) = kill_channel();
             let outcome = run_attempt(&spec, &clock, None, rx, tx, None).await?;
             assert_eq!(outcome.exit_code, 75);
