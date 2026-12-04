@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::check::Check;
 use crate::errors::{E2eError, Result};
@@ -96,6 +96,11 @@ fn run(
     } else {
         None
     };
+    let server_log = stack.placement().server_log();
+    if matches!(mode, Mode::ScaleIn) {
+        wait_for_pause(&server_log)?;
+        cloud.converge_safety()?;
+    }
     cloud.await_retirement(TIMEOUT)?;
     legacy.wait_within(TIMEOUT, "provider-controlled legacy worker exit")?;
     if let Some(replacement) = &mut replacement
@@ -104,22 +109,46 @@ fn run(
         return Err(E2eError::system("the current-generation worker exited"));
     }
     stack.terminate_server(TIMEOUT)?;
-    let log = fs::read_to_string(stack.placement().server_log())
+    let log = fs::read_to_string(&server_log)
         .map_err(E2eError::io("reading exported retirement metrics"))?;
-    if !log
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .any(|value| {
-            value["reason"] == "legacy"
-                && value["gang.control.worker.retirements"].as_u64() == Some(1)
-        })
-    {
+    if metric(&log, "gang.control.worker.retirements", "legacy") != Some(1) {
         return Err(E2eError::system("missing the legacy retirement metric"));
     }
     Ok(Check::passed(format!(
         "published N-1 worker: {mode:?} settled over NativeV1, then provider tagged, detached and terminated exactly the admitted legacy member; desired={}, legacy retirement metric=1",
         mode.minimum()
     )))
+}
+
+fn wait_for_pause(path: &Path) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        let log = fs::read_to_string(path).map_err(E2eError::io("reading fleet pause metrics"))?;
+        if metric(
+            &log,
+            "gang.control.fleet_mutation.pauses",
+            "group_configuration",
+        )
+        .is_some()
+        {
+            return Ok(());
+        }
+        let Some(remaining) = TIMEOUT.checked_sub(started.elapsed()) else {
+            return Err(E2eError::timeout(
+                "the serving controller to pause fleet mutations",
+                TIMEOUT,
+            ));
+        };
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
+fn metric(log: &str, name: &str, reason: &str) -> Option<u64> {
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|value| value["reason"] == reason)
+        .filter_map(|value| value[name].as_u64())
+        .max()
 }
 
 fn configure_controller(config: &mut toml::Table, issuer: &TestIssuer, mode: Mode) -> Result<()> {

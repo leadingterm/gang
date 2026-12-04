@@ -44,10 +44,16 @@ struct Member {
     token: String,
     process: Option<OwnedFd>,
     version: u8,
-    attached: bool,
+    membership: Membership,
     marked: bool,
     protected: bool,
-    terminated: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Membership {
+    Attached,
+    Detached,
+    Terminated,
 }
 
 struct Inventory {
@@ -57,6 +63,9 @@ struct Inventory {
     mode: Mode,
     desired: u32,
     maximum: u32,
+    safe: bool,
+    unsafe_writes: u32,
+    protection_batches: Vec<Vec<String>>,
     members: BTreeMap<&'static str, Member>,
     mutations: Vec<&'static str>,
 }
@@ -85,6 +94,9 @@ impl Fleet {
         members.insert(LEGACY, member(issuer, LEGACY, version)?);
         if matches!(mode, Mode::Replace) {
             members.insert(CURRENT, member(issuer, CURRENT, 2)?);
+            for member in members.values_mut() {
+                member.protected = false;
+            }
         }
         let cloud = Cloud {
             inventory: Arc::new(Mutex::new(Inventory {
@@ -94,6 +106,9 @@ impl Fleet {
                 mode,
                 desired: 1,
                 maximum: 2,
+                safe: matches!(mode, Mode::Replace),
+                unsafe_writes: 0,
+                protection_batches: Vec::new(),
                 members,
                 mutations: Vec::new(),
             })),
@@ -155,17 +170,36 @@ impl Fleet {
         let inventory = self.cloud.inventory.lock();
         let expected = inventory.mode.minimum();
         if inventory.desired != expected
+            || inventory.unsafe_writes != 0
             || inventory.mutations != ["mark", "detach", "mark", "terminate"]
-            || inventory
-                .members
-                .get(CURRENT)
-                .is_some_and(|member| !member.attached || !member.protected || member.terminated)
+            || inventory.members.get(CURRENT).is_some_and(|member| {
+                member.membership != Membership::Attached || !member.protected
+            })
         {
             return Err(E2eError::system(format!(
                 "retirement {:?}: expected desired {expected} and exactly one tagged detach/terminate; observed desired {} and {:?}",
                 inventory.mode, inventory.desired, inventory.mutations
             )));
         }
+        if matches!(inventory.mode, Mode::Replace)
+            && inventory.protection_batches != [vec![LEGACY.to_owned(), CURRENT.to_owned()]]
+        {
+            return Err(E2eError::system(format!(
+                "expected one batch re-protecting both existing workers, got {:?}",
+                inventory.protection_batches,
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn converge_safety(&self) -> Result<()> {
+        let mut inventory = self.cloud.inventory.lock();
+        if inventory.unsafe_writes != 0 || !inventory.mutations.is_empty() {
+            return Err(E2eError::system(
+                "fleet mutated before its safety settings converged",
+            ));
+        }
+        inventory.safe = true;
         Ok(())
     }
 }
@@ -182,10 +216,9 @@ fn member(issuer: &TestIssuer, id: &str, version: u8) -> Result<Member> {
         )?,
         process: None,
         version,
-        attached: true,
+        membership: Membership::Attached,
         marked: false,
         protected: true,
-        terminated: false,
     })
 }
 
@@ -245,6 +278,10 @@ impl Inventory {
         action: &str,
         parameters: &BTreeMap<String, String>,
     ) -> Result<String, &'static str> {
+        if !self.safe && !action.starts_with("Describe") {
+            self.unsafe_writes += 1;
+            return Err("mutation attempted before the group converged");
+        }
         let group = self.name.as_str();
         let value = |key: &str| parameters.get(key).map(String::as_str);
         let asg_body = match action {
@@ -256,14 +293,7 @@ impl Inventory {
                 if value("AutoScalingGroupName") == Some(group)
                     && value("ProtectedFromScaleIn") == Some("true") =>
             {
-                for (key, id) in parameters {
-                    if key.starts_with("InstanceIds.member.") {
-                        self.members
-                            .get_mut(id.as_str())
-                            .ok_or("unknown protected worker")?
-                            .protected = true;
-                    }
-                }
+                self.protect(parameters)?;
                 String::new()
             }
             "UpdateAutoScalingGroup" if value("AutoScalingGroupName") == Some(group) => {
@@ -297,42 +327,11 @@ impl Inventory {
                 if value("AutoScalingGroupName") == Some(group)
                     && value("InstanceIds.member.1") == Some(LEGACY) =>
             {
-                let decrement = matches!(self.mode, Mode::ScaleIn);
-                if value("ShouldDecrementDesiredCapacity")
-                    != Some(if decrement { "true" } else { "false" })
-                {
-                    return Err("wrong decrement for retirement mode");
-                }
-                let member = self
-                    .members
-                    .get_mut(LEGACY)
-                    .ok_or("unknown legacy worker")?;
-                if !member.attached || !member.marked || !member.protected {
-                    return Err("expected protected, marked, attached legacy worker");
-                }
-                member.attached = false;
-                self.desired -= u32::from(decrement);
-                self.mutations.push("detach");
+                self.detach(value("ShouldDecrementDesiredCapacity"))?;
                 "<Activities/>".into()
             }
             "TerminateInstances" if value("InstanceId.1") == Some(LEGACY) => {
-                let member = self
-                    .members
-                    .get_mut(LEGACY)
-                    .ok_or("unknown legacy worker")?;
-                if member.attached || !member.marked || member.terminated {
-                    return Err("legacy worker is not eligible for EC2 termination");
-                }
-                pidfd_send_signal(
-                    member
-                        .process
-                        .as_ref()
-                        .ok_or("legacy process not recorded")?,
-                    Signal::TERM,
-                )
-                .map_err(|_| "cannot terminate the legacy process")?;
-                member.terminated = true;
-                self.mutations.push("terminate");
+                self.terminate()?;
                 return Ok(format!(
                     "<TerminateInstancesResponse xmlns=\"{EC2}\"><instancesSet><item><instanceId>{LEGACY}</instanceId><currentState><code>48</code><name>terminated</name></currentState></item></instancesSet></TerminateInstancesResponse>"
                 ));
@@ -344,12 +343,72 @@ impl Inventory {
         ))
     }
 
+    fn protect(&mut self, parameters: &BTreeMap<String, String>) -> Result<(), &'static str> {
+        let mut batch = Vec::new();
+        for (key, id) in parameters {
+            if key.starts_with("InstanceIds.member.") {
+                self.members
+                    .get_mut(id.as_str())
+                    .ok_or("unknown protected worker")?
+                    .protected = true;
+                batch.push(id.clone());
+            }
+        }
+        batch.sort_unstable();
+        self.protection_batches.push(batch);
+        Ok(())
+    }
+
+    fn detach(&mut self, decrement_parameter: Option<&str>) -> Result<(), &'static str> {
+        let decrement = matches!(self.mode, Mode::ScaleIn);
+        if decrement_parameter != Some(if decrement { "true" } else { "false" }) {
+            return Err("wrong decrement for retirement mode");
+        }
+        let member = self
+            .members
+            .get_mut(LEGACY)
+            .ok_or("unknown legacy worker")?;
+        if member.membership != Membership::Attached || !member.marked || !member.protected {
+            return Err("expected protected, marked, attached legacy worker");
+        }
+        member.membership = Membership::Detached;
+        self.desired -= u32::from(decrement);
+        self.mutations.push("detach");
+        Ok(())
+    }
+
+    fn terminate(&mut self) -> Result<(), &'static str> {
+        let member = self
+            .members
+            .get_mut(LEGACY)
+            .ok_or("unknown legacy worker")?;
+        if member.membership != Membership::Detached || !member.marked {
+            return Err("legacy worker is not eligible for EC2 termination");
+        }
+        pidfd_send_signal(
+            member
+                .process
+                .as_ref()
+                .ok_or("legacy process not recorded")?,
+            Signal::TERM,
+        )
+        .map_err(|_| "cannot terminate the legacy process")?;
+        member.membership = Membership::Terminated;
+        self.mutations.push("terminate");
+        Ok(())
+    }
+
     fn groups(&self) -> String {
-        let members: String = self.members.iter().filter(|(_, member)| member.attached)
+        let members: String = self.members.iter().filter(|(_, member)| member.membership == Membership::Attached)
             .map(|(id, member)| format!("<member><InstanceId>{id}</InstanceId><LifecycleState>InService</LifecycleState><HealthStatus>Healthy</HealthStatus><ProtectedFromScaleIn>{}</ProtectedFromScaleIn>{}</member>", member.protected, template(member.version)))
             .collect();
+        let terminate = if self.safe {
+            "<member><ProcessName>Terminate</ProcessName></member>"
+        } else {
+            ""
+        };
         format!(
-            "<AutoScalingGroups><member><AutoScalingGroupName>{}</AutoScalingGroupName><DesiredCapacity>{}</DesiredCapacity><MinSize>0</MinSize><MaxSize>{}</MaxSize><NewInstancesProtectedFromScaleIn>true</NewInstancesProtectedFromScaleIn><CapacityRebalance>false</CapacityRebalance><SuspendedProcesses><member><ProcessName>Terminate</ProcessName></member><member><ProcessName>AZRebalance</ProcessName></member></SuspendedProcesses>{}<Instances>{members}</Instances></member></AutoScalingGroups>",
+            "<AutoScalingGroups><member><AutoScalingGroupName>{}</AutoScalingGroupName><DesiredCapacity>{}</DesiredCapacity><MinSize>0</MinSize><MaxSize>{}</MaxSize><NewInstancesProtectedFromScaleIn>true</NewInstancesProtectedFromScaleIn><CapacityRebalance>false</CapacityRebalance><SuspendedProcesses>{terminate}<member><ProcessName>AZRebalance</ProcessName></member></SuspendedProcesses>{}<Instances>{members}</Instances></member></AutoScalingGroups>",
             self.name,
             self.desired,
             self.maximum,
@@ -359,7 +418,7 @@ impl Inventory {
 
     fn membership(&self, instance: Option<&str>) -> String {
         let group = &self.name;
-        let members: String = self.members.iter().filter(|(id, member)| member.attached && instance.is_none_or(|wanted| wanted == **id))
+        let members: String = self.members.iter().filter(|(id, member)| member.membership == Membership::Attached && instance.is_none_or(|wanted| wanted == **id))
             .map(|(id, _)| format!("<member><InstanceId>{id}</InstanceId><AutoScalingGroupName>{group}</AutoScalingGroupName><LifecycleState>InService</LifecycleState></member>"))
             .collect();
         format!("<AutoScalingInstances>{members}</AutoScalingInstances>")
@@ -368,7 +427,7 @@ impl Inventory {
     fn instances(&self, instance: Option<&str>) -> String {
         let group = &self.name;
         let launch = &self.launch;
-        let instances: String = self.members.iter().filter(|(id, member)| !member.terminated && instance.map_or(member.attached, |wanted| wanted == **id))
+        let instances: String = self.members.iter().filter(|(id, member)| member.membership != Membership::Terminated && instance.map_or(member.membership == Membership::Attached, |wanted| wanted == **id))
             .map(|(id, _)| format!("<item><instanceId>{id}</instanceId><instanceState><code>16</code><name>running</name></instanceState><launchTime>{launch}</launchTime><tagSet><item><key>aws:autoscaling:groupName</key><value>{group}</value></item></tagSet></item>"))
             .collect();
         format!(
