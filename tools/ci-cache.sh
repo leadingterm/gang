@@ -345,47 +345,41 @@ case ${1-} in
       }')
       (( needed > 0 )) || needed=1
     }
-    : >"$scratch/oldest"
-    if [[ -d $dest/disk ]]; then
-      find "$dest/disk" -type f -printf '%T@ %p\0' | sort -zn >"$scratch/oldest"
-    fi
-    exec 3<"$scratch/oldest"
-    while (( bytes > max )); do
-      estimate
-      removed=0
-      count=0
-      while (( removed < needed )) && IFS= read -r -d '' entry <&3; do
-        file=${entry#* }
-        size=$(stat -c %s -- "$file")
-        rm -- "$file"
-        removed=$((removed + size))
-        count=$((count + 1))
-      done
-      (( count > 0 )) || break
-      find "$dest/disk" -depth -mindepth 1 -type d -empty -delete
-      measure
-    done
-    exec 3<&-
-    if (( bytes > max )) && [[ -d $dest/repository/content_addressable ]]; then
-      find "$dest/repository/content_addressable" -type f -name file -printf '%T@ %h\0' | sort -zn >"$scratch/oldest"
+    for group in repository disk; do
+      (( bytes > max )) || break
+      if [[ $group == disk ]]; then
+        [[ -d $dest/disk ]] || continue
+        find "$dest/disk" -type f -printf '%T@ %p\0' | sort -zn >"$scratch/oldest"
+      else
+        [[ -d $dest/repository/content_addressable ]] || continue
+        find "$dest/repository/content_addressable" -type f -name file -printf '%T@ %h\0' | sort -zn >"$scratch/oldest"
+      fi
       exec 3<"$scratch/oldest"
       while (( bytes > max )); do
         estimate
         removed=0
         count=0
         while (( removed < needed )) && IFS= read -r -d '' entry <&3; do
-          dir=${entry#* }
-          size=$(du -sb -- "$dir")
-          size=${size%%$'\t'*}
-          rm -r -- "$dir"
+          unit=${entry#* }
+          if [[ $group == disk ]]; then
+            size=$(stat -c %s -- "$unit")
+            rm -- "$unit"
+          else
+            size=$(du -sb -- "$unit")
+            size=${size%%$'\t'*}
+            rm -r -- "$unit"
+          fi
           removed=$((removed + size))
           count=$((count + 1))
         done
         (( count > 0 )) || break
+        if [[ $group == disk ]]; then
+          find "$dest/disk" -depth -mindepth 1 -type d -empty -delete
+        fi
         measure
       done
       exec 3<&-
-    fi
+    done
     printf 'ci-cache: compressed bytes before=%s after=%s limit=%s\n' "$before" "$bytes" "$max" >&2
     (( bytes <= max )) || fail 'cache cannot fit limit'
     ;;

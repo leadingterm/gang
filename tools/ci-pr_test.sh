@@ -5,7 +5,7 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/gang-ci-pr-test.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 mkdir -p "$scratch/repo/tools" "$scratch/tmp"
-cp "$script_dir/ci-pr.sh" "$scratch/repo/tools/ci-pr.sh"
+cp "$script_dir/ci-pr.sh" "$script_dir/ci-targets.sh" "$scratch/repo/tools/"
 cat > "$scratch/repo/tools/lint.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -39,23 +39,33 @@ chmod +x "$scratch/repo/tools/lint.sh" "$scratch/bazel"
 export LOG="$scratch/log" BAZEL="$scratch/bazel" TMPDIR="$scratch/tmp"
 script="$scratch/repo/tools/ci-pr.sh"
 export MANIFEST='{"lint":["//crate:crate_clippy_test","//crate:crate_rustfmt_test"],"unit":["//crate:crate_unit_test"],"build_binary":true}'
-"$script" base head
+"$script" base head portable
+"$script" base head binary
+for shard in 1 2 3 4; do
+  "$script" base head "checks-$shard"
+done
 cat > "$scratch/expected" <<'EOF'
 lint --portable
 selector base head
 bazel build
+selector base head
 bazel test
 //crate:crate_clippy_test
+selector base head
+bazel test
 //crate:crate_rustfmt_test
+selector base head
 bazel test
 //crate:crate_unit_test
+selector base head
 EOF
 cmp "$scratch/expected" "$LOG"
 : > "$LOG"
 export MANIFEST='{"lint":["//:root_clippy_test"],"unit":[],"build_binary":false}'
-"$script" base head
+"$script" base head binary
+"$script" base head checks-1
 cat > "$scratch/expected" <<'EOF'
-lint --portable
+selector base head
 selector base head
 bazel test
 //:root_clippy_test
@@ -64,11 +74,11 @@ cmp "$scratch/expected" "$LOG"
 
 while IFS= read -r manifest; do
   : > "$LOG"
-  if env MANIFEST="$manifest" "$script" base head; then
+  if env MANIFEST="$manifest" "$script" base head checks-1; then
     echo 'Invalid manifest was accepted' >&2
     exit 1
   fi
-  printf 'lint --portable\nselector base head\n' > "$scratch/expected"
+  printf 'selector base head\n' > "$scratch/expected"
   cmp "$scratch/expected" "$LOG"
 done <<'EOF'
 {}
@@ -83,17 +93,20 @@ done <<'EOF'
 not json
 EOF
 export MANIFEST='{"lint":["//:root_clippy_test"],"unit":[],"build_binary":true}'
-for failure in FAIL_LINT FAIL_SELECTOR FAIL_BAZEL; do
+for phase_failure in 'portable FAIL_LINT' 'binary FAIL_SELECTOR' 'binary FAIL_BAZEL' 'checks-1 FAIL_BAZEL'; do
+  read -r phase failure <<<"$phase_failure"
   : > "$LOG"
-  if env "$failure=1" "$script" base head; then
+  if env "$failure=1" "$script" base head "$phase"; then
     echo "$failure was ignored" >&2
     exit 1
   fi
 done
-if "$script" base; then
-  echo 'Missing argument was accepted' >&2
-  exit 1
-fi
+for bad_phase in '' checks-0 checks-5; do
+  if "$script" base head "$bad_phase"; then
+    echo "Invalid preflight phase was accepted: $bad_phase" >&2
+    exit 1
+  fi
+done
 if [[ -n $(find "$TMPDIR" -mindepth 1 -print -quit) ]]; then
   echo 'Temporary files were not cleaned up' >&2
   exit 1
