@@ -164,6 +164,10 @@ runs:
           fi
         done < "$limit_log"
         [[ -n $(find "$staging" -type f -print -quit) ]] || no_snapshot
+        saved="$RUNNER_TEMP/bazel-saved-manifest"
+        tools/ci-cache.sh manifest "$staging/disk" "$staging/repository" > "$saved"
+        printf 'Saved Bazel entries: '
+        tools/ci-cache.sh counts "$saved"
         [[ $BAZEL_CACHE_SNAPSHOT == "$HOME/.cache/bazel-snapshot" && ! -e $BAZEL_CACHE_SNAPSHOT && ! -L $BAZEL_CACHE_SNAPSHOT ]]
         mv -T -- "$staging" "$BAZEL_CACHE_SNAPSHOT"
         echo 'has-snapshot=true' >> "$GITHUB_OUTPUT"
