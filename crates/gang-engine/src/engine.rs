@@ -1355,6 +1355,11 @@ mod tests {
         let mut output = b"processed:".to_vec();
         output.extend_from_slice(&input);
         fs::write("output.txt", &output)?;
+        let path =
+            std::env::var_os(gang_spi::SIDE_CHANNEL_FILE_ENV).ok_or("missing report path")?;
+        let report =
+            gang_spi::ActionReport::new(gang_spi::ReportedAction::ActionExited { code: 0 }, None);
+        fs::write(path, report.encode()?)?;
         println!("engine-child-ok");
         ENGINE_ROUNDTRIP_CHILD.complete();
         Ok(())

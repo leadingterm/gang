@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use gang_config::{PluginSet, SandboxFile};
 use gang_spi::{
-    ActionCommand, ActionExecutionSpec, ActionIsolationPort, ActionLimitsPort, NetworkAccess,
-    ReadOnlyTree, SIDE_CHANNEL_FILE_ENV,
+    ActionCommand, ActionExecutionSpec, ActionIsolationPort, ActionLimitsPort, ActionReport,
+    ActionUsage, NetworkAccess, ReadOnlyTree, ReportedAction, SIDE_CHANNEL_FILE_ENV,
 };
 use gang_spi::{PluginContext, PortError};
 use gang_types::{Capability, NetworkRequest};
@@ -37,7 +37,7 @@ pub struct Invocation<'a> {
 /// Runs the action `argv` as `gang exec` does and returns its exit status.
 ///
 /// Takes the entrypoint, the arguments, the environment and the working directory from the
-/// process, and runs them with [`run_with`].
+/// process, and runs them with [`run_with`]. Managed actions return their outcome via the report.
 ///
 /// The worker signals action process groups, owns the published cgroup, and may kill `gang exec`
 /// itself by PID.
@@ -93,8 +93,8 @@ where
 ///
 /// # Errors
 ///
-/// [`ExecError`] for any failure before or while running the action; a sandbox that runs the
-/// action reports its exit status through the returned [`ExitCode`], not as an error.
+/// [`ExecError`] for any failure before or while running the action. A sandbox outcome is
+/// published through the worker report when configured; direct invocations return its exit code.
 pub fn run_with<P, S, L>(
     invocation: &Invocation<'_>,
     build_sandbox: impl FnOnce(P::SandboxKey, P::Sandbox, &PluginContext<'_>) -> Result<S, PortError>,
@@ -179,7 +179,11 @@ where
         .limits
         .map(|config| build_limits(config, &context))
         .transpose()
-        .map_err(ExecError::Limits)?;
+        .map_err(|source| {
+            let error = ExecError::Limits(source);
+            report_failure(invocation.environment, &directory.path, &error, None);
+            error
+        })?;
     let mut tracker = start_tracker(&directory.path).map_err(ExecError::CleanupActionGroup)?;
 
     let environment: Vec<_> = invocation
@@ -277,14 +281,39 @@ fn run_action<S: ActionIsolationPort, L: ActionLimitsPort>(
     runtime.shutdown_background();
     match execution {
         Ok(execution) => {
-            side_channel::report(environment, action_dir, execution.usage);
-            Ok(ExitCode::from(exit_status(execution.outcome)))
+            let code = exit_status(execution.outcome);
+            if let Some(path) = side_channel::channel_path(environment) {
+                let report =
+                    ActionReport::new(ReportedAction::ActionExited { code }, execution.usage);
+                side_channel::report(action_dir, path, &report);
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(code))
+            }
         }
         Err(failure) => {
-            side_channel::report(environment, action_dir, failure.usage);
+            report_failure(environment, action_dir, &failure.error, failure.usage);
             Err(failure.error)
         }
     }
+}
+
+fn report_failure(
+    environment: &[(OsString, OsString)],
+    action_dir: &Path,
+    error: &ExecError,
+    usage: Option<ActionUsage>,
+) {
+    let Some(path) = side_channel::channel_path(environment) else {
+        return;
+    };
+    let cause = gang_types::error_chain(error).to_string();
+    let outcome = match error {
+        ExecError::Limits(_) => ReportedAction::LimitsSetupFailed { cause },
+        ExecError::LimitsUsage(_) => ReportedAction::UsageReadFailed { cause },
+        _ => ReportedAction::WrapperFailed { cause },
+    };
+    side_channel::report(action_dir, path, &ActionReport::new(outcome, usage));
 }
 
 /// Reads and parses the sandbox file at `path`.

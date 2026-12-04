@@ -7,7 +7,7 @@ mod linux {
     use std::num::NonZeroUsize;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
-    use std::process::Stdio;
+    use std::process::{ExitStatus, Stdio};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -22,12 +22,58 @@ mod linux {
     use gang_main::plugins::Plugins;
     use gang_os::fs::{PRIVATE_FILE, ensure_private_dir};
     use gang_spi::{
-        ActionLimitsPort, ActionMemoryPool, CGROUP_POOL_FILE, EXEC_LINK_NAME, GUARD_LINK_NAME,
-        JOIN_LINK_NAME, Plugin, PluginContext, SIDE_CHANNEL_FILE_ENV,
+        ActionLimitsPort, ActionMemoryPool, ActionReport, CGROUP_POOL_FILE, EXEC_LINK_NAME,
+        GUARD_LINK_NAME, JOIN_LINK_NAME, Plugin, PluginContext, ReportedAction,
+        SIDE_CHANNEL_FILE_ENV,
     };
     use gang_types::{AttemptId, Bytes, NonZeroDuration};
 
     type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
+
+    struct Probe {
+        child: Child,
+        report: PathBuf,
+    }
+
+    impl Probe {
+        async fn reap(&mut self) -> Result<ExitStatus> {
+            Ok(tokio::time::timeout(Duration::from_secs(30), self.child.wait()).await??)
+        }
+
+        fn outcome(&self) -> Result<ReportedAction> {
+            Ok(ActionReport::decode(&fs::read(&self.report)?)?.outcome)
+        }
+
+        fn check_exit(&self, status: ExitStatus, code: u8) -> Result<()> {
+            let outcome = self.outcome()?;
+            if !status.success() || outcome != (ReportedAction::ActionExited { code }) {
+                return Err(format!(
+                    "{}: wrapper exited {status}, reported {outcome:?}; expected wrapper success and action code {code}",
+                    self.report.display()
+                )
+                .into());
+            }
+            Ok(())
+        }
+
+        async fn wait(mut self, code: u8) -> Result<()> {
+            let status = self.reap().await?;
+            self.check_exit(status, code)
+        }
+
+        async fn wait_rejected(mut self) -> Result<()> {
+            let status = self.reap().await?;
+            let outcome = self.outcome()?;
+            if status.success() || !matches!(outcome, ReportedAction::WrapperFailed { .. }) {
+                return Err(format!(
+                    "{}: wrapper exited {status}, reported {outcome:?}; expected wrapper rejection",
+                    self.report.display()
+                )
+                .into());
+            }
+            Ok(())
+        }
+    }
 
     fn start(
         root: &Path,
@@ -36,7 +82,7 @@ mod linux {
         network: bool,
         mode: &str,
         address: &str,
-    ) -> Result<Child> {
+    ) -> Result<Probe> {
         let action_root = root.join("work");
         let work = action_root.join(name).join("work");
         fs::create_dir_all(&work)?;
@@ -46,6 +92,7 @@ mod linux {
             pool.as_os_str().as_encoded_bytes(),
             PRIVATE_FILE,
         )?;
+        let report = channel.join("report");
         let mut command = Command::new(root.join(EXEC_LINK_NAME));
         command
             .current_dir(&work)
@@ -55,7 +102,7 @@ mod linux {
             .arg(address)
             .env_clear()
             .env("GANG_MEMORY_KB", "65536")
-            .env(SIDE_CHANNEL_FILE_ENV, channel.join("report"))
+            .env(SIDE_CHANNEL_FILE_ENV, &report)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         if network {
@@ -63,16 +110,10 @@ mod linux {
         }
         command.kill_on_drop(true);
         fs::copy(std::env::var("PROBE")?, work.join("probe"))?;
-        Ok(command.spawn()?)
-    }
-
-    async fn wait(mut child: Child, expected: bool) -> Result<()> {
-        let status = tokio::time::timeout(Duration::from_secs(30), child.wait()).await??;
-        let code = i32::from(!expected);
-        if status.code() != Some(code) {
-            return Err(format!("action exited {status}, expected code {code}").into());
-        }
-        Ok(())
+        Ok(Probe {
+            child: command.spawn()?,
+            report,
+        })
     }
 
     async fn signal(listener: &UnixListener) -> Result<()> {
@@ -89,7 +130,7 @@ mod linux {
         let work = root.join("work/granted-termination/work");
         fs::create_dir_all(&work)?;
         let listener = UnixListener::bind(work.join("control.sock"))?;
-        let mut child = start(
+        let mut probe = start(
             root,
             pool,
             "granted-termination",
@@ -97,16 +138,13 @@ mod linux {
             "termination",
             "127.0.0.1",
         )?;
-        let group = gang_os::ProcessGroup::of(&child).ok_or("action has no process group")?;
+        let group = gang_os::ProcessGroup::of(&probe.child).ok_or("action has no process group")?;
         signal(&listener).await?;
         // Signal the worker's original `gang exec` group, not the payload's guest group.
         group.terminate()?;
-        let status = tokio::time::timeout(Duration::from_secs(30), child.wait()).await??;
+        let status = probe.reap().await?;
         group.disarm();
-        if status.code() != Some(42) {
-            return Err(format!("terminated action exited {status}, expected code 42").into());
-        }
-        Ok(())
+        probe.check_exit(status, 42)
     }
 
     fn install_entrypoints(directory: &Path) -> Result<PathBuf> {
@@ -147,28 +185,24 @@ mod linux {
             .ok_or("missing action pool")?;
         let pool = prepared.cgroup.as_path();
         if std::env::var_os("ACTION_NETWORK_RESTART").is_some() {
-            wait(
-                start(&root, pool, "restart", true, "connect", "11.0.0.2")?,
-                true,
-            )
-            .await?;
+            start(&root, pool, "restart", true, "connect", "11.0.0.2")?
+                .wait(0)
+                .await?;
             fs::write(root.join("restart-done"), b"done")?;
             return Ok(());
         }
         check_noop_pipe_holder(&root, &prepared).await?;
         for pass in 0..2 {
             for (name, network, address, expected) in [
-                ("public-granted", true, "11.0.0.2", true),
-                ("public-offline", false, "11.0.0.2", false),
-                ("imds-granted", true, "169.254.169.254", false),
-                ("imds-offline", false, "169.254.169.254", false),
+                ("public-granted", true, "11.0.0.2", 0),
+                ("public-offline", false, "11.0.0.2", 1),
+                ("imds-granted", true, "169.254.169.254", 1),
+                ("imds-offline", false, "169.254.169.254", 1),
             ] {
                 let name = format!("{name}-{pass}");
-                wait(
-                    start(&root, pool, &name, network, "connect", address)?,
-                    expected,
-                )
-                .await?;
+                start(&root, pool, &name, network, "connect", address)?
+                    .wait(expected)
+                    .await?;
                 if !root.join("work").join(&name).join("work/started").exists() {
                     return Err(format!("{name}: payload did not execute").into());
                 }
@@ -204,8 +238,8 @@ mod linux {
             b_control.write_all(b"x").await
         })
         .await??;
-        wait(a, true).await?;
-        wait(b, true).await?;
+        a.wait(0).await?;
+        b.wait(0).await?;
         check_granted_termination(&root, pool).await?;
         check_prerequisites(&root, pool, &config_path, &text).await?;
         fs::write(root.join("all-done"), b"done")?;
@@ -301,9 +335,9 @@ mod linux {
             config_path,
             text.replace("127.0.0.1:50051", "deadline.invalid:50051"),
         )?;
-        let child = start(root, pool, "stalled-host-dns", true, "connect", "11.0.0.2")?;
+        let probe = start(root, pool, "stalled-host-dns", true, "connect", "11.0.0.2")?;
         // Reap gang-exec itself, including runtime shutdown with a blocked DNS lookup.
-        tokio::time::timeout(Duration::from_secs(15), wait(child, false)).await??;
+        tokio::time::timeout(Duration::from_secs(15), probe.wait_rejected()).await??;
         if root.join("work/stalled-host-dns/work/started").exists() {
             return Err("stalled-host-dns payload executed".into());
         }
@@ -312,17 +346,15 @@ mod linux {
             config_path,
             text.replace("127.0.0.1:50051", "localhost:50052"),
         )?;
-        wait(
-            start(
-                root,
-                pool,
-                "protected-override",
-                true,
-                "connect",
-                "11.0.0.2",
-            )?,
+        start(
+            root,
+            pool,
+            "protected-override",
             true,
-        )
+            "connect",
+            "11.0.0.2",
+        )?
+        .wait(0)
         .await?;
         if !root.join("work/protected-override/work/started").exists() {
             return Err("protected-override payload did not execute".into());
@@ -331,37 +363,31 @@ mod linux {
             config_path,
             text.replace("127.0.0.1:50051", "1.1.1.2:50051"),
         )?;
-        wait(
-            start(
-                root,
-                pool,
-                "unprotected-override",
-                true,
-                "connect",
-                "11.0.0.2",
-            )?,
-            false,
-        )
+        start(
+            root,
+            pool,
+            "unprotected-override",
+            true,
+            "connect",
+            "11.0.0.2",
+        )?
+        .wait_rejected()
         .await?;
         if root.join("work/unprotected-override/work/started").exists() {
             return Err("unprotected-override payload executed".into());
         }
         fs::write(config_path, text)?;
         fs::write(config_path, text.replace("[limits.cgroup]\n", ""))?;
-        wait(
-            start(root, pool, "no-scope", true, "connect", "11.0.0.2")?,
-            false,
-        )
-        .await?;
+        start(root, pool, "no-scope", true, "connect", "11.0.0.2")?
+            .wait_rejected()
+            .await?;
         if root.join("work/no-scope/work/started").exists() {
             return Err("no-scope payload executed".into());
         }
         fs::write(config_path, text.replace("1.1.1.1", "8.8.8.8"))?;
-        wait(
-            start(root, pool, "mismatch", true, "connect", "11.0.0.2")?,
-            false,
-        )
-        .await?;
+        start(root, pool, "mismatch", true, "connect", "11.0.0.2")?
+            .wait_rejected()
+            .await?;
         if root.join("work/mismatch/work/started").exists() {
             return Err("mismatched-policy payload executed".into());
         }
@@ -369,19 +395,15 @@ mod linux {
         let listener = UnixListener::bind(root.join("stamp.sock"))?;
         fs::write(root.join("remove-stamp"), b"ready")?;
         signal(&listener).await?;
-        wait(
-            start(root, pool, "missing-stamp", true, "connect", "11.0.0.2")?,
-            false,
-        )
-        .await?;
+        start(root, pool, "missing-stamp", true, "connect", "11.0.0.2")?
+            .wait_rejected()
+            .await?;
         if root.join("work/missing-stamp/work/started").exists() {
             return Err("missing-stamp payload executed".into());
         }
-        wait(
-            start(root, pool, "offline-no-stamp", false, "connect", "11.0.0.2")?,
-            false,
-        )
-        .await?;
+        start(root, pool, "offline-no-stamp", false, "connect", "11.0.0.2")?
+            .wait(1)
+            .await?;
         if !root.join("work/offline-no-stamp/work/started").exists() {
             return Err("offline payload did not execute without stamp".into());
         }

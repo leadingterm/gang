@@ -27,6 +27,7 @@
 //! assert!(Echo::build(EchoConfig {}, &context).is_ok());
 //! ```
 
+mod action_report;
 mod authentication_port;
 mod blob_store;
 mod cache_port;
@@ -58,6 +59,7 @@ mod signer_port;
 mod stored_scaling;
 mod upload_store;
 
+pub use action_report::{ActionReport, ReportedAction};
 pub use authentication_port::{
     Authenticated, AuthenticationHost, AuthenticationPort, AuthenticationVerifier,
     AuthorityRequest, Capabilities, CertificateIssue, CertificateTarget, ClientCertificates,

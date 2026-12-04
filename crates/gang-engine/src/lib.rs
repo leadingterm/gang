@@ -58,9 +58,9 @@ pub use worker_graveyard::{GRAVEYARD_DIR, Graveyard, GraveyardError};
 pub use worker_runner::{
     CPU_WEIGHT_FILE, CapturedOutput, DEFAULT_MAX_OUTPUT_BYTES, ExecutionTimestamps,
     ORPHAN_REAP_INTERVAL, READ_ONLY_TREES_FILE, REPORT_FILE, ReadOnlyBind, RunOutcome, RunSpec,
-    RunnerError, SIDE_CHANNELS_DIR, SideChannelDir, SideChannelInputs, SideChannelReport,
-    become_subreaper, build_action_environment, encode_read_only_trees, parse_side_channel_report,
-    reap_orphaned_zombies, run_attempt, start_orphan_reaper,
+    RunnerError, SIDE_CHANNELS_DIR, SideChannelDir, SideChannelInputs, become_subreaper,
+    build_action_environment, encode_read_only_trees, reap_orphaned_zombies, run_attempt,
+    start_orphan_reaper,
 };
 pub use worker_sampling::{
     AttemptCgroupSample, AttemptRegistration, AttemptUsage, CpuPoolSample, GraveyardPending,

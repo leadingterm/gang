@@ -1105,6 +1105,7 @@ fn entrypoint_helper() -> TestResult {
         let mut child = ENTRYPOINT_HELPER
             .command()?
             .env_remove(GROUP_LEAVE_ENV)
+            .env_remove(gang_spi::SIDE_CHANNEL_FILE_ENV)
             .env(HOLD_ENV, &address)
             .spawn()?;
         gang_os::join_parent_group()?;
@@ -1114,12 +1115,13 @@ fn entrypoint_helper() -> TestResult {
             return Err("held child did not end by a signal".into());
         }
         std::net::TcpStream::connect(address.to_string_lossy().as_ref())?.write_all(b"k")?;
-        return Ok(());
+        return report_fixture_exit(0);
     }
     if let Some(address) = std::env::var_os(GROUP_HOLD_ENV) {
         ENTRYPOINT_HELPER
             .command()?
             .env_remove(GROUP_HOLD_ENV)
+            .env_remove(gang_spi::SIDE_CHANNEL_FILE_ENV)
             .env(HOLD_ENV, &address)
             .spawn()?;
         let mut stream = std::net::TcpStream::connect(address.to_string_lossy().as_ref())?;
@@ -1134,7 +1136,17 @@ fn entrypoint_helper() -> TestResult {
     std::fs::write(OUTPUT_NAME, input)?;
     #[cfg(target_os = "linux")]
     if std::env::var_os(MEMORY_INVALID_OUTPUT_ENV).as_deref() == Some(std::ffi::OsStr::new("7")) {
+        report_fixture_exit(7)?;
         std::process::exit(7);
+    }
+    report_fixture_exit(0)
+}
+
+fn report_fixture_exit(code: u8) -> TestResult {
+    if let Some(path) = std::env::var_os(gang_spi::SIDE_CHANNEL_FILE_ENV) {
+        let report =
+            gang_spi::ActionReport::new(gang_spi::ReportedAction::ActionExited { code }, None);
+        std::fs::write(path, report.encode()?)?;
     }
     Ok(())
 }

@@ -1,10 +1,7 @@
 //! The `gang exec` handler: runs one action in its configured sandbox.
 //!
-//! Nothing but the action's exit status is printed; the action owns stdout and stderr. Any
-//! failure before the action exits (an empty command, a bad sandbox file, a plugin that cannot
-//! be built) is returned as an error, which dispatch prints to stderr and turns into exit
-//! status 1. This handler installs no logging and starts no runtime of its own: the executor
-//! does both, so the action runs with the process exactly as the worker started it.
+//! The action owns stdout and stderr. The handler reports wrapper errors to stderr; the executor
+//! owns the action runtime and the worker report.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -47,5 +44,60 @@ mod tests {
             result,
             Err(MainError::Exec(ExecError::EntrypointNotAbsolute { .. }))
         ));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod worker_link_tests {
+    use std::fs;
+    use std::process::ExitCode;
+    use std::time::Duration;
+
+    use gang_spi::{ActionReport, EXEC_LINK_NAME, ReportedAction, SIDE_CHANNEL_FILE_ENV};
+    use gang_testkit::{ChildTest, TestResult};
+
+    const MISSING_POOL: ChildTest =
+        ChildTest::new("exec_command::worker_link_tests::missing_pool_child");
+
+    #[tokio::test]
+    async fn action_without_a_worker_pool_reports_limits_setup_failure() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let working = root.join("attempt/work");
+        fs::create_dir_all(&working)?;
+        let channel = root.join(".side_channels/attempt");
+        fs::create_dir_all(&channel)?;
+        let report = channel.join("report");
+        let link = root.join(EXEC_LINK_NAME);
+        fs::write(
+            root.join("sandbox.toml"),
+            format!(
+                "work_directory = {root:?}\nselected = \"noop\"\n\n[sandbox.noop]\nenvironment = \"host:test\"\n\n[limits.cgroup]\n"
+            ),
+        )?;
+        let mut command = tokio::process::Command::from(MISSING_POOL.command()?);
+        command
+            .env_clear()
+            .env("TEST_EXEC_LINK", link)
+            .env(SIDE_CHANNEL_FILE_ENV, &report)
+            .current_dir(working)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(15), command.output()).await??;
+        MISSING_POOL.assert_completed(&output);
+        assert!(matches!(
+            ActionReport::decode(&fs::read(report)?)?.outcome,
+            ReportedAction::LimitsSetupFailed { cause } if !cause.is_empty()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "child test helper for a worker link without a pool"]
+    fn missing_pool_child() -> TestResult {
+        let link = std::env::var_os("TEST_EXEC_LINK").ok_or("missing exec link")?;
+        let status = crate::dispatch::run(&[link, "nonexistent-action".into()]);
+        assert_eq!(status, ExitCode::FAILURE);
+        MISSING_POOL.complete();
+        Ok(())
     }
 }

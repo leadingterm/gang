@@ -675,23 +675,36 @@ async fn a_scope_name_collision_is_an_error_not_a_takeover() {
         .expect("prepare");
     let existing = actions().join(format!("{}-{OWN_START}-0", std::process::id()));
     controller.fs.mkdir_all(&existing);
+    controller.fs.populate(&existing, u32::MAX);
 
+    let mut published = false;
     let error = controller
         .enter(
             &limits(None, None),
             &controller.fs.absolute(&actions()),
-            |_| Ok(()),
+            |_| {
+                published = true;
+                Ok(())
+            },
         )
         .unwrap_err();
 
-    assert!(matches!(error, CgroupError::Io { .. }), "{error:?}");
+    assert!(
+        matches!(error, CgroupError::Io { ref source, .. }
+        if source.kind() == std::io::ErrorKind::AlreadyExists),
+        "{error:?}"
+    );
+    assert!(
+        !published,
+        "collision handed an existing scope to the reaper"
+    );
     assert_eq!(controller.fs.member(), worker());
     assert!(controller.fs.exists(&existing));
     assert!(controller.fs.killed().is_empty());
 }
 
 #[tokio::test]
-async fn leave_reports_usage_without_removing_the_scope() {
+async fn leave_reports_usage_even_when_descendants_remain() {
     let controller = controller(
         delegated()
             .with_peak_memory(123_456)
@@ -710,6 +723,7 @@ async fn leave_reports_usage_without_removing_the_scope() {
         )
         .expect("enter");
     let cgroup = scope_path(&scope);
+    controller.fs.populate(&cgroup, u32::MAX);
 
     let usage = controller.leave(&scope).expect("leave");
 
