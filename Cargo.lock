@@ -1957,6 +1957,9 @@ version = "0.4.9"
 dependencies = [
  "aws-credential-types",
  "aws-sdk-dynamodb",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "axum",
  "gang-aws-sdk",
  "gang-clock",

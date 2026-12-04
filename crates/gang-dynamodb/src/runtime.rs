@@ -60,7 +60,7 @@ async fn exercise(control: Handle, data: Handle) -> TestResult {
     let control_id = control.id();
     let data_id = data.id();
     let (events, recorded) = mpsc::channel();
-    let database = database(&fake, data.clone(), now, events)?;
+    let database = database(&fake, control, now, events)?;
     let public = public_listener(Arc::clone(&database), &data, now).await?;
     observe(public.address).await?;
     assert_runtime(&recorded, control_id, data_id);

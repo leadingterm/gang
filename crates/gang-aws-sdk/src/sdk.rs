@@ -16,7 +16,7 @@ use crate::{ClientSettings, Region};
 ///
 /// # Panics
 /// Panics when called outside a Tokio runtime; use [`crate::http_client_on`] with an explicit
-/// handle when constructing clients outside their owner runtime.
+/// handle and HTTP client when constructing clients outside their owner runtime.
 #[must_use]
 pub fn http_client() -> SharedHttpClient {
     transport::http_client_on(

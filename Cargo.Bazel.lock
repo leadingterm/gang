@@ -1,5 +1,5 @@
 {
-  "checksum": "1c5c7b33c5e97b6af8fec65258793b4248239b1614fe704d99a25ecd47d9f6d8",
+  "checksum": "624f63158657cf114c0427e177c954a62bad33c83748b5daa3303ad588d0e232",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -10873,6 +10873,18 @@
             {
               "id": "aws-credential-types 1.3.1",
               "target": "aws_credential_types"
+            },
+            {
+              "id": "aws-smithy-http-client 1.5.2",
+              "target": "aws_smithy_http_client"
+            },
+            {
+              "id": "aws-smithy-runtime-api 1.22.0",
+              "target": "aws_smithy_runtime_api"
+            },
+            {
+              "id": "aws-smithy-types 1.9.4",
+              "target": "aws_smithy_types"
             },
             {
               "id": "axum 0.8.9",
