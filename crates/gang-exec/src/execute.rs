@@ -4,13 +4,12 @@ use std::io;
 use std::path::Path;
 
 use futures::{Stream, StreamExt};
-use gang_config::InputLinks;
 use gang_spi::{
     ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, ActionLimits,
     ActionLimitsPort, ActionScope, ActionUsage, SandboxedAction, Termination,
 };
 
-use crate::{ExecError, break_hard_links};
+use crate::ExecError;
 
 /// One action as `gang exec` receives it: what to run and the limits it was granted.
 #[derive(Debug, Clone, Copy)]
@@ -70,8 +69,7 @@ impl<C, P, L, D> std::fmt::Debug for ExecutionHooks<C, P, L, D> {
 
 /// Runs `action` in `sandbox`.
 ///
-/// The steps, in order, are: break the hard links under the action directory when `input_links` is
-/// `break`; enter a limits scope when `limits` is given, which creates and limits the scope while
+/// Enter a limits scope when `limits` is given; this creates and limits the scope while
 /// `gang exec` stays outside it; start the action through the scope's launcher, so it runs inside the scope
 /// from its first instruction; call `leave_action_group` once an action that shares the process
 /// group of `gang exec` exists (the caller moves `gang exec` out of that group; an action in its
@@ -87,7 +85,6 @@ impl<C, P, L, D> std::fmt::Debug for ExecutionHooks<C, P, L, D> {
 ///
 /// # Errors
 ///
-/// - [`ExecError::LinkBreak`] when a hard link cannot be broken; the sandbox does not start.
 /// - [`ExecError::Limits`] when the scope cannot be entered; the sandbox does not start. It is
 ///   also returned when the action succeeded but the scope cannot be left.
 /// - [`ExecError::Sandbox`] when the sandbox cannot start the action or the action fails.
@@ -97,7 +94,6 @@ impl<C, P, L, D> std::fmt::Debug for ExecutionHooks<C, P, L, D> {
 pub async fn execute<S, L, C, P, G, D>(
     sandbox: &S,
     limits: Option<&L>,
-    input_links: InputLinks,
     action: &Action<'_>,
     terminations: &mut (impl Stream<Item = io::Result<Termination>> + Unpin),
     hooks: ExecutionHooks<C, P, G, D>,
@@ -110,9 +106,6 @@ where
     G: FnOnce() -> io::Result<()>,
     D: FnOnce() -> io::Result<()>,
 {
-    if matches!(input_links, InputLinks::Break) {
-        break_hard_links(action.spec.action_directory).map_err(ExecError::from)?;
-    }
     let ExecutionHooks {
         publish_cgroup,
         publish_pid,

@@ -7,7 +7,6 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use gang_config::InputLinks;
 use gang_types::{FleetName, InstanceId};
 use gang_wire::{Cause, ClosedReason, Event, EventChange, Frame, State, name};
 
@@ -224,20 +223,17 @@ pub fn cache_hit(outcome: &BuildOutcome, actions: u32, stderr_tail_lines: usize)
     )
 }
 
-/// Checks that staged input modifications never reach the next action in either link mode.
-pub fn input_integrity(links: InputLinks, victim: &VictimReport) -> Check {
+/// Checks that staged input modifications never reach the next action.
+pub fn input_integrity(victim: &VictimReport) -> Check {
     Check::expect(names::integrity::NO_ALTERATION, !victim.poisoned, || {
-        format!("a later action saw the modified input with {links:?} input links")
+        "a later action saw the modified input".to_owned()
     })
 }
 
-/// Whether an action whose command runs below its input root reads every input: its input lies
-/// outside the working directory, it reads it directly and through a relative symlink, and with
-/// [`InputLinks::Break`] that input has a private inode. With [`InputLinks::Keep`] the link check
-/// is skipped.
+/// Checks that an action reads its private sibling input directly and through a relative symlink.
 #[must_use]
-pub fn input_root(links: InputLinks, report: &InputRootReport) -> Vec<Check> {
-    let mut checks = vec![
+pub fn input_root(report: &InputRootReport) -> Vec<Check> {
+    vec![
         Check::expect(
             names::input_root::OUTSIDE_WORKING_DIRECTORY,
             report.shared_path.starts_with("../"),
@@ -263,22 +259,15 @@ pub fn input_root(links: InputLinks, report: &InputRootReport) -> Vec<Check> {
                 )
             },
         ),
-    ];
-    checks.push(match links {
-        InputLinks::Break => Check::expect(
-            names::input_root::LINKS_BROKEN,
+        Check::expect(
+            names::input_root::PRIVATE_INODE,
             report.sibling_links == Some(1),
             || match report.sibling_links {
                 Some(n) => format!("the input has {n} links"),
                 None => "the input's link count could not be read".to_owned(),
             },
         ),
-        InputLinks::Keep => Check::skipped(
-            names::input_root::LINKS_BROKEN,
-            "input_links = keep leaves the links",
-        ),
-    });
-    checks
+    ]
 }
 
 /// Whether the poisoning action got as far as modifying its input.

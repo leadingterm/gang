@@ -5,7 +5,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use gang_config::{InputLinks, InputTrees};
+use gang_config::InputTrees;
 use gang_types::NonZeroBytes;
 use gang_wire::{Event, Frame, State};
 use tokio::sync::oneshot;
@@ -127,8 +127,6 @@ pub struct Variant {
     pub sandbox: Sandbox,
     /// Whether the fleet grants the network capability.
     pub permit_network: PermitNetwork,
-    /// `[execution] input_links`.
-    pub input_links: InputLinks,
     /// `[execution] input_trees`.
     pub input_trees: InputTrees,
     /// Optional override for `[worker] tree_cache_min_files`.
@@ -152,13 +150,12 @@ pub struct Variant {
 }
 
 impl Variant {
-    /// The configuration most scenarios run under: no network permission, input links broken.
+    /// The configuration most scenarios run under: no network permission or action limits.
     #[must_use]
     pub const fn baseline(sandbox: Sandbox) -> Self {
         Self {
             sandbox,
             permit_network: PermitNetwork::Denied,
-            input_links: InputLinks::Break,
             input_trees: InputTrees::Bind,
             tree_cache_min_files: None,
             limits: ActionLimits::Absent,

@@ -225,7 +225,6 @@ where
     run_action(
         &sandbox,
         limits.as_ref(),
-        file.execution.input_links,
         &action,
         invocation.environment,
         leave_action_group,
@@ -236,7 +235,6 @@ where
 fn run_action<S: ActionIsolationPort, L: ActionLimitsPort>(
     sandbox: &S,
     limits: Option<&L>,
-    input_links: gang_config::InputLinks,
     action: &Action<'_>,
     environment: &[(OsString, OsString)],
     leave_action_group: impl FnOnce() -> io::Result<()>,
@@ -252,7 +250,6 @@ fn run_action<S: ActionIsolationPort, L: ActionLimitsPort>(
         execute(
             sandbox,
             limits,
-            input_links,
             action,
             &mut terminations,
             ExecutionHooks {
