@@ -315,7 +315,7 @@ struct Failing {
     /// `run_controller`, which fails at once.
     controller: bool,
     /// Cancelling a drain after the worker has entered irreversible retirement.
-    cancel_drain: bool,
+    cancel_drain: Option<(FleetName, InstanceId)>,
 }
 
 type DrainRetention = (Tick, Duration, Vec<(FleetName, InstanceId)>);
@@ -807,8 +807,8 @@ impl FakeScheduler {
     }
 
     /// Refuses attempts to resume assignments as if retirement were outstanding.
-    pub fn refuse_drain_cancellations(&self) {
-        self.state.lock().failing.cancel_drain = true;
+    pub fn refuse_drain_cancellation(&self, fleet: FleetName, instance: InstanceId) {
+        self.state.lock().failing.cancel_drain = Some((fleet, instance));
     }
 
     /// Complete census retention requests in call order, including the supplied clock and grace.
@@ -943,7 +943,15 @@ impl SchedulerPort for FakeScheduler {
     ) -> Result<(), PortError> {
         let _acquisition = self.acquire_control().await?;
         let mut state = self.state.lock();
-        if !draining && state.failing.cancel_drain {
+        if !draining
+            && state
+                .failing
+                .cancel_drain
+                .as_ref()
+                .is_some_and(|(retiring_fleet, retiring)| {
+                    retiring_fleet == fleet && retiring == instance
+                })
+        {
             return Err(PortError::refused(Rejection::WorkerRetiring));
         }
         state

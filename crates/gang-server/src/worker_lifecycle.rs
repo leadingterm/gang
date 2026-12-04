@@ -796,7 +796,7 @@ mod tests {
         let first = snapshot();
         observe_absence(&mut absent, key.clone(), Some(&first), first.at, freshness)
             .ok_or("initial absence was not observed")?;
-        clock.advance(GRACE.get() - Duration::from_secs(2));
+        clock.advance(GRACE.get().saturating_sub(Duration::from_secs(2)));
         let last = snapshot();
         observe_absence(&mut absent, key.clone(), Some(&last), last.at, freshness)
             .ok_or("absence was not observed before the slow pass")?;

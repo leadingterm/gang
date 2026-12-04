@@ -1315,10 +1315,10 @@ mod tests {
         let fleets = crate::test_support::fleets_of(vec![("first", 4)]);
         let provisioner = gang_testkit::FakeProvisioner::default();
         let scheduler = gang_testkit::FakeScheduler::new()?;
-        scheduler.refuse_drain_cancellations();
         let repository = gang_testkit::FakeRepository::default();
         let clock = crate::test_support::clock_at(1_000_000);
         let instance = InstanceId::try_new("local-1")?;
+        scheduler.refuse_drain_cancellation(FleetName::try_new("first")?, instance.clone());
         let mut control = control(&fleets, &provisioner, &scheduler, &repository, &clock);
         control.plan.steps = vec![PlanStep {
             fleet: 0,
