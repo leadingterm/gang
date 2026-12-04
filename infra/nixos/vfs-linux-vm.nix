@@ -20,6 +20,7 @@ in
     nodeDefaults.virtualisation = {
       memorySize = 4096;
       cores = 4;
+      diskSize = 12 * 1024;
       useNixStoreImage = true;
       mountHostNixStore = false;
       sharedDirectories = pkgs.lib.mkForce {};

@@ -154,6 +154,7 @@ async fn worker_child() -> TestResult {
     let entrypoint =
         PathBuf::from(std::env::var_os(WORKER_ENTRY).ok_or("missing worker entrypoint")?);
     let rootfs_id = std::env::var(ROOTFS_ID)?;
+    let fleet = vfs_fleet(&rootfs_id, &paths.work)?;
     let mut runtime = config(port)?;
     runtime.worker = vfs_worker_config();
     let plugin = Arc::new(build_plugin(runtime)?);
@@ -164,7 +165,7 @@ async fn worker_child() -> TestResult {
         InstanceId::try_new(WORKER_INSTANCE)?,
         paths,
         entrypoint,
-        vfs_fleet(&rootfs_id)?,
+        fleet,
         receiver,
         gang_config::InputTrees::Lazy,
     );

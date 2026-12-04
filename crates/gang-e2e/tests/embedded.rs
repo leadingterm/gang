@@ -4419,7 +4419,20 @@ struct VfsFixture {
 }
 
 #[cfg(target_os = "linux")]
-fn vfs_fleet(rootfs_id: &str) -> Result<FleetProperties, Box<dyn Error>> {
+fn vfs_fleet(rootfs_id: &str, work: &Path) -> Result<FleetProperties, Box<dyn Error>> {
+    let disk = gang_os::fs::space(work)?.available;
+    let actions = gang_config::ActionsConfig::default();
+    let cold_disk_kib = actions
+        .cold_start
+        .disk
+        .as_units()
+        .max(actions.disk.min_reservation.as_units());
+    let required = Bytes::kib(cold_disk_kib.saturating_mul(2));
+    assert!(
+        disk >= required,
+        "VFS VM scratch at {} has {disk} available; two concurrent cold actions require {required}",
+        work.display(),
+    );
     Ok(FleetProperties::new(
         &FleetName::try_new(DEFAULT_FLEET)?,
         Isa::X86_64,
@@ -4428,7 +4441,7 @@ fn vfs_fleet(rootfs_id: &str) -> Result<FleetProperties, Box<dyn Error>> {
         Resources {
             vcpus: WORKER_VCPUS,
             memory: Bytes::new(WORKER_MEMORY),
-            disk: Bytes::new(FLEET_DISK),
+            disk,
         },
         &gang_types::FleetActionPolicy::default(),
         [],
@@ -4486,7 +4499,7 @@ impl VfsFixture {
             gang_config::SandboxFile::<gang_main::plugins::Plugins>::beside(&entrypoint),
             sandbox,
         )?;
-        let fleet = vfs_fleet(&rootfs_id)?;
+        let fleet = vfs_fleet(&rootfs_id, &work)?;
         Ok(Self {
             scratch,
             probe,
