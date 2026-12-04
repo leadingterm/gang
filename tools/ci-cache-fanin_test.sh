@@ -280,7 +280,7 @@ for event in pull_request push; do
         expected=$cap
         if [[ -n $override && $override -lt $cap ]]; then expected=$override; fi
         [[ $(<"$GITHUB_OUTPUT") == $'has-snapshot=false\nhas-snapshot=true' ]]
-        [[ $(<"$GITHUB_STEP_SUMMARY") == *"(budget $expected)"* ]]
+        [[ $(<"$GITHUB_STEP_SUMMARY") == *" limit=$expected;"* ]]
       done
     done
   done
