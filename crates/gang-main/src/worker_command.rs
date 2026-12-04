@@ -259,6 +259,9 @@ mod tests {
     #[test]
     #[ignore = "child of worker_runtime_with_metrics_stays_within_declared_tasks"]
     fn worker_task_ceiling_child() -> gang_testkit::TestResult {
+        use gang_cas::Compression;
+        use vfs_store::ResidentAdmissionMetrics;
+
         fn thread_count() -> std::io::Result<usize> {
             std::fs::read_dir("/proc/self/task")?.try_fold(0, |count, task| task.map(|_| count + 1))
         }
@@ -300,12 +303,13 @@ mod tests {
             work_directory: directory.path().join("work"),
             fast_cas_directory: directory.path().join("cas"),
             fast_cas_budget: gang_types::Bytes::mib(16),
+            admission_metrics: ResidentAdmissionMetrics::default(),
             trees_directory: None,
             entrypoint: std::env::current_exe()?,
             instance_name: String::new(),
             gang_version: env!("CARGO_PKG_VERSION").to_owned(),
             max_message_size: gang_engine::DEFAULT_WORKER_MAX_MESSAGE_SIZE,
-            remote_compression: Default::default(),
+            remote_compression: Compression::default(),
         };
         with_worker_runtime(
             runtime,
