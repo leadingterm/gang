@@ -335,11 +335,17 @@ case ${1-} in
     done <"$scratch/sources"
     ;;
   limit)
-    (( $# == 3 )) || fail 'usage: limit DESTINATION MAX_COMPRESSED_BYTES'
+    (( $# == 3 || $# == 4 )) || fail 'usage: limit DESTINATION MAX_COMPRESSED_BYTES [ARCHIVE]'
     if [[ ! $3 =~ ^[0-9]+$ ]] || ! (( 10#$3 > 0 )); then
       fail 'limit must be a positive integer'
     fi
     max=$((10#$3)); dest=$(canonical "$2")
+    archive=
+    if (( $# == 4 )); then
+      archive=$(canonical "$4")
+      separate "$dest" "$archive"
+      [[ ! -e $archive ]] || fail "archive already exists: $archive"
+    fi
     validate_tree "$dest"
     measure() {
       tar -C "$dest" -cf - . | zstd -q -3 -T0 -o "$scratch/cache.zst" -f
@@ -395,6 +401,7 @@ case ${1-} in
     done
     printf 'ci-cache: compressed bytes before=%s after=%s limit=%s\n' "$before" "$bytes" "$max" >&2
     (( bytes <= max )) || fail 'cache cannot fit limit'
+    if [[ -n $archive ]]; then mv -- "$scratch/cache.zst" "$archive"; fi
     ;;
   *) fail 'usage: ci-cache.sh {export|manifest|counts|select|subtract|merge|limit} ...' ;;
 esac
