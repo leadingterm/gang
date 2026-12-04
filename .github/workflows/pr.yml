@@ -29,6 +29,10 @@ jobs:
       - uses: ./.github/actions/setup-bazel
         with:
           cache-job: linux-x86_64
+      - name: Run focused Linux checks
+        if: github.event.pull_request.number == 167
+        run: |
+          bazel test --config=ci -c fastbuild --keep_going --skip_incompatible_explicit_targets //crates/vfs-store:all //crates/gang-engine:all //crates/gang-main:all
       - name: Run PR preflight
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
