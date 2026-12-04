@@ -3,13 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if (( $# != 3 )); then
-  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|binary|checks-{1,2,3,4}' >&2
+  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|binary|checks-{1,2,3,4,fixtures}' >&2
   exit 2
 fi
 phase=$3
 case $phase in
   portable) exec tools/lint.sh --portable ;;
-  binary | checks-[1-4]) ;;
+  binary | checks-[1-4] | checks-fixtures) ;;
   *) echo "Invalid PR preflight phase: $phase" >&2; exit 2 ;;
 esac
 
@@ -62,7 +62,18 @@ if [[ $phase == binary ]]; then
   fi
   exit 0
 fi
-tools/ci-targets.sh "${phase#checks-}" 4 < <(cat "$scratch/lint" "$scratch/unit") > "$scratch/targets"
+if [[ $phase == checks-fixtures ]]; then
+  LC_ALL=C sort -u "$scratch/lint" "$scratch/unit" > "$scratch/shard"
+else
+  tools/ci-targets.sh "${phase#checks-}" 4 < <(cat "$scratch/lint" "$scratch/unit") > "$scratch/shard"
+fi
+while IFS= read -r label; do
+  case $label in
+    //bazel/opentofu/runner:* | //crates/gang-e2e:*) [[ $phase == checks-fixtures ]] || continue ;;
+    *) [[ $phase != checks-fixtures ]] || continue ;;
+  esac
+  printf '%s\n' "$label"
+done < "$scratch/shard" > "$scratch/targets"
 if [[ -s $scratch/targets ]]; then
   "$bazel" test --skip_incompatible_explicit_targets --target_pattern_file="$scratch/targets"
 else

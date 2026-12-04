@@ -117,7 +117,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require((.jobs | keys | sort) == ["preflight", "readiness"]; "PR workflow must contain only preflight and readiness")
   | .jobs.preflight | no_continue
   | require((.needs // []) == [] and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "preflight must run for every PR with a 30 minute timeout")
-  | require(.strategy == {"fail-fast":false,"matrix":{"phase":["portable","binary","checks-1","checks-2","checks-3","checks-4"]}}; "preflight must cover every phase without cancelling other shards")
+  | require(.strategy == {"fail-fast":false,"matrix":{"phase":["portable","binary","checks-1","checks-2","checks-3","checks-4","checks-fixtures"]}}; "preflight must cover every phase without cancelling other shards")
 
   | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout | select(.with."fetch-depth" == 0)] | length == 1; "preflight must check out the test merge with full history")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with."cache-save" == "${{ matrix.phase == '\''binary'\'' }}")] | length == 1; "every preflight phase must set up Nix, and only the binary phase may save")

@@ -224,6 +224,9 @@ reset_fixtures
 yq -i '(.jobs.preflight.steps[] | select(.name == "Run PR preflight") | .run) = "true"' "$pr_fixture"
 expect failure 'PR must execute preflight command' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
+yq -i 'del(.jobs.preflight.strategy.matrix.phase[] | select(. == "checks-fixtures"))' "$pr_fixture"
+expect failure 'PR must run the fixture check phase' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
 yq -i '.jobs.preflight.if = "true"' "$pr_fixture"
 expect failure 'preflight must be PR-only' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
