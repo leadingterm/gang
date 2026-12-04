@@ -46,6 +46,10 @@ impl fmt::Display for ExpectedSchemes<'_> {
 /// Why the server could not be prepared or stopped while running.
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
+    /// The provisioner could not configure the fleet before worker admission.
+    #[error("cannot prepare worker fleet admission")]
+    FleetConfiguration(#[source] PortError),
+
     /// The stateless cache listener could not prepare, serve, or drain.
     #[error("cache proxy failed")]
     CacheProxy(#[source] PortError),

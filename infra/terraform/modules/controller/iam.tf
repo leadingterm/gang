@@ -2,6 +2,7 @@ data "aws_caller_identity" "this" {}
 
 locals {
   secret_parameter_arns = [for name in values(var.secret_parameters) : "arn:${data.aws_partition.this.partition}:ssm:${data.aws_region.this.region}:${data.aws_caller_identity.this.account_id}:parameter${name}"]
+  worker_instance_arn   = "arn:${data.aws_partition.this.partition}:ec2:${data.aws_region.this.region}:${data.aws_caller_identity.this.account_id}:instance/*"
 }
 
 data "aws_iam_policy_document" "this" {
@@ -65,7 +66,7 @@ data "aws_iam_policy_document" "this" {
   statement {
     sid       = "DescribeFleetGroups"
     effect    = "Allow"
-    actions   = ["autoscaling:DescribeAutoScalingGroups", "autoscaling:DescribeScalingActivities"]
+    actions   = ["autoscaling:DescribeAutoScalingGroups", "autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeScalingActivities"]
     resources = ["*"]
   }
 
@@ -76,7 +77,7 @@ data "aws_iam_policy_document" "this" {
     actions = [
       "autoscaling:SetDesiredCapacity",
       "autoscaling:UpdateAutoScalingGroup",
-      "autoscaling:TerminateInstanceInAutoScalingGroup",
+      "autoscaling:DetachInstances",
       "autoscaling:SetInstanceProtection",
     ]
     resources = [
@@ -85,6 +86,49 @@ data "aws_iam_policy_document" "this" {
     ]
   }
 
+  statement {
+    sid       = "MarkWorkerRemoval"
+    effect    = "Allow"
+    actions   = ["ec2:CreateTags"]
+    resources = [local.worker_instance_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/${var.worker_fleet_tag.key}"
+      values   = var.worker_fleet_tag.values
+    }
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "aws:TagKeys"
+      values   = ["gang-retirement"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/gang-retirement"
+      values   = ["authorized"]
+    }
+  }
+
+  statement {
+    sid       = "TerminateMarkedWorkers"
+    effect    = "Allow"
+    actions   = ["ec2:TerminateInstances"]
+    resources = [local.worker_instance_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/${var.worker_fleet_tag.key}"
+      values   = var.worker_fleet_tag.values
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:ResourceTag/gang-retirement"
+      values   = ["authorized"]
+    }
+  }
 
   dynamic "statement" {
     for_each = var.dynamodb_table_arn == null ? [] : [var.dynamodb_table_arn]

@@ -27,6 +27,7 @@ mod standing;
 mod upload_handoff;
 mod worker;
 mod worker_graveyard;
+mod worker_retirement;
 mod worker_runner;
 mod worker_sampling;
 mod worker_service;

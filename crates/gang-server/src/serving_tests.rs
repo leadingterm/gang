@@ -397,6 +397,77 @@ async fn worker_listener_admits_a_worker_certificate_as_a_worker() {
 }
 
 #[tokio::test]
+async fn revoking_worker_role_rejects_bound_and_role_only_certificates() {
+    let (parts, _dials, handles) = tls_parts();
+    let ca = authority(&handles.clock).await;
+    let role = "arn:aws:iam::123456789012:role/worker";
+    let instance = gang_types::Ec2InstanceArn::try_from(
+        "arn:aws:ec2:us-east-1:123456789012:instance/i-1234abcd",
+    )
+    .unwrap();
+    let (bound, _) = crate::test_support_crypto::client_certificate_for_instance(
+        &ca,
+        WORKER_PROVIDER,
+        role,
+        Some(&instance),
+    )
+    .await;
+    let (role_only, _) = client_certificate(&ca, WORKER_PROVIDER, role).await;
+    for certificate in [&bound, &role_only] {
+        handles.repository.insert(record(
+            certificate.serial.as_str(),
+            WORKER_PROVIDER,
+            role,
+            handles.clock.wall(),
+        ));
+    }
+    let identity = Identity::new(
+        ProviderName::try_new(WORKER_PROVIDER).unwrap(),
+        Principal::try_new(role).unwrap(),
+    );
+    handles
+        .repository
+        .revoke_principal(&identity, handles.clock.wall())
+        .await
+        .unwrap();
+    let server = prepare_tls(parts).await;
+    Box::pin(run_until(server, async {
+        let controller = handles
+            .scheduler
+            .controller()
+            .await
+            .expect("controller is published");
+        for peer in [
+            Peer {
+                certificate: Some(bound.serial),
+                instance: Some(instance),
+                ..Peer::default()
+            },
+            Peer {
+                certificate: Some(role_only.serial),
+                ..Peer::default()
+            },
+        ] {
+            let mut parts = request_parts(GET_SERVER.template, None);
+            let result = controller
+                .admit_worker(gang_spi::RequestScope::Controller, &peer, &mut parts)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PortError::Rejected {
+                        reason: Rejection::PrincipalRevoked,
+                        ..
+                    })
+                ),
+                "worker role revocation must apply to both kinds of certificate: {result:?}"
+            );
+        }
+    }))
+    .await;
+}
+
+#[tokio::test]
 async fn worker_gate_refuses_certificates_issued_to_other_providers() {
     let (parts, _dials, handles) = tls_parts();
     let ca = authority(&handles.clock).await;

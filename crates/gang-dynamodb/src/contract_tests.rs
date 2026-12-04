@@ -461,6 +461,43 @@ async fn lease_and_expiring_timestamps_fit_shared_range() -> TestResult {
 }
 
 #[tokio::test]
+async fn renewal_conflict_defers_without_changing_the_lease() -> TestResult {
+    let (database, fake) = setup().await?;
+    let candidate = database
+        .register_candidate(
+            &ControllerId::new("candidate"),
+            &ControllerHostIdentity::Persistent(InstanceId::try_new("host-candidate")?),
+        )
+        .await?;
+    let now = Timestamp::from_unix_millis(1);
+    let expiry = Timestamp::from_unix_millis(100);
+    let Acquisition::Acquired(lease) = database
+        .acquire(&candidate, now, now, expiry, Takeover::Observe)
+        .await?
+    else {
+        return Err("candidate did not acquire lease".into());
+    };
+    fake.conflict_updates_on("lease", "leader", 1);
+    let next_expiry = Timestamp::from_unix_millis(150);
+    assert_eq!(
+        database.renew(&lease, now, next_expiry).await?,
+        Renewal::Contended
+    );
+    let Acquisition::Held(observed) = database
+        .acquire(&candidate, now, now, expiry, Takeover::Observe)
+        .await?
+    else {
+        return Err("contended renewal lost the existing lease".into());
+    };
+    assert_eq!(observed, lease);
+    assert!(matches!(
+        database.renew(&lease, now, next_expiry).await?,
+        Renewal::Renewed(updated) if updated.expires_at == next_expiry
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_take_invalidates_priority_binding() -> TestResult {
     let (database, _fake) = setup().await?;
     let candidate = database

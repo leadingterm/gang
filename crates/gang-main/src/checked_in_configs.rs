@@ -11,6 +11,7 @@ use gang_config::{ClientSecretSource, Document, Transport};
 use gang_types::ClientSecret;
 
 use crate::config_file::LoadedConfig;
+use crate::errors::MainError;
 use crate::plugins::{IdentityProviderConfig, Plugins};
 
 /// The runfiles variable that lists the checked-in config files, space separated.
@@ -127,6 +128,44 @@ fn checked_in_configs_load_through_the_composed_plugins() -> Result<(), Box<dyn 
         failures.is_empty(),
         "checked-in configs that do not load:\n{}",
         failures.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn aws_mutation_deadline_must_fit_between_renewal_and_lapse() -> Result<(), Box<dyn Error>> {
+    let original = checked_in_configs()?
+        .into_iter()
+        .find(|path| file_name(path) == "gang.aws.toml")
+        .ok_or("missing AWS config")?;
+    let loaded = LoadedConfig::load(&original)?;
+    let mut document = Document::<Plugins>::parse(&std::fs::read_to_string(original)?)?;
+    let crate::plugins::ProvisionerConfig::Aws(aws) = &mut document.provisioner else {
+        return Err("expected AWS config".into());
+    };
+    let lease = &loaded.config.server.leadership;
+    let budget = lease
+        .ttl
+        .get()
+        .checked_sub(lease.clock_skew + lease.renew_interval.get())
+        .ok_or("AWS lease settings leave no mutation budget")?;
+    aws.mutation_deadline = gang_types::NonZeroDuration::try_new(budget)?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("gang.toml");
+    std::fs::write(&path, document.to_toml()?)?;
+    LoadedConfig::load(&path)?;
+
+    let crate::plugins::ProvisionerConfig::Aws(aws) = &mut document.provisioner else {
+        return Err("expected AWS config".into());
+    };
+    let deadline = budget + std::time::Duration::from_millis(1);
+    aws.mutation_deadline = gang_types::NonZeroDuration::try_new(deadline)?;
+    std::fs::write(&path, document.to_toml()?)?;
+    assert!(
+        matches!(LoadedConfig::load(&path), Err(MainError::ParseConfig {
+        source: gang_config::ConfigError::FleetMutationExceedsLease { deadline: actual, budget: available },
+        ..
+    }) if actual == deadline && available == budget)
     );
     Ok(())
 }

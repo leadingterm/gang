@@ -1,5 +1,5 @@
 {
-  "checksum": "624f63158657cf114c0427e177c954a62bad33c83748b5daa3303ad588d0e232",
+  "checksum": "b9e46ab929e78b8d5e921787d4aaff3b92d3a473ce9ede2b265a20f4eb4a1f88",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -12416,6 +12416,10 @@
             {
               "id": "lru 0.18.5",
               "target": "lru"
+            },
+            {
+              "id": "opentelemetry 0.32.0",
+              "target": "opentelemetry"
             },
             {
               "id": "parking_lot 0.12.5",

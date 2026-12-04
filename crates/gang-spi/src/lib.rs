@@ -81,7 +81,7 @@ pub use gang_macros::{FleetOptions, PortFailure, compose, port};
 pub use host_port::{ControllerHostIdentity, ControllerIdentityPort};
 pub use identity_port::{
     LoginChallenge, LoginClient, LoginGrant, LoginPort, LoginRequest, LoginSupport,
-    ProofVerifierPort,
+    ProofVerifierPort, VerifiedEc2Worker,
 };
 pub use infrastructure::{
     FleetInfrastructureEvent, InfrastructureEvent, InfrastructureEventKind,
@@ -96,7 +96,7 @@ pub use lease_port::{
     Acquisition, CandidateGeneration, ControllerId, LeaderLeasePort, Lease, LeaseCandidate,
     LeaseEpoch, Renewal, Takeover,
 };
-pub use lifecycle_port::{InstanceIdentity, NodeLifecyclePort, PreemptionNotice};
+pub use lifecycle_port::{InstanceIdentity, NodeLifecyclePort, PreemptionNotice, WorkerEvacuation};
 pub use limits_port::{
     ACTION_CGROUP_ROOT, ACTION_POOL_PREFIX, ActionLimits, ActionLimitsPort, ActionMemoryPool,
     ActionScope, ActionUsage, CGROUP_POOL_FILE, CPU_COUNT_ENV, CgroupCleanup, CgroupRetryInterval,
@@ -112,8 +112,9 @@ pub use operation::{
 pub use plugin::{Plugin, PluginContext, SandboxPrograms};
 pub use private::__private;
 pub use provisioner_port::{
-    FleetInstance, FleetSupply, InstanceExit, InstanceGeneration, LaunchFailure, ProvisionerPort,
-    ServerEndpoints, Sidecar, TerminationMode,
+    FleetIncarnation, FleetInstance, FleetMutationUnsettled, FleetSupply, InstanceExit,
+    InstanceGeneration, LaunchFailure, ProvisionerPort, RecoveryHealth, RecoveryMember,
+    RemovalCause, RemovalIntent, RemovalProgress, ServerEndpoints, Sidecar, TerminationMode,
 };
 pub use repository_port::{
     CertStatus, IssuedCertRecord, PrincipalRecord, RecordedScalingEvent, RevocationEpoch,
@@ -126,8 +127,9 @@ pub use scheduler_port::{
     DrainingWorker, EngineStore, ExecutingDemand, FleetResourceCapacity, GateDecision,
     HeadroomHold, HeadroomTier, InstanceCordon, LeaderUnavailable, LearnedHistory, Listening,
     ListingLimits, PendingReason, QueuedActionView, QueuedDemand, RequestGate, RequestScope,
-    RunningActionView, SchedulerPort, SchedulerSnapshot, StoreAccess, StoreKind, WorkerCacheStats,
-    WorkerCpuAdmission, WorkerPlacement, WorkerProtocol, WorkerSpec, WorkerState, WorkerStores,
+    RunningActionView, SchedulerPort, SchedulerSnapshot, StoreAccess, StoreKind, WorkerAdmission,
+    WorkerCacheStats, WorkerCpuAdmission, WorkerPlacement, WorkerProtocol,
+    WorkerRetirementApproval, WorkerRetirementPath, WorkerSpec, WorkerState, WorkerStores,
     WorkerTls, full_body,
 };
 pub use schema::SchemaMismatch;

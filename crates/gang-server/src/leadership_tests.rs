@@ -886,6 +886,8 @@ struct ObservedLease {
     repository: FakeRepository,
     attempts: parking_lot::Mutex<Vec<(Timestamp, Takeover)>>,
     reserved: std::sync::atomic::AtomicBool,
+    renewals: AtomicUsize,
+    conflicts: AtomicUsize,
 }
 
 impl LeaderLeasePort for ObservedLease {
@@ -920,6 +922,16 @@ impl LeaderLeasePort for ObservedLease {
         now: Timestamp,
         expires_at: Timestamp,
     ) -> Result<gang_spi::Renewal, PortError> {
+        self.renewals.fetch_add(1, Ordering::SeqCst);
+        if self
+            .conflicts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Ok(gang_spi::Renewal::Contended);
+        }
         self.repository.renew(lease, now, expires_at).await
     }
 
@@ -933,7 +945,74 @@ fn observed_lease() -> ObservedLease {
         repository: FakeRepository::default(),
         attempts: parking_lot::Mutex::new(Vec::new()),
         reserved: std::sync::atomic::AtomicBool::new(false),
+        renewals: AtomicUsize::new(0),
+        conflicts: AtomicUsize::new(0),
     }
+}
+
+#[tokio::test]
+async fn renewal_conflict_retries_before_the_next_interval() {
+    let repository = observed_lease();
+    repository.conflicts.store(1, Ordering::SeqCst);
+    let clock = clock();
+    let id = ControllerId::new("leader");
+    let leader = Leadership::new(&repository, &clock, &id, timing());
+    let mut lease = acquire(&leader, &id).await;
+    let renew = leader.hold(&mut lease);
+    pin_mut!(renew);
+    assert!(poll!(renew.as_mut()).is_pending());
+    clock.advance(RENEW);
+    assert!(poll!(renew.as_mut()).is_pending());
+    assert_eq!(repository.renewals.load(Ordering::SeqCst), 1);
+    clock.advance(RENEW / 2);
+    assert!(poll!(renew.as_mut()).is_pending());
+    assert_eq!(repository.renewals.load(Ordering::SeqCst), 2);
+    clock.advance(
+        VALID_FOR
+            .checked_sub(RENEW + RENEW / 2)
+            .expect("validity must outlast the first renewal retry"),
+    );
+    assert!(
+        leader.fence().holds(),
+        "the successful retry extends the lease"
+    );
+}
+
+#[tokio::test]
+async fn renewal_retries_stop_at_lapse_but_later_renewals_can_recover() {
+    let repository = observed_lease();
+    repository.conflicts.store(usize::MAX, Ordering::SeqCst);
+    let clock = clock();
+    let id = ControllerId::new("leader");
+    let leader = Leadership::new(&repository, &clock, &id, timing());
+    let mut lease = acquire(&leader, &id).await;
+    let renew = leader.hold(&mut lease);
+    pin_mut!(renew);
+    assert!(poll!(renew.as_mut()).is_pending());
+    clock.advance(RENEW);
+    assert!(poll!(renew.as_mut()).is_pending());
+    clock.advance(RENEW);
+    assert!(poll!(renew.as_mut()).is_pending());
+    let calls = repository.renewals.load(Ordering::SeqCst);
+    clock.advance(
+        VALID_FOR
+            .checked_sub(2 * RENEW)
+            .expect("validity must outlast two renewal slots"),
+    );
+    assert!(poll!(renew.as_mut()).is_pending());
+    assert_eq!(repository.renewals.load(Ordering::SeqCst), calls);
+    assert!(!leader.fence().holds());
+    repository.conflicts.store(0, Ordering::SeqCst);
+    clock.advance(
+        (3 * RENEW)
+            .checked_sub(VALID_FOR)
+            .expect("the third slot must follow the lapse"),
+    );
+    assert!(poll!(renew.as_mut()).is_pending());
+    assert!(
+        leader.fence().holds(),
+        "a later slot can recover the same lease"
+    );
 }
 
 #[tokio::test]

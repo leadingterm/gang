@@ -118,6 +118,11 @@ impl FakeDynamoDb {
         self.state.lock().conflict = Some(((pk.to_owned(), sk.to_owned()), count));
     }
 
+    /// Rejects the next `count` ordinary updates as conflicting with an open transaction.
+    pub fn conflict_updates_on(&self, pk: &str, sk: &str, count: usize) {
+        self.state.lock().update_conflict = Some(((pk.to_owned(), sk.to_owned()), count));
+    }
+
     /// Fails requests after the supplied total count, bounding tests of retry loops.
     pub fn fail_after_requests(&self, count: u64) {
         self.state.lock().request_limit = Some(count);
@@ -142,7 +147,42 @@ struct StateData {
     queries: u64,
     cancellation: Option<Vec<String>>,
     conflict: Option<(Key, usize)>,
+    update_conflict: Option<(Key, usize)>,
     request_limit: Option<u64>,
+}
+
+impl StateData {
+    fn transaction_cancellation(&mut self, request: Option<&Value>) -> Option<Vec<Value>> {
+        if let Some(reasons) = self.cancellation.take() {
+            return Some(
+                reasons
+                    .into_iter()
+                    .map(|code| json!({"Code": code}))
+                    .collect(),
+            );
+        }
+        let (wanted, remaining) = self.conflict.as_mut().filter(|(_, count)| *count > 0)?;
+        let actions = request?.get("TransactItems")?.as_array()?;
+        let conflicted = actions.iter().position(|action| {
+            action
+                .as_object()
+                .and_then(|object| object.iter().next())
+                .is_some_and(|(kind, request)| {
+                    let source = if kind == "Put" { "Item" } else { "Key" };
+                    object(request, source)
+                        .and_then(key)
+                        .is_ok_and(|item| &item == wanted)
+                })
+        })?;
+        *remaining -= 1;
+        Some(
+            (0..actions.len())
+                .map(|index| {
+                    json!({"Code": if index == conflicted { "TransactionConflict" } else { "None" }})
+                })
+                .collect(),
+        )
+    }
 }
 
 async fn serve(
@@ -184,41 +224,10 @@ async fn serve(
     if operation == Some(QUERY) {
         state.queries = state.queries.saturating_add(1);
     }
+    let parsed = serde_json::from_slice::<Value>(&body);
     if operation == Some(TRANSACT_WRITE_ITEMS)
-        && let Some(reasons) = state.cancellation.take()
+        && let Some(reasons) = state.transaction_cancellation(parsed.as_ref().ok())
     {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "__type": format!("{ERROR_PREFIX}{TRANSACTION_ERROR}"),
-                "message": "transaction cancelled",
-                "CancellationReasons": reasons.into_iter().map(|code| json!({"Code": code})).collect::<Vec<_>>()
-            })),
-        );
-    }
-    if operation == Some(TRANSACT_WRITE_ITEMS)
-        && let (Ok(body), Some((wanted, remaining))) = (
-            serde_json::from_slice::<Value>(&body),
-            state.conflict.as_mut(),
-        )
-        && *remaining > 0
-        && let Some(actions) = body.get("TransactItems").and_then(Value::as_array)
-        && let Some(conflicted) = actions.iter().position(|action| {
-            action
-                .as_object()
-                .and_then(|object| object.iter().next())
-                .is_some_and(|(kind, request)| {
-                    let source = if kind == "Put" { "Item" } else { "Key" };
-                    object(request, source)
-                        .and_then(key)
-                        .is_ok_and(|item| &item == wanted)
-                })
-        })
-    {
-        *remaining -= 1;
-        let reasons: Vec<_> = (0..actions.len()).map(|index| {
-            json!({"Code": if index == conflicted { "TransactionConflict" } else { "None" }})
-        }).collect();
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -228,7 +237,18 @@ async fn serve(
             })),
         );
     }
-    let parsed = serde_json::from_slice::<Value>(&body);
+    if operation == Some(UPDATE_ITEM)
+        && let Ok(request) = &parsed
+        && conflicts_with_update(request, &mut state.update_conflict)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "__type": format!("{ERROR_PREFIX}TransactionConflictException"),
+                "message": "Transaction is ongoing for the item"
+            })),
+        );
+    }
     let (status, response) = match (operation, parsed) {
         (Some(operation), Ok(body)) => state.db.handle(operation, &body),
         _ => (
@@ -240,6 +260,20 @@ async fn serve(
         ),
     };
     (status, Json(response))
+}
+
+fn conflicts_with_update(request: &Value, conflict: &mut Option<(Key, usize)>) -> bool {
+    let Some((wanted, remaining)) = conflict else {
+        return false;
+    };
+    let Ok(item) = object(request, "Key").and_then(key) else {
+        return false;
+    };
+    if *remaining == 0 || &item != wanted {
+        return false;
+    }
+    *remaining -= 1;
+    true
 }
 
 type Item = Map<String, Value>;

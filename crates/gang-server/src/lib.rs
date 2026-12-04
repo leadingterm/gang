@@ -69,6 +69,7 @@ mod server;
 mod settings;
 mod stream;
 mod ttl_map;
+mod worker_lifecycle;
 
 #[cfg(test)]
 mod actions_tests;

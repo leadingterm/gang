@@ -11,14 +11,12 @@ locals {
       role           = "primary"
       capacity       = fleet.capacity
       warm_pool_size = fleet.capacity == "on-demand" ? fleet.warm_pool_size : 0
-      protected      = fleet.fallback != null || fleet.warm_pool_size > 0
     } },
     { for fleet in var.fleets : "${fleet.name}${local.on_demand_suffix}" => {
       fleet          = fleet.name
       role           = "on_demand"
       capacity       = "on-demand"
       warm_pool_size = fleet.warm_pool_size
-      protected      = true
     } if fleet.fallback != null },
   )
 
@@ -179,8 +177,9 @@ resource "aws_autoscaling_group" "this" {
   max_size               = local.fleets[each.value.fleet].max_instances
   desired_capacity       = 0
   vpc_zone_identifier    = local.fleet_subnet_ids[each.value.fleet]
-  capacity_rebalance     = each.value.capacity == "spot"
-  protect_from_scale_in  = each.value.protected
+  capacity_rebalance     = false
+  protect_from_scale_in  = true
+  suspended_processes    = ["AZRebalance", "Terminate"]
   force_delete_warm_pool = each.value.warm_pool_size > 0
 
   dynamic "warm_pool" {
@@ -192,7 +191,7 @@ resource "aws_autoscaling_group" "this" {
       max_group_prepared_capacity = warm_pool.value
 
       instance_reuse_policy {
-        reuse_on_scale_in = true
+        reuse_on_scale_in = false
       }
     }
   }

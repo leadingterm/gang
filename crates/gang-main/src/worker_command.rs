@@ -369,6 +369,7 @@ mod tests {
     fn mtls() -> WorkerAuthenticationConfig {
         WorkerAuthenticationConfig::Mtls(MtlsConfig {
             provider: ProviderName::try_new("okta").expect("test provider is a valid name"),
+            instance_identity: None,
             certificate_ttl: NonZeroDuration::from_hours(1),
             max_cached_certificates: NonZeroUsize::new(8).expect("8 is non-zero"),
         })

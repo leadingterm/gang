@@ -187,6 +187,28 @@ impl Default for LeadershipConfig {
 /// Time a public cache RPC may wait for admission, in whole milliseconds from 1 to 1,000.
 pub type CacheAdmissionWait = BoundedDuration<NANOS_PER_MILLI, 1, 1000>;
 
+/// Worker retirement and recovery timing from `[server.worker_lifecycle]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WorkerLifecycleConfig {
+    /// Continuous drained and idle time before retiring an N−1 worker. Default `2s`.
+    pub legacy_settle: NonZeroDuration,
+    /// Minimum stream absence before replacing a provider-proven dead worker. Default `10s`.
+    pub lost_stream_grace: NonZeroDuration,
+    /// How long to retain a removed incarnation's tombstone. Default `24h`.
+    pub removed_retention: NonZeroDuration,
+}
+
+impl Default for WorkerLifecycleConfig {
+    fn default() -> Self {
+        Self {
+            legacy_settle: NonZeroDuration::from_secs(2),
+            lost_stream_grace: NonZeroDuration::from_secs(10),
+            removed_retention: NonZeroDuration::from_hours(24),
+        }
+    }
+}
+
 /// Public cache RPC policy from `[server.cache_admission]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -283,6 +305,8 @@ pub struct ServerConfig {
     pub proxy_protocol: Option<ProxyProtocolConfig>,
     /// Controller leadership timing. Defaults to the values on [`LeadershipConfig`].
     pub leadership: LeadershipConfig,
+    /// Worker lifecycle grace intervals and tombstone retention.
+    pub worker_lifecycle: WorkerLifecycleConfig,
     /// Maximum graceful shutdown duration. Defaults to 41 minutes.
     pub stop_timeout: NonZeroDuration,
     /// Interval between revocation refreshes. Defaults to five seconds.
@@ -348,6 +372,7 @@ struct RawServer {
     rate_limit: RateLimitConfig,
     proxy_protocol: Option<ProxyProtocolConfig>,
     leadership: LeadershipConfig,
+    worker_lifecycle: WorkerLifecycleConfig,
     stop_timeout: NonZeroDuration,
     revocation_refresh_interval: NonZeroDuration,
     health_max_connections: NonZeroUsize,
@@ -390,6 +415,7 @@ impl Default for RawServer {
             rate_limit: RateLimitConfig::default(),
             proxy_protocol: None,
             leadership: LeadershipConfig::default(),
+            worker_lifecycle: WorkerLifecycleConfig::default(),
             stop_timeout: DEFAULT_STOP_TIMEOUT,
             revocation_refresh_interval: DEFAULT_REVOCATION_REFRESH_INTERVAL,
             health_max_connections: DEFAULT_HEALTH_MAX_CONNECTIONS,
@@ -479,6 +505,7 @@ impl TryFrom<RawServer> for ServerConfig {
             rate_limit: raw.rate_limit,
             proxy_protocol: raw.proxy_protocol,
             leadership: raw.leadership,
+            worker_lifecycle: raw.worker_lifecycle,
             stop_timeout: raw.stop_timeout,
             revocation_refresh_interval: raw.revocation_refresh_interval,
             health_max_connections: raw.health_max_connections,
@@ -527,6 +554,7 @@ impl From<ServerConfig> for RawServer {
             rate_limit: config.rate_limit,
             proxy_protocol: config.proxy_protocol,
             leadership: config.leadership,
+            worker_lifecycle: config.worker_lifecycle,
             stop_timeout: config.stop_timeout,
             revocation_refresh_interval: config.revocation_refresh_interval,
             health_max_connections: config.health_max_connections,
@@ -548,7 +576,7 @@ impl From<ServerConfig> for RawServer {
 
 #[cfg(test)]
 mod tests {
-    use gang_types::{Bytes, NonZeroBytes};
+    use gang_types::{Bytes, NonZeroBytes, NonZeroDuration};
 
     use super::{ASSIGN_FRAME_OVERHEAD, EndpointTrust, ServerConfig};
 
@@ -692,6 +720,34 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_lifecycle_rejects_zero_and_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+        let config: ServerConfig = toml::from_str(
+            "transport = 'plaintext'\n[worker_lifecycle]\nlegacy_settle = '3s'\nlost_stream_grace = '12s'\nremoved_retention = '48h'",
+        )?;
+        assert_eq!(
+            config.worker_lifecycle.legacy_settle,
+            NonZeroDuration::from_secs(3)
+        );
+        assert_eq!(
+            config.worker_lifecycle.lost_stream_grace,
+            NonZeroDuration::from_secs(12)
+        );
+        assert_eq!(
+            config.worker_lifecycle.removed_retention,
+            NonZeroDuration::from_hours(48)
+        );
+        assert_eq!(
+            toml::from_str::<ServerConfig>(&toml::to_string(&config)?)?,
+            config
+        );
+        for field in ["legacy_settle", "lost_stream_grace", "removed_retention"] {
+            let invalid = format!("transport = 'plaintext'\n[worker_lifecycle]\n{field} = '0s'");
+            assert!(toml::from_str::<ServerConfig>(&invalid).is_err(), "{field}");
+        }
         Ok(())
     }
 

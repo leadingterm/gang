@@ -134,6 +134,7 @@ macro_rules! database_contract {
             record_purge,
             records_page_live_in_order,
             apply_upserts_and_deletes,
+            apply_conditions_are_atomic,
             apply_enforces_batch_limits,
             apply_new_epoch_preserves_record_incarnations,
         );

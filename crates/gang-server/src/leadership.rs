@@ -1,6 +1,7 @@
 //! Leadership: the leader lease taken, held and released on the injected clock, and the
 //! validity of the fence that controls what the leader may still change.
 
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -11,8 +12,12 @@ use gang_spi::{
     LeaseCandidate, PortError, Renewal, Takeover,
 };
 
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Gauge};
+
 /// The `stale_before` under which no lease counts as stale, so only a released lease is free.
 const ONLY_RELEASED: Timestamp = Timestamp::from_unix_millis(0);
+const RENEWAL_RETRIES: u32 = 3;
 
 /// Whether this controller leads, and since when: set once when its term starts after its cache
 /// baseline, and never cleared, since a leader that loses the lease hands off and exits.
@@ -69,6 +74,9 @@ pub(crate) struct Leadership<'a, L, C> {
     config: LeadershipConfig,
     keeper: Keeper,
     fence: Fence,
+    jitter: RandomState,
+    renewal_misses: Counter<u64>,
+    renewal_miss_streak: Gauge<u64>,
 }
 
 impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
@@ -79,6 +87,7 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
         controller: &'a ControllerId,
         config: LeadershipConfig,
     ) -> Self {
+        let meter = opentelemetry::global::meter("gang.leadership");
         let (fence, keeper) =
             Fence::lease(Arc::clone(clock) as Arc<dyn Clock>, config.call_timeout);
         Self {
@@ -88,6 +97,11 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
             config,
             keeper,
             fence,
+            jitter: RandomState::new(),
+            renewal_misses: meter.u64_counter("gang.leadership.renewal_misses").build(),
+            renewal_miss_streak: meter
+                .u64_gauge("gang.leadership.renewal_miss_streak")
+                .build(),
         }
     }
 
@@ -176,6 +190,7 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
                 .await;
             match attempt {
                 Ok(Ok(Acquisition::Acquired(lease))) => {
+                    self.keeper.bind_epoch(lease.epoch);
                     self.confirm(started);
                     return Ok(lease);
                 }
@@ -203,29 +218,60 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
     /// are retried; fleet mutations are fenced once validity lapses until renewal succeeds.
     /// Promoted admission remains enabled until confirmed handoff.
     pub(crate) async fn hold(&self, lease: &mut Lease) -> LeaseEnd {
+        let interval = self.renew_interval();
+        let mut due = self.clock.monotonic() + interval;
+        let mut streak = 0_u64;
+        self.renewal_miss_streak.record(streak, &[]);
+        let mut warned = false;
         loop {
-            self.clock.sleep(self.config.renew_interval.get()).await;
+            self.clock.sleep_until(due).await;
             let started = self.clock.monotonic();
-            let now = self.clock.wall();
-            let expires_at = now + self.config.ttl.get();
-            match self.renew(lease, now, expires_at).await {
-                Ok(Renewal::Renewed(renewed)) => {
+            due = started + interval;
+            let miss = match self.renew(lease, started).await {
+                Ok((at, Renewal::Renewed(renewed))) => {
                     *lease = renewed;
-                    self.confirm(started);
+                    self.confirm(at);
+                    if streak != 0 {
+                        self.renewal_miss_streak.record(0, &[]);
+                        tracing::info!("leader lease renewal recovered");
+                    }
+                    streak = 0;
+                    warned = false;
+                    continue;
                 }
-                Ok(Renewal::YieldRequested(renewed)) => {
+                Ok((at, Renewal::YieldRequested(renewed))) => {
                     *lease = renewed;
-                    self.confirm(started);
+                    self.confirm(at);
+                    if streak != 0 {
+                        self.renewal_miss_streak.record(0, &[]);
+                        tracing::info!("leader lease renewal recovered");
+                    }
                     return LeaseEnd::YieldRequested;
                 }
-                Ok(Renewal::Lost) => {
+                Ok((_, Renewal::Lost)) => {
                     self.keeper.revoke();
                     return LeaseEnd::Lost;
                 }
-                Err(error) => tracing::warn!(
-                    %error,
-                    "cannot renew the leader lease; fleet changes stop once it lapses"
-                ),
+                Ok((_, Renewal::Contended)) => "transaction_conflict",
+                Err(error) => {
+                    tracing::debug!(%error, "leader lease renewal failed");
+                    "backend_failure"
+                }
+            };
+            streak = streak.saturating_add(1);
+            self.renewal_misses.add(1, &[KeyValue::new("reason", miss)]);
+            self.renewal_miss_streak.record(streak, &[]);
+            let remaining = self.keeper.valid_until().map_or(Duration::ZERO, |until| {
+                until.saturating_duration_since(self.clock.monotonic())
+            });
+            if !warned && remaining <= interval.saturating_add(self.renewal_budget()) {
+                tracing::warn!(
+                    renewal_miss_streak = streak,
+                    ?remaining,
+                    reason = miss,
+                    "leader lease validity nearly exhausted"
+                );
+                warned = true;
             }
         }
     }
@@ -249,20 +295,51 @@ impl<'a, L: LeaderLeasePort, C: Clock + 'static> Leadership<'a, L, C> {
         }
     }
 
-    /// One renewal, bounded by the same call budget as acquisition and release.
-    async fn renew(
+    fn renewal_budget(&self) -> Duration {
+        self.renew_interval().min(self.call_timeout())
+    }
+
+    async fn renew(&self, lease: &Lease, started: Tick) -> Result<(Tick, Renewal), PortError> {
+        let budget = self.renewal_budget();
+        let slot_end = started + budget;
+        let result = self.renew_attempt(lease, slot_end).await?;
+        if result.1 != Renewal::Contended {
+            return Ok(result);
+        }
+        let Some(valid_until) = self.keeper.valid_until() else {
+            return Ok(result);
+        };
+        let retry_end = slot_end.min(valid_until);
+        for retry in 0..RENEWAL_RETRIES {
+            let window = budget / (32 >> retry);
+            let fraction = u32::from(self.jitter.hash_one((started, retry)).to_le_bytes()[0] % 32);
+            let delay = window + (window / 32) * fraction;
+            let wake = self.clock.monotonic() + delay;
+            if wake >= retry_end {
+                break;
+            }
+            self.clock.sleep_until(wake).await;
+            let retried = self.renew_attempt(lease, retry_end).await?;
+            if retried.1 != Renewal::Contended {
+                return Ok(retried);
+            }
+        }
+        Ok(result)
+    }
+
+    async fn renew_attempt(
         &self,
         lease: &Lease,
-        now: Timestamp,
-        expires_at: Timestamp,
-    ) -> Result<Renewal, PortError> {
-        self.clock
-            .timeout(
-                self.call_timeout(),
-                self.lease.renew(lease, now, expires_at),
-            )
-            .await
-            .map_err(PortError::unavailable)?
+        deadline: Tick,
+    ) -> Result<(Tick, Renewal), PortError> {
+        let started = self.clock.monotonic();
+        let now = self.clock.wall();
+        let expires_at = now + self.config.ttl.get();
+        tokio::select! {
+            biased;
+            () = self.clock.sleep_until(deadline) => Err(PortError::unavailable(gang_clock::Elapsed)),
+            result = self.lease.renew(lease, now, expires_at) => result.map(|renewal| (started, renewal)),
+        }
     }
 
     /// Extends the validity for a lease confirmed by a call that started at `started`.
