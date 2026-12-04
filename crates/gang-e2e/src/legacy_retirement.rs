@@ -79,9 +79,7 @@ fn run(
     let mut server = stack.gang_cli().server();
     crate::cluster::configure_fake_aws(&mut server);
     let endpoint = format!("http://{}", cloud.address());
-    server
-        .env("AWS_ENDPOINT_URL_AUTOSCALING", &endpoint)
-        .env("AWS_ENDPOINT_URL_EC2", &endpoint);
+    server.env("AWS_ENDPOINT_URL", &endpoint);
     stack.start_server_command(server)?;
 
     let mut legacy = spawn_worker(stack, previous, &old, &cloud, &name, LEGACY, "legacy")?;

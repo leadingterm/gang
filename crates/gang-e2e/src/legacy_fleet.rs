@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use gang_clock::{Clock, SystemClock};
 use parking_lot::Mutex;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use tokio::sync::Notify;
 
 use crate::errors::{E2eError, Result};
@@ -41,7 +42,7 @@ impl Mode {
 
 struct Member {
     token: String,
-    pid: Option<Pid>,
+    process: Option<OwnedFd>,
     version: u8,
     attached: bool,
     marked: bool,
@@ -134,13 +135,16 @@ impl Fleet {
             .ok()
             .and_then(Pid::from_raw)
             .ok_or_else(|| E2eError::system("invalid retirement worker PID"))?;
+        let process = pidfd_open(pid, PidfdFlags::empty()).map_err(E2eError::system_from(
+            "opening the retirement worker handle",
+        ))?;
         self.cloud
             .inventory
             .lock()
             .members
             .get_mut(instance)
             .ok_or_else(|| E2eError::system("unknown retirement fixture worker"))?
-            .pid = Some(pid);
+            .process = Some(process);
         Ok(())
     }
 
@@ -176,7 +180,7 @@ fn member(issuer: &TestIssuer, id: &str, version: u8) -> Result<Member> {
             &TokenSpec::admitted(format!("arn:aws:iam::{ACCOUNT}:role/qualification-worker")),
             &format!("arn:aws:ec2:us-east-1:{ACCOUNT}:instance/{id}"),
         )?,
-        pid: None,
+        process: None,
         version,
         attached: true,
         marked: false,
@@ -319,8 +323,11 @@ impl Inventory {
                 if member.attached || !member.marked || member.terminated {
                     return Err("legacy worker is not eligible for EC2 termination");
                 }
-                kill_process(
-                    member.pid.ok_or("legacy process not recorded")?,
+                pidfd_send_signal(
+                    member
+                        .process
+                        .as_ref()
+                        .ok_or("legacy process not recorded")?,
                     Signal::TERM,
                 )
                 .map_err(|_| "cannot terminate the legacy process")?;
