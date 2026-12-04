@@ -112,13 +112,15 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require((.jobs | keys | sort) == ["preflight", "readiness"]; "PR workflow must contain only preflight and readiness")
   | .jobs.preflight | no_continue
   | require((.needs // []) == [] and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "preflight must run for every PR with a 30 minute timeout")
+  | require(.strategy == {"fail-fast":false,"matrix":{"phase":["portable","binary","checks-1","checks-2","checks-3","checks-4"]}}; "preflight must cover every phase without cancelling other shards")
 
   | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout | select(.with."fetch-depth" == 0)] | length == 1; "preflight must check out the test merge with full history")
-  | require([.steps[]? | select(.uses == "./.github/actions/setup-nix")] | length == 1; "preflight must set up Nix")
-  | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."cache-job" == "linux-x86_64")] | length == 1; "preflight must use the x86 cache")
+  | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with."cache-save" == "${{ matrix.phase == '\''binary'\'' }}")] | length == 1; "every preflight phase must set up Nix, and only the binary phase may save")
+  | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."cache-job" == "linux-x86_64" and .with."restore-only" == "${{ matrix.phase != '\''binary'\'' }}")] | length == 1; "preflight must use the x86 cache and only the binary phase may write")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."compilation-mode" != null)] | length == 0; "preflight must use the default fastbuild mode")
-  | require([.steps[]? | select((.run // "" | startswith("tools/ci-pr.sh \"$BASE\" \"$HEAD\"\n")) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .if == null and ."timeout-minutes" > 0 and ."timeout-minutes" <= 24)] | length == 1; "preflight must validate the PR merge and reserve job time for cache export")
-  | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache" and .if == "always() && github.event.pull_request.head.repo.full_name == github.repository" and .with.mode == "save" and .with.prune == "true")] | length == 1; "preflight must save partial progress only for same-repo PRs")
+  | require([.steps[]? | select((.run // "" | startswith("timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" \"$PHASE\"\n")) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .env.PHASE == "${{ matrix.phase }}" and .if == null and ."timeout-minutes" == 24)] | length == 1; "preflight must validate each phase and cancel before the export deadline")
+  | require([.steps[]? | select(.run == "bash tools/check-ci-cache.sh" and .if == "matrix.phase == '\''portable'\''" and ."timeout-minutes" == 20)] | length == 1; "preflight must check x86 action digests and disk-cache reuse")
+  | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache" and .if == "always() && matrix.phase == '\''binary'\'' && github.event.pull_request.head.repo.full_name == github.repository" and .with.mode == "save" and .with.prune == "true")] | length == 1; "only same-repo PR binary jobs may save partial progress")
   | $p.jobs.readiness | readiness("preflight"; "always() && github.event_name == '\''pull_request'\''") | no_continue
   | true
 ' >/dev/null

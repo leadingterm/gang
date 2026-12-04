@@ -2,15 +2,20 @@
 # Execute the real PR preflight against the selected synthetic merge tree.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if (( $# != 2 )); then
-  echo 'Usage: tools/ci-pr.sh BASE HEAD' >&2
+if (( $# != 3 )); then
+  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|binary|checks-{1,2,3,4}' >&2
   exit 2
 fi
+phase=$3
+case $phase in
+  portable) exec tools/lint.sh --portable ;;
+  binary | checks-[1-4]) ;;
+  *) echo "Invalid PR preflight phase: $phase" >&2; exit 2 ;;
+esac
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/gang-ci-pr.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-tools/lint.sh --portable
 python3 tools/ci_pr_targets.py "$1" "$2" > "$scratch/manifest.json"
 # Parse data, never shell code; validate the entire manifest before invoking Bazel.
 python3 - "$scratch/manifest.json" "$scratch/lint" "$scratch/unit" "$scratch/build" <<'PY'
@@ -51,12 +56,15 @@ for key in ("lint", "unit"):
 PY
 
 bazel=${BAZEL:-bazel}
-if [[ $(<"$scratch/build") == 1 ]]; then
-  "$bazel" build //:gang
+if [[ $phase == binary ]]; then
+  if [[ $(<"$scratch/build") == 1 ]]; then
+    "$bazel" build //:gang
+  fi
+  exit 0
 fi
-"$bazel" test --skip_incompatible_explicit_targets --target_pattern_file="$scratch/lint"
-if [[ -s $scratch/unit ]]; then
-  "$bazel" test --skip_incompatible_explicit_targets --target_pattern_file="$scratch/unit"
+tools/ci-targets.sh "${phase#checks-}" 4 < <(cat "$scratch/lint" "$scratch/unit") > "$scratch/targets"
+if [[ -s $scratch/targets ]]; then
+  "$bazel" test --skip_incompatible_explicit_targets --target_pattern_file="$scratch/targets"
 else
-  echo 'No affected Rust unit tests.'
+  printf 'No selected tests for %s.\n' "$phase"
 fi

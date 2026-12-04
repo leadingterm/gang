@@ -294,6 +294,17 @@ check 'retained repository checksum keeps payload and every marker' diff -r \
   "$repo_stage/repository/content_addressable/sha256/$key2"
 check 'repository stage fits compressed budget' test "$(compressed_size "$repo_stage")" -le 65536
 
+cold_stage="$scratch/limit-cold-pr"
+cp -pR "$scratch/repository-before" "$cold_stage"
+mkdir -p "$cold_stage/disk/ac/00" "$cold_stage/disk/cas/00"
+printf 'compiled action result\n' >"$cold_stage/disk/ac/00/$key1"
+printf 'compiled action output\n' >"$cold_stage/disk/cas/00/$key2"
+check 'cold PR stage fits by evicting cheap downloads first' "$cache" limit "$cold_stage" 65536
+check 'cold PR keeps action result' test -f "$cold_stage/disk/ac/00/$key1"
+check 'cold PR keeps action output' test -f "$cold_stage/disk/cas/00/$key2"
+check 'cold PR drops repository checksum as a unit' test ! -e "$cold_stage/repository/content_addressable/sha256/$key1"
+check 'cold PR stage fits compressed budget' test "$(compressed_size "$cold_stage")" -le 65536
+
 reject 'limit requires a budget' "$cache" limit "$scratch/limit-under-budget"
 reject 'limit rejects extra arguments' "$cache" limit "$scratch/limit-under-budget" 65536 extra
 reject 'limit rejects zero budget' "$cache" limit "$scratch/limit-under-budget" 0
