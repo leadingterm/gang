@@ -217,6 +217,19 @@ case ${1-} in
     fi
     sort -zu "$scratch/manifest"
     ;;
+  counts)
+    (( $# == 2 )) || fail 'usage: counts MANIFEST'
+    validate_manifest "$2" >"$scratch/manifest"
+    ac=0 cas=0 archives=0
+    while IFS= read -r -d '' rel; do
+      case $rel in
+        repository/*/file) archives=$((archives + 1)) ;;
+        disk/ac/* | disk/*/ac/*) ac=$((ac + 1)) ;;
+        disk/cas/* | disk/*/cas/*) cas=$((cas + 1)) ;;
+      esac
+    done <"$scratch/manifest"
+    printf 'AC=%d CAS=%d repository archives=%d\n' "$ac" "$cas" "$archives"
+    ;;
   select)
     # Manifests are NUL-delimited staging-relative paths; repository checksums
     # are selected as complete payload-and-marker units, independent of mtime.
@@ -383,5 +396,5 @@ case ${1-} in
     printf 'ci-cache: compressed bytes before=%s after=%s limit=%s\n' "$before" "$bytes" "$max" >&2
     (( bytes <= max )) || fail 'cache cannot fit limit'
     ;;
-  *) fail 'usage: ci-cache.sh {export|manifest|select|subtract|merge|limit} ...' ;;
+  *) fail 'usage: ci-cache.sh {export|manifest|counts|select|subtract|merge|limit} ...' ;;
 esac

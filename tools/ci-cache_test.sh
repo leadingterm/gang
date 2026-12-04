@@ -94,6 +94,11 @@ reject 'missing command fails' "$cache"
 printf 'new marker\n' >"$repo/content_addressable/sha256/$key1/id-new"
 "$cache" export "$disk" "$repo" "$epoch" "$scratch/full-export"
 "$cache" manifest "$scratch/full-export/disk" "$scratch/full-export/repository" >"$scratch/full-used"
+check 'snapshot counts exclude repository markers' test \
+  "$("$cache" counts "$scratch/full-used")" = 'AC=2 CAS=1 repository archives=2'
+: >"$scratch/empty-manifest"
+check 'empty snapshot counts are zero' test \
+  "$("$cache" counts "$scratch/empty-manifest")" = 'AC=0 CAS=0 repository archives=0'
 printf '%s\0' "repository/content_addressable/sha256/$key1/file" \
   "disk/ac/00/$key1" "disk/ac/00/$key1" >"$scratch/restored"
 cp -pR "$scratch/full-export" "$scratch/expected-delta"

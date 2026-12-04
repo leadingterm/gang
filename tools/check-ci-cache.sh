@@ -9,24 +9,14 @@ base=
 cleanup() {
   local status=$?
   if [[ -n $base ]] && ! "$BAZEL" "${startup[@]}" --output_base="$base" shutdown; then
-    status=1
+    exit "$((status == 0 ? 1 : status))"
   fi
-  rm -rf -- "$scratch"
+  if ! find "$scratch" -type d ! -perm -u+w -exec chmod u+w -- {} + || ! rm -rf -- "$scratch"; then
+    exit "$((status == 0 ? 1 : status))"
+  fi
   exit "$status"
 }
 trap cleanup EXIT
-
-count() {
-  if [[ -d $1 ]]; then
-    find "$1" -type f -path "$2" -printf '.\n' | wc -l
-  else
-    echo 0
-  fi
-}
-printf 'Restored cache: AC=%d CAS=%d repository archives=%d\n' \
-  "$(count "$BAZEL_DISK_CACHE" '*/ac/*')" \
-  "$(count "$BAZEL_DISK_CACHE" '*/cas/*')" \
-  "$(count "$BAZEL_REPOSITORY_CACHE" '*/sha256/*/file')"
 
 for slot in first second; do
   base="$scratch/$slot"

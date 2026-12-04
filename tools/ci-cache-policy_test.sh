@@ -289,7 +289,7 @@ for event_mode in 'pull_request fastbuild ci' 'merge_group fastbuild ci' 'merge_
     GITHUB_ENV="$scratch/name.env" GITHUB_OUTPUT="$scratch/name.output" bash -eu "$name_body" ||
     ! grep -qx "BAZEL_CONFIG=$mode" "$scratch/name.env" ||
     ! grep -Eq "^BAZEL_DISK_CACHE_KEY=bazel-v3-linux-x86_64-Linux-X64-$compilation_mode-" "$scratch/name.env" ||
-    ! awk -F= -v mode="-$compilation_mode-" 'index($2, mode)==0 { exit 1 } END { if (NR!=5) exit 1 }' "$scratch/name.output" ||
+    ! awk -F= -v mode="-$compilation_mode-" 'index($2, mode)==0 { exit 1 } END { if (NR!=3) exit 1 }' "$scratch/name.output" ||
     ! HOME="$scratch/bazel-home" BAZEL_CONFIG="$mode" BAZEL_DISK_CACHE="$scratch/disk" BAZEL_REPOSITORY_CACHE="$scratch/repository" \
     bash --noprofile --norc -eu -c 'mkdir() { [[ $# == 2 && $1 == -p && $2 == /tmp/zig-cache ]]; }; source "$1"' bash "$configure_body" ||
     ! grep -qx "build --config=$mode" "$scratch/bazel-home/.bazelrc" ||
@@ -299,21 +299,33 @@ for event_mode in 'pull_request fastbuild ci' 'merge_group fastbuild ci' 'merge_
   fi
 done
 
-for attempt in 1 2; do
+previous_prefix=
+for run in run-1 run-2 next-run-1; do
   : >"$scratch/name.env"
   : >"$scratch/name.output"
   HOME="$scratch/bazel-home" RUNNER_TEMP="$scratch" EVENT=pull_request COMPILATION_MODE=fastbuild \
-    CACHE_JOB=linux-x86_64 INPUTS=inputs RUN="run-$attempt" PR_NUMBER=1 SHA=sha \
+    CACHE_JOB=linux-x86_64 INPUTS=inputs RUN="$run" PR_NUMBER=1 SHA=sha \
     GITHUB_ENV="$scratch/name.env" GITHUB_OUTPUT="$scratch/name.output" bash -eu "$name_body"
   key=$(sed -n 's/^BAZEL_DISK_CACHE_KEY=//p' "$scratch/name.env")
-  prefix=$(sed -n 's/^pr-revision=//p' "$scratch/name.output")
-  if [[ -n $prefix && $key == "$prefix"* && $prefix == *-pr1-inputs-sha- ]]; then
-    check "PR attempt $attempt uses its own key" "\"$key\" != \"${previous_key:-}\"" true
+  prefix=$(sed -n 's/^pr-run=//p' "$scratch/name.output")
+  if [[ -n $prefix && $key == "$prefix"* && $prefix == *-pr1-inputs-sha-${run%-*}- ]]; then
+    check "PR attempt $run uses its own key" "\"$key\" != \"${previous_key:-}\"" true
   else
-    check "PR attempt $attempt uses the PR revision restore prefix" false true
+    check "PR attempt $run uses its workflow run restore prefix" false true
   fi
+  case $run in
+    run-2) check 'all phases retry with the first attempt prefix' "\"$prefix\" == \"$previous_prefix\"" true ;;
+    next-run-1) check 'a new workflow does not use an earlier attempt' "\"$prefix\" != \"$previous_prefix\"" true ;;
+  esac
   previous_key=$key
+  previous_prefix=$prefix
 done
+restore_keys=$(yq -er '.runs.steps[] | select(.id == "pr") | .with."restore-keys"' "$script_dir/../.github/actions/setup-bazel/action.yml")
+cases=$((cases + 1))
+if [[ $restore_keys != "\${{ steps.name.outputs.pr-run }}" ]]; then
+  printf 'FAIL: PR restore does not use only the workflow-run prefix\n' >&2
+  failures=$((failures + 1))
+fi
 for STATUS in failure cancelled; do
   HEAD_REPO=$REPO SAVE=true MODE=save PRUNE=true VALIDATE_OUTCOME=success
   check "Same-repo PR runs save after $STATUS" "$preflight_save" true

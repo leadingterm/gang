@@ -55,9 +55,7 @@ runs:
         {
           echo "default-inputs=$platform-default-$INPUTS-"
           echo "default=$platform-default-"
-          echo "pr-revision=$platform-pr${PR_NUMBER}-$INPUTS-$SHA-"
-          echo "pr-inputs=$platform-pr${PR_NUMBER}-$INPUTS-"
-          echo "pr=$platform-pr${PR_NUMBER}-"
+          echo "pr-run=$platform-pr${PR_NUMBER}-$INPUTS-$SHA-${RUN%-*}-"
         } >> "$GITHUB_OUTPUT"
     # The runner's home rc also applies to nested Bazel calls. With no override, the generated Zig
     # wrapper sets ZIG_GLOBAL_CACHE_DIR to /tmp/zig-cache on Linux and /var/tmp/zig-cache on Darwin.
@@ -106,10 +104,7 @@ runs:
       with:
         path: ${{ env.BAZEL_CACHE_SNAPSHOT }}
         key: ${{ env.BAZEL_DISK_CACHE_KEY }}
-        restore-keys: |
-          ${{ steps.name.outputs.pr-revision }}
-          ${{ steps.name.outputs.pr-inputs }}
-          ${{ steps.name.outputs.pr }}
+        restore-keys: ${{ steps.name.outputs.pr-run }}
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: restore
       if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && github.event_name != 'pull_request'
@@ -136,6 +131,8 @@ runs:
         fi
         manifest="$RUNNER_TEMP/bazel-restored-manifest"
         nix develop -c tools/ci-cache.sh manifest "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" > "$manifest"
+        printf 'Restored Bazel entries: '
+        nix develop -c tools/ci-cache.sh counts "$manifest"
         echo "BAZEL_RESTORED_MANIFEST=$manifest" >> "$GITHUB_ENV"
         echo "BAZEL_BASE_PRESENT=$BASE_PRESENT" >> "$GITHUB_ENV"
     # Bazel refreshes used entries, allowing a successful job to export its working set.
@@ -150,6 +147,6 @@ runs:
       run: |
         echo "BAZEL_DISK_CACHE_SAVE=$SAVE" >> "$GITHUB_ENV"
         echo "BAZEL_CURRENT_CACHE_HIT=$CURRENT_CACHE_HIT" >> "$GITHUB_ENV"
-        echo "Bazel caches restored: base=${BASE_KEY:-none}, PR=${PR_KEY:-none}, current=${RESTORED_KEY:-none}" >> "$GITHUB_STEP_SUMMARY"
+        echo "Bazel caches restored: base=${BASE_KEY:-none}, PR=${PR_KEY:-none}, current=${RESTORED_KEY:-none}" | tee -a "$GITHUB_STEP_SUMMARY"
         echo "BAZEL_DISK_CACHE_EPOCH_SECONDS=$(date +%s)" >> "$GITHUB_ENV"
         touch "$BAZEL_DISK_CACHE_EPOCH"
