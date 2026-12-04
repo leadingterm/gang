@@ -149,9 +149,109 @@ struct TrackedContentStore {
 #[derive(Debug)]
 struct VfsOverlap {
     markers: [gang_types::Digest; 2],
-    both_reading: tokio::sync::Barrier,
+    arrivals: tokio::sync::watch::Sender<OverlapArrival>,
     inherited: [gang_types::Digest; 3],
     inherited_reads: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlapArrival {
+    Empty,
+    Reading(gang_types::Digest),
+    Paired,
+    Expired,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+#[error("the two distinct VFS marker reads did not overlap")]
+struct VfsOverlapTimeout;
+
+#[cfg(target_os = "linux")]
+impl VfsOverlap {
+    const WAIT: Duration = Duration::from_secs(15);
+
+    fn new(markers: [gang_types::Digest; 2], inherited: [gang_types::Digest; 3]) -> Self {
+        Self {
+            markers,
+            arrivals: tokio::sync::watch::Sender::new(OverlapArrival::Empty),
+            inherited,
+            inherited_reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    async fn wait_for_peer(&self, digest: gang_types::Digest) -> Result<(), VfsOverlapTimeout> {
+        if !self.markers.contains(&digest) {
+            return Ok(());
+        }
+        let mut arrivals = self.arrivals.subscribe();
+        self.arrivals.send_if_modified(|arrival| {
+            *arrival = match *arrival {
+                OverlapArrival::Empty => OverlapArrival::Reading(digest),
+                OverlapArrival::Reading(peer) if peer != digest => OverlapArrival::Paired,
+                _ => return false,
+            };
+            true
+        });
+        let done = arrivals.wait_for(|arrival| {
+            matches!(arrival, OverlapArrival::Paired | OverlapArrival::Expired)
+        });
+        if tokio::time::timeout(Self::WAIT, done).await.is_err() {
+            self.arrivals.send_if_modified(|arrival| {
+                if !matches!(arrival, OverlapArrival::Reading(_)) {
+                    return false;
+                }
+                *arrival = OverlapArrival::Expired;
+                true
+            });
+        }
+        match *arrivals.borrow() {
+            OverlapArrival::Paired => Ok(()),
+            _ => Err(VfsOverlapTimeout),
+        }
+    }
+
+    async fn expired(&self) {
+        let _ = self
+            .arrivals
+            .subscribe()
+            .wait_for(|arrival| *arrival == OverlapArrival::Expired)
+            .await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn vfs_overlap_distinct_markers_open_the_gate() -> TestResult {
+    let [first, second] = [b"first".as_slice(), b"second"].map(gang_types::Digest::from_bytes);
+    let gate = VfsOverlap::new([first, second], [first, second, first]);
+    let (left, right) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(gate.wait_for_peer(first), gate.wait_for_peer(second))
+    })
+    .await?;
+    left?;
+    right?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn vfs_overlap_duplicate_reads_fail_without_the_peer() -> TestResult {
+    let [first, second] = [b"first".as_slice(), b"second"].map(gang_types::Digest::from_bytes);
+    let gate = VfsOverlap::new([first, second], [first, second, first]);
+    let (left, right, ()) = tokio::time::timeout(VfsOverlap::WAIT + Duration::from_secs(1), async {
+        tokio::join!(
+            gate.wait_for_peer(first),
+            gate.wait_for_peer(first),
+            gate.expired(),
+        )
+    })
+    .await?;
+    assert!(matches!(left, Err(VfsOverlapTimeout)));
+    assert!(matches!(right, Err(VfsOverlapTimeout)));
+    assert!(matches!(gate.wait_for_peer(second).await, Err(VfsOverlapTimeout)));
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -213,9 +313,7 @@ impl ContentStore for TrackedContentStore {
                     .inherited_reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            if overlap.markers.contains(&digest) {
-                overlap.both_reading.wait().await;
-            }
+            overlap.wait_for_peer(digest).await.map_err(PortError::backend)?;
         }
         #[cfg(target_os = "linux")]
         if let Some(fault) = &self.fault
@@ -4440,7 +4538,7 @@ fn vfs_fleet(rootfs_id: &str, work: &Path) -> Result<FleetProperties, Box<dyn Er
         &rootfs_id.parse()?,
         Resources {
             vcpus: WORKER_VCPUS,
-            memory: Bytes::new(WORKER_MEMORY),
+            memory: gang_os::physical_memory()?,
             disk,
         },
         &gang_types::FleetActionPolicy::default(),
@@ -4533,12 +4631,10 @@ async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
             cancelled: tokio::sync::Notify::new(),
         });
         let inherited = [b"inherited:first-marker".as_slice(), b"inherited:second-marker".as_slice(), b"nonempty".as_slice()];
-        let overlap = Arc::new(VfsOverlap {
-            markers: [b"first-marker".as_slice(), b"second-marker".as_slice()].map(gang_types::Digest::from_bytes),
-            both_reading: tokio::sync::Barrier::new(2),
-            inherited: inherited.map(gang_types::Digest::from_bytes),
-            inherited_reads: AtomicUsize::new(0),
-        });
+        let overlap = Arc::new(VfsOverlap::new(
+            [b"first-marker".as_slice(), b"second-marker".as_slice()].map(gang_types::Digest::from_bytes),
+            inherited.map(gang_types::Digest::from_bytes),
+        ));
         let pressure = Arc::new(VfsPressure {
             digests: (0..PRESSURE_FILES)
                 .map(|index| gang_types::Digest::from_bytes(&index.to_le_bytes()))
@@ -4570,9 +4666,14 @@ async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
         let mountinfo = std::fs::read("/proc/self/mountinfo")?;
         let first = build_vfs_vm_action(&probe, rootfs_id, "first-marker", &work, &fast, false)?;
         let second = build_vfs_vm_action(&probe, rootfs_id, "second-marker", &work, &fast, false)?;
+        assert_ne!(first.digest, second.digest, "overlap requires distinct actions");
         upload_blobs(&channel, first.blobs).await?;
         upload_blobs(&channel, second.blobs).await?;
-        let (first_result, second_result) = tokio::join!(run_action(&channel, &first.digest), run_action(&channel, &second.digest));
+        let (first_result, second_result) = tokio::select! {
+            biased;
+            () = overlap.expired() => return Err(VfsOverlapTimeout.into()),
+            result = async { tokio::try_join!(run_action(&channel, &first.digest), run_action(&channel, &second.digest)) } => result?,
+        };
         assert_eq!(overlap.inherited_reads.load(Ordering::Relaxed), 0, "upload read unchanged input content");
         let baseline = vfs_resources::after_overlap(&mut resource_events, startup).await?;
         assert!(baseline.store_owned_bytes > 0, "warm cache did not retain resident content");
@@ -4584,7 +4685,7 @@ async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
         assert_eq!(vfs_resources::descriptor_count(std::process::id())?, worker_descriptors, "warm execution left worker descriptors open");
         assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
         assert_eq!(overlap.inherited_reads.load(Ordering::Relaxed), 0, "warm upload read unchanged input content");
-        for (digest, marker, response) in [(&first.digest, "first-marker", first_result?), (&second.digest, "second-marker", second_result?)] {
+        for (digest, marker, response) in [(&first.digest, "first-marker", first_result), (&second.digest, "second-marker", second_result)] {
             assert_vfs_outputs(&channel, digest, marker, response).await?;
         }
         let action = build_vfs_vm_action(&probe, rootfs_id, "fault", &work, &fast, true)?;
@@ -4928,6 +5029,8 @@ fn finish_vfs_vm_action(
 
 #[cfg(target_os = "linux")]
 fn vfs_action_platform(rootfs_id: &str) -> Platform {
+    const PROBE_MEMORY: Bytes = Bytes::gib(1);
+
     Platform {
         properties: vec![
             platform::Property {
@@ -4941,6 +5044,10 @@ fn vfs_action_platform(rootfs_id: &str) -> Platform {
             platform::Property {
                 name: gang_types::property::ACTION_ENVIRONMENT.into(),
                 value: rootfs_id.into(),
+            },
+            platform::Property {
+                name: gang_types::property::MEMORY_KB.into(),
+                value: (PROBE_MEMORY.get() / 1024).to_string(),
             },
         ],
     }
