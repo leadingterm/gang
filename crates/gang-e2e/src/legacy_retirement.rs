@@ -1,0 +1,246 @@
+//! Real published NativeV1 workers against the managed retirement controller.
+
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::check::Check;
+use crate::errors::{E2eError, Result};
+use crate::gang_cli::GangCli;
+use crate::issuer::{AUDIENCE, TestIssuer};
+use crate::legacy_fleet::{CURRENT, Fleet, LEGACY, Mode};
+use crate::process::Supervised;
+use crate::settings::DeploymentInputs;
+use crate::stack::Stack;
+use crate::system::{Sandbox, Variant};
+use crate::template::{Transport, template_error};
+use crate::upgrade_fixture::ReleaseFixture;
+
+const TIMEOUT: Duration = Duration::from_secs(45);
+
+pub(crate) fn qualify(
+    inputs: &DeploymentInputs,
+    variant: &Variant,
+    issuer: &TestIssuer,
+) -> Result<Vec<Check>> {
+    let previous = &inputs
+        .upgrade
+        .as_ref()
+        .ok_or_else(|| E2eError::system("N-1 retirement requires the published pair"))?
+        .previous;
+    let fixture = ReleaseFixture::read(&previous.fixture)?;
+    [Mode::ScaleIn, Mode::Replace]
+        .into_iter()
+        .map(|mode| {
+            let variant = Variant {
+                sandbox: Sandbox::Bwrap,
+                ..*variant
+            };
+            let stack = Stack::create(inputs, &variant, Transport::Tls, issuer)?;
+            run(
+                &stack,
+                issuer,
+                &previous.binary,
+                &inputs.gang,
+                &fixture,
+                mode,
+            )
+            .map_err(|error| {
+                E2eError::system(format!(
+                    "legacy {mode:?}: {}\nserver log: {}\nlegacy log: {}\nreplacement log: {}",
+                    gang_types::error_chain(&error),
+                    log_tail(&stack.placement().server_log()),
+                    log_tail(&stack.placement().root().join("legacy.log")),
+                    log_tail(&stack.placement().root().join("replacement.log")),
+                ))
+            })
+        })
+        .collect()
+}
+
+fn run(
+    stack: &Stack<'_>,
+    issuer: &TestIssuer,
+    previous: &Path,
+    candidate: &Path,
+    fixture: &ReleaseFixture,
+    mode: Mode,
+) -> Result<Check> {
+    let path = stack.placement().config_file();
+    let staged = fs::read_to_string(&path).map_err(E2eError::io("reading the staged config"))?;
+    let mut controller: toml::Table = toml::from_str(&staged).map_err(template_error)?;
+    let fleet = first_fleet(&mut controller)?;
+    let name = required_string(fleet, "name")?.to_owned();
+    let isa = required_string(fleet, "isa")?.to_owned();
+    let cloud = Fleet::start(name.clone(), isa, mode, issuer)?;
+    configure_controller(&mut controller, issuer, mode)?;
+    write_config(&path, &controller)?;
+    let mut server = stack.gang_cli().server();
+    crate::cluster::configure_fake_aws(&mut server);
+    let endpoint = format!("http://{}", cloud.address());
+    server
+        .env("AWS_ENDPOINT_URL_AUTOSCALING", &endpoint)
+        .env("AWS_ENDPOINT_URL_EC2", &endpoint);
+    stack.start_server_command(server)?;
+
+    let mut legacy = spawn_worker(
+        stack,
+        previous,
+        &fixture.local_config,
+        &cloud,
+        &name,
+        LEGACY,
+        "legacy",
+    )?;
+    let mut replacement = if matches!(mode, Mode::Replace) {
+        Some(spawn_worker(
+            stack,
+            candidate,
+            &staged,
+            &cloud,
+            &name,
+            CURRENT,
+            "replacement",
+        )?)
+    } else {
+        None
+    };
+    cloud.await_retirement(TIMEOUT)?;
+    legacy.wait_within(TIMEOUT, "provider-controlled legacy worker exit")?;
+    if let Some(replacement) = &mut replacement
+        && replacement.has_exited()?
+    {
+        return Err(E2eError::system("the current-generation worker exited"));
+    }
+    stack.terminate_server(TIMEOUT)?;
+    let log = fs::read_to_string(stack.placement().server_log())
+        .map_err(E2eError::io("reading exported retirement metrics"))?;
+    if !log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|value| {
+            value["reason"] == "legacy"
+                && value["gang.control.worker.retirements"].as_u64() == Some(1)
+        })
+    {
+        return Err(E2eError::system("missing the legacy retirement metric"));
+    }
+    Ok(Check::passed(format!(
+        "published N-1 worker: {mode:?} settled over NativeV1, then provider tagged, detached and terminated exactly the admitted legacy member; desired={}, legacy retirement metric=1",
+        mode.minimum()
+    )))
+}
+
+fn configure_controller(config: &mut toml::Table, issuer: &TestIssuer, mode: Mode) -> Result<()> {
+    let fleet = first_fleet(config)?;
+    fleet.insert("min_instances".into(), i64::from(mode.minimum()).into());
+    fleet.insert("max_instances".into(), 2_i64.into());
+    let idle_timeout = match mode {
+        Mode::ScaleIn => "1s",
+        Mode::Replace => "1h",
+    };
+    fleet.insert("idle_timeout".into(), idle_timeout.into());
+    fleet.insert(
+        "options".into(),
+        toml::Value::Table(toml::from_str("capacity = 'on-demand'").map_err(template_error)?),
+    );
+    config.insert("provisioner".into(), toml::from_str(
+        "[aws]\nregion = 'us-east-1'\nscratch_mount_point = '/mnt/qualification'\nautoscaling_request_interval = '25ms'\nregistration_grace = '5m'",
+    ).map_err(template_error)?);
+    config.insert(
+        "metrics".into(),
+        toml::from_str("interval = '1s'").map_err(template_error)?,
+    );
+    let provider = at(config, &["authentication", "workers", "mtls"])?;
+    let name = required_string(provider, "provider")?.to_owned();
+    provider.insert("instance_identity".into(), "aws_ec2".into());
+    let oidc = at(config, &["identity", "providers", &name, "oidc"])?;
+    oidc.insert("issuer_url".into(), issuer.url().as_str().into());
+    oidc.insert("audience".into(), AUDIENCE.into());
+    Ok(())
+}
+
+fn spawn_worker(
+    stack: &Stack<'_>,
+    binary: &Path,
+    template: &str,
+    cloud: &Fleet,
+    fleet_name: &str,
+    instance: &str,
+    label: &str,
+) -> Result<Supervised> {
+    let mut config: toml::Table = toml::from_str(template).map_err(template_error)?;
+    let fleet = first_fleet(&mut config)?;
+    fleet.insert("name".into(), fleet_name.into());
+    let root = stack.placement().root();
+    let local = at(&mut config, &["provisioner", "local"])?;
+    let state = root.join(format!("{label}-local"));
+    local.insert("state_dir".into(), state.display().to_string().into());
+    local.insert(
+        "mock_imds_listen".into(),
+        cloud.address().to_string().into(),
+    );
+    let cache = at(&mut config, &["cache", "filesystem"])?;
+    cache.insert("path".into(), root.join(label).display().to_string().into());
+    let server = at(&mut config, &["server"])?;
+    server.insert("ca_pin".into(), stack.ca_pin()?.to_string().into());
+    config.insert("endpoint".into(), stack.endpoint()?.as_str().into());
+    config.insert(
+        "worker_endpoint".into(),
+        format!("grpcs://{}", stack.worker_endpoint()?).into(),
+    );
+    let config_path = root.join(format!("{label}.toml"));
+    write_config(&config_path, &config)?;
+    let cli = GangCli::new(binary.to_path_buf(), config_path, root.join(label));
+    let mut command = cli.worker();
+    command.env("GANG_LOCAL_INSTANCE", instance).env(
+        "GANG_LOCAL_INSTANCE_SECRET",
+        crate::legacy_fleet::worker_secret(),
+    );
+    let worker = Supervised::spawn(&mut command, &root.join(format!("{label}.log")))?;
+    cloud.worker(instance, worker.pid())?;
+    Ok(worker)
+}
+
+fn first_fleet(config: &mut toml::Table) -> Result<&mut toml::Table> {
+    config
+        .get_mut("fleets")
+        .and_then(toml::Value::as_array_mut)
+        .and_then(|fleets| fleets.first_mut())
+        .and_then(toml::Value::as_table_mut)
+        .ok_or_else(|| template_error("missing fleet in the retirement fixture"))
+}
+
+fn at<'a>(mut root: &'a mut toml::Table, path: &[&str]) -> Result<&'a mut toml::Table> {
+    for component in path {
+        root = root
+            .get_mut(*component)
+            .and_then(toml::Value::as_table_mut)
+            .ok_or_else(|| {
+                template_error(format!(
+                    "missing {} in the retirement fixture",
+                    path.join(".")
+                ))
+            })?;
+    }
+    Ok(root)
+}
+
+fn required_string<'a>(table: &'a toml::Table, key: &str) -> Result<&'a str> {
+    table
+        .get(key)
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| template_error(format!("missing {key} in the retirement fixture")))
+}
+
+fn write_config(path: &Path, config: &toml::Table) -> Result<()> {
+    let text = toml::to_string(config).map_err(template_error)?;
+    fs::write(path, text).map_err(E2eError::io(format!("writing {}", path.display())))
+}
+
+fn log_tail(path: &Path) -> String {
+    fs::read(path).map_or_else(
+        |error| error.to_string(),
+        |log| crate::observer::tail(&log, 4096),
+    )
+}

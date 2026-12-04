@@ -275,6 +275,22 @@ impl TestIssuer {
             None,
         )
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mint_instance(&self, spec: &TokenSpec, instance: &str) -> Result<String> {
+        let now = self.clock.wall().as_unix_millis() / 1000;
+        let mut claims = claims(
+            base_url(&self.url),
+            &spec.subject,
+            &spec.audience,
+            &spec.organization,
+            now,
+            now + self.token_lifetime.as_secs(),
+            None,
+        );
+        claims["https://sts.amazonaws.com/"] = json!({"ec2_source_instance_arn": instance});
+        sign_jwt(&self.key, &claims)
+    }
     /// Mints a token whose expiration is one lifetime before the current time.
     ///
     /// # Errors

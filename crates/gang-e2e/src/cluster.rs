@@ -2252,7 +2252,7 @@ fn unix_millis() -> Result<u64> {
         .map_err(E2eError::system_from("representing lease observation time"))
 }
 
-fn configure_fake_aws(command: &mut std::process::Command) {
+pub(crate) fn configure_fake_aws(command: &mut std::process::Command) {
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("AWS_") {
             command.env_remove(key);
