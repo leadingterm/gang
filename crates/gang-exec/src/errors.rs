@@ -1,10 +1,8 @@
 //! Typed errors for `gang exec`.
 
-use std::ffi::{CStr, OsStr};
 use std::io;
 use std::num::ParseIntError;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gang_spi::PortError;
 use gang_types::UnknownVariantError;
@@ -99,9 +97,6 @@ pub enum ExecError {
     /// The guardian could not reclaim the dead worker's action pool.
     #[error("cannot reclaim the dead worker's action pool")]
     Reap(#[source] PortError),
-    /// Breaking hard links under the action directory failed.
-    #[error(transparent)]
-    LinkBreak(#[from] LinkBreakError),
     /// Reading or validating the worker side-channel inputs failed.
     #[error(transparent)]
     SideChannel(#[from] SideChannelError),
@@ -202,34 +197,4 @@ pub enum PropertyError {
     /// The value does not fit the target type.
     #[error("is too large")]
     TooLarge,
-}
-
-/// A hard link could not be broken.
-#[derive(Debug, thiserror::Error)]
-#[error("cannot break the hard link {}", path.display())]
-pub struct LinkBreakError {
-    /// The path of the file whose link could not be broken.
-    pub path: PathBuf,
-    /// The I/O failure.
-    #[source]
-    pub source: io::Error,
-}
-
-impl LinkBreakError {
-    /// Builds an error for the entry `name`, relative to the directory being walked.
-    pub(crate) fn at(name: &CStr, source: impl Into<io::Error>) -> Self {
-        Self {
-            path: PathBuf::from(OsStr::from_bytes(name.to_bytes())),
-            source: source.into(),
-        }
-    }
-
-    /// Prefixes the reported path with the directory `parent` it was found in.
-    pub(crate) fn within(self, parent: &CStr) -> Self {
-        let path = Path::new(OsStr::from_bytes(parent.to_bytes())).join(&self.path);
-        Self {
-            path,
-            source: self.source,
-        }
-    }
 }

@@ -552,20 +552,18 @@ Given `input_root_digest`:
    batch limit.
 4. **Materialize**: create `<work>/<attempt_id>/work/` and `<work>/<attempt_id>/tmp/` (the
    action's private temporary directory, which `gang-e2e`'s `verdict.rs` `siblings_hidden` and
-   `action_environment_probe.rs` expect); create directories; hardlink each file from `DiskCas`
-   (`EMLINK` → reflink, else copy), using the per-mode inode variant (§7.1); create symlinks as
-   given; for each bound tree create an empty mountpoint directory.
+   `action_environment_probe.rs` expect); create directories; stage each writable file as a private reflink or a copy from the
+   verified backing, using the per-mode inode variant (§7.1); create symlinks as given; for each bound tree create an empty mountpoint directory.
    `TreeCache::get_or_materialize` (single-flight per digest, `admit_after = 1`) returns an RAII
    **`TreeLease`** on the immutable tree to bind, so cold and warm runs have the same read-only
    semantics. If the cache cannot make room (§7.3), it returns no lease and that subtree is staged
    as ordinary files.
-5. Pin the blobs of unbound files until `Executed` (they are then only needed by the hardlinks
-   already in the directory). The attempt holds its `TreeLease`s until `Executed` (or until the
-   attempt is dropped); `DiskCas` `tree_pins` belong to the tree, not the attempt.
+5. The attempt retains blob pins and `TreeLease`s through execution (or until it is dropped);
+   `DiskCas` `tree_pins` belong to the tree, not the attempt.
 
 Layout is `gang_exec::ActionDirectory`'s: `<work>/<attempt_id>/work/<cwd>`. Mountpoints are empty
-on the host, so `input_links = break` never walks bound trees; inside the sandbox they are
-read-only (`EROFS` on write or `chmod`), so they need no private copy.
+on the host; inside the sandbox the cached files are a read-only lower layer. Writes to a
+bound input go to private overlay inodes, not the cached files.
 
 ### 6.4 Execution
 

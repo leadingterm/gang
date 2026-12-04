@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use gang_clock::Timestamp;
 use gang_e2e::verdict;
 use gang_e2e::{
-    BoundTreeReport, BuildOutcome, Check, HOLD_CPU_COUNT, Host, InputLinks, InputRootReport,
+    BoundTreeReport, BuildOutcome, Check, HOLD_CPU_COUNT, Host, InputRootReport,
     IsolationReport, LIMIT_CPU_PERIOD_MICROS, LIMIT_MAX_PIDS, Namespaces, Outcome, PoisonReport,
     Sandbox, ScopeFacts, VictimReport, names,
 };
@@ -441,19 +441,15 @@ fn remote_execution_failure_quotes_only_the_last_lines_of_the_build_output() {
 
 #[test]
 fn input_integrity_passes_when_the_later_action_sees_no_change() {
-    for links in [InputLinks::Keep, InputLinks::Break] {
-        let check = verdict::input_integrity(links, &VictimReport { poisoned: false });
-        assert_eq!(check.name, names::integrity::NO_ALTERATION);
-        assert!(check.is_passed(), "{links:?} must protect cached inputs");
-    }
+    let check = verdict::input_integrity(&VictimReport { poisoned: false });
+    assert_eq!(check.name, names::integrity::NO_ALTERATION);
+    assert!(check.is_passed());
 }
 
 #[test]
 fn input_integrity_fails_when_the_later_action_sees_the_change() {
-    for links in [InputLinks::Keep, InputLinks::Break] {
-        let check = verdict::input_integrity(links, &VictimReport { poisoned: true });
-        assert!(check.is_failure(), "{links:?} must detect cache mutation");
-    }
+    let check = verdict::input_integrity(&VictimReport { poisoned: true });
+    assert!(check.is_failure());
 }
 
 fn input_root_report() -> InputRootReport {
@@ -466,7 +462,7 @@ fn input_root_report() -> InputRootReport {
 }
 
 fn only_input_root_failure(report: &InputRootReport, name: &str) {
-    let checks = verdict::input_root(InputLinks::Break, report);
+    let checks = verdict::input_root(report);
     assert_eq!(checks.len(), 4);
     assert!(named(&checks, name).is_failure());
     assert_eq!(checks.iter().filter(|check| check.is_failure()).count(), 1);
@@ -474,7 +470,7 @@ fn only_input_root_failure(report: &InputRootReport, name: &str) {
 
 #[test]
 fn input_root_passes_when_the_sibling_and_symlink_are_read_with_private_inode() {
-    let checks = verdict::input_root(InputLinks::Break, &input_root_report());
+    let checks = verdict::input_root(&input_root_report());
     assert_eq!(checks.len(), 4);
     assert!(checks.iter().all(Check::is_passed));
 }
@@ -485,7 +481,7 @@ fn input_root_fails_both_reads_when_the_sibling_is_empty() {
         sibling: String::new(),
         ..input_root_report()
     };
-    let checks = verdict::input_root(InputLinks::Break, &report);
+    let checks = verdict::input_root(&report);
     assert!(named(&checks, names::input_root::SIBLING_READ).is_failure());
     assert!(named(&checks, names::input_root::SYMLINK_FOLLOWED).is_failure());
     assert_eq!(checks.iter().filter(|check| check.is_failure()).count(), 2);
@@ -515,7 +511,7 @@ fn input_root_fails_when_the_input_still_has_a_hard_link() {
         sibling_links: Some(2),
         ..input_root_report()
     };
-    only_input_root_failure(&report, names::input_root::LINKS_BROKEN);
+    only_input_root_failure(&report, names::input_root::PRIVATE_INODE);
 }
 
 #[test]
@@ -524,22 +520,12 @@ fn input_root_fails_when_the_input_link_count_is_unreadable() {
         sibling_links: None,
         ..input_root_report()
     };
-    let checks = verdict::input_root(InputLinks::Break, &report);
+    let checks = verdict::input_root(&report);
     assert_eq!(
-        failure(named(&checks, names::input_root::LINKS_BROKEN)),
+        failure(named(&checks, names::input_root::PRIVATE_INODE)),
         "the input's link count could not be read"
     );
-    only_input_root_failure(&report, names::input_root::LINKS_BROKEN);
-}
-
-#[test]
-fn input_root_skips_link_check_when_links_are_kept() {
-    let checks = verdict::input_root(InputLinks::Keep, &input_root_report());
-    assert!(matches!(
-        &named(&checks, names::input_root::LINKS_BROKEN).outcome,
-        Outcome::Skipped(_)
-    ));
-    assert_eq!(checks.iter().filter(|check| check.is_passed()).count(), 3);
+    only_input_root_failure(&report, names::input_root::PRIVATE_INODE);
 }
 
 fn fleet_events() -> Result<Vec<Event>, Box<dyn std::error::Error>> {

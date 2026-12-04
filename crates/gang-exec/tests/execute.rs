@@ -1,16 +1,13 @@
-//! Behaviour of running one action: the order of sandbox and limits calls, error precedence,
-//! hard-link breaking, and the exit status of an outcome.
+//! Behaviour of running one action: sandbox and limits ordering, error precedence, and exit status.
 
 use std::error::Error;
 use std::ffi::OsString;
 use std::io;
 use std::num::NonZeroU32;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::{Stream, StreamExt};
-use gang_config::InputLinks;
 use gang_exec::{Action, ExecError, ExecFailure, ExecutionHooks, execute, exit_status};
 use gang_spi::{
     ActionCommand, ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, ActionLimits,
@@ -23,49 +20,6 @@ use tokio::sync::Barrier;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
-
-/// A sandbox that records the link counts of the working directory each action starts in, then
-/// starts the action on `inner`.
-struct LinkCounting {
-    inner: ScriptedSandbox,
-    counts: Mutex<Vec<u64>>,
-}
-
-impl LinkCounting {
-    /// Wraps `inner`, with no link counts recorded yet.
-    fn new(inner: ScriptedSandbox) -> Self {
-        Self {
-            inner,
-            counts: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl ActionIsolationPort for LinkCounting {
-    fn environment(&self) -> &gang_types::ActionEnvironment {
-        self.inner.environment()
-    }
-
-    async fn start(&self, spec: &ActionExecutionSpec<'_>) -> Result<SandboxedAction, PortError> {
-        *self.counts.lock() = link_counts(spec.working_directory);
-        self.inner.start(spec).await
-    }
-}
-
-/// The link counts of the regular files directly inside `directory`, sorted.
-fn link_counts(directory: &Path) -> Vec<u64> {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    let mut counts: Vec<u64> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.metadata().ok())
-        .filter(std::fs::Metadata::is_file)
-        .map(|metadata| metadata.nlink())
-        .collect();
-    counts.sort_unstable();
-    counts
-}
 
 fn limits() -> ActionLimits {
     ActionLimits {
@@ -205,25 +159,6 @@ impl ActionIsolationPort for PendingStartup {
     }
 }
 
-/// The number of hard links to the file at `path`.
-fn link_count(path: &Path) -> Result<u64, Box<dyn Error>> {
-    Ok(std::fs::metadata(path)?.nlink())
-}
-
-/// Creates `root/partner` and `root/action/inputs/shared`, hard-linked to each other, and the
-/// working directory `root/action/work`. Returns the action directory `root/action` and the
-/// working directory.
-fn linked_inputs(root: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    let partner = root.join("partner");
-    std::fs::write(&partner, b"shared")?;
-    let inputs = root.join("action/inputs");
-    std::fs::create_dir_all(&inputs)?;
-    std::fs::hard_link(&partner, inputs.join("shared"))?;
-    let working_directory = root.join("action/work");
-    std::fs::create_dir(&working_directory)?;
-    Ok((root.join("action"), working_directory))
-}
-
 #[test]
 fn exit_status_maps_exit_codes_and_signals() {
     assert_eq!(exit_status(ActionExecutionOutcome::Exited(0)), 0);
@@ -246,7 +181,6 @@ async fn enters_starts_waits_and_leaves_in_order() -> Result<(), Box<dyn Error>>
     let outcome = execute(
         &sandbox,
         Some(&limits_port),
-        InputLinks::Keep,
         &action,
         &mut no_terminations(),
         ExecutionHooks {
@@ -296,7 +230,6 @@ async fn failed_publication_prevents_sandbox_start() -> Result<(), Box<dyn Error
     let result = execute(
         &sandbox,
         Some(&limits),
-        InputLinks::Keep,
         &action,
         &mut no_terminations(),
         ExecutionHooks {
@@ -326,7 +259,6 @@ async fn without_limits_neither_enters_nor_leaves() -> Result<(), Box<dyn Error>
     let outcome = execute::<ScriptedSandbox, RecordingLimits, _, _, _, _>(
         &sandbox,
         None,
-        InputLinks::Keep,
         &action,
         &mut no_terminations(),
         ExecutionHooks {
@@ -368,7 +300,6 @@ async fn leave_action_group_failure_drops_action_and_leaves_scope() -> Result<()
             let result = execute(
                 &sandbox,
                 with_limits.then_some(&limits_port),
-                InputLinks::Keep,
                 &action,
                 &mut no_terminations(),
                 ExecutionHooks {
@@ -424,7 +355,6 @@ async fn pending_termination_prevents_start_with_and_without_limits() -> Result<
             let outcome = execute(
                 &sandbox,
                 with_limits.then_some(&limits_port),
-                InputLinks::Keep,
                 &action,
                 &mut receiver,
                 ExecutionHooks {
@@ -476,7 +406,6 @@ async fn termination_during_startup_drops_start_and_leaves_scope() -> Result<(),
             execute(
                 &sandbox,
                 with_limits.then_some(&limits_port),
-                InputLinks::Keep,
                 &action,
                 &mut terminations,
                 ExecutionHooks {
@@ -547,7 +476,6 @@ async fn signal_error_during_startup_drops_start_and_preserves_usage() -> Result
             execute(
                 &sandbox,
                 with_limits.then_some(&limits_port),
-                InputLinks::Keep,
                 &action,
                 &mut terminations,
                 ExecutionHooks {
@@ -605,7 +533,6 @@ async fn signal_stream_error_prevents_start_and_leaves_scope() -> Result<(), Box
         let result = execute(
             &sandbox,
             with_limits.then_some(&limits_port),
-            InputLinks::Keep,
             &action,
             &mut terminations,
             ExecutionHooks {
@@ -652,7 +579,6 @@ async fn an_action_in_its_own_group_keeps_gang_exec_in_the_action_group()
         let outcome = execute(
             &sandbox,
             with_limits.then_some(&limits_port),
-            InputLinks::Keep,
             &action,
             &mut terminations,
             ExecutionHooks {
@@ -690,7 +616,6 @@ async fn leaves_the_scope_when_the_sandbox_fails_to_start() -> Result<(), Box<dy
     let result = execute(
         &sandbox,
         Some(&limits_port),
-        InputLinks::Keep,
         &action,
         &mut no_terminations(),
         ExecutionHooks {
@@ -727,7 +652,6 @@ async fn a_failing_wait_while_limits_are_active_is_a_sandbox_error_and_the_scope
     let result = execute(
         &sandbox,
         Some(&limits_port),
-        InputLinks::Keep,
         &action,
         &mut no_terminations(),
         ExecutionHooks {
@@ -770,7 +694,6 @@ async fn leave_failure_after_success_is_a_limits_error() -> Result<(), Box<dyn E
     let result = execute(
         &sandbox,
         Some(&limits_port),
-        InputLinks::Keep,
         &action,
         &mut no_terminations(),
         ExecutionHooks {
@@ -813,7 +736,6 @@ async fn sandbox_error_wins_over_leave_error() -> Result<(), Box<dyn Error>> {
     let result = execute(
         &sandbox,
         Some(&limits_port),
-        InputLinks::Keep,
         &action,
         &mut no_terminations(),
         ExecutionHooks {
@@ -847,7 +769,6 @@ async fn enter_failure_never_starts_the_sandbox() -> Result<(), Box<dyn Error>> 
     let result = execute(
         &sandbox,
         Some(&limits_port),
-        InputLinks::Keep,
         &action,
         &mut no_terminations(),
         ExecutionHooks {
@@ -870,143 +791,6 @@ async fn enter_failure_never_starts_the_sandbox() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-#[tokio::test]
-async fn break_leaves_one_link_per_file_before_the_sandbox_starts() -> Result<(), Box<dyn Error>> {
-    let log = CallLog::default();
-    let sandbox = LinkCounting::new(ScriptedSandbox::try_exiting(
-        &log,
-        ActionExecutionOutcome::Exited(0),
-    )?);
-    let argv = [OsString::from("cmd")];
-    let directory = tempfile::tempdir()?;
-    let first = directory.path().join("first");
-    std::fs::write(&first, b"shared")?;
-    std::fs::hard_link(&first, directory.path().join("second"))?;
-    let action = action(&argv, directory.path(), directory.path())?;
-
-    let outcome = execute::<LinkCounting, RecordingLimits, _, _, _, _>(
-        &sandbox,
-        None,
-        InputLinks::Break,
-        &action,
-        &mut no_terminations(),
-        ExecutionHooks {
-            publish_cgroup: |_: &Path| Ok(()),
-            publish_pid: |_| {},
-            leave_action_group: || Ok(()),
-            cleanup_action_group: || Ok(()),
-        },
-    )
-    .await?;
-
-    assert_eq!(outcome.outcome, ActionExecutionOutcome::Exited(0));
-    assert_eq!(*sandbox.counts.lock(), vec![1, 1]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn breaks_links_under_the_action_directory_outside_the_working_directory()
--> Result<(), Box<dyn Error>> {
-    let log = CallLog::default();
-    let sandbox = ScriptedSandbox::try_exiting(&log, ActionExecutionOutcome::Exited(0))?;
-    let argv = [OsString::from("cmd")];
-    let root = tempfile::tempdir()?;
-    let (action_directory, working_directory) = linked_inputs(root.path())?;
-    let action = action(&argv, &action_directory, &working_directory)?;
-
-    let outcome = execute::<ScriptedSandbox, RecordingLimits, _, _, _, _>(
-        &sandbox,
-        None,
-        InputLinks::Break,
-        &action,
-        &mut no_terminations(),
-        ExecutionHooks {
-            publish_cgroup: |_: &Path| Ok(()),
-            publish_pid: |_| {},
-            leave_action_group: || Ok(()),
-            cleanup_action_group: || Ok(()),
-        },
-    )
-    .await?;
-
-    assert_eq!(outcome.outcome, ActionExecutionOutcome::Exited(0));
-    assert_eq!(link_count(&action_directory.join("inputs/shared"))?, 1);
-    assert_eq!(link_count(&root.path().join("partner"))?, 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn keep_leaves_hard_links_in_place() -> Result<(), Box<dyn Error>> {
-    let log = CallLog::default();
-    let sandbox = LinkCounting::new(ScriptedSandbox::try_exiting(
-        &log,
-        ActionExecutionOutcome::Exited(0),
-    )?);
-    let argv = [OsString::from("cmd")];
-    let root = tempfile::tempdir()?;
-    let (action_directory, working_directory) = linked_inputs(root.path())?;
-    let first = working_directory.join("first");
-    std::fs::write(&first, b"shared")?;
-    std::fs::hard_link(&first, working_directory.join("second"))?;
-    let action = action(&argv, &action_directory, &working_directory)?;
-
-    let outcome = execute::<LinkCounting, RecordingLimits, _, _, _, _>(
-        &sandbox,
-        None,
-        InputLinks::Keep,
-        &action,
-        &mut no_terminations(),
-        ExecutionHooks {
-            publish_cgroup: |_: &Path| Ok(()),
-            publish_pid: |_| {},
-            leave_action_group: || Ok(()),
-            cleanup_action_group: || Ok(()),
-        },
-    )
-    .await?;
-    assert_eq!(outcome.outcome, ActionExecutionOutcome::Exited(0));
-
-    assert_eq!(*sandbox.counts.lock(), vec![2, 2]);
-    assert_eq!(link_count(&action_directory.join("inputs/shared"))?, 2);
-    assert_eq!(link_count(&root.path().join("partner"))?, 2);
-    Ok(())
-}
-
-#[tokio::test]
-async fn break_failure_never_starts_the_sandbox() -> Result<(), Box<dyn Error>> {
-    let log = CallLog::default();
-    let sandbox = ScriptedSandbox::try_exiting(&log, ActionExecutionOutcome::Exited(0))?;
-    let argv = [OsString::from("cmd")];
-    let directory = tempfile::tempdir()?;
-    let missing = directory.path().join("missing");
-    let action = action(&argv, &missing, &missing)?;
-
-    let result = execute::<ScriptedSandbox, RecordingLimits, _, _, _, _>(
-        &sandbox,
-        None,
-        InputLinks::Break,
-        &action,
-        &mut no_terminations(),
-        ExecutionHooks {
-            publish_cgroup: |_: &Path| Ok(()),
-            publish_pid: |_| {},
-            leave_action_group: || Ok(()),
-            cleanup_action_group: || Ok(()),
-        },
-    )
-    .await;
-
-    assert!(matches!(
-        result,
-        Err(ExecFailure {
-            error: ExecError::LinkBreak(_),
-            usage: None
-        })
-    ));
-    assert!(log.calls().is_empty());
-    Ok(())
-}
-
 /// A termination received while the action runs is relayed to the action, and the outcome is the
 /// action's own.
 #[tokio::test]
@@ -1026,7 +810,6 @@ async fn a_termination_while_waiting_is_relayed_and_the_action_outcome_is_report
     let outcome = execute::<Relaying, RecordingLimits, _, _, _, _>(
         &sandbox,
         None,
-        InputLinks::Keep,
         &action,
         &mut terminations,
         ExecutionHooks {
@@ -1062,7 +845,6 @@ async fn a_relayed_termination_still_leaves_the_limits_scope() -> Result<(), Box
     let outcome = execute(
         &sandbox,
         Some(&limits_port),
-        InputLinks::Keep,
         &action,
         &mut terminations,
         ExecutionHooks {
@@ -1094,7 +876,6 @@ async fn the_action_starts_through_the_scope_launcher() -> Result<(), Box<dyn Er
     let outcome = execute(
         &sandbox,
         Some(&limits_port),
-        InputLinks::Keep,
         &action,
         &mut no_terminations(),
         ExecutionHooks {
@@ -1122,7 +903,6 @@ async fn without_limits_the_action_starts_without_a_launcher() -> Result<(), Box
     let outcome = execute::<ScriptedSandbox, RecordingLimits, _, _, _, _>(
         &sandbox,
         None,
-        InputLinks::Keep,
         &action,
         &mut no_terminations(),
         ExecutionHooks {

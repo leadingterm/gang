@@ -526,7 +526,6 @@ variable "gang_settings" {
     poll_interval         = optional(string, "2s")
     client_action_timeout = optional(string, "2m")
     metrics_interval      = optional(string, "10s")
-    input_links           = optional(string, "break")
     cpu = optional(object({
       headroom_percent              = optional(number)
       saturate_utilization_percent  = optional(number)
@@ -545,7 +544,6 @@ variable "gang_settings" {
     Gang settings owned by the generated tables. poll_interval controls reconciliation and dashboard
     observation cadence; client_action_timeout bounds client action waits. The deployment supplies
     2s and 2m. metrics_interval controls EMF collection (10s by default).
-    input_links defaults to break rather than gang's keep to protect the CAS.
     Each value must satisfy gang's own rule; the validations repeat it for plan-time feedback.
   EOT
 
@@ -582,11 +580,6 @@ variable "gang_settings" {
       coalesce(var.gang_settings.cpu.clear_psi_percent, 5) <= coalesce(var.gang_settings.cpu.saturate_psi_percent, 10)
     )
     error_message = "gang_settings.cpu clear thresholds must not exceed saturation thresholds."
-  }
-
-  validation {
-    condition     = contains(["keep", "break"], var.gang_settings.input_links)
-    error_message = "gang_settings.input_links must be keep or break."
   }
 
   validation {

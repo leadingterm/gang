@@ -69,7 +69,6 @@ mod tests {
     use std::process::Stdio;
     use std::time::Duration;
 
-    use gang_config::InputLinks;
     use gang_spi::{
         ActionCommand, ActionExecutionOutcome, ActionExecutionSpec, ActionLimits, NetworkAccess,
         Termination,
@@ -111,9 +110,6 @@ mod tests {
             ] {
                 for with_limits in [false, true] {
                     let directory = tempfile::tempdir()?;
-                    let input = directory.path().join("input");
-                    std::fs::write(&input, b"input")?;
-                    std::fs::hard_link(&input, directory.path().join("linked-input"))?;
                     let log = CallLog::default();
                     let sandbox =
                         ScriptedSandbox::try_exiting(&log, ActionExecutionOutcome::Exited(0))?;
@@ -143,7 +139,6 @@ mod tests {
                     let outcome = execute::<_, RecordingLimits, _, _, _, _>(
                         &sandbox,
                         with_limits.then_some(&limits),
-                        InputLinks::Break,
                         &action,
                         &mut terminations,
                         execute::ExecutionHooks {

@@ -1,6 +1,6 @@
 # ADR-18: Input integrity: hard links are broken before the sandbox runs
 
-Status: Superseded for worker staging by [SPEC §3.7](../SPECIFICATION.md#37-action-execution-gang-exec-gang-exec). Writable action paths now receive private inodes at staging; the legacy `break` scan remains for preexisting links in a workspace supplied to `gang exec`.
+Status: Superseded by [SPEC §3.7](../SPECIFICATION.md#37-action-execution-gang-exec-gang-exec). The worker gives writable action paths private inodes at staging; the option and the `gang exec` scan were removed.
 
 ## Context
 - NativeLink hard-links each input from the worker's fast CAS into the action's writable work directory. An action running as the worker's user could `chmod u+w` a linked input, rewrite the shared inode and poison later actions on that worker.

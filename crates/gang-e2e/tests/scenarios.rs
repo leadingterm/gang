@@ -56,7 +56,7 @@ mod support;
 use gang_e2e::Limits as _;
 use gang_e2e::System as _;
 use gang_e2e::{
-    ActionLimits, Check, ControlKnobs, FleetLayout, Identity, InputLinks, LARGE_FLEET, NOOP_FLEET,
+    ActionLimits, Check, ControlKnobs, FleetLayout, Identity, LARGE_FLEET, NOOP_FLEET,
     Outcome, Probe, SMALL_FLEET, Sandbox, Settings, Signalled, SoftMemory, Variant, names,
 };
 use gang_e2e::{
@@ -227,7 +227,7 @@ fn fhs_tools_checks(behaviour: Behaviour) -> gang_e2e::Result<Vec<Check>> {
 /// says.
 fn integrity_checks(behaviour: Behaviour) -> gang_e2e::Result<Vec<Check>> {
     let variant = baseline(Sandbox::Bwrap);
-    input_integrity(&Simulation::new(&variant, behaviour), &variant)
+    input_integrity(&Simulation::new(&variant, behaviour))
 }
 
 /// The verdicts of the restart scenario against a simulation that behaves as `behaviour` says and
@@ -297,7 +297,7 @@ mod control;
 
 mod execution;
 
-type Scenario<'a> = &'a dyn Fn(&Simulation, &Variant) -> gang_e2e::Result<Vec<Check>>;
+type Scenario<'a> = &'a dyn Fn(&Simulation) -> gang_e2e::Result<Vec<Check>>;
 
 #[test]
 fn failed_builds_report_stderr_instead_of_missing_reports() -> gang_e2e::Result<()> {
@@ -307,13 +307,13 @@ fn failed_builds_report_stderr_instead_of_missing_reports() -> gang_e2e::Result<
         ..Behaviour::COMPLIANT
     };
     let scenarios: [Scenario<'_>; 3] = [
-        &lifecycle,
-        &|system, _variant| network(system),
+        &|system| lifecycle(system, &variant),
+        &network,
         &input_integrity,
     ];
     for scenario in scenarios {
         let system = Simulation::new(&variant, behaviour);
-        let checks = scenario(&system, &variant)?;
+        let checks = scenario(&system)?;
         assert!(
             checks.iter().any(|check| matches!(&check.outcome, Outcome::Failed(reason) if reason.contains("UNAVAILABLE"))),
             "failed build stderr was not reported: {checks:?}"
@@ -480,15 +480,8 @@ flaw! {
 }
 
 #[test]
-fn integrity_is_compliant_under_break_and_keep() {
-    for links in [InputLinks::Break, InputLinks::Keep] {
-        let variant = Variant {
-            input_links: links,
-            ..baseline(Sandbox::Bwrap)
-        };
-        let system = Simulation::new(&variant, Behaviour::COMPLIANT);
-        assert_compliant(&input_integrity(&system, &variant).expect("the integrity scenario runs"));
-    }
+fn integrity_is_compliant_for_private_inputs() {
+    assert_compliant(&integrity_checks(Behaviour::COMPLIANT).expect("the integrity scenario runs"));
 }
 
 #[test]

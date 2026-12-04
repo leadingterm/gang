@@ -14,7 +14,6 @@ Status: Accepted for worker lifetime. Scaling and slot-count claims below are hi
 
 ## Consequences
 - Each single-use action starts with a cold fast CAS and a fresh certificate: one KMS signature and one ledger row per action; S3 reads stand in for a local cache.
-- `input_links = "break"` is pointless for single-use workers.
 - Worker lifetime does not set a nominal autoscaling capacity; see [SPECIFICATION §5](../SPECIFICATION.md#51-the-pass-gang-reconciler).
 
 ## Rejected alternatives

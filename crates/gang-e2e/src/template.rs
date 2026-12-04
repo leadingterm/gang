@@ -414,7 +414,6 @@ impl ConfigTemplate {
             document.actions.cold_start.memory =
                 gang_config::WholeKib::from_units(PLACEMENT_SMALL_MEMORY.as_u64() / 1024);
         }
-        document.execution.input_links = variant.input_links;
         document.execution.input_trees = variant.input_trees;
         if let Some(min_files) = variant.tree_cache_min_files {
             document.worker.tree_cache_min_files = min_files;
