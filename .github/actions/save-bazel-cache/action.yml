@@ -72,7 +72,7 @@ runs:
         echo 'has-snapshot=false' >> "$GITHUB_OUTPUT"
         staging="$RUNNER_TEMP/bazel-merged"
         no_snapshot() {
-          echo 'Bazel snapshot: no changed cache files to save.' >> "$GITHUB_STEP_SUMMARY"
+          printf 'Bazel snapshot: %s\n' "${1:-no changed cache files to save.}" >> "$GITHUB_STEP_SUMMARY"
           exit 0
         }
         if [[ $MODE == merge ]]; then
@@ -160,17 +160,19 @@ runs:
           budget=$SNAPSHOT_BUDGET
         fi
         limit_log="$RUNNER_TEMP/bazel-cache-limit.log"
-        if ! tools/ci-cache.sh limit "$staging" "$budget" "${limit_args[@]}" 2>"$limit_log"; then
-          cat "$limit_log" >&2
-          exit 1
-        fi
+        limit_status=0
+        tools/ci-cache.sh limit "$staging" "$budget" "${limit_args[@]}" 2>"$limit_log" || limit_status=$?
         cat "$limit_log"
         while IFS= read -r line; do
-          if [[ $line =~ after=([0-9]+) ]]; then
-            echo "Bazel snapshot: ${BASH_REMATCH[1]} compressed bytes (budget $budget); key: $snapshot_key" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ $line =~ before=([0-9]+)\ after=([0-9]+)\ limit=([0-9]+) ]]; then
+            echo "Bazel snapshot: compressed bytes before=${BASH_REMATCH[1]} after=${BASH_REMATCH[2]} limit=${BASH_REMATCH[3]}; key: $snapshot_key" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
         done < "$limit_log"
-        [[ -n $(find "$staging" -type f -print -quit) ]] || no_snapshot
+        if (( limit_status != 0 )); then
+          echo "Bazel snapshot refused: could not prepare an archive within $budget compressed bytes; key: $snapshot_key" | tee -a "$GITHUB_STEP_SUMMARY" >&2
+          exit "$limit_status"
+        fi
+        [[ -n $(find "$staging" -type f -print -quit) ]] || no_snapshot 'nothing remains after pruning; no upload.'
         saved="$RUNNER_TEMP/bazel-saved-manifest"
         tools/ci-cache.sh manifest "$staging/disk" "$staging/repository" > "$saved"
         printf 'Saved Bazel entries: '
