@@ -108,8 +108,7 @@ probe(
     script = "sh -c 'exit 3'",
 )
 
-# Tries to rewrite its input in place. Whether the rewrite reaches the cached file is up to the
-# worker: with hard-linked inputs it does, unless `gang exec` breaks the links.
+# Rewrites its private staged input. The victim verifies the cached file is unchanged.
 probe(
     name = "poison",
     srcs = ["payload.txt"],

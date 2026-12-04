@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use gang_config::{
     CaPinSetting, ClientSecretSource, ConfigError, Document, EndpointTrust, FleetConfig,
-    FleetMember, FleetOptionsError, FleetOptionsTable, FleetPolicy, Fleets, GangConfig, InputLinks,
-    InputTrees, InstanceBounds, PluginSet, SandboxFile, SandboxFileError, SandboxSelection,
-    SecretFileError, ServerTransport, Transport, WorkerConfig,
+    FleetMember, FleetOptionsError, FleetOptionsTable, FleetPolicy, Fleets, GangConfig, InputTrees,
+    InstanceBounds, PluginSet, SandboxFile, SandboxFileError, SandboxSelection, SecretFileError,
+    ServerTransport, Transport, WorkerConfig,
 };
 use gang_types::{
     AbsolutePathBuf, AuthenticationSettings, Bytes, CaPin, ClientSecret, FleetActionPolicy,
@@ -512,7 +512,7 @@ kill_grace = "2s"
 [sandbox.bwrap]
 
 [execution]
-input_links = "break"
+input_trees = "link"
 
 [limits.cgroup]
 max_pids = 512
@@ -2665,33 +2665,33 @@ fn unknown_fleet_key_lists_sandbox_and_options_as_accepted() -> Result<(), Box<d
 }
 
 #[test]
-fn execution_defaults_to_keep() -> Result<(), Box<dyn Error>> {
-    let config = Sections::VALID.parse()?;
-
-    assert!(matches!(config.execution.input_links, InputLinks::Keep));
-    Ok(())
-}
-
-#[test]
-fn execution_accepts_break_input_links() -> Result<(), Box<dyn Error>> {
+fn accepts_break_without_changing_input_staging() -> Result<(), Box<dyn Error>> {
     let config = Sections {
         execution: "[execution]\ninput_links = \"break\"\n",
         ..Sections::VALID
     }
     .parse()?;
-
-    assert!(matches!(config.execution.input_links, InputLinks::Break));
+    let default = Sections::VALID.parse()?;
+    assert!(config.execution.has_legacy_input_links());
+    assert!(!default.execution.has_legacy_input_links());
+    assert_eq!(config.execution.input_trees, default.execution.input_trees);
+    assert_eq!(config.execution.egress, default.execution.egress);
     Ok(())
 }
 
 #[test]
-fn rejects_an_unknown_input_links_value() -> Result<(), Box<dyn Error>> {
-    let message = rejection(&Sections {
-        execution: "[execution]\ninput_links = \"link\"\n",
-        ..Sections::VALID
-    })?;
+fn rejects_unsafe_input_links_with_a_fix() -> Result<(), Box<dyn Error>> {
+    use gang_types::Fix as _;
 
-    assert!(message.contains("unknown variant"), "{message}");
+    let error = Sections {
+        execution: "[execution]\ninput_links = \"keep\"\n",
+        ..Sections::VALID
+    }
+    .parse()
+    .err()
+    .ok_or("accepted keep")?;
+    assert!(matches!(error, ConfigError::UnsafeInputLinks(_)));
+    assert!(error.fix().is_some_and(|fix| fix.contains("break")));
     Ok(())
 }
 
@@ -3555,7 +3555,7 @@ fn sandbox_file_round_trips_through_toml() -> Result<(), Box<dyn Error>> {
             .as_ref()
             .is_some_and(|bwrap| bwrap.egress.is_none())
     );
-    assert!(matches!(again.execution.input_links, InputLinks::Break));
+    assert_eq!(again.execution.input_trees, InputTrees::Link);
     assert!(matches!(
         &again.limits,
         Some(LimitsConfig::Cgroup(cgroup)) if cgroup.max_pids == Some(512)
@@ -3569,8 +3569,28 @@ fn sandbox_file_without_execution_or_limits_defaults() -> Result<(), Box<dyn Err
         "work_directory = \"/var/lib/gang/work\"\nselected = \"bwrap\"\n\n[sandbox.bwrap]\n"
             .parse()?;
 
-    assert!(matches!(file.execution.input_links, InputLinks::Keep));
+    assert_eq!(file.execution.input_trees, InputTrees::Bind);
     assert!(file.limits.is_none());
+    Ok(())
+}
+
+#[test]
+fn sandbox_file_accepts_break_but_rejects_keep() -> Result<(), Box<dyn Error>> {
+    use gang_types::Fix as _;
+
+    let base = "work_directory = \"/var/lib/gang/work\"\nselected = \"bwrap\"\n\n[sandbox.bwrap]\n";
+    let safe = format!("{base}\n[execution]\ninput_links = \"break\"\n");
+    let file: SandboxFile<Plugins> = safe.parse()?;
+    assert!(file.execution.has_legacy_input_links());
+    assert_eq!(file.execution.input_trees, InputTrees::Bind);
+
+    let unsafe_config = format!("{base}\n[execution]\ninput_links = \"keep\"\n");
+    let error = unsafe_config
+        .parse::<SandboxFile<Plugins>>()
+        .err()
+        .ok_or("accepted keep")?;
+    assert!(matches!(error, SandboxFileError::UnsafeInputLinks(_)));
+    assert!(error.fix().is_some_and(|fix| fix.contains("break")));
     Ok(())
 }
 

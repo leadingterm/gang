@@ -404,6 +404,22 @@ run "direct_endpoint_without_load_balancer" {
     condition     = !strcontains(output.gang_toml, "[execution.egress]") && !strcontains(output.gang_toml, "[sandbox.bwrap.egress]") && !strcontains(output.gang_toml, "[fleets.actions]") && !strcontains(output.gang_toml, "[fleets.actions.resources]")
     error_message = "Default fleets must deny network and omit action policy and egress tables."
   }
+  assert {
+    condition     = strcontains(output.gang_toml, "[execution]\ninput_links = \"break\"\n")
+    error_message = "The shared configuration must keep N-1 workers from using unsafe input links."
+  }
+}
+
+run "rejects_unsafe_input_links" {
+  command = plan
+
+  variables {
+    gang_settings = {
+      input_links = "keep"
+    }
+  }
+
+  expect_failures = [var.gang_settings]
 }
 
 run "deployment_exposes_separate_controller_and_worker_log_groups" {
@@ -1500,20 +1516,6 @@ run "rejects_zero_max_instances" {
 
   expect_failures = [
     var.fleets,
-  ]
-}
-
-run "rejects_input_links_outside_keep_and_break" {
-  command = plan
-
-  variables {
-    gang_settings = {
-      input_links = "copy"
-    }
-  }
-
-  expect_failures = [
-    var.gang_settings,
   ]
 }
 

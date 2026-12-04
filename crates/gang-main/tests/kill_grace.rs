@@ -31,11 +31,10 @@ const GRACE_ACTION: ChildTest = ChildTest::new("grace_action");
 /// The prefix of every line the action prints, so libtest's own output can be told apart.
 const ACTION_PREFIX: &str = "grace:";
 
-/// The text of a sandbox file that selects the `noop` sandbox with its default section, keeps
-/// action inputs linked and sets no limits.
+/// The text of a sandbox file that selects `noop` without limits.
 fn sandbox_file(work_directory: &Path) -> String {
     format!(
-        "work_directory = \"{}\"\nselected = \"noop\"\n\n[sandbox.noop]\nenvironment = \"host:test\"\n\n[execution]\ninput_links = \"keep\"\n",
+        "work_directory = \"{}\"\nselected = \"noop\"\n\n[sandbox.noop]\nenvironment = \"host:test\"\n",
         work_directory.display()
     )
 }

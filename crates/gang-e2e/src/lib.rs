@@ -180,7 +180,7 @@ pub use fake_s3::FakeS3;
 pub use fhs_tools::fhs_tools;
 pub use fleets::{run_cold_pair, run_drained_starts};
 pub use gang_cli::GangCli;
-pub use gang_config::{InputLinks, InputTrees};
+pub use gang_config::InputTrees;
 pub use glibc_toolchain::glibc_toolchain;
 pub use h2_frames::H2Channel;
 pub use hold::{SIGNAL_COMMAND, Signal, Signalled};

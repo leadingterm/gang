@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use gang_config::{
-    Document, FleetOptionsError, FleetOptionsTable, GangConfig, InputLinks, PluginSet, RawFleet,
+    Document, FleetOptionsError, FleetOptionsTable, GangConfig, PluginSet, RawFleet,
     SandboxSelection,
 };
 use gang_e2e::{
@@ -699,10 +699,8 @@ fn oversized_fleet_renders_disk_and_relaunch_backoff() -> gang_e2e::Result<()> {
 }
 
 #[test]
-fn vary_bwrap_denied_breaks_input_links() -> gang_e2e::Result<()> {
-    let variant = Variant {
-        ..Variant::baseline(Sandbox::Bwrap)
-    };
+fn vary_bwrap_denied_omits_egress() -> gang_e2e::Result<()> {
+    let variant = Variant::baseline(Sandbox::Bwrap);
     let doc = typed_rendered(&ConfigTemplate::parse(&base_config()?)?.vary(
         &variant,
         &launcher(),
@@ -711,15 +709,13 @@ fn vary_bwrap_denied_breaks_input_links() -> gang_e2e::Result<()> {
     assert_eq!(doc.fleets[0].sandbox, SandboxKey::Bwrap);
     assert!(!doc.fleets[0].actions.grants.contains(&Capability::Network));
     assert!(doc.execution.egress.is_none());
-    assert_eq!(doc.execution.input_links, InputLinks::Break);
     Ok(())
 }
 
 #[test]
-fn vary_bwrap_permitted_keeps_input_links() -> gang_e2e::Result<()> {
+fn vary_bwrap_permitted_retains_egress() -> gang_e2e::Result<()> {
     let variant = Variant {
         permit_network: PermitNetwork::Permitted,
-        input_links: InputLinks::Keep,
         ..Variant::baseline(Sandbox::Bwrap)
     };
     let doc = typed_rendered(&ConfigTemplate::parse(&base_with_egress()?)?.vary(
@@ -729,7 +725,6 @@ fn vary_bwrap_permitted_keeps_input_links() -> gang_e2e::Result<()> {
     )?)?;
     assert!(doc.fleets[0].actions.grants.contains(&Capability::Network));
     assert!(doc.execution.egress.is_some());
-    assert_eq!(doc.execution.input_links, InputLinks::Keep);
     Ok(())
 }
 
@@ -756,7 +751,6 @@ fn vary_noop_selects_the_noop_sandbox() -> gang_e2e::Result<()> {
         typed_rendered(&template.vary(&Variant::baseline(Sandbox::Noop), &launcher(), &tools)?)?;
     assert_eq!(doc.fleets[0].sandbox, SandboxKey::Noop);
     assert_eq!(doc.fleets[0].action_environment.as_str(), "host:e2e");
-    assert_eq!(doc.execution.input_links, InputLinks::Break);
     assert_eq!(
         doc.sandbox.noop.expect("noop sandbox").environment.as_str(),
         "host:e2e"
@@ -1643,22 +1637,19 @@ fn check_base_variants(
             if sandbox == Sandbox::Noop && permit_network == PermitNetwork::Permitted {
                 continue;
             }
-            for input_links in [InputLinks::Keep, InputLinks::Break] {
-                for limits in [ActionLimits::Absent, ActionLimits::Cgroup] {
-                    for fleets in [FleetLayout::Single, FleetLayout::Placement] {
-                        for soft_memory in [SoftMemory::Enforced, SoftMemory::Off] {
-                            let variant = Variant {
-                                sandbox,
-                                permit_network,
-                                input_links,
-                                limits,
-                                fleets,
-                                soft_memory,
-                                ..Variant::baseline(sandbox)
-                            };
-                            for transport in [Transport::Plain, Transport::Tls] {
-                                check(variant, transport, "base")?;
-                            }
+            for limits in [ActionLimits::Absent, ActionLimits::Cgroup] {
+                for fleets in [FleetLayout::Single, FleetLayout::Placement] {
+                    for soft_memory in [SoftMemory::Enforced, SoftMemory::Off] {
+                        let variant = Variant {
+                            sandbox,
+                            permit_network,
+                            limits,
+                            fleets,
+                            soft_memory,
+                            ..Variant::baseline(sandbox)
+                        };
+                        for transport in [Transport::Plain, Transport::Tls] {
+                            check(variant, transport, "base")?;
                         }
                     }
                 }

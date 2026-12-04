@@ -545,7 +545,7 @@ variable "gang_settings" {
     Gang settings owned by the generated tables. poll_interval controls reconciliation and dashboard
     observation cadence; client_action_timeout bounds client action waits. The deployment supplies
     2s and 2m. metrics_interval controls EMF collection (10s by default).
-    input_links defaults to break rather than gang's keep to protect the CAS.
+    input_links must be break to protect v0.4.9 workers during a rolling upgrade; v0.4.10 ignores it.
     Each value must satisfy gang's own rule; the validations repeat it for plan-time feedback.
   EOT
 
@@ -585,8 +585,8 @@ variable "gang_settings" {
   }
 
   validation {
-    condition     = contains(["keep", "break"], var.gang_settings.input_links)
-    error_message = "gang_settings.input_links must be keep or break."
+    condition     = var.gang_settings.input_links == "break"
+    error_message = "gang_settings.input_links must be break while v0.4.9 workers can read the shared configuration."
   }
 
   validation {

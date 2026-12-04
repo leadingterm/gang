@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
-use gang_config::{InputLinks, InputTrees};
+use gang_config::InputTrees;
 use parking_lot::Mutex;
 
 use crate::access::{IdentityKnobs, SignIn, identity};
@@ -789,22 +789,12 @@ fn fhs_tools_checks(ctx: &RunContext<'_>) -> Vec<Check> {
     }
 }
 
-/// Input integrity with both values of the legacy setting, and with a `bwrap` tree overlay.
+/// Input integrity for private files and for a `bwrap` tree overlay.
 fn input_integrity_checks(ctx: &RunContext<'_>) -> Vec<Check> {
-    let mut checks = Vec::new();
-    for (label, links) in [("break", InputLinks::Break), ("keep", InputLinks::Keep)] {
-        let variant = Variant {
-            input_links: links,
-            ..ctx.baseline
-        };
-        checks.extend(attempt(
-            format_args!("{} {label}", Scenario::InputIntegrity),
-            || {
-                let stack = Stack::create(ctx.inputs, &variant, Transport::Tls, ctx.issuer)?;
-                input_integrity(&stack, &variant)
-            },
-        ));
-    }
+    let mut checks = attempt(Scenario::InputIntegrity, || {
+        let stack = Stack::create(ctx.inputs, &ctx.baseline, Transport::Tls, ctx.issuer)?;
+        input_integrity(&stack)
+    });
     if ctx.baseline.sandbox == Sandbox::Noop {
         checks.push(Check::skipped(
             names::integrity::BOUND_TREE_ISOLATED,
@@ -833,7 +823,7 @@ fn input_root_checks(ctx: &RunContext<'_>) -> Vec<Check> {
         const OBSERVED: &str = "input root worker cache reports remote bytes";
 
         let stack = Stack::create(ctx.inputs, &ctx.baseline, Transport::Tls, ctx.issuer)?;
-        let mut checks = input_root(&stack, &ctx.baseline)?;
+        let mut checks = input_root(&stack)?;
         if checks.iter().any(Check::is_failure) {
             return Ok(checks);
         }
