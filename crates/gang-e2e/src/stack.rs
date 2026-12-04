@@ -1212,11 +1212,7 @@ fn read_trimmed(path: &Path) -> Result<String> {
         .map_err(E2eError::io(format!("reading {}", path.display())))
 }
 
-impl System for Stack<'_> {
-    fn start_server(&self) -> Result<()> {
-        self.start_server_command(self.cli.server())
-    }
-
+impl Stack<'_> {
     pub(crate) fn start_server_command(&self, mut command: std::process::Command) -> Result<()> {
         // The administrator and the API client reach the server a previous start announced,
         // so both are dropped.
@@ -1292,6 +1288,12 @@ impl System for Stack<'_> {
             self.enroll_developer(pin)?;
         }
         Ok(())
+    }
+}
+
+impl System for Stack<'_> {
+    fn start_server(&self) -> Result<()> {
+        self.start_server_command(self.cli.server())
     }
 
     fn kill_server(&self) -> Result<()> {

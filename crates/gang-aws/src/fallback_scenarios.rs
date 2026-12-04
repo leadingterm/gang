@@ -998,10 +998,7 @@ async fn opt_in_without_twin_group_is_missing_group() -> TestResult {
         .err()
         .ok_or("the raise must be refused")?;
 
-    assert!(matches!(
-        error,
-        gang_spi::RunError::Failed(AwsError::MissingGroup(_))
-    ));
+    assert!(matches!(error, AwsError::MissingGroup(_)));
     assert!(writes(&harness).is_empty());
     Ok(())
 }
@@ -1027,7 +1024,7 @@ async fn opt_in_with_unprotected_spot_group_is_config_error() -> TestResult {
 
     assert!(matches!(
         error,
-        gang_spi::RunError::Failed(AwsError::UnsafeFleetGroup { group, .. }) if group == FLEET
+        AwsError::UnsafeFleetGroup { group, .. } if group == FLEET
     ));
     assert!(writes(&harness).is_empty());
     Ok(())
@@ -1054,7 +1051,7 @@ async fn opt_in_with_unprotected_twin_group_is_config_error() -> TestResult {
 
     assert!(matches!(
         error,
-        gang_spi::RunError::Failed(AwsError::UnsafeFleetGroup { group, .. }) if group == TWIN
+        AwsError::UnsafeFleetGroup { group, .. } if group == TWIN
     ));
     assert!(writes(&harness).is_empty());
     Ok(())
@@ -1101,10 +1098,7 @@ async fn throttled_activities_make_raise_transient_and_write_nothing() -> TestRe
         .err()
         .ok_or("the raise must fail")?;
 
-    assert!(matches!(
-        error,
-        gang_spi::RunError::Failed(AwsError::Call(CallError::Transient { .. }))
-    ));
+    assert!(matches!(error, AwsError::Call(CallError::Transient { .. })));
     assert!(writes(&harness).is_empty());
     Ok(())
 }
