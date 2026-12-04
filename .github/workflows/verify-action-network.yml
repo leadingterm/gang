@@ -1,0 +1,38 @@
+name: Verify action-network VM
+
+on:
+  pull_request:
+    branches: [fix/action-scope-populated]
+
+permissions:
+  contents: read
+
+jobs:
+  action-network:
+    if: github.head_ref == 'verify/action-network-170' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/family=m8i/image=ubuntu24-full-x64/nested-virt', github.run_id) || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+        with:
+          kvm: 'true'
+      - uses: ./.github/actions/setup-bazel
+        with:
+          cache-job: linux-x86_64
+          restore-only: 'true'
+      - name: Build the Gang binary and network fixture
+        run: bazel build //:gang //crates/gang-e2e:action_network
+      - name: Run the action-network NixOS VM check
+        run: |
+          staged="$RUNNER_TEMP/gang-binaries"
+          install -Dm755 "$(bazel cquery --output=files //:gang)" "$staged/x86_64-linux/gang"
+          install -Dm755 "$(bazel cquery --output=files //crates/gang-e2e:action_network)" "$staged/x86_64-linux/action_network"
+          nix build --no-link --print-build-logs --no-write-lock-file \
+            --override-input gang-binaries "path:$staged" .#checks.x86_64-linux.action-network
