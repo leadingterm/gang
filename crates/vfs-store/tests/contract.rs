@@ -786,7 +786,7 @@ fn scope_drains_last_transient_unlink() {
 
             let (resume, blocked) = oneshot::channel();
             let (started, ready) = oneshot::channel();
-            let blocker = tokio::task::spawn_blocking(move || {
+            let pool_task = tokio::task::spawn_blocking(move || {
                 let _ = started.send(());
                 let _ = blocked.blocking_recv();
             });
@@ -805,7 +805,7 @@ fn scope_drains_last_transient_unlink() {
             resume.send(()).unwrap();
             drain.await;
             assert_eq!(quota.used(), 0);
-            blocker.await.unwrap();
+            pool_task.await.unwrap();
         })
         .await
         .unwrap();
