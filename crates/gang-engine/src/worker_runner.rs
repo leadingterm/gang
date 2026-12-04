@@ -1565,6 +1565,8 @@ mod tests {
         ChildTest::new("worker_runner::tests::grandchild_sleeper");
     const REPORT_WRITER_CHILD: ChildTest =
         ChildTest::new("worker_runner::tests::report_writer_child");
+    const LIMITS_STATUS_CHILD: ChildTest =
+        ChildTest::new("worker_runner::tests::limits_status_child");
     const SCRATCH_READER_CHILD: ChildTest =
         ChildTest::new("worker_runner::tests::scratch_reader_child");
 
@@ -2425,6 +2427,35 @@ mod tests {
             assert!(fs::read_dir(pool.cgroup)?.next().is_none());
             Ok(())
         })
+    }
+
+    #[test]
+    fn retries_limits_failure_but_preserves_the_same_action_exit_code() -> gang_testkit::TestResult {
+        run_gated(async {
+            let work = tempfile::tempdir()?;
+            let canonical_work = work.path().canonicalize()?;
+            let mut spec = child_spec(&canonical_work, "limits-status", LIMITS_STATUS_CHILD)?;
+            let (tx, rx) = kill_channel();
+            let clock = SystemClock::new();
+            let result = run_attempt(&spec, &clock, None, rx, tx, None).await;
+            assert!(result.is_err(), "wrapper limits failure became an action exit");
+
+            spec.environment.push(("TEST_ACTION_EXIT".into(), "yes".into()));
+            let (tx, rx) = kill_channel();
+            let outcome = run_attempt(&spec, &clock, None, rx, tx, None).await?;
+            assert_eq!(outcome.exit_code, 75);
+            Ok(())
+        })
+    }
+
+    #[ignore = "child test helper for wrapper status and protected report"]
+    #[test]
+    fn limits_status_child() -> gang_testkit::TestResult {
+        if std::env::var_os("TEST_ACTION_EXIT").is_some() {
+            let report = std::env::var_os(SIDE_CHANNEL_FILE_ENV).ok_or("missing report path")?;
+            fs::write(report, br#"{"action_exit_code":75}"#)?;
+        }
+        std::process::exit(75);
     }
 
     #[test]

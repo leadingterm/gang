@@ -675,16 +675,23 @@ async fn a_scope_name_collision_is_an_error_not_a_takeover() {
         .expect("prepare");
     let existing = actions().join(format!("{}-{OWN_START}-0", std::process::id()));
     controller.fs.mkdir_all(&existing);
+    controller.fs.populate(&existing, u32::MAX);
 
+    let mut published = false;
     let error = controller
         .enter(
             &limits(None, None),
             &controller.fs.absolute(&actions()),
-            |_| Ok(()),
+            |_| {
+                published = true;
+                Ok(())
+            },
         )
         .unwrap_err();
 
-    assert!(matches!(error, CgroupError::Io { .. }), "{error:?}");
+    assert!(matches!(error, CgroupError::Io { ref source, .. }
+        if source.kind() == std::io::ErrorKind::AlreadyExists), "{error:?}");
+    assert!(!published, "collision handed an existing scope to the reaper");
     assert_eq!(controller.fs.member(), worker());
     assert!(controller.fs.exists(&existing));
     assert!(controller.fs.killed().is_empty());
