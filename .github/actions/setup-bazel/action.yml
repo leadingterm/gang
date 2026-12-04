@@ -137,7 +137,7 @@ runs:
       shell: bash
       run: |
         mkdir -p -- "$BAZEL_CACHE_SNAPSHOT"
-        tar --zstd --extract --skip-old-files --no-overwrite-dir --no-same-owner --no-same-permissions \
+        tar --zstd --extract --skip-old-files --no-same-owner --no-same-permissions \
           -C "$BAZEL_CACHE_SNAPSHOT" -f "$RUNNER_TEMP/bazel-preflight-restore/bazel-preflight.tar.zst"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: restore
