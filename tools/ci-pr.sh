@@ -8,7 +8,10 @@ if (( $# != 3 )); then
 fi
 phase=$3
 case $phase in
-  portable) exec tools/lint.sh --portable ;;
+  portable)
+    tools/lint.sh --portable
+    exec bash tools/check-ci-cache.sh
+    ;;
   binary | checks-[1-4] | checks-fixtures) ;;
   *) echo "Invalid PR preflight phase: $phase" >&2; exit 2 ;;
 esac

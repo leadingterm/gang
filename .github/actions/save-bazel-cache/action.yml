@@ -6,7 +6,7 @@ inputs:
     description: Export the working set (including partial progress on PRs).
     required: true
   mode:
-    description: One of save, export, or merge.
+    description: One of save, export, merge, or checkpoint.
     default: save
   shard:
     description: Shard identifier for artifacts and metrics.
@@ -31,13 +31,13 @@ runs:
       run: |
         case "$MODE" in
           save) ;;
-          export) test -n "$SHARD" ;;
+          export | checkpoint) test -n "$SHARD" ;;
           merge) test -n "$MERGE_PATH" ;;
           *) echo "::error::Invalid Bazel cache mode: $MODE"; exit 1 ;;
         esac
     - name: Stop Bazel before exporting or saving
       id: shutdown
-      if: always() && runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && steps.validate.outcome != 'failure' && (inputs.mode == 'export' && inputs.prune == 'true' || inputs.mode == 'save' && env.BAZEL_DISK_CACHE_SAVE == 'true')
+      if: always() && runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && steps.validate.outcome != 'failure' && (inputs.mode == 'export' && inputs.prune == 'true' || inputs.mode == 'save' && env.BAZEL_DISK_CACHE_SAVE == 'true' || inputs.mode == 'checkpoint' && inputs.prune == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
       shell: bash
       run: nix develop -c bazel --noblock_for_lock shutdown
     - name: Export shard working set
@@ -58,7 +58,7 @@ runs:
         retention-days: 1
     - name: Prepare snapshot
       id: prepare
-      if: always() && runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && steps.validate.outcome == 'success' && env.BAZEL_DISK_CACHE_SAVE == 'true' && (inputs.mode == 'save' && inputs.prune == 'true' && steps.shutdown.outcome == 'success' || inputs.mode == 'merge' && job.status == 'success')
+      if: always() && runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && steps.validate.outcome == 'success' && (env.BAZEL_DISK_CACHE_SAVE == 'true' && (inputs.mode == 'save' && inputs.prune == 'true' && steps.shutdown.outcome == 'success' || inputs.mode == 'merge' && job.status == 'success') || inputs.mode == 'checkpoint' && inputs.prune == 'true' && steps.shutdown.outcome == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
@@ -66,6 +66,7 @@ runs:
         SNAPSHOT_BUDGET: ${{ inputs.snapshot-budget }}
         EVENT: ${{ github.event_name }}
         STATUS: ${{ job.status }}
+        SHARD: ${{ inputs.shard }}
       run: |
         set -euo pipefail
         echo 'has-snapshot=false' >> "$GITHUB_OUTPUT"
@@ -143,7 +144,13 @@ runs:
         # PRs save a small delta, including without a restored default-branch baseline.
         # Callers may lower these compressed-byte caps, never raise them.
         budget=3000000000
-        if [[ $EVENT == pull_request ]]; then
+        limit_args=()
+        snapshot_key=$BAZEL_DISK_CACHE_KEY
+        if [[ $MODE == checkpoint ]]; then
+          budget=1500000000
+          snapshot_key="bazel-preflight-$SHARD-$GITHUB_RUN_ATTEMPT"
+          limit_args+=("$RUNNER_TEMP/bazel-preflight.tar.zst")
+        elif [[ $EVENT == pull_request ]]; then
           budget=300000000
           if [[ ${BAZEL_CACHE_JOB:-} == linux-x86_64 && ${BAZEL_BASE_PRESENT:-false} == true ]]; then
             budget=400000000
@@ -153,14 +160,14 @@ runs:
           budget=$SNAPSHOT_BUDGET
         fi
         limit_log="$RUNNER_TEMP/bazel-cache-limit.log"
-        if ! tools/ci-cache.sh limit "$staging" "$budget" 2>"$limit_log"; then
+        if ! tools/ci-cache.sh limit "$staging" "$budget" "${limit_args[@]}" 2>"$limit_log"; then
           cat "$limit_log" >&2
           exit 1
         fi
         cat "$limit_log"
         while IFS= read -r line; do
           if [[ $line =~ after=([0-9]+) ]]; then
-            echo "Bazel snapshot: ${BASH_REMATCH[1]} compressed bytes (budget $budget); key: $BAZEL_DISK_CACHE_KEY" >> "$GITHUB_STEP_SUMMARY"
+            echo "Bazel snapshot: ${BASH_REMATCH[1]} compressed bytes (budget $budget); key: $snapshot_key" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
         done < "$limit_log"
         [[ -n $(find "$staging" -type f -print -quit) ]] || no_snapshot
@@ -168,9 +175,20 @@ runs:
         tools/ci-cache.sh manifest "$staging/disk" "$staging/repository" > "$saved"
         printf 'Saved Bazel entries: '
         tools/ci-cache.sh counts "$saved"
-        [[ $BAZEL_CACHE_SNAPSHOT == "$HOME/.cache/bazel-snapshot" && ! -e $BAZEL_CACHE_SNAPSHOT && ! -L $BAZEL_CACHE_SNAPSHOT ]]
-        mv -T -- "$staging" "$BAZEL_CACHE_SNAPSHOT"
+        if [[ $MODE != checkpoint ]]; then
+          [[ $BAZEL_CACHE_SNAPSHOT == "$HOME/.cache/bazel-snapshot" && ! -e $BAZEL_CACHE_SNAPSHOT && ! -L $BAZEL_CACHE_SNAPSHOT ]]
+          mv -T -- "$staging" "$BAZEL_CACHE_SNAPSHOT"
+        fi
         echo 'has-snapshot=true' >> "$GITHUB_OUTPUT"
+    - name: Upload the phase checkpoint
+      if: always() && inputs.mode == 'checkpoint' && steps.prepare.outcome == 'success' && steps.prepare.outputs.has-snapshot == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: bazel-preflight-${{ inputs.shard }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/bazel-preflight.tar.zst
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: always() && runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && steps.validate.outcome == 'success' && env.BAZEL_DISK_CACHE_SAVE == 'true' && steps.prepare.outcome == 'success' && steps.prepare.outputs.has-snapshot == 'true' && (inputs.mode == 'save' && steps.shutdown.outcome == 'success' || inputs.mode == 'merge' && job.status == 'success')
       with:

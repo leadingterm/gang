@@ -39,6 +39,7 @@ translate() {
   expr=${expr//steps.prepare.outputs.has-snapshot/"\"\$HAS_SNAPSHOT\""}
   expr=${expr//job.status/"\"\$STATUS\""}
   expr=${expr//inputs.restore-only/"\"\$RESTORE_ONLY\""}
+  expr=${expr//inputs.pr-checkpoint/"\"\$PR_CHECKPOINT\""}
   expr=${expr//inputs.cache-save/"\"\$CACHE_SAVE\""}
   expr=${expr//inputs.mode/"\"\$MODE\""}
   expr=${expr//inputs.shell/"\"\$CACHE_SHELL\""}
@@ -94,6 +95,10 @@ name_body="$scratch/name-bazel.sh"
 yq -er '.runs.steps[] | select(.id == "name") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$name_body"
 restore_body="$scratch/install-snapshot.sh"
 yq -er '.runs.steps[] | select(.name == "Record restored Bazel cache") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$restore_body"
+checkpoint_body="$scratch/find-checkpoint.sh"
+yq -er '.runs.steps[] | select(.id == "checkpoint") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$checkpoint_body"
+overlay_body="$scratch/overlay-checkpoint.sh"
+yq -er '.runs.steps[] | select(.name == "Overlay the phase checkpoint") | .run' "$script_dir/../.github/actions/setup-bazel/action.yml" >"$overlay_body"
 bazel_base=$(yq -er '.runs.steps[] | select(.id == "base") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
 bazel_pr=$(yq -er '.runs.steps[] | select(.id == "pr") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
 bazel_restore=$(yq -er '.runs.steps[] | select(.id == "restore") | .if' "$script_dir/../.github/actions/setup-bazel/action.yml")
@@ -138,6 +143,7 @@ partial_snapshot() {
   local -x BAZEL_BASE_MANIFEST="$RUNNER_TEMP/base" BAZEL_RESTORED_MANIFEST="$RUNNER_TEMP/restored"
   local -x GITHUB_OUTPUT="$RUNNER_TEMP/output" GITHUB_STEP_SUMMARY="$RUNNER_TEMP/summary"
   local -x BAZEL_DISK_CACHE_EPOCH_SECONDS=1704067200 BAZEL_DISK_CACHE_KEY=pr-attempt SNAPSHOT_BUDGET=4096
+  local -x SHARD=checks-1 GITHUB_RUN_ATTEMPT=2
   local baseline previous current archive
   printf -v baseline '%064x' 1
   printf -v previous '%064x' 2
@@ -149,7 +155,7 @@ partial_snapshot() {
   touch -t 202312300000 "$BAZEL_DISK_CACHE/ac/00/$previous"
   printf 'disk/cas/00/%s\0' "$baseline" >"$BAZEL_BASE_MANIFEST"
   tools/ci-cache.sh manifest "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" >"$BAZEL_RESTORED_MANIFEST"
-  MODE=save bash "$bazel_prepare_body" >&2 || return 1
+  MODE=checkpoint bash "$bazel_prepare_body" >&2 || return 1
   [[ $(cat "$GITHUB_OUTPUT") == has-snapshot=false ]] || return 1
   RUNNER_TEMP="$HOME/retry"
   mkdir "$RUNNER_TEMP"
@@ -159,11 +165,26 @@ partial_snapshot() {
   mkdir -p "$checksum"
   python3 -c 'import hashlib, sys; sys.stdout.buffer.write(b"".join(hashlib.sha256(str(index).encode()).digest() for index in range(256)))' >"$checksum/file"
   printf marker >"$checksum/id-test"
-  MODE=save bash "$bazel_prepare_body" >&2 || return 1
+  MODE=checkpoint bash "$bazel_prepare_body" >&2 || return 1
+  local checkpoint="$RUNNER_TEMP/bazel-preflight.tar.zst"
+  grep -qx "Bazel snapshot: $(wc -c <"$checkpoint" | tr -d ' ') compressed bytes (budget 4096); key: bazel-preflight-checks-1-2" "$GITHUB_STEP_SUMMARY" || return 1
+  mkdir -p "$RUNNER_TEMP/bazel-preflight-restore" "$BAZEL_CACHE_SNAPSHOT/disk/cas/00"
+  mv "$checkpoint" "$RUNNER_TEMP/bazel-preflight-restore"
+  printf baseline >"$BAZEL_CACHE_SNAPSHOT/disk/cas/00/$baseline"
+  bash -eu "$overlay_body" || return 1
   grep -qx 'has-snapshot=true' "$GITHUB_OUTPUT" &&
     [[ -f $BAZEL_DISK_CACHE/cas/00/$baseline && -f $BAZEL_DISK_CACHE/ac/00/$previous && -f $BAZEL_DISK_CACHE/cas/00/$current ]] &&
     [[ -f $checksum/file && ! -e $BAZEL_CACHE_SNAPSHOT/repository/content_addressable/sha256/$archive ]] &&
-    [[ ! -e $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$baseline && -f $BAZEL_CACHE_SNAPSHOT/disk/ac/00/$previous && -f $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$current ]]
+    [[ $(<"$BAZEL_CACHE_SNAPSHOT/disk/cas/00/$baseline") == baseline && -f $BAZEL_CACHE_SNAPSHOT/disk/ac/00/$previous && -f $BAZEL_CACHE_SNAPSHOT/disk/cas/00/$current ]]
+}
+
+find_checkpoint() {
+  local phase=$1 attempt=$2 expected=$3
+  local -x PHASE="$phase" GITHUB_RUN_ATTEMPT="$attempt" GITHUB_REPOSITORY=example-org/gang GITHUB_RUN_ID=123
+  local -x GITHUB_OUTPUT="$scratch/checkpoint-output" CHECKPOINT_FIXTURE="$scratch/checkpoints.json"
+  : >"$GITHUB_OUTPUT"
+  bash -eu -c 'gh() { [[ $* == "api repos/example-org/gang/actions/runs/123/artifacts?per_page=100 --paginate" ]] && cat "$CHECKPOINT_FIXTURE"; }; source "$1"' bash "$checkpoint_body" &&
+    [[ $(sed -n 's/^id=//p' "$GITHUB_OUTPUT") == "$expected" ]]
 }
 
 install_snapshot() {
@@ -273,7 +294,7 @@ SH
 export EVENT=pull_request REF=refs/pull/1/merge DEFAULT_REF=refs/heads/main
 export REPO=example-org/gang HEAD_REPO=example-org/gang OS=Linux ARCH=X64
 export JOB=cache-x86_64 BAZEL_CACHE_JOB=linux-x86_64
-export CACHE_HIT=false PR_CACHE_HIT=false RESTORE_ONLY=false CACHE_SAVE=true CACHE_SHELL=
+export CACHE_HIT=false PR_CACHE_HIT=false RESTORE_ONLY=false CACHE_SAVE=true CACHE_SHELL='' PR_CHECKPOINT=''
 export STATUS=success SHUTDOWN_OUTCOME=success PREPARE_OUTCOME=success HAS_SNAPSHOT=true
 export MODE=save PRUNE=true VALIDATE_OUTCOME=success SAVE=true
 export PHASE=binary
@@ -326,15 +347,38 @@ if [[ $restore_keys != "\${{ steps.name.outputs.pr-run }}" ]]; then
   printf 'FAIL: PR restore does not use only the workflow-run prefix\n' >&2
   failures=$((failures + 1))
 fi
+cat >"$scratch/checkpoints.json" <<'JSON'
+{"artifacts":[{"name":"bazel-preflight-checks-1-1","id":11,"expired":false,"size_in_bytes":201}]}
+{"artifacts":[
+  {"name":"bazel-preflight-binary-1","id":21,"expired":false,"size_in_bytes":301},
+  {"name":"bazel-preflight-binary-2","id":22,"expired":false,"size_in_bytes":302},
+  {"name":"bazel-preflight-checks-1-2","id":12,"expired":true,"size_in_bytes":202},
+  {"name":"bazel-preflight-checks-1-3","id":13,"expired":false,"size_in_bytes":203},
+  {"name":"bazel-preflight-checks-1-4","id":14,"expired":false,"size_in_bytes":204},
+  {"name":"bazel-working-set-x86","id":31,"expired":false,"size_in_bytes":401}
+]}
+JSON
+for fixture in 'checks-1 2 11' 'checks-1 3 11' 'checks-1 4 13' 'checks-4 2 21' 'checks-4 3 22' 'checks-4 1'; do
+  read -r selected_phase selected_attempt selected_id <<< "$fixture"
+  if find_checkpoint "$selected_phase" "$selected_attempt" "$selected_id"; then
+    check "Phase $selected_phase restores checkpoint ${selected_id:-none} on attempt $selected_attempt" true true
+  else
+    check "Phase $selected_phase restores checkpoint ${selected_id:-none} on attempt $selected_attempt" false true
+  fi
+done
 for STATUS in failure cancelled; do
   HEAD_REPO=$REPO SAVE=true MODE=save PRUNE=true VALIDATE_OUTCOME=success
   check "Same-repo PR runs save after $STATUS" "$preflight_save" true
   PHASE=checks-1
-  check "Read-only PR test shard skips save after $STATUS" "$preflight_save" false
+  check "Same-repo PR test shard saves after $STATUS" "$preflight_save" true
   PHASE=binary
   check "Bazel shuts down before saving after $STATUS" "$bazel_shutdown" true
   check "Bazel prepares a partial snapshot after $STATUS" "$bazel_prepare" true
   check "Bazel uploads a partial PR snapshot after $STATUS" "$bazel_save" true
+  SAVE=false MODE=checkpoint
+  check "Bazel stops before checkpointing after $STATUS" "$bazel_shutdown" true
+  check "Bazel prepares its phase checkpoint after $STATUS" "$bazel_prepare" true
+  check "Bazel never uses Actions cache for a checkpoint after $STATUS" "$bazel_save" false
   if partial_snapshot >"$scratch/snapshot-output" 2>&1; then
     check "Partial $STATUS snapshot keeps earlier AC and new CAS ahead of repository archives" true true
   else
@@ -342,6 +386,7 @@ for STATUS in failure cancelled; do
     check "Partial $STATUS snapshot keeps earlier AC and new CAS ahead of repository archives" false true
   fi
   HAS_SNAPSHOT=false
+  MODE=save
   check "Bazel skips the upload without a snapshot after $STATUS" "$bazel_save" false
   HAS_SNAPSHOT=true MODE=merge
   check "Bazel never prepares a baseline promotion after $STATUS" "$bazel_prepare" false
