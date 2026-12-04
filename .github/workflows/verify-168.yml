@@ -1,0 +1,62 @@
+name: Verify issue 168
+on:
+  push:
+    branches: [verify/issue-168]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the candidate without this workflow
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          git diff --exit-code
+      - uses: ./.github/actions/setup-nix
+      - uses: ./.github/actions/setup-bazel
+        with:
+          cache-job: linux-x86_64
+          restore-only: 'true'
+      - name: Repin Bazel locks
+        shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+        run: |
+          trap 'bazel shutdown' EXIT
+          CARGO_BAZEL_REPIN=true bazel mod deps --lockfile_mode=update
+          git diff --binary -- Cargo.lock Cargo.Bazel.lock MODULE.bazel.lock > "$RUNNER_TEMP/repin.patch"
+          git diff --stat
+          if [[ -s "$RUNNER_TEMP/repin.patch" ]]; then
+            echo "repin_changed=true" >> "$GITHUB_ENV"
+          fi
+      - if: env.repin_changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repin
+          path: ${{ runner.temp }}/repin.patch
+          retention-days: 1
+      - name: Test touched crates and deployment contracts
+        shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+        run: |
+          trap 'bazel shutdown' EXIT
+          bazel test --config=ci -c fastbuild --jobs=2 --keep_going --remote_upload_local_results=false \
+            //crates/gang-config:all //crates/gang-exec:all //crates/gang-main:all \
+            //crates/gang-e2e:all //crates/gang-noop:all //crates/gang-bwrap:all \
+            //infra/terraform/modules/deployment:deployment_contract \
+            //infra/terraform/modules/deployment:deployment_dynamodb_contract \
+            //infra/terraform/modules/deployment:deployment_postgres_contract \
+            //infra/terraform/modules/deployment:deployment_config_generations_contract \
+            //infra/terraform/environments/example:example_contract
+      - name: Report cases
+        if: always()
+        shell: bash
+        run: |
+          for crate in gang-config gang-exec gang-main gang-e2e gang-noop gang-bwrap; do
+            grep -Rh '^test result:' "bazel-testlogs/crates/$crate" --include=test.log | \
+              awk -v crate="$crate" '{p+=$4; f+=$6; i+=$8; n++} END {printf "%s: %d suites, %d passed, %d failed, %d ignored\n", crate,n,p,f,i}'
+          done
+          grep -Rh '^Success!' bazel-testlogs/infra --include=test.log || true
