@@ -1,4 +1,4 @@
-//! Real published NativeV1 workers against the managed retirement controller.
+//! Real published `NativeV1` workers against the managed retirement controller.
 
 use std::fs;
 use std::path::Path;
@@ -79,7 +79,9 @@ fn run(
     let mut server = stack.gang_cli().server();
     crate::cluster::configure_fake_aws(&mut server);
     let endpoint = format!("http://{}", cloud.address());
-    server.env("AWS_ENDPOINT_URL", &endpoint);
+    server
+        .env("AWS_ENDPOINT_URL", &endpoint)
+        .env("GANG_LOG", "info,gang_engine::worker_service=debug");
     stack.start_server_command(server)?;
 
     let mut legacy = spawn_worker(stack, previous, &old, &cloud, &name, LEGACY, "legacy")?;
@@ -284,8 +286,15 @@ fn write_config(path: &Path, config: &toml::Table) -> Result<()> {
 }
 
 fn log_tail(path: &Path) -> String {
-    fs::read(path).map_or_else(
+    fs::read_to_string(path).map_or_else(
         |error| error.to_string(),
-        |log| crate::observer::tail(&log, 4096),
+        |log| {
+            let diagnostics = log
+                .lines()
+                .filter(|line| !line.starts_with("{\"_aws\":"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            crate::observer::tail(diagnostics.as_bytes(), 8192)
+        },
     )
 }

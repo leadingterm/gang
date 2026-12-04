@@ -1,6 +1,7 @@
 //! Scripted provider for the published-worker retirement qualification.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -399,9 +400,17 @@ impl Inventory {
     }
 
     fn groups(&self) -> String {
-        let members: String = self.members.iter().filter(|(_, member)| member.membership == Membership::Attached)
-            .map(|(id, member)| format!("<member><InstanceId>{id}</InstanceId><LifecycleState>InService</LifecycleState><HealthStatus>Healthy</HealthStatus><ProtectedFromScaleIn>{}</ProtectedFromScaleIn>{}</member>", member.protected, template(member.version)))
-            .collect();
+        let mut members = String::new();
+        for (id, member) in &self.members {
+            if member.membership == Membership::Attached {
+                let _ = write!(
+                    members,
+                    "<member><InstanceId>{id}</InstanceId><LifecycleState>InService</LifecycleState><HealthStatus>Healthy</HealthStatus><ProtectedFromScaleIn>{}</ProtectedFromScaleIn>{}</member>",
+                    member.protected,
+                    template(member.version)
+                );
+            }
+        }
         let terminate = if self.safe {
             "<member><ProcessName>Terminate</ProcessName></member>"
         } else {
@@ -418,18 +427,35 @@ impl Inventory {
 
     fn membership(&self, instance: Option<&str>) -> String {
         let group = &self.name;
-        let members: String = self.members.iter().filter(|(id, member)| member.membership == Membership::Attached && instance.is_none_or(|wanted| wanted == **id))
-            .map(|(id, _)| format!("<member><InstanceId>{id}</InstanceId><AutoScalingGroupName>{group}</AutoScalingGroupName><LifecycleState>InService</LifecycleState></member>"))
-            .collect();
+        let mut members = String::new();
+        for (&id, member) in &self.members {
+            if member.membership == Membership::Attached
+                && instance.is_none_or(|wanted| wanted == id)
+            {
+                let _ = write!(
+                    members,
+                    "<member><InstanceId>{id}</InstanceId><AutoScalingGroupName>{group}</AutoScalingGroupName><LifecycleState>InService</LifecycleState></member>"
+                );
+            }
+        }
         format!("<AutoScalingInstances>{members}</AutoScalingInstances>")
     }
 
     fn instances(&self, instance: Option<&str>) -> String {
         let group = &self.name;
         let launch = &self.launch;
-        let instances: String = self.members.iter().filter(|(id, member)| member.membership != Membership::Terminated && instance.map_or(member.membership == Membership::Attached, |wanted| wanted == **id))
-            .map(|(id, _)| format!("<item><instanceId>{id}</instanceId><instanceState><code>16</code><name>running</name></instanceState><launchTime>{launch}</launchTime><tagSet><item><key>aws:autoscaling:groupName</key><value>{group}</value></item></tagSet></item>"))
-            .collect();
+        let mut instances = String::new();
+        for (&id, member) in &self.members {
+            let requested = instance.map_or(member.membership == Membership::Attached, |wanted| {
+                wanted == id
+            });
+            if member.membership != Membership::Terminated && requested {
+                let _ = write!(
+                    instances,
+                    "<item><instanceId>{id}</instanceId><instanceState><code>16</code><name>running</name></instanceState><launchTime>{launch}</launchTime><tagSet><item><key>aws:autoscaling:groupName</key><value>{group}</value></item></tagSet></item>"
+                );
+            }
+        }
         format!(
             "<DescribeInstancesResponse xmlns=\"{EC2}\"><reservationSet><item><reservationId>r-qualification</reservationId><ownerId>{ACCOUNT}</ownerId><instancesSet>{instances}</instancesSet></item></reservationSet></DescribeInstancesResponse>"
         )
