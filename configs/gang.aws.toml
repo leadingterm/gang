@@ -51,6 +51,9 @@ capacity = "spot"
 [actions]
 
 
+[execution]
+input_links = "break"  # Keeps v0.4.9 workers safe during the v0.4.10 rollout.
+
 [provisioner.aws]
 region = "eu-north-1"
 scratch_mount_point = "/mnt/nvme"

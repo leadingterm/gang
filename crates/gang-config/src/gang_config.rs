@@ -138,6 +138,7 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
     ///
     /// Returns the fleet and cross-section errors of [`ConfigError`].
     pub fn resolve(self) -> Result<GangConfig<P>, ConfigError> {
+        self.execution.validate_input_links()?;
         let GangConfig {
             poll_interval,
             client_action_timeout,
