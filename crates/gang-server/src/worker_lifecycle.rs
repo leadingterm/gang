@@ -28,6 +28,34 @@ pub(crate) struct Presence {
     pub(crate) live: HashSet<(FleetName, InstanceId)>,
 }
 
+struct ObservedAbsence {
+    since: Tick,
+    stranded: Option<(RemovalCause, Tick)>,
+}
+
+impl ObservedAbsence {
+    fn observe_stranded(
+        &mut self,
+        reason: Option<RemovalCause>,
+        at: Tick,
+        limit: Duration,
+    ) -> Option<(RemovalCause, Duration)> {
+        let previous = std::mem::replace(&mut self.stranded, reason.map(|reason| (reason, at)));
+        let (previous_reason, previous_at) = previous?;
+        let elapsed = at.saturating_duration_since(previous_at);
+        (reason == Some(previous_reason) && !elapsed.is_zero() && elapsed <= limit)
+            .then_some((previous_reason, elapsed))
+    }
+}
+
+fn stranded_reason(cause: RemovalCause) -> Option<&'static str> {
+    match cause {
+        RemovalCause::ProviderDead => Some("provider_dead"),
+        RemovalCause::NeverRegistered => Some("never_registered"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum State {
@@ -59,6 +87,7 @@ pub(crate) struct WorkerLifecycle {
     retirements: Counter<u64>,
     losses: Counter<u64>,
     unbound_sessions: Counter<u64>,
+    stranded_capacity: Counter<f64>,
 }
 
 pub(crate) struct AdmissionGate<D: Deployment> {
@@ -110,6 +139,10 @@ impl WorkerLifecycle {
             losses: meter.u64_counter("gang.control.worker.losses").build(),
             unbound_sessions: meter
                 .u64_counter("gang.control.worker.unbound_sessions")
+                .build(),
+            stranded_capacity: meter
+                .f64_counter("gang.control.worker.stranded_capacity")
+                .with_unit("s")
                 .build(),
         }
     }
@@ -305,13 +338,27 @@ impl WorkerLifecycle {
                         absent.remove(&id);
                         continue;
                     }
-                    let since = *absent.entry(id).or_insert(at);
-                    let no_stream_for = at.saturating_duration_since(since);
-                    if let Err(error) = self
+                    let observation = absent.entry(id).or_insert(ObservedAbsence {
+                        since: at,
+                        stranded: None,
+                    });
+                    let no_stream_for = at.saturating_duration_since(observation.since);
+                    let stranded = match self
                         .recover(repository, member, wall, no_stream_for, grace)
                         .await
                     {
-                        tracing::warn!(%error, "cannot authorize worker recovery");
+                        Ok(cause) => cause,
+                        Err(error) => {
+                            tracing::warn!(%error, "cannot authorize worker recovery");
+                            None
+                        }
+                    };
+                    if let Some((cause, elapsed)) =
+                        observation.observe_stranded(stranded, at, interval.get().saturating_mul(2))
+                        && let Some(reason) = stranded_reason(cause)
+                    {
+                        self.stranded_capacity
+                            .add(elapsed.as_secs_f64(), &[KeyValue::new("reason", reason)]);
                     }
                 }
             }
@@ -326,10 +373,10 @@ impl WorkerLifecycle {
         wall: Timestamp,
         no_stream_for: Duration,
         grace: NonZeroDuration,
-    ) -> Result<(), PortError> {
+    ) -> Result<Option<RemovalCause>, PortError> {
         let epoch = self.lease()?.epoch;
         if member.health == RecoveryHealth::Healthy && no_stream_for < grace.get() {
-            return Ok(());
+            return Ok(None);
         }
         let current = self.status(repository, &member.incarnation).await?;
         let age = wall.saturating_duration_since(member.incarnation.launched_at);
@@ -346,21 +393,25 @@ impl WorkerLifecycle {
             {
                 RemovalCause::ProviderDead
             }
-            _ => return Ok(()),
+            (_, Some(State::Retiring(intent))) if stranded_reason(intent.cause).is_some() => {
+                return Ok(Some(intent.cause));
+            }
+            _ => return Ok(None),
         };
         let intent = RemovalIntent {
             epoch,
             mode: TerminationMode::Replace,
             cause,
         };
-        self.retire(
-            repository,
-            member.incarnation,
-            current.map(|record| record.version),
-            intent,
-        )
-        .await?;
-        Ok(())
+        let committed = self
+            .retire(
+                repository,
+                member.incarnation,
+                current.map(|record| record.version),
+                intent,
+            )
+            .await?;
+        Ok(committed.then_some(cause))
     }
 
     async fn reap_missing_workers<F: ProvisionerPort, R: ExpiringRecordPort>(
@@ -628,6 +679,40 @@ mod tests {
     use super::*;
 
     const GRACE: NonZeroDuration = NonZeroDuration::from_secs(90);
+
+    #[test]
+    fn stranded_capacity_counts_only_consecutive_fresh_observations() {
+        let clock = TestClock::new(Timestamp::from_unix_millis(200_000));
+        let mut absence = ObservedAbsence {
+            since: clock.monotonic(),
+            stranded: None,
+        };
+        let limit = Duration::from_secs(4);
+        let cause = RemovalCause::ProviderDead;
+        assert_eq!(
+            absence.observe_stranded(Some(cause), clock.monotonic(), limit),
+            None
+        );
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(
+            absence.observe_stranded(Some(cause), clock.monotonic(), limit),
+            Some((cause, Duration::from_secs(2)))
+        );
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(
+            absence.observe_stranded(Some(cause), clock.monotonic(), limit),
+            None
+        );
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            absence.observe_stranded(None, clock.monotonic(), limit),
+            None
+        );
+        assert_eq!(
+            absence.observe_stranded(Some(cause), clock.monotonic(), limit),
+            None
+        );
+    }
 
     async fn term(
         repository: &FakeRepository,

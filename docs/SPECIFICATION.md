@@ -1233,6 +1233,15 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.cache.admission.byte_capacity` | Gauge | Bytes | — | Total usable capacity of the shared controller byte budget. |
 | `gang.cache.admission.wait` | Histogram | Milliseconds | `class`, `resource` | Completed waits for `slots` or `bytes`, including expiry. |
 | `gang.cache.admission.hold` | Histogram | Milliseconds | `class` | Time from admission until the response releases its slot, including on cancellation. |
+| `gang.control.step.outcomes` | Counter | Count | `action`, `outcome`, `reason` | Completed or failed control steps and ambiguous AWS writes settled by fresh observation (`unknown_reconciled`). |
+| `gang.control.fleet_mutation.duration` | Histogram | Seconds | `action`, `outcome` | Time from dispatch to AWS response or deadline; excludes preliminary reads. |
+| `gang.control.fleet_mutation.pauses` | Counter | Count | `reason` | Fleet mutations paused because the group's safety configuration has drifted. |
+| `gang.control.worker.retirements` | Counter | Count | `reason` | Committed voluntary retirements by approval path (`ack` or `legacy`). |
+| `gang.control.worker.losses` | Counter | Count | `reason` | Committed replacements for `provider_dead`, `spot_interruption`, or `never_registered`. |
+| `gang.control.worker.stranded_capacity` | Counter | Instance-seconds | `reason` | Time sampled between fresh observations of still-attached `provider_dead` or `never_registered` members after replacement is authorized. Missing observations and term changes are not extrapolated. |
+| `gang.control.worker.unbound_sessions` | Counter | Count | — | Admitted sessions without a certificate-bound instance; they may serve but cannot approve retirement. |
+| `gang.leadership.renewal_misses` | Counter | Count | `reason` | Renewal intervals exhausted without renewing the lease, after bounded retries. |
+| `gang.leadership.renewal_miss_streak` | Gauge | Count | — | Consecutive missed renewal intervals; resets on renewal or when a new term starts. |
 
 The exporter accepts bounded dimensions only (configured fleet names and fixed
 enumerations); it does not export series with per-worker or per-operation IDs. If the SDK
