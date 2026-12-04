@@ -2645,13 +2645,17 @@ mod tests {
     }
 
     fn assert_retiring(result: Result<(), PortError>) {
-        assert!(matches!(
-            result,
-            Err(PortError::Rejected {
-                reason: Rejection::WorkerRetiring,
-                ..
-            })
-        ));
+        let error = result.expect_err("retiring worker cannot cancel drain");
+        assert!(
+            matches!(
+                error,
+                PortError::Rejected {
+                    reason: Rejection::WorkerRetiring,
+                    ..
+                }
+            ),
+            "expected worker retirement refusal, got {error:?}"
+        );
     }
 
     #[test]
