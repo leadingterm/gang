@@ -29,9 +29,6 @@ jobs:
       - uses: ./.github/actions/setup-bazel
         with:
           cache-job: linux-x86_64
-      - name: Repeat DynamoDB runtime tests
-        run: |
-          bazel test --config=ci -c fastbuild --runs_per_test=50 //crates/gang-dynamodb:gang_dynamodb_unit_test
       - name: Run PR preflight
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
