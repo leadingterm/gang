@@ -29,8 +29,9 @@ use gang_os::fs::{PRIVATE_FILE, ensure_private_dir, remove_dir_optional};
 use gang_reapi::google::rpc as rpc_proto;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_spi::{
-    ActionMemoryPool, CGROUP_POOL_FILE, CPU_COUNT_ENV, MAX_RO_BINDS, MEMORY_KB_ENV, NETWORK_ENV,
-    OVERLAY_WORK_DIR, SIDE_CHANNEL_FILE_ENV,
+    ACTION_EXIT_CODE_FIELD, ActionMemoryPool, CGROUP_POOL_FILE, CPU_COUNT_ENV,
+    LIMITS_FAILURE_EXIT_CODE, MAX_RO_BINDS, MEMORY_KB_ENV, NETWORK_ENV, OVERLAY_WORK_DIR,
+    SIDE_CHANNEL_FILE_ENV,
 };
 use gang_types::NonZeroDuration;
 use gang_types::{AttemptId, CpuWeight, property};
@@ -98,13 +99,15 @@ pub struct SideChannelInputs {
     pub read_only_trees: Vec<ReadOnlyBind>,
 }
 
-/// Usage and memory-failure facts parsed from `gang exec`'s side-channel `report` file.
+/// Final facts parsed from `gang exec`'s side-channel `report` file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SideChannelReport {
     /// `true` when `gang exec` recorded `"failure":"memory"` (kernel `OOM` kill in scope).
     pub memory_failure: bool,
     /// Peak memory reported in whole `KiB`, when present.
     pub peak_memory_kb: Option<u64>,
+    /// Actual action exit when it equals the wrapper's limits-failure code.
+    pub action_exit_code: Option<u8>,
 }
 
 /// Errors returned by [`SideChannelDir`], [`encode_read_only_trees`], and [`run_attempt`].
@@ -137,6 +140,9 @@ pub enum RunnerError {
     /// A filesystem preparation or side-channel I/O operation failed.
     #[error(transparent)]
     Io(#[from] gang_os::PathIo),
+    /// The wrapper failed to configure the action scope or read its usage.
+    #[error("action wrapper failed to configure kernel limits or read scope usage")]
+    Limits,
     /// Spawning the action entrypoint failed.
     #[error("failed to spawn action entrypoint `{}`", entrypoint.display())]
     Spawn {
@@ -369,8 +375,7 @@ impl Drop for SideChannelDir {
     }
 }
 
-/// Parses the compact `JSON` object written by `gang-exec/src/side_channel.rs` (`failure` and/or
-/// `peak_memory_kb`).
+/// Parses the compact `JSON` object written by `gang-exec/src/side_channel.rs`.
 #[must_use]
 pub fn parse_side_channel_report(text: &str) -> Option<SideChannelReport> {
     let trimmed = text.trim();
@@ -395,6 +400,11 @@ pub fn parse_side_channel_report(text: &str) -> Option<SideChannelReport> {
             "peak_memory_kb" => {
                 let (value, tail) = parse_json_u64(after_colon)?;
                 report.peak_memory_kb = Some(value);
+                tail
+            }
+            ACTION_EXIT_CODE_FIELD => {
+                let (value, tail) = parse_json_u64(after_colon)?;
+                report.action_exit_code = Some(u8::try_from(value).ok()?);
                 tail
             }
             _ => {
@@ -658,7 +668,7 @@ impl RunSpec {
 /// # Errors
 ///
 /// Returns [`RunnerError`] if working-directory validation, side-channel creation, process spawn,
-/// process wait, or synchronous cgroup reclaim fails.
+/// process wait, limits setup or sampling, or synchronous cgroup reclaim fails.
 pub async fn run_attempt<K: Clock>(
     spec: &RunSpec,
     clock: &K,
@@ -742,12 +752,16 @@ pub async fn run_attempt<K: Clock>(
     if let Some(retirement) = retirement {
         retirement.finish(clock).await?;
     }
-    let (mut usage, kill) = collect_final_usage(
-        final_cgroup_sample,
-        wrapper.side_channel.read_report(),
-        tracked,
-        kill_reason,
-    );
+    let report = wrapper.side_channel.read_report();
+    let reported_action_exit = report.as_ref().and_then(|report| report.action_exit_code);
+    let (mut usage, kill) = collect_final_usage(final_cgroup_sample, report, tracked, kill_reason);
+    let exit_code = exit_code_of(status);
+    if kill.is_none()
+        && exit_code == i32::from(LIMITS_FAILURE_EXIT_CODE)
+        && reported_action_exit != Some(LIMITS_FAILURE_EXIT_CODE)
+    {
+        return Err(RunnerError::Limits);
+    }
     if let Ok(Some(bytes)) =
         tokio::task::spawn_blocking(move || read_attempt_disk(&dirs.attempt_dir)).await
     {
@@ -755,7 +769,7 @@ pub async fn run_attempt<K: Clock>(
     }
 
     Ok(RunOutcome {
-        exit_code: exit_code_of(status),
+        exit_code,
         stdout: stdout?,
         stderr: stderr?,
         usage,
@@ -2440,8 +2454,8 @@ mod tests {
             let clock = SystemClock::new();
             let result = run_attempt(&spec, &clock, None, rx, tx, None).await;
             assert!(
-                result.is_err(),
-                "wrapper limits failure became an action exit"
+                matches!(result, Err(RunnerError::Limits)),
+                "wrapper limits failure did not become a retryable runner error: {result:?}"
             );
 
             spec.environment
@@ -2571,6 +2585,7 @@ mod tests {
             Some(SideChannelReport {
                 memory_failure: true,
                 peak_memory_kb: Some(3),
+                action_exit_code: None,
             })
         );
         assert_eq!(
@@ -2578,6 +2593,7 @@ mod tests {
             Some(SideChannelReport {
                 memory_failure: true,
                 peak_memory_kb: None,
+                action_exit_code: None,
             })
         );
         assert_eq!(
@@ -2585,6 +2601,7 @@ mod tests {
             Some(SideChannelReport {
                 memory_failure: false,
                 peak_memory_kb: Some(2),
+                action_exit_code: None,
             })
         );
         assert_eq!(parse_side_channel_report("not json"), None);

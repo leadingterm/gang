@@ -103,9 +103,12 @@ pub enum ExecError {
     /// The sandbox could not be built or could not run the action.
     #[error("cannot run the action in the sandbox")]
     Sandbox(#[source] PortError),
-    /// The limits plugin failed to enter or leave the action scope.
+    /// The limits plugin could not be built or could not enter the action scope.
     #[error("cannot apply the action limits")]
     Limits(#[source] PortError),
+    /// The limits plugin could not read usage from the action scope.
+    #[error("cannot read the action scope usage")]
+    LimitsUsage(#[source] PortError),
 }
 
 /// Why reading or validating worker side-channel inputs failed.

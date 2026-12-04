@@ -708,7 +708,7 @@ async fn leave_failure_after_success_is_a_limits_error() -> Result<(), Box<dyn E
     assert!(matches!(
         result,
         Err(ExecFailure {
-            error: ExecError::Limits(_),
+            error: ExecError::LimitsUsage(_),
             usage: None
         })
     ));

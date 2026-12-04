@@ -104,7 +104,9 @@ pub fn run(args: &[OsString]) -> ExitCode {
         let subject = call.subject();
         let result = match call {
             Multicall::Join(arguments) => Err(join_command::run(arguments)),
-            Multicall::Exec { entrypoint, argv } => exec_command::run(entrypoint, argv),
+            Multicall::Exec { entrypoint, argv } => {
+                return exec_command::run_link(entrypoint, argv);
+            }
             Multicall::Guard { entrypoint, owner } => {
                 let Some((worker, pool)) = owner else {
                     Output::from_environment().step(

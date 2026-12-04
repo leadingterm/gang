@@ -85,8 +85,8 @@ impl<C, P, L, D> std::fmt::Debug for ExecutionHooks<C, P, L, D> {
 ///
 /// # Errors
 ///
-/// - [`ExecError::Limits`] when the scope cannot be entered; the sandbox does not start. It is
-///   also returned when the action succeeded but the scope cannot be left.
+/// - [`ExecError::Limits`] when the scope cannot be entered; the sandbox does not start.
+/// - [`ExecError::LimitsUsage`] when the sandbox returned but scope usage could not be read.
 /// - [`ExecError::Sandbox`] when the sandbox cannot start the action or the action fails.
 /// - [`ExecError::LeaveActionGroup`] when `leave_action_group` fails; the action is dropped.
 /// - [`ExecError::CleanupActionGroup`] when draining a shared action process group fails.
@@ -155,7 +155,7 @@ where
                 usage: Some(usage),
             })
         }
-        (Ok(_), Err(error)) => Err(ExecError::Limits(error).into()),
+        (Ok(_), Err(error)) => Err(ExecError::LimitsUsage(error).into()),
         (Err(error), Ok(usage)) => {
             log_usage(&usage);
             Err(ExecFailure {

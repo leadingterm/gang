@@ -277,11 +277,12 @@ fn run_action<S: ActionIsolationPort, L: ActionLimitsPort>(
     runtime.shutdown_background();
     match execution {
         Ok(execution) => {
-            side_channel::report(environment, action_dir, execution.usage);
-            Ok(ExitCode::from(exit_status(execution.outcome)))
+            let code = exit_status(execution.outcome);
+            side_channel::report(environment, action_dir, execution.usage, Some(code));
+            Ok(ExitCode::from(code))
         }
         Err(failure) => {
-            side_channel::report(environment, action_dir, failure.usage);
+            side_channel::report(environment, action_dir, failure.usage, None);
             Err(failure.error)
         }
     }

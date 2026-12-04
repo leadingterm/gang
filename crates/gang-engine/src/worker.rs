@@ -1513,9 +1513,10 @@ fn runner_error_status(error: &RunnerError) -> rpc_proto::Status {
         RunnerError::TooManyReadOnlyTrees { .. }
         | RunnerError::InvalidReadOnlyTree { .. }
         | RunnerError::InvalidWorkingDirectory { .. } => rpc_proto::Code::InvalidArgument,
-        RunnerError::Io(_) | RunnerError::Spawn { .. } | RunnerError::Wait { .. } => {
-            rpc_proto::Code::Unavailable
-        }
+        RunnerError::Io(_)
+        | RunnerError::Limits
+        | RunnerError::Spawn { .. }
+        | RunnerError::Wait { .. } => rpc_proto::Code::Unavailable,
     };
     rpc_status(code, gang_types::error_chain(error).to_string())
 }
@@ -1668,6 +1669,7 @@ pub(crate) mod tests {
     #[test]
     fn runner_infrastructure_failures_produce_unavailable_completions() {
         let errors = [
+            RunnerError::Limits,
             RunnerError::Io(gang_os::PathIo::new(
                 "prepare sandbox",
                 Path::new("/test/sandbox"),
