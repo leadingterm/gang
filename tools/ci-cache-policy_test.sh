@@ -127,10 +127,14 @@ check() {
   local description=$1 expr=$2 expected=$3 actual
   cases=$((cases + 1))
   # Only the translated expression is shell code; fixture values stay quoted environment expansions.
-  if ! actual=$(bash --noprofile --norc -c "if [[ $expr ]]; then printf true; else printf false; fi"); then
+  if [[ $expr == true || $expr == false ]]; then
+    actual=$expr
+  elif ! actual=$(bash --noprofile --norc -c "if [[ $expr ]]; then printf true; else printf false; fi"); then
     printf 'FAIL: %s (expression evaluation failed)\n' "$description" >&2
     failures=$((failures + 1))
-  elif [[ $actual != "$expected" ]]; then
+    return
+  fi
+  if [[ $actual != "$expected" ]]; then
     printf 'FAIL: %s (expected %s, got %s)\n' "$description" "$expected" "$actual" >&2
     failures=$((failures + 1))
   fi
