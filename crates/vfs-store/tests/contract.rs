@@ -773,8 +773,14 @@ fn scope_drains_last_transient_unlink() {
             let (_root, source, store, quota) = open_store([(FIRST, good(FIRST))], 0).unwrap();
             let first_scope = WorkScope::default();
             let last_scope = WorkScope::default();
-            let first = store.acquire(FIRST, source.clone(), &first_scope).await.unwrap();
-            let last = store.acquire(FIRST, source.clone(), &last_scope).await.unwrap();
+            let first = store
+                .acquire(FIRST, source.clone(), &first_scope)
+                .await
+                .unwrap();
+            let last = store
+                .acquire(FIRST, source.clone(), &last_scope)
+                .await
+                .unwrap();
             assert!(!first.is_resident() && !last.is_resident());
             assert_eq!(source.0.gets(&FIRST), 1);
 
@@ -792,7 +798,10 @@ fn scope_drains_last_transient_unlink() {
             drop(last);
             assert_eq!(quota.used(), FIRST.byte_len());
             let mut drain = Box::pin(last_scope.drain());
-            assert!(poll!(&mut drain).is_pending(), "scope returned before transient cleanup");
+            assert!(
+                poll!(&mut drain).is_pending(),
+                "scope returned before transient cleanup"
+            );
             resume.send(()).unwrap();
             drain.await;
             assert_eq!(quota.used(), 0);

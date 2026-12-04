@@ -218,7 +218,7 @@ impl<F, S> Tiered<F, S> {
         }
     }
 
-    /// Joins abandoned verified transfers for this attempt after its waiters have been dropped.
+    /// Joins abandoned transfers and transient cleanup after the attempt drops its waiters and leases.
     pub async fn drain_attempt(&self) {
         if let Some(attempt) = &self.attempt {
             attempt.work.drain().await;
