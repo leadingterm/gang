@@ -4,6 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use gang_types::health::CLIENT_REROUTE_BOUND;
+
 use crate::check::Check;
 use crate::errors::{E2eError, Result};
 use crate::gang_cli::GangCli;
@@ -17,6 +19,7 @@ use crate::template::{Transport, template_error};
 use crate::upgrade_fixture::ReleaseFixture;
 
 const TIMEOUT: Duration = Duration::from_secs(45);
+const RETIREMENT_TIMEOUT: Duration = CLIENT_REROUTE_BOUND.saturating_add(TIMEOUT);
 
 pub(crate) fn qualify(
     inputs: &DeploymentInputs,
@@ -103,7 +106,7 @@ fn run(
         wait_for_pause(&server_log)?;
         cloud.converge_safety()?;
     }
-    cloud.await_retirement(TIMEOUT)?;
+    cloud.await_retirement(RETIREMENT_TIMEOUT)?;
     legacy.wait_within(TIMEOUT, "provider-controlled legacy worker exit")?;
     if let Some(replacement) = &mut replacement
         && replacement.has_exited()?
