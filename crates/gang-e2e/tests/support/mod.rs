@@ -160,12 +160,10 @@ behaviour! {
             Missing,
         },
         /// Whether cached inputs stay intact.
-        /// This describes whether a modified cached input reaches a later action as `input_links`
-        /// says.
         integrity: Integrity {
-            /// The later action sees the modification exactly when `input_links = keep`.
+            /// The writer modifies its staged input but the later action sees the original.
             Intact,
-            /// The later action sees the modification whatever `input_links` says.
+            /// The later action sees the modification.
             Poisoned,
             /// The poisoning action is refused write access to its input, and nothing is modified.
             Refused,

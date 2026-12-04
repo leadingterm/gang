@@ -79,9 +79,8 @@ where
 /// directory and the working directory inside it under the work directory the file records,
 /// rejecting a working directory outside it; the sandbox gets both, so it can expose the whole
 /// action directory; build the sandbox and, when the file has limits, the limits plugin; then run
-/// the action on a dedicated current-thread runtime. Hard-link breaking happens inside that
-/// runtime, before the sandbox starts. The single runtime thread is deliberate: nothing else runs
-/// before the sandbox, so per-action startup stays minimal.
+/// the action on a dedicated current-thread runtime. The single runtime thread keeps per-action
+/// startup minimal.
 ///
 /// Termination signals are handled for the whole run on that runtime. `leave_action_group` is
 /// chosen by the caller and runs once an action that shares the process group of `gang exec`
@@ -225,7 +224,6 @@ where
     run_action(
         &sandbox,
         limits.as_ref(),
-        file.execution.input_links,
         &action,
         invocation.environment,
         leave_action_group,
@@ -236,7 +234,6 @@ where
 fn run_action<S: ActionIsolationPort, L: ActionLimitsPort>(
     sandbox: &S,
     limits: Option<&L>,
-    input_links: gang_config::InputLinks,
     action: &Action<'_>,
     environment: &[(OsString, OsString)],
     leave_action_group: impl FnOnce() -> io::Result<()>,
@@ -252,7 +249,6 @@ fn run_action<S: ActionIsolationPort, L: ActionLimitsPort>(
         execute(
             sandbox,
             limits,
-            input_links,
             action,
             &mut terminations,
             ExecutionHooks {

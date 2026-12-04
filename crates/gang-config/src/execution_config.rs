@@ -6,26 +6,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionConfig {
-    /// Whether `gang exec` detaches preexisting hard links. Worker-staged inputs are private.
-    #[serde(default)]
-    pub input_links: InputLinks,
     /// How read-only input trees are staged into an action directory. Defaults to `bind`.
     #[serde(default)]
     pub input_trees: InputTrees,
     /// Public egress policy, required by fleets that grant network access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<gang_types::PublicEgressPolicy>,
-}
-
-/// How `gang exec` treats preexisting hard links in its action directory.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InputLinks {
-    /// Do not walk the action directory to detach hard links.
-    #[default]
-    Keep,
-    /// Every hard-linked input is replaced by a reflink or copy before the action runs.
-    Break,
 }
 
 /// How read-only input trees are staged into an action directory.
@@ -41,12 +27,11 @@ pub enum InputTrees {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExecutionConfig, InputLinks, InputTrees};
+    use super::{ExecutionConfig, InputTrees};
 
     #[test]
     fn input_trees_defaults_to_bind_and_round_trips() -> Result<(), Box<dyn std::error::Error>> {
         let default: ExecutionConfig = toml::from_str("")?;
-        assert_eq!(default.input_links, InputLinks::Keep);
         assert_eq!(default.input_trees, InputTrees::Bind);
 
         let linked: ExecutionConfig = toml::from_str("input_trees = \"link\"")?;

@@ -195,8 +195,8 @@ pub mod input_root {
     pub const SIBLING_READ: &str = "the action reads an input beside its working directory";
     /// The action read the same input through a relative symlink.
     pub const SYMLINK_FOLLOWED: &str = "the action follows a relative symlink to that input";
-    /// With input links broken, that input has a private inode.
-    pub const LINKS_BROKEN: &str = "that input's hard link is broken";
+    /// The input has a private inode.
+    pub const PRIVATE_INODE: &str = "that input has a private inode";
 }
 
 /// Names of the checks of the restart scenario.

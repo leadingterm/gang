@@ -1503,20 +1503,6 @@ run "rejects_zero_max_instances" {
   ]
 }
 
-run "rejects_input_links_outside_keep_and_break" {
-  command = plan
-
-  variables {
-    gang_settings = {
-      input_links = "copy"
-    }
-  }
-
-  expect_failures = [
-    var.gang_settings,
-  ]
-}
-
 run "rejects_zero_poll_interval" {
   command = plan
 

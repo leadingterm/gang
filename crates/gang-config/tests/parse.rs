@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use gang_config::{
     CaPinSetting, ClientSecretSource, ConfigError, Document, EndpointTrust, FleetConfig,
-    FleetMember, FleetOptionsError, FleetOptionsTable, FleetPolicy, Fleets, GangConfig, InputLinks,
-    InputTrees, InstanceBounds, PluginSet, SandboxFile, SandboxFileError, SandboxSelection,
-    SecretFileError, ServerTransport, Transport, WorkerConfig,
+    FleetMember, FleetOptionsError, FleetOptionsTable, FleetPolicy, Fleets, GangConfig, InputTrees,
+    InstanceBounds, PluginSet, SandboxFile, SandboxFileError, SandboxSelection, SecretFileError,
+    ServerTransport, Transport, WorkerConfig,
 };
 use gang_types::{
     AbsolutePathBuf, AuthenticationSettings, Bytes, CaPin, ClientSecret, FleetActionPolicy,
@@ -512,7 +512,7 @@ kill_grace = "2s"
 [sandbox.bwrap]
 
 [execution]
-input_links = "break"
+input_trees = "link"
 
 [limits.cgroup]
 max_pids = 512
@@ -2665,33 +2665,17 @@ fn unknown_fleet_key_lists_sandbox_and_options_as_accepted() -> Result<(), Box<d
 }
 
 #[test]
-fn execution_defaults_to_keep() -> Result<(), Box<dyn Error>> {
-    let config = Sections::VALID.parse()?;
-
-    assert!(matches!(config.execution.input_links, InputLinks::Keep));
-    Ok(())
-}
-
-#[test]
-fn execution_accepts_break_input_links() -> Result<(), Box<dyn Error>> {
-    let config = Sections {
-        execution: "[execution]\ninput_links = \"break\"\n",
-        ..Sections::VALID
+fn rejects_the_retired_input_links_key() -> Result<(), Box<dyn Error>> {
+    for execution in [
+        "[execution]\ninput_links = \"keep\"\n",
+        "[execution]\ninput_links = \"break\"\n",
+    ] {
+        let message = rejection(&Sections {
+            execution,
+            ..Sections::VALID
+        })?;
+        assert!(message.contains("unknown field `input_links`"), "{message}");
     }
-    .parse()?;
-
-    assert!(matches!(config.execution.input_links, InputLinks::Break));
-    Ok(())
-}
-
-#[test]
-fn rejects_an_unknown_input_links_value() -> Result<(), Box<dyn Error>> {
-    let message = rejection(&Sections {
-        execution: "[execution]\ninput_links = \"link\"\n",
-        ..Sections::VALID
-    })?;
-
-    assert!(message.contains("unknown variant"), "{message}");
     Ok(())
 }
 
@@ -3555,7 +3539,7 @@ fn sandbox_file_round_trips_through_toml() -> Result<(), Box<dyn Error>> {
             .as_ref()
             .is_some_and(|bwrap| bwrap.egress.is_none())
     );
-    assert!(matches!(again.execution.input_links, InputLinks::Break));
+    assert_eq!(again.execution.input_trees, InputTrees::Link);
     assert!(matches!(
         &again.limits,
         Some(LimitsConfig::Cgroup(cgroup)) if cgroup.max_pids == Some(512)
@@ -3569,7 +3553,7 @@ fn sandbox_file_without_execution_or_limits_defaults() -> Result<(), Box<dyn Err
         "work_directory = \"/var/lib/gang/work\"\nselected = \"bwrap\"\n\n[sandbox.bwrap]\n"
             .parse()?;
 
-    assert!(matches!(file.execution.input_links, InputLinks::Keep));
+    assert_eq!(file.execution.input_trees, InputTrees::Bind);
     assert!(file.limits.is_none());
     Ok(())
 }

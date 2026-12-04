@@ -1,19 +1,17 @@
 //! Behaviour of `gang exec`'s entry point: the sandbox file comes from beside the entrypoint, the
-//! environment cannot choose it or the action directory, and hard links break only when the
-//! sandbox file asks for it.
+//! environment cannot choose it or the action directory.
 
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::num::NonZeroU32;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gang_config::{ExecutionConfig, InputLinks, SandboxFile};
+use gang_config::{ExecutionConfig, SandboxFile};
 use gang_exec::{ExecError, Invocation, run_with};
 use gang_spi::{
     ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, ActionLimits,
@@ -65,7 +63,6 @@ impl Default for Calls {
 fn sandbox_file(
     work_directory: &Path,
     marker: &str,
-    input_links: InputLinks,
     limits: Option<TestLimits>,
 ) -> Result<String, Box<dyn Error>> {
     let file = SandboxFile::<TestPlugins> {
@@ -82,11 +79,7 @@ fn sandbox_file(
             )),
             ..SandboxConfig::default()
         },
-        execution: ExecutionConfig {
-            input_links,
-            input_trees: gang_config::InputTrees::default(),
-            egress: None,
-        },
+        execution: ExecutionConfig::default(),
         actions: FleetActionPolicy::default(),
         controller_endpoints: Box::default(),
         limits,
@@ -95,7 +88,7 @@ fn sandbox_file(
 }
 
 /// A temporary tree: `bin/` holds the entrypoint and its sandbox files, `root/` is the work root
-/// with the action `a1`, whose `inputs/shared` is hard-linked to `cache/shared`.
+/// with the action `a1`.
 struct Fixture {
     _temp: TempDir,
     base: PathBuf,
@@ -103,43 +96,28 @@ struct Fixture {
     entrypoint: PathBuf,
     working_directory: PathBuf,
     outside: PathBuf,
-    decoy: PathBuf,
-    shared: PathBuf,
-    partner: PathBuf,
 }
 
 impl Fixture {
-    fn new(input_links: InputLinks) -> Result<Self, Box<dyn Error>> {
+    fn new() -> Result<Self, Box<dyn Error>> {
         let temp = tempfile::tempdir()?;
         let base = temp.path().to_path_buf();
         let bin = base.join("bin");
         let root = base.join("root");
         let working_directory = root.join("a1/work/sub");
-        let shared = root.join("a1/inputs/shared");
-        let partner = base.join("cache/shared");
         let outside = base.join("outside");
-        let decoy = base.join("decoy");
-        for directory in [
-            &bin,
-            &working_directory,
-            &root.join("a1/inputs"),
-            &base.join("cache"),
-            &outside,
-            &decoy,
-        ] {
+        for directory in [&bin, &working_directory, &outside] {
             fs::create_dir_all(directory)?;
         }
-        fs::write(&partner, "cached")?;
-        fs::hard_link(&partner, &shared)?;
         let entrypoint = bin.join("gang-exec");
         fs::write(&entrypoint, "")?;
         fs::write(
             bin.join("sandbox.toml"),
-            sandbox_file(&root, "trusted", input_links, None)?,
+            sandbox_file(&root, "trusted", None)?,
         )?;
         fs::write(
             bin.join("attacker.toml"),
-            sandbox_file(&root, "attacker", InputLinks::Keep, None)?,
+            sandbox_file(&root, "attacker", None)?,
         )?;
         Ok(Self {
             _temp: temp,
@@ -148,9 +126,6 @@ impl Fixture {
             entrypoint,
             working_directory,
             outside,
-            decoy,
-            shared,
-            partner,
         })
     }
 }
@@ -239,10 +214,10 @@ fn error_of(result: Result<ExitCode, ExecError>) -> Result<ExecError, Box<dyn Er
 
 #[test]
 fn network_is_authorized_only_by_the_selected_fleet_file() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let path = fixture.entrypoint.with_file_name("sandbox.toml");
     let mut file: SandboxFile<TestPlugins> =
-        sandbox_file(&fixture.root, "trusted", InputLinks::Keep, None)?.parse()?;
+        sandbox_file(&fixture.root, "trusted", None)?.parse()?;
     let policy = PublicEgressPolicy {
         protected_networks: vec!["10.0.0.0/8".parse()?].into_boxed_slice(),
         dns_servers: vec!["8.8.8.8".parse()?].into_boxed_slice(),
@@ -312,14 +287,9 @@ fn network_is_authorized_only_by_the_selected_fleet_file() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// The link count of the file at `path`.
-fn link_count(path: &Path) -> Result<u64, io::Error> {
-    Ok(fs::metadata(path)?.nlink())
-}
-
 #[test]
 fn ignores_a_sandbox_file_named_by_the_environment() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let started = Events::default();
     let environment = [(
         OsString::from("GANG_SANDBOX_FILE"),
@@ -342,13 +312,31 @@ fn ignores_a_sandbox_file_named_by_the_environment() -> Result<(), Box<dyn Error
 }
 
 #[test]
-fn breaks_every_link_under_the_action_directory_whatever_the_environment_says()
+fn a_working_directory_outside_the_work_directory_is_rejected() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let started = Events::default();
+
+    let error = error_of(run_action(
+        &argv(),
+        &fixture.entrypoint,
+        &fixture.outside,
+        &[],
+        &started,
+    ))?;
+
+    assert!(matches!(error, ExecError::OutsideWorkDirectory { .. }));
+    assert!(started_markers(&started).is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_sandbox_gets_the_action_directory_and_the_working_directory_inside_it()
 -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Break)?;
+    let fixture = Fixture::new()?;
     let started = Events::default();
     let environment = [(
         OsString::from("GANG_ACTION_DIRECTORY"),
-        fixture.decoy.clone().into_os_string(),
+        fixture.outside.clone().into_os_string(),
     )];
 
     run_action(
@@ -356,66 +344,6 @@ fn breaks_every_link_under_the_action_directory_whatever_the_environment_says()
         &fixture.entrypoint,
         &fixture.working_directory,
         &environment,
-        &started,
-    )?;
-
-    assert_eq!(link_count(&fixture.shared)?, 1);
-    assert_eq!(link_count(&fixture.partner)?, 1);
-    assert_eq!(started_markers(&started), ["trusted"]);
-    Ok(())
-}
-
-#[test]
-fn keep_leaves_links_alone() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
-    let started = Events::default();
-
-    run_action(
-        &argv(),
-        &fixture.entrypoint,
-        &fixture.working_directory,
-        &[],
-        &started,
-    )?;
-
-    assert_eq!(link_count(&fixture.shared)?, 2);
-    assert_eq!(link_count(&fixture.partner)?, 2);
-    assert_eq!(started_markers(&started), ["trusted"]);
-    Ok(())
-}
-
-#[test]
-fn a_working_directory_outside_the_work_directory_is_rejected_whatever_input_links_says()
--> Result<(), Box<dyn Error>> {
-    for input_links in [InputLinks::Keep, InputLinks::Break] {
-        let fixture = Fixture::new(input_links)?;
-        let started = Events::default();
-
-        let error = error_of(run_action(
-            &argv(),
-            &fixture.entrypoint,
-            &fixture.outside,
-            &[],
-            &started,
-        ))?;
-
-        assert!(matches!(error, ExecError::OutsideWorkDirectory { .. }));
-        assert!(started_markers(&started).is_empty());
-    }
-    Ok(())
-}
-
-#[test]
-fn the_sandbox_gets_the_action_directory_and_the_working_directory_inside_it()
--> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
-    let started = Events::default();
-
-    run_action(
-        &argv(),
-        &fixture.entrypoint,
-        &fixture.working_directory,
-        &[],
         &started,
     )?;
 
@@ -440,7 +368,7 @@ fn the_sandbox_gets_the_action_directory_and_the_working_directory_inside_it()
 
 #[test]
 fn a_relative_entrypoint_is_rejected() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let started = Events::default();
 
     let error = error_of(run_action(
@@ -458,7 +386,7 @@ fn a_relative_entrypoint_is_rejected() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn an_empty_command_is_rejected() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let started = Events::default();
 
     let error = error_of(run_action(
@@ -476,7 +404,7 @@ fn an_empty_command_is_rejected() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn a_missing_sandbox_file_is_a_read_error() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let started = Events::default();
     let entrypoint = fixture.base.join("missing/gang-exec");
 
@@ -496,13 +424,8 @@ fn a_missing_sandbox_file_is_a_read_error() -> Result<(), Box<dyn Error>> {
 #[test]
 fn limits_section_builds_the_limits_plugin_and_enter_receives_the_requested_limits()
 -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
-    let text = sandbox_file(
-        &fixture.root,
-        "trusted",
-        InputLinks::Keep,
-        Some(TestLimits { max_pids: 1 }),
-    )?;
+    let fixture = Fixture::new()?;
+    let text = sandbox_file(&fixture.root, "trusted", Some(TestLimits { max_pids: 1 }))?;
     fs::write(fixture.entrypoint.with_file_name("sandbox.toml"), text)?;
     let started = Events::default();
     let calls = Calls::default();
@@ -534,24 +457,14 @@ fn limits_section_builds_the_limits_plugin_and_enter_receives_the_requested_limi
 }
 #[test]
 fn reports_oom_without_exposing_path_or_changing_status() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
-    let text = sandbox_file(
-        &fixture.root,
-        "trusted",
-        InputLinks::Keep,
-        Some(TestLimits { max_pids: 1 }),
-    )?;
+    let fixture = Fixture::new()?;
+    let text = sandbox_file(&fixture.root, "trusted", Some(TestLimits { max_pids: 1 }))?;
     fs::write(fixture.entrypoint.with_file_name("sandbox.toml"), text)?;
     let alias = fixture.base.join("work-alias");
     std::os::unix::fs::symlink(&fixture.root, &alias)?;
     fs::write(
         fixture.entrypoint.with_file_name("sandbox.toml"),
-        sandbox_file(
-            &alias,
-            "trusted",
-            InputLinks::Keep,
-            Some(TestLimits { max_pids: 1 }),
-        )?,
+        sandbox_file(&alias, "trusted", Some(TestLimits { max_pids: 1 }))?,
     )?;
     let path = alias.join(".side_channels/a1/report");
     fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
@@ -599,13 +512,8 @@ fn reports_oom_without_exposing_path_or_changing_status() -> Result<(), Box<dyn 
 }
 #[test]
 fn oom_report_preserves_nonzero_action_status() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
-    let text = sandbox_file(
-        &fixture.root,
-        "trusted",
-        InputLinks::Keep,
-        Some(TestLimits { max_pids: 1 }),
-    )?;
+    let fixture = Fixture::new()?;
+    let text = sandbox_file(&fixture.root, "trusted", Some(TestLimits { max_pids: 1 }))?;
     fs::write(fixture.entrypoint.with_file_name("sandbox.toml"), text)?;
     let path = fixture.root.join(".side_channels/a1/report");
     fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
@@ -639,15 +547,10 @@ fn oom_report_preserves_nonzero_action_status() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn setup_failure_reports_scope_usage_and_keeps_original_error() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     fs::write(
         fixture.entrypoint.with_file_name("sandbox.toml"),
-        sandbox_file(
-            &fixture.root,
-            "trusted",
-            InputLinks::Keep,
-            Some(TestLimits { max_pids: 1 }),
-        )?,
+        sandbox_file(&fixture.root, "trusted", Some(TestLimits { max_pids: 1 }))?,
     )?;
     let path = fixture.root.join(".side_channels/a1/report");
     fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
@@ -694,7 +597,7 @@ fn setup_failure_reports_scope_usage_and_keeps_original_error() -> Result<(), Bo
 
 #[test]
 fn no_limits_section_never_builds_the_limits_plugin() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let started = Events::default();
     let calls = Calls::default();
 
@@ -715,7 +618,7 @@ fn no_limits_section_never_builds_the_limits_plugin() -> Result<(), Box<dyn Erro
 #[test]
 fn a_malformed_sandbox_file_is_an_error_and_the_sandbox_never_starts() -> Result<(), Box<dyn Error>>
 {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     fs::write(
         fixture.entrypoint.with_file_name("sandbox.toml"),
         "work_directory = [\n",
@@ -807,17 +710,12 @@ impl ActionIsolationPort for MetadataCheckingSandbox {
 
 #[test]
 fn publishes_scope_metadata_before_start_with_aliased_work_root() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let alias = fixture.base.join("work-alias");
     std::os::unix::fs::symlink(&fixture.root, &alias)?;
     fs::write(
         fixture.entrypoint.with_file_name("sandbox.toml"),
-        sandbox_file(
-            &alias,
-            "trusted",
-            InputLinks::Keep,
-            Some(TestLimits { max_pids: 9 }),
-        )?,
+        sandbox_file(&alias, "trusted", Some(TestLimits { max_pids: 9 }))?,
     )?;
     let path = alias.join(".side_channels/a1/report");
     fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
@@ -856,17 +754,12 @@ fn publishes_scope_metadata_before_start_with_aliased_work_root() -> Result<(), 
 
 #[test]
 fn refuses_planted_report_symlink_under_aliased_root() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let alias = fixture.base.join("work-alias");
     std::os::unix::fs::symlink(&fixture.root, &alias)?;
     fs::write(
         fixture.entrypoint.with_file_name("sandbox.toml"),
-        sandbox_file(
-            &alias,
-            "trusted",
-            InputLinks::Keep,
-            Some(TestLimits { max_pids: 9 }),
-        )?,
+        sandbox_file(&alias, "trusted", Some(TestLimits { max_pids: 9 }))?,
     )?;
     let path = alias.join(".side_channels/a1/report");
     fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
@@ -915,21 +808,17 @@ impl ActionIsolationPort for MountSandbox {
 
 #[test]
 fn protected_inputs_reach_the_sandbox_and_limits() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     fs::write(
         fixture.entrypoint.with_file_name("sandbox.toml"),
-        sandbox_file(
-            &fixture.root,
-            "trusted",
-            InputLinks::Keep,
-            Some(TestLimits { max_pids: 1 }),
-        )?,
+        sandbox_file(&fixture.root, "trusted", Some(TestLimits { max_pids: 1 }))?,
     )?;
     let root = fixture.root.canonicalize()?;
     let action = root.join("a1");
     let channel = root.join(".side_channels/a1");
     fs::create_dir_all(&channel)?;
     fs::create_dir_all(action.join("work/tmp"))?;
+    fs::create_dir(action.join("inputs"))?;
     fs::write(channel.join("read_only_trees"), b"/cas/tree\0inputs\0")?;
     fs::write(channel.join("ephemeral_dirs"), b"work/tmp\0")?;
     fs::write(channel.join("cpu_weight"), b"1000\n")?;
@@ -970,15 +859,10 @@ fn protected_inputs_reach_the_sandbox_and_limits() -> Result<(), Box<dyn Error>>
 
 #[test]
 fn ignores_cpu_weight_from_client_environment_without_side_channel() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     fs::write(
         fixture.entrypoint.with_file_name("sandbox.toml"),
-        sandbox_file(
-            &fixture.root,
-            "trusted",
-            InputLinks::Keep,
-            Some(TestLimits { max_pids: 4 }),
-        )?,
+        sandbox_file(&fixture.root, "trusted", Some(TestLimits { max_pids: 4 }))?,
     )?;
     let calls = Calls::default();
     let started = Events::default();
@@ -1069,7 +953,7 @@ fn successful_noop_action_drains_surviving_descendant_with_closed_stdio()
 -> Result<(), Box<dyn Error>> {
     use std::os::unix::process::CommandExt as _;
 
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let pid_file = fixture.working_directory.join("descendant.pid");
     let status = DESCENDANT_HOST
         .command()?
@@ -1165,7 +1049,7 @@ fn setsid_cleanup_host() -> Result<(), Box<dyn Error>> {
 fn successful_noop_action_drains_setsid_descendant_with_closed_stdio() -> Result<(), Box<dyn Error>>
 {
     use std::os::unix::process::CommandExt as _;
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let path = fixture.working_directory.join("setsid.pid");
     let host = gang_testkit::ChildTest::new("setsid_cleanup_host");
     let status = host
@@ -1247,7 +1131,7 @@ fn successful_noop_action_drains_nested_setsid_descendants_with_reaping_parent()
 -> Result<(), Box<dyn Error>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let fixture = Fixture::new(InputLinks::Keep)?;
+    let fixture = Fixture::new()?;
     let socket = fixture.base.join("nested.sock");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
