@@ -1843,7 +1843,7 @@ mod tests {
                     slots,
                     &config,
                     NonZeroUsize::MIN,
-                    Default::default(),
+                    crate::vfs_broker::ReapPolicy::default(),
                 ))
             };
             #[cfg(target_os = "linux")]

@@ -2624,57 +2624,36 @@ mod tests {
             .await?;
         let mut client = WorkerServiceClient::new(channel);
 
-        // 1. Non-Register first frame -> INVALID_ARGUMENT.
-        let err = client
-            .connect(stream::iter(vec![proto::WorkerMessage {
-                effective_max_inflight: None,
-                kind: Some(WorkerKind::KeepAlive(proto::KeepAlive::default())),
-            }]))
-            .await
-            .expect_err("KeepAlive as first frame must fail");
-        assert_eq!(err.code(), Code::InvalidArgument);
-
-        // 2. Empty first frame -> INVALID_ARGUMENT.
-        let err = client
-            .connect(stream::iter(vec![proto::WorkerMessage {
-                effective_max_inflight: None,
-                kind: None,
-            }]))
-            .await
-            .expect_err("empty first frame must fail");
-        assert_eq!(err.code(), Code::InvalidArgument);
-
-        // 3. Immediate EOF before Register -> INVALID_ARGUMENT.
         let err = client
             .connect(stream::empty())
             .await
             .expect_err("empty stream must fail");
         assert_eq!(err.code(), Code::InvalidArgument);
 
-        // 4. Register with unknown fleet / missing capacity -> INVALID_ARGUMENT.
         let mut unknown_fleet = sample_register("inst-bad-fleet");
         unknown_fleet.fleet = "does-not-exist".to_owned();
-        let err = client
-            .connect(stream::iter(vec![proto::WorkerMessage {
-                effective_max_inflight: None,
-                kind: Some(WorkerKind::Register(unknown_fleet)),
-            }]))
-            .await
-            .expect_err("unknown fleet must fail");
-        assert_eq!(err.code(), Code::InvalidArgument);
-
         let mut missing_cap = sample_register("inst-no-cap");
         missing_cap.capacity = None;
-        let err = client
-            .connect(stream::iter(vec![proto::WorkerMessage {
-                effective_max_inflight: None,
-                kind: Some(WorkerKind::Register(missing_cap)),
-            }]))
-            .await
-            .expect_err("missing capacity must fail");
-        assert_eq!(err.code(), Code::InvalidArgument);
+        let invalid_frames = [
+            (
+                "KeepAlive as first frame",
+                Some(WorkerKind::KeepAlive(proto::KeepAlive::default())),
+            ),
+            ("empty first frame", None),
+            ("unknown fleet", Some(WorkerKind::Register(unknown_fleet))),
+            ("missing capacity", Some(WorkerKind::Register(missing_cap))),
+        ];
+        for (case, kind) in invalid_frames {
+            let err = client
+                .connect(stream::iter([proto::WorkerMessage {
+                    effective_max_inflight: None,
+                    kind,
+                }]))
+                .await
+                .expect_err(case);
+            assert_eq!(err.code(), Code::InvalidArgument, "{case}");
+        }
 
-        // 5. Registration handshake timeout -> DEADLINE_EXCEEDED.
         let (_silent_tx, silent_rx) = mpsc::channel::<proto::WorkerMessage>(1);
         let silent_stream = stream::unfold(silent_rx, |mut rx| async move {
             rx.recv().await.map(|msg| (msg, rx))
@@ -2688,8 +2667,6 @@ mod tests {
             .expect_err("silent stream must time out");
         assert_eq!(timeout_err.code(), Code::DeadlineExceeded);
 
-        // 6. Duplicate Register after registration -> server closes stream with INVALID_ARGUMENT
-        //    and evicts worker via worker_lost.
         let (dup_tx, dup_rx) = mpsc::channel::<proto::WorkerMessage>(4);
         dup_tx
             .send(proto::WorkerMessage {
