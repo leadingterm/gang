@@ -2180,6 +2180,7 @@ dependencies = [
  "gang-authn",
  "gang-aws",
  "gang-bwrap",
+ "gang-cas",
  "gang-cgroup",
  "gang-client",
  "gang-clock",
@@ -2222,6 +2223,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-width 0.2.3",
  "url",
+ "vfs-store",
 ]
 
 [[package]]
