@@ -28,6 +28,7 @@ mod filesystem_cache;
 mod uploads;
 
 mod fleet;
+mod generation;
 mod host_identity;
 mod imds;
 mod imds_client;

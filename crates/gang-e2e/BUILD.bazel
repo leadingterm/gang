@@ -40,6 +40,21 @@ upgrade_fixture(
 )
 
 alias(
+    name = "n1_gang",
+    actual = select({
+        "//bazel/platforms:linux_x86_64": "@gang_n1_linux_x86_64//:gang",
+        "//bazel/platforms:linux_arm64": "@gang_n1_linux_arm64//:gang",
+    }),
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+alias(
+    name = "n1_fixture",
+    actual = "@gang_n1_fixture//:gang-upgrade-fixture.json",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+alias(
     name = "previous_gang",
     actual = select({
         "//bazel/platforms:linux_x86_64": "@gang_v039_linux_x86_64//file:gang",
@@ -105,14 +120,26 @@ workspace_rust_library(
         "GANG_E2E_BASE_CONFIG": "$(rootpath //configs:gang.local.toml)",
         "GANG_E2E_TEST_BASH": "$(rootpath :test_bash)",
         "GANG_TEST_POSTGRES": "$(rootpath //crates/gang-testkit:postgresql_archive)",
-    },
+    } | select({
+        "@platforms//os:linux": {
+            "GANG_E2E_PREVIOUS_FIXTURE": "$(rootpath :n1_fixture)",
+            "GANG_E2E_PREVIOUS_GANG": "$(rootpath :n1_gang)",
+        },
+        "//conditions:default": {},
+    }),
     test_runtime_data = [
         "//crates/gang-bwrap:fake_bwrap",
         "//crates/gang-main:gang",
         ":test_bash",
         "//configs:gang.local.toml",
         "//crates/gang-testkit:postgresql_archive",
-    ],
+    ] + select({
+        "@platforms//os:linux": [
+            ":n1_fixture",
+            ":n1_gang",
+        ],
+        "//conditions:default": [],
+    }),
     deps = [
         "//crates/gang-authn:gang_authn",
         "//crates/gang-bwrap:gang_bwrap",
@@ -187,6 +214,8 @@ e2e_bundle(
     gang = "//crates/gang-main:gang",
     harness = ":local",
     loaded_probe = "//crates/gang-main/tests/preload:loaded_probe",
+    n1_fixture = ":n1_fixture",
+    n1_gang = ":n1_gang",
     postgres = "//crates/gang-testkit:postgresql_archive",
     previous_fixture = ":previous_fixture",
     previous_gang = ":previous_gang",

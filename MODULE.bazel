@@ -126,6 +126,25 @@ filegroup(
 
 UPGRADE_SOURCE_PATCH = "find infra configs -type f \\( -name BUILD -o -name BUILD.bazel \\) -delete"
 
+predecessor = use_repo_rule("//bazel/releases:predecessor.bzl", "predecessor")
+
+predecessor(
+    name = "gang_n1_linux_x86_64",
+    arch = "x86_64",
+    dev_dependency = True,
+)
+
+predecessor(
+    name = "gang_n1_linux_arm64",
+    arch = "aarch64",
+    dev_dependency = True,
+)
+
+predecessor(
+    name = "gang_n1_fixture",
+    dev_dependency = True,
+)
+
 http_archive(
     name = "gang_v035_source",
     build_file_content = UPGRADE_SOURCE_BUILD,

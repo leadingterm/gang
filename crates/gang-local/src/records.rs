@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::errors::LocalError;
+use crate::generation::LaunchGeneration;
 use crate::layout::StateLayout;
 use crate::worker_identity::InstanceSecret;
 
@@ -33,6 +34,9 @@ pub(crate) struct InstanceRecord {
     /// Process id committed by the child bootstrap before it starts the worker; `None` until then.
     /// The initial record makes the instance's secret available before the worker queries IMDS.
     pub pid: Option<u32>,
+    /// Immutable artifact and configuration selected for launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<LaunchGeneration>,
     /// Original launch process cgroup for durable ownership checks; `None` if unknown or without v2.
     #[serde(default)]
     pub launch_cgroup: Option<PathBuf>,
@@ -560,6 +564,7 @@ mod tests {
         assert_eq!(actual.fleet, expected.fleet);
         assert_eq!(actual.isa, expected.isa);
         assert_eq!(actual.pid, expected.pid);
+        assert_eq!(actual.generation, expected.generation);
         assert_eq!(actual.launch_cgroup, expected.launch_cgroup);
         assert_eq!(actual.launched_at, expected.launched_at);
         assert_eq!(actual.exited_at, expected.exited_at);
@@ -573,6 +578,7 @@ mod tests {
             fleet: FleetName::try_new("workers-x86")?,
             isa: Isa::X86_64,
             pid: Some(4242),
+            generation: None,
             launch_cgroup: None,
             launched_at: Timestamp::from_unix_millis(launched_at_ms),
             exited_at: None,

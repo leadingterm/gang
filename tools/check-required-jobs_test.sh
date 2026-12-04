@@ -35,7 +35,7 @@ reset_fixtures() {
 }
 
 expect success 'current workflow graph' "$guard" "$workflow" "$pr_workflow"
-critical=(nix-vm lint-checks linux-x86_64-shards linux-x86_64-bundle linux-arm64-bundle linux-arm64-checks cross-build e2e-gate-1-shards e2e-gate-2-shards e2e-v035-upgrade)
+critical=(nix-vm lint-checks linux-x86_64-shards linux-x86_64-bundle linux-arm64-bundle linux-arm64-checks cross-build e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades)
 for job in "${critical[@]}"; do
   reset_fixtures
   job="$job" yq -i 'del(.jobs.release-validation.needs[] | select(. == strenv(job)))' "$fixture"
@@ -115,7 +115,7 @@ expect failure 'release gate cannot be a green stub' "$guard" "$fixture" "$pr_fi
 reset_fixtures
 yq -i '.jobs.release-validation.needs += ["macos"]' "$fixture"
 expect failure 'advisory macOS cannot join release gate' "$guard" "$fixture" "$pr_fixture"
-for job in nix-vm e2e-gate-1-shards e2e-gate-2-shards e2e-v035-upgrade; do
+for job in nix-vm e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades; do
   reset_fixtures
   job="$job" yq -i '.jobs[strenv(job)].needs = []' "$fixture"
   expect failure "$job requires its bundle" "$guard" "$fixture" "$pr_fixture"
@@ -174,21 +174,29 @@ for job in e2e-gate-1-shards e2e-gate-2-shards; do
   expect failure "$job uses the real shard selection" "$guard" "$fixture" "$pr_fixture"
 done
 reset_fixtures
-yq -i 'del(.jobs.e2e-v035-upgrade)' "$fixture"
-expect failure 'v035 upgrade job is required' "$guard" "$fixture" "$pr_fixture"
+yq -i 'del(.jobs.e2e-published-upgrades)' "$fixture"
+expect failure 'published upgrades job is required' "$guard" "$fixture" "$pr_fixture"
+for previous in v035 n1; do
+  reset_fixtures
+  previous="$previous" yq -i 'del(.jobs.e2e-published-upgrades.strategy.matrix.previous[] | select(. == strenv(previous)))' "$fixture"
+  expect failure "published upgrades cannot drop $previous" "$guard" "$fixture" "$pr_fixture"
+done
 for mutation in \
   '--gate 2 --scenario rolling-upgrade' \
-  "--gate 1 --scenario rolling-upgrade --previous-gang \${{ runner.temp }}/e2e/gang-v035 --previous-fixture \${{ runner.temp }}/e2e/deployment-v035.json" \
-  "--gate 2 --scenario config-refetch-restart --previous-gang \${{ runner.temp }}/e2e/gang-v035 --previous-fixture \${{ runner.temp }}/e2e/deployment-v035.json" \
-  "--gate 2 --scenario rolling-upgrade --previous-gang \${{ runner.temp }}/e2e/gang-previous --previous-fixture \${{ runner.temp }}/e2e/deployment-v035.json" \
-  "--gate 2 --scenario rolling-upgrade --previous-gang \${{ runner.temp }}/e2e/gang-v035 --previous-fixture \${{ runner.temp }}/e2e/deployment-previous.json"; do
+  '--previous-pair v035 --gate 2 --scenario rolling-upgrade' \
+  '--previous-pair n1 --gate 2 --scenario rolling-upgrade' \
+  "--previous-pair \${{ matrix.previous }} --gate 1 --scenario rolling-upgrade" \
+  "--previous-pair \${{ matrix.previous }} --gate 2 --scenario config-refetch-restart"; do
   reset_fixtures
-  mutation="$mutation" yq -i '(.jobs.e2e-v035-upgrade.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) = strenv(mutation)' "$fixture"
-  expect failure 'v035 upgrade requires the exact scenario and published pair' "$guard" "$fixture" "$pr_fixture"
+  mutation="$mutation" yq -i '(.jobs.e2e-published-upgrades.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) = strenv(mutation)' "$fixture"
+  expect failure 'published upgrades require the exact scenario and both pairs' "$guard" "$fixture" "$pr_fixture"
 done
 reset_fixtures
-yq -i '.jobs.e2e-v035-upgrade.runs-on = "ubuntu-24.04-arm"' "$fixture"
-expect failure 'v035 upgrade requires x86 runners' "$guard" "$fixture" "$pr_fixture"
+yq -i '.jobs.e2e-published-upgrades.runs-on = "ubuntu-24.04-arm"' "$fixture"
+expect failure 'published upgrades require x86 runners' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.linux-x86_64-bundle.steps[] | select(.with.name == "gang-upgrade-fixture"))' "$fixture"
+expect failure 'release fixture must come from the x86 bundle' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '(.jobs.lint-checks.steps[] | select(.run == "tools/lint.sh --portable") | .run) = "true"' "$fixture"
 expect failure 'queue lint executes portable lint' "$guard" "$fixture" "$pr_fixture"
@@ -254,15 +262,19 @@ local_workflow="$local_gate/.github/workflows/ci.yml"
 
 expect_local_selections() {
   local description=$1
-  expected=$(yq -o=json '.jobs' "$local_workflow" | jq -r --arg shard_expr "\${{ matrix.shard }}" --arg total_expr "\${{ strategy.job-total }}" '
+  expected=$(yq -o=json '.jobs' "$local_workflow" | jq -r --arg shard_expr "\${{ matrix.shard }}" --arg total_expr "\${{ strategy.job-total }}" --arg previous_expr "\${{ matrix.previous }}" '
     . as $jobs
-    | ["e2e-gate-1-shards", "e2e-gate-2-shards"][]
-    | $jobs[.] as $job
-    | ($job.strategy.matrix.shard | length | tostring) as $total
-    | ($job.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) as $args
-    | $job.strategy.matrix.shard[] | tostring as $shard
-    | $args | split($shard_expr) | join($shard)
-    | split($total_expr) | join($total)
+    | (["e2e-gate-1-shards", "e2e-gate-2-shards"][]
+       | $jobs[.] as $job
+       | ($job.strategy.matrix.shard | length | tostring) as $total
+       | ($job.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) as $args
+       | $job.strategy.matrix.shard[] | tostring as $shard
+       | $args | split($shard_expr) | join($shard)
+       | split($total_expr) | join($total)),
+      ($jobs["e2e-published-upgrades"] as $job
+       | ($job.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) as $args
+       | $job.strategy.matrix.previous[] as $previous
+       | $args | split($previous_expr) | join($previous))
   ')
   cases=$((cases + 1))
   if actual=$(env -u GANG_CONTROLLER_BINARY bash "$local_gate/tools/gate.sh" --list-e2e 2>"$scratch/local-error"); then
@@ -283,8 +295,8 @@ if ! yq -o=json '.jobs' "$local_workflow" | jq -e '
   fail 'actual CI must have sixteen selections'
 fi
 cases=$((cases + 1))
-if [[ $(printf '%s\n' "$actual" | sort -u | wc -l | tr -d ' ') != 16 ]]; then
-  fail 'local gate must list sixteen unique selections'
+if [[ $(printf '%s\n' "$actual" | sort -u | wc -l | tr -d ' ') != 18 ]]; then
+  fail 'local gate must list sixteen shards and both additional published predecessors'
 fi
 for job in e2e-gate-1-shards e2e-gate-2-shards; do
   cp "$workflow" "$local_workflow"

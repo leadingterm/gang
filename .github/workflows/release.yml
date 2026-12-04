@@ -50,6 +50,12 @@ jobs:
         run: |
           python3 tools/changelog.py --repo . render --ref "$RELEASE_COMMIT" \
             --tag "$TAG" --output "$CHANGELOG" --section-output "$SECTION"
+      - name: Require the latest published predecessor
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: python3 tools/release_predecessor.py check --candidate "$TAG"
       - name: Find the CI run to release
         id: ci
         env:
@@ -354,7 +360,7 @@ jobs:
           path: .source
           fetch-depth: 0
           persist-credentials: false
-      - name: Select available CI binaries
+      - name: Select qualified CI inputs
         id: binaries
         env:
           GH_TOKEN: ${{ github.token }}
@@ -365,13 +371,15 @@ jobs:
             | jq -rs '
               if length == 0 or any(.[]; (.artifacts | type) != "array") then error("invalid artifacts") else
                 [.[].artifacts[] | select(.expired == false and
-                  (.name == "gang-x86_64-unknown-linux-musl" or .name == "gang-aarch64-unknown-linux-musl" or .name == "gang-aarch64-apple-darwin"))] as $binaries
-                | if ([$binaries[] | select(.name == "gang-x86_64-unknown-linux-musl")] | length) != 1
-                  or ([$binaries[] | select(.name == "gang-aarch64-unknown-linux-musl")] | length) != 1
-                  or ([$binaries[] | select(.name == "gang-aarch64-apple-darwin")] | length) > 1
-                  or any($binaries[]; (.id | type) != "number" or .id <= 0 or .id != (.id | floor))
-                  then error("missing or invalid CI binary artifacts")
-                  else [$binaries[].id | tostring] | join(",") end
+                  (.name == "gang-x86_64-unknown-linux-musl" or .name == "gang-aarch64-unknown-linux-musl" or .name == "gang-aarch64-apple-darwin" or .name == "gang-upgrade-fixture"))] as $inputs
+                | if ([$inputs[] | select(.name == "gang-x86_64-unknown-linux-musl")] | length) != 1
+                  or ([$inputs[] | select(.name == "gang-aarch64-unknown-linux-musl")] | length) != 1
+                  or ([$inputs[] | select(.name == "gang-aarch64-apple-darwin")] | length) > 1
+                  or ([$inputs[] | select(.name == "gang-upgrade-fixture")] | length) != 1
+                  or any($inputs[]; (.id | type) != "number" or .id <= 0 or .id != (.id | floor))
+                  or ([$inputs[].id] | unique | length) != ($inputs | length)
+                  then error("missing or invalid qualified CI artifacts")
+                  else [$inputs[].id | tostring] | join(",") end
               end')"
           echo "artifact-ids=$ids" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -405,6 +413,7 @@ jobs:
       - name: Write SHA256SUMS
         working-directory: dist
         run: |
+          test -s gang-upgrade-fixture.json
           sha256sum gang-* CHANGELOG.md >SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

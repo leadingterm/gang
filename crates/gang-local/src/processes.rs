@@ -359,7 +359,6 @@ fn exec_committed_worker(
         .try_clone_to_owned()
         .map_err(LocalError::Bootstrap)?;
     lifetime.replace_stdin().map_err(LocalError::Bootstrap)?;
-    drop(lifetime);
     readiness.write_all(b"R").map_err(LocalError::Bootstrap)?;
     readiness.flush().map_err(LocalError::Bootstrap)?;
     let source = Command::new(program)
@@ -367,6 +366,7 @@ fn exec_committed_worker(
         .stdin(Stdio::inherit())
         .stdout(Stdio::from(stderr))
         .exec();
+    let source = lifetime.unlock().err().unwrap_or(source);
     let mut receipt = [0; 5];
     receipt[0] = b'E';
     receipt[1..].copy_from_slice(&source.raw_os_error().unwrap_or(0).to_le_bytes());
@@ -570,6 +570,7 @@ mod tests {
                 fleet: FleetName::try_new("workers-x86")?,
                 isa: Isa::X86_64,
                 pid: None,
+                generation: None,
                 launch_cgroup: None,
                 launched_at: Timestamp::from_unix_millis(1_000),
                 exited_at: None,
@@ -602,27 +603,40 @@ mod tests {
     const COMMITTED_BOOTSTRAP: gang_testkit::ChildTest =
         gang_testkit::ChildTest::new("processes::tests::committed_bootstrap_child");
 
-    struct PauseAfterReady {
+    struct ReceiptGate {
         readiness: std::os::unix::net::UnixStream,
         release: std::os::unix::net::UnixStream,
+        at_ready: bool,
     }
 
-    impl Write for PauseAfterReady {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.readiness.write(bytes)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.readiness.flush()?;
-            self.release.write_all(b"F")?;
+    impl ReceiptGate {
+        fn pause(&mut self, boundary: &[u8]) -> io::Result<()> {
+            self.release.write_all(boundary)?;
             self.release.flush()?;
             let mut byte = [0];
             self.release.read_exact(&mut byte)?;
             if byte != *b"G" {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid post-readiness release byte",
+                    "invalid receipt gate release byte",
                 ));
+            }
+            Ok(())
+        }
+    }
+
+    impl Write for ReceiptGate {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !self.at_ready && bytes.first() == Some(&b'E') {
+                self.pause(b"E")?;
+            }
+            self.readiness.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.readiness.flush()?;
+            if self.at_ready {
+                self.pause(b"F")?;
             }
             Ok(())
         }
@@ -645,11 +659,12 @@ mod tests {
         RecordStore::commit_pid(&record, std::process::id())?;
         let mut gate = UnixStream::connect(gate_path)?;
         gate.write_all(&std::process::id().to_ne_bytes())?;
-        let mut ready = UnixStream::connect(ready_path)?;
+        let ready = UnixStream::connect(ready_path)?;
         if std::env::var_os("GANG_TEST_PAUSE_AFTER_READY").is_some() {
-            let mut writer = PauseAfterReady {
+            let mut writer = ReceiptGate {
                 readiness: ready,
                 release: gate,
+                at_ready: true,
             };
             match exec_committed_worker(
                 lifetime,
@@ -666,8 +681,17 @@ mod tests {
             if byte != *b"G" {
                 return Err("invalid bootstrap release byte".into());
             }
-            match exec_committed_worker(lifetime, &mut ready, &program, &[OsString::from("worker")])
-            {
+            let mut writer = ReceiptGate {
+                readiness: ready,
+                release: gate,
+                at_ready: false,
+            };
+            match exec_committed_worker(
+                lifetime,
+                &mut writer,
+                &program,
+                &[OsString::from("worker")],
+            ) {
                 Ok(never) => match never {},
                 Err(error) => Err(error.into()),
             }
@@ -680,9 +704,16 @@ mod tests {
         gate: &Path,
         ready: &Path,
         witness: &Path,
-        pause_after_ready: bool,
+        case: CommittedCase,
     ) -> Result<Command, Box<dyn std::error::Error>> {
         let mut command = COMMITTED_BOOTSTRAP.command()?;
+        let program = if matches!(case, CommittedCase::ExecFailure) {
+            layout
+                .instance_dir(&worker.instance)
+                .join("missing-worker-launcher")
+        } else {
+            fake_launcher()?
+        };
         command
             .env(
                 "GANG_TEST_COMMITTED_RECORD",
@@ -694,9 +725,9 @@ mod tests {
             )
             .env("GANG_TEST_COMMITTED_GATE", gate)
             .env("GANG_TEST_COMMITTED_READY", ready)
-            .env("GANG_TEST_COMMITTED_PROGRAM", fake_launcher()?)
+            .env("GANG_TEST_COMMITTED_PROGRAM", program)
             .env("GANG_TEST_WORKER_WITNESS", witness);
-        if pause_after_ready {
+        if case.after_ready() {
             command.env("GANG_TEST_PAUSE_AFTER_READY", "1");
         }
         Ok(command)
@@ -794,6 +825,23 @@ mod tests {
         Ok(stream)
     }
 
+    fn observe_exec_failure(
+        gate: &mut std::os::unix::net::UnixStream,
+        lock: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        gate.write_all(b"G")?;
+        let mut boundary = [0];
+        gate.read_exact(&mut boundary)?;
+        let held = FileLock::is_held(lock);
+        gate.write_all(b"G")?;
+        if boundary != *b"E" || held? {
+            return Err(
+                "a failed exec must release its lifetime lock before reporting failure".into(),
+            );
+        }
+        Ok(())
+    }
+
     async fn committed_case_inner(case: CommittedCase) -> Result<(), Box<dyn std::error::Error>> {
         use std::time::Duration;
         let dir = tempfile::tempdir()?;
@@ -813,20 +861,14 @@ mod tests {
         let scope = DeadlineScope::try_new()?;
         let clock = scope.clock().clone();
         let after_ready = case.after_ready();
-        let mut command = committed_child_command(
+        let command = committed_child_command(
             &layout,
             &worker,
             &gate_path,
             &ready_path,
             &witness_path,
-            after_ready,
+            case,
         )?;
-        if matches!(case, CommittedCase::ExecFailure) {
-            command.env(
-                "GANG_TEST_COMMITTED_PROGRAM",
-                dir.path().join("missing-worker-launcher"),
-            );
-        }
         let (readiness_tx, readiness_rx) = std::sync::mpsc::channel();
         let (released_tx, released_rx) = tokio::sync::oneshot::channel();
         let (report_tx, mut report_rx) = tokio::sync::oneshot::channel();
@@ -872,7 +914,10 @@ mod tests {
             match case {
                 CommittedCase::Drop | CommittedCase::DropAfterReady => drop(scope),
                 CommittedCase::Expire | CommittedCase::ExpireAfterReady => clock.advance(Duration::from_secs(1)),
-                CommittedCase::AfterReady | CommittedCase::ExecFailure => gate.write_all(b"G")?,
+                CommittedCase::AfterReady => gate.write_all(b"G")?,
+                CommittedCase::ExecFailure => {
+                    observe_exec_failure(&mut gate, &layout.lock_path(&worker.instance))?;
+                }
             }
             let (without_rescue, report) = if let Ok(report) = tokio::time::timeout(Duration::from_secs(5), &mut report_rx).await {
                 (true, report?)

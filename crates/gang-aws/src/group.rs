@@ -347,6 +347,7 @@ mod tests {
         LaunchTemplateOverrides, LaunchTemplateSpecification, LifecycleState, MixedInstancesPolicy,
         WarmPoolConfiguration,
     };
+    use gang_testkit::{GenerationCase, assert_generation_contract};
     use gang_types::InstanceId;
 
     use super::{AwsError, Group, InstanceGeneration, InstanceLifecycle, lifecycle_of, member};
@@ -472,34 +473,29 @@ mod tests {
     }
 
     #[test]
-    fn older_template_is_distinguishable_from_unknown_template() -> TestResult {
+    fn generation_contract() -> TestResult {
         let target = LaunchTemplateSpecification::builder()
             .launch_template_id("lt-123")
             .version("2")
             .build();
-        let old = Instance::builder()
-            .instance_id("i-old")
-            .lifecycle_state(LifecycleState::InService)
-            .launch_template(
-                LaunchTemplateSpecification::builder()
-                    .launch_template_id("lt-123")
-                    .version("1")
-                    .build(),
-            )
-            .build();
-        let unknown = Instance::builder()
-            .instance_id("i-unknown")
-            .lifecycle_state(LifecycleState::InService)
-            .build();
-        assert_eq!(
-            member(&old, Some(&target))?.generation,
-            InstanceGeneration::Stale
-        );
-        assert_eq!(
-            member(&unknown, Some(&target))?.generation,
-            InstanceGeneration::Unknown
-        );
-        Ok(())
+        assert_generation_contract(|case| {
+            let version = match case {
+                GenerationCase::Missing => None,
+                GenerationCase::Current => Some("2"),
+                GenerationCase::Previous => Some("1"),
+            };
+            let instance = Instance::builder()
+                .instance_id("i-test")
+                .lifecycle_state(LifecycleState::InService)
+                .set_launch_template(version.map(|version| {
+                    LaunchTemplateSpecification::builder()
+                        .launch_template_id("lt-123")
+                        .version(version)
+                        .build()
+                }))
+                .build();
+            Ok(member(&instance, Some(&target))?.generation)
+        })
     }
 
     #[test]

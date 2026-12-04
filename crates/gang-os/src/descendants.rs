@@ -83,6 +83,18 @@ impl DescendantTracker {
     /// Returns an I/O error on a failed kernel operation or when `timeout` expires.
     pub fn drain(&mut self, action_group: Pid, timeout: Duration) -> io::Result<()> {
         let deadline = drain_deadline(timeout)?;
+        #[cfg(target_os = "macos")]
+        {
+            drain_macos_group(action_group, || {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                true
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
         loop {
             kill_group(action_group)?;
             #[cfg(target_os = "linux")]
@@ -113,6 +125,21 @@ impl DescendantTracker {
                 Err(Errno::SRCH) | Ok(()) => std::thread::sleep(Duration::from_millis(10)),
                 Err(error) => return Err(error.into()),
             }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn drain_macos_group(group: Pid, mut next_poll: impl FnMut() -> bool) -> io::Result<()> {
+    loop {
+        let status =
+            kill_process_group(group, Signal::KILL).and_then(|()| test_kill_process_group(group));
+        match status {
+            Err(Errno::SRCH) => return Ok(()),
+            // Darwin also returns EPERM for a zombie-only group. Only ESRCH proves it drained.
+            Ok(()) | Err(Errno::PERM) if next_poll() => {}
+            Ok(()) => return Err(drain_timeout()),
+            Err(error) => return Err(error.into()),
         }
     }
 }
@@ -170,6 +197,7 @@ fn drain_timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "action group did not drain")
 }
 
+#[cfg(not(target_os = "macos"))]
 fn kill_group(group: Pid) -> io::Result<()> {
     tolerate_missing(kill_process_group(group, Signal::KILL))
 }
@@ -182,6 +210,7 @@ fn reap_child(pid: Pid) -> io::Result<()> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn tolerate_missing(result: rustix::io::Result<()>) -> io::Result<()> {
     match result {
         Ok(()) | Err(Errno::SRCH) => Ok(()),
@@ -219,6 +248,9 @@ mod tests {
     const UNRELATED_HOST: ChildTest = ChildTest::new("descendants::tests::unrelated_host");
     const UNRELATED_MEMBER: ChildTest = ChildTest::new("descendants::tests::unrelated_member");
 
+    #[cfg(target_os = "macos")]
+    const ZOMBIE_MEMBER: ChildTest = ChildTest::new("descendants::tests::zombie_member");
+
     #[cfg(target_os = "linux")]
     const LINUX_HOST: ChildTest = ChildTest::new("descendants::tests::linux_subreaper_host");
     #[cfg(target_os = "linux")]
@@ -249,6 +281,49 @@ mod tests {
         let error = DescendantTracker::start_with(None, || Err(io::Error::from(Errno::PERM)))
             .expect_err("subreaper denial must fail startup");
         assert_eq!(error.raw_os_error(), Some(Errno::PERM.raw_os_error()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn drain_waits_for_a_zombie_group_to_be_reaped() -> gang_testkit::TestResult {
+        let mut child = ZOMBIE_MEMBER
+            .command()?
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let group = Pid::from_raw(i32::try_from(child.id())?).ok_or("invalid group pid")?;
+        let exit = crate::sys::ProcessExitQueue::new(group)?;
+        drop(child.stdin.take());
+        assert!(exit.wait(DEADLINE)?, "child did not exit");
+        crate::sys::wait_for_zombie(group)?;
+
+        let unreaped = super::drain_macos_group(group, || false);
+        let mut reaped = false;
+        let drained = super::drain_macos_group(group, || {
+            if reaped {
+                return false;
+            }
+            reaped = child.wait().is_ok_and(|status| status.success());
+            reaped
+        });
+        assert_eq!(
+            unreaped.unwrap_err().raw_os_error(),
+            Some(Errno::PERM.raw_os_error())
+        );
+        drained?;
+        assert!(
+            reaped,
+            "drain reported success without the group disappearing"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "member helper for a zombie-only process group"]
+    fn zombie_member() -> gang_testkit::TestResult {
+        assert_eq!(std::io::stdin().read(&mut [0])?, 0);
+        Ok(())
     }
 
     #[test]

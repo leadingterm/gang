@@ -1,0 +1,9 @@
+{
+  "tag": "v0.4.9",
+  "binaries": {
+    "aarch64": "84830268971d1b781d32dc40acde2fee1e3184cee2fb1985a1aaacba6d84ebf5",
+    "x86_64": "805679120581a7b22991e503624cdf938223e5cafa97174bc6008529daca0a4c"
+  },
+  "fixture": "7a0371c2119019fab1844c0e70415dd5303deed4c1fca91db42f2aaa6c795a11",
+  "bootstrap": "v0.4.9-fixture.json"
+}
