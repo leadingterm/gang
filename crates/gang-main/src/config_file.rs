@@ -39,8 +39,7 @@ impl LoadedConfig {
     /// As [`LoadedConfig::load`].
     pub(crate) fn load_with(path: &Path, env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
         let (absolute, text) = Self::read(path, env)?;
-        let document = Self::parse_document(&absolute, &text)?;
-        Self::resolve(absolute, document)
+        Self::parse(absolute, &text)
     }
 
     /// Reads a configuration file and returns its absolute path and contents.
@@ -51,6 +50,11 @@ impl LoadedConfig {
             source,
         })?;
         Ok((absolute, text))
+    }
+
+    fn parse(absolute: PathBuf, text: &str) -> Result<Self> {
+        let document = Self::parse_document(&absolute, text)?;
+        Self::resolve(absolute, document)
     }
 
     fn parse_document(path: &Path, text: &str) -> Result<Document<Plugins>> {

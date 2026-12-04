@@ -2831,7 +2831,7 @@ mod tests {
         use gang_config::WorkerConfig;
         use gang_types::WorkerLifetime;
 
-        use crate::vfs_broker::LeaseTransfers;
+        use crate::vfs_broker::{LeaseTransfers, ReapPolicy};
         use crate::vfs_capacity::LeaseSlots;
 
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2850,7 +2850,7 @@ mod tests {
             let directories = DirectoryCache::new(NonZeroBytes::mib(1));
             let vfs = WorkerConfig::default().vfs;
             let slots = LeaseSlots::new(None, &vfs, 1_000, WorkerLifetime::LongLived)?;
-            let transfers = Arc::new(LeaseTransfers::new(1, slots, &vfs, NonZeroUsize::MIN, Default::default()));
+            let transfers = Arc::new(LeaseTransfers::new(1, slots, &vfs, NonZeroUsize::MIN, ReapPolicy::default()));
             let missing_entrypoint = tmp.path().join("absent-supervisor");
             for nodes in [1, 2] {
                 let worker = WorkerConfig {

@@ -396,7 +396,7 @@ mod tests {
     use gang_types::{WorkerLifetime, property};
 
     use super::*;
-    use crate::vfs_broker::LeaseTransfers;
+    use crate::vfs_broker::{LeaseTransfers, ReapPolicy};
     use crate::vfs_capacity::LeaseSlots;
 
     #[test]
@@ -421,7 +421,7 @@ mod tests {
             slots,
             &config,
             std::num::NonZeroUsize::MIN,
-            Default::default(),
+            ReapPolicy::default(),
         ));
         let broker_admission = transfers.admit().unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
