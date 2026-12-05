@@ -66,25 +66,35 @@ if [[ -n ${BAZEL_REPOSITORY_CACHE:-} ]]; then
   query_args+=(--repository_cache="$BAZEL_REPOSITORY_CACHE")
 fi
 client_path_actions() {
-  jq -ec --arg workspace "$workspace" --arg scratch "$scratch" --arg home "$HOME" '
-    if (.actions | length) == 0 then error("empty action graph") else
-      [.actions[] | select(any(
+  jq -esc --arg workspace "$workspace" --arg scratch "$scratch" --arg home "$HOME" '
+    if all(.[]; (.actions | length) == 0) then error("empty action graph") else
+      [.[] | .actions[]? | select(any(
         (.arguments[]?, .environmentVariables[]?.value, .paramFiles[]?.arguments[]?,
          .fileContents?, .templateContent?, .substitutions[]?.value) | strings;
         contains($workspace) or contains($scratch) or contains($home) or contains("/nix/store/"))) |
        .mnemonic] | unique
     end
-  ' "$1"
+  ' "$@"
+}
+query_graph() {
+  local base=$1 config=$2 expression=$3
+  shift 3
+  "$BAZEL" "${startup[@]}" --output_base="$base" \
+    aquery "$expression" --config="$config" "${query_args[@]}" \
+    --repo_contents_cache="$base/repos" --output=jsonproto --include_artifacts=false "$@"
+}
+query_writes() {
+  local base=$1 config=$2 targets=$3
+  # Runfiles metadata is not executable: SourceSymlinkManifest fails to export, and RepoMappingManifest is large.
+  query_graph "$base" "$config" "mnemonic(\"^FileWrite\$\", $targets)" \
+    --include_commandline=false --include_file_write_contents
 }
 for config in "${audit_configs[@]}"; do
   cpu=aarch64
   if [[ $config == gang_actions_x86_64 ]]; then cpu=k8; fi
-  "$BAZEL" "${startup[@]}" --output_base="$scratch/bazel-output" \
-    aquery 'mnemonic(".*", deps(//...))' --config="$config" "${query_args[@]}" \
-    --repo_contents_cache="$scratch/bazel-output/repos" \
-    --output=jsonproto --include_artifacts=false --include_param_files \
-    --include_file_write_contents >"$scratch/graph.json"
-  offenders=$(client_path_actions "$scratch/graph.json")
+  query_graph "$scratch/bazel-output" "$config" 'deps(//...)' --include_param_files >"$scratch/graph.json"
+  query_writes "$scratch/bazel-output" "$config" 'deps(//...)' >"$scratch/writes.json"
+  offenders=$(client_path_actions "$scratch/graph.json" "$scratch/writes.json")
   if [[ $offenders != '[]' ]]; then
     echo "$config actions contain client filesystem paths: $offenders" >&2
     exit 1
@@ -142,10 +152,7 @@ script = rule(implementation = _script_impl, attrs = {"content": attr.string()})
 STARLARK
   printf 'load(":probe.bzl", "script")\nscript(name = "probe", content = %s)\n' \
     "$(jq -cn --arg home "$HOME" '"#!/bin/sh\nexec " + $home + "/tool\n"')" >client_path_probe/BUILD.bazel
-  "$BAZEL" "${startup[@]}" --output_base="$scratch/other-output" \
-    aquery //client_path_probe:probe --config="$config" "${query_args[@]}" \
-    --repo_contents_cache="$scratch/other-output/repos" \
-    --output=jsonproto --include_file_write_contents >"$scratch/probe.json"
+  query_writes "$scratch/other-output" "$config" //client_path_probe:probe >"$scratch/probe.json"
 )
 if [[ $(client_path_actions "$scratch/probe.json") != '["FileWrite"]' ]]; then
   echo 'client-path audit missed the home directory written into a generated script' >&2
