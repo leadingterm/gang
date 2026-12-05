@@ -254,12 +254,7 @@ async fn lazy_worker_sigkill() -> TestResult {
         let fixture = VfsFixture::new()?;
         let VfsFixture { scratch, probe, rootfs_id, paths: _, work, fast, entrypoint, fleet } = fixture;
         let rootfs_id = rootfs_id.as_str();
-        let fault = Arc::new(VfsFault {
-            digest: gang_types::Digest::from_bytes(b"vfs unique fault payload"),
-            requested: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-            cancelled: tokio::sync::Notify::new(),
-        });
+        let fault = Arc::new(VfsFault::new());
         let store = Arc::new(TrackedContentStore {
             fault: Some(Arc::clone(&fault)),
             ..TrackedContentStore::default()

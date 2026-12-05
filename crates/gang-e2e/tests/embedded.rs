@@ -259,12 +259,70 @@ async fn vfs_overlap_duplicate_reads_fail_without_the_peer() -> TestResult {
 }
 
 #[cfg(target_os = "linux")]
+const VFS_FAULT_PAYLOAD: &[u8] = b"vfs unique fault payload";
+
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct VfsFault {
     digest: gang_types::Digest,
     requested: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+    corrupt: tokio::sync::watch::Sender<bool>,
     cancelled: tokio::sync::Notify,
+}
+
+#[cfg(target_os = "linux")]
+impl VfsFault {
+    fn new() -> Self {
+        Self {
+            digest: gang_types::Digest::from_bytes(VFS_FAULT_PAYLOAD),
+            requested: tokio::sync::Notify::new(),
+            corrupt: tokio::sync::watch::Sender::new(false),
+            cancelled: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn wait_to_corrupt(&self) {
+        let mut corrupt = self.corrupt.subscribe();
+        if *corrupt.borrow_and_update() {
+            return;
+        }
+        let mut blocked = BlockedRead(Some(&self.cancelled));
+        self.requested.notify_one();
+        let _ = corrupt.wait_for(|value| *value).await;
+        blocked.0 = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn vfs_fault_release_covers_repeat_reads() -> TestResult {
+    let fault = Arc::new(VfsFault::new());
+    let store = TrackedContentStore {
+        fault: Some(Arc::clone(&fault)),
+        ..TrackedContentStore::default()
+    };
+    let read_twice = async {
+        for _ in 0..2 {
+            let corrupt = store
+                .read(fault.digest, ByteRange::FULL)
+                .await?
+                .ok_or("missing injected fault payload")?
+                .collect()
+                .await?;
+            assert_eq!(corrupt.len(), VFS_FAULT_PAYLOAD.len());
+            assert_ne!(corrupt.as_ref(), VFS_FAULT_PAYLOAD);
+        }
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let release = async {
+        fault.requested.notified().await;
+        fault.corrupt.send_replace(true);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(read_twice, release)
+    })
+    .await?;
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -323,10 +381,7 @@ impl ContentStore for TrackedContentStore {
         if let Some(fault) = &self.fault
             && fault.digest == digest
         {
-            let mut blocked = BlockedRead(Some(&fault.cancelled));
-            fault.requested.notify_one();
-            fault.release.notified().await;
-            blocked.0 = None;
+            fault.wait_to_corrupt().await;
             let corrupt = bytes::Bytes::from(vec![
                 0;
                 usize::try_from(digest.size())
@@ -4628,12 +4683,7 @@ async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
         let fixture = VfsFixture::new()?;
         let VfsFixture { scratch: _scratch, probe, rootfs_id, paths, work, fast, entrypoint, fleet } = fixture;
         let rootfs_id = rootfs_id.as_str();
-        let fault_bytes = b"vfs unique fault payload";
-        let fault = Arc::new(VfsFault {
-            digest: gang_types::Digest::from_bytes(fault_bytes),
-            requested: tokio::sync::Notify::new(), release: tokio::sync::Notify::new(),
-            cancelled: tokio::sync::Notify::new(),
-        });
+        let fault = Arc::new(VfsFault::new());
         let inherited = [b"inherited:first-marker".as_slice(), b"inherited:second-marker".as_slice(), b"nonempty".as_slice()];
         let overlap = Arc::new(VfsOverlap::new(
             [b"first-marker".as_slice(), b"second-marker".as_slice()].map(gang_types::Digest::from_bytes),
@@ -4702,9 +4752,14 @@ async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
             () = fault.requested.notified() => {},
             result = &mut execution => return Err(format!("fault read was not reached: {result:?}").into()),
         }
-        assert_caught_eio(&work, &fault).await?;
+        tokio::select! {
+            biased;
+            proof = assert_caught_eio(&work, &fault) => proof?,
+            result = &mut execution => return Err(format!("action finished before acknowledging EIO: {result:?}").into()),
+        }
         resources.settled().await?;
         let response = execution.await?;
+        fault.corrupt.send_replace(false);
         assert!(response.result.is_none(), "fault published a result: {response:?}");
         assert_eq!(response.status.as_ref().map(|s| s.code), Some(Code::DataLoss as i32), "{response:?}");
         vfs_status::assert_codes(&mut receipts, Code::DataLoss, 1, Some(0))?;
@@ -4804,7 +4859,7 @@ async fn assert_caught_eio(work: &Path, fault: &VfsFault) -> TestResult {
 
     let socket = active_attempt_tmp(work)?.join("vfs-proof.sock");
     let listener = tokio::net::UnixListener::bind(&socket)?;
-    fault.release.notify_one();
+    fault.corrupt.send_replace(true);
     let (mut stream, _) = listener.accept().await?;
     let mut proof = [0_u8; 10];
     stream.read_exact(&mut proof).await?;
@@ -4940,7 +4995,7 @@ fn build_vfs_vm_action(
     let inherited = format!("inherited:{marker}");
     for (name, data, executable) in [
         ("copyup", b"lower".as_slice(), false),
-        ("fault", b"vfs unique fault payload".as_slice(), false),
+        ("fault", VFS_FAULT_PAYLOAD, false),
         ("inherited", inherited.as_bytes(), false),
         ("marker", marker.as_bytes(), false),
         ("probe", probe, true),
