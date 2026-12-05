@@ -15,6 +15,9 @@ if [ -z "$multiarch" ]; then
   exec "$runtime/headless_shell" --disable-crashpad-for-testing "$@"
 fi
 
+# Fontconfig resolves relative directories from the symlink target, not the runfiles tree.
+export XDG_DATA_HOME="$directory"
+export XDG_DATA_DIRS="$directory"
 export FONTCONFIG_FILE="$directory/fonts.conf"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${TEST_TMPDIR:?}/cache}"
 browser_dir="$runtime/usr/lib/chromium"
