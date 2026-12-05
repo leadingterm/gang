@@ -1,0 +1,58 @@
+name: Scratch full Gang offline audit
+on:
+  push:
+    branches: [diagnose/152-offline-audit]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+jobs:
+  audit:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ddf3b8378754e7a49af12fe989989d6c9e4eb1ef
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - uses: ./.github/actions/setup-bazel
+        with:
+          cache-job: linux-arm64
+          restore-only: 'true'
+      - name: Check remote action environment and digests
+        timeout-minutes: 25
+        run: |
+          export REAL_BAZEL
+          REAL_BAZEL=$(command -v bazel)
+          export BAZEL="$RUNNER_TEMP/measure-bazel"
+          cat >"$BAZEL" <<'EOF'
+          #!/usr/bin/env bash
+          set -u
+          base= command= config=
+          for argument; do
+            case "$argument" in
+              --output_base=*) base=${argument#*=} ;;
+              --config=*) config=${argument#*=} ;;
+              aquery|test|shutdown) command=$argument ;;
+            esac
+          done
+          result=0
+          started=$SECONDS
+          "$REAL_BAZEL" "$@" || result=$?
+          if [[ $command != shutdown && -r $base/server/server.pid.txt ]]; then
+            read -r pid <"$base/server/server.pid.txt"
+            if peak=$(awk '$1 == "VmHWM:" {print $2}' "/proc/$pid/status"); then
+              printf 'BAZEL_METRIC command=%s config=%s wall_s=%s server_peak_kib=%s exit=%s\n' \
+                "$command" "$config" "$((SECONDS - started))" "$peak" "$result" >&2
+            fi
+          fi
+          exit "$result"
+          EOF
+          chmod +x "$BAZEL"
+          /usr/bin/time -f 'AUDIT_METRIC wall_s=%e wrapper_peak_kib=%M' tools/check-action-shell.sh
