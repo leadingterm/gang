@@ -44,17 +44,31 @@ pub(crate) fn wire_event(recorded: RecordedScalingEvent) -> Event {
         }
         _ => event.cause.map(Cause::from),
     };
-    let change = match event.kind {
-        ScalingEventKind::ScaledOut { from, to, detail } => {
-            EventChange::ScaledOut { from, to, detail }
+    let public_detail = |detail: Option<String>| {
+        if cause != Some(Cause::VersionSkew) {
+            return detail;
         }
+        detail.and_then(|detail| {
+            let text = detail
+                .strip_prefix(ROLLOUT_DETAIL)
+                .unwrap_or(&detail)
+                .trim_start();
+            (!text.is_empty()).then(|| text.to_owned())
+        })
+    };
+    let change = match event.kind {
+        ScalingEventKind::ScaledOut { from, to, detail } => EventChange::ScaledOut {
+            from,
+            to,
+            detail: public_detail(detail),
+        },
         ScalingEventKind::LaunchFailed { from, to, reason } => {
             EventChange::LaunchFailed { from, to, reason }
         }
         ScalingEventKind::Withdrawn { from, to } => EventChange::Withdrawn { from, to },
         ScalingEventKind::DrainStarted { worker, detail } => EventChange::DrainStarted {
             worker: name::of::<Workers>(&worker),
-            detail,
+            detail: public_detail(detail),
         },
         ScalingEventKind::DrainCancelled { worker } => EventChange::DrainCancelled {
             worker: name::of::<Workers>(&worker),
@@ -98,19 +112,24 @@ mod tests {
             kind: ScalingEventKind::ScaledOut {
                 from: 12,
                 to: 13,
-                detail: None,
+                detail: Some("capacity=12".to_owned()),
             },
             cause: Some(ScalingCause::VersionSkew),
         };
         encode_rollout_cause(&mut event);
         assert_eq!(event.cause, Some(ScalingCause::Demand));
+        let wire = wire_event(RecordedScalingEvent {
+            seq: ScalingEventSeq::new(1),
+            event,
+        });
+        assert_eq!(wire.cause, Some(Cause::VersionSkew));
         assert_eq!(
-            wire_event(RecordedScalingEvent {
-                seq: ScalingEventSeq::new(1),
-                event
-            })
-            .cause,
-            Some(Cause::VersionSkew)
+            wire.change,
+            EventChange::ScaledOut {
+                from: 12,
+                to: 13,
+                detail: Some("capacity=12".to_owned())
+            }
         );
         Ok(())
     }

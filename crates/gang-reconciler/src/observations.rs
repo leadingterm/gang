@@ -34,7 +34,6 @@ pub(crate) struct InstanceObservation {
     pub(crate) connected: bool,
     /// First observation of an owned cordon or an all-draining refresh gap.
     pub(crate) draining_since: Option<Tick>,
-    stalled_reported: bool,
 }
 
 /// A table whose values are each tagged with the pass that last touched them; the entries a pass did not touch are swept at its end.
@@ -202,16 +201,9 @@ impl Observations {
             held.draining_since = if draining {
                 held.draining_since.or(Some(now))
             } else {
-                held.stalled_reported = false;
                 None
             };
             held.draining_since
-        })
-    }
-
-    pub(crate) fn mark_rollout_stalled(&mut self, fleet: usize, id: &InstanceId) -> bool {
-        self.instances[fleet].touch(id, self.epoch, InstanceObservation::default, |held| {
-            !std::mem::replace(&mut held.stalled_reported, true)
         })
     }
 

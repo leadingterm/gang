@@ -1966,6 +1966,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_passes_each_fleet_maximum_to_scheduler_dispatch_limits()
+    -> gang_testkit::TestResult {
+        let (mut parts, _, handles) = crate::test_support::plain_parts();
+        parts.fleets = crate::test_support_fleet::fleets_of(vec![("small", 12), ("large", 4)]);
+        let server = super::Server::prepare(parts, crate::test_support::plain_settings()).await?;
+        let (stop, stopped) = super::stop_channel();
+        let mut run = Box::pin(server.run(stopped, gang_spi::ControllerReady::channel().0));
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        let controller = handles
+            .scheduler
+            .controller()
+            .await
+            .ok_or("controller missing")?;
+        assert_eq!(controller.dispatch_limits, [12, 4]);
+        stop.send(()).map_err(|()| "controller stopped early")?;
+        run.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn leadership_waits_for_final_cache_checkpoint() -> gang_testkit::TestResult {
         use gang_clock::Clock;
         use gang_spi::{Acquisition, ControllerId, LeaderLeasePort, Takeover};

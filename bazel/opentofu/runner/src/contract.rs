@@ -39,6 +39,8 @@ pub enum Step {
     Init,
     /// `tofu validate`, which must succeed silently.
     Validate,
+    /// The dependency graph used to plan the deployment.
+    Graph,
     /// `tofu test` for the test file.
     Test,
 }
@@ -49,13 +51,14 @@ impl fmt::Display for Step {
             Self::Fmt => "fmt",
             Self::Init => "init",
             Self::Validate => "validate",
+            Self::Graph => "graph",
             Self::Test => "test",
         })
     }
 }
 
 impl Contract {
-    /// Stages `sources` into `work` and runs the four steps in order.
+    /// Stages `sources` into `work` and runs the contract steps in order.
     ///
     /// `work` must exist and be writable. The staged copy of the root lives at
     /// `work/<root>`, so the steps never write into `sources`.
@@ -110,6 +113,7 @@ impl Contract {
             })?;
             let expectations: Expectations = serde_json::from_slice(&contents)
                 .map_err(|source| RunError::ParseExpectations { source })?;
+            self.check_plan_dependencies(&root, &expectations.plan_dependencies)?;
             test.args(["-verbose", "-json"]).arg(filter);
             let output = test.output().map_err(|source| RunError::Spawn {
                 step: Step::Test,
@@ -149,6 +153,36 @@ impl Contract {
         }
     }
 
+    fn check_plan_dependencies(
+        &self,
+        root: &Path,
+        required: &[PlanDependency],
+    ) -> Result<(), RunError> {
+        if required.is_empty() {
+            return Ok(());
+        }
+        let output = self
+            .command(root)
+            .args(["graph", "-type=plan"])
+            .output()
+            .map_err(|source| RunError::Spawn {
+                step: Step::Graph,
+                source,
+            })?;
+        if !output.status.success() {
+            write_stderr(&output.stderr);
+            return Err(RunError::Failed {
+                step: Step::Graph,
+                status: output.status,
+            });
+        }
+        if !output.stderr.is_empty() {
+            write_stderr(&output.stderr);
+            return Err(RunError::Stderr { step: Step::Graph });
+        }
+        validate_plan_dependencies(&String::from_utf8_lossy(&output.stdout), required)
+    }
+
     /// Returns a `tofu` command in `root` with the automation environment set.
     fn command(&self, root: &Path) -> Command {
         let mut command = Command::new(&self.tofu);
@@ -167,7 +201,48 @@ struct Expectations {
     plans: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     #[serde(default)]
     state_checks: Vec<StateCheck>,
+    #[serde(default)]
+    plan_dependencies: Vec<PlanDependency>,
     retention: Option<Retention>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanDependency {
+    resource: String,
+    requires: String,
+}
+
+fn graph_node(node: &str) -> Option<&str> {
+    let address = node.trim().strip_prefix("\"[root] ")?.strip_suffix('"')?;
+    Some(address.split_once(" (").map_or(address, |(name, _)| name))
+}
+
+fn validate_plan_dependencies(graph: &str, required: &[PlanDependency]) -> Result<(), RunError> {
+    let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (from, to) in graph.lines().filter_map(|line| line.split_once(" -> ")) {
+        if let (Some(from), Some(to)) = (graph_node(from), graph_node(to)) {
+            edges.entry(from).or_default().push(to);
+        }
+    }
+    for check in required {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![check.resource.as_str()];
+        while let Some(node) = pending.pop() {
+            if seen.insert(node)
+                && let Some(dependencies) = edges.get(node)
+            {
+                pending.extend(dependencies);
+            }
+        }
+        if !seen.contains(check.requires.as_str()) {
+            return Err(evidence(format!(
+                "plan graph: {} must depend on {}",
+                check.resource, check.requires
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -868,6 +943,20 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn plan_dependencies_check_dependency_direction_and_transitive_reachability() {
+        let graph = r#"
+            "[root] worker.template (expand)" -> "[root] rollout_gate (expand, input)"
+            "[root] rollout_gate (expand, input)" -> "[root] controller.service (expand)"
+        "#;
+        let checks = [PlanDependency {
+            resource: "worker.template".to_owned(),
+            requires: "controller.service".to_owned(),
+        }];
+        validate_plan_dependencies(graph, &checks).expect("transitive ordering");
+        assert!(validate_plan_dependencies(&graph.replace(" -> ", " <- "), &checks).is_err());
+    }
 
     /// Builds a contract for the fixture `root`, using the `OPENTOFU_TOFU` and
     /// `OPENTOFU_PROVIDER_MIRROR` environment variables, which may be relative to the current directory.

@@ -153,6 +153,11 @@ resource "aws_launch_template" "this" {
 
   lifecycle {
     precondition {
+      condition     = var.controller_rollout_ready
+      error_message = "The controller did not converge to the deployed revision; worker launch templates cannot change."
+    }
+
+    precondition {
       condition     = alltrue([for type in each.value.instance_types : contains(data.aws_ec2_instance_type.this[type].boot_modes, "uefi")])
       error_message = "Fleet ${each.key}: Gang's images boot UEFI, and these instance types do not support it: ${join(", ", [for type in each.value.instance_types : type if !contains(data.aws_ec2_instance_type.this[type].boot_modes, "uefi")])}."
     }

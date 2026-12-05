@@ -453,8 +453,7 @@ resource "aws_ecs_service" "controller" {
   health_check_grace_period_seconds  = 300
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
-  # The deployment verifier owns convergence; migration must stop the old host first.
-  wait_for_steady_state = false
+  wait_for_steady_state              = true
   timeouts {
     create = "${max(1200, var.stop_timeout_seconds + 600)}s"
     update = "${max(1200, var.stop_timeout_seconds + 600)}s"

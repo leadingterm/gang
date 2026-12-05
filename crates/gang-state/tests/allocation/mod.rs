@@ -312,7 +312,6 @@ fn world() -> Result<World, Box<dyn Error>> {
             outlook: outlook(),
             past_boot_grace: Vec::new(),
             handover_protected: Vec::new(),
-            stalled_drain: None,
             rollout: None,
         })
         .collect();

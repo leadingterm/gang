@@ -68,7 +68,8 @@ mock_provider "aws" {
 
   mock_resource "aws_launch_template" {
     defaults = {
-      id = "lt-0123456789abcdef0"
+      id             = "lt-0123456789abcdef0"
+      latest_version = 39
     }
   }
 
@@ -1179,6 +1180,15 @@ run "fallback_fleet_gets_an_on_demand_twin" {
   assert {
     condition     = output.asg_names == ["gang-worker-x86-64", "gang-worker-x86-64-on-demand", "gang-worker-aarch64"]
     error_message = "A fallback fleet's on-demand twin must follow its spot group in asg_names, which the controller receives as its worker fleet names."
+  }
+
+  assert {
+    condition = (
+      output.worker_fleets["gang-worker-x86-64"].asg_names == ["gang-worker-x86-64", "gang-worker-x86-64-on-demand"] &&
+      output.worker_fleets["gang-worker-x86-64"].generation == "lt-0123456789abcdef0:39,lt-0123456789abcdef0:39" &&
+      output.worker_fleets["gang-worker-aarch64"].generation == "lt-0123456789abcdef0:39"
+    )
+    error_message = "The verifier must bind each fleet to all applied launch-template versions in provisioner order."
   }
 
   assert {

@@ -780,12 +780,16 @@ pub struct FleetRollout {
     pub stale: u32,
     /// Whether this generation began with stale members.
     pub replacement_required: bool,
-    /// Overall rollout deadline in Unix milliseconds.
-    pub deadline_unix_millis: u64,
-    /// First replacement deadline in Unix milliseconds.
-    pub first_replacement_deadline_unix_millis: u64,
-    /// Current serving replacement instance IDs eligible for running-version verification.
-    pub current_workers: Vec<String>,
+    /// Overall rollout deadline in RFC 3339.
+    #[serde(with = "crate::time")]
+    #[ts(type = "Timestamp")]
+    pub deadline_time: Timestamp,
+    /// First replacement deadline in RFC 3339.
+    #[serde(with = "crate::time")]
+    #[ts(type = "Timestamp")]
+    pub first_replacement_deadline_time: Timestamp,
+    /// Serving current-generation `instances/{instance}` eligible for running-version verification.
+    pub current_instances: Vec<String>,
     /// Why the rollout needs attention, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stalled: Option<RolloutStall>,
@@ -798,7 +802,7 @@ pub struct FleetRollout {
 pub struct RolloutStall {
     /// Machine-readable stall reason.
     pub reason: RolloutStallReason,
-    /// Provider ID of the stalled member, when one is known.
+    /// Reference `instances/{instance}` of the stalled member, when one is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
 }

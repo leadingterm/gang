@@ -26,7 +26,6 @@ gang=$(tofu -chdir="${ROOT:-.}" output -json gang)
 endpoint=$(jq -er '.endpoint | select(type == "string" and test("\\Ahttps://[^[:space:]]+\\z"))' <<<"$gang") || { echo '::error::verification requires an HTTPS endpoint' >&2; exit 1; }
 region=$(jq -er '.region | select(type == "string" and length > 0)' <<<"$gang")
 targets=$(jq -er '.controller_target_group_arns | select(type == "array" and all(.[]; type == "string" and length > 0)) | join("\n")' <<<"$gang")
-workers=$(jq -ec '.asg_names | select(type == "array" and all(.[]; type == "string" and test("^[A-Za-z0-9_-]+$")))' <<<"$gang")
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 
@@ -320,35 +319,61 @@ if [[ $mode == --controller-only ]]; then
   printf 'server=%s\nca-pin=%s\n' "$endpoint" "$pin" >>"${GITHUB_OUTPUT:?}"
   exit 0
 fi
-if [[ $workers == '[]' ]]; then exit 0; fi
+workers=$(jq -ec '.worker_fleets | select(type == "object" and all(to_entries[];
+  (.key | test("^[A-Za-z0-9_-]+$")) and (.value.generation | type == "string" and length > 0) and
+  (.value.asg_names | type == "array" and length > 0 and all(.[]; type == "string" and test("^[A-Za-z0-9_-]+$")))))' <<<"$gang") || {
+  echo '::error::missing or invalid Terraform worker_fleets output' >&2; exit 1
+}
+if [[ $workers == '{}' ]]; then exit 0; fi
 
 read_worker_state() (
   set +x
+  deadline=$1
+  remaining=$((deadline - $(date +%s%3N)))
+  if (( remaining <= 0 )); then exit 75; fi
+  if (( remaining > 5000 )); then remaining=5000; fi
   request=$(jq -nc --arg uri "${endpoint%/}/" '{uri: $uri}')
-  if ! authorization=$(timeout --signal=KILL 5 "${GANG:-gang}" get <<<"$request" 2>/dev/null | jq -er '
+  if ! authorization=$(timeout --signal=KILL "$(seconds "$remaining")" "${GANG:-gang}" get <<<"$request" 2>/dev/null | jq -er '
     .headers.authorization | select(type == "array" and length == 1) | .[0]
     | select(type == "string" and test("\\ABearer [A-Za-z0-9._~+/-]+=*\\z"))
   ' 2>/dev/null); then
     echo '::error::failed to obtain Gang credentials for worker rollout state' >&2; exit 1
   fi
-  printf 'Authorization: %s\n' "$authorization" |
-    curl --disable --fail --silent --show-error --proto '=https' --max-time 5 "${curl_trust[@]}" \
-      --header @- --output "$dir/state" "${endpoint%/}/v1/state"
+  remaining=$((deadline - $(date +%s%3N)))
+  if (( remaining <= 0 )); then exit 75; fi
+  if (( remaining > 5000 )); then remaining=5000; fi
+  status=0
+  code=$(printf 'Authorization: %s\n' "$authorization" |
+    curl --disable --fail --silent --show-error --proto '=https' --max-time "$(seconds "$remaining")" "${curl_trust[@]}" \
+      --write-out '%{http_code}' --header @- --output "$dir/state" "${endpoint%/}/v1/state") || status=$?
+  case $status:$code in
+    0:200) exit 0 ;;
+    5:*|6:*|7:*|18:*|28:*|52:*|55:*|56:*|22:408|22:429|22:5??) exit 75 ;;
+    *) exit 1 ;;
+  esac
 )
 
+seconds() { printf '%d.%03d' "$(( $1 / 1000 ))" "$(( $1 % 1000 ))"; }
+
 worker_projection() {
-  jq -ce --argjson groups "$workers" '
+  jq -ce --argjson workers "$workers" '
     def uint($max): type == "number" and . >= 0 and . <= $max and floor == .;
-    def instance: type == "string" and test("\\Ai-[A-Za-z0-9]+\\z");
+    def instance: type == "string" and test("\\Ainstances/i-[A-Za-z0-9]+\\z");
+    def millis: capture("\\A(?<seconds>[^.]+)\\.(?<ms>[0-9]{3})Z\\z")
+      | (((.seconds + "Z") | fromdateiso8601) * 1000 + (.ms | tonumber));
     def rollout:
       type == "object" and (.generation | type == "string") and (.stale | uint(4294967295)) and
-      (.deadlineUnixMillis | uint(9007199254740991)) and (.firstReplacementDeadlineUnixMillis | uint(9007199254740991)) and
-      (.currentWorkers | type == "array" and all(.[]; instance)) and
-      (.stalled | . == null or (type == "object" and (.reason | type == "string") and (.instance | . == null or type == "string")));
+      (.deadlineTime | millis | uint(9007199254740991)) and (.firstReplacementDeadlineTime | millis | uint(9007199254740991)) and
+      (.currentInstances | type == "array" and all(.[]; instance)) and
+      (.stalled | . == null or (type == "object" and (.reason | type == "string") and (.instance | . == null or instance)));
     (.fleets | if type != "array" or length != (map(.name) | unique | length) then error("invalid fleets") else INDEX(.name) end) as $fleets
-    | [$groups[] | "fleets/" + . | if $fleets[.] != null then . else sub("-on-demand$"; "") end] | unique
-    | map(. as $name | $fleets[$name].rollout as $rollout
-      | if $rollout != null and ($rollout | rollout | not) then error("invalid rollout projection") else {name: $name, rollout: $rollout} end)
+    | $workers | to_entries | map(("fleets/" + .key) as $name | .value.generation as $generation
+      | $fleets[$name].rollout as $rollout
+      | if $rollout == null or $rollout.generation != $generation then {name: $name, rollout: null}
+        elif ([$rollout | rollout] != [true]) then error("invalid rollout projection")
+        else {name: $name, rollout: $rollout,
+          overall: ($rollout.deadlineTime | millis), first: ($rollout.firstReplacementDeadlineTime | millis),
+          ids: ($rollout.currentInstances | map(ltrimstr("instances/")))} end)
   ' "$dir/state"
 }
 
@@ -358,43 +383,46 @@ case "$pid" in *[1-9]*) ;; *) exit 1 ;; esac
 kill -0 "$pid" || exit 1
 exec "/proc/$pid/exe" -V' '{commands: [$command]}')
 
-declare -a generations=() observed_stale=() attested=() confirmed=() commands=() instances=()
-first_state_deadline=$(($(date +%s%3N) + 60000))
-known_fleets=
+declare -a observed_stale=() attested=() confirmed=() commands=() instances=()
+state_deadline=$(($(date +%s%3N) + 60000))
+backoff=1000
 while :; do
-  if ! read_worker_state; then
-    echo '::error::failed authenticated GET /v1/state' >&2; exit 1
+  fresh_state=0
+  if [[ ! -s $dir/state ]] || (( $(date +%s%3N) < state_deadline )); then
+    status=0
+    read_worker_state "$state_deadline" || status=$?
+    if (( status != 0 )); then
+      remaining=$((state_deadline - $(date +%s%3N)))
+      if (( status != 75 || remaining <= backoff )); then
+        echo '::error::failed authenticated GET /v1/state within verification deadline' >&2; exit 1
+      fi
+      sleep "$(seconds "$backoff")"
+      if (( backoff < 4000 )); then backoff=$((backoff * 2)); fi
+      continue
+    fi
+    fresh_state=1
   fi
+  backoff=1000
   projection=$(worker_projection) || { echo '::error::invalid worker rollout state' >&2; exit 1; }
   if jq -e 'any(.[]; .rollout == null)' <<<"$projection" >/dev/null; then
-    if [[ -n $known_fleets ]] || (( $(date +%s%3N) >= first_state_deadline )); then
-      echo '::error::missing rollout state for an expected worker fleet' >&2; exit 1
+    remaining=$((state_deadline - $(date +%s%3N)))
+    if (( remaining <= 0 )); then
+      echo '::error::missing rollout state for an expected worker fleet generation' >&2; exit 1
     fi
-    sleep 5
+    if (( remaining > 5000 )); then remaining=5000; fi
+    sleep "$(seconds "$remaining")"
     continue
   fi
-  fleet_names=$(jq -c 'map(.name)' <<<"$projection")
-  if [[ -n $known_fleets && $fleet_names != "$known_fleets" ]]; then
-    echo '::error::worker fleet mapping changed during verification' >&2; exit 1
-  fi
-  known_fleets=$fleet_names
-  rows=$(jq -r '.[] | [.name, .rollout.stale, .rollout.deadlineUnixMillis, .rollout.firstReplacementDeadlineUnixMillis, (.rollout.generation | @json), (.rollout.currentWorkers | @json), (.rollout.stalled // false | @json)] | @tsv' <<<"$projection")
+  rows=$(jq -r '.[] | [.name, .rollout.stale, .rollout.deadlineTime, .overall, .first, (.ids | @json), (.rollout.stalled // false | @json)] | @tsv' <<<"$projection")
   outstanding=0
   reread=0
   fleet_index=0
   next_deadline=9007199254740991
-  while IFS=$'\t' read -r fleet stale overall first generation ids stalled; do
+  while IFS=$'\t' read -r fleet stale deadline_time overall first ids stalled; do
     index=$fleet_index
     fleet_index=$((fleet_index + 1))
-    if [[ ${generations[index]:-} != "$generation" ]]; then
-      generations[index]=$generation
-      observed_stale[index]=
-      attested[index]=
-      confirmed[index]=
-      commands[index]=
-      instances[index]=
-    fi
-    if [[ -n ${attested[index]} && -z ${confirmed[index]} ]]; then
+    : "${observed_stale[index]:=}" "${attested[index]:=}" "${confirmed[index]:=}" "${commands[index]:=}" "${instances[index]:=}"
+    if (( fresh_state != 0 )) && [[ -n ${attested[index]} && -z ${confirmed[index]} ]]; then
       if jq -e --arg id "${attested[index]}" 'index($id) != null' <<<"$ids" >/dev/null; then
         confirmed[index]=1
       else
@@ -410,10 +438,10 @@ while :; do
     fi
     now=$(date +%s%3N)
     if (( now >= overall )); then
-      echo "::error::worker rollout deadline elapsed for $fleet (stale=$stale deadlineUnixMillis=$overall)" >&2; exit 1
+      echo "::error::worker rollout deadline elapsed for $fleet (stale=$stale deadline=$deadline_time)" >&2; exit 1
     fi
-    if [[ -z ${attested[index]} ]] && (( now >= first )); then
-      echo "::error::first replacement did not attest the expected running version $expected for $fleet before firstReplacementDeadlineUnixMillis=$first" >&2; exit 1
+    if [[ $ids == '[]' && -z ${confirmed[index]} ]] && (( now >= first )); then
+      echo "::error::first replacement did not complete for $fleet before first replacement deadline" >&2; exit 1
     fi
     if [[ -z ${attested[index]} ]]; then
       if ! jq -e --arg id "${instances[index]}" 'index($id) != null' <<<"$ids" >/dev/null; then
@@ -423,9 +451,8 @@ while :; do
         instances[index]=$(jq -r --arg last "${instances[index]}" 'sort | (map(select(. > $last)) | first) // first // ""' <<<"$ids")
       fi
       instance=${instances[index]}
-      attestation_deadline=$((first < overall ? first : overall))
       probe_deadline=$((now + 5000))
-      if (( attestation_deadline < probe_deadline )); then probe_deadline=$attestation_deadline; fi
+      if (( overall < probe_deadline )); then probe_deadline=$overall; fi
       end=$(((probe_deadline + 999) / 1000))
       if [[ -n $instance && -z ${commands[index]} ]]; then
         aws_status=0
@@ -447,7 +474,7 @@ while :; do
             *)
               commands[index]=
               now=$(date +%s%3N)
-              if [[ $status == Success ]] && (( now < first && now < overall )) &&
+              if [[ $status == Success ]] && (( now < overall )) &&
                 jq -e --arg expected "gang $expected" '.ResponseCode == 0 and (.StandardOutputContent | type == "string" and rtrimstr("\n") == $expected)' <<<"$invocation" >/dev/null; then
                 attested[index]=$instance
                 reread=1
@@ -461,23 +488,24 @@ while :; do
     fi
     if [[ -z ${attested[index]} ]]; then
       outstanding=1
-      if (( first < next_deadline )); then next_deadline=$first; fi
+      if [[ $ids == '[]' ]] && (( first < next_deadline )); then next_deadline=$first; fi
     fi
     if (( overall < next_deadline )); then next_deadline=$overall; fi
     if [[ $mode == --follow-workers ]]; then outstanding=1; fi
   done <<<"$rows"
+  state_deadline=$next_deadline
   if (( reread != 0 )); then continue; fi
   if (( outstanding == 0 )); then
-    while IFS=$'\t' read -r fleet stale overall _; do
+    while IFS=$'\t' read -r fleet stale deadline_time _; do
       if (( stale == 0 )); then
         echo "Worker rollout $fleet: stale=0"
       else
-        echo "Worker rollout in progress for $fleet: stale=$stale deadlineUnixMillis=$overall"
+        echo "Worker rollout in progress for $fleet: stale=$stale deadline=$deadline_time"
       fi
     done <<<"$rows"
     break
   fi
   remaining=$((next_deadline - $(date +%s%3N)))
   if (( remaining > 5000 )); then remaining=5000; fi
-  if (( remaining > 0 )); then sleep "$(printf '%d.%03d' "$((remaining / 1000))" "$((remaining % 1000))")"; fi
+  if (( remaining > 0 )); then sleep "$(seconds "$remaining")"; fi
 done

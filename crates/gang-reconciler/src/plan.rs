@@ -233,8 +233,6 @@ pub enum Action {
         /// Exact standby session to activate.
         standby: WorkerId,
     },
-    /// Reports a replacement which has not safely drained within its configured wait.
-    RolloutStalled(InstanceId),
     /// Resumes an owned physical drain before buying capacity.
     CancelDrain(WorkerId, NeedCause),
     /// Terminates an instance; the provisioner lowers desired capacity itself.
@@ -268,7 +266,7 @@ impl Action {
                     detail: None,
                 }
             }
-            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) | Self::RolloutStalled(_) => {
+            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) => {
                 return None;
             }
             Self::CancelDrain(worker, _) => ScalingEventKind::DrainCancelled {
@@ -288,7 +286,7 @@ impl Action {
             Self::Withdraw { .. } => ScalingCause::Demand,
             Self::StartDrain { reason, .. } => (*reason).into(),
             Self::SwapInstance { .. } => ScalingCause::VersionSkew,
-            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) | Self::RolloutStalled(_) => {
+            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) => {
                 return None;
             }
             Self::Terminate { cause, .. } => (*cause).into(),

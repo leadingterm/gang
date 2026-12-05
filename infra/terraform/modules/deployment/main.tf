@@ -227,7 +227,7 @@ module "controller" {
   cache_bucket_arn              = module.storage.cache_bucket_arn
   ca_key_arn                    = module.storage.ca_key_arn
   events_queue_arn              = var.aws_events_enabled ? aws_sqs_queue.events[0].arn : null
-  worker_fleet_names            = module.worker_fleet.asg_names
+  worker_fleet_names            = module.worker_fleet.declared_asg_names
   secret_parameters             = merge(var.controller_secret_parameters, local.database_secret_parameters)
   secret_parameters_kms_key_arn = var.controller_secret_parameters_kms_key_arn
   tags                          = var.tags
@@ -273,8 +273,11 @@ module "load_balancer" {
 
 
 resource "aws_cloudwatch_metric_alarm" "worker_rollout" {
-  for_each            = toset([for fleet in var.fleets : fleet.name])
-  alarm_name          = "${var.name}-${each.key}-worker-rollout-stalled"
+  for_each = {
+    for dimensions in setproduct([for fleet in var.fleets : fleet.name], ["drain_deadline", "rollout_deadline", "surge_disabled"]) :
+    "${dimensions[0]}/${dimensions[1]}" => { fleet = dimensions[0], reason = dimensions[1] }
+  }
+  alarm_name          = "${var.name}-${each.value.fleet}-worker-rollout-${each.value.reason}"
   alarm_description   = "Worker rollout has stale members and exceeded its overall or drain deadline. Read Gang /v1/state for the reason and affected member."
   namespace           = "Gang/${var.name}"
   metric_name         = "gang.control.worker.rollout_stalled"
@@ -284,7 +287,7 @@ resource "aws_cloudwatch_metric_alarm" "worker_rollout" {
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "missing"
-  dimensions          = { fleet = each.key }
+  dimensions          = each.value
   tags                = var.tags
 }
 
@@ -292,6 +295,7 @@ module "worker_fleet" {
   source = "../worker-fleet"
 
   name_prefix                             = "${var.name}-worker"
+  controller_rollout_ready                = module.controller.worker_rollout_ready
   subnet_ids                              = module.network.private_subnet_ids
   security_group_id                       = module.network.worker_security_group_id
   cache_bucket_arn                        = module.storage.cache_bucket_arn

@@ -992,6 +992,7 @@ impl Scheduler {
             .retain_drains(now, grace, census, &mut self.workers);
         for worker in cleared {
             self.workers.reserve_dispatch_slot(worker);
+            self.workers.exclude_from_dispatch(worker);
         }
     }
 
@@ -1038,8 +1039,7 @@ impl Scheduler {
                             && worker.instance.as_ref() != instance
                             && worker.is_compatible()
                             && worker.drain.is_standby()
-                            && !worker.drain.is_draining()
-                            && !worker.drain.is_cordoned()
+                            && worker.drain.can_take_slot()
                             && !worker.drain.is_paused()
                             && !worker.has_disk_hold()
                     })
@@ -2043,6 +2043,7 @@ mod tests {
         )]);
         scheduler.retain_drains(now(5).tick, Duration::from_secs(1), &remaining);
         scheduler.retain_drains(now(7).tick, Duration::from_secs(1), &remaining);
+        scheduler.on_worker_lost(now(8), new, &mut effects);
         assert!(
             scheduler
                 .workers()
@@ -2051,6 +2052,104 @@ mod tests {
                 .drain
                 .blocks_assignment()
         );
+    }
+
+    fn register_at_limit() -> (Scheduler, Vec<WorkerKey>, Effects) {
+        let catalog = two_fleet_catalog();
+        register_twelve_plus_surge(make_scheduler(&catalog, default_policy()))
+    }
+
+    fn register_twelve_plus_surge(
+        mut scheduler: Scheduler,
+    ) -> (Scheduler, Vec<WorkerKey>, Effects) {
+        scheduler.set_dispatch_limits(&[12, 12]).expect("limits");
+        let mut effects = Effects::new();
+        let workers = (0..13)
+            .map(|index| {
+                scheduler
+                    .register(
+                        now(0),
+                        worker_reg("small", &format!("host-{index}"), index, 8_000, 16, 20),
+                        &mut effects,
+                    )
+                    .expect("worker")
+            })
+            .collect();
+        (scheduler, workers, effects)
+    }
+
+    fn dispatchable(scheduler: &Scheduler, workers: &[WorkerKey]) -> usize {
+        workers
+            .iter()
+            .filter(|&&worker| {
+                scheduler
+                    .workers()
+                    .get(worker)
+                    .is_some_and(|worker| !worker.drain.blocks_assignment())
+            })
+            .count()
+    }
+
+    #[test]
+    fn successor_promotes_only_twelve_of_thirteen_registrations() {
+        let (mut old, _, mut effects) = register_at_limit();
+        let mut drain = ControllerDrain::default();
+        old.hand_off(now(1), true, &mut drain, &mut effects)
+            .expect("handoff");
+        assert!(drain.complete);
+        let catalog = two_fleet_catalog();
+        let successor =
+            Scheduler::new(default_policy(), &catalog, old.into_learned()).expect("successor");
+        let (scheduler, workers, _) = register_twelve_plus_surge(successor);
+        assert_eq!(dispatchable(&scheduler, &workers), 12);
+        assert_eq!(dispatchable(&scheduler, &workers[12..]), 0);
+    }
+
+    #[test]
+    fn scale_in_drain_promotes_standby_at_twelve() {
+        let (mut scheduler, workers, mut effects) = register_at_limit();
+        let (fleet, instance) = (
+            FleetName::try_new("small").expect("fleet"),
+            InstanceId::try_new("host-0").expect("instance"),
+        );
+        scheduler
+            .set_draining(now(1), &fleet, &instance, true, &mut effects)
+            .expect("drain");
+        assert_eq!(dispatchable(&scheduler, &workers), 12);
+        assert_eq!(dispatchable(&scheduler, &workers[12..]), 1);
+    }
+
+    #[test]
+    fn cancelling_a_drain_reacquires_a_slot_at_twelve() {
+        let (mut scheduler, workers, mut effects) = register_at_limit();
+        let (fleet, instance) = (
+            FleetName::try_new("small").expect("fleet"),
+            InstanceId::try_new("host-0").expect("instance"),
+        );
+        scheduler
+            .set_draining(now(1), &fleet, &instance, true, &mut effects)
+            .expect("drain");
+        scheduler
+            .set_draining(now(2), &fleet, &instance, false, &mut effects)
+            .expect("cancel drain");
+        assert_eq!(dispatchable(&scheduler, &workers), 12);
+        assert_eq!(dispatchable(&scheduler, &workers[..1]), 0);
+    }
+
+    #[test]
+    fn reconnect_on_an_active_instance_does_not_consume_another_host_slot() {
+        let (mut scheduler, mut workers, mut effects) = register_at_limit();
+        let reconnected = scheduler
+            .register(
+                now(1),
+                worker_reg("small", "host-0", 42, 8_000, 16, 20),
+                &mut effects,
+            )
+            .expect("reconnect");
+        workers[0] = reconnected;
+        assert_eq!(dispatchable(&scheduler, &workers), 12);
+        assert_eq!(dispatchable(&scheduler, &workers[..1]), 1);
+        assert_eq!(dispatchable(&scheduler, &workers[12..]), 0);
     }
 
     fn exec_req(name: &str, digest_seed: &[u8], priority: i32) -> AdmissionRequest {

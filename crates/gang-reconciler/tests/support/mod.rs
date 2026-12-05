@@ -525,7 +525,6 @@ impl Harness {
                             .standby = false;
                     }
                 }
-                Action::RolloutStalled(_) => {}
                 Action::CancelDrain(worker, _) => {
                     if let Some(instance) = worker.instance_name() {
                         self.set_draining(instance, false)

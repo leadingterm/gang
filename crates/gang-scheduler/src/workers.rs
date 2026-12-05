@@ -56,6 +56,7 @@ impl DrainSources {
     const CONTROLLER: u8 = 1 << 3;
     const PAUSED: u8 = 1 << 4;
     const STANDBY: u8 = 1 << 5;
+    const PROVIDER_ABSENT: u8 = 1 << 6;
 
     /// Returns `true` when any drain source (`going_away`, `instance`, or `controller`) is active.
     #[must_use]
@@ -81,8 +82,8 @@ impl DrainSources {
         (self.0 & Self::STANDBY) != 0
     }
 
-    fn can_take_slot(self) -> bool {
-        !self.is_draining() && !self.is_cordoned()
+    pub(crate) fn can_take_slot(self) -> bool {
+        !self.is_draining() && !self.is_cordoned() && self.0 & Self::PROVIDER_ABSENT == 0
     }
 
     /// Returns `true` when the worker sent `GoingAway`.
@@ -635,6 +636,14 @@ impl WorkerRegistry {
             return;
         };
         worker.drain.set(DrainSources::STANDBY, true);
+    }
+
+    pub(crate) fn exclude_from_dispatch(&mut self, key: WorkerKey) {
+        if !self.dispatch_limits.is_empty()
+            && let Some(worker) = self.get_mut(key)
+        {
+            worker.drain.set(DrainSources::PROVIDER_ABSENT, true);
+        }
     }
 
     pub(crate) fn fill_dispatch_slots(

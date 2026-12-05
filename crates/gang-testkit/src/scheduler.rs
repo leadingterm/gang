@@ -189,6 +189,8 @@ fn refusal(error: &PortError) -> http::Response<ApiResponseBody> {
 pub struct Controller {
     /// Action policy passed to the controller.
     pub actions: Arc<gang_config::ActionsConfig>,
+    /// Per-fleet dispatch limits received at controller startup.
+    pub dispatch_limits: Vec<u32>,
     /// The gates and the Gang API.
     services: Arc<dyn Services>,
     observations: gang_spi::ObservationSink,
@@ -1086,6 +1088,7 @@ impl SchedulerPort for FakeScheduler {
         } = worker;
         let controller = Controller {
             actions: Arc::clone(&spec.actions),
+            dispatch_limits: spec.dispatch_limits.to_vec(),
             services: Arc::new(Gates {
                 public: public_gate,
                 worker: worker_gate,

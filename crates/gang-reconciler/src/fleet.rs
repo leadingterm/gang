@@ -71,8 +71,6 @@ pub struct FleetPass {
     /// Sorted physical instances owned by a draining previous engine. They count as live,
     /// but provide no usable or booting capacity and may not be selected for termination.
     pub handover_protected: Vec<gang_types::InstanceId>,
-    /// A replacement drain that exceeded the bound in this pass, if any.
-    pub stalled_drain: Option<InstanceId>,
     /// The leader's observed rollout progress, when generation is known.
     pub rollout: Option<FleetRollout>,
 }
@@ -117,7 +115,6 @@ impl FleetPass {
             outlook: FleetOutlook::default(),
             past_boot_grace: Vec::new(),
             handover_protected: Vec::new(),
-            stalled_drain: None,
             rollout: None,
         }
     }

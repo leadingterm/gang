@@ -37,10 +37,14 @@ tofu() {
   if [[ $CASE == sqlite_lb ]]; then targets='["arn:one"]'; fi
   if [[ $CASE == sqlite_worker ]]; then workers='["worker-one"]'; fi
   if [[ $CASE == worker_groups ]]; then workers='["worker-one","worker-one-on-demand","worker-two","worker-two-on-demand"]'; fi
-  printf '{"endpoint":"https://gang.example.com","region":"region-1","gang_toml":"fixture config","controller_instance_id":"i-one","controller_count":%s,"controller_service_name":%s,"controller_cluster_name":%s,"controller_task_definition_arn":%s,"controller_capacity_asg_name":%s,"controller_stop_timeout_seconds":%s,"controller_target_group_arns":%s,"asg_names":%s}\n' "$count" "$service" "$cluster" "$definition" "$capacity" "$stop_timeout" "$targets" "$workers"
+  local fleets
+  fleets=$(jq -c 'if length == 0 then {} else {"worker-one": {asg_names: [.[0]], generation: "lt-one:8"}} +
+    (if length == 4 then {"worker-two-on-demand": {asg_names: [.[2], .[3]], generation: "lt-two:9,lt-two:9"}}
+      elif length == 2 then {"worker-two": {asg_names: [.[1]], generation: "lt-two:9"}} else {} end) end' <<<"$workers")
+  printf '{"endpoint":"https://gang.example.com","region":"region-1","gang_toml":"fixture config","controller_instance_id":"i-one","controller_count":%s,"controller_service_name":%s,"controller_cluster_name":%s,"controller_task_definition_arn":%s,"controller_capacity_asg_name":%s,"controller_stop_timeout_seconds":%s,"controller_target_group_arns":%s,"asg_names":%s,"worker_fleets":%s}\n' "$count" "$service" "$cluster" "$definition" "$capacity" "$stop_timeout" "$targets" "$workers" "$fleets"
 }
 timeout() {
-  if [[ $* == '--signal=KILL 5 gang get' ]]; then gang get; return; fi
+  if [[ $1 == --signal=KILL && $3 == gang && $4 == get ]]; then gang get; return; fi
   [[ $1 == --signal=KILL && $2 -gt 0 && $3 == aws && $4 == --cli-connect-timeout && $5 == "$2" && $6 == --cli-read-timeout && $7 == "$2" ]] || return 1
   if [[ $CASE == cli_timeout ]]; then
     echo 'fixture CLI timed out' >&2
@@ -203,7 +207,7 @@ openssl() {
   esac
 }
 worker_state() {
-  local now stale=2 first=10000 overall=20000 ids='["i-first"]' stalled=null generation='opaque generation' second_stale=0 second_first=10000 second_ids='[]'
+  local now stale=2 first=10000 overall=20000 ids='["i-first"]' stalled=null generation='lt-one:8' second_stale=0 second_first=10000 second_ids='[]'
   now=$(<"$CLOCK")
   case $CASE in
     worker_zero) stale=0; first=0; overall=0 ;;
@@ -215,39 +219,48 @@ worker_state() {
       if [[ -e $PENDING_MARKER-state-read ]]; then stale=0; ids='["i-other"]'; else : >"$PENDING_MARKER-state-read"; fi ;;
     worker_first_timeout) ids='[]' ;;
     worker_elapsed) overall=0 ;;
-    worker_stalled) stalled='{"reason":"replacement failed","instance":"i-first"}' ;;
+    worker_stalled) stalled='{"reason":"DRAIN_DEADLINE","instance":"instances/i-first"}' ;;
     worker_replaced) if (( now > 0 )); then ids='["i-next"]'; fi ;;
-    worker_follow|sqlite_worker) if (( now >= 15 )); then stale=0; fi ;;
+    worker_follow|worker_late_follow|sqlite_worker) if (( now >= 15 )); then stale=0; fi ;;
     worker_missing) echo '{"fleets":[]}'; return ;;
     worker_initial_wait) if (( now == 0 )); then echo '{"fleets":[]}'; return; fi ;;
     worker_groups) second_stale=1; second_ids='["i-second"]' ;;
     worker_parallel) first=20000; ids='[]'; second_stale=1; second_first=4000; second_ids='["i-second"]'; if (( now >= 8 )); then ids='["i-first"]'; fi ;;
-    worker_generation) if (( now > 0 )); then generation='new generation'; ids='["i-next"]'; fi ;;
+    worker_generation) if (( now > 0 )); then generation='lt-one:9'; ids='["i-next"]'; fi ;;
+    worker_preapply_zero) if (( now == 0 )); then generation='lt-one:7'; stale=0; fi ;;
   esac
   jq -nc --arg generation "$generation" --argjson stale "$stale" --argjson first "$first" --argjson overall "$overall" \
     --argjson ids "$ids" --argjson stalled "$stalled" --argjson second_stale "$second_stale" --argjson second_first "$second_first" --argjson second_ids "$second_ids" '
-    def fleet($name; $count; $start; $workers; $stall): {name: ("fleets/" + $name), rollout: {
-      generation: $generation, stale: $count, deadlineUnixMillis: $overall, replacementRequired: ($start > 0),
-      firstReplacementDeadlineUnixMillis: $start, currentWorkers: $workers, stalled: $stall}};
-    {fleets: [fleet("worker-one"; $stale; $first; $ids; $stalled), fleet("worker-two"; 0; 0; []; null),
-      fleet((if $second_first == 4000 then "worker-two" else "worker-two-on-demand" end); $second_stale; $second_first; $second_ids; null)]
+    def timestamp: (. / 1000 | strftime("%Y-%m-%dT%H:%M:%S.000Z"));
+    def fleet($name; $gen; $count; $start; $workers; $stall): {name: ("fleets/" + $name), rollout: {
+      generation: $gen, stale: $count, deadlineTime: ($overall | timestamp), replacementRequired: ($start > 0),
+      firstReplacementDeadlineTime: ($start | timestamp), currentInstances: ($workers | map("instances/" + .)), stalled: $stall}};
+    {fleets: [fleet("worker-one"; $generation; $stale; $first; $ids; $stalled), fleet("worker-two"; "lt-two:9"; 0; 0; []; null),
+      (if $second_first == 4000 then fleet("worker-two"; "lt-two:9"; $second_stale; $second_first; $second_ids; null)
+       else fleet("worker-two-on-demand"; "lt-two:9,lt-two:9"; $second_stale; $second_first; $second_ids; null) end)]
       | if $second_first == 4000 then del(.[1]) else . end}'
 }
 curl() {
   if [[ $* == *'/v1/state' ]]; then
     printf '%s\n' "$*" >>"$CURL_CALLS"
-    [[ $* != *fixture-secret-token* && $* != *--insecure* && $* == "--disable --fail --silent --show-error --proto =https --max-time 5 "* ]] || return 1
+    [[ $* != *fixture-secret-token* && $* != *--insecure* && $* == "--disable --fail --silent --show-error --proto =https --max-time "* ]] || return 1
     shift 8
     if [[ $CASE == sqlite_worker ]]; then
       [[ $1 == --cacert && $(<"$2") == 'fixture certificate' && $3 == --capath && $4 == "${2%/*}" ]] || return 1
       shift 4
     fi
-    [[ $# == 5 && $1 == --header && $2 == @- && $3 == --output && $5 == https://gang.example.com/v1/state ]] || return 1
+    [[ $# == 7 && $1 == --write-out && $2 == '%{http_code}' ]] || return 1
+    shift 2
+    [[ $1 == --header && $2 == @- && $3 == --output && $5 == https://gang.example.com/v1/state ]] || return 1
     local header
     IFS= read -r header && [[ $header == 'Authorization: Bearer fixture-secret-token' ]] || return 1
-    if [[ $CASE == worker_denied ]]; then return 22; fi
+    if [[ $CASE == worker_denied ]]; then printf 403; return 22; fi
+    if [[ $CASE == worker_transient && ! -e $PENDING_MARKER-transient ]]; then
+      : >"$PENDING_MARKER-transient"; printf 503; return 22
+    fi
     worker_state >"$4"
-    return
+    printf 200
+    return 0
   fi
   [[ ${1-} == --fail && ${2-} == --silent && ${3-} == --show-error && ${4-} == --connect-timeout && ${5-} == 10 && ${6-} == --max-time && ${7-} == 20 && ${8-} == --retry && ${9-} == 12 && ${10-} == --retry-delay && ${11-} == 5 && ${12-} == --retry-all-errors && ${13-} == --retry-max-time && ${14-} == 120 ]] || return 1
   local trusted=0
@@ -372,16 +385,17 @@ for CASE in healthy long_rollout invalid_stop_timeout task_unhealthy task_health
   [[ $(<"$CLOCK") == 3060 ]]
 done
 
-for CASE in worker_zero worker_zero_completed worker_zero_before_attestation worker_zero_after_attestation worker_zero_wrong_attestation worker_first_timeout worker_elapsed worker_stalled worker_deferred worker_follow worker_follow_timeout worker_missing worker_initial_wait worker_pending worker_replaced worker_groups worker_parallel worker_generation worker_registration worker_bad_version worker_denied worker_no_credentials sqlite_worker; do
+for CASE in worker_zero worker_zero_completed worker_zero_before_attestation worker_zero_after_attestation worker_zero_wrong_attestation worker_first_timeout worker_elapsed worker_stalled worker_deferred worker_follow worker_follow_timeout worker_missing worker_initial_wait worker_pending worker_replaced worker_groups worker_parallel worker_generation worker_registration worker_bad_version worker_denied worker_no_credentials sqlite_worker worker_late_hosted worker_late_follow worker_preapply_zero worker_transient; do
   : >"$CALLS"
   : >"$CURL_CALLS"
   : >"$SLEEPS"
   : >"$TIMEOUTS"
   echo 0 >"$CLOCK"
+  case $CASE in worker_late_hosted|worker_late_follow) echo 11 >"$CLOCK" ;; esac
   rm -f "$PENDING_MARKER"-*
   step="$scratch/worker-step"
   case $CASE in
-    worker_zero_completed|worker_first_timeout|worker_follow|worker_follow_timeout|worker_generation|sqlite_worker)
+    worker_zero_completed|worker_first_timeout|worker_follow|worker_follow_timeout|worker_generation|worker_late_follow|sqlite_worker)
       printf '%s\n' '.gang/infra/scripts/verify-deployment.sh --follow-workers' >"$scratch/follow-step"
       step="$scratch/follow-step" ;;
   esac
@@ -391,17 +405,20 @@ for CASE in worker_zero worker_zero_completed worker_zero_before_attestation wor
     echo "unexpected token or controller query: $CASE" >&2; exit 1
   fi
   case $CASE in
-    worker_first_timeout|worker_bad_version)
+    worker_first_timeout)
       [[ $status != 0 && $(<"$CLOCK") == 10 ]]
-      grep -F 'first replacement did not attest' "$scratch/out" >/dev/null ;;
-    worker_elapsed|worker_follow_timeout|worker_generation)
+      grep -F 'first replacement did not complete' "$scratch/out" >/dev/null ;;
+    worker_generation)
+      [[ $status != 0 && $(<"$CLOCK") == 20 ]]
+      grep -F 'missing rollout state for an expected worker fleet generation' "$scratch/out" >/dev/null
+      ! grep -F -- '--instance-ids i-next ' "$CALLS" >/dev/null ;;
+    worker_elapsed|worker_follow_timeout|worker_bad_version)
       [[ $status != 0 ]]
       grep -F 'worker rollout deadline elapsed for fleets/worker-one' "$scratch/out" >/dev/null
-      if [[ $CASE == worker_follow_timeout || $CASE == worker_generation ]]; then [[ $(<"$CLOCK") == 20 ]]; fi
-      if [[ $CASE == worker_generation ]]; then grep -F -- '--instance-ids i-next ' "$CALLS" >/dev/null; fi ;;
+      if [[ $CASE != worker_elapsed ]]; then [[ $(<"$CLOCK") == 20 ]]; fi ;;
     worker_stalled)
       [[ $status != 0 && ! -s $CALLS ]]
-      grep -F 'worker rollout stalled for fleets/worker-one: {"reason":"replacement failed","instance":"i-first"}' "$scratch/out" >/dev/null ;;
+      grep -F 'worker rollout stalled for fleets/worker-one: {"reason":"DRAIN_DEADLINE","instance":"instances/i-first"}' "$scratch/out" >/dev/null ;;
     worker_missing)
       [[ $status != 0 && $(<"$CLOCK") == 60 && ! -s $CALLS ]]
       grep -F 'missing rollout state for an expected worker fleet' "$scratch/out" >/dev/null ;;
@@ -424,7 +441,7 @@ for CASE in worker_zero worker_zero_completed worker_zero_before_attestation wor
       grep -F 'Worker rollout fleets/worker-one: stale=0' "$scratch/out" >/dev/null ;;
     worker_deferred)
       [[ ! -s $SLEEPS && $(grep -c 'ssm send-command' "$CALLS") == 1 && $(wc -l <"$CURL_CALLS") -eq 2 ]]
-      grep -F 'Worker rollout in progress for fleets/worker-one: stale=2 deadlineUnixMillis=20000' "$scratch/out" >/dev/null ;;
+      grep -F 'Worker rollout in progress for fleets/worker-one: stale=2 deadline=1970-01-01T00:00:20.000Z' "$scratch/out" >/dev/null ;;
     worker_follow|sqlite_worker)
       [[ $(<"$CLOCK") == 15 && $(grep -c 'ssm send-command' "$CALLS") == 1 ]]
       grep -F 'Worker rollout fleets/worker-one: stale=0' "$scratch/out" >/dev/null
@@ -443,5 +460,13 @@ for CASE in worker_zero worker_zero_completed worker_zero_before_attestation wor
       [[ $(sed -n '1p' "$CALLS") == *'--instance-ids i-second '* ]]
       grep -F -- '--instance-ids i-first ' "$CALLS" >/dev/null ;;
     worker_registration) [[ $(<"$CLOCK") == 5 && $(grep -c 'ssm send-command' "$CALLS") == 2 ]] ;;
+    worker_late_hosted|worker_late_follow|worker_preapply_zero|worker_transient)
+      [[ $(grep -c 'ssm send-command' "$CALLS") == 1 ]]
+      case $CASE in
+        worker_late_follow) grep -F 'Worker rollout fleets/worker-one: stale=0' "$scratch/out" >/dev/null ;;
+        worker_preapply_zero) [[ $(<"$CLOCK") == 5 ]] ;;
+        worker_transient) [[ $(<"$CLOCK") == 1 ]] ;;
+        *) [[ $(<"$CLOCK") == 11 ]] ;;
+      esac ;;
   esac
 done

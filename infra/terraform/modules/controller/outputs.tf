@@ -38,6 +38,13 @@ output "service_name" {
   value       = local.service_shape ? aws_ecs_service.controller[0].name : null
 }
 
+output "worker_rollout_ready" {
+  description = "The new ECS revision is steady, or the sole SQLite controller owns the state disk."
+  value = local.service_shape ? (
+    aws_ecs_service.controller[0].task_definition == aws_ecs_task_definition.controller[0].arn
+  ) : aws_volume_attachment.state[0].instance_id == aws_instance.this[0].id
+}
+
 output "cluster_name" {
   description = "ECS cluster name, or null for the instance shape."
   value       = local.service_shape ? aws_ecs_cluster.controller[0].name : null

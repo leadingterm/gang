@@ -130,19 +130,10 @@ fn rollout_at_cap_waits_for_connected_standby_and_observed_removal() -> TestResu
     harness.run();
     harness.advance(max_drain_wait);
     let stalled = harness.run();
-    assert!(stalled.iter().any(
-        |step| matches!(&step.action, Action::RolloutStalled(instance) if instance == &victim)
-    ));
     assert!(stalled.iter().all(|step| !matches!(
         step.action,
         Action::Terminate { .. } | Action::ScaleOut { .. }
     )));
-    assert!(
-        harness
-            .run()
-            .iter()
-            .all(|step| !matches!(step.action, Action::RolloutStalled(_)))
-    );
 
     harness.set_running(victim.as_str(), 0)?;
     assert_termination_mode(
@@ -173,6 +164,79 @@ fn current_generation_at_cap_needs_no_rollout() -> TestResult {
     harness.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Current;
     harness.set_running("current", 1)?;
     assert!(harness.run().is_empty());
+    Ok(())
+}
+
+#[test]
+fn spot_loss_of_last_stale_withdraws_unlaunched_capacity_without_removing_standby() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(2, NonZeroU32::new(2).unwrap())?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for name in ["old", "current", "surge"] {
+        serve(&mut harness, name, secs(60))?;
+    }
+    let supply = harness.supply_mut(X86)?;
+    supply.target_generation = Some("next".to_owned());
+    supply
+        .instances
+        .retain(|member| member.id.as_str() != "old");
+    for member in &mut supply.instances {
+        member.generation = InstanceGeneration::Current;
+    }
+    harness.disconnect("old")?;
+    harness
+        .snapshot
+        .workers
+        .last_mut()
+        .unwrap()
+        .placement
+        .standby = true;
+    harness.set_desired_capacity(X86, 3);
+    harness.supply_mut(X86)?.requested = Some(3);
+    let steps = harness.run();
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step.action, Action::Withdraw { from: 3, to: 2 })),
+        "must withdraw unlaunched surplus: {steps:?}"
+    );
+    assert_eq!(harness.supply(X86)?.instances.len(), 2);
+    assert_eq!(harness.supply(X86)?.desired, 2);
+    Ok(())
+}
+
+#[test]
+fn live_surplus_standby_is_drained_not_withdrawn() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for name in ["current", "surge"] {
+        serve(&mut harness, name, secs(60))?;
+    }
+    let supply = harness.supply_mut(X86)?;
+    supply.target_generation = Some("next".to_owned());
+    for member in &mut supply.instances {
+        member.generation = InstanceGeneration::Current;
+    }
+    harness
+        .snapshot
+        .workers
+        .last_mut()
+        .unwrap()
+        .placement
+        .standby = true;
+    harness.set_desired_capacity(X86, 2);
+    harness.supply_mut(X86)?.requested = Some(2);
+    let steps = harness.run();
+    assert!(steps.iter().any(|step| matches!(&step.action, Action::StartDrain { worker, .. } if worker.instance_name() == Some("surge"))));
+    assert!(steps.iter().all(|step| !matches!(
+        step.action,
+        Action::Withdraw { .. } | Action::Terminate { .. }
+    )));
+    assert_termination_mode(&harness.run(), "surge", TerminationMode::ScaleIn);
+    assert_eq!(harness.supply(X86)?.desired, 1);
     Ok(())
 }
 
@@ -1104,7 +1168,6 @@ enum Change {
 fn changes(steps: &[PlanStep]) -> Vec<Change> {
     steps
         .iter()
-        .filter(|step| !matches!(step.action, Action::RolloutStalled(_)))
         .map(|step| match &step.action {
             Action::ScaleOut { from, to, need, .. } => Change::Scale(step.fleet, *from, *to, *need),
             Action::Withdraw { from, to } => Change::Withdraw(step.fleet, *from, *to),
@@ -1128,7 +1191,6 @@ fn changes(steps: &[PlanStep]) -> Vec<Change> {
             Action::ReplaceInstance(instance) | Action::SwapInstance { instance, .. } => {
                 Change::Replace(step.fleet, instance.as_str().to_owned())
             }
-            Action::RolloutStalled(_) => unreachable!("filtered observability step"),
         })
         .collect()
 }

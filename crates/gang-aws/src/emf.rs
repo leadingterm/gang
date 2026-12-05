@@ -106,6 +106,8 @@ struct Record<'a> {
     aggregation: Aggregation,
     #[serde(flatten)]
     dimensions: BTreeMap<&'a str, &'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance: Option<&'a str>,
     #[serde(flatten)]
     value: BTreeMap<&'a str, Sample>,
 }
@@ -296,7 +298,7 @@ impl<W: Write> Batch<'_, W> {
         aggregation: Aggregation,
         value: Option<Sample>,
     ) -> io::Result<()> {
-        let Some(dimensions) = dimensions(attributes) else {
+        let Some(identity) = series_identity(metric.name(), attributes) else {
             self.drop_series(metric.name(), DropReason::InvalidDimensions);
             return Ok(());
         };
@@ -308,7 +310,7 @@ impl<W: Write> Batch<'_, W> {
             time,
             metric.name(),
             cloudwatch_unit(metric.unit()),
-            dimensions,
+            identity,
             aggregation,
             value,
         )
@@ -319,7 +321,7 @@ impl<W: Write> Batch<'_, W> {
         time: SystemTime,
         name: &str,
         unit: &'static str,
-        dimensions: BTreeMap<&str, &str>,
+        identity: SeriesIdentity<'_>,
         aggregation: Aggregation,
         value: Sample,
     ) -> io::Result<()> {
@@ -331,7 +333,7 @@ impl<W: Write> Batch<'_, W> {
                     .as_millis(),
                 cloud_watch_metrics: [Directive {
                     namespace: self.namespace,
-                    dimensions: [dimensions.keys().copied().collect()],
+                    dimensions: [identity.dimensions.keys().copied().collect()],
                     metrics: [Definition {
                         name,
                         unit,
@@ -340,7 +342,8 @@ impl<W: Write> Batch<'_, W> {
                 }],
             },
             aggregation,
-            dimensions,
+            dimensions: identity.dimensions,
+            instance: identity.instance,
             value: BTreeMap::from([(name, value)]),
         };
         self.line.clear();
@@ -356,7 +359,10 @@ impl<W: Write> Batch<'_, W> {
                 time,
                 "gang.metrics.export.dropped",
                 "Count",
-                BTreeMap::from([("reason", reason.label())]),
+                SeriesIdentity {
+                    dimensions: BTreeMap::from([("reason", reason.label())]),
+                    instance: None,
+                },
                 Aggregation::Counter,
                 Sample::Number(count.into()),
             )?;
@@ -385,27 +391,44 @@ fn cloudwatch_unit(unit: &str) -> &'static str {
     }
 }
 
-fn dimensions<'a>(
+struct SeriesIdentity<'a> {
+    dimensions: BTreeMap<&'a str, &'a str>,
+    instance: Option<&'a str>,
+}
+
+fn series_identity<'a>(
+    metric: &str,
     attributes: impl Iterator<Item = &'a KeyValue>,
-) -> Option<BTreeMap<&'a str, &'a str>> {
-    let mut dimensions = BTreeMap::new();
+) -> Option<SeriesIdentity<'a>> {
+    let mut identity = SeriesIdentity {
+        dimensions: BTreeMap::new(),
+        instance: None,
+    };
     for attr in attributes {
         let key = attr.key.as_str();
         match &attr.value {
             Value::Bool(true) if key == "otel.metric.overflow" => {
-                dimensions.insert("overflow", "true");
+                identity.dimensions.insert("overflow", "true");
+            }
+            Value::String(value)
+                if key == "instance"
+                    && metric == "gang.control.worker.rollout_stalled"
+                    && !value.as_str().is_empty()
+                    && value.as_str().len() <= 1024 =>
+            {
+                identity.instance = Some(value.as_str());
             }
             Value::String(value)
                 if DIMENSIONS.contains(&key)
                     && !value.as_str().trim().is_empty()
                     && value.as_str().len() <= 1024 =>
             {
-                dimensions.insert(key, value.as_str());
+                identity.dimensions.insert(key, value.as_str());
             }
             _ => return None,
         }
     }
-    Some(dimensions)
+    Some(identity)
 }
 
 #[cfg(test)]
@@ -452,6 +475,32 @@ mod tests {
             .map(serde_json::from_str)
             .collect::<Result<_, _>>()
             .expect("one JSON EMF record per line")
+    }
+
+    #[test]
+    fn rollout_stall_instance_is_a_log_property_not_a_dimension() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        provider
+            .meter("gang.control")
+            .u64_gauge("gang.control.worker.rollout_stalled")
+            .build()
+            .record(
+                1,
+                &[
+                    KeyValue::new("fleet", "workers"),
+                    KeyValue::new("reason", "drain_deadline"),
+                    KeyValue::new("instance", "i-stalled"),
+                ],
+            );
+        provider.force_flush().expect("exported");
+        let records = read_records(&lines);
+        assert_eq!(
+            records[0]["_aws"]["CloudWatchMetrics"][0]["Dimensions"],
+            json!([["fleet", "reason"]])
+        );
+        assert_eq!(records[0]["instance"], "i-stalled");
+        assert_eq!(records[0]["gang.control.worker.rollout_stalled"], 1);
     }
 
     #[test]

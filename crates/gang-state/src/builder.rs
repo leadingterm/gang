@@ -1037,18 +1037,18 @@ fn fleet_rollout(rollout: &gang_reconciler::FleetRollout) -> gang_wire::FleetRol
         generation: rollout.generation.clone(),
         stale: rollout.stale,
         replacement_required: rollout.replacement_required,
-        deadline_unix_millis: rollout.deadline.as_unix_millis(),
-        first_replacement_deadline_unix_millis: rollout.first_replacement_deadline.as_unix_millis(),
-        current_workers: rollout
+        deadline_time: rollout.deadline,
+        first_replacement_deadline_time: rollout.first_replacement_deadline,
+        current_instances: rollout
             .current_workers
             .iter()
-            .map(ToString::to_string)
+            .map(name::of::<name::Instances>)
             .collect(),
         stalled: rollout.stalled.as_ref().map(|stall| {
             let (reason, instance) = match stall {
                 RolloutStall::Drain(instance) => (
                     RolloutStallReason::DrainDeadline,
-                    Some(instance.to_string()),
+                    Some(name::of::<name::Instances>(instance)),
                 ),
                 RolloutStall::Deadline => (RolloutStallReason::RolloutDeadline, None),
                 RolloutStall::SurgeDisabled => (RolloutStallReason::SurgeDisabled, None),

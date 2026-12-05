@@ -67,6 +67,11 @@ output "asg_names" {
   value       = module.worker_fleet.asg_names
 }
 
+output "worker_fleets" {
+  description = "Worker fleets indexed by name, with their group names and applied launch generation."
+  value       = module.worker_fleet.worker_fleets
+}
+
 output "controller_log_group_name" {
   description = "CloudWatch Logs group receiving controller logs and EMF metrics."
   value       = module.controller.log_group_name

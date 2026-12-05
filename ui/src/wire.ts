@@ -650,17 +650,17 @@ stale: number,
  */
 replacementRequired: boolean, 
 /**
- * Overall rollout deadline in Unix milliseconds.
+ * Overall rollout deadline in RFC 3339.
  */
-deadlineUnixMillis: number, 
+deadlineTime: Timestamp, 
 /**
- * First replacement deadline in Unix milliseconds.
+ * First replacement deadline in RFC 3339.
  */
-firstReplacementDeadlineUnixMillis: number, 
+firstReplacementDeadlineTime: Timestamp, 
 /**
- * Current serving replacement instance IDs eligible for running-version verification.
+ * Serving current-generation `instances/{instance}` eligible for running-version verification.
  */
-currentWorkers: Array<string>, 
+currentInstances: Array<string>, 
 /**
  * Why the rollout needs attention, if any.
  */
@@ -1083,7 +1083,7 @@ export type RolloutStall = {
  */
 reason: RolloutStallReason, 
 /**
- * Provider ID of the stalled member, when one is known.
+ * Reference `instances/{instance}` of the stalled member, when one is known.
  */
 instance?: string, };
 

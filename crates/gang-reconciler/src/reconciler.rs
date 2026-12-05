@@ -117,7 +117,6 @@ struct Draining {
     release_first: bool,
     kind: DrainKind,
     resumed: bool,
-    stalled: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -464,12 +463,6 @@ impl Reconciler {
             }
             let unborn = fleet.supply.desired.saturating_sub(census.live);
             let capacity = &mut self.capacities[index];
-            fleet.stalled_drain = self.draining[draining..]
-                .iter()
-                .filter(|drain| drain.stalled)
-                .map(|drain| &fleet.supply.instances[drain.instance].id)
-                .min()
-                .cloned();
             capacity.live = census.live;
             capacity.standing = census.usable.saturating_add(unborn);
             capacity.reliable = if fleet.supply.launch_failure.is_none() {
@@ -614,7 +607,6 @@ impl Reconciler {
                 entry,
                 hosted,
                 (worker, owned, replacing, draining_since.unwrap_or(pass.now)),
-                plan,
             );
         }
         self.record_serving(pass, view, entry, hosted, worker, census);
@@ -699,7 +691,6 @@ impl Reconciler {
         (position, instance): (usize, &FleetInstance),
         hosted: Hosted,
         (worker, owned, replacing, since): (usize, bool, bool, Tick),
-        plan: &mut Plan,
     ) -> Standing {
         let kind = if replacing {
             DrainKind::Replacement
@@ -723,19 +714,6 @@ impl Reconciler {
         } else {
             None
         };
-        let stalled = replacing
-            && instance.generation == InstanceGeneration::Stale
-            && pass.now.saturating_duration_since(since) >= view.policy.max_drain_wait;
-        if stalled
-            && self
-                .observations
-                .mark_rollout_stalled(view.index, &instance.id)
-        {
-            plan.steps.push(PlanStep {
-                fleet: view.index,
-                action: Action::RolloutStalled(instance.id.clone()),
-            });
-        }
         let workers = &pass.hosted.snapshot().workers;
         let target = self
             .observations
@@ -754,7 +732,6 @@ impl Reconciler {
             release_first: instance.release_first,
             kind,
             resumed: false,
-            stalled,
         });
         Standing::Retained
     }
@@ -884,6 +861,11 @@ impl Reconciler {
             return true;
         }
         if active_stale == 0 {
+            if census.replacing == 0
+                && Self::withdraw_surplus_surge(pass, view, &self.serving[range], plan)
+            {
+                return true;
+            }
             return census.replacing > 0 && awaiting_replacement;
         }
         let max = view.policy.instances.max().get();
@@ -933,6 +915,49 @@ impl Reconciler {
                 need: NeedCause::VersionSkew,
                 summary: self.planner.scale_decision(index),
             },
+        });
+        true
+    }
+
+    fn withdraw_surplus_surge(
+        pass: &Pass<'_>,
+        view: &FleetView<'_>,
+        serving: &[Serving],
+        plan: &mut Plan,
+    ) -> bool {
+        let cap = view.policy.instances.max().get();
+        let desired = view.supply.desired;
+        if desired <= cap
+            || view.supply.target_generation.is_none()
+            || view
+                .supply
+                .instances
+                .iter()
+                .any(|member| member.generation != InstanceGeneration::Current)
+        {
+            return false;
+        }
+        let live: u32 = view.supply.instances.len().saturating_into();
+        let action = if desired > live.max(cap) {
+            Action::Withdraw {
+                from: desired,
+                to: live.max(cap),
+            }
+        } else if let Some(standby) = serving
+            .iter()
+            .find(|worker| worker.standby && worker.rollout_ready)
+        {
+            Action::StartDrain {
+                worker: pass.hosted.snapshot().workers[standby.worker].id.clone(),
+                reason: DrainReason::IdleTimeout,
+                summary: None,
+            }
+        } else {
+            return false;
+        };
+        plan.steps.push(PlanStep {
+            fleet: view.index,
+            action,
         });
         true
     }

@@ -866,10 +866,6 @@ where
         let mut failed = 0;
         let managed = self.provisioner.requires_retirement_approval();
         for (index, step) in self.plan.steps.iter().enumerate() {
-            if let Action::RolloutStalled(instance) = &step.action {
-                self.report_stalled_drain(step, instance);
-                continue;
-            }
             if managed && !self.permits_managed_step(step).await {
                 continue;
             }
@@ -960,13 +956,6 @@ where
             }
         }
         PassOutcome::Completed { applied, failed }
-    }
-
-    fn report_stalled_drain(&self, step: &PlanStep, instance: &InstanceId) {
-        let policy = &self.passes[step.fleet].policy;
-        self.step_outcomes
-            .add(1, &step_outcome(&step.action, "stalled", "max_drain_wait"));
-        tracing::warn!(fleet = %policy.name, %instance, max_drain_wait = ?policy.max_drain_wait, "worker rollout drain stalled; retaining worker until retirement is safe");
     }
 
     fn forget_unapplied_terminations(&mut self, first: usize) {
@@ -1162,7 +1151,6 @@ where
                     .swap_instance(&configs[step.fleet].policy.name, instance, standby)
                     .await
             }
-            Action::RolloutStalled(_) => Ok(()),
             Action::CancelDrain(worker, _) => {
                 Self::set_draining(scheduler, configs, step.fleet, worker, false).await
             }
@@ -1243,7 +1231,6 @@ fn action_label(action: &Action) -> &'static str {
         Action::ReinforceDrain(_) => "reinforce_drain",
         Action::ReplaceInstance(_) => "replace_instance",
         Action::SwapInstance { .. } => "swap_instance",
-        Action::RolloutStalled(_) => "rollout",
         Action::CancelDrain(..) => "cancel_drain",
         Action::Terminate { .. } => "terminate",
     }

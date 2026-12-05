@@ -95,6 +95,8 @@ pub(crate) enum State {
 pub(crate) struct WorkerRecord {
     pub(crate) incarnation: FleetIncarnation,
     pub(crate) state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retiring_at: Option<Timestamp>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -212,6 +214,34 @@ impl WorkerLifecycle {
         incarnation: &FleetIncarnation,
     ) -> Result<Option<Stored<WorkerRecord>>, PortError> {
         records::get(repository, &record_key(incarnation)?, self.clock.wall()).await
+    }
+
+    pub(crate) async fn timed_retirements<R: ExpiringRecordPort>(
+        &self,
+        repository: &R,
+        into: &mut Vec<(FleetIncarnation, Timestamp)>,
+    ) -> Result<(), PortError> {
+        let mut cursor = None;
+        let mut page = Vec::new();
+        loop {
+            cursor = self.read_page(repository, cursor, &mut page).await?;
+            for (id, _) in page.drain(..) {
+                let key = RecordKey {
+                    kind: RecordKind::WorkerLifecycle,
+                    id,
+                };
+                if let Some(record) =
+                    records::get::<_, WorkerRecord>(repository, &key, self.clock.wall()).await?
+                    && let (State::Retiring(_), Some(at)) =
+                        (record.value.state, record.value.retiring_at)
+                {
+                    into.push((record.value.incarnation, at));
+                }
+            }
+            if cursor.is_none() {
+                return Ok(());
+            }
+        }
     }
 
     pub(crate) async fn admit<R: ExpiringRecordPort>(
@@ -655,8 +685,12 @@ impl WorkerLifecycle {
             Timestamp::END_OF_TIME
         };
         let key = record_key(&incarnation)?;
-        let body =
-            serde_json::to_vec(&WorkerRecord { incarnation, state }).map_err(PortError::backend)?;
+        let body = serde_json::to_vec(&WorkerRecord {
+            incarnation,
+            state,
+            retiring_at: matches!(state, State::Retiring(_)).then_some(now),
+        })
+        .map_err(PortError::backend)?;
         let version = RecordVersion::fresh().map_err(PortError::backend)?;
         let conditional = RecordChange::PutIfVersion {
             key,
@@ -867,16 +901,27 @@ mod tests {
             ("i-old", InstanceGeneration::Stale),
             ("i-older", InstanceGeneration::Stale),
             ("i-current", InstanceGeneration::Current),
+            ("i-replacement", InstanceGeneration::Current),
         ] {
             fleet.supply.instances.push(FleetInstance {
                 id: InstanceId::try_new(id)?,
-                lifecycle: gang_types::InstanceLifecycle::InService,
+                lifecycle: if id == "i-replacement" {
+                    gang_types::InstanceLifecycle::Pending
+                } else {
+                    gang_types::InstanceLifecycle::InService
+                },
                 launched_at: clock.wall(),
                 release_first: false,
                 generation,
             });
         }
         let mut hosted = HostedSnapshot::default();
+        let original = InstanceId::try_new("i-current")?;
+        let mut snapshot = SchedulerSnapshot {
+            workers: vec![rollout_worker(&fleet.policy.name, &original, clock.wall())?],
+            ..SchedulerSnapshot::default()
+        };
+        hosted.replace(&mut snapshot);
         let mut progress = crate::rollout::Rollouts::new(1, 1);
         progress
             .observe(
@@ -895,13 +940,12 @@ mod tests {
         let (successor, _, _keeper) = term(&repository, &clock, "successor").await?;
         fleet.supply.instances.remove(0);
         let replacement = InstanceId::try_new("i-replacement")?;
-        fleet.supply.instances.push(FleetInstance {
-            id: replacement.clone(),
-            lifecycle: gang_types::InstanceLifecycle::InService,
-            launched_at: clock.wall(),
-            release_first: false,
-            generation: InstanceGeneration::Current,
-        });
+        fleet
+            .supply
+            .instances
+            .last_mut()
+            .ok_or("missing pending surge")?
+            .lifecycle = gang_types::InstanceLifecycle::InService;
         let mut standby = rollout_worker(&fleet.policy.name, &replacement, clock.wall())?;
         standby.placement.standby = true;
         let mut snapshot = SchedulerSnapshot {
@@ -929,7 +973,7 @@ mod tests {
         let state = fleet.rollout.as_ref().ok_or("missing successor rollout")?;
         assert_eq!(state.deadline, deadline);
         assert_eq!(state.stale, 1);
-        assert!(state.current_workers.is_empty());
+        assert_eq!(state.current_workers, [original]);
 
         hosted.replace(&mut snapshot);
         snapshot.workers[1].placement.standby = false;
@@ -945,6 +989,90 @@ mod tests {
             .await?;
         let state = fleet.rollout.as_ref().ok_or("missing active rollout")?;
         assert_eq!(state.current_workers, [replacement]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn committed_retirement_stall_clock_survives_takeover() -> TestResult {
+        use gang_reconciler::{FleetPass, HostedSnapshot, RolloutStall};
+        use gang_spi::{FleetInstance, InstanceGeneration};
+        let repository = FakeRepository::default();
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(200_000)));
+        let (first, lease, keeper) = term(&repository, &clock, "first").await?;
+        let mut fleet = FleetPass::new(crate::test_support_fleet::fleets().policies()[0].clone());
+        fleet.supply.target_generation = Some("lt-target:8".to_owned());
+        let mut worker = member(RecoveryHealth::Healthy)?;
+        worker.incarnation.fleet.clone_from(&fleet.policy.name);
+        fleet.supply.instances.push(FleetInstance {
+            id: worker.incarnation.instance.clone(),
+            lifecycle: gang_types::InstanceLifecycle::InService,
+            launched_at: worker.incarnation.launched_at,
+            release_first: false,
+            generation: InstanceGeneration::Stale,
+        });
+        let hosted = HostedSnapshot::default();
+        let mut progress = crate::rollout::Rollouts::new(1, 1);
+        progress
+            .observe(
+                &repository,
+                &first,
+                std::slice::from_mut(&mut fleet),
+                &hosted,
+                clock.wall(),
+            )
+            .await?;
+        let version = first.admit(&repository, worker.incarnation.clone()).await?;
+        assert!(
+            first
+                .retire(
+                    &repository,
+                    worker.incarnation.clone(),
+                    Some(version),
+                    RemovalIntent {
+                        epoch: lease.epoch,
+                        mode: TerminationMode::ScaleIn,
+                        cause: RemovalCause::Acknowledged,
+                    }
+                )
+                .await?
+        );
+        keeper.revoke();
+        repository.release(&lease).await?;
+        clock.advance(
+            fleet
+                .policy
+                .max_drain_wait
+                .saturating_sub(Duration::from_secs(1)),
+        );
+        let (second, _, _keeper) = term(&repository, &clock, "second").await?;
+        let mut progress = crate::rollout::Rollouts::new(1, 1);
+        progress
+            .observe(
+                &repository,
+                &second,
+                std::slice::from_mut(&mut fleet),
+                &hosted,
+                clock.wall(),
+            )
+            .await?;
+        assert_eq!(
+            fleet.rollout.as_ref().ok_or("missing rollout")?.stalled,
+            None
+        );
+        clock.advance(Duration::from_secs(1));
+        progress
+            .observe(
+                &repository,
+                &second,
+                std::slice::from_mut(&mut fleet),
+                &hosted,
+                clock.wall(),
+            )
+            .await?;
+        assert_eq!(
+            fleet.rollout.ok_or("missing rollout")?.stalled,
+            Some(RolloutStall::Drain(worker.incarnation.instance))
+        );
         Ok(())
     }
 

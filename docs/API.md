@@ -339,7 +339,7 @@ The current state. Embedded resources (fleets, workers, instances, actions, even
 
 A fleet's `policy.min` is the fewest instances the fleet keeps at this pass: `min_instances`, raised by a scheduled minimum in force.
 
-When the controller knows the fleet's launch generation, `rollout` reports its opaque `generation`, `stale` provider members, and absolute `deadlineUnixMillis` and `firstReplacementDeadlineUnixMillis` deadlines. `currentWorkers` lists serving replacement instance IDs that can be attested after a stale member has left the provider census. An optional `stalled` reports a `DRAIN_DEADLINE`, `ROLLOUT_DEADLINE`, or `SURGE_DISABLED` reason, and the stalled instance ID when known. See [the rollout rules](SPECIFICATION.md#32-execution-engine--scheduler-gang-engine-gang-scheduler-gang-cas).
+When the controller knows the fleet's launch generation, `rollout` reports its opaque `generation`, `stale` provider members, and absolute RFC 3339 `deadlineTime` and `firstReplacementDeadlineTime` deadlines. After a stale member leaves the provider census, `currentInstances` lists attestation candidates as `instances/{instance}` resource names. It prefers newly serving current-generation instances, but includes already serving current-generation instances when no new instance is needed. An optional `stalled` reports a `DRAIN_DEADLINE`, `ROLLOUT_DEADLINE`, or `SURGE_DISABLED` reason and identifies the affected `instances/{instance}` when known. See [the rollout rules](SPECIFICATION.md#32-execution-engine--scheduler-gang-engine-gang-scheduler-gang-cas).
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" https://gang.example.com/v1/state

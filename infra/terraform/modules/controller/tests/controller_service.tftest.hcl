@@ -43,7 +43,7 @@ variables {
 run "rolling_service_and_network" {
   command = plan
   assert {
-    condition     = aws_ecs_service.controller[0].deployment_minimum_healthy_percent == 100 && aws_ecs_service.controller[0].deployment_maximum_percent == 200 && aws_ecs_service.controller[0].deployment_circuit_breaker[0].enable && aws_ecs_service.controller[0].deployment_circuit_breaker[0].rollback && !aws_ecs_service.controller[0].wait_for_steady_state
+    condition     = aws_ecs_service.controller[0].deployment_minimum_healthy_percent == 100 && aws_ecs_service.controller[0].deployment_maximum_percent == 200 && aws_ecs_service.controller[0].deployment_circuit_breaker[0].enable && aws_ecs_service.controller[0].deployment_circuit_breaker[0].rollback && aws_ecs_service.controller[0].wait_for_steady_state
     error_message = "Rolling deployments must preserve capacity and roll back failures without blocking the external migration stop."
   }
   assert {
