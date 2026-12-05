@@ -21,6 +21,7 @@ mod errors;
 pub mod fs;
 mod lock;
 mod process;
+mod scope_tasks;
 mod signal;
 mod sys;
 
