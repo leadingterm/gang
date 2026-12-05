@@ -145,6 +145,9 @@ pub enum RunnerError {
         /// Diagnostic chain recorded by the wrapper.
         cause: String,
     },
+    /// The worker cannot prove that an action with a memory pool has stopped writing outputs.
+    #[error("action did not publish a scope belonging to its worker pool")]
+    UnverifiedScope,
     /// Spawning the action entrypoint failed.
     #[error("failed to spawn action entrypoint `{}`", entrypoint.display())]
     Spawn {
@@ -554,12 +557,13 @@ impl RunSpec {
 ///
 /// Always cleans up `.side_channels/<attempt_id>/` and unregisters from `sampler` on completion or
 /// early cancellation/drop. When given a graveyard and action pool, hands off any remaining
-/// cgroup after the wrapper exits, even on supervision failure or cancellation.
+/// cgroup after the wrapper exits, even on supervision failure or cancellation. An attempt
+/// eligible for output upload must have a verified scope that has been removed or is absent.
 ///
 /// # Errors
 ///
 /// Returns [`RunnerError`] if working-directory validation, side-channel creation, process spawn,
-/// process wait, limits setup or sampling, or synchronous cgroup reclaim fails.
+/// process wait, limits setup or sampling, or action scope verification or reclaim fails.
 pub async fn run_attempt<K: Clock>(
     spec: &RunSpec,
     clock: &K,
@@ -639,9 +643,11 @@ pub async fn run_attempt<K: Clock>(
     );
     let final_cgroup_sample =
         final_cgroup_sample(reported_scope.as_deref(), sampler, &spec.attempt);
-    if let Some(retirement) = retirement {
-        retirement.finish(clock).await?;
-    }
+    let cgroup_drain = match retirement {
+        Some(retirement) => retirement.finish(clock).await.map_err(RunnerError::from),
+        None if cgroup_cleanup.is_some() => Err(RunnerError::UnverifiedScope),
+        None => Ok(()),
+    };
     let report = wrapper.side_channel.read_report();
     let (mut usage, kill) = collect_final_usage(
         final_cgroup_sample,
@@ -650,6 +656,9 @@ pub async fn run_attempt<K: Clock>(
         kill_reason,
     );
     let exit_code = reported_exit_code(report, kill)?;
+    if kill.is_none() {
+        cgroup_drain?;
+    }
     if let Ok(Some(bytes)) =
         tokio::task::spawn_blocking(move || read_attempt_disk(&dirs.attempt_dir)).await
     {
@@ -2353,6 +2362,48 @@ mod tests {
             let report = ActionReport::new(ReportedAction::ActionExited { code: 75 }, None);
             let outcome = run_report_fixture(Some(report.encode()?)).await??;
             assert_eq!(outcome.exit_code, 75);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn successful_pooled_attempt_requires_verified_scope() -> gang_testkit::TestResult {
+        run_gated(async {
+            let work = tempfile::tempdir()?;
+            let root = work.path().canonicalize()?;
+            let pool = ActionMemoryPool {
+                cgroup: root.join("actions"),
+                capacity: NonZeroBytes::gib(1),
+                cleanup: gang_spi::CgroupCleanup::default(),
+                completion_drain: Duration::ZERO,
+                removal_poll: NonZeroDuration::from_millis(1),
+            };
+            fs::create_dir(&pool.cgroup)?;
+            let graveyard = Graveyard::open(
+                &root,
+                NonZeroUsize::MIN,
+                Arc::new(GraveyardPending::new()),
+                None,
+                pool.cleanup,
+            )
+            .await?;
+            let mut spec = child_spec(&root, "missing-scope", ACTION_REPORT_CHILD)?;
+            let report = ActionReport::new(ReportedAction::ActionExited { code: 0 }, None);
+            spec.environment.push((
+                "TEST_ACTION_REPORT".into(),
+                String::from_utf8(report.encode()?)?.into(),
+            ));
+            let (trigger, waiter) = kill_channel();
+            let result = run_attempt(
+                &spec,
+                &SystemClock::new(),
+                None,
+                waiter,
+                trigger,
+                Some((&graveyard, &pool)),
+            )
+            .await;
+            assert!(matches!(result, Err(RunnerError::UnverifiedScope)));
             Ok(())
         })
     }
