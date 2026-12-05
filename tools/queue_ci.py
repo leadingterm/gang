@@ -5,6 +5,7 @@ import argparse
 from dataclasses import dataclass
 import re
 import sys
+import time
 from pathlib import Path
 
 from github_api import GitHubApi, GitHubApiError
@@ -13,16 +14,33 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 CHECKS = frozenset(("release-validation", "lint", "cross", "linux-x86_64", "linux-arm64", "e2e-gate-1", "e2e-gate-2"))
 LINUX = ("gang-x86_64-unknown-linux-musl", "gang-aarch64-unknown-linux-musl")
 DARWIN = "gang-aarch64-apple-darwin"
+MACOS_JOB = "macos"
+RELEASE_ASSETS = {
+    LINUX[0]: "linux-x86_64-bundle",
+    LINUX[1]: "linux-arm64-bundle",
+    DARWIN: MACOS_JOB,
+    "gang-upgrade-fixture": "linux-x86_64-bundle",
+}
+MACOS_WAIT_SECONDS = 80 * 60
+MACOS_POLL_SECONDS = 30
 X86_WORKING = tuple(f"bazel-working-set-x86-{n}" for n in (1, 2, 3, 4, "lint"))
 
 ARM_WORKING = tuple(f"bazel-working-set-arm64-{name}" for name in ("bundle", "checks", "cross"))
 WORKING = X86_WORKING + ARM_WORKING
 
 
+class ReleaseQualificationError(ValueError):
+    def __init__(self, run_id: int, job: str, reason: str):
+        self.run_id = run_id
+        self.job = job
+        super().__init__(f"CI run {run_id} job {job}: {reason}")
+
+
 @dataclass(frozen=True)
 class QueueRun:
     run_id: int
     tree_sha: str
+    release_artifact_ids: tuple[int, ...]
     x86_working_set_artifact_ids: tuple[int, ...]
     arm_working_set_artifact_ids: tuple[int, ...]
 
@@ -53,6 +71,43 @@ def page_items(api: GitHubApi, route: str, key: str) -> list:
             raise ValueError(f"invalid {key} page")
         result.extend(items)
     return result
+
+
+def completed(jobs: list, names: frozenset[str]) -> bool:
+    relevant = {name: [] for name in names}
+    for item in jobs:
+        job = mapping(item)
+        name = string(job.get("name"))
+        if name in relevant:
+            status = string(job.get("status"))
+            conclusion = job.get("conclusion")
+            if conclusion is not None:
+                string(conclusion)
+            relevant[name].append((status, conclusion))
+    return all(values == [("completed", "success")] for values in relevant.values())
+
+
+def wait_for_macos(api: GitHubApi, route: str, run_id: int, jobs: list) -> None:
+    deadline = time.monotonic() + MACOS_WAIT_SECONDS
+    while True:
+        matches = [job for job in map(mapping, jobs) if job.get("name") == MACOS_JOB]
+        if len(matches) != 1:
+            raise ReleaseQualificationError(run_id, MACOS_JOB, "expected exactly one job")
+        job = matches[0]
+        status, conclusion = job.get("status"), job.get("conclusion")
+        if status == "completed" and conclusion == "success":
+            if not completed(jobs, CHECKS):
+                raise ReleaseQualificationError(run_id, "release-validation", "required checks changed while waiting for macos")
+            return
+        if status not in ("queued", "in_progress", "waiting", "requested", "pending") or conclusion is not None:
+            raise ReleaseQualificationError(run_id, MACOS_JOB, f"did not succeed (status={status!r}, conclusion={conclusion!r})")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ReleaseQualificationError(run_id, MACOS_JOB, "timed out waiting for success")
+        time.sleep(min(MACOS_POLL_SECONDS, remaining))
+        if time.monotonic() >= deadline:
+            raise ReleaseQualificationError(run_id, MACOS_JOB, "timed out waiting for success")
+        jobs = page_items(api, route, "jobs")
 
 
 def select_queue_run(api: GitHubApi, sha: str, require_working_sets: bool = False) -> QueueRun:
@@ -94,21 +149,14 @@ def select_queue_run(api: GitHubApi, sha: str, require_working_sets: bool = Fals
                 and head_repo == api.repository and commit_id == sha and tree_id == tree):
             candidates.append((created, run_id))
     for _, run_id in sorted(candidates, reverse=True):
-        jobs = page_items(api, f"{base}/actions/runs/{run_id}/jobs?filter=latest&per_page=100", "jobs")
-        relevant = {name: [] for name in CHECKS}
-        for item in jobs:
-            job = mapping(item)
-            name = string(job.get("name"))
-            if name in relevant:
-                status = string(job.get("status"))
-                conclusion = job.get("conclusion")
-                if conclusion is not None:
-                    string(conclusion)
-                relevant[name].append((status, conclusion))
-        if any(values != [("completed", "success")] for values in relevant.values()):
+        route = f"{base}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
+        jobs = page_items(api, route, "jobs")
+        if not completed(jobs, CHECKS):
             continue
+        if not require_working_sets:
+            wait_for_macos(api, route, run_id, jobs)
         artifacts = page_items(api, f"{base}/actions/runs/{run_id}/artifacts?per_page=100", "artifacts")
-        wanted = set(LINUX + (DARWIN,) + (WORKING if require_working_sets else ()))
+        wanted = LINUX + (DARWIN,) + WORKING if require_working_sets else RELEASE_ASSETS
         found = {name: [] for name in wanted}
         for item in artifacts:
             artifact = mapping(item)
@@ -119,16 +167,22 @@ def select_queue_run(api: GitHubApi, sha: str, require_working_sets: bool = Fals
                 raise ValueError("invalid artifact expiration")
             if name in found and not expired:
                 found[name].append(artifact_id)
-        required = LINUX + (WORKING if require_working_sets else ())
+        if not require_working_sets:
+            for name, job in RELEASE_ASSETS.items():
+                if len(found[name]) != 1:
+                    raise ReleaseQualificationError(run_id, job, f"expected exactly one unexpired {name} artifact")
+            ids = tuple(found[name][0] for name in RELEASE_ASSETS)
+            if len(ids) != len(set(ids)):
+                raise ValueError(f"CI run {run_id} has duplicate release artifact IDs")
+            return QueueRun(run_id, tree, ids, (), ())
+        required = LINUX + WORKING
         if any(len(found[name]) != 1 for name in required) or len(found[DARWIN]) > 1:
             continue
-        ids = [found[name][0] for name in required]
-        if found[DARWIN]:
-            ids.extend(found[DARWIN])
+        ids = [found[name][0] for name in required] + found[DARWIN]
         if len(ids) != len(set(ids)):
             continue
-        return QueueRun(run_id, tree, tuple(found[name][0] for name in X86_WORKING) if require_working_sets else (),
-                        tuple(found[name][0] for name in ARM_WORKING) if require_working_sets else ())
+        return QueueRun(run_id, tree, (), tuple(found[name][0] for name in X86_WORKING),
+                        tuple(found[name][0] for name in ARM_WORKING))
     raise ValueError("no qualified merge-queue CI run for commit")
 
 
@@ -142,6 +196,8 @@ def main(argv: list[str] | None = None, api: GitHubApi | None = None) -> int:
         result = select_queue_run(api if api is not None else GitHubApi.from_env(), args.sha, args.require_working_sets)
         with Path(args.github_output).open("a", encoding="utf-8") as output:
             output.write(f"run-id={result.run_id}\ntree-sha={result.tree_sha}\n")
+            if result.release_artifact_ids:
+                output.write("release-artifact-ids=" + ",".join(map(str, result.release_artifact_ids)) + "\n")
             output.write("x86-working-set-artifact-ids=" + ",".join(map(str, result.x86_working_set_artifact_ids)) + "\n")
             output.write("arm-working-set-artifact-ids=" + ",".join(map(str, result.arm_working_set_artifact_ids)) + "\n")
     except (GitHubApiError, ValueError, OSError) as error:
