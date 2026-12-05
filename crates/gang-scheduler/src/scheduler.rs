@@ -987,8 +987,12 @@ impl Scheduler {
 
     /// Retains physical cordons present in `census`, pruning entries absent longer than `grace`.
     pub fn retain_drains(&mut self, now: Tick, grace: Duration, census: &Census) {
-        self.cordons
+        let cleared = self
+            .cordons
             .retain_drains(now, grace, census, &mut self.workers);
+        for worker in cleared {
+            self.workers.reserve_dispatch_slot(worker);
+        }
     }
 
     /// Permanently drains a physical instance for replacement.
@@ -2030,6 +2034,20 @@ mod tests {
                 .workers()
                 .get(new)
                 .expect("active")
+                .drain
+                .blocks_assignment()
+        );
+        let remaining = Census::new(vec![(
+            fleet,
+            Arc::clone(&scheduler.workers().get(new).expect("new").instance),
+        )]);
+        scheduler.retain_drains(now(5).tick, Duration::from_secs(1), &remaining);
+        scheduler.retain_drains(now(7).tick, Duration::from_secs(1), &remaining);
+        assert!(
+            scheduler
+                .workers()
+                .get(old)
+                .expect("detached stream")
                 .drain
                 .blocks_assignment()
         );
