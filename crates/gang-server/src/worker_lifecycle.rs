@@ -902,31 +902,16 @@ mod tests {
             release_first: false,
             generation: InstanceGeneration::Current,
         });
-        let worker = |id: &InstanceId, standby| -> TestResult<gang_spi::WorkerState> {
-            Ok(gang_spi::WorkerState {
-                id: gang_testkit::worker_on(id)?,
-                fleet: fleet.policy.name.clone(),
-                environment: None,
-                current_build: true,
-                protocol: gang_spi::WorkerProtocol::NativeV1,
-                running_actions: 0,
-                max_inflight_actions: None,
-                capacity: None,
-                reserved: None,
-                cache: None,
-                draining: false,
-                paused: false,
-                placement: gang_spi::WorkerPlacement {
-                    standby,
-                    ..Default::default()
-                },
-                last_seen: clock.wall(),
-            })
-        };
+        let mut standby = rollout_worker(&fleet.policy.name, &replacement, clock.wall())?;
+        standby.placement.standby = true;
         let mut snapshot = SchedulerSnapshot {
             workers: vec![
-                worker(&InstanceId::try_new("i-current")?, false)?,
-                worker(&replacement, true)?,
+                rollout_worker(
+                    &fleet.policy.name,
+                    &InstanceId::try_new("i-current")?,
+                    clock.wall(),
+                )?,
+                standby,
             ],
             ..SchedulerSnapshot::default()
         };
@@ -961,6 +946,29 @@ mod tests {
         let state = fleet.rollout.as_ref().ok_or("missing active rollout")?;
         assert_eq!(state.current_workers, [replacement]);
         Ok(())
+    }
+
+    fn rollout_worker(
+        fleet: &FleetName,
+        instance: &InstanceId,
+        now: Timestamp,
+    ) -> TestResult<gang_spi::WorkerState> {
+        Ok(gang_spi::WorkerState {
+            id: gang_testkit::worker_on(instance)?,
+            fleet: fleet.clone(),
+            environment: None,
+            current_build: true,
+            protocol: gang_spi::WorkerProtocol::NativeV1,
+            running_actions: 0,
+            max_inflight_actions: None,
+            capacity: None,
+            reserved: None,
+            cache: None,
+            draining: false,
+            paused: false,
+            placement: gang_spi::WorkerPlacement::default(),
+            last_seen: now,
+        })
     }
 
     #[tokio::test]

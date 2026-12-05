@@ -28,40 +28,6 @@ pub(crate) fn encode_rollout_cause(event: &mut gang_spi::ScalingAuditEvent) {
     };
 }
 
-#[cfg(test)]
-mod tests {
-    use gang_clock::Timestamp;
-    use gang_spi::{ScalingAuditEvent, ScalingEventSeq};
-    use gang_types::FleetName;
-
-    use super::*;
-
-    #[test]
-    fn rollout_audit_uses_a_backward_readable_cause() -> gang_testkit::TestResult {
-        let mut event = ScalingAuditEvent {
-            at: Timestamp::UNIX_EPOCH,
-            fleet: FleetName::try_new("workers")?,
-            kind: ScalingEventKind::ScaledOut {
-                from: 12,
-                to: 13,
-                detail: None,
-            },
-            cause: Some(ScalingCause::VersionSkew),
-        };
-        encode_rollout_cause(&mut event);
-        assert_eq!(event.cause, Some(ScalingCause::Demand));
-        assert_eq!(
-            wire_event(RecordedScalingEvent {
-                seq: ScalingEventSeq::new(1),
-                event
-            })
-            .cause,
-            Some(Cause::VersionSkew)
-        );
-        Ok(())
-    }
-}
-
 /// The wire form of one recorded scaling event.
 pub(crate) fn wire_event(recorded: RecordedScalingEvent) -> Event {
     let RecordedScalingEvent { seq, event } = recorded;
@@ -113,5 +79,39 @@ pub(crate) fn wire_event(recorded: RecordedScalingEvent) -> Event {
         fleet: name::of::<Fleets>(&event.fleet),
         cause,
         change,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gang_clock::Timestamp;
+    use gang_spi::{ScalingAuditEvent, ScalingEventSeq};
+    use gang_types::FleetName;
+
+    use super::*;
+
+    #[test]
+    fn rollout_audit_uses_a_backward_readable_cause() -> gang_testkit::TestResult {
+        let mut event = ScalingAuditEvent {
+            at: Timestamp::UNIX_EPOCH,
+            fleet: FleetName::try_new("workers")?,
+            kind: ScalingEventKind::ScaledOut {
+                from: 12,
+                to: 13,
+                detail: None,
+            },
+            cause: Some(ScalingCause::VersionSkew),
+        };
+        encode_rollout_cause(&mut event);
+        assert_eq!(event.cause, Some(ScalingCause::Demand));
+        assert_eq!(
+            wire_event(RecordedScalingEvent {
+                seq: ScalingEventSeq::new(1),
+                event
+            })
+            .cause,
+            Some(Cause::VersionSkew)
+        );
+        Ok(())
     }
 }
