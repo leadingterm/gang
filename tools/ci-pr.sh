@@ -61,7 +61,9 @@ PY
 bazel=${BAZEL:-bazel}
 if [[ $phase == binary ]]; then
   if [[ $(<"$scratch/build") == 1 ]]; then
-    "$bazel" build //:gang
+    log_args=()
+    if [[ -n ${GANG_CI_EXECUTION_LOG:-} ]]; then log_args+=(--execution_log_compact_file="$GANG_CI_EXECUTION_LOG"); fi
+    "$bazel" build "${log_args[@]}" //:gang
   fi
   exit 0
 fi

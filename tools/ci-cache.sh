@@ -304,8 +304,9 @@ case ${1-} in
     fi
     mkdir -p -- "$dest/disk" "$dest/repository/content_addressable"
     ;;
-  merge)
-    (( $# >= 3 )) || fail 'usage: merge DESTINATION SOURCE...'
+  merge|overlay)
+    policy=$1
+    (( $# >= 3 )) || fail "usage: $policy DESTINATION SOURCE..."
     dest=$(canonical "$2"); shift 2
     sources=()
     for source in "$@"; do
@@ -315,6 +316,7 @@ case ${1-} in
       sources+=("$source")
     done
     fresh_destination "$dest"
+    declare -A owners=()
     # Lexical order makes equal-mtime action collisions independent of argument order.
     printf '%s\0' "${sources[@]}" | sort -z >"$scratch/sources"
     while IFS= read -r -d '' source; do
@@ -323,14 +325,15 @@ case ${1-} in
         rel=${file#"$source"/}; target=$dest/$rel
         classify "$rel" f
         if [[ -e $target ]]; then
-          if [[ $kind == ac ]]; then
+          if [[ $kind == ac && $policy == merge ]]; then
             [[ $file -nt $target ]] || continue
           else
-            cmp -s -- "$file" "$target" || fail "conflicting cache entry: $rel"
+            cmp -s -- "$file" "$target" || fail "conflicting cache entry: $rel (${owners[$rel]} and $source)"
             [[ $file -nt $target ]] || continue
           fi
         fi
         copy_file "$file" "$target"
+        owners[$rel]=$source
       done <"$scratch/files"
     done <"$scratch/sources"
     ;;
@@ -403,5 +406,5 @@ case ${1-} in
     (( bytes <= max )) || fail 'cache cannot fit limit'
     if [[ -n $archive ]]; then mv -- "$scratch/cache.zst" "$archive"; fi
     ;;
-  *) fail 'usage: ci-cache.sh {export|manifest|counts|select|subtract|merge|limit} ...' ;;
+  *) fail 'usage: ci-cache.sh {export|manifest|counts|select|subtract|merge|overlay|limit} ...' ;;
 esac

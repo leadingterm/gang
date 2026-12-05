@@ -239,8 +239,14 @@ reset_fixtures
 yq -i 'del(.jobs.binary.steps[] | select(.with.name // "" | test("^preflight-workspace-")))' "$pr_fixture"
 expect failure 'binary must export the same-attempt workspace seed' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
-yq -i '.jobs.dependencies.strategy.matrix.seed = ["aws-ec2", "tofu"]' "$pr_fixture"
+yq -i '.jobs.dependencies.strategy.matrix.seed = ["aws-ec2"]' "$pr_fixture"
 expect failure 'PR must build all cold seeds' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.dependencies.needs)' "$pr_fixture"
+expect failure 'AWS seed jobs must depend on the shared producer' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.dependencies.steps[] | select(.name == "Restore shared AWS dependencies"))' "$pr_fixture"
+expect failure 'AWS seed jobs must restore the shared producer' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '(.jobs.binary.steps[] | select(.with.pattern // "" | test("^preflight-dependencies-aws-")) | .with."run-id") = 1' "$pr_fixture"
 expect failure 'binary must not restore dependencies from another run' "$guard" "$fixture" "$pr_fixture"

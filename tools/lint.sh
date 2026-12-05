@@ -18,6 +18,7 @@ portable() {
   python3 -m unittest discover -s tools -p '*_test.py'
   tools/ci-targets_test.sh
   tools/ci-cache_test.sh
+  tools/ci-seeds_test.sh
   tools/check-ci-cache_test.sh
   tools/ci-cache-policy_test.sh
   tools/ci-cache-fanin_test.sh

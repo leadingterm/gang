@@ -43,6 +43,14 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
     require([.steps[]? | select(.name == $phase and (.run // "" | contains($command)) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .if == null and ."timeout-minutes" == 24)] | length == 1; "PR phase must run bounded validation: " + $phase);
   def artifact_downloads:
     [.steps[] | select((.uses // "") | startswith("actions/download-artifact@")) | [.with.name, .with.pattern, .with["run-id"], .with["github-token"], .with.repository]];
+  def seed_job($needs; $seeds):
+    no_continue
+    | require(deps == $needs and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "cold seeds must require their producers and be bounded")
+    | require(.strategy == {"fail-fast":false,"matrix":{"seed":$seeds}}; "cold preflight requires all dependency seeds")
+    | require([.steps[] | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "seeds must use the same merge SHA")
+    | require([.steps[] | select(.uses == "./.github/actions/setup-bazel") | .with] == [{"cache-job":"linux-x86_64","restore-only":"true","lookup-only":"true"}]; "seeds must look up the trusted baseline without publishing")
+    | require([.steps[] | select(.name == "Build cold dependency seed" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''" and ."timeout-minutes" == 24 and .run == "tools/ci-seeds.sh build \"$SEED\"")] | length == 1; "run bounded dependency builds on cache miss")
+    | require([.steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.if == "env.BAZEL_BASELINE_KEY == '\'''\''" and .with.name == "preflight-dependencies-${{ matrix.seed }}-${{ github.run_attempt }}" and .with."if-no-files-found" == "error")] | length == 1; "cold seeds must publish only for this attempt");
   "e2e-published-upgrades" as $upgrades
   | ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "linux-arm64-bundle", "linux-arm64-checks", "cross-build", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades] as $critical
   | $ci[0] as $c | $pr[0] as $p
@@ -123,17 +131,18 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require(([$steps[] | select(.value.name == "Build gang and e2e harness") | .key] | first) < ([$steps[] | select(.value.uses == "./.github/actions/upload-gang") | .key] | first); "bundle must be built before upload")
   | $p | require((.on | keys) == ["pull_request"]; "PR workflow must trigger only on pull_request")
   | require(.permissions == {"contents":"read","actions":"read"}; "PR permissions must be read-only")
-  | require((.jobs | keys | sort) == ["binary", "dependencies", "preflight", "readiness"]; "unexpected or missing PR job")
+  | require((.jobs | keys | sort) == ["binary", "dependencies", "foundations", "preflight", "readiness"]; "unexpected or missing PR job")
   | require(all(.jobs[].steps[]?; ((.uses // "") | (startswith("actions/cache/save@") or . == "./.github/actions/save-bazel-cache") | not)); "PR preflight cannot publish persistent cache state")
-  | $p.jobs.dependencies | no_continue
-  | require(deps == [] and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "cold dependencies must be PR-only and bounded")
-  | require(.strategy == {"fail-fast":false,"matrix":{"seed":["aws-ec2","aws-storage","tofu"]}}; "cold preflight requires all dependency seeds")
-  | require([.steps[] | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "seeds must use the same merge SHA")
-  | require([.steps[] | select(.uses == "./.github/actions/setup-bazel" and .with == {"cache-job":"linux-x86_64","restore-only":"true","lookup-only":"true"})] | length == 1; "seeds must look up the trusted baseline without publishing")
-  | require([.steps[] | select(.name == "Build cold dependency seed" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''" and ."timeout-minutes" == 24 and (.run | contains("23m bazel build")))] | length == 1; "run bounded dependency builds on cache miss")
+  | $p.jobs.foundations | seed_job([]; ["aws-common","tofu"])
+  | require(artifact_downloads == []; "foundation seeds must not restore run artifacts")
+  | $p.jobs.dependencies | seed_job(["foundations"]; ["aws-ec2","aws-storage"])
+  | require(artifact_downloads == [["preflight-dependencies-aws-common-${{ github.run_attempt }}",null,null,null,null]]; "AWS dependency jobs must consume their shared seed from the current attempt")
+  | require([.steps[] | select(.run == "tools/ci-seeds.sh restore aws-common" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "AWS seed builds must restore shared dependencies")
   | $p.jobs.binary | pr_job(["dependencies"])
   | pr_phase("Run binary preflight"; "timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" binary\n")
+  | require([.steps[] | select(.name == "Run binary preflight" and (.run | contains("tools/ci-seeds.sh verify \"$GANG_CI_EXECUTION_LOG\"")))] | length == 1; "cold binary must prove SDK cache hits")
   | require(artifact_downloads == [[null,"preflight-dependencies-aws-*-${{ github.run_attempt }}",null,null,null]]; "binary may consume only AWS seeds from the current attempt")
+  | require([.steps[] | select(.run == "tools/ci-seeds.sh restore aws-common aws-ec2 aws-storage" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "binary must restore all AWS seeds")
   | require([.steps[]? | select((.uses // "" | startswith("actions/upload-artifact@")) and .with.name == "preflight-workspace-${{ github.run_attempt }}" and .with."if-no-files-found" == "error" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "successful cold binary must publish the workspace seed for this attempt")
   | $p.jobs.preflight | pr_job(["binary"])
   | require(.strategy == {"fail-fast":false,"matrix":{"phase":["portable","checks-1","checks-2","checks-3","checks-4","checks-5","checks-fixtures"]}}; "preflight must cover every check phase without cancelling other shards")

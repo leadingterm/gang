@@ -27,10 +27,10 @@ for slot in first second; do
   "$BAZEL" "${startup[@]}" --output_base="$base" shutdown
   base=
   nix shell --inputs-from . nixpkgs#jdk21_headless -c java -cp "$scratch/install/A-server.jar" \
-    tools/CacheDigests.java "$log" >"$scratch/$slot.result"
-  printf 'aws_sdk_s3 %s (digest, size, hit): ' "$slot"
+    tools/CacheDigests.java "$log" aws_sdk_s3 >"$scratch/$slot.result"
+  printf 'aws_sdk_s3 %s (label, digest, size, hit): ' "$slot"
   cat "$scratch/$slot.result"
 done
 
-read -r hash size _ <"$scratch/first.result"
-[[ $(cat "$scratch/second.result") == "$hash"$'\t'"$size"$'\ttrue' ]]
+IFS=$'\t' read -r label hash size _ <"$scratch/first.result"
+[[ $(cat "$scratch/second.result") == "$label"$'\t'"$hash"$'\t'"$size"$'\ttrue' ]]

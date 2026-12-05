@@ -231,6 +231,14 @@ check 'merge retains second repository marker' cmp -s "$source2/repository/conte
 check 'first source remains unchanged' diff -r "$scratch/source1-before" "$source1"
 check 'second source remains unchanged' diff -r "$scratch/source2-before" "$source2"
 
+reject 'seed overlay rejects different results for one action' "$cache" overlay "$scratch/seed-conflict" "$source1" "$source2"
+check 'seed conflict identifies the action and both producers' grep -F \
+  "conflicting cache entry: disk/ac/00/$key1 ($(realpath "$source1") and $(realpath "$source2"))" "$scratch/error"
+rm -- "$source2/disk/ac/00/$key1"
+check 'seed overlay combines disjoint actions and shared CAS' "$cache" overlay "$scratch/seed-merged" "$source1" "$source2"
+check 'seed overlay retains the action from its owner' cmp -s "$source1/disk/ac/00/$key1" "$scratch/seed-merged/disk/ac/00/$key1"
+cp -p -- "$scratch/source2-before/disk/ac/00/$key1" "$source2/disk/ac/00/$key1"
+
 # Equal timestamps must resolve identically regardless of source order.
 touch -t 202401010000.00 "$source2/disk/ac/00/$key1"
 check 'merge accepts equal-time actions' "$cache" merge "$scratch/tie-forward" "$source1" "$source2"

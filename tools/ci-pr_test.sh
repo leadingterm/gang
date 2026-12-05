@@ -30,6 +30,10 @@ cat > "$scratch/bazel" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'bazel %s\n' "$1" >> "$LOG"
+if [[ $1 == build && -n ${GANG_CI_EXECUTION_LOG:-} ]]; then
+  [[ $2 == "--execution_log_compact_file=$GANG_CI_EXECUTION_LOG" && $3 == //:gang ]]
+  touch "$GANG_CI_EXECUTION_LOG"
+fi
 if [[ $1 == test ]]; then
   for arg in "$@"; do
     case $arg in
@@ -75,12 +79,16 @@ cmp "$scratch/expected-moved" "$scratch/moved"
 export MANIFEST='{"lint":["//crate:crate_clippy_test","//crate:crate_rustfmt_test"],"unit":["//crate:crate_unit_test"],"build_binary":true}'
 "$script" base head portable
 "$script" base head binary
+GANG_CI_EXECUTION_LOG="$scratch/build.zst" "$script" base head binary
+test -f "$scratch/build.zst"
 for shard in 1 2 3 4; do
   "$script" base head "checks-$shard"
 done
 cat > "$scratch/expected" <<'EOF'
 lint --portable
 cache probe
+selector base head
+bazel build
 selector base head
 bazel build
 selector base head

@@ -26,9 +26,10 @@ SH
 cat > "$scratch/bin/nix" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-case ${!#} in
-  */first.exec.zst) printf 'digest\t148\tfalse\n' ;;
-  */second.exec.zst) printf 'digest\t148\ttrue\n' ;;
+[[ ${!#} == aws_sdk_s3 ]]
+case ${@: -2:1} in
+  */first.exec.zst) printf '//:aws_sdk_s3\tdigest\t148\tfalse\n' ;;
+  */second.exec.zst) printf '//:aws_sdk_s3\tdigest\t148\ttrue\n' ;;
   *) exit 2 ;;
 esac
 SH
