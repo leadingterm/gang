@@ -1216,6 +1216,7 @@ impl Simulation {
                 boot_grace: Duration::from_secs(30),
             },
             desired: count,
+            rollout: None,
             launch_failure: None,
             launch_warning: None,
             instances: InstanceCounts {

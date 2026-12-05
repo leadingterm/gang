@@ -52,6 +52,7 @@ fn fleet(in_service: u32) -> Fleet {
             boot_grace: Duration::from_secs(30),
         },
         desired: in_service,
+        rollout: None,
         launch_failure: None,
         launch_warning: None,
         instances: InstanceCounts {
