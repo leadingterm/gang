@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: cache-promotion-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   select:
@@ -38,26 +38,34 @@ jobs:
 
   promote:
     needs: [select]
+    permissions:
+      contents: read
+      actions: write
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - arch: x86
             cache-job: linux-x86_64
-            cache-set: x86
-            compilation-mode: fastbuild
-          - arch: arm
-            cache-job: linux-arm64
-            cache-set: arm
-            compilation-mode: fastbuild
-          - arch: x86
-            cache-job: linux-x86_64
             cache-set: x86-opt
             compilation-mode: opt
+            snapshot-budget: '1000000000'
           - arch: arm
             cache-job: linux-arm64
             cache-set: arm-opt
             compilation-mode: opt
+            snapshot-budget: '1000000000'
+          - arch: x86
+            cache-job: linux-x86_64
+            cache-set: x86
+            compilation-mode: fastbuild
+            snapshot-budget: '2250000000'
+          - arch: arm
+            cache-job: linux-arm64
+            cache-set: arm
+            compilation-mode: fastbuild
+            snapshot-budget: '2000000000'
     runs-on: ${{ github.event.repository.private && (matrix.arch == 'arm' && format('runs-on={0}/runner=4cpu-linux-arm64/ram=16/image=ubuntu24-full-arm64', github.run_id) || format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id)) || (matrix.arch == 'arm' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
     timeout-minutes: 30
     steps:
@@ -66,8 +74,6 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup-nix
-        with:
-          cache-save: 'true'
       - uses: ./.github/actions/setup-bazel
         with:
           cache-job: ${{ matrix.cache-job }}
@@ -85,5 +91,5 @@ jobs:
         with:
           mode: merge
           merge-path: ${{ runner.temp }}/bazel-working-sets
-          snapshot-budget: ${{ matrix.compilation-mode == 'opt' && '1000000000' || '3000000000' }}
+          snapshot-budget: ${{ matrix.snapshot-budget }}
           prune: 'true'

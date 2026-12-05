@@ -21,6 +21,7 @@ portable() {
   tools/check-ci-cache_test.sh
   tools/ci-cache-policy_test.sh
   tools/ci-cache-fanin_test.sh
+  bash tools/ci-cache-retention_test.sh
   tools/release-notes_test.sh
   tools/release-ci_test.sh
   tools/verify-deployment_test.sh

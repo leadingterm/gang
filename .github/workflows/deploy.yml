@@ -147,7 +147,6 @@ jobs:
         with:
           path: .gang
           shell: deploy
-          cache-save: 'true'
       - name: Validate the OpenTofu root
         run: .gang/infra/scripts/reviewed-plan.sh validate
 
@@ -174,7 +173,6 @@ jobs:
         with:
           path: .gang
           shell: deploy
-          cache-save: 'true'
       - name: Install gang
         env:
           GH_TOKEN: ${{ github.token }}
@@ -235,7 +233,6 @@ jobs:
         with:
           path: .gang
           shell: deploy
-          cache-save: 'true'
       - name: Install gang
         env:
           GH_TOKEN: ${{ github.token }}
