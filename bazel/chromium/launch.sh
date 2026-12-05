@@ -2,8 +2,9 @@
 set -eu
 
 directory=${0%/*}
-runtime="$directory/runtime"
 multiarch="%{multiarch}"
+cd "$directory"
+runtime="$PWD/runtime"
 
 if [ "${1:-}" = --gang-zygote ]; then
   shift 2
@@ -19,7 +20,7 @@ if [ -z "$multiarch" ]; then
   exec "$runtime/headless_shell" --disable-crashpad-for-testing "$@"
 fi
 
-export FONTCONFIG_FILE="$directory/fonts.conf"
+export FONTCONFIG_FILE="$PWD/fonts.conf"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${TEST_TMPDIR:?}/cache}"
 browser_dir="$runtime/usr/lib/chromium"
 libraries="$runtime/lib/$multiarch:$runtime/usr/lib/$multiarch"
@@ -30,4 +31,4 @@ exec "$browser_dir/loader" --inhibit-cache \
   --library-path "$libraries:$runtime/usr/lib/$multiarch/pulseaudio:$browser_dir" \
   "$browser_dir/chromium-headless-shell" \
   --disable-features=FontDataServiceLinux --disable-dev-shm-usage \
-  "--zygote-cmd-prefix='$0' --gang-zygote" "--browser-subprocess-path=$0" "$@"
+  "--zygote-cmd-prefix=./${0##*/} --gang-zygote" "--browser-subprocess-path=$PWD/${0##*/}" "$@"
