@@ -354,6 +354,20 @@ struct VfsPressure {
 }
 
 #[cfg(target_os = "linux")]
+impl VfsPressure {
+    fn new() -> Self {
+        Self {
+            digests: (0..PRESSURE_FILES)
+                .map(|index| gang_types::Digest::from_bytes(&index.to_le_bytes()))
+                .collect(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            requested: tokio::sync::Notify::new(),
+            release: tokio::sync::watch::Sender::new(false),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 mod vfs;
 #[cfg(target_os = "linux")]
 use vfs::{lifecycle as vfs_lifecycle, resources as vfs_resources, status as vfs_status};
@@ -4682,104 +4696,255 @@ impl VfsFixture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the VFS VM and VFS_GANG, VFS_PROBE, VFS_ROOTFS, VFS_BWRAP"]
 async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
-    tokio::time::timeout(Duration::from_mins(3), async {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use vfs_resources::{Phase, ResourceProof, Resources};
+    tokio::time::timeout(Duration::from_mins(3), run_vfs_vm()).await?
+}
 
-        let (mut receipts, mut resource_events) = vfs_status::subscribe()?;
-        let fixture = VfsFixture::new()?;
-        let VfsFixture { scratch: _scratch, probe, rootfs_id, paths, work, fast, entrypoint, fleet } = fixture;
-        let rootfs_id = rootfs_id.as_str();
-        let fault = Arc::new(VfsFault::new());
-        let inherited = [b"inherited:first-marker".as_slice(), b"inherited:second-marker".as_slice(), b"nonempty".as_slice()];
-        let overlap = Arc::new(VfsOverlap::new(
-            [b"first-marker".as_slice(), b"second-marker".as_slice()].map(gang_types::Digest::from_bytes),
-            inherited.map(gang_types::Digest::from_bytes),
-        ));
-        let pressure = Arc::new(VfsPressure {
-            digests: (0..PRESSURE_FILES)
-                .map(|index| gang_types::Digest::from_bytes(&index.to_le_bytes()))
-                .collect(),
-            reads: AtomicUsize::new(0),
-            requested: tokio::sync::Notify::new(),
-            release: tokio::sync::watch::Sender::new(false),
-        });
-        let store = Arc::new(TrackedContentStore {
-            inner: MemoryContentStore::default(),
-            fault: Some(Arc::clone(&fault)),
-            concurrent_reads: Some(Arc::clone(&overlap)),
-            pressure: Some(Arc::clone(&pressure)),
-        });
-        let mut harness = Harness::start_with_content(
-            vec![fleet.clone()], TestGate::allow(), Vec::new(),
-            gang_config::ActionsConfig::default(), vfs_worker_config(), store,
-        ).await?;
-        let (stop, receiver) = oneshot::channel();
-        let task = spawn_worker_with_input(
-            Arc::clone(&harness.plugin), Arc::clone(&harness.actions), InstanceId::try_new(WORKER_INSTANCE)?,
-            paths, entrypoint, fleet, receiver, gang_config::InputTrees::Lazy,
-        );
-        harness.workers.push(RunningWorker { stop, task });
-        let startup = vfs_resources::next(&mut resource_events, Phase::Start).await?;
-        assert_eq!(startup, Resources::default(), "fresh worker already owns resources");
-        assert_vfs_worker_task_ceiling()?;
-        let channel = public_channel(harness.public_port).await?;
-        let mountinfo = std::fs::read("/proc/self/mountinfo")?;
-        let first = build_vfs_vm_action(&probe, rootfs_id, "first-marker", &work, &fast, false)?;
-        let second = build_vfs_vm_action(&probe, rootfs_id, "second-marker", &work, &fast, false)?;
-        assert_ne!(first.digest, second.digest, "overlap requires distinct actions");
-        upload_blobs(&channel, first.blobs).await?;
-        upload_blobs(&channel, second.blobs).await?;
-        let (first_result, second_result) = tokio::select! {
-            biased;
-            () = overlap.expired() => return Err(VfsOverlapTimeout.into()),
-            result = async { tokio::try_join!(run_action(&channel, &first.digest), run_action(&channel, &second.digest)) } => result?,
-        };
-        assert_eq!(overlap.inherited_reads.load(Ordering::Relaxed), 0, "upload read unchanged input content");
-        vfs_resources::after_overlap(&mut resource_events, startup).await?;
-        assert_eq!(overlap.marker_fetches.load(Ordering::Relaxed), 2, "expected one upstream fetch for each cold marker");
-        let mut resources = ResourceProof { events: &mut resource_events, baseline: startup };
-        let worker_descriptors = vfs_resources::DescriptorSnapshot::capture()?;
-        let warm = run_action(&channel, &first.digest).await?;
-        assert_eq!(warm.result.as_ref().map(|result| result.exit_code), Some(0), "warm execution: {warm:?}");
-        resources.settled().await?;
-        assert_eq!(overlap.marker_fetches.load(Ordering::Relaxed), 2, "warm execution fetched its marker again");
-        vfs_resources::DescriptorSnapshot::capture()?.assert_no_new(&worker_descriptors);
-        assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
-        assert_eq!(overlap.inherited_reads.load(Ordering::Relaxed), 0, "warm upload read unchanged input content");
-        for (digest, marker, response) in [(&first.digest, "first-marker", first_result), (&second.digest, "second-marker", second_result)] {
-            assert_vfs_outputs(&channel, digest, marker, response).await?;
-        }
-        let action = build_vfs_vm_action(&probe, rootfs_id, "fault", &work, &fast, true)?;
-        upload_blobs(&channel, action.blobs).await?;
-        let execution = run_action(&channel, &action.digest);
-        tokio::pin!(execution);
-        let attempt_count = harness.actions.max_job_retries.get() + 1;
-        tokio::select! {
-            () = fault.requested.notified() => {},
-            result = &mut execution => return Err(format!("fault read was not reached: {result:?}").into()),
-        }
-        tokio::select! {
-            biased;
-            proof = assert_caught_eio(&work, &fault) => proof?,
-            result = &mut execution => return Err(format!("action finished before acknowledging EIO: {result:?}").into()),
-        }
-        resources.settled().await?;
-        let response = execution.await?;
-        fault.corrupt.send_replace(false);
-        assert!(response.result.is_none(), "fault published a result: {response:?}");
-        assert_eq!(response.status.as_ref().map(|s| s.code), Some(Code::DataLoss as i32), "{response:?}");
-        vfs_status::assert_codes(&mut receipts, Code::DataLoss, 1, Some(0))?;
-        assert!(matches!(cached_result(&channel, &action.digest).await, Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(|status| status.code() == Code::NotFound)));
-        assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
-        vfs_lifecycle::run(&channel, &work, &fault, &mut receipts, &mut resources, attempt_count, [
-            build_vfs_vm_action(&probe, rootfs_id, "supervisor-kill", &work, &fast, true)?,
-            build_vfs_vm_action(&probe, rootfs_id, "cancel-operation", &work, &fast, true)?,
-        ]).await?;
-        assert_vfs_pressure(&channel, &work, &pressure, &mut resources, build_vfs_pressure_action(&probe, rootfs_id)?).await?;
-        assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
-        Ok::<(), Box<dyn Error>>(())
-    }).await??;
+#[cfg(target_os = "linux")]
+async fn start_vfs_worker(
+    paths: WorkerPaths,
+    entrypoint: PathBuf,
+    fleet: FleetProperties,
+    store: Arc<TrackedContentStore>,
+) -> Result<Harness, Box<dyn Error>> {
+    let mut harness = Harness::start_with_content(
+        vec![fleet.clone()],
+        TestGate::allow(),
+        Vec::new(),
+        gang_config::ActionsConfig::default(),
+        vfs_worker_config(),
+        store,
+    )
+    .await?;
+    let (stop, receiver) = oneshot::channel();
+    let task = spawn_worker_with_input(
+        Arc::clone(&harness.plugin),
+        Arc::clone(&harness.actions),
+        InstanceId::try_new(WORKER_INSTANCE)?,
+        paths,
+        entrypoint,
+        fleet,
+        receiver,
+        gang_config::InputTrees::Lazy,
+    );
+    harness.workers.push(RunningWorker { stop, task });
+    Ok(harness)
+}
+
+#[cfg(target_os = "linux")]
+async fn run_vfs_vm() -> TestResult {
+    use vfs_resources::{Phase, ResourceProof, Resources};
+
+    let (mut receipts, mut events) = vfs_status::subscribe()?;
+    let VfsFixture {
+        scratch: _scratch,
+        probe,
+        rootfs_id,
+        paths,
+        work,
+        fast,
+        entrypoint,
+        fleet,
+    } = VfsFixture::new()?;
+    let fault = Arc::new(VfsFault::new());
+    let markers = ["first-marker", "second-marker"];
+    let inherited = [
+        b"inherited:first-marker".as_slice(),
+        b"inherited:second-marker".as_slice(),
+        b"nonempty".as_slice(),
+    ];
+    let overlap = Arc::new(VfsOverlap::new(
+        markers.map(|marker| gang_types::Digest::from_bytes(marker.as_bytes())),
+        inherited.map(gang_types::Digest::from_bytes),
+    ));
+    let pressure = Arc::new(VfsPressure::new());
+    let store = Arc::new(TrackedContentStore {
+        inner: MemoryContentStore::default(),
+        fault: Some(Arc::clone(&fault)),
+        concurrent_reads: Some(Arc::clone(&overlap)),
+        pressure: Some(Arc::clone(&pressure)),
+    });
+    let harness = start_vfs_worker(paths, entrypoint, fleet, store).await?;
+    let baseline = vfs_resources::next(&mut events, Phase::Start).await?;
+    assert_eq!(
+        baseline,
+        Resources::default(),
+        "fresh worker already owns resources"
+    );
+    assert_vfs_worker_task_ceiling()?;
+    let channel = public_channel(harness.public_port).await?;
+    let mountinfo = std::fs::read("/proc/self/mountinfo")?;
+    let action =
+        |marker, faulted| build_vfs_vm_action(&probe, &rootfs_id, marker, &work, &fast, faulted);
+    let cold = assert_vfs_overlap(
+        &channel,
+        &overlap,
+        &mut events,
+        baseline,
+        [action(markers[0], false)?, action(markers[1], false)?],
+    )
+    .await?;
+    let mut resources = ResourceProof {
+        events: &mut events,
+        baseline,
+    };
+    assert_vfs_warm(&channel, &overlap, &mut resources, &cold[0].digest).await?;
+    assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
+    for (ColdVfsOutput { digest, response }, marker) in cold.into_iter().zip(markers) {
+        assert_vfs_outputs(&channel, &digest, marker, response).await?;
+    }
+    assert_vfs_eio(
+        &channel,
+        &work,
+        &fault,
+        &mut resources,
+        &mut receipts,
+        action("fault", true)?,
+    )
+    .await?;
+    assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
+    vfs_lifecycle::run(
+        &channel,
+        &work,
+        &fault,
+        &mut receipts,
+        &mut resources,
+        harness.actions.max_job_retries.get() + 1,
+        [
+            action("supervisor-kill", true)?,
+            action("cancel-operation", true)?,
+        ],
+    )
+    .await?;
+    assert_vfs_pressure(
+        &channel,
+        &work,
+        &pressure,
+        &mut resources,
+        build_vfs_pressure_action(&probe, &rootfs_id)?,
+    )
+    .await?;
+    assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct ColdVfsOutput {
+    digest: Digest,
+    response: ExecuteResponse,
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_vfs_overlap(
+    channel: &Channel,
+    overlap: &VfsOverlap,
+    events: &mut vfs_resources::ResourceEvents,
+    baseline: vfs_resources::Resources,
+    [first, second]: [TestAction; 2],
+) -> Result<[ColdVfsOutput; 2], Box<dyn Error>> {
+    use std::sync::atomic::Ordering;
+
+    assert_ne!(
+        first.digest, second.digest,
+        "overlap requires distinct actions"
+    );
+    upload_blobs(channel, first.blobs).await?;
+    upload_blobs(channel, second.blobs).await?;
+    let (first_result, second_result) = tokio::select! {
+        biased;
+        () = overlap.expired() => return Err(VfsOverlapTimeout.into()),
+        result = async { tokio::try_join!(run_action(channel, &first.digest), run_action(channel, &second.digest)) } => result?,
+    };
+    assert_eq!(
+        overlap.inherited_reads.load(Ordering::Relaxed),
+        0,
+        "upload read unchanged input content"
+    );
+    vfs_resources::after_overlap(events, baseline).await?;
+    assert_eq!(
+        overlap.marker_fetches.load(Ordering::Relaxed),
+        2,
+        "expected one upstream fetch for each cold marker"
+    );
+    Ok([
+        ColdVfsOutput {
+            digest: first.digest,
+            response: first_result,
+        },
+        ColdVfsOutput {
+            digest: second.digest,
+            response: second_result,
+        },
+    ])
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_vfs_warm(
+    channel: &Channel,
+    overlap: &VfsOverlap,
+    resources: &mut vfs_resources::ResourceProof<'_>,
+    digest: &Digest,
+) -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    let worker_descriptors = vfs_resources::DescriptorSnapshot::capture()?;
+    let warm = run_action(channel, digest).await?;
+    assert_eq!(
+        warm.result.as_ref().map(|result| result.exit_code),
+        Some(0),
+        "warm execution: {warm:?}"
+    );
+    resources.settled().await?;
+    assert_eq!(
+        overlap.marker_fetches.load(Ordering::Relaxed),
+        2,
+        "warm execution fetched its marker again"
+    );
+    vfs_resources::DescriptorSnapshot::capture()?.assert_no_new(&worker_descriptors);
+    assert_eq!(
+        overlap.inherited_reads.load(Ordering::Relaxed),
+        0,
+        "warm upload read unchanged input content"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_vfs_eio(
+    channel: &Channel,
+    work: &Path,
+    fault: &VfsFault,
+    resources: &mut vfs_resources::ResourceProof<'_>,
+    receipts: &mut tokio::sync::mpsc::Receiver<vfs_status::Receipt>,
+    action: TestAction,
+) -> TestResult {
+    upload_blobs(channel, action.blobs).await?;
+    let execution = run_action(channel, &action.digest);
+    tokio::pin!(execution);
+    tokio::select! {
+        () = fault.requested.notified() => {},
+        result = &mut execution => return Err(format!("fault read was not reached: {result:?}").into()),
+    }
+    tokio::select! {
+        biased;
+        proof = assert_caught_eio(work, fault) => proof?,
+        result = &mut execution => return Err(format!("action finished before acknowledging EIO: {result:?}").into()),
+    }
+    resources.settled().await?;
+    let response = execution.await?;
+    fault.corrupt.send_replace(false);
+    assert!(
+        response.result.is_none(),
+        "fault published a result: {response:?}"
+    );
+    assert_eq!(
+        response.status.as_ref().map(|status| status.code),
+        Some(Code::DataLoss as i32),
+        "{response:?}"
+    );
+    vfs_status::assert_codes(receipts, Code::DataLoss, 1, Some(0))?;
+    assert!(
+        matches!(cached_result(channel, &action.digest).await, Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(|status| status.code() == Code::NotFound))
+    );
     Ok(())
 }
 
