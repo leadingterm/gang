@@ -30,12 +30,6 @@ def _debian_packages_impl(ctx):
         ctx.delete("_deb")
 
     ctx.delete("_downloads")
-    ctx.download_and_extract(
-        url = ctx.attr.browser_url,
-        output = "root/usr/lib/chromium",
-        sha256 = ctx.attr.browser_sha256,
-        stripPrefix = "chrome-linux",
-    )
     for directory, keep in ctx.attr.keep.items():
         for entry in ctx.path(directory).readdir():
             if entry.basename not in keep:
@@ -56,8 +50,6 @@ debian_packages = repository_rule(
     implementation = _debian_packages_impl,
     attrs = {
         "arch": attr.string(mandatory = True),
-        "browser_sha256": attr.string(mandatory = True),
-        "browser_url": attr.string(mandatory = True),
         "packages": attr.label(allow_single_file = True, mandatory = True),
         "keep": attr.string_list_dict(),
         "renames": attr.string_dict(),

@@ -12,17 +12,46 @@ export const tracePage = async (page) => {
     if (!canceled) console.error(`Chromium request failed: ${type} ${requests.get(requestId) ?? requestId}: ${errorText}${blockedReason ? ` (${blockedReason})` : ""}`);
     requests.delete(requestId);
   });
-  page.on("Network.loadingFinished", ({ requestId }) => requests.delete(requestId));
+  page.on("Network.loadingFinished", ({ requestId, encodedDataLength }) => {
+    const url = requests.get(requestId);
+    if (url?.endsWith(".woff2")) console.error(`Chromium completed ${url} (${encodedDataLength} encoded bytes)`);
+    requests.delete(requestId);
+  });
+  page.on("Runtime.consoleAPICalled", ({ type, args }) => {
+    if (type === "warning" || type === "error") console.error(`Chromium console ${type}: ${args.map(arg => arg.value ?? arg.description).join(" ")}`);
+  });
   page.on("Log.entryAdded", ({ entry }) => {
     if (entry.level === "warning" || entry.level === "error") console.error(`Chromium ${entry.source}: ${entry.text}`);
   });
   await page.send("Log.enable");
 };
 
+export const traceFonts = async (page) => {
+  const result = await page.send("Runtime.evaluate", {
+    expression: `(${async () => {
+      const faces = [...document.fonts].map(({ family, status }) => ({ family, status }));
+      const rules = [...document.styleSheets].flatMap(sheet => [...sheet.cssRules]);
+      return Promise.all(rules.filter(rule => rule instanceof CSSFontFaceRule).map(async rule => {
+        const url = rule.style.getPropertyValue("src").match(/url\("?([^"\)]+)"?\)/)?.[1];
+        try {
+          const response = await fetch(url);
+          const bytes = await response.arrayBuffer();
+          const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(byte => byte.toString(16).padStart(2, "0")).join("");
+          const result = await new FontFace("diagnostic", bytes, { weight: "200 800" }).load().then(font => font.status, error => String(error));
+          return { url, status: response.status, mime: response.headers.get("content-type"), bytes: bytes.byteLength, digest, result, faces };
+        } catch (error) {
+          return { url, error: String(error), faces };
+        }
+      }));
+    }})()`, awaitPromise: true, returnByValue: true,
+  });
+  console.error("Chromium font bytes:", JSON.stringify(result.exceptionDetails ?? result.result.value));
+};
+
 export const launch = async (program, { profile }) => {
   const child = spawn(program, [
     "--headless", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
-    "--disable-extensions", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank",
+    "--disable-extensions", "--enable-logging=stderr", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank",
   ], { detached: true, stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, HOME: profile, XDG_CACHE_HOME: join(profile, ".cache") } });
   const exited = new Promise((resolve) => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
@@ -168,6 +197,7 @@ export const launch = async (program, { profile }) => {
         clearTimeout(force);
       }
       socket.close();
+      console.error("Chromium stderr:", stderr);
     },
   };
 };

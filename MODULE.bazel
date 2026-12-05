@@ -75,8 +75,6 @@ debian_packages = use_repo_rule("//bazel/debian:defs.bzl", "debian_packages")
 debian_packages(
     name = "chromium_linux_arm64",
     arch = "arm64",
-    browser_sha256 = "6b963b7651119c81fa51312c1176429d3235bbefb56d5c687730cf44a5b1fdd7",
-    browser_url = "https://cdn.playwright.dev/dbazure/download/playwright/builds/chromium/1194/chromium-headless-shell-linux-arm64.zip",
     dev_dependency = True,
     keep = {
         "root": [
@@ -97,8 +95,6 @@ debian_packages(
 debian_packages(
     name = "chromium_linux_amd64",
     arch = "amd64",
-    browser_sha256 = "d745c7210cc88b73c7991a22c9624819960d84bc3de77ac7336d2de841a8c91f",
-    browser_url = "https://cdn.playwright.dev/dbazure/download/playwright/builds/chromium/1194/chromium-headless-shell-linux.zip",
     dev_dependency = True,
     keep = {
         "root": [

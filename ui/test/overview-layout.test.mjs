@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { launch, tracePage } from "../tools/chromium.mjs";
+import { launch, traceFonts, tracePage } from "../tools/chromium.mjs";
 import { previewServer } from "../tools/preview-server.mjs";
 import { FOCUSED_WIDTHS, FULL_WIDTHS } from "./layout-widths.mjs";
 import { load } from "./sse.ts";
@@ -308,7 +308,10 @@ test("overview tile geometry", { timeout: 120000 }, async () => {
         await Promise.race([loaded, browser.closed]);
         await Promise.race([frames, browser.closed]);
         const result = await Promise.race([page.send("Runtime.evaluate", { expression: `(${probe})(${JSON.stringify(scenario)})`, awaitPromise: true, returnByValue: true }), browser.closed]);
-        if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+        if (result.exceptionDetails) {
+          await traceFonts(page);
+          throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+        }
         const { violations: found, tiles, clip } = result.result.value;
         for (const violation of found) violations.push(`${scenario}@${width}: ${violation}`);
         if (width === 1516) console.log(`overview ${scenario}@1516: ${JSON.stringify(tiles.map(({ name, tile, label, value, meter, caption, chart, svgs }) => ({ name, tileTop: tile.top, insets: label && [label.left - tile.left, tile.right - label.right], tops: [label?.top, value?.top, meter?.top, caption?.top, chart?.top, ...svgs.map((svg) => svg.top)], chartWidth: chart?.width })))}`);
@@ -472,10 +475,14 @@ test("overview charts slide only completed counter steps", { timeout: 120000 }, 
       await wait(loaded);
       const stream = await wait(connected);
       const send = async (event, data, expected) => {
+        console.error(`Chromium chart ${width}: send ${event} ${data.seq}`);
         const received = page.once("Network.eventSourceMessageReceived", (message) => message.eventName === event && message.data === JSON.stringify(data));
         stream.write(`event: ${event}\nid: ${data.seq}\ndata: ${JSON.stringify(data)}\n\n`);
         await wait(received);
-        return inspect(expected);
+        console.error(`Chromium chart ${width}: received ${event} ${data.seq}`);
+        const state = await inspect(expected);
+        console.error(`Chromium chart ${width}: rendered ${event} ${data.seq}`);
+        return state;
       };
       const delta = (seq, current) => ({ base: seq - 1, seq, updateTime: current.start, recent: { window: "40s", step: "10s", samples: [current] } });
       const initial = await send("snapshot", snapshot, { pass: "0 of 1 recorded complete steps", lookups: "10 lookups" });
