@@ -2297,11 +2297,11 @@ mod tests {
 
         // Cancel op 1 while running on Worker 2 -> Worker 2 must receive Kill(Cancelled)!
         controller.cancel(watch1.key()).await?;
-        let SessionEvent::Kill(kill) = recv_event(&mut ev2_rx).await? else {
+        let SessionEvent::Kill { attempt, reason } = recv_event(&mut ev2_rx).await? else {
             return Err("expected Kill on worker 2".into());
         };
-        assert_eq!(kill.attempt, assign2.attempt);
-        assert_eq!(kill.reason, proto::KillReason::Cancelled as i32);
+        assert_eq!(attempt, assign2.attempt);
+        assert_eq!(reason, proto::KillReason::Cancelled);
 
         stop1.notify_one();
         stop2.notify_one();

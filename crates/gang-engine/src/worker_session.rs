@@ -292,7 +292,12 @@ pub enum SessionEvent {
     /// The controller assigned an action attempt to execute.
     Assign(Box<proto::Assign>),
     /// The controller requested termination of an in-flight attempt.
-    Kill(proto::Kill),
+    Kill {
+        /// Attempt named by the controller.
+        attempt: String,
+        /// Validated non-default reason from the controller.
+        reason: proto::KillReason,
+    },
     /// The controller updated this worker's draining flag.
     SetDraining(bool),
     /// The controller requests durable retirement after all attempts finish.
@@ -329,6 +334,9 @@ pub enum SessionError {
     /// The controller rejected the worker session with `PermissionDenied` or `Unauthenticated`.
     #[error("controller rejected worker session: {0}")]
     Rejected(#[source] Status),
+    /// The controller sent an unset or unknown `Kill.reason`.
+    #[error("controller sent invalid kill reason {0}")]
+    InvalidKillReason(i32),
     /// The caller dropped the [`SessionEvent`] receiver before `stop` completed.
     #[error("worker session event receiver closed")]
     EventsClosed,
@@ -393,7 +401,8 @@ pub const fn cache_stats_to_proto(stats: WorkerCacheStats) -> proto::CacheStats 
 /// Returns [`SessionError::InvalidInstance`] if `config.register.instance` is invalid,
 /// [`SessionError::CertificateRevoked`] / [`SessionError::Revoked`] / [`SessionError::Rejected`]
 /// when the controller refuses credentials (never reconnecting), [`SessionError::Entropy`] if a
-/// fresh [`WorkerId`] cannot be generated, or [`SessionError::EventsClosed`] if `events` closes.
+/// fresh [`WorkerId`] cannot be generated, [`SessionError::InvalidKillReason`] for an invalid
+/// controller kill reason, or [`SessionError::EventsClosed`] if `events` closes.
 pub async fn run_session<C, T, K>(
     config: &SessionConfig,
     connector: &mut C,
@@ -858,7 +867,17 @@ async fn handle_controller_kind(
 ) -> Option<ActiveOutcome> {
     let event = match kind {
         ControllerKind::Assign(assign) => SessionEvent::Assign(Box::new(assign)),
-        ControllerKind::Kill(kill) => SessionEvent::Kill(kill),
+        ControllerKind::Kill(kill) => match proto::KillReason::try_from(kill.reason) {
+            Ok(reason) if reason != proto::KillReason::Unspecified => SessionEvent::Kill {
+                attempt: kill.attempt,
+                reason,
+            },
+            _ => {
+                return Some(ActiveOutcome::Fatal(SessionError::InvalidKillReason(
+                    kill.reason,
+                )));
+            }
+        },
         ControllerKind::SetDraining(msg) => SessionEvent::SetDraining(msg.draining),
         ControllerKind::Retire(msg) => SessionEvent::Retire(msg),
         ControllerKind::EvacuationConfirmed(msg) => SessionEvent::EvacuationConfirmed(msg),
@@ -1509,7 +1528,7 @@ mod tests {
         ));
         assert!(matches!(
             events_rx.recv().await,
-            Some(SessionEvent::Kill(k)) if k.attempt == "attempt-9" && k.reason == 1
+            Some(SessionEvent::Kill { attempt, reason: proto::KillReason::Cancelled }) if attempt == "attempt-9"
         ));
         assert!(matches!(
             events_rx.recv().await,
@@ -1519,6 +1538,32 @@ mod tests {
         let _ = stop_tx.send(());
         task.await??;
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_kill_reasons_do_not_reach_attempt_handling() -> TestResult {
+        let worker_id = WorkerId::try_new("inst-1-00000000-0000-4000-8000-000000000003")?;
+        let (events, mut received) = mpsc::channel(1);
+        for reason in [proto::KillReason::Unspecified as i32, i32::MAX] {
+            let outcome = handle_controller_kind(
+                &worker_id,
+                ControllerKind::Kill(proto::Kill {
+                    attempt: "attempt-9".to_owned(),
+                    reason,
+                }),
+                &events,
+            )
+            .await;
+            assert!(matches!(
+                outcome,
+                Some(ActiveOutcome::Fatal(SessionError::InvalidKillReason(invalid))) if invalid == reason
+            ));
+            assert!(matches!(
+                received.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
         Ok(())
     }
 

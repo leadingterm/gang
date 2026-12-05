@@ -725,12 +725,8 @@ async fn run_attempt_inner<K: Clock>(
     let finished = clock.wall();
     let output = finish_wrapper(wrapper, clock, sampler, spec, pipes).await?;
     let report = wrapper.side_channel.read_report();
-    let (mut usage, kill) = collect_final_usage(
-        output.cgroup,
-        report.as_ref().ok(),
-        tracked,
-        kill_reason,
-    );
+    let (mut usage, kill) =
+        collect_final_usage(output.cgroup, report.as_ref().ok(), tracked, kill_reason);
     let exit_code = reported_exit_code(report, kill)?;
     if kill.is_none() {
         match output.cgroup_drain {

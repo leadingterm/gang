@@ -945,10 +945,8 @@ where
                             admission.send_modify(|state| state.evacuating = reason as i32);
                         }
                     }
-                    SessionEvent::Kill(kill) => {
-                        let reason = proto::KillReason::try_from(kill.reason)
-                            .unwrap_or(proto::KillReason::Unspecified);
-                        if let Some(trigger) = runtime.active_kills.lock().get(&kill.attempt).cloned() {
+                    SessionEvent::Kill { attempt, reason } => {
+                        if let Some(trigger) = runtime.active_kills.lock().get(&attempt).cloned() {
                             let _ = trigger.kill(reason);
                         }
                     }
@@ -1355,12 +1353,12 @@ where
         {
             return Err(attempt_kill_status(reason));
         }
-        return Err(lazy_failure_status(runtime, lazy).await.unwrap_or_else(|| {
-            match runner_error {
+        return Err(lazy_failure_status(runtime, lazy).await.unwrap_or_else(
+            || match runner_error {
                 Some(error) if !lazy.mount.crashed().is_cancelled() => runner_error_status(&error),
                 _ => rpc_status(rpc_proto::Code::Unavailable, "input mount failed"),
-            }
-        }));
+            },
+        ));
     }
     run_attempt(
         spec,
