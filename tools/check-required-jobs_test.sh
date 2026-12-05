@@ -232,8 +232,11 @@ reset_fixtures
 yq -i '.jobs.preflight.steps[0].with."persist-credentials" = true' "$pr_fixture"
 expect failure 'PR checkout cannot persist credentials' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
-yq -i '(.jobs.preflight.steps[] | select(.uses == "./.github/actions/save-bazel-cache") | .if) = "success()"' "$pr_fixture"
+yq -i '.jobs.preflight.steps += [{"uses":"./.github/actions/save-bazel-cache"}]' "$pr_fixture"
 expect failure 'fork PRs cannot write caches' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '(.jobs.preflight.steps[] | select(.uses == "./.github/actions/setup-nix") | .with."cache-save") = "true"' "$pr_fixture"
+expect failure 'PRs cannot write Nix caches' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '.jobs.preflight.permissions.contents = "write"' "$pr_fixture"
 expect failure 'preflight cannot override permissions' "$guard" "$fixture" "$pr_fixture"

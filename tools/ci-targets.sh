@@ -3,16 +3,19 @@
 set -euo pipefail
 export LC_ALL=C
 
-if (( $# == 1 )) && [[ $1 == --query ]]; then
+if [[ ${1:-} == --query ]] && { (( $# == 1 )) || [[ $# == 2 && $2 == --cache-probe ]]; }; then
   query=$(cat <<'QUERY'
 let roots = //... except attr("tags", "(^|, |\[)manual(, |\]$)", //...) in tests($roots) union (kind(".* rule", $roots) except kind(".*_test rule", $roots) except kind("test_suite rule", $roots))
 QUERY
   )
+  if [[ ${2:-} == --cache-probe ]]; then
+    query+=" union @rust_crates//:aws-sdk-s3"
+  fi
   exec "${BAZEL:-bazel}" query --output=label "$query"
 fi
 
 if (( $# != 2 )) || [[ ! $1 =~ ^[0-9]+$ || ! $2 =~ ^[0-9]+$ ]]; then
-  echo "Usage: $0 --query | INDEX COUNT (positive decimal integers, INDEX <= COUNT)" >&2
+  echo "Usage: $0 --query [--cache-probe] | INDEX COUNT (positive decimal integers, INDEX <= COUNT)" >&2
   exit 2
 fi
 

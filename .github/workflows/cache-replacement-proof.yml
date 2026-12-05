@@ -1,0 +1,79 @@
+name: Scratch cache replacement proof
+
+on:
+  push:
+    branches: [build/config-gang]
+    paths: [.github/workflows/cache-replacement-proof.yml]
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: gang-scratch-cache-replacement-proof
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  replace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_REPO: ${{ github.repository }}
+      PREFIX: gang-cache-proof-${{ github.run_id }}-
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Admit the scratch namespace
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash tools/ci-cache-retention.sh admit "$GITHUB_REF" "$PREFIX" "${PREFIX}old" 1000000
+          FIXTURE="$RUNNER_TEMP/cache-replacement-fixture"
+          echo "FIXTURE=$FIXTURE" >> "$GITHUB_ENV"
+          mkdir "$FIXTURE"
+          printf 'previous\n' > "$FIXTURE/payload"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.FIXTURE }}
+          key: ${{ env.PREFIX }}old
+      - name: Admit the new generation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash tools/ci-cache-retention.sh admit "$GITHUB_REF" "$PREFIX" "${PREFIX}new" 1000000
+          printf 'replacement\n' > "$FIXTURE/payload"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.FIXTURE }}
+          key: ${{ env.PREFIX }}new
+      - name: Prepare to read back the uploaded bytes
+        run: mv "$FIXTURE" "$RUNNER_TEMP/expected"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.FIXTURE }}
+          key: ${{ env.PREFIX }}new
+          fail-on-cache-miss: true
+      - name: Verify and replace the scratch generation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          diff -qr -- "$RUNNER_TEMP/expected" "$FIXTURE"
+          bash tools/ci-cache-retention.sh replace "$GITHUB_REF" "$PREFIX" "${PREFIX}new" 1000000 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Clean up only this run's scratch keys
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          inventory=$(gh api "repos/$GH_REPO/actions/caches?per_page=100" --paginate)
+          ids=$(jq -rs --arg ref "$GITHUB_REF" --arg prefix "$PREFIX" '
+            .[].actions_caches[] | select(.ref == $ref and (.key == ($prefix+"old") or .key == ($prefix+"new"))) | .id
+          ' <<< "$inventory")
+          while IFS= read -r cache_id; do
+            if [[ -n $cache_id ]]; then gh api --method DELETE "repos/$GH_REPO/actions/caches/$cache_id" --silent; fi
+          done <<< "$ids"

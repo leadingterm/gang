@@ -31,10 +31,9 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
     | checked($dep);
   def checkout:
     require((.uses == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1") and (.with.ref == "${{ github.sha }}") and (.with."persist-credentials" == false) and .if == null; "checkout must use pinned action and github.sha without persisted credentials");
-  def no_continue($permissions):
-    require((."continue-on-error" == null or ."continue-on-error" == false) and .permissions == $permissions
+  def no_continue:
+    require((."continue-on-error" == null or ."continue-on-error" == false) and .permissions == null
       and all(.steps[]?; ."continue-on-error" == null or ."continue-on-error" == false); "critical work must not continue on error or override permissions");
-  def no_continue: no_continue(null);
   "e2e-published-upgrades" as $upgrades
   | ["nix-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "linux-arm64-bundle", "linux-arm64-checks", "cross-build", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades] as $critical
   | $ci[0] as $c | $pr[0] as $p
@@ -59,7 +58,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | $jobs["nix-vm"] | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm")] | length == 1; "Nix VM checks must run")
   | $jobs["cross-build"] | require([.steps[]? | select(.run? | strings | contains("bazel build") and contains("--platforms=@zig_sdk//libc_aware/platform:linux_amd64_musl") and contains("//:gang"))] | length == 1; "ARM-to-x86 cross-build must run")
   | $jobs["linux-arm64-checks"] | require([.steps[]? | select(.name == "Test" and (.run | contains("bazel test") and contains("static_binary_test") and contains("hold_signal_test") and contains("postgres_test")))] | length == 1; "native ARM boundary checks must run")
-  | $jobs["linux-x86_64-shards"] | require([.steps[]? | select(.name == "Select shard targets" and .run == "tools/ci-targets.sh --query | tools/ci-targets.sh \"$SHARD\" 4 > \"$RUNNER_TEMP/targets\"" and .env.SHARD == "${{ matrix.shard }}")] | length == 1; "x86 shard selection must use the full selector")
+  | $jobs["linux-x86_64-shards"] | require([.steps[]? | select(.name == "Select shard targets" and .run == "tools/ci-targets.sh --query --cache-probe | tools/ci-targets.sh \"$SHARD\" 4 > \"$RUNNER_TEMP/targets\"" and .env.SHARD == "${{ matrix.shard }}")] | length == 1; "x86 shard selection must use the full selector")
   | $jobs["linux-x86_64-shards"] | require([.steps[]? | select(.name == "Test" and (.run | contains("bazel test") and contains("--target_pattern_file=\"$RUNNER_TEMP/targets\"")))] | length == 1; "x86 shard tests must execute selected targets")
   | $jobs["release-validation"]
   | require(.steps[0].env.NEEDS_RESULTS == "${{ join(needs.*.result, '\'' '\'') }}"; "release validation must receive every dependency result")
@@ -109,18 +108,18 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | (.steps | to_entries) as $steps
   | require(([$steps[] | select(.value.name == "Build gang and e2e harness") | .key] | first) < ([$steps[] | select(.value.uses == "./.github/actions/upload-gang") | .key] | first); "bundle must be built before upload")
   | $p | require((.on | keys) == ["pull_request"]; "PR workflow must trigger only on pull_request")
-  | require(.permissions == {"contents":"read"}; "PR permissions must be read-only")
+  | require(.permissions == {"contents":"read","actions":"read"}; "PR permissions must be read-only")
   | require((.jobs | keys | sort) == ["preflight", "readiness"]; "PR workflow must contain only preflight and readiness")
-  | .jobs.preflight | no_continue({"actions":"read","contents":"read"})
+  | .jobs.preflight | no_continue
   | require((.needs // []) == [] and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "preflight must run for every PR with a 30 minute timeout")
   | require(.strategy == {"fail-fast":false,"matrix":{"phase":["portable","binary","checks-1","checks-2","checks-3","checks-4","checks-fixtures"]}}; "preflight must cover every phase without cancelling other shards")
 
   | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout | select(.with."fetch-depth" == 0)] | length == 1; "preflight must check out the test merge with full history")
-  | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with."cache-save" == "${{ matrix.phase == '\''binary'\'' }}")] | length == 1; "every preflight phase must set up Nix, and only the binary phase may save")
-  | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."cache-job" == "linux-x86_64" and .with."restore-only" == "true" and .with."pr-checkpoint" == "${{ matrix.phase }}")] | length == 1; "preflight must use the trusted baseline and same-run phase checkpoints")
+  | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with."cache-save" == null)] | length == 1; "preflight must set up Nix without saving its cache")
+  | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."cache-job" == "linux-x86_64" and .with."restore-only" == "true")] | length == 1; "preflight must use the trusted x86 baseline read-only")
   | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."compilation-mode" != null)] | length == 0; "preflight must use the default fastbuild mode")
   | require([.steps[]? | select((.run // "" | startswith("timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" \"$PHASE\"\n")) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .env.PHASE == "${{ matrix.phase }}" and .if == null and ."timeout-minutes" == 24)] | length == 1; "preflight must validate each phase and cancel before the export deadline")
-  | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache" and .if == "always() && github.event.pull_request.head.repo.full_name == github.repository" and .with.mode == "checkpoint" and .with.shard == "${{ matrix.phase }}" and .with.prune == "true")] | length == 1; "only same-repo PR jobs may save partial progress under their own phase")
+  | require(all(.steps[]?; ((.uses // "") | (startswith("actions/cache/save@") or startswith("actions/upload-artifact@") or . == "./.github/actions/save-bazel-cache") | not)); "PR preflight cannot publish cache state")
   | $p.jobs.readiness | readiness("preflight"; "always() && github.event_name == '\''pull_request'\''") | no_continue
   | true
 ' >/dev/null

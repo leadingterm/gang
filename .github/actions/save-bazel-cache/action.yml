@@ -1,13 +1,12 @@
 name: Save the Bazel caches
-description: >-
-  Export or merge Bazel working sets, or save a single job's cache snapshot.
+description: Export queue working sets or replace a verified default-branch cache generation.
 inputs:
   prune:
-    description: Export the working set (including partial progress on PRs).
+    description: Export the working set.
     required: true
   mode:
-    description: One of save, export, merge, or checkpoint.
-    default: save
+    description: Export a queue working set, or merge and publish queue working sets on main.
+    required: true
   shard:
     description: Shard identifier for artifacts and metrics.
     default: ''
@@ -15,41 +14,39 @@ inputs:
     description: Directory containing downloaded working-set artifacts.
     default: ''
   snapshot-budget:
-    description: Lower the compressed snapshot budget in bytes.
+    description: Maximum compressed snapshot size in bytes.
     default: ''
 runs:
   using: composite
   steps:
     - name: Validate cache mode
       id: validate
-      if: always()
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
         SHARD: ${{ inputs.shard }}
         MERGE_PATH: ${{ inputs.merge-path }}
+        SNAPSHOT_BUDGET: ${{ inputs.snapshot-budget }}
       run: |
         case "$MODE" in
-          save) ;;
-          export | checkpoint) test -n "$SHARD" ;;
-          merge) test -n "$MERGE_PATH" ;;
+          export) test -n "$SHARD" ;;
+          merge) [[ -n $MERGE_PATH && $SNAPSHOT_BUDGET =~ ^[1-9][0-9]{0,9}$ ]] ;;
           *) echo "::error::Invalid Bazel cache mode: $MODE"; exit 1 ;;
         esac
     - name: Stop Bazel before exporting or saving
       id: shutdown
-      if: always() && runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && steps.validate.outcome != 'failure' && (inputs.mode == 'export' && inputs.prune == 'true' || inputs.mode == 'save' && env.BAZEL_DISK_CACHE_SAVE == 'true' || inputs.mode == 'checkpoint' && inputs.prune == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+      if: inputs.mode == 'export' && inputs.prune == 'true' && runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64'))
       shell: bash
       run: nix develop -c bazel --noblock_for_lock shutdown
     - name: Export shard working set
-      if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && inputs.mode == 'export' && inputs.prune == 'true'
+      if: steps.shutdown.outcome == 'success'
       shell: bash
       run: |
         root="$RUNNER_TEMP/bazel-working-set"
         mkdir -p -- "$root"
-        # Record the full used set, but never copy restored payloads into the delta.
         tools/ci-cache.sh export "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" "$BAZEL_DISK_CACHE_EPOCH_SECONDS" "$root/files" "$root/used" "${BAZEL_RESTORED_MANIFEST:-}"
     - name: Upload shard working set
-      if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && inputs.mode == 'export' && inputs.prune == 'true'
+      if: steps.shutdown.outcome == 'success'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: bazel-working-set-${{ inputs.shard }}
@@ -58,15 +55,11 @@ runs:
         retention-days: 1
     - name: Prepare snapshot
       id: prepare
-      if: always() && runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && steps.validate.outcome == 'success' && (env.BAZEL_DISK_CACHE_SAVE == 'true' && (inputs.mode == 'save' && inputs.prune == 'true' && steps.shutdown.outcome == 'success' || inputs.mode == 'merge' && job.status == 'success') || inputs.mode == 'checkpoint' && inputs.prune == 'true' && steps.shutdown.outcome == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+      if: inputs.mode == 'merge' && inputs.prune == 'true' && env.BAZEL_DISK_CACHE_SAVE == 'true'
       shell: bash
       env:
-        MODE: ${{ inputs.mode }}
         MERGE_PATH: ${{ inputs.merge-path }}
         SNAPSHOT_BUDGET: ${{ inputs.snapshot-budget }}
-        EVENT: ${{ github.event_name }}
-        STATUS: ${{ job.status }}
-        SHARD: ${{ inputs.shard }}
       run: |
         set -euo pipefail
         echo 'has-snapshot=false' >> "$GITHUB_OUTPUT"
@@ -75,129 +68,110 @@ runs:
           printf 'Bazel snapshot: %s\n' "${1:-no changed cache files to save.}" >> "$GITHUB_STEP_SUMMARY"
           exit 0
         }
-        if [[ $MODE == merge ]]; then
-          [[ ! -L $MERGE_PATH ]] || { echo "::error::Symlink working-set directory"; exit 1; }
-          if [[ ! -e $MERGE_PATH ]]; then
-            no_snapshot
-          fi
-          [[ -d $MERGE_PATH ]]
-          if [[ -e $MERGE_PATH/used || -e $MERGE_PATH/files ]]; then
-            # download-artifact flattens a single match even with merge-multiple disabled.
-            children=("$MERGE_PATH")
-          else
-            shopt -s nullglob
-            children=("$MERGE_PATH"/*/)
-          fi
-          (( ${#children[@]} > 0 )) || no_snapshot
-          sources=()
-          used="$RUNNER_TEMP/bazel-merged-used"
-          : > "$used"
-          for child in "${children[@]}"; do
-            [[ ! -L ${child%/} && -f $child/used && ! -L $child/used ]] || { echo "::error::Invalid working-set artifact"; exit 1; }
-            # Artifact transport omits empty directories, including files/.
-            if [[ -e $child/files || -L $child/files ]]; then
-              sources+=("$child/files")
-            fi
-            record=
-            while IFS= read -r -d '' record; do
-              printf '%s\0' "$record" >> "$used"
-            done < "$child/used"
-            [[ -z $record ]] || { echo "::error::Unterminated used manifest"; exit 1; }
-          done
-          sort -zu "$used" -o "$used"
-          restored="$RUNNER_TEMP/bazel-merge-restored"
-          tools/ci-cache.sh select "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" "$used" "$restored"
-          (( ${#sources[@]} > 0 )) || no_snapshot
-          tools/ci-cache.sh merge "$staging" "${sources[@]}"
-          # Used metadata alone must not create a duplicate warm snapshot.
-          [[ -n $(find "$staging" -type f -print -quit) ]] || no_snapshot
-          combined="$RUNNER_TEMP/bazel-merge-combined"
-          tools/ci-cache.sh merge "$combined" "$restored" "$staging"
-          staging=$combined
+        [[ ! -L $MERGE_PATH ]] || { echo "::error::Symlink working-set directory"; exit 1; }
+        if [[ ! -e $MERGE_PATH ]]; then no_snapshot; fi
+        [[ -d $MERGE_PATH ]]
+        if [[ -e $MERGE_PATH/used || -e $MERGE_PATH/files ]]; then
+          children=("$MERGE_PATH")
         else
-          epoch=$BAZEL_DISK_CACHE_EPOCH_SECONDS
-          # A cancelled build may not have reached entries restored from an earlier attempt.
-          if [[ $EVENT == pull_request && $STATUS != success ]]; then
-            epoch=0
-          fi
-          tools/ci-cache.sh export "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" "$epoch" "$staging"
-          if [[ -n ${BAZEL_ADDITIONAL_USED_MANIFEST:-} ]]; then
-            # Bundle files retain their original mtimes, predating this job's epoch.
-            additional="$RUNNER_TEMP/bazel-additional-used"
-            combined="$RUNNER_TEMP/bazel-save-combined"
-            tools/ci-cache.sh select "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" "$BAZEL_ADDITIONAL_USED_MANIFEST" "$additional"
-            tools/ci-cache.sh merge "$combined" "$staging" "$additional"
-            staging=$combined
-          fi
+          shopt -s nullglob
+          children=("$MERGE_PATH"/*/)
         fi
-        if [[ -n ${BAZEL_BASE_MANIFEST:-} ]]; then
-          tools/ci-cache.sh subtract "$staging" "$BAZEL_BASE_MANIFEST"
-        fi
+        (( ${#children[@]} > 0 )) || no_snapshot
+        sources=()
+        used="$RUNNER_TEMP/bazel-merged-used"
+        : > "$used"
+        for child in "${children[@]}"; do
+          [[ ! -L ${child%/} && -f $child/used && ! -L $child/used ]] || { echo "::error::Invalid working-set artifact"; exit 1; }
+          if [[ -e $child/files || -L $child/files ]]; then
+            sources+=("$child/files")
+          fi
+          record=
+          while IFS= read -r -d '' record; do
+            printf '%s\0' "$record" >> "$used"
+          done < "$child/used"
+          [[ -z $record ]] || { echo "::error::Unterminated used manifest"; exit 1; }
+        done
+        sort -zu "$used" -o "$used"
+        restored="$RUNNER_TEMP/bazel-merge-restored"
+        tools/ci-cache.sh select "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" "$used" "$restored"
+        (( ${#sources[@]} > 0 )) || no_snapshot
+        tools/ci-cache.sh merge "$staging" "${sources[@]}"
         [[ -n $(find "$staging" -type f -print -quit) ]] || no_snapshot
-        if [[ $EVENT == pull_request && -n ${BAZEL_RESTORED_MANIFEST:-} ]]; then
-          staged="$RUNNER_TEMP/bazel-staged-manifest"
-          delta="$RUNNER_TEMP/bazel-snapshot-delta"
-          tools/ci-cache.sh manifest "$staging/disk" "$staging/repository" > "$staged"
-          LC_ALL=C comm -z -23 "$staged" "$BAZEL_RESTORED_MANIFEST" > "$delta"
-          [[ -s $delta ]] || no_snapshot
-        fi
-        # PRs save a small delta, including without a restored default-branch baseline.
-        # Callers may lower these compressed-byte caps, never raise them.
-        budget=3000000000
-        limit_args=()
-        snapshot_key=$BAZEL_DISK_CACHE_KEY
-        if [[ $MODE == checkpoint ]]; then
-          budget=1500000000
-          snapshot_key="bazel-preflight-$SHARD-$GITHUB_RUN_ATTEMPT"
-          limit_args+=("$RUNNER_TEMP/bazel-preflight.tar.zst")
-        elif [[ $EVENT == pull_request ]]; then
-          budget=300000000
-          if [[ ${BAZEL_CACHE_JOB:-} == linux-x86_64 && ${BAZEL_BASE_PRESENT:-false} == true ]]; then
-            budget=400000000
-          fi
-        fi
-        if [[ -n $SNAPSHOT_BUDGET && $SNAPSHOT_BUDGET -lt $budget ]]; then
-          budget=$SNAPSHOT_BUDGET
-        fi
+        combined="$RUNNER_TEMP/bazel-merge-combined"
+        tools/ci-cache.sh merge "$combined" "$restored" "$staging"
         limit_log="$RUNNER_TEMP/bazel-cache-limit.log"
         limit_status=0
-        tools/ci-cache.sh limit "$staging" "$budget" "${limit_args[@]}" 2>"$limit_log" || limit_status=$?
+        tools/ci-cache.sh limit "$combined" "$SNAPSHOT_BUDGET" 2>"$limit_log" || limit_status=$?
         cat "$limit_log"
         while IFS= read -r line; do
           if [[ $line =~ before=([0-9]+)\ after=([0-9]+)\ limit=([0-9]+) ]]; then
-            echo "Bazel snapshot: compressed bytes before=${BASH_REMATCH[1]} after=${BASH_REMATCH[2]} limit=${BASH_REMATCH[3]}; key: $snapshot_key" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Bazel snapshot: compressed bytes before=${BASH_REMATCH[1]} after=${BASH_REMATCH[2]} limit=${BASH_REMATCH[3]}; key: $BAZEL_DISK_CACHE_KEY" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
         done < "$limit_log"
         if (( limit_status != 0 )); then
-          echo "Bazel snapshot refused: could not prepare an archive within $budget compressed bytes; key: $snapshot_key" | tee -a "$GITHUB_STEP_SUMMARY" >&2
+          echo "Bazel snapshot refused; key: $BAZEL_DISK_CACHE_KEY" | tee -a "$GITHUB_STEP_SUMMARY" >&2
           exit "$limit_status"
         fi
-        [[ -n $(find "$staging" -type f -print -quit) ]] || no_snapshot 'nothing remains after pruning; no upload.'
+        [[ -n $(find "$combined" -type f -print -quit) ]] || no_snapshot 'nothing remains after pruning; no upload.'
         saved="$RUNNER_TEMP/bazel-saved-manifest"
-        tools/ci-cache.sh manifest "$staging/disk" "$staging/repository" > "$saved"
+        tools/ci-cache.sh manifest "$combined/disk" "$combined/repository" > "$saved"
         printf 'Saved Bazel entries: '
         tools/ci-cache.sh counts "$saved"
-        if [[ $MODE != checkpoint ]]; then
-          [[ $BAZEL_CACHE_SNAPSHOT == "$HOME/.cache/bazel-snapshot" && ! -e $BAZEL_CACHE_SNAPSHOT && ! -L $BAZEL_CACHE_SNAPSHOT ]]
-          mv -T -- "$staging" "$BAZEL_CACHE_SNAPSHOT"
-        fi
+        [[ $BAZEL_CACHE_SNAPSHOT == "$HOME/.cache/bazel-snapshot" && ! -e $BAZEL_CACHE_SNAPSHOT && ! -L $BAZEL_CACHE_SNAPSHOT ]]
+        mv -T -- "$combined" "$BAZEL_CACHE_SNAPSHOT"
         echo 'has-snapshot=true' >> "$GITHUB_OUTPUT"
-    - name: Upload the phase checkpoint
-      if: always() && inputs.mode == 'checkpoint' && steps.prepare.outcome == 'success' && steps.prepare.outputs.has-snapshot == 'true'
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: bazel-preflight-${{ inputs.shard }}-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/bazel-preflight.tar.zst
-        if-no-files-found: error
-        compression-level: 0
-        retention-days: 1
+    - name: Admit cache replacement
+      id: admit
+      if: steps.prepare.outputs.has-snapshot == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        SNAPSHOT_BUDGET: ${{ inputs.snapshot-budget }}
+      run: |
+        test "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+        bash tools/ci-cache-retention.sh admit "$GITHUB_REF" "$BAZEL_CACHE_PREFIX" "$BAZEL_DISK_CACHE_KEY" "$SNAPSHOT_BUDGET" | tee -a "$GITHUB_STEP_SUMMARY"
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: always() && runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && steps.validate.outcome == 'success' && env.BAZEL_DISK_CACHE_SAVE == 'true' && steps.prepare.outcome == 'success' && steps.prepare.outputs.has-snapshot == 'true' && (inputs.mode == 'save' && steps.shutdown.outcome == 'success' || inputs.mode == 'merge' && job.status == 'success')
+      if: steps.admit.outcome == 'success'
+      id: save
       with:
         path: ${{ env.BAZEL_CACHE_SNAPSHOT }}
         key: ${{ env.BAZEL_DISK_CACHE_KEY }}
+    - name: Preserve the snapshot for read-back verification
+      if: steps.save.outcome == 'success'
+      shell: bash
+      run: mv -T -- "$BAZEL_CACHE_SNAPSHOT" "$RUNNER_TEMP/bazel-published-snapshot"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: read-back
+      if: steps.save.outcome == 'success'
+      with:
+        path: ${{ env.BAZEL_CACHE_SNAPSHOT }}
+        key: ${{ env.BAZEL_DISK_CACHE_KEY }}
+        fail-on-cache-miss: true
+    - name: Verify the restored bytes
+      id: verify
+      if: steps.read-back.outcome == 'success'
+      shell: bash
+      run: diff -qr -- "$RUNNER_TEMP/bazel-published-snapshot" "$BAZEL_CACHE_SNAPSHOT"
+    - name: Discard an unverified publication
+      if: always() && steps.admit.outcome == 'success' && steps.verify.outcome != 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        SNAPSHOT_BUDGET: ${{ inputs.snapshot-budget }}
+      run: bash tools/ci-cache-retention.sh reject "$GITHUB_REF" "$BAZEL_CACHE_PREFIX" "$BAZEL_DISK_CACHE_KEY" "$SNAPSHOT_BUDGET" | tee -a "$GITHUB_STEP_SUMMARY"
+    - name: Verify publication and retire the previous generation
+      if: steps.verify.outcome == 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        SNAPSHOT_BUDGET: ${{ inputs.snapshot-budget }}
+      run: bash tools/ci-cache-retention.sh replace "$GITHUB_REF" "$BAZEL_CACHE_PREFIX" "$BAZEL_DISK_CACHE_KEY" "$SNAPSHOT_BUDGET" | tee -a "$GITHUB_STEP_SUMMARY"
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      if: always()
+      if: always() && inputs.mode == 'export'
       with:
         name: ci-metrics-${{ github.job }}${{ inputs.shard != '' && format('-{0}', inputs.shard) || '' }}-${{ github.run_attempt }}
         path: |

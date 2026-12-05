@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: pr-preflight-${{ github.event.pull_request.number }}
@@ -17,9 +18,6 @@ defaults:
 jobs:
   preflight:
     if: github.event_name == 'pull_request'
-    permissions:
-      actions: read
-      contents: read
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
     timeout-minutes: 30
     strategy:
@@ -33,13 +31,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-nix
-        with:
-          cache-save: ${{ matrix.phase == 'binary' }}
       - uses: ./.github/actions/setup-bazel
         with:
           cache-job: linux-x86_64
           restore-only: 'true'
-          pr-checkpoint: ${{ matrix.phase }}
       - name: Run PR preflight
         timeout-minutes: 24
         env:
@@ -49,13 +44,6 @@ jobs:
         run: |
           timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh "$BASE" "$HEAD" "$PHASE"
           printf 'PR preflight %s passed. Full platform and E2E coverage runs in the merge queue.\n' "$PHASE" >> "$GITHUB_STEP_SUMMARY"
-      - name: Publish the phase checkpoint
-        if: always() && github.event.pull_request.head.repo.full_name == github.repository
-        uses: ./.github/actions/save-bazel-cache
-        with:
-          mode: checkpoint
-          prune: 'true'
-          shard: ${{ matrix.phase }}
 
   readiness:
     name: ${{ matrix.check }}
