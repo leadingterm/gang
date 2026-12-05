@@ -865,48 +865,25 @@ where
         let mut applied = 0;
         let mut failed = 0;
         let managed = self.provisioner.requires_retirement_approval();
-        for (index, step) in self.plan.steps.iter().enumerate() {
-            if managed && !self.permits_managed_step(step).await {
+        for index in 0..self.plan.steps.len() {
+            if managed && !self.permits_managed_step(index).await {
                 continue;
             }
+            let step = &self.plan.steps[index];
             let result = if let Action::Terminate { instance, mode, .. } = &step.action
                 && managed
             {
-                match self.authorize_retirement(step.fleet, instance, *mode).await {
-                    Ok(ManagedRemoval::Observed) => Ok(None),
-                    Ok(progress) => {
-                        if progress == ManagedRemoval::Authorized {
-                            retain_termination(&mut self.pending_terminations, step, instance);
-                        }
-                        self.reconciler.forget_order(step.fleet, instance);
-                        continue;
-                    }
-                    Err(error) => Err(error),
-                }
+                let Some(result) = self
+                    .apply_managed_removal(index, instance.clone(), *mode)
+                    .await
+                else {
+                    continue;
+                };
+                result
             } else {
-                let checkpoint = Self::checkpoint_replacement(
-                    &mut self.rollouts,
-                    self.repository,
-                    self.lifecycle.as_ref().map(|(owner, _)| *owner),
-                    &self.passes[step.fleet],
-                    step,
-                    self.clock.wall(),
-                )
-                .await;
-                match checkpoint {
-                    Ok(()) => {
-                        Self::apply(
-                            self.provisioner,
-                            self.scheduler,
-                            &self.configs,
-                            step,
-                            &self.fence,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                }
+                self.apply_regular_step(index).await
             };
+            let step = &self.plan.steps[index];
             match result {
                 Ok(Some(change)) if change.from == change.to => {}
                 Ok(change) => {
@@ -926,6 +903,9 @@ where
                     reason: Rejection::WorkerRetiring,
                     ..
                 }) => {
+                    if let Action::CancelDrain(worker, _) = &step.action {
+                        self.reconciler.refuse_cancel(worker);
+                    }
                     self.step_outcomes
                         .add(1, &step_outcome(&step.action, "refused", "worker_retiring"));
                 }
@@ -960,6 +940,50 @@ where
             }
         }
         PassOutcome::Completed { applied, failed }
+    }
+
+    async fn apply_managed_removal(
+        &mut self,
+        index: usize,
+        instance: InstanceId,
+        mode: gang_spi::TerminationMode,
+    ) -> Option<Result<Option<CapacityChange>, PortError>> {
+        let step = &self.plan.steps[index];
+        match self.authorize_retirement(step.fleet, &instance, mode).await {
+            Ok(ManagedRemoval::Observed) => Some(Ok(None)),
+            Ok(progress) => {
+                if progress == ManagedRemoval::Authorized {
+                    retain_termination(&mut self.pending_terminations, step, &instance);
+                }
+                self.reconciler.forget_order(step.fleet, &instance);
+                None
+            }
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    async fn apply_regular_step(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<CapacityChange>, PortError> {
+        let step = &self.plan.steps[index];
+        Self::checkpoint_replacement(
+            &mut self.rollouts,
+            self.repository,
+            self.lifecycle.as_ref().map(|(owner, _)| *owner),
+            &self.passes[step.fleet],
+            step,
+            self.clock.wall(),
+        )
+        .await?;
+        Self::apply(
+            self.provisioner,
+            self.scheduler,
+            &self.configs,
+            step,
+            &self.fence,
+        )
+        .await
     }
 
     fn record_step_failure(
@@ -1007,12 +1031,19 @@ where
         }
     }
 
-    async fn permits_managed_step(&self, step: &PlanStep) -> bool {
+    async fn permits_managed_step(&mut self, index: usize) -> bool {
+        let step = &self.plan.steps[index];
         let Action::CancelDrain(worker, _) = &step.action else {
             return true;
         };
         match self.can_cancel_drain(step.fleet, worker).await {
-            Ok(allowed) => allowed,
+            Ok(true) => true,
+            Ok(false) => {
+                self.reconciler.refuse_cancel(worker);
+                self.step_outcomes
+                    .add(1, &step_outcome(&step.action, "refused", "worker_retiring"));
+                false
+            }
             Err(error) => {
                 tracing::warn!(%error, %worker, "cannot verify worker can resume admission");
                 false

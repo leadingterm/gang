@@ -106,6 +106,7 @@ enum DrainKind {
     Worker,
     Surplus,
     Replacement,
+    Irreversible,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -406,6 +407,11 @@ impl Reconciler {
         self.observations.forget_order(fleet, instance);
     }
 
+    /// Stops trying to resume a drain whose cancellation was definitively refused.
+    pub fn refuse_cancel(&mut self, worker: &gang_types::WorkerId) {
+        self.observations.refuse_cancel(worker);
+    }
+
     fn classify_all(&mut self, fleets: &mut [FleetPass], pass: &Pass<'_>, plan: &mut Plan) {
         plan.steps.clear();
         for (index, fleet) in fleets.iter_mut().enumerate() {
@@ -692,8 +698,20 @@ impl Reconciler {
         hosted: Hosted,
         (worker, owned, replacing, since): (usize, bool, bool, Tick),
     ) -> Standing {
+        let workers = &pass.hosted.snapshot().workers;
+        let target = self
+            .observations
+            .victim(view.index, &instance.id)
+            .and_then(|victim| {
+                pass.hosted
+                    .workers_on(&view.policy.name, &instance.id)
+                    .find(|&index| workers[index].id == *victim)
+            })
+            .unwrap_or(worker);
         let kind = if replacing || (owned && version_skew(view.supply, instance)) {
             DrainKind::Replacement
+        } else if !self.observations.can_resume(&workers[target].id) {
+            DrainKind::Irreversible
         } else if owned {
             DrainKind::Surplus
         } else {
@@ -714,16 +732,6 @@ impl Reconciler {
         } else {
             None
         };
-        let workers = &pass.hosted.snapshot().workers;
-        let target = self
-            .observations
-            .victim(view.index, &instance.id)
-            .and_then(|victim| {
-                pass.hosted
-                    .workers_on(&view.policy.name, &instance.id)
-                    .find(|&index| workers[index].id == *victim)
-            })
-            .unwrap_or(worker);
         self.draining.push(Draining {
             worker: target,
             instance: position,
@@ -1198,8 +1206,10 @@ impl Reconciler {
             })
             .count()
             .saturating_into();
-        let spent_surge = view.supply.target_generation.is_some()
-            && replacing
+        let desired_surge = view.supply.requested.is_some()
+            && view.supply.desired > view.policy.instances.max().get();
+        let spent_surge = replacing
+            && desired_surge
             && surplus > withdrawals
             && view.supply.instances.iter().any(|member| {
                 member.id == *instance && member.generation == InstanceGeneration::Stale

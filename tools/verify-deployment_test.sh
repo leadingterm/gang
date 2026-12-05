@@ -142,6 +142,9 @@ aws() {
     '--region region-1 ssm get-command-invocation '*)
       [[ $5 == --command-id && $6 == 12345678-1234-1234-1234-123456789abc && $7 == --instance-id && $9 == --output && ${10} == json ]] || return 1
       case $CASE in
+        worker_confirm_after_first)
+          : >"$PENDING_MARKER-attested"
+          printf '%s\n' '{"Status":"Success","ResponseCode":0,"StandardOutputContent":"gang 1.2.3\n"}' ;;
         worker_bad_version|worker_late_bad_version) printf '%s\n' '{"Status":"Success","ResponseCode":0,"StandardOutputContent":"gang 0.0.0\n"}' ;;
         worker_pending|worker_replaced|worker_zero_before_attestation)
           if [[ ! -e $PENDING_MARKER-invocation && $8 == i-first ]]; then
@@ -284,6 +287,12 @@ curl() {
   case $CASE in wrong) echo '{"version":"0.0.0"}' ;; no_version) echo '{}' ;; http_failure) return 1 ;; *) echo '{"version":"1.2.3"}' ;; esac
 }
 date() {
+  if [[ $* == +%s%3N && $CASE == worker_confirm_after_first && -e $PENDING_MARKER-attested ]]; then
+    rm "$PENDING_MARKER-attested"
+    printf '%s\n' 9000
+    echo 10 >"$CLOCK"
+    return 0
+  fi
   case $* in
     +%s) cat "$CLOCK" ;;
     +%s%3N) printf '%s000\n' "$(<"$CLOCK")" ;;
@@ -390,13 +399,14 @@ for CASE in healthy long_rollout invalid_stop_timeout task_unhealthy task_health
 done
 
 export GANG_SSM_PROBE_TIMEOUT_SECONDS=4
-for CASE in worker_zero worker_zero_completed worker_zero_before_attestation worker_zero_after_attestation worker_zero_wrong_attestation worker_first_timeout worker_elapsed worker_stalled worker_removal_stalled worker_deferred worker_follow worker_follow_timeout worker_missing worker_initial_wait worker_pending worker_replaced worker_groups worker_parallel worker_generation worker_registration worker_bad_version worker_late_bad_version worker_denied worker_no_credentials worker_transient_credentials sqlite_worker worker_late_hosted worker_late_follow worker_preapply_zero worker_transient; do
+for CASE in worker_zero worker_zero_completed worker_zero_before_attestation worker_zero_after_attestation worker_zero_wrong_attestation worker_confirm_after_first worker_first_timeout worker_elapsed worker_stalled worker_removal_stalled worker_deferred worker_follow worker_follow_timeout worker_missing worker_initial_wait worker_pending worker_replaced worker_groups worker_parallel worker_generation worker_registration worker_bad_version worker_late_bad_version worker_denied worker_no_credentials worker_transient_credentials sqlite_worker worker_late_hosted worker_late_follow worker_preapply_zero worker_transient; do
   : >"$CALLS"
   : >"$CURL_CALLS"
   : >"$SLEEPS"
   : >"$TIMEOUTS"
   echo 0 >"$CLOCK"
   case $CASE in worker_late_hosted|worker_late_follow|worker_late_bad_version) echo 11 >"$CLOCK" ;; esac
+  if [[ $CASE == worker_confirm_after_first ]]; then echo 9 >"$CLOCK"; fi
   rm -f "$PENDING_MARKER"-*
   step="$scratch/worker-step"
   case $CASE in
@@ -453,6 +463,9 @@ for CASE in worker_zero worker_zero_completed worker_zero_before_attestation wor
     worker_deferred)
       [[ ! -s $SLEEPS && $(grep -c 'ssm send-command' "$CALLS") == 1 && $(wc -l <"$CURL_CALLS") -eq 2 ]]
       grep -F 'Worker rollout in progress for fleets/worker-one: stale=2 deadline=1970-01-01T00:00:20.000Z' "$scratch/out" >/dev/null ;;
+    worker_confirm_after_first)
+      [[ $(<"$CLOCK") == 10 && $(wc -l <"$CURL_CALLS") -eq 2 ]]
+      grep -F 'Worker rollout in progress for fleets/worker-one' "$scratch/out" >/dev/null ;;
     worker_follow|sqlite_worker)
       [[ $(<"$CLOCK") == 15 && $(grep -c 'ssm send-command' "$CALLS") == 1 ]]
       grep -F 'Worker rollout fleets/worker-one: stale=0' "$scratch/out" >/dev/null

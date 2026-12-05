@@ -85,6 +85,13 @@ impl Rollouts {
                     .any(|member| member.generation == InstanceGeneration::Unknown)
             }) else {
                 fleet.rollout = None;
+                if let Some(checkpoint) = checkpoint {
+                    Self::observe_drain_continuity(
+                        repository, lifecycle, fleet, hosted, index, checkpoint, now,
+                    )
+                    .await?;
+                }
+                record_stalls(&self.overdue, &fleet.policy.name, None, None, None);
                 continue;
             };
             let stale = u32::try_from(
@@ -113,9 +120,10 @@ impl Rollouts {
             let Some(checkpoint) = checkpoint else {
                 continue;
             };
-            if let Some(next) = checkpoint.observe_drains(fleet, hosted, index, now) {
-                update_checkpoint(repository, lifecycle, fleet, checkpoint, next, now).await?;
-            }
+            Self::observe_drain_continuity(
+                repository, lifecycle, fleet, hosted, index, checkpoint, now,
+            )
+            .await?;
             let drain = checkpoint.stalled_drain(&self.retirements, fleet, hosted, index, now);
             let removal = stalled_retirement(&self.retirements, fleet, now);
             let rollout = checkpoint.stall(stale, self.surge, now);
@@ -136,6 +144,21 @@ impl Rollouts {
                 current_workers: serving,
                 stalled: drain.or(removal).or(rollout),
             });
+        }
+        Ok(())
+    }
+
+    async fn observe_drain_continuity<R: ExpiringRecordPort>(
+        repository: &R,
+        lifecycle: &WorkerLifecycle,
+        fleet: &FleetPass,
+        hosted: &HostedSnapshot,
+        index: usize,
+        checkpoint: &mut Checkpoint,
+        now: Timestamp,
+    ) -> Result<(), PortError> {
+        if let Some(next) = checkpoint.observe_drains(fleet, hosted, index, now) {
+            update_checkpoint(repository, lifecycle, fleet, checkpoint, next, now).await?;
         }
         Ok(())
     }
@@ -246,18 +269,12 @@ async fn update_checkpoint<R: ExpiringRecordPort>(
     lifecycle: &WorkerLifecycle,
     fleet: &FleetPass,
     checkpoint: &mut Checkpoint,
-    mut next: Checkpoint,
+    next: Checkpoint,
     now: Timestamp,
 ) -> Result<(), PortError> {
-    next.drains.retain(|entry| {
-        fleet
-            .supply
-            .instances
-            .iter()
-            .any(|member| entry.matches(member))
-    });
     let key = checkpoint_key(fleet);
-    let expected = records::get::<_, Checkpoint>(repository, &key, now)
+    let expected = repository
+        .get(&key, now)
         .await?
         .map(|record| record.version);
     store_checkpoint(repository, lifecycle, key, expected, &next, now).await?;
@@ -299,22 +316,27 @@ async fn load_or_start<R: ExpiringRecordPort>(
     now: Timestamp,
 ) -> Result<Checkpoint, PortError> {
     let key = checkpoint_key(fleet);
-    let previous = records::get::<_, Checkpoint>(repository, &key, now).await?;
-    let expected = match previous {
-        Some(record)
-            if record.value.generation == checkpoint.generation
-                && (record.value.initial_stale != 0 || checkpoint.initial_stale == 0) =>
-        {
-            return Ok(record.value);
+    let previous = repository.get(&key, now).await?;
+    if let Some(record) = &previous {
+        match serde_json::from_slice::<Checkpoint>(&record.body) {
+            Ok(value)
+                if value.generation == checkpoint.generation
+                    && (value.initial_stale != 0 || checkpoint.initial_stale == 0) =>
+            {
+                return Ok(value);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(fleet = %fleet.policy.name, %error, "rebuilding undecodable worker rollout checkpoint");
+            }
         }
-        Some(record) => Some(record.version),
-        None => None,
-    };
+    }
+    let expected = previous.map(|record| record.version);
     store_checkpoint(repository, lifecycle, key, expected, &checkpoint, now).await?;
     Ok(checkpoint)
 }
 
-fn checkpoint_key(fleet: &FleetPass) -> gang_spi::RecordKey {
+pub(crate) fn checkpoint_key(fleet: &FleetPass) -> gang_spi::RecordKey {
     records::key(
         RecordKind::FleetRollout,
         fleet.policy.name.as_str().as_bytes(),
@@ -352,6 +374,12 @@ impl Checkpoint {
         index: usize,
         now: Timestamp,
     ) -> Option<Self> {
+        let continuing = |entry: &DrainStart| {
+            hosted.is_cordoned(index, entry.instance.as_str())
+                && fleet.supply.instances.iter().any(|member| {
+                    member.generation == InstanceGeneration::Stale && entry.matches(member)
+                })
+        };
         let mut observed = fleet
             .supply
             .instances
@@ -362,8 +390,11 @@ impl Checkpoint {
                     && !self.drains.iter().any(|entry| entry.matches(member))
             })
             .peekable();
-        observed.peek()?;
+        if observed.peek().is_none() && self.drains.iter().all(continuing) {
+            return None;
+        }
         let mut next = self.clone();
+        next.drains.retain(continuing);
         next.drains
             .extend(observed.map(|member| DrainStart::new(member, now)));
         Some(next)
@@ -440,7 +471,73 @@ impl Checkpoint {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use gang_clock::{Clock, TestClock};
+    use gang_config::WorkerLifecycleConfig;
+    use gang_spi::FleetInstance;
+    use opentelemetry::metrics::SyncInstrument;
+    use parking_lot::Mutex;
+
     use super::*;
+
+    #[derive(Default)]
+    struct Measurements(Mutex<Vec<(u64, Vec<KeyValue>)>>);
+
+    impl SyncInstrument<u64> for Measurements {
+        fn measure(&self, value: u64, attributes: &[KeyValue]) {
+            self.0.lock().push((value, attributes.to_vec()));
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_generation_reports_zero_for_each_stall_alarm() -> gang_testkit::TestResult {
+        let clock = Arc::new(TestClock::default());
+        let lifecycle = WorkerLifecycle::new(
+            Arc::default(),
+            gang_testkit::fence::valid_fence(),
+            clock.clone(),
+            WorkerLifecycleConfig::default(),
+        );
+        let mut fleet = FleetPass::new(crate::test_support::fleets().policies()[0].clone());
+        fleet.supply.target_generation = Some(BTreeMap::new());
+        fleet.supply.instances.push(FleetInstance {
+            id: InstanceId::try_new("i-unknown")?,
+            lifecycle: InstanceLifecycle::Pending,
+            launched_at: clock.wall(),
+            release_first: false,
+            generation: InstanceGeneration::Unknown,
+        });
+        let samples = Arc::new(Measurements::default());
+        let mut rollouts = Rollouts::new(1, 1);
+        rollouts.overdue = Gauge::new(samples.clone());
+        rollouts
+            .observe(
+                &gang_testkit::FakeRepository::default(),
+                &lifecycle,
+                std::slice::from_mut(&mut fleet),
+                &HostedSnapshot::default(),
+                clock.wall(),
+            )
+            .await?;
+        assert!(fleet.rollout.is_none());
+        let samples = samples.0.lock();
+        for reason in [
+            "drain_stalled",
+            "removal_stalled",
+            "rollout_deadline",
+            "surge_disabled",
+        ] {
+            assert!(samples.contains(&(
+                0,
+                vec![
+                    KeyValue::new("fleet", fleet.policy.name.to_string()),
+                    KeyValue::new("reason", reason),
+                ]
+            )));
+        }
+        Ok(())
+    }
 
     #[test]
     fn last_stale_scaled_in_without_a_launch_uses_existing_serving_witness()

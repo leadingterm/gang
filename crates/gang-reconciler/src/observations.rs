@@ -125,6 +125,7 @@ impl Readiness {
 pub(crate) struct Observations {
     epoch: u64,
     workers: Ledger<WorkerId, Seen>,
+    refused_cancels: Ledger<WorkerId, ()>,
     instances: Vec<Ledger<InstanceId, InstanceObservation>>,
     readiness: Vec<Readiness>,
     victims: Vec<Ledger<InstanceId, WorkerId>>,
@@ -136,6 +137,7 @@ impl Observations {
         Self {
             epoch: 0,
             workers: Ledger::default(),
+            refused_cancels: Ledger::default(),
             instances: (0..fleets).map(|_| Ledger::default()).collect(),
             readiness: (0..fleets).map(|_| Readiness::default()).collect(),
             victims: (0..fleets).map(|_| Ledger::default()).collect(),
@@ -238,6 +240,13 @@ impl Observations {
     /// A worker keeps the tick at which it first showed its current activity.
     pub(crate) fn observe_worker(&mut self, worker: &WorkerState, now: Tick) -> Seen {
         let activity = Activity::from(worker);
+        if activity == Activity::Draining {
+            if let Some(((), epoch)) = self.refused_cancels.entries.get_mut(&worker.id) {
+                *epoch = self.epoch;
+            }
+        } else {
+            self.refused_cancels.entries.remove(&worker.id);
+        }
         self.workers.touch(
             &worker.id,
             self.epoch,
@@ -255,6 +264,15 @@ impl Observations {
                 *seen
             },
         )
+    }
+
+    pub(crate) fn refuse_cancel(&mut self, worker: &WorkerId) {
+        self.refused_cancels
+            .touch(worker, self.epoch, || (), |()| ());
+    }
+
+    pub(crate) fn can_resume(&self, worker: &WorkerId) -> bool {
+        self.refused_cancels.get(worker).is_none()
     }
 
     /// Records whether the instance is in service without a worker at `now`.
@@ -303,6 +321,7 @@ impl Observations {
     /// Ends a pass, forgetting every worker and instance that was not observed during it.
     pub(crate) fn finish_pass(&mut self) {
         self.workers.sweep(self.epoch);
+        self.refused_cancels.sweep(self.epoch);
         for instances in &mut self.instances {
             instances.sweep(self.epoch);
         }

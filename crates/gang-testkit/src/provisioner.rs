@@ -71,6 +71,7 @@ struct State {
     converge_hook: Option<ConvergeHook>,
     desired: Vec<(FleetName, u32)>,
     terminations: Vec<(InstanceId, TerminationMode)>,
+    managed_retirement: bool,
     failures: Failures,
     advance_on_supply: Option<(Arc<TestClock>, Duration)>,
     identity: Option<InstanceIdentity>,
@@ -141,6 +142,7 @@ impl FakeProvisioner {
                 converge_hook: None,
                 desired: Vec::new(),
                 terminations: Vec::new(),
+                managed_retirement: false,
                 failures: Failures::default(),
                 advance_on_supply: None,
                 identity,
@@ -175,6 +177,11 @@ impl FakeProvisioner {
     /// Configures the supply returned for a fleet, including its instance list.
     pub fn set_supply(&self, name: &FleetName, supply: FleetSupply) {
         self.state.lock().supplies.insert(name.clone(), supply);
+    }
+
+    /// Requires a fenced retirement intent for removal instead of permitting direct termination.
+    pub fn require_retirement_approval(&self) {
+        self.state.lock().managed_retirement = true;
     }
     /// Makes launches for a fleet fail with the given provider message until cleared.
     pub fn fail_launches(&self, name: &FleetName, reason: impl Into<String>) {
@@ -438,6 +445,11 @@ impl ProvisionerPort for FakeProvisioner {
     ) -> Result<(), PortError> {
         held.check()?;
         let mut state = self.state.lock();
+        if state.managed_retirement {
+            return Err(PortError::Unsupported {
+                operation: "unmanaged fleet termination",
+            });
+        }
         if state.failures.terminate.fails() {
             return Err(PortError::unavailable(
                 "instance termination is unavailable",
@@ -453,6 +465,75 @@ impl ProvisionerPort for FakeProvisioner {
             supply.desired = supply.desired.saturating_sub(1);
         }
         Ok(())
+    }
+
+    fn requires_retirement_approval(&self) -> bool {
+        self.state.lock().managed_retirement
+    }
+
+    async fn verify_retirement(
+        &self,
+        fence: &gang_spi::Fence,
+        fleet: Fleet<'_, Opaque>,
+        approval: &gang_spi::WorkerRetirementApproval,
+    ) -> Result<gang_spi::FleetIncarnation, PortError> {
+        if fence.active_epoch() != Some(approval.epoch) {
+            return Err(gang_spi::LeaseLapsed.into());
+        }
+        let state = self.state.lock();
+        let instance = approval.instance.instance();
+        if !state.supplies.get(fleet.name).is_some_and(|supply| {
+            supply
+                .instances
+                .iter()
+                .any(|member| member.id == *instance && member.launched_at == approval.incarnation)
+        }) {
+            return Err(PortError::NotFound(gang_spi::Subject::Instance(
+                instance.clone(),
+            )));
+        }
+        Ok(gang_spi::FleetIncarnation {
+            fleet: fleet.name.clone(),
+            instance: instance.clone(),
+            launched_at: approval.incarnation,
+        })
+    }
+
+    async fn reconcile_removal(
+        &self,
+        fence: &gang_spi::Fence,
+        fleet: Fleet<'_, Opaque>,
+        incarnation: &gang_spi::FleetIncarnation,
+        intent: gang_spi::RemovalIntent,
+    ) -> Result<gang_spi::RemovalProgress, PortError> {
+        fence
+            .run(async |held| {
+                held.check()?;
+                if &incarnation.fleet != fleet.name {
+                    return Err(PortError::NotFound(gang_spi::Subject::Instance(
+                        incarnation.instance.clone(),
+                    )));
+                }
+                let mut state = self.state.lock();
+                let Some(supply) = state.supplies.get_mut(fleet.name) else {
+                    return Ok(gang_spi::RemovalProgress::Removed);
+                };
+                if let Some(index) = supply.instances.iter().position(|member| {
+                    member.id == incarnation.instance
+                        && member.launched_at == incarnation.launched_at
+                }) {
+                    supply.instances.remove(index);
+                    if intent.mode == TerminationMode::ScaleIn {
+                        supply.desired = supply.desired.saturating_sub(1);
+                    }
+                    state
+                        .terminations
+                        .push((incarnation.instance.clone(), intent.mode));
+                }
+                Ok(gang_spi::RemovalProgress::Removed)
+            })
+            .await
+            .map_err(PortError::from)
     }
     fn worker_lifetime(&self) -> WorkerLifetime {
         self.state.lock().lifetime

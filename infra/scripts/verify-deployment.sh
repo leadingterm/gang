@@ -396,9 +396,16 @@ late_attestation_deadline=$((started + ssm_probe_timeout_seconds * 1000))
 state_deadline=$((started + 60000))
 backoff=1000
 matched='[]'
+confirming=0
 while :; do
   fresh_state=0
-  if [[ ! -s $dir/state ]] || (( $(date +%s%3N) < state_deadline )); then
+  if (( confirming != 0 )); then
+    confirming=0
+    read_worker_state "$(( $(date +%s%3N) + 5000 ))" || {
+      echo '::error::failed to confirm worker attestation with GET /v1/state' >&2; exit 1
+    }
+    fresh_state=1
+  elif [[ ! -s $dir/state ]] || (( $(date +%s%3N) < state_deadline )); then
     status=0
     read_worker_state "$state_deadline" || status=$?
     if (( status != 0 )); then
@@ -514,7 +521,7 @@ while :; do
     if [[ $mode == --follow-workers ]]; then outstanding=1; fi
   done <<<"$rows"
   state_deadline=$next_deadline
-  if (( reread != 0 )); then continue; fi
+  if (( reread != 0 )); then confirming=1; continue; fi
   if (( outstanding == 0 )); then
     while IFS=$'\t' read -r fleet stale deadline_time _; do
       if (( stale == 0 )); then
