@@ -54,6 +54,7 @@ pub(crate) struct LeaseTransfers {
     outstanding: AtomicU64,
     lease_attempts: NonZeroU32,
     lease_retry_base: NonZeroDuration,
+    lease_timeout: NonZeroDuration,
     pub(crate) retirements: Arc<Retirements>,
     pub(crate) reap_grace: Duration,
     pub(crate) reap_poll: Duration,
@@ -75,6 +76,7 @@ impl LeaseTransfers {
             outstanding: AtomicU64::new(0),
             lease_attempts: config.lease_attempts,
             lease_retry_base: config.lease_retry_base,
+            lease_timeout: config.lease_timeout,
             retirements: Arc::new(Retirements::new(
                 reaping.clock,
                 config.helper_reap_timeout.get(),
@@ -260,7 +262,12 @@ where
         });
         return reply(&socket, Message::Denied).await;
     }
-    if controls.deadline <= controls.clock.wall() {
+    let transfers = &controls.attempt.transfers;
+    let budget = controls
+        .deadline
+        .saturating_duration_since(controls.clock.wall())
+        .min(transfers.lease_timeout.get());
+    if budget.is_zero() {
         let _ = controls.failure.set(LeaseFailure::Backing {
             digest,
             cause: PortError::unavailable("VFS acquisition deadline exceeded"),
@@ -268,7 +275,6 @@ where
         return reply(&socket, Message::Backing).await;
     }
     let acquire = async {
-        let transfers = &controls.attempt.transfers;
         let _permit = transfers
             .downloads
             .acquire()
@@ -288,12 +294,7 @@ where
         }
         Err(PortError::unavailable("VFS acquisition attempts exhausted"))
     };
-    let timed = controls.clock.timeout(
-        controls
-            .deadline
-            .saturating_duration_since(controls.clock.wall()),
-        acquire,
-    );
+    let timed = controls.clock.timeout(budget, acquire);
     let lease = tokio::select! {
         biased;
         closed = endpoint_closed(&socket) => return closed,
@@ -364,31 +365,160 @@ fn peer_closed(error: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
     use std::os::fd::AsFd as _;
+    use std::sync::atomic::AtomicBool;
 
     use bytes::Bytes;
     use gang_cas::{LiveScratchUsage, ScratchLedger};
-    use gang_clock::TestClock;
+    use gang_clock::{Sleep, TestClock, Tick};
+    use gang_spi::{BlobStream, ByteRange, EngineStore};
     use gang_testkit::{MemoryContentStore, TestResult};
     use gang_types::WorkerLifetime;
+    use tokio::sync::Notify;
 
     use super::*;
 
-    fn one_lease() -> Result<LeaseTransfers, crate::LeaseBudgetError> {
-        let config = WorkerVfsConfig {
-            guaranteed_leases: NonZeroUsize::MIN,
-            ..WorkerVfsConfig::default()
-        };
-        let slots = LeaseSlots::new(Some(72), &config, 1_000, WorkerLifetime::LongLived)?;
+    fn one_lease_with(config: &WorkerVfsConfig) -> Result<LeaseTransfers, crate::LeaseBudgetError> {
+        let slots = LeaseSlots::new(Some(72), config, 1_000, WorkerLifetime::LongLived)?;
         Ok(LeaseTransfers::new(
             1,
             slots,
-            &config,
+            config,
             NonZeroUsize::MIN,
             ReapPolicy::default(),
         ))
+    }
+
+    fn one_lease() -> Result<LeaseTransfers, crate::LeaseBudgetError> {
+        one_lease_with(&WorkerVfsConfig {
+            guaranteed_leases: NonZeroUsize::MIN,
+            ..WorkerVfsConfig::default()
+        })
+    }
+
+    #[derive(Default)]
+    struct RetryClock {
+        time: TestClock,
+        backoff: Notify,
+    }
+
+    impl Clock for RetryClock {
+        fn wall(&self) -> Timestamp {
+            self.time.wall()
+        }
+
+        fn monotonic(&self) -> Tick {
+            self.time.monotonic()
+        }
+
+        fn sleep_until(&self, deadline: Tick) -> Sleep {
+            let sleep = self.time.sleep_until(deadline);
+            if deadline.saturating_duration_since(self.monotonic()) <= Duration::from_millis(2) {
+                self.backoff.notify_one();
+            }
+            sleep
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct StalledRetry {
+        failed_first_read: AtomicBool,
+        retry_started: Arc<Notify>,
+    }
+
+    impl ContentStore for StalledRetry {
+        async fn find_missing(
+            &self,
+            _: &[Digest],
+            missing: &mut Vec<Digest>,
+        ) -> Result<(), PortError> {
+            missing.clear();
+            Ok(())
+        }
+
+        async fn read(&self, _: Digest, _: ByteRange) -> Result<Option<BlobStream>, PortError> {
+            if !self.failed_first_read.swap(true, Ordering::Relaxed) {
+                return Err(PortError::unavailable("transient upstream failure"));
+            }
+            self.retry_started.notify_one();
+            std::future::pending().await
+        }
+
+        async fn write(&self, _: Digest, _: BlobStream) -> Result<(), PortError> {
+            Err(PortError::backend("read-only test store"))
+        }
+
+        fn usage(&self) -> Option<EngineStore> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_retry_replies_before_the_action_deadline() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let root = tempfile::tempdir()?;
+            let ledger = ScratchLedger::new(root.path().to_owned());
+            let disk = DiskCas::open(root.path(), 0, ledger.clone()).await?;
+            let slow = StalledRetry::default();
+            let retry_started = Arc::clone(&slow.retry_started);
+            let reservation = ledger.try_admit(0).unwrap();
+            let baseline = ledger.live_usage();
+            let tiered = Tiered::new(disk, slow).for_attempt(reservation.quota());
+            let digest = Digest::from_bytes(b"stalled verified backing");
+            let config = WorkerVfsConfig {
+                guaranteed_leases: NonZeroUsize::MIN,
+                lease_retry_base: NonZeroDuration::from_millis(1),
+                lease_timeout: NonZeroDuration::from_secs(7),
+                ..WorkerVfsConfig::default()
+            };
+            let transfers = Arc::new(one_lease_with(&config)?);
+            let (broker, client) = PacketSocket::pair()?;
+            let client = PacketSocket::new(client)?;
+            let clock = Arc::new(RetryClock::default());
+            let action_deadline = clock.wall() + Duration::from_hours(1);
+            let failure = Arc::new(OnceLock::new());
+            let task = tokio::spawn(serve_leases(
+                PacketSocket::new(broker)?,
+                tiered,
+                HashSet::from([(digest, false)]),
+                CancellationToken::new(),
+                CancellationToken::new(),
+                TransferControls {
+                    attempt: transfers.admit().unwrap(),
+                    clock: Arc::clone(&clock),
+                    deadline: action_deadline,
+                    failure: Arc::clone(&failure),
+                },
+            ));
+            let reply = acquire(&client, digest).await?;
+            clock.backoff.notified().await;
+            let backoff = Duration::from_millis(2);
+            clock.time.advance(backoff);
+            retry_started.notified().await;
+            clock.time.advance(config.lease_timeout.get() - backoff);
+            let (message, fd) = Message::receive(reply.recv().await?.ok_or("missing reply")?)?;
+            assert_eq!(message, Message::Backing);
+            assert!(fd.is_none());
+            assert!(clock.wall() < action_deadline);
+            assert!(matches!(
+                failure.get(),
+                Some(LeaseFailure::Backing {
+                    digest: failed,
+                    cause: PortError::Unavailable(_),
+                }) if *failed == digest
+            ));
+            drop(reply);
+            drop(client);
+            assert_eq!(
+                task.await?.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            assert_eq!(transfers.downloads.available_permits(), 1);
+            assert_eq!(transfers.outstanding(), 0);
+            assert_eq!(ledger.live_usage(), baseline);
+            Ok(())
+        })
+        .await?
     }
 
     #[tokio::test]

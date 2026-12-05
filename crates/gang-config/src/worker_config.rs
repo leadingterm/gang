@@ -122,6 +122,9 @@ pub struct WorkerVfsConfig {
     pub lease_attempts: NonZeroU32,
     /// Base of the jittered exponential lease retry delay. Defaults to 25 milliseconds.
     pub lease_retry_base: NonZeroDuration,
+    /// End-to-end deadline for one lease acquisition, including download queueing and retries.
+    /// Defaults to 30 seconds and never extends the attempt deadline.
+    pub lease_timeout: NonZeroDuration,
     /// Deadline for the startup mount and sandbox probe. Defaults to 30 seconds.
     pub probe_timeout: NonZeroDuration,
     /// Time an unreaped helper may occupy an admission before the worker cordons. Defaults to 30 seconds.
@@ -141,6 +144,7 @@ impl Default for WorkerVfsConfig {
                 max_requests: NonZeroUsize::new(256).expect("256 is non-zero"),
                 lease_attempts: NonZeroU32::new(3).expect("3 is non-zero"),
                 lease_retry_base: NonZeroDuration::from_millis(25),
+                lease_timeout: NonZeroDuration::from_secs(30),
                 probe_timeout: NonZeroDuration::from_secs(30),
                 helper_reap_timeout: NonZeroDuration::from_secs(30),
             }
