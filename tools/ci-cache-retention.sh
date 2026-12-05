@@ -4,11 +4,7 @@ set -euo pipefail
 (( $# == 5 )) || { echo 'Usage: ci-cache-retention.sh admit|replace|reject REF PREFIX KEY BUDGET' >&2; exit 2; }
 operation=$1 ref=$2 prefix=$3 key=$4 budget=$5
 [[ $key == "$prefix"?* && $budget =~ ^[1-9][0-9]{0,9}$ ]] && (( budget <= 2250000000 )) || exit 2
-case $ref in
-  refs/heads/main) [[ $prefix =~ ^bazel-v3-linux-(x86_64-Linux-X64|arm64-Linux-ARM64)-(fastbuild|opt)-default-$ ]] ;;
-  refs/heads/build/config-gang) [[ $ref == "${GITHUB_REF:-}" && ${GITHUB_EVENT_NAME:-} == push && $prefix == "gang-cache-proof-${GITHUB_RUN_ID:?}-" && $budget -le 1000000 ]] ;;
-  *) exit 2 ;;
-esac
+[[ $ref == refs/heads/main && $prefix =~ ^bazel-v3-linux-(x86_64-Linux-X64|arm64-Linux-ARM64)-(fastbuild|opt)-default-$ ]] || exit 2
 
 inventory() {
   gh api "repos/$GH_REPO/actions/caches?per_page=100" --paginate |
@@ -19,11 +15,8 @@ entries=$(inventory)
 entries_total() { jq '[.[].size_in_bytes] | add // 0' <<< "$1"; }
 total=$(entries_total "$entries")
 owned_total() {
-  jq --arg ref "$ref" --arg prefix "$prefix" '
-    [.[] | select(.ref == $ref) |
-      select(if $ref == "refs/heads/main" then
-          (.key | startswith("bazel-v3-") or startswith("nix-"))
-        else (.key | startswith($prefix)) end) | .size_in_bytes] | add // 0
+  jq --arg ref "$ref" '
+    [.[] | select(.ref == $ref and (.key | startswith("bazel-v3-") or startswith("nix-"))) | .size_in_bytes] | add // 0
   ' <<< "$1"
 }
 owned=$(owned_total "$entries")

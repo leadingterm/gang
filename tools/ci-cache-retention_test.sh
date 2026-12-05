@@ -72,4 +72,12 @@ if retention admit; then exit 1; fi
 [[ ! -s $DELETIONS ]]
 if retention admit 5000000000; then exit 1; fi
 [[ ! -s $DELETIONS ]]
+
+reset_inventory
+if GITHUB_REF=refs/heads/build/config-gang GITHUB_EVENT_NAME=push GITHUB_RUN_ID=123 \
+  bash tools/ci-cache-retention.sh admit refs/heads/build/config-gang gang-cache-proof-123- gang-cache-proof-123-new 1000000; then
+  echo 'Cache retention must reject a non-main publisher' >&2
+  exit 1
+fi
+[[ ! -s $DELETIONS ]]
 printf 'Cache retention: admission, verified replacement, exact-ID isolation and failure preservation passed\n'
