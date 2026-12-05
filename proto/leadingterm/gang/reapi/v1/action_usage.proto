@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package leadingterm.gang.reapi.v1;
+
+import "google/protobuf/duration.proto";
+
+// Resource usage measured by Gang for the execution that produced an ActionResult.
+// Packed in ExecutedActionMetadata.auxiliary_metadata. Omitted fields were not measured.
+message ActionUsage {
+  // Cumulative CPU time consumed by the action scope.
+  google.protobuf.Duration cpu_time = 1;
+
+  // Peak action scope memory in bytes.
+  optional uint64 peak_memory_bytes = 2;
+
+  // Number of processes in the scope or its descendants killed by a kernel OOM killer.
+  optional uint64 oom_kills = 3;
+}

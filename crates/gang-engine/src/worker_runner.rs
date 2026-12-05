@@ -31,6 +31,7 @@ use gang_os::ProcessGroup;
 use gang_os::fs::{PRIVATE_FILE, ensure_private_dir, remove_dir_optional};
 use gang_reapi::google::rpc as rpc_proto;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
+use gang_spi::ActionUsage;
 use gang_spi::{
     ActionMemoryPool, ActionReport, CGROUP_POOL_FILE, CPU_COUNT_ENV, MAX_RO_BINDS, MEMORY_KB_ENV,
     NETWORK_ENV, OVERLAY_WORK_DIR, ReportedAction, SIDE_CHANNEL_FILE_ENV,
@@ -458,6 +459,8 @@ pub struct RunOutcome {
     pub stderr: CapturedOutput,
     /// Measured resource usage merged from live sampling and the final side-channel report.
     pub usage: AttemptUsage,
+    /// Final action scope measurement from the wrapper.
+    pub action_usage: Option<ActionUsage>,
     /// Kill classification when terminated by timeout, deadline, cancellation, pressure, limit,
     /// or `OOM`.
     pub kill: Option<proto::KillReason>,
@@ -714,8 +717,8 @@ async fn run_attempt_inner<K: Clock>(
     let finished = clock.wall();
     let output = finish_wrapper(wrapper, clock, sampler, spec, pipes).await?;
     let report = wrapper.side_channel.read_report();
-    let (mut usage, kill) =
-        collect_final_usage(output.cgroup, report.as_ref().ok(), tracked, kill_reason);
+    let action_usage = report.as_ref().ok().and_then(|report| report.usage);
+    let (mut usage, kill) = collect_final_usage(output.cgroup, action_usage, tracked, kill_reason);
     let exit_code = reported_exit_code(report, kill)?;
     if kill.is_none() {
         match output.cgroup_drain {
@@ -734,6 +737,7 @@ async fn run_attempt_inner<K: Clock>(
         stdout: output.stdout?,
         stderr: output.stderr?,
         usage,
+        action_usage,
         kill,
         started,
         finished,
@@ -1128,7 +1132,7 @@ fn final_cgroup_sample(
 
 fn collect_final_usage(
     final_cgroup_sample: Option<AttemptCgroupSample>,
-    report: Option<&ActionReport>,
+    action_usage: Option<ActionUsage>,
     tracked: Option<TrackedAttemptGuard>,
     mut kill_reason: Option<proto::KillReason>,
 ) -> (AttemptUsage, Option<proto::KillReason>) {
@@ -1151,15 +1155,13 @@ fn collect_final_usage(
         }
         usage.record_oom_kills(sample.oom_kills);
     }
-    if let Some(report) = report {
-        if let Some(peak_kb) = report.peak_memory_kb {
-            usage.record_memory(peak_kb.saturating_mul(1024));
+    if let Some(action_usage) = action_usage {
+        if let Some(peak) = action_usage.peak_memory {
+            usage.record_memory(peak.get());
         }
-        if report.oom_killed {
-            usage.record_oom_kills(1);
-            if kill_reason.is_none() {
-                kill_reason = Some(proto::KillReason::Memory);
-            }
+        usage.record_cpu_time(action_usage.cpu_time);
+        if let Some(oom_kills) = action_usage.oom_kills {
+            usage.record_oom_kills(oom_kills);
         }
     }
     if usage.oom_kills > 0 && kill_reason.is_none() {
@@ -2166,11 +2168,14 @@ mod tests {
             report_path.with_file_name("report.cgroup"),
             scope.as_os_str().as_bytes(),
         )?;
-        write_action_report(&ActionReport {
-            outcome: ReportedAction::ActionExited { code: 137 },
-            oom_killed: true,
-            peak_memory_kb: Some(4096),
-        })?;
+        write_action_report(&ActionReport::new(
+            ReportedAction::ActionExited { code: 137 },
+            Some(gang_spi::ActionUsage {
+                peak_memory: Some(gang_types::Bytes::new(4096 * 1024)),
+                cpu_time: Duration::from_millis(1),
+                oom_kills: Some(1),
+            }),
+        ))?;
         REPORT_WRITER_CHILD.complete();
         Ok(())
     }

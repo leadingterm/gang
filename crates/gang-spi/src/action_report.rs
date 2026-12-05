@@ -30,27 +30,20 @@ pub enum ReportedAction {
     },
 }
 
-/// A final outcome and any kernel memory evidence from the same execution.
+/// A final outcome and any measured scope usage from the same execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionReport {
     /// The authoritative action outcome.
     pub outcome: ReportedAction,
-    /// Whether the action scope registered a kernel OOM kill.
-    pub oom_killed: bool,
-    /// Peak scope memory in whole KiB, rounded up when available.
-    pub peak_memory_kb: Option<u64>,
+    /// The final measurement from the action scope, when available.
+    pub usage: Option<ActionUsage>,
 }
 
 impl ActionReport {
-    /// Records the wrapper's outcome and measured memory evidence.
+    /// Records the wrapper's outcome and measured scope usage.
     #[must_use]
     pub fn new(outcome: ReportedAction, usage: Option<ActionUsage>) -> Self {
-        Self {
-            outcome,
-            oom_killed: usage.is_some_and(|usage| usage.oom_kills > 0),
-            peak_memory_kb: usage
-                .and_then(|usage| usage.peak_memory.map(|bytes| bytes.get().div_ceil(1024))),
-        }
+        Self { outcome, usage }
     }
 
     /// Encodes the protected report.

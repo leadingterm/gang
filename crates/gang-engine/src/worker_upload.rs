@@ -27,13 +27,17 @@ use gang_cas::{BlobMode, CacheKey, DiskCas, Tiered, WriteOutcome, blob_path};
 use gang_clock::{Clock, Timestamp};
 use gang_config::WorkerConfig;
 use gang_reapi::build::bazel::remote::execution::v2 as reapi;
+use gang_reapi::leadingterm::gang::reapi::v1::ActionUsage as PublicActionUsage;
 use gang_reapi::to_proto;
-use gang_spi::{ActionStore, BlobStream, ContentStore, PortError, Subject};
+use gang_spi::{ActionStore, ActionUsage, BlobStream, ContentStore, PortError, Subject};
 use gang_types::Digest;
 use prost::Message as _;
+use prost_types::Any;
 use rustix::fs::{self as fd_fs, AtFlags, Dir, FileType, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 use vfs_store::BlockingScope;
+
+use crate::worker_sampling::duration_to_proto;
 
 /// Streaming read buffer size used for hashing and uploading output files.
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -124,6 +128,8 @@ pub struct UploadInput<'a> {
     pub stderr: Option<CapturedOutput>,
     /// Worker and execution timestamps for `ExecutedActionMetadata`.
     pub timing: ExecutionTiming,
+    /// Final action scope measurement, if available.
+    pub action_usage: Option<ActionUsage>,
 }
 
 /// Result of uploading an attempt's outputs and conditionally publishing to `ActionCache`.
@@ -744,6 +750,7 @@ where
     let action_result = build_action_result(
         input.exit_code,
         input.timing,
+        input.action_usage,
         use_output_paths,
         files,
         top_files,
@@ -816,6 +823,7 @@ fn build_output_directories(
 fn build_action_result(
     exit_code: i32,
     timing: ExecutionTiming,
+    action_usage: Option<ActionUsage>,
     use_output_paths: bool,
     files: &[CollectedFile],
     top_files: Vec<TopLevelFile>,
@@ -877,7 +885,8 @@ fn build_action_result(
         virtual_execution_duration: None,
         output_upload_start_timestamp: Some(to_proto_timestamp(upload_start)),
         output_upload_completed_timestamp: Some(to_proto_timestamp(upload_end)),
-        auxiliary_metadata: Vec::new(),
+        auxiliary_metadata: action_usage
+            .map_or_else(Vec::new, |usage| vec![pack_action_usage(usage)]),
     };
 
     Ok(reapi::ActionResult {
@@ -897,6 +906,18 @@ fn build_action_result(
 
 fn directory_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+fn pack_action_usage(usage: ActionUsage) -> Any {
+    Any {
+        type_url: "type.googleapis.com/leadingterm.gang.reapi.v1.ActionUsage".to_owned(),
+        value: PublicActionUsage {
+            cpu_time: Some(duration_to_proto(usage.cpu_time)),
+            peak_memory_bytes: usage.peak_memory.map(gang_types::Bytes::get),
+            oom_kills: usage.oom_kills,
+        }
+        .encode_to_vec(),
+    }
 }
 
 fn output_io(path: &Path, source: impl Into<io::Error>) -> UploadError {
@@ -2241,6 +2262,7 @@ mod tests {
                     working_dir: &logical.join("cwd"),
                     stdout: None,
                     stderr: None,
+                    action_usage: None,
                     timing: ExecutionTiming::default(),
                 },
                 super::MountedOutputs {
@@ -2360,6 +2382,7 @@ mod tests {
                 working_dir: &working_dir,
                 stdout: Some(CapturedOutput::Bytes(Bytes::from_static(b"stdout-data"))),
                 stderr: Some(CapturedOutput::Bytes(Bytes::new())),
+                action_usage: None,
                 timing: ExecutionTiming {
                     worker: "worker-1".to_owned(),
                     queued: Some(Timestamp::from_unix_millis(1_000)),
@@ -2487,6 +2510,7 @@ mod tests {
                 working_dir: &work_dir,
                 stdout: None,
                 stderr: None,
+                action_usage: None,
                 timing: ExecutionTiming::default(),
             },
             &tiered,
@@ -2511,6 +2535,7 @@ mod tests {
                 working_dir: &work_dir,
                 stdout: None,
                 stderr: None,
+                action_usage: None,
                 timing: ExecutionTiming::default(),
             },
             &tiered,
@@ -2572,6 +2597,7 @@ mod tests {
                 working_dir: &working_dir,
                 stdout: Some(CapturedOutput::File(stdout_file)),
                 stderr: None,
+                action_usage: None,
                 timing: ExecutionTiming::default(),
             },
             &tiered,
@@ -2681,6 +2707,7 @@ mod tests {
                 working_dir: &work_dir,
                 stdout: None,
                 stderr: None,
+                action_usage: None,
                 timing: ExecutionTiming::default(),
             },
             &tiered,
@@ -2776,6 +2803,7 @@ mod tests {
                 working_dir: &work,
                 stdout: None,
                 stderr: None,
+                action_usage: None,
                 timing: ExecutionTiming::default(),
             },
             &tiered,
@@ -2943,6 +2971,7 @@ mod tests {
                     working_dir: &work,
                     stdout: None,
                     stderr: None,
+                    action_usage: None,
                     timing: ExecutionTiming::default(),
                 },
                 &tiered,
@@ -2996,6 +3025,7 @@ mod tests {
                 working_dir: &work_dir,
                 stdout: None,
                 stderr: None,
+                action_usage: None,
                 timing: ExecutionTiming::default(),
             },
             &tiered,
@@ -3083,6 +3113,7 @@ mod tests {
                 working_dir: &work_dir,
                 stdout: None,
                 stderr: None,
+                action_usage: None,
                 timing: ExecutionTiming::default(),
             },
             &tiered,

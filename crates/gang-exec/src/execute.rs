@@ -250,7 +250,7 @@ fn log_usage(usage: &ActionUsage) {
     tracing::info!(
         peak_memory = ?usage.peak_memory,
         cpu_time = ?usage.cpu_time,
-        oom_kills = usage.oom_kills,
+        oom_kills = ?usage.oom_kills,
         "action finished"
     );
 }

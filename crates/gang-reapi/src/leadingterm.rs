@@ -12,6 +12,12 @@
 )]
 
 pub mod gang {
+    pub mod reapi {
+        pub mod v1 {
+            include!("leadingterm.gang.reapi.v1.rs");
+        }
+    }
+
     pub mod worker {
         pub mod v1 {
             include!("leadingterm.gang.worker.v1.rs");

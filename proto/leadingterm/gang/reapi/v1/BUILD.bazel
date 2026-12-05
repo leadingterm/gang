@@ -1,0 +1,5 @@
+filegroup(
+    name = "protos",
+    srcs = ["action_usage.proto"],
+    visibility = ["//crates/gang-protogen:__pkg__"],
+)

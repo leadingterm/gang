@@ -809,7 +809,7 @@ async fn leave_reports_usage_even_when_descendants_remain() {
 
     assert_eq!(usage.peak_memory, Some(Bytes::new(123_456)));
     assert_eq!(usage.cpu_time, Duration::from_millis(2500));
-    assert_eq!(usage.oom_kills, 3);
+    assert_eq!(usage.oom_kills, Some(3));
     assert_eq!(controller.fs.member(), worker());
     assert!(controller.fs.exists(&cgroup));
     assert!(controller.fs.killed().is_empty());
@@ -817,7 +817,7 @@ async fn leave_reports_usage_even_when_descendants_remain() {
 
 #[tokio::test]
 async fn leave_handles_missing_and_malformed_oom_counts() {
-    for text in ["oom_kill 0\n", "low 1\n"] {
+    for (text, expected) in [("oom_kill 0\n", Some(0)), ("low 1\n", None)] {
         let controller = controller(delegated().with_memory_events(text));
         controller
             .prepare(Bytes::new(RESERVE))
@@ -830,7 +830,7 @@ async fn leave_handles_missing_and_malformed_oom_counts() {
                 |_| Ok(()),
             )
             .expect("enter");
-        assert_eq!(controller.leave(&scope).expect("leave").oom_kills, 0);
+        assert_eq!(controller.leave(&scope).expect("leave").oom_kills, expected);
     }
     let missing = controller(delegated().without_kernel_file("memory.events"));
     missing.prepare(Bytes::new(RESERVE)).await.expect("prepare");
@@ -841,7 +841,7 @@ async fn leave_handles_missing_and_malformed_oom_counts() {
             |_| Ok(()),
         )
         .expect("enter");
-    assert_eq!(missing.leave(&scope).expect("leave").oom_kills, 0);
+    assert_eq!(missing.leave(&scope).expect("leave").oom_kills, None);
 
     for text in ["oom_kill invalid\n", "oom_kill\n"] {
         let controller = controller(delegated().with_memory_events(text));

@@ -5,6 +5,7 @@ workspace_rust_binary(
     src = "src/main.rs",
     data = [
         "//crates/gang-reapi:workspace_sources",
+        "//proto/leadingterm/gang/reapi/v1:protos",
         "//proto/leadingterm/gang/worker/v1:protos",
         "//third_party/remote-apis:protos",
         "@rules_rust//tools/upstream_wrapper:rustfmt",
