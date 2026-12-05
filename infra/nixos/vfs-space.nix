@@ -6,8 +6,10 @@
   machine.succeed("test $(${pkgs.coreutils}/bin/id -u gang) = 1000")
   machine.succeed("test $(${pkgs.coreutils}/bin/id -g gang) = 1000")
 
-  cas = "/mnt/vfs-probe-cas"
-  scratch = "/mnt/vfs-probe-scratch"
+  mount_root = "/mnt"
+  machine.succeed(f"${pkgs.coreutils}/bin/mkdir -p {mount_root}")
+  cas = f"{mount_root}/vfs-probe-cas"
+  scratch = f"{mount_root}/vfs-probe-scratch"
   cases = [
       "staging_space::eager_oversized_bypass_one_scratch_block",
       "staging_space::eager_resident_cross_device_one_scratch_block",
@@ -38,13 +40,16 @@
               remaining = int(machine.succeed(f"${pkgs.coreutils}/bin/df -B 4096 --output=avail {scratch}").splitlines()[-1])
               assert remaining == 1, f"expected one free scratch block, got {remaining}"
               output = machine.succeed(f"${pkgs.util-linux}/bin/runuser -u gang -- ${engineTests} --ignored --exact {case}")
+              print(output, flush=True)
               assert f"test {case} ... ok" in output.splitlines(), output
               assert "test result: ok. 1 passed; 0 failed; 0 ignored;" in output, output
           finally:
-              if scratch_created:
-                  machine.succeed(f"if ${pkgs.util-linux}/bin/mountpoint -q {scratch}; then ${pkgs.util-linux}/bin/umount {scratch}; fi")
-                  machine.succeed(f"${pkgs.coreutils}/bin/rmdir {scratch}")
-              if cas_created:
-                  machine.succeed(f"if ${pkgs.util-linux}/bin/mountpoint -q {cas}; then ${pkgs.util-linux}/bin/umount {cas}; fi")
-                  machine.succeed(f"${pkgs.coreutils}/bin/rmdir {cas}")
+              try:
+                  if scratch_created:
+                      machine.succeed(f"if ${pkgs.util-linux}/bin/mountpoint -q {scratch}; then ${pkgs.util-linux}/bin/umount {scratch}; fi")
+                      machine.succeed(f"${pkgs.coreutils}/bin/rmdir {scratch}")
+              finally:
+                  if cas_created:
+                      machine.succeed(f"if ${pkgs.util-linux}/bin/mountpoint -q {cas}; then ${pkgs.util-linux}/bin/umount {cas}; fi")
+                      machine.succeed(f"${pkgs.coreutils}/bin/rmdir {cas}")
 ''
