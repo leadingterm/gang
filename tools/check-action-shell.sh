@@ -42,7 +42,7 @@ if [[ $check_config == true ]]; then
       result=0
       "$BAZEL" "${startup[@]}" --output_base="$scratch/bazel-output" "$command" "${probe[@]}" \
         --announce_rc --config="$config" >"$scratch/options" 2>&1 || result=$?
-      if grep -Eq -- '--(credential_helper|remote_(executor|cache|downloader))([=[:space:]]|$)' "$scratch/options"; then
+      if grep -Eq -- '--(credential_helper|remote_(executor|cache|http_cache)|experimental_remote_downloader)([=[:space:]]|$)' "$scratch/options"; then
         printf 'Offline %s config %s sets remote transport or credentials\n' "$command" "$config" >&2
         exit 1
       fi
