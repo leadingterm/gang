@@ -80,6 +80,11 @@ impl DescriptorSnapshot {
             "worker retained new descriptors: {unexpected:?}"
         );
     }
+
+    pub(crate) fn log_closed(&self, baseline: &Self) {
+        let closed: Vec<_> = baseline.0.difference(&self.0).collect();
+        eprintln!("vfs-vm: descriptors closed during warm run: {closed:?}");
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

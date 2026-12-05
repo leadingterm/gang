@@ -4696,7 +4696,19 @@ impl VfsFixture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the VFS VM and VFS_GANG, VFS_PROBE, VFS_ROOTFS, VFS_BWRAP"]
 async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
-    tokio::time::timeout(Duration::from_mins(3), run_vfs_vm()).await?
+    let scenario = run_vfs_vm();
+    tokio::pin!(scenario);
+    tokio::select! {
+        result = &mut scenario => result,
+        () = tokio::time::sleep(Duration::from_mins(3)) => diagnose_vfs_vm_timeout().await,
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn diagnose_vfs_vm_timeout() -> TestResult {
+    eprintln!("vfs-vm: deadline expired; retaining scenario for guest stack dump");
+    std::fs::write("/run/gang-vfs-debug/deadline", b"expired\n")?;
+    std::future::pending().await
 }
 
 #[cfg(target_os = "linux")]
@@ -4706,6 +4718,7 @@ async fn start_vfs_worker(
     fleet: FleetProperties,
     store: Arc<TrackedContentStore>,
 ) -> Result<Harness, Box<dyn Error>> {
+    eprintln!("vfs-vm: starting controller and lazy worker");
     let mut harness = Harness::start_with_content(
         vec![fleet.clone()],
         TestGate::allow(),
@@ -4849,6 +4862,10 @@ async fn assert_vfs_overlap(
     );
     upload_blobs(channel, first.blobs).await?;
     upload_blobs(channel, second.blobs).await?;
+    eprintln!(
+        "vfs-vm: submitting distinct cold actions: {:?}, {:?}",
+        first.digest, second.digest
+    );
     let (first_result, second_result) = tokio::select! {
         biased;
         () = overlap.expired() => return Err(VfsOverlapTimeout.into()),
@@ -4899,7 +4916,10 @@ async fn assert_vfs_warm(
         2,
         "warm execution fetched its marker again"
     );
-    vfs_resources::DescriptorSnapshot::capture()?.assert_no_new(&worker_descriptors);
+    eprintln!("vfs-vm: warm marker reused without an upstream read");
+    let after_warm = vfs_resources::DescriptorSnapshot::capture()?;
+    after_warm.log_closed(&worker_descriptors);
+    after_warm.assert_no_new(&worker_descriptors);
     assert_eq!(
         overlap.inherited_reads.load(Ordering::Relaxed),
         0,
@@ -4924,11 +4944,13 @@ async fn assert_vfs_eio(
         () = fault.requested.notified() => {},
         result = &mut execution => return Err(format!("fault read was not reached: {result:?}").into()),
     }
+    eprintln!("vfs-vm: fault read reached; waiting for EIO proof");
     tokio::select! {
         biased;
         proof = assert_caught_eio(work, fault) => proof?,
         result = &mut execution => return Err(format!("action finished before acknowledging EIO: {result:?}").into()),
     }
+    eprintln!("vfs-vm: action caught EIO; waiting for teardown");
     resources.settled().await?;
     let response = execution.await?;
     fault.corrupt.send_replace(false);

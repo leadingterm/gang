@@ -690,6 +690,7 @@ where
     S: ContentStore,
     K: gang_clock::Clock + 'static,
 {
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", attempt = %assign.attempt, "VFS preflight starting");
     let AttemptInputs {
         attempt_id,
         action,
@@ -737,6 +738,7 @@ where
     if blocking.is_cancelled() {
         return Err(StagingError::Cancelled);
     }
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", attempt = %assign.attempt, "VFS starting mount supervisor");
     let started = start_mount(
         entrypoint,
         &attempt_dir,
@@ -746,6 +748,7 @@ where
         starting,
     )
     .await?;
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", attempt = %assign.attempt, "VFS mount supervisor ready");
     let mount = MountAttempt::new(started, tiered.clone(), authorized, leases, clock, deadline);
     if blocking.is_cancelled() {
         mount.cancel().await;

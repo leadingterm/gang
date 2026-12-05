@@ -92,8 +92,10 @@ impl LeaseTransfers {
     }
 
     pub(crate) fn admit(self: &Arc<Self>) -> Option<AttemptLeases> {
+        let slice = self.slots.admit();
+        tracing::debug!(target: "gang_engine::vfs_diagnostics", admitted = slice.is_some(), slots = self.max_inflight(), outstanding = self.outstanding(), downloads_free = self.downloads.available_permits(), "VFS admission");
         Some(AttemptLeases {
-            slice: Arc::new(self.slots.admit()?),
+            slice: Arc::new(slice?),
             transfers: Arc::clone(self),
         })
     }
@@ -188,6 +190,7 @@ where
     S: ContentStore,
     K: Clock,
 {
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", deadline = ?controls.deadline, "VFS broker running");
     let result = async {
         let mut jobs = FuturesUnordered::new();
         let mut finishing = false;
@@ -238,7 +241,9 @@ where
         }
     }.await;
     drop(port);
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", ?result, outstanding = controls.attempt.transfers.outstanding(), "VFS broker draining its scope");
     tiered.drain_attempt().await;
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", outstanding = controls.attempt.transfers.outstanding(), "VFS broker drained");
     result
 }
 
@@ -255,6 +260,7 @@ where
     S: ContentStore,
     K: Clock,
 {
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", %digest, authorized, executable, "VFS lease requested");
     if !authorized {
         let _ = controls.failure.set(LeaseFailure::Backing {
             digest,
@@ -321,6 +327,7 @@ where
     }
     let result = endpoint_closed(&socket).await;
     drop(lease);
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", %digest, outstanding = controls.attempt.transfers.outstanding(), "VFS lease released");
     result
 }
 

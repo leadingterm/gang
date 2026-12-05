@@ -787,9 +787,11 @@ async fn prepare_lazy_mode<K: Clock + Clone + 'static>(
         },
     ));
     let probe = transfers.admit().ok_or(WorkerError::MountProbeAdmission)?;
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", slots = transfers.max_inflight(), "VFS startup probe beginning");
     crate::vfs_probe::probe_worker(spec, clock, (graveyard, pool), probe)
         .await
         .map_err(WorkerError::MountProbe)?;
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", "VFS startup probe completed");
     Ok(Some(transfers))
 }
 
@@ -1003,6 +1005,7 @@ where
                             continue;
                         }
                         let requested_disk = assign.reservation.as_ref().map_or(0, |r| r.disk_bytes);
+                        tracing::debug!(target: "gang_engine::vfs_diagnostics", attempt = %assign.attempt, ?assign.reservation, "worker received assignment");
                         let ledger = runtime.disk_reservations.clone();
                         let admission = tokio::task::spawn_blocking(move || ledger.try_admit(requested_disk)).await;
                         let admission = match admission {
@@ -1034,6 +1037,7 @@ where
                             drop(reservation);
                             continue;
                         }
+                        tracing::debug!(target: "gang_engine::vfs_diagnostics", attempt = %assign.attempt, "worker accepted assignment");
                         if single_use {
                             single_use_claimed = true;
                         }
@@ -1281,6 +1285,7 @@ fn log_vfs_resources<C: ContentStore, A, K>(
         attempt = attempt.map(AttemptId::as_str),
         leases_outstanding = transfers.outstanding(),
         resident_pins = runtime.tiered.disk().pinned_objects(),
+        resident_cache_bytes = runtime.tiered.disk().worker_cache_stats().size_bytes,
         attempt_promised_bytes = usage.attempt_promised,
         attempt_owned_bytes = usage.attempt_owned,
         store_promised_bytes = usage.store_promised,
@@ -2002,6 +2007,7 @@ fn build_session_config(spec: &WorkerRuntimeSpec, max_inflight: u32) -> SessionC
         },
         |pool| pool.capacity.as_u64(),
     );
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", memory_bytes, max_inflight, "worker registration budget");
     let disk_bytes = spec
         .properties
         .capacity(property::DISK_KB)

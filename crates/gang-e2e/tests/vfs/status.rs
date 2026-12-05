@@ -6,6 +6,7 @@ use tracing::Event;
 use tracing::field::{Field, Visit};
 use tracing::subscriber::SetGlobalDefaultError;
 use tracing_subscriber::Layer;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -49,7 +50,22 @@ pub(crate) fn subscribe()
     tracing::subscriber::set_global_default(
         tracing_subscriber::registry()
             .with(resources)
-            .with(Completions(sender)),
+            .with(Completions(sender))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(std::io::stderr)
+                    .with_filter(filter_fn(|metadata| {
+                        matches!(
+                            metadata.target(),
+                            "gang_engine::vfs_diagnostics"
+                                | "gang_engine::vfs_resources"
+                                | "gang_engine::graveyard"
+                                | "gang_engine::worker_service"
+                        )
+                    })),
+            ),
     )?;
     Ok((receiver, resource_events))
 }
