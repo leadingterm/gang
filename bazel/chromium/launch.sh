@@ -5,6 +5,10 @@ directory=${0%/*}
 runtime="$directory/runtime"
 multiarch="%{multiarch}"
 
+if [ "${1:-}" = --gang-zygote ]; then
+  shift 2
+fi
+
 # --headless does not require a display server, and --no-sandbox delegates isolation to Bazel.
 # Disable background networking and updates; bypass proxies and resolve only fixture hosts.
 set -- --headless --no-sandbox --disable-background-networking --disable-component-update --no-proxy-server \
@@ -20,11 +24,10 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${TEST_TMPDIR:?}/cache}"
 browser_dir="$runtime/usr/lib/chromium"
 libraries="$runtime/lib/$multiarch:$runtime/usr/lib/$multiarch"
 # --inhibit-cache excludes the worker's ld.so.cache; --library-path finds the declared libraries.
-# Send shared memory to test scratch instead of /dev/shm. Launch subprocesses through this wrapper
-# instead of using the zygote or re-executing /proc/self/exe (which points at the bundled loader).
+# Use the wrapper for both direct children and zygotes: /proc/self/exe names the loader.
 # Recheck this flag on repin: Chromium 156's FontDataServiceLinux aborts in Skia's FontConfigInterface::countFamilies().
 exec "$browser_dir/loader" --inhibit-cache \
   --library-path "$libraries:$runtime/usr/lib/$multiarch/pulseaudio:$browser_dir" \
   "$browser_dir/chromium-headless-shell" \
-  --disable-features=FontDataServiceLinux --enable-features=BackgroundResourceFetch:background-font-response-processor/false \
-  --disable-dev-shm-usage --no-zygote "--browser-subprocess-path=$0" "$@"
+  --disable-features=FontDataServiceLinux --disable-dev-shm-usage \
+  "--zygote-cmd-prefix='$0' --gang-zygote" "--browser-subprocess-path=$0" "$@"
