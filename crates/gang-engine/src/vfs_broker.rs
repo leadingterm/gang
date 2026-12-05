@@ -495,7 +495,12 @@ mod tests {
             let backoff = Duration::from_millis(2);
             clock.time.advance(backoff);
             retry_started.notified().await;
-            clock.time.advance(config.lease_timeout.get() - backoff);
+            let remaining = config
+                .lease_timeout
+                .get()
+                .checked_sub(backoff)
+                .expect("lease timeout exceeds backoff");
+            clock.time.advance(remaining);
             let (message, fd) = Message::receive(reply.recv().await?.ok_or("missing reply")?)?;
             assert_eq!(message, Message::Backing);
             assert!(fd.is_none());
