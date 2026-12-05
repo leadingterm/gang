@@ -590,6 +590,7 @@ mod tests {
         let home = home_in(&tmp);
         let server = Url::parse("https://gang.test").expect("valid url");
         let session = Session {
+            generation: None,
             server: server.clone(),
             ca_pin: Some(ca_pin()),
             provider: ProviderName::try_new("google").expect("valid provider name"),

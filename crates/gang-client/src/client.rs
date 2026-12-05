@@ -31,7 +31,7 @@ use crate::loopback::LoopbackListener;
 use crate::options::ClientOptions;
 use crate::proof_source::ProofSource;
 use crate::providers::LoginProviders;
-use crate::session::{Session, SessionKind};
+use crate::session::{LoginGeneration, Session, SessionKind};
 use crate::stored::{StoredToken, jwt_expiry};
 
 /// The client: keeps the session of one Gang client in its home directory and mints the
@@ -202,9 +202,11 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         } else {
             LoginOutcome::Interactive(Box::pin(self.loopback_login(&name, &logins, true)).await?)
         };
+        let generation = Some(LoginGeneration::generate()?);
         let (session, stored, proof, refresh) = match outcome {
             LoginOutcome::Interactive(grant) => {
                 let session = Session {
+                    generation,
                     server: request.server.clone(),
                     ca_pin: request.ca_pin.copied(),
                     provider: name.clone(),
@@ -218,12 +220,8 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                         credential: Credential::Proof(grant.proof.clone()),
                     })
                     .await?;
-                (
-                    session,
-                    self.response_token(response),
-                    Some(grant.proof),
-                    grant.refresh_token,
-                )
+                let stored = self.response_token(&session, response);
+                (session, stored, Some(grant.proof), grant.refresh_token)
             }
             LoginOutcome::Device(mut response) => {
                 let refresh = response
@@ -231,12 +229,14 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                     .take()
                     .ok_or(ClientError::NoRefreshToken)?;
                 let session = Session {
+                    generation,
                     server: request.server.clone(),
                     ca_pin: request.ca_pin.copied(),
                     provider: name.clone(),
                     kind: SessionKind::Device,
                 };
-                (session, self.response_token(response), None, Some(refresh))
+                let stored = self.response_token(&session, response);
+                (session, stored, None, Some(refresh))
             }
         };
         let _lock = self.home.lock().await?;
@@ -372,13 +372,14 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 credential: Credential::Proof(proof),
             })
             .await?;
-        let stored = self.response_token(response);
         let session = Session {
+            generation: Some(LoginGeneration::generate()?),
             server: server.clone(),
             ca_pin: ca_pin.copied(),
             provider: provider.clone(),
             kind: SessionKind::Workload { source },
         };
+        let stored = self.response_token(&session, response);
 
         let _lock = self.home.lock().await?;
         session.replace(&self.home, &stored, None, None)?;
@@ -391,7 +392,8 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// Returns a bearer token for the stored session: the cached one unless it is inside its
     /// refresh margin, otherwise a freshly minted one.
     ///
-    /// The client lock is held until this returns, so concurrent callers mint at most once.
+    /// Concurrent refreshes are serialized; callers may use the still-valid cached bearer
+    /// while another process refreshes it.
     ///
     /// # Errors
     ///
@@ -471,25 +473,67 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             .transpose()
     }
 
-    /// Loads and checks the session and returns its bearer under one hold of the client lock.
+    /// Reads a committed bearer without joining the refresh queue.
+    /// The journal is read between the records: rollback restores the old bearer before
+    /// removing the journal, and another login cannot publish the same generation.
+    fn cached_session_token(&self) -> Result<Option<(Session, StoredToken)>, ClientError> {
+        let Some(session) = Session::load(&self.home)? else {
+            return Ok(None);
+        };
+        if session.generation.is_none() || Session::replacement_pending(&self.home)? {
+            return Ok(None);
+        }
+        Ok(self
+            .stored_token()?
+            .filter(|stored| stored.generation == session.generation)
+            .map(|stored| (session, stored)))
+    }
+
     async fn session_token(
         &self,
         check: impl FnOnce(&Session) -> Result<(), ClientError>,
     ) -> Result<(Session, BearerToken), ClientError> {
-        let _lock = self.home.lock().await?;
-        let session = Session::load(&self.home)?.ok_or(ClientError::NotLoggedIn)?;
+        let mut refresh_lock = None;
+        let cached = match self.cached_session_token() {
+            Ok(cached) => cached,
+            Err(ClientError::Session { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some((session, stored)) = cached {
+            let now = self.clock.wall();
+            if reusable(&stored, now, &self.options) {
+                check(&session)?;
+                return Ok((session, bearer(stored)));
+            }
+            if stored.expires_at > now {
+                refresh_lock = self.home.try_lock()?;
+                if refresh_lock.is_none() && stored.expires_at > self.clock.wall() {
+                    check(&session)?;
+                    return Ok((session, bearer(stored)));
+                }
+            }
+        }
+        let _lock = match refresh_lock {
+            Some(lock) => lock,
+            None => self.home.lock().await?,
+        };
+        let mut session = Session::load(&self.home)?.ok_or(ClientError::NotLoggedIn)?;
         check(&session)?;
-        let now = self.clock.wall();
-        if let Some(stored) = self.stored_token()?
-            && reusable(&stored, now, &self.options)
+        let mut stored = self
+            .stored_token()?
+            .filter(|stored| stored.generation == session.generation);
+        if session.generation.is_none() {
+            session.generation = Some(LoginGeneration::generate()?);
+            if let Some(stored) = &mut stored {
+                stored.generation = session.generation;
+                self.write_bearer(stored)?;
+            }
+            session.store(&self.home)?;
+        }
+        if let Some(stored) = stored
+            && reusable(&stored, self.clock.wall(), &self.options)
         {
-            return Ok((
-                session,
-                BearerToken {
-                    value: stored.token,
-                    expires_at: stored.expires_at,
-                },
-            ));
+            return Ok((session, bearer(stored)));
         }
         let api = ServerApi::try_new(
             &session.server,
@@ -626,7 +670,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
             if let Some(refresh) = &response.refresh_token {
                 self.write_refresh_token(refresh)?;
             }
-            return self.store_response(response);
+            return self.store_response(session, response);
         }
         let stored = match &session.kind {
             SessionKind::Interactive { .. } => self.stored_id_token()?,
@@ -655,13 +699,14 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 result => break result?,
             }
         };
-        self.store_response(response)
+        self.store_response(session, response)
     }
 
     /// Prepares the stored bearer token from a server response.
-    fn response_token(&self, response: AuthenticateResponse) -> StoredToken {
+    fn response_token(&self, session: &Session, response: AuthenticateResponse) -> StoredToken {
         let issued_at = self.clock.wall();
         StoredToken {
+            generation: session.generation,
             token: response.token,
             issued_at,
             expires_at: issued_at + response.lifetime,
@@ -669,17 +714,22 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     }
 
     /// Stores a server-issued bearer token.
-    fn store_response(&self, response: AuthenticateResponse) -> Result<BearerToken, ClientError> {
-        let stored = self.response_token(response);
-        let bytes = serde_json::to_vec(&stored).map_err(|source| ClientError::Session {
+    fn store_response(
+        &self,
+        session: &Session,
+        response: AuthenticateResponse,
+    ) -> Result<BearerToken, ClientError> {
+        let stored = self.response_token(session, response);
+        self.write_bearer(&stored)?;
+        Ok(bearer(stored))
+    }
+
+    fn write_bearer(&self, stored: &StoredToken) -> Result<(), ClientError> {
+        let bytes = serde_json::to_vec(stored).map_err(|source| ClientError::Session {
             path: self.home.token_file(),
             source,
         })?;
-        self.home.write_private(&self.home.token_file(), &bytes)?;
-        Ok(BearerToken {
-            value: stored.token,
-            expires_at: stored.expires_at,
-        })
+        self.home.write_private(&self.home.token_file(), &bytes)
     }
 
     /// The proof a session presents when no stored one is usable: a fresh identity-provider
@@ -853,6 +903,13 @@ fn reusable(stored: &StoredToken, now: Timestamp, options: &ClientOptions) -> bo
         .min(options.token_refresh_cap.of_duration(lifetime));
     let remaining = stored.expires_at.saturating_duration_since(now);
     !remaining.is_zero() && remaining >= threshold
+}
+
+fn bearer(stored: StoredToken) -> BearerToken {
+    BearerToken {
+        value: stored.token,
+        expires_at: stored.expires_at,
+    }
 }
 
 /// Requires a credential request's host to be the session server's host.
@@ -1029,6 +1086,7 @@ mod tests {
 
     fn stored_token(issued_at: Timestamp, lifetime: Duration) -> StoredToken {
         StoredToken {
+            generation: None,
             token: AccessToken::new("bearer"),
             issued_at,
             expires_at: issued_at + lifetime,

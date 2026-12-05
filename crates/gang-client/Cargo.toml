@@ -17,6 +17,7 @@ gang-spi = { workspace = true }
 gang-tls = { workspace = true }
 gang-types = { workspace = true }
 gang-wire = { workspace = true }
+getrandom = { workspace = true }
 http = { workspace = true }
 httpdate = { workspace = true }
 rustix = { workspace = true }

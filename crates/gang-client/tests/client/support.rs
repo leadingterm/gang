@@ -215,6 +215,7 @@ struct ServerState {
     device_create_time: Option<Timestamp>,
     device_refresh: Option<String>,
     block_token_write: Option<PathBuf>,
+    mint_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 type SharedServerState = Arc<Mutex<ServerState>>;
@@ -367,6 +368,12 @@ impl FakeServer {
         self.state.lock().block_token_write = Some(path);
     }
 
+    pub fn hold_next_mint(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        self.state.lock().mint_gate = Some(gate.clone());
+        gate
+    }
+
     /// Sets the `lifetime` of tokens issued from now on; the default is ten minutes.
     pub fn set_token_ttl(&self, ttl: Duration) {
         self.state.lock().token_ttl = ttl;
@@ -474,6 +481,7 @@ fn new_state(info: Server<serde_json::Value>, clock: Arc<TestClock>) -> SharedSe
         clock,
         accepted: Vec::new(),
         token_requests: Vec::new(),
+        mint_gate: None,
         token_ttl: DEFAULT_TOKEN_TTL,
         tokens_issued: 0,
         tokens: Vec::new(),
@@ -547,6 +555,13 @@ async fn dispatch(
         return route_not_found();
     };
     let id = id.as_deref();
+    if *route == routes::AUTHENTICATE_SESSION {
+        let gate = shared.lock().mint_gate.take();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
     let mut state = shared.lock();
     let bearer = bearer_token(&headers);
     state.requests.push((

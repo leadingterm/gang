@@ -15,7 +15,21 @@ pub(crate) struct ClientLock {
     _lock: FileLock,
 }
 
+impl ClientLock {
+    fn recover(home: &ClientHome, lock: FileLock) -> Result<Self, ClientError> {
+        Session::recover(home)?;
+        Ok(Self { _lock: lock })
+    }
+}
+
 impl ClientHome {
+    pub(crate) fn try_lock(&self) -> Result<Option<ClientLock>, ClientError> {
+        self.ensure_dir()?
+            .try_lock(LOCK_FILE)?
+            .map(|lock| ClientLock::recover(self, lock))
+            .transpose()
+    }
+
     /// Takes the client lock, creating the client directory and the lock file when absent.
     ///
     /// Serializes the client operations that rewrite the identity files, across processes:
@@ -32,8 +46,7 @@ impl ClientHome {
         let lock = tokio::task::spawn_blocking(move || dir.lock(LOCK_FILE))
             .await
             .map_err(|join| PathIo::new("lock", &path, io::Error::other(join)))??;
-        Session::recover(self)?;
-        Ok(ClientLock { _lock: lock })
+        ClientLock::recover(self, lock)
     }
 }
 
