@@ -11,6 +11,18 @@ use crate::stored::StoredToken;
 
 const LOGIN_ROLLBACK_FILE: &str = "login-rollback.json";
 
+/// An identifier for one committed login, including repeated logins to the same server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LoginGeneration([u8; 16]);
+
+impl LoginGeneration {
+    pub(crate) fn generate() -> Result<Self, ClientError> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(ClientError::LoginEntropy)?;
+        Ok(Self(bytes))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct LoginBackup {
     session: Option<Vec<u8>>,
@@ -77,6 +89,9 @@ pub(crate) enum SessionKind {
 /// The stored session, persisted as `session.json` in the client directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Session {
+    /// Missing only for a login written before bearer generations were introduced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<LoginGeneration>,
     /// The server URL the session authenticates against.
     pub server: Url,
     /// The pin of the Gang CA public key, or `None` when the server is trusted through the
@@ -95,7 +110,6 @@ impl Session {
     ///
     /// Returns [`ClientError::Session`] when the stored file is not a valid session, and
     /// [`ClientError::Io`] when it cannot be read.
-    /// The caller must hold the client lock.
     pub(crate) fn load(home: &ClientHome) -> Result<Option<Self>, ClientError> {
         let path = home.session_file();
         let Some(contents) = home.read(&path)? else {
@@ -104,6 +118,10 @@ impl Session {
         serde_json::from_slice(&contents)
             .map(Some)
             .map_err(|source| ClientError::Session { path, source })
+    }
+
+    pub(crate) fn replacement_pending(home: &ClientHome) -> Result<bool, ClientError> {
+        home.has_file(&home.dir().join(LOGIN_ROLLBACK_FILE))
     }
 
     /// Replaces a login while retaining a private rollback journal until commit.
@@ -187,13 +205,12 @@ impl Session {
         home.remove(&path)
     }
 
-    /// Stores the session, replacing any previous one.
+    /// Stores the session, replacing any previous one. The caller must hold the client lock.
     ///
     /// # Errors
     ///
     /// Returns [`ClientError::Session`] when the session cannot be encoded, and
     /// [`ClientError::Io`] when the file cannot be written.
-    #[cfg(test)]
     pub(crate) fn store(&self, home: &ClientHome) -> Result<(), ClientError> {
         let path = home.session_file();
         let contents = serde_json::to_vec_pretty(self).map_err(|source| ClientError::Session {
@@ -222,6 +239,7 @@ mod tests {
 
     fn session(kind: SessionKind, ca_pin: Option<CaPin>) -> Session {
         Session {
+            generation: None,
             server: Url::parse("https://gang.test").expect("valid url"),
             ca_pin,
             provider: ProviderName::try_new("google").expect("valid provider name"),
@@ -439,6 +457,7 @@ mod tests {
             .expect("store old proof");
         let new = session(SessionKind::Device, None);
         let token = StoredToken {
+            generation: None,
             token: AccessToken::new("new-token"),
             issued_at: Timestamp::UNIX_EPOCH,
             expires_at: Timestamp::UNIX_EPOCH,
@@ -488,6 +507,7 @@ mod tests {
             .expect("store old proof");
         let new = session(SessionKind::Device, None);
         let token = StoredToken {
+            generation: None,
             token: AccessToken::new("new-token"),
             issued_at: Timestamp::UNIX_EPOCH,
             expires_at: Timestamp::UNIX_EPOCH,

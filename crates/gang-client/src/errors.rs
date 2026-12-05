@@ -65,6 +65,9 @@ pub enum ClientError {
     /// No session is stored: the client has never logged in.
     #[error("not logged in")]
     NotLoggedIn,
+    /// OS entropy was unavailable when creating a login generation.
+    #[error("cannot generate a client login identifier")]
+    LoginEntropy(#[source] getrandom::Error),
     /// The stored session file is not valid JSON of the expected shape.
     #[error("the stored session {} cannot be read or written", path.display())]
     Session {
@@ -306,6 +309,7 @@ impl Fix for ClientError {
                 None => Cow::Borrowed("wait a moment, then run the command again"),
             }),
             Self::Io(_)
+            | Self::LoginEntropy(_)
             | Self::Session { .. }
             | Self::Url(_)
             | Self::NoAuthentication

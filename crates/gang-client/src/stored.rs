@@ -8,6 +8,8 @@ use gang_clock::Timestamp;
 use gang_types::AccessToken;
 use serde::{Deserialize, Serialize};
 
+use crate::session::LoginGeneration;
+
 /// Decodes JWT segments: base64url with or without padding.
 const BASE64URL: GeneralPurpose = GeneralPurpose::new(
     &URL_SAFE,
@@ -17,6 +19,9 @@ const BASE64URL: GeneralPurpose = GeneralPurpose::new(
 /// A minted bearer token, as stored in the `token` file. The token is a secret.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredToken {
+    /// The login that owns this bearer. Legacy bearers require the client lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<LoginGeneration>,
     /// The bearer token.
     pub token: AccessToken,
     /// When the token was minted.
@@ -139,6 +144,7 @@ mod tests {
     #[test]
     fn stored_token_debug_omits_the_secret() {
         let stored = StoredToken {
+            generation: None,
             token: AccessToken::new("bearer-secret"),
             issued_at: Timestamp::UNIX_EPOCH,
             expires_at: Timestamp::UNIX_EPOCH,

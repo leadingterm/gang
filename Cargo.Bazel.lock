@@ -1,5 +1,5 @@
 {
-  "checksum": "b9e46ab929e78b8d5e921787d4aaff3b92d3a473ce9ede2b265a20f4eb4a1f88",
+  "checksum": "8b1b9bdff77b7ffb997bfc0c7f81d7e1bac031410600fa105260353b29fa772a",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -10531,6 +10531,10 @@
             {
               "id": "bytes 1.12.1",
               "target": "bytes"
+            },
+            {
+              "id": "getrandom 0.4.3",
+              "target": "getrandom"
             },
             {
               "id": "http 1.5.0",
