@@ -208,10 +208,11 @@ mod tests {
             rendered.contains("export type ScalingEvent = "),
             "{rendered}"
         );
-        assert!(
-            rendered.contains("export type Cause = \"DEMAND\" | \"MINIMUM\" | \"IDLE_TIMEOUT\""),
-            "{rendered}"
-        );
+        let cause = rendered
+            .lines()
+            .find(|line| line.starts_with("export type Cause = "))
+            .expect("the nested event cause is exported");
+        assert!(cause.contains("\"VERSION_SKEW\""), "{cause}");
         assert!(rendered.contains("export type State = "), "{rendered}");
         assert!(rendered.contains("export type Frame = "), "{rendered}");
         assert!(rendered.contains("export type Delta = "), "{rendered}");
@@ -228,6 +229,8 @@ mod tests {
             "Timeline",
             "TimelineBucket",
             "ListBuildsResponse",
+            "FleetRollout",
+            "RolloutStallReason",
         ] {
             assert!(
                 rendered.contains(&format!("export type {name} = ")),
