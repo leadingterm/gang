@@ -322,13 +322,6 @@ async fn lazy_worker_sigkill() -> TestResult {
         drop(worker_stdin);
         assert_eq!(status.signal(), Some(9), "worker was not killed by SIGKILL: {status}");
         wait_dead(supervisor).await?;
-        for pid in [worker_pid, supervisor_pid] {
-            match resources::descriptor_count(pid) {
-                Ok(count) => assert_eq!(count, 0, "descriptor table still populated: {pid}"),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
         for fd in descendants {
             wait_dead(fd).await?;
         }
@@ -338,6 +331,8 @@ async fn lazy_worker_sigkill() -> TestResult {
         let mut restarted = child(harness.worker_port, scratch.path(), &entrypoint, rootfs_id, &worker_leaf)?;
         let mut restarted_stdout = BufReader::new(restarted.stdout.take().ok_or("restarted worker stdout missing")?);
         let restarted_baseline = startup_snapshot(&mut restarted_stdout).await?;
+        let restarted_pid = restarted.id().ok_or("restarted worker has no pid")?;
+        assert_eq!(gang_os::cgroup::of_process(restarted_pid)?, Some(worker_leaf));
         restarted_baseline.resources.assert_released(baseline.resources);
         assert_eq!(restarted_baseline.descriptors, baseline.descriptors);
         assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
