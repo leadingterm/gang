@@ -43,7 +43,7 @@ chmod +x "$scratch/repo/tools/lint.sh" "$scratch/bazel"
 export LOG="$scratch/log" BAZEL="$scratch/bazel" TMPDIR="$scratch/tmp"
 script="$scratch/repo/tools/ci-pr.sh"
 export MANIFEST='{"lint":["//bazel/opentofu/runner:runner_clippy_test","//crates/gang-e2e:local_clippy_test","//crates/gang-server:gang_server_clippy_test"],"unit":["//crates/gang-e2e:local_unit_test","//crates/gang-server:gang_server_unit_test"],"build_binary":true}'
-for phase in checks-1 checks-2 checks-3 checks-4 checks-fixtures; do
+for phase in checks-1 checks-2 checks-3 checks-4 checks-5 checks-fixtures; do
   : > "$LOG"
   "$script" base head "$phase"
   awk '/^\/\// { print }' "$LOG" > "$scratch/$phase"
@@ -64,6 +64,13 @@ printf '//crates/gang-server:gang_server_clippy_test\n' > "$scratch/expected-che
 printf '//crates/gang-server:gang_server_unit_test\n' > "$scratch/expected-checks-1"
 cmp "$scratch/expected-checks-4" "$scratch/checks-4"
 cmp "$scratch/expected-checks-1" "$scratch/checks-1"
+test ! -s "$scratch/checks-5"
+MANIFEST='{"lint":["//crates/gang-engine:gang_engine_clippy_test"],"unit":["//crates/gang-engine:gang_engine_unit_test"],"build_binary":true}'
+: > "$LOG"
+for phase in checks-{1..5} checks-fixtures; do "$script" base head "$phase"; done
+printf '%s\n' '//crates/gang-engine:gang_engine_clippy_test' '//crates/gang-engine:gang_engine_unit_test' > "$scratch/expected-moved"
+awk '/^\/\// { print }' "$LOG" | LC_ALL=C sort > "$scratch/moved"
+cmp "$scratch/expected-moved" "$scratch/moved"
 : > "$LOG"
 export MANIFEST='{"lint":["//crate:crate_clippy_test","//crate:crate_rustfmt_test"],"unit":["//crate:crate_unit_test"],"build_binary":true}'
 "$script" base head portable
@@ -129,7 +136,7 @@ for phase_failure in 'portable FAIL_LINT' 'portable FAIL_PROBE' 'binary FAIL_SEL
     exit 1
   fi
 done
-for bad_phase in '' checks-0 checks-5; do
+for bad_phase in '' checks-0 checks-6; do
   if "$script" base head "$bad_phase"; then
     echo "Invalid preflight phase was accepted: $bad_phase" >&2
     exit 1

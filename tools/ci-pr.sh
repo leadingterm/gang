@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if (( $# != 3 )); then
-  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|binary|checks-{1,2,3,4,fixtures}' >&2
+  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|binary|checks-{1,2,3,4,5,fixtures}' >&2
   exit 2
 fi
 phase=$3
@@ -12,7 +12,7 @@ case $phase in
     tools/lint.sh --portable
     exec bash tools/check-ci-cache.sh
     ;;
-  binary | checks-[1-4] | checks-fixtures) ;;
+  binary | checks-[1-5] | checks-fixtures) ;;
   *) echo "Invalid PR preflight phase: $phase" >&2; exit 2 ;;
 esac
 
@@ -65,18 +65,31 @@ if [[ $phase == binary ]]; then
   fi
   exit 0
 fi
-if [[ $phase == checks-fixtures ]]; then
-  LC_ALL=C sort -u "$scratch/lint" "$scratch/unit" > "$scratch/shard"
-else
-  tools/ci-targets.sh "${phase#checks-}" 4 < <(cat "$scratch/lint" "$scratch/unit") > "$scratch/shard"
+LC_ALL=C sort -u "$scratch/lint" "$scratch/unit" > "$scratch/selected"
+selection="$scratch/selected"
+if [[ $phase == checks-[1-4] ]]; then
+  tools/ci-targets.sh "${phase#checks-}" 4 < "$selection" > "$scratch/shard"
+  selection="$scratch/shard"
 fi
 while IFS= read -r label; do
   case $label in
     //bazel/opentofu/runner:* | //crates/gang-e2e:*) [[ $phase == checks-fixtures ]] || continue ;;
-    *) [[ $phase != checks-fixtures ]] || continue ;;
+    # Move the costly compiles observed in run 47466836801 without reshuffling unrelated labels.
+    //bazel/architecture:workspace_architecture_unit_test | \
+    //crates/gang-cgroup:gang_cgroup_unit_test | \
+    //crates/gang-client:fake_credential_helper_unit_test | \
+    //crates/gang-deploy:gang_deploy_unit_test | \
+    //crates/gang-embed:gang_embed_unit_test | \
+    //crates/gang-engine:gang_engine_unit_test | \
+    //crates/gang-macros:gang_macros_unit_test | \
+    //crates/gang-os:gang_os_unit_test | \
+    //crates/gang-protogen:gang_protogen_unit_test | \
+    //crates/vfs-mount:vfs_mount_unit_test)
+      [[ $phase == checks-5 ]] || continue ;;
+    *) [[ $phase == checks-[1-4] ]] || continue ;;
   esac
   printf '%s\n' "$label"
-done < "$scratch/shard" > "$scratch/targets"
+done < "$selection" > "$scratch/targets"
 if [[ -s $scratch/targets ]]; then
   "$bazel" test --skip_incompatible_explicit_targets --target_pattern_file="$scratch/targets"
 else
