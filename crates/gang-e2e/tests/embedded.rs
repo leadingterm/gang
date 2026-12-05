@@ -244,17 +244,21 @@ async fn vfs_overlap_distinct_markers_open_the_gate() -> TestResult {
 async fn vfs_overlap_duplicate_reads_fail_without_the_peer() -> TestResult {
     let [first, second] = [b"first".as_slice(), b"second"].map(gang_types::Digest::from_bytes);
     let gate = VfsOverlap::new([first, second], [first, second, first]);
-    let (left, right, ()) = tokio::time::timeout(VfsOverlap::WAIT + Duration::from_secs(1), async {
-        tokio::join!(
-            gate.wait_for_peer(first),
-            gate.wait_for_peer(first),
-            gate.expired(),
-        )
-    })
-    .await?;
+    let (left, right, ()) =
+        tokio::time::timeout(VfsOverlap::WAIT + Duration::from_secs(1), async {
+            tokio::join!(
+                gate.wait_for_peer(first),
+                gate.wait_for_peer(first),
+                gate.expired(),
+            )
+        })
+        .await?;
     assert!(matches!(left, Err(VfsOverlapTimeout)));
     assert!(matches!(right, Err(VfsOverlapTimeout)));
-    assert!(matches!(gate.wait_for_peer(second).await, Err(VfsOverlapTimeout)));
+    assert!(matches!(
+        gate.wait_for_peer(second).await,
+        Err(VfsOverlapTimeout)
+    ));
     Ok(())
 }
 
@@ -375,7 +379,10 @@ impl ContentStore for TrackedContentStore {
                     .inherited_reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            overlap.wait_for_peer(digest).await.map_err(PortError::backend)?;
+            overlap
+                .wait_for_peer(digest)
+                .await
+                .map_err(PortError::backend)?;
         }
         #[cfg(target_os = "linux")]
         if let Some(fault) = &self.fault
