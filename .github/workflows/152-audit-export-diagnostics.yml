@@ -14,12 +14,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        runner: [ubuntu-24.04-arm]
         include:
           - runner: ubuntu-24.04-arm
             config: gang_actions_arm64
-          - runner: ubuntu-24.04
-            config: gang_actions_x86_64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -29,31 +27,6 @@ jobs:
       - uses: ./.github/actions/setup-bazel
         with:
           restore-only: 'true'
-      - name: Download main's tracked tree
-        shell: bash
-        run: |
-          git fetch --depth=1 origin 0c2ae1d5ee17aa80968834f77b8ac9c60ed7668c
-          mkdir "$RUNNER_TEMP/main"
-          git archive FETCH_HEAD | tar -xf - -C "$RUNNER_TEMP/main"
-      - name: Measure main's actual audit
-        working-directory: ${{ runner.temp }}/main
-        timeout-minutes: 8
-        run: /usr/bin/time -v tools/check-action-shell.sh
-      - name: Trace the candidate's actual audit
-        if: always()
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          if ! command -v strace >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y strace; fi
-          trace="$RUNNER_TEMP/audit.signals"
-          set +e
-          /usr/bin/time -v strace -f -o "$trace" -e trace=kill,tgkill,tkill \
-            -e signal=SIGINT,SIGTERM,SIGHUP,SIGQUIT,SIGPIPE,SIGKILL,SIGABRT \
-            nix develop -c tools/check-action-shell.sh
-          result=$?
-          set -e
-          printf 'Candidate exit status: %s\n' "$result"
-          grep -E '(^|[[:space:]])(kill|tgkill|tkill)\(|--- SIG(INT|TERM|HUP|QUIT|PIPE|ABRT)|killed by' "$trace" | tail -80 || true
       - name: Isolate parameters, generated contents and exporter
         if: always()
         timeout-minutes: 12
@@ -65,17 +38,11 @@ jobs:
           bazel_cmd=(bazel --nosystem_rc --noworkspace_rc --nohome_rc --output_base="$scratch/base" --bazelrc="$scratch/workspace.rc")
           grep -Fvx 'try-import %workspace%/.bazelrc.local' .bazelrc >"$scratch/workspace.rc"
           trap '"${bazel_cmd[@]}" shutdown' EXIT
-          for variant in full commandline parameters filewrites streamed; do
-            args=(--output=jsonproto --include_artifacts=false)
-            case "$variant" in
-              full) args+=(--include_param_files --include_file_write_contents) ;;
-              parameters) args+=(--include_param_files) ;;
-              filewrites) args+=(--include_file_write_contents) ;;
-              streamed) args=(--output=streamed_proto --include_artifacts=false --include_param_files --include_file_write_contents) ;;
-            esac
+          for variant in '.*' SourceSymlinkManifest RepoMappingManifest PackagingSourcesManifest BaselineCoverage FileWrite TemplateExpand; do
+            args=(--output=jsonproto --include_artifacts=false --include_commandline=false --include_file_write_contents)
             echo "::group::Export $variant"
             status=0
-            /usr/bin/time -f 'wall=%e peak_rss_cli_kib=%M' "${bazel_cmd[@]}" aquery 'mnemonic(".*", deps(//...))' \
+            /usr/bin/time -f 'wall=%e peak_rss_cli_kib=%M' "${bazel_cmd[@]}" aquery "mnemonic(\"^($variant)\$\", deps(//...))" \
               --config="$CONFIG" --repository_cache="$BAZEL_REPOSITORY_CACHE" --repo_contents_cache="$scratch/repos" \
               "${args[@]}" >"$scratch/graph" || status=$?
             if [[ -f $scratch/base/server/server.pid.txt ]]; then
@@ -83,5 +50,8 @@ jobs:
               grep -E '^(VmHWM|VmRSS):' "/proc/$pid/status" || true
             fi
             printf 'export=%s status=%s bytes=%s\n' "$variant" "$status" "$(wc -c <"$scratch/graph")"
+            if (( status == 0 )); then
+              jq -r '[.actions[] | (.fileContents // "" | length)] | {count:length,total:add,max:max}' "$scratch/graph"
+            fi
             echo '::endgroup::'
           done
