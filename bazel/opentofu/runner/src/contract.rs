@@ -214,8 +214,7 @@ struct PlanDependency {
 }
 
 fn graph_node(node: &str) -> Option<&str> {
-    let address = node.trim().strip_prefix("\"[root] ")?.strip_suffix('"')?;
-    Some(address.split_once(" (").map_or(address, |(name, _)| name))
+    node.trim().strip_prefix("\"[root] ")?.strip_suffix('"')
 }
 
 fn validate_plan_dependencies(graph: &str, required: &[PlanDependency]) -> Result<(), RunError> {
@@ -226,8 +225,10 @@ fn validate_plan_dependencies(graph: &str, required: &[PlanDependency]) -> Resul
         }
     }
     for check in required {
+        let resource = format!("{} (expand)", check.resource);
+        let requires = format!("{} (expand)", check.requires);
         let mut seen = BTreeSet::new();
-        let mut pending = vec![check.resource.as_str()];
+        let mut pending = vec![resource.as_str()];
         while let Some(node) = pending.pop() {
             if seen.insert(node)
                 && let Some(dependencies) = edges.get(node)
@@ -235,7 +236,7 @@ fn validate_plan_dependencies(graph: &str, required: &[PlanDependency]) -> Resul
                 pending.extend(dependencies);
             }
         }
-        if !seen.contains(check.requires.as_str()) {
+        if !seen.contains(requires.as_str()) {
             return Err(evidence(format!(
                 "plan graph: {} must depend on {}",
                 check.resource, check.requires
@@ -956,6 +957,11 @@ mod tests {
         }];
         validate_plan_dependencies(graph, &checks).expect("transitive ordering");
         assert!(validate_plan_dependencies(&graph.replace(" -> ", " <- "), &checks).is_err());
+        let disconnected = graph.replace(
+            "rollout_gate (expand, input)\" ->",
+            "rollout_gate (close)\" ->",
+        );
+        assert!(validate_plan_dependencies(&disconnected, &checks).is_err());
     }
 
     /// Builds a contract for the fixture `root`, using the `OPENTOFU_TOFU` and
