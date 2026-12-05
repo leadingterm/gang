@@ -1,0 +1,59 @@
+name: Cold preflight slot benchmark
+
+on:
+  pull_request:
+    paths: [.github/workflows/preflight-benchmark.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: github.event.pull_request.number == 152 && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [portable, binary, checks-1, checks-2, checks-3, checks-4, checks-fixtures]
+        slots: [2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record runner and memory baseline
+        shell: bash
+        run: |
+          cgroup="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+          cgroup=${cgroup%/}
+          while [[ $cgroup != /sys/fs/cgroup && ! -r $cgroup/memory.peak ]]; do cgroup=${cgroup%/*}; done
+          test -r "$cgroup/memory.peak"
+          printf 'CI_CGROUP=%s\n' "$cgroup" >> "$GITHUB_ENV"
+          printf 'image=%s CPUs=%s cgroup=%s\n' "${ImageVersion:-unknown}" "$(nproc)" "$cgroup"
+          cat "$cgroup/memory.max" "$cgroup/memory.events"
+      - uses: ./.github/actions/setup-nix
+      - uses: ./.github/actions/setup-bazel
+        with:
+          cache-job: preflight-benchmark
+          restore-only: 'true'
+      - name: Run cold preflight
+        timeout-minutes: 24
+        shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.sha }}
+          PHASE: ${{ matrix.phase }}
+          SLOTS: ${{ matrix.slots }}
+        run: |
+          test ! -e "$BAZEL_DISK_CACHE"
+          test ! -e "$BAZEL_REPOSITORY_CACHE"
+          printf 'build --local_resources=cpu=%s\n' "$SLOTS" >> "$HOME/.bazelrc"
+          timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh "$BASE" "$HEAD" "$PHASE"
+      - name: Record memory and OOMs
+        if: always()
+        shell: bash
+        run: |
+          printf 'cgroup_peak_bytes=%s\n' "$(cat "$CI_CGROUP/memory.peak")"
+          cat "$CI_CGROUP/memory.events"
