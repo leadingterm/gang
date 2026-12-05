@@ -301,6 +301,8 @@ mod tests {
             ),
             lifetime: gang_types::WorkerLifetime::LongLived,
             work_directory: directory.path().join("work"),
+            retirement_marker: None,
+            evacuation: None,
             fast_cas_directory: directory.path().join("cas"),
             fast_cas_budget: gang_types::Bytes::mib(16),
             admission_metrics: ResidentAdmissionMetrics::default(),
