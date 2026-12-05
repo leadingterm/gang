@@ -20,6 +20,163 @@ use crate::support::{ARM, Harness, X86, policy, policy_named};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
 
 #[test]
+fn draining_member_at_cap_does_not_generate_phantom_scale_out() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(12, NonZeroU32::new(12).unwrap())?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for index in 0..12 {
+        serve(&mut harness, &format!("worker-{index}"), secs(60))?;
+    }
+    harness.set_desired_capacity(X86, 12);
+    harness.supply_mut(X86)?.requested = Some(12);
+    harness.set_draining("worker-0", true)?;
+    harness.snapshot.cordons[0].replacing = true;
+    harness.queue(X86, 12)?;
+
+    for _ in 0..3 {
+        let steps = harness.reconcile();
+        assert!(
+            steps
+                .iter()
+                .any(|step| matches!(step.action, Action::Terminate { .. }))
+        );
+        assert!(
+            steps
+                .iter()
+                .all(|step| !matches!(step.action, Action::ScaleOut { .. })),
+            "{steps:?}"
+        );
+        for step in steps {
+            if let Action::Terminate { instance, .. } = step.action {
+                harness.reconciler.forget_order(X86, &instance);
+            }
+        }
+        harness.advance(secs(2));
+    }
+    Ok(())
+}
+
+#[test]
+fn rollout_at_cap_waits_for_connected_standby_and_observed_removal() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(12, NonZeroU32::new(12).unwrap())?;
+    let max_drain_wait = policy.max_drain_wait;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for index in 0..12 {
+        let name = format!("old-{index}");
+        serve(&mut harness, &name, secs(60))?;
+        harness.set_running(&name, 1)?;
+    }
+    for instance in &mut harness.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    harness.set_desired_capacity(X86, 12);
+    harness.supply_mut(X86)?.requested = Some(12);
+    harness.queue(X86, 12)?;
+    harness.supply_mut(X86)?.target_generation = Some("next".to_owned());
+    assert!(harness.run().iter().any(|step| matches!(
+        step.action,
+        Action::ScaleOut {
+            from: 12,
+            to: 13,
+            need: NeedCause::VersionSkew,
+            ..
+        }
+    )));
+
+    harness.launch(X86, "surge", InstanceLifecycle::Pending, secs(0))?;
+    harness
+        .supply_mut(X86)?
+        .instances
+        .last_mut()
+        .unwrap()
+        .generation = InstanceGeneration::Current;
+    harness.connect(X86, "surge")?;
+    harness
+        .snapshot
+        .workers
+        .last_mut()
+        .unwrap()
+        .placement
+        .standby = true;
+    assert!(harness.run().iter().all(|step| !matches!(
+        step.action,
+        Action::SwapInstance { .. } | Action::ReplaceInstance(_)
+    )));
+
+    harness.set_lifecycle(X86, "surge", InstanceLifecycle::InService, secs(0))?;
+    let steps = harness.run();
+    let victim = steps
+        .iter()
+        .find_map(|step| match &step.action {
+            Action::SwapInstance {
+                instance, standby, ..
+            } if standby.instance_name() == Some("surge") => Some(instance.clone()),
+            _ => None,
+        })
+        .expect("ready surge atomically replaces one old worker");
+    assert_eq!(
+        harness
+            .snapshot
+            .workers
+            .iter()
+            .filter(|worker| !worker.draining && !worker.placement.standby)
+            .count(),
+        12
+    );
+    assert_eq!(harness.supply(X86)?.instances.len(), 13);
+    harness.run();
+    harness.advance(max_drain_wait);
+    let stalled = harness.run();
+    assert!(stalled.iter().any(
+        |step| matches!(&step.action, Action::RolloutStalled(instance) if instance == &victim)
+    ));
+    assert!(stalled.iter().all(|step| !matches!(
+        step.action,
+        Action::Terminate { .. } | Action::ScaleOut { .. }
+    )));
+    assert!(
+        harness
+            .run()
+            .iter()
+            .all(|step| !matches!(step.action, Action::RolloutStalled(_)))
+    );
+
+    harness.set_running(victim.as_str(), 0)?;
+    assert_termination_mode(
+        &harness.reconcile(),
+        victim.as_str(),
+        TerminationMode::ScaleIn,
+    );
+    harness.set_lifecycle(
+        X86,
+        victim.as_str(),
+        InstanceLifecycle::Terminating,
+        secs(0),
+    )?;
+    assert!(harness.reconcile().iter().all(|step| !matches!(
+        step.action,
+        Action::ScaleOut { .. } | Action::SwapInstance { .. }
+    )));
+    Ok(())
+}
+
+#[test]
+fn current_generation_at_cap_needs_no_rollout() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    serve(&mut harness, "current", secs(60))?;
+    harness.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Current;
+    harness.set_running("current", 1)?;
+    assert!(harness.run().is_empty());
+    Ok(())
+}
+
+#[test]
 fn rollout_budget_refills_without_losing_serving_capacity() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(4, NonZeroU32::new(4).unwrap())?;
@@ -947,6 +1104,7 @@ enum Change {
 fn changes(steps: &[PlanStep]) -> Vec<Change> {
     steps
         .iter()
+        .filter(|step| !matches!(step.action, Action::RolloutStalled(_)))
         .map(|step| match &step.action {
             Action::ScaleOut { from, to, need, .. } => Change::Scale(step.fleet, *from, *to, *need),
             Action::Withdraw { from, to } => Change::Withdraw(step.fleet, *from, *to),
@@ -967,9 +1125,10 @@ fn changes(steps: &[PlanStep]) -> Vec<Change> {
                 step.fleet,
                 worker.instance_name().unwrap_or(worker.as_str()).to_owned(),
             ),
-            Action::ReplaceInstance(instance) => {
+            Action::ReplaceInstance(instance) | Action::SwapInstance { instance, .. } => {
                 Change::Replace(step.fleet, instance.as_str().to_owned())
             }
+            Action::RolloutStalled(_) => unreachable!("filtered observability step"),
         })
         .collect()
 }

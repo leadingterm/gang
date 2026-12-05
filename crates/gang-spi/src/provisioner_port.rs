@@ -233,7 +233,7 @@ pub trait ProvisionerPort: Send + Sync {
         held: &Held,
         fleet: Fleet<'_, Self::FleetOptions>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<CapacityChange, PortError> {
         let _ = (held, fleet, desired);
         Err(PortError::Unsupported {
             operation: "set desired capacity",
@@ -249,7 +249,7 @@ pub trait ProvisionerPort: Send + Sync {
         fence: &Fence,
         fleet: Fleet<'_, Self::FleetOptions>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<CapacityChange, PortError> {
         fence
             .run(async |held| self.set_desired_capacity(held, fleet, desired).await)
             .await
@@ -390,9 +390,21 @@ pub trait ProvisionerPort: Send + Sync {
     }
 }
 
+/// Desired capacity before reconciliation and after the provider confirmed its writes.
+/// Equal counts mean there was no net capacity change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapacityChange {
+    /// The desired capacity read before applying the request.
+    pub from: u32,
+    /// The desired capacity after any successful changes or provider clamping.
+    pub to: u32,
+}
+
 /// A fleet as the provisioner reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FleetSupply {
+    /// Immutable target generation across all provider groups, when known.
+    pub target_generation: Option<String>,
     /// The instances that exist and have not ended, pending ones included. It falls by itself
     /// when an instance exits and is not replaced (a finished pod or job); an autoscaling
     /// group keeps its stored value.
@@ -441,7 +453,7 @@ pub struct InstanceExit {
 pub enum InstanceGeneration {
     /// The instance uses the current generation.
     Current,
-    /// The instance is proven to predate the current generation.
+    /// The instance is proven to use a noncurrent generation, including after a rollback.
     Stale,
     /// The provider cannot determine the instance's generation.
     Unknown,

@@ -41,6 +41,7 @@ fn push_fleet(
     world.properties.push(properties(&spec, options));
     world.policies.push(spec);
     world.supplies.push(FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -659,6 +660,7 @@ fn placement_diagnostics_project_and_clear_on_reuse() -> TestResult {
         saturated: true,
     };
     world.snapshot.workers[0].placement = gang_spi::WorkerPlacement {
+        standby: false,
         headroom: Some(gang_spi::HeadroomHold {
             operation: operation.clone(),
             tier: gang_spi::HeadroomTier::Interactive,

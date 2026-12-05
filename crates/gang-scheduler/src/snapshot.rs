@@ -217,6 +217,9 @@ fn worker_placement(
         }
     });
     WorkerPlacement {
+        standby: worker.drain.is_standby()
+            && !worker.drain.is_draining()
+            && !worker.drain.is_cordoned(),
         headroom,
         cpu_admission,
     }

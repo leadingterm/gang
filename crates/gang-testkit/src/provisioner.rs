@@ -335,6 +335,7 @@ impl ProvisionerPort for FakeProvisioner {
         if let Some(supply) = state.supplies.get(fleet.name) {
             into.desired = supply.desired;
             into.requested = supply.requested;
+            into.target_generation.clone_from(&supply.target_generation);
             into.warm = supply.warm;
             into.abandoned = supply.abandoned;
             into.instances.clone_from(&supply.instances);
@@ -344,6 +345,7 @@ impl ProvisionerPort for FakeProvisioner {
         } else {
             into.desired = 0;
             into.requested = None;
+            into.target_generation = None;
             into.warm = 0;
             into.abandoned = 0;
             into.instances.clear();
@@ -403,7 +405,7 @@ impl ProvisionerPort for FakeProvisioner {
         held: &Held,
         fleet: Fleet<'_, Opaque>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         held.check()?;
         let mut state = self.state.lock();
         if state.failures.set_desired_capacity.fails() {
@@ -411,6 +413,7 @@ impl ProvisionerPort for FakeProvisioner {
         }
         state.desired.push((fleet.name.clone(), desired));
         let supply = state.supplies.entry(fleet.name.clone()).or_default();
+        let from = supply.desired.saturating_add(supply.abandoned);
         if desired == supply.desired {
             supply.abandoned = 0;
         }
@@ -421,7 +424,10 @@ impl ProvisionerPort for FakeProvisioner {
             .count();
         let live = u32::try_from(live).unwrap_or(u32::MAX);
         supply.desired = desired.max(live);
-        Ok(())
+        Ok(gang_spi::CapacityChange {
+            from,
+            to: supply.desired.saturating_add(supply.abandoned),
+        })
     }
     async fn terminate(
         &self,
@@ -868,6 +874,7 @@ mod tests {
         };
         let instance = InstanceId::try_new("i-one")?;
         let supply = FleetSupply {
+            target_generation: None,
             abandoned: 0,
             desired: 1,
             requested: Some(1),

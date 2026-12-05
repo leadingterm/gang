@@ -13,9 +13,9 @@ use gang_reconciler::{
     Action, FleetPass, HostedSnapshot, PassTime, Plan, PlanStep, Reconciler, SourceProfiles,
 };
 use gang_spi::{
-    ExpiringRecordPort, Fence, FleetInfrastructureEvent, FleetMutationUnsettled, FleetSupply,
-    InfrastructureEventKind, Insert, LeaseLapsed, PortError, ProvisionerPort, Record, RecordId,
-    RecordKey, RecordKind, RecordVersion, RecordedScalingEvent, Rejection, RemovalCause,
+    CapacityChange, ExpiringRecordPort, Fence, FleetInfrastructureEvent, FleetMutationUnsettled,
+    FleetSupply, InfrastructureEventKind, Insert, LeaseLapsed, PortError, ProvisionerPort, Record,
+    RecordId, RecordKey, RecordKind, RecordVersion, RecordedScalingEvent, Rejection, RemovalCause,
     RemovalIntent, ScalingAuditEvent, ScalingEventKind, SchedulerPort, SchedulerSnapshot,
     StateRepositoryPort, Subject, WorkerRetirementPath, WorkerState,
 };
@@ -26,6 +26,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
 
 use crate::publish::StatePublisher;
+use crate::rollout::Rollouts;
 use crate::worker_lifecycle::{Presence, WorkerLifecycle};
 
 /// What one control pass did.
@@ -120,6 +121,7 @@ pub(crate) struct ControlLoop<'a, P: PluginSet, F, S, R, C> {
     /// Receives the state of each pass and of each recorded event, when set.
     publisher: Option<StatePublisher>,
     step_outcomes: Counter<u64>,
+    rollouts: Rollouts,
 }
 
 impl<'a, P, F, S, R, C> ControlLoop<'a, P, F, S, R, C>
@@ -161,6 +163,7 @@ where
             .max()
             .unwrap_or_default();
         let reconciler = Reconciler::new(fleets.policies(), scaling, profiles);
+        let rollouts = Rollouts::new(configs.len(), reconciler.surge());
         Self {
             fleets,
             configs,
@@ -193,6 +196,7 @@ where
             fence,
             lifecycle: None,
             publisher: None,
+            rollouts,
             step_outcomes: opentelemetry::global::meter("gang.control")
                 .u64_counter("gang.control.step.outcomes")
                 .build(),
@@ -254,11 +258,16 @@ where
         if !self.read_snapshot().await {
             return Err(SkipReason::SchedulerUnavailable);
         }
-        self.refresh_supplies().await?;
+        let converged = self.refresh_supplies().await?;
         if !self.fence.holds() {
             return Err(SkipReason::LeadershipLapsed);
         }
         let time = PassTime::read(self.clock);
+        if !converged {
+            self.hosted.replace(&mut self.incoming);
+            self.observe_rollouts(time.wall).await?;
+            return Err(SkipReason::ProvisionerUnavailable);
+        }
         self.protection
             .refresh(self.repository, time.wall, &self.incoming, &mut self.passes)
             .await
@@ -279,6 +288,42 @@ where
                 SkipReason::SchedulerUnavailable
             })?;
         self.hosted.replace(&mut self.incoming);
+        self.publish_presence(time);
+        if self.record_infrastructure(time.wall).await {
+            self.record_worker_changes(time.wall).await;
+        }
+        self.record_exits(time.wall).await;
+        self.record_launch_failures(time.wall).await;
+        self.reconciler
+            .reconcile(&mut self.passes, &self.hosted, time, &mut self.plan);
+        if let Err(reason) = self.observe_rollouts(time.wall).await {
+            self.forget_unapplied_terminations(0);
+            return Err(reason);
+        }
+        self.retain_pending_terminations();
+        Ok(time)
+    }
+
+    async fn observe_rollouts(&mut self, wall: Timestamp) -> Result<(), SkipReason> {
+        if let Some((lifecycle, _)) = &self.lifecycle {
+            self.rollouts
+                .observe(
+                    self.repository,
+                    lifecycle,
+                    &mut self.passes,
+                    &self.hosted,
+                    wall,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "cannot checkpoint worker rollout; skipping pass");
+                    SkipReason::ProvisionerUnavailable
+                })?;
+        }
+        Ok(())
+    }
+
+    fn publish_presence(&self, time: PassTime) {
         if let Some((_, presence)) = &self.lifecycle {
             let mut live = HashSet::new();
             for pass in &self.passes {
@@ -305,13 +350,9 @@ where
                 live,
             }));
         }
-        if self.record_infrastructure(time.wall).await {
-            self.record_worker_changes(time.wall).await;
-        }
-        self.record_exits(time.wall).await;
-        self.record_launch_failures(time.wall).await;
-        self.reconciler
-            .reconcile(&mut self.passes, &self.hosted, time, &mut self.plan);
+    }
+
+    fn retain_pending_terminations(&mut self) {
         self.pending_terminations.retain(|pending| {
             let Action::Terminate { instance, .. } = &pending.action else {
                 return false;
@@ -344,7 +385,6 @@ where
             }
             !live
         });
-        Ok(time)
     }
 
     /// Publishes finished pass metadata and outlook, or the skip reason.
@@ -769,7 +809,7 @@ where
     }
 
     /// Converges then reads each fleet's supply, or returns why the pass must be skipped.
-    async fn refresh_supplies(&mut self) -> Result<(), SkipReason> {
+    async fn refresh_supplies(&mut self) -> Result<bool, SkipReason> {
         self.configure_fleets()?;
         let mut converge_failed = false;
         for (config, pass) in self.configs.iter().zip(self.passes.iter_mut()) {
@@ -817,10 +857,7 @@ where
                 });
             }
         }
-        if converge_failed {
-            return Err(SkipReason::ProvisionerUnavailable);
-        }
-        Ok(())
+        Ok(!converge_failed)
     }
 
     /// Applies the planned steps in order and reports how many succeeded.
@@ -829,6 +866,10 @@ where
         let mut failed = 0;
         let managed = self.provisioner.requires_retirement_approval();
         for (index, step) in self.plan.steps.iter().enumerate() {
+            if let Action::RolloutStalled(instance) = &step.action {
+                self.report_stalled_drain(step, instance);
+                continue;
+            }
             if managed && !self.permits_managed_step(step).await {
                 continue;
             }
@@ -836,7 +877,7 @@ where
                 && managed
             {
                 match self.authorize_retirement(step.fleet, instance, *mode).await {
-                    Ok(ManagedRemoval::Observed) => Ok(()),
+                    Ok(ManagedRemoval::Observed) => Ok(None),
                     Ok(progress) => {
                         if progress == ManagedRemoval::Authorized
                             && !self
@@ -862,7 +903,8 @@ where
                 .await
             };
             match result {
-                Ok(()) => {
+                Ok(Some(change)) if change.from == change.to => {}
+                Ok(change) => {
                     self.step_outcomes
                         .add(1, &step_outcome(&step.action, "ok", "completed"));
                     if let Action::Terminate { instance, .. } = &step.action {
@@ -870,7 +912,7 @@ where
                             .retain(|pending| !termination_matches(pending, step.fleet, instance));
                     }
                     applied += 1;
-                    self.record_applied_step(step).await;
+                    self.record_applied_step(step, change).await;
                 }
                 Err(PortError::NotFound(Subject::Worker(worker))) => {
                     tracing::debug!(worker = ?worker, "worker not found; skipping drain step");
@@ -889,16 +931,13 @@ where
                         Action::StartDrain { .. }
                             | Action::ReinforceDrain(_)
                             | Action::ReplaceInstance(_)
+                            | Action::SwapInstance { .. }
                             | Action::CancelDrain(_, _)
                     ) =>
                 {
                     tracing::warn!(?step, %error, "scheduler unavailable; skipping remaining steps");
                     Self::remember_step_error(&mut self.pass_error, &self.configs, step, &error);
-                    for remaining in &self.plan.steps[index + 1..] {
-                        if let Action::Terminate { instance, .. } = &remaining.action {
-                            self.reconciler.forget_order(remaining.fleet, instance);
-                        }
-                    }
+                    self.forget_unapplied_terminations(index + 1);
                     return PassOutcome::Skipped(SkipReason::SchedulerUnavailable);
                 }
                 Err(error) => {
@@ -923,6 +962,21 @@ where
         PassOutcome::Completed { applied, failed }
     }
 
+    fn report_stalled_drain(&self, step: &PlanStep, instance: &InstanceId) {
+        let policy = &self.passes[step.fleet].policy;
+        self.step_outcomes
+            .add(1, &step_outcome(&step.action, "stalled", "max_drain_wait"));
+        tracing::warn!(fleet = %policy.name, %instance, max_drain_wait = ?policy.max_drain_wait, "worker rollout drain stalled; retaining worker until retirement is safe");
+    }
+
+    fn forget_unapplied_terminations(&mut self, first: usize) {
+        for remaining in &self.plan.steps[first..] {
+            if let Action::Terminate { instance, .. } = &remaining.action {
+                self.reconciler.forget_order(remaining.fleet, instance);
+            }
+        }
+    }
+
     async fn permits_managed_step(&self, step: &PlanStep) -> bool {
         let Action::CancelDrain(worker, _) = &step.action else {
             return true;
@@ -936,8 +990,21 @@ where
         }
     }
 
-    async fn record_applied_step(&self, step: &PlanStep) {
-        if let Some(event) = step.audit_event(self.plan.at, &self.passes[step.fleet].policy.name) {
+    async fn record_applied_step(&self, step: &PlanStep, change: Option<CapacityChange>) {
+        if let Some(mut event) =
+            step.audit_event(self.plan.at, &self.passes[step.fleet].policy.name)
+        {
+            if let Some(CapacityChange { from, to }) = change {
+                event.kind = if from < to {
+                    let detail = match event.kind {
+                        ScalingEventKind::ScaledOut { detail, .. } => detail,
+                        _ => None,
+                    };
+                    ScalingEventKind::ScaledOut { from, to, detail }
+                } else {
+                    ScalingEventKind::Withdrawn { from, to }
+                };
+            }
             let _ =
                 Self::record_event(self.repository, self.publisher.as_ref(), &self.fence, event)
                     .await;
@@ -1060,12 +1127,13 @@ where
         configs: &[FleetConfig<'_, P>],
         step: &PlanStep,
         fence: &Fence,
-    ) -> Result<(), PortError> {
+    ) -> Result<Option<CapacityChange>, PortError> {
         if matches!(
             &step.action,
             Action::StartDrain { .. }
                 | Action::ReinforceDrain(_)
                 | Action::ReplaceInstance(_)
+                | Action::SwapInstance { .. }
                 | Action::CancelDrain(_, _)
         ) && !fence.holds()
         {
@@ -1074,7 +1142,10 @@ where
         match &step.action {
             Action::ScaleOut { to, .. } | Action::Withdraw { to, .. } => {
                 let fleet = configs[step.fleet].fleet();
-                provisioner.reconcile_capacity(fence, fleet, *to).await
+                return provisioner
+                    .reconcile_capacity(fence, fleet, *to)
+                    .await
+                    .map(Some);
             }
             Action::StartDrain { worker, .. } | Action::ReinforceDrain(worker) => {
                 Self::set_draining(scheduler, configs, step.fleet, worker, true).await
@@ -1084,6 +1155,14 @@ where
                     .replace_instance(&configs[step.fleet].policy.name, instance)
                     .await
             }
+            Action::SwapInstance {
+                instance, standby, ..
+            } => {
+                scheduler
+                    .swap_instance(&configs[step.fleet].policy.name, instance, standby)
+                    .await
+            }
+            Action::RolloutStalled(_) => Ok(()),
             Action::CancelDrain(worker, _) => {
                 Self::set_draining(scheduler, configs, step.fleet, worker, false).await
             }
@@ -1094,7 +1173,8 @@ where
                     .await
                     .map_err(PortError::from)
             }
-        }
+        }?;
+        Ok(None)
     }
 
     async fn set_draining(
@@ -1119,11 +1199,12 @@ where
         repository: &R,
         publisher: Option<&StatePublisher>,
         fence: &Fence,
-        event: ScalingAuditEvent,
+        mut event: ScalingAuditEvent,
     ) -> Result<(), ScalingAuditEvent> {
         if !fence.holds() {
             return Err(event);
         }
+        crate::events::encode_rollout_cause(&mut event);
         match repository.record_scaling_event(&event).await {
             Ok(seq) => {
                 if let Some(publisher) = publisher {
@@ -1161,6 +1242,8 @@ fn action_label(action: &Action) -> &'static str {
         Action::StartDrain { .. } => "start_drain",
         Action::ReinforceDrain(_) => "reinforce_drain",
         Action::ReplaceInstance(_) => "replace_instance",
+        Action::SwapInstance { .. } => "swap_instance",
+        Action::RolloutStalled(_) => "rollout",
         Action::CancelDrain(..) => "cancel_drain",
         Action::Terminate { .. } => "terminate",
     }
@@ -1506,6 +1589,46 @@ mod tests {
         let outcome = control.pass().await;
         assert!(matches!(outcome, PassOutcome::Completed { failed: 0, .. }));
         assert_eq!(provisioner.terminations().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unchanged_provider_capacity_writes_no_scale_event() -> gang_testkit::TestResult {
+        let fleets = crate::test_support::fleets();
+        let provisioner = gang_testkit::FakeProvisioner::default();
+        let scheduler = gang_testkit::FakeScheduler::new()?;
+        let repository = gang_testkit::FakeRepository::default();
+        let clock = crate::test_support::clock_at(1_000_000);
+        let fleet = FleetName::try_new("example-fleet")?;
+        provisioner.set_supply(
+            &fleet,
+            FleetSupply {
+                desired: 12,
+                requested: Some(12),
+                ..FleetSupply::default()
+            },
+        );
+        let mut control = control(&fleets, &provisioner, &scheduler, &repository, &clock);
+        control.plan.steps.push(PlanStep {
+            fleet: 0,
+            action: Action::ScaleOut {
+                from: 11,
+                to: 12,
+                need: NeedCause::Demand,
+                summary: ScaleDecision::default(),
+            },
+        });
+        for _ in 0..3 {
+            assert_eq!(
+                control.apply_plan().await,
+                PassOutcome::Completed {
+                    applied: 0,
+                    failed: 0
+                }
+            );
+        }
+        assert_eq!(provisioner.desired_requests().len(), 3);
+        assert!(repository.scaling_events().is_empty());
         Ok(())
     }
 

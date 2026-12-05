@@ -1,12 +1,83 @@
 //! The wire form of the scaling events the ledger records.
 
 use gang_spi::{RecordedScalingEvent, ScalingEventKind};
+use gang_types::ScalingCause;
 use gang_wire::name::{self, Events, Fleets, Instances, Workers};
 use gang_wire::{Cause, Event, EventChange};
+
+const ROLLOUT_DETAIL: &str = "reason=version_skew";
+
+/// Persists the rollout reason in the extensible decision detail so N-1 can read the audit log.
+pub(crate) fn encode_rollout_cause(event: &mut gang_spi::ScalingAuditEvent) {
+    if event.cause != Some(ScalingCause::VersionSkew) {
+        return;
+    }
+    event.cause = match &mut event.kind {
+        ScalingEventKind::ScaledOut { detail, .. } => {
+            *detail = Some(match detail.take() {
+                Some(detail) => format!("{ROLLOUT_DETAIL} {detail}"),
+                None => ROLLOUT_DETAIL.to_owned(),
+            });
+            Some(ScalingCause::Demand)
+        }
+        ScalingEventKind::DrainStarted { detail, .. } => {
+            *detail = Some(ROLLOUT_DETAIL.to_owned());
+            None
+        }
+        _ => None,
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use gang_clock::Timestamp;
+    use gang_spi::{ScalingAuditEvent, ScalingEventSeq};
+    use gang_types::FleetName;
+
+    use super::*;
+
+    #[test]
+    fn rollout_audit_uses_a_backward_readable_cause() -> gang_testkit::TestResult {
+        let mut event = ScalingAuditEvent {
+            at: Timestamp::UNIX_EPOCH,
+            fleet: FleetName::try_new("workers")?,
+            kind: ScalingEventKind::ScaledOut {
+                from: 12,
+                to: 13,
+                detail: None,
+            },
+            cause: Some(ScalingCause::VersionSkew),
+        };
+        encode_rollout_cause(&mut event);
+        assert_eq!(event.cause, Some(ScalingCause::Demand));
+        assert_eq!(
+            wire_event(RecordedScalingEvent {
+                seq: ScalingEventSeq::new(1),
+                event
+            })
+            .cause,
+            Some(Cause::VersionSkew)
+        );
+        Ok(())
+    }
+}
 
 /// The wire form of one recorded scaling event.
 pub(crate) fn wire_event(recorded: RecordedScalingEvent) -> Event {
     let RecordedScalingEvent { seq, event } = recorded;
+    let cause = match &event.kind {
+        ScalingEventKind::ScaledOut {
+            detail: Some(detail),
+            ..
+        }
+        | ScalingEventKind::DrainStarted {
+            detail: Some(detail),
+            ..
+        } if detail.split_ascii_whitespace().next() == Some(ROLLOUT_DETAIL) => {
+            Some(Cause::VersionSkew)
+        }
+        _ => event.cause.map(Cause::from),
+    };
     let change = match event.kind {
         ScalingEventKind::ScaledOut { from, to, detail } => {
             EventChange::ScaledOut { from, to, detail }
@@ -40,7 +111,7 @@ pub(crate) fn wire_event(recorded: RecordedScalingEvent) -> Event {
         name: name::of::<Events>(&seq.get()),
         create_time: event.at,
         fleet: name::of::<Fleets>(&event.fleet),
-        cause: event.cause.map(Cause::from),
+        cause,
         change,
     }
 }

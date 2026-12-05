@@ -199,7 +199,10 @@ async fn the_port_refuses_changes_with_an_expired_permission()
 
     let results = [
         gang_testkit::fence::with_expired_held(async |held| {
-            local.set_desired_capacity(held, fleet(&name), 1).await
+            local
+                .set_desired_capacity(held, fleet(&name), 1)
+                .await
+                .map(|_| ())
         })
         .await,
         gang_testkit::fence::with_expired_held(async |held| {

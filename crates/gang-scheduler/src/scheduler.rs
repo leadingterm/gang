@@ -93,6 +93,9 @@ impl Default for SchedulerPolicy {
 /// Errors constructing a [`Scheduler`] from policy, fleet catalog, and [`Learned`] state.
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum PolicyError {
+    /// Dispatch limits must be positive and cover every configured fleet.
+    #[error("dispatch limits must cover all fleets with nonzero values")]
+    DispatchLimits,
     /// Fleet catalog exceeded `MAX_FLEETS`.
     #[error(transparent)]
     FleetCount(#[from] FleetCountError),
@@ -213,6 +216,7 @@ pub struct Scheduler {
     handoff: ControllerHandOff,
     learned: Learned,
     profiles: HashMap<OperationKey, ActionProfile>,
+    promoted: Vec<WorkerKey>,
     history_operations: HashMap<crate::sketch::SketchKey, BTreeSet<OperationKey>>,
     placement_scratch: Vec<PlacedAssignment>,
     backfill_scratch: Vec<Release>,
@@ -415,6 +419,7 @@ impl Scheduler {
             handoff: ControllerHandOff::new(),
             learned,
             profiles: HashMap::new(),
+            promoted: Vec::new(),
             history_operations: HashMap::new(),
             placement_scratch: Vec::new(),
             backfill_scratch: Vec::new(),
@@ -624,6 +629,9 @@ impl Scheduler {
             .cordons
             .on_worker_registered(worker_key, &mut self.workers);
         self.emit_draining_updates(&affected, out);
+        if let Some(fleet) = self.workers.get(worker_key).map(|worker| worker.fleet) {
+            self.fill_dispatch_slots(fleet, None, now, out);
+        }
         self.refresh_local_capacity_observations();
         self.timers.arm(
             TimerSubject::Worker(worker_key),
@@ -631,6 +639,40 @@ impl Scheduler {
         );
         self.dispatch_for_worker(worker_key, now, out);
         Ok(worker_key)
+    }
+
+    /// Sets the physical dispatch limits before accepting sessions. Empty disables the limits.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::DispatchLimits`] for zero, incomplete, or late configuration.
+    pub fn set_dispatch_limits(&mut self, limits: &[u32]) -> Result<(), PolicyError> {
+        if self.workers.worker_count() > 0
+            || (!limits.is_empty()
+                && (limits.len() != self.workers.fleet_count() || limits.contains(&0)))
+        {
+            return Err(PolicyError::DispatchLimits);
+        }
+        self.workers.set_dispatch_limits(limits);
+        Ok(())
+    }
+
+    fn fill_dispatch_slots(
+        &mut self,
+        fleet: usize,
+        preferred: Option<WorkerKey>,
+        now: Now,
+        out: &mut Effects,
+    ) {
+        let mut promoted = std::mem::take(&mut self.promoted);
+        self.workers
+            .fill_dispatch_slots(fleet, preferred, &mut promoted);
+        if !promoted.is_empty() {
+            self.refresh_local_capacity_observations();
+        }
+        for worker in promoted.drain(..) {
+            self.dispatch_for_worker(worker, now, out);
+        }
+        self.promoted = promoted;
     }
 
     /// Processes one inbound worker protocol event (`Accept`, `Decline`, `Executed`, `Completed`,
@@ -747,6 +789,7 @@ impl Scheduler {
         let Some(disconnected) = self.workers.disconnect(worker) else {
             return;
         };
+        self.fill_dispatch_slots(disconnected.fleet, None, now, out);
         for (operation, attempt) in
             self.attempts
                 .lost_attributions(worker, &disconnected.id, now.wall)
@@ -814,6 +857,9 @@ impl Scheduler {
             });
         }
         if !effects.timed_out_workers.is_empty() {
+            for fleet in 0..self.workers.fleet_count() {
+                self.fill_dispatch_slots(fleet, None, now, out);
+            }
             self.refresh_local_capacity_observations();
         }
         for worker in effects.timed_out_workers {
@@ -918,7 +964,15 @@ impl Scheduler {
         let affected = self
             .cordons
             .set_draining(fleet, instance, draining, &mut self.workers)?;
+        if !draining {
+            for &worker in &affected {
+                self.workers.reserve_dispatch_slot(worker);
+            }
+        }
         self.emit_draining_updates(&affected, out);
+        if let Some(index) = self.workers.fleet_index(fleet) {
+            self.fill_dispatch_slots(index, None, now, out);
+        }
         for worker_key in affected {
             if self
                 .workers
@@ -949,6 +1003,49 @@ impl Scheduler {
     ) -> Result<(), CordonError> {
         let affected = self.cordons.replace(fleet, instance, &mut self.workers)?;
         self.emit_draining_updates(&affected, out);
+        Ok(())
+    }
+
+    /// Atomically cordons the old instance and gives its dispatch slot to the ready standby.
+    ///
+    /// # Errors
+    /// Returns a cordon error if the fleet or the observed standby is no longer usable.
+    pub fn swap_instance(
+        &mut self,
+        now: Now,
+        fleet: &FleetName,
+        instance: &InstanceId,
+        standby: &gang_types::WorkerId,
+        out: &mut Effects,
+    ) -> Result<(), CordonError> {
+        if !self.handoff.allows_uncordon() {
+            return Err(CordonError::ReplacementUnavailable {
+                worker: standby.clone(),
+            });
+        }
+        let key = self
+            .workers
+            .lookup_id(standby)
+            .and_then(|key| {
+                self.workers
+                    .get(key)
+                    .filter(|worker| {
+                        worker.fleet_name == *fleet
+                            && worker.instance.as_ref() != instance
+                            && worker.is_compatible()
+                            && worker.drain.is_standby()
+                            && !worker.drain.is_draining()
+                            && !worker.drain.is_cordoned()
+                            && !worker.drain.is_paused()
+                            && !worker.has_disk_hold()
+                    })
+                    .map(|worker| (key, worker.fleet))
+            })
+            .ok_or_else(|| CordonError::ReplacementUnavailable {
+                worker: standby.clone(),
+            })?;
+        self.replace_instance(fleet, instance, out)?;
+        self.fill_dispatch_slots(key.1, Some(key.0), now, out);
         Ok(())
     }
 
@@ -1860,6 +1957,82 @@ mod tests {
             environment: Some("host:test".parse().expect("env")),
             uuid_bytes: [seed; 16],
         }
+    }
+
+    #[test]
+    fn surge_connection_stays_out_of_dispatch_until_atomic_swap() {
+        let catalog = two_fleet_catalog();
+        let mut scheduler = make_scheduler(&catalog, default_policy());
+        scheduler.set_dispatch_limits(&[1, 1]).expect("limits");
+        let mut effects = Effects::new();
+        let mut original = worker_reg("small", "old", 1, 8_000, 16, 20);
+        original.max_inflight = Some(NonZeroU32::MIN);
+        let fleet = original.fleet.clone();
+        let instance = Arc::clone(&original.instance);
+        let old = scheduler
+            .register(now(0), original, &mut effects)
+            .expect("old");
+        scheduler
+            .execute(
+                now(1),
+                exec_req("operations/running", b"running", 100),
+                &mut effects,
+            )
+            .expect("running request");
+        assert_eq!(extract_assign(&effects).expect("old assigned").0, old);
+        let mut effects = Effects::new();
+        scheduler
+            .execute(
+                now(2),
+                exec_req("operations/queued", b"queued", 100),
+                &mut effects,
+            )
+            .expect("queued request");
+        let new = scheduler
+            .register(
+                now(3),
+                worker_reg("small", "new", 2, 8_000, 16, 20),
+                &mut effects,
+            )
+            .expect("surge");
+        let standby = scheduler.workers().get(new).expect("surge").id.clone();
+        assert!(extract_assign(&effects).is_none());
+        assert!(
+            !scheduler
+                .workers()
+                .get(old)
+                .expect("old")
+                .drain
+                .blocks_assignment()
+        );
+        assert!(
+            scheduler
+                .workers()
+                .get(new)
+                .expect("surge")
+                .drain
+                .blocks_assignment()
+        );
+        scheduler
+            .swap_instance(now(4), &fleet, &instance, &standby, &mut effects)
+            .expect("swap");
+        assert_eq!(extract_assign(&effects).expect("new assigned").0, new);
+        assert!(
+            scheduler
+                .workers()
+                .get(old)
+                .expect("cordoned")
+                .drain
+                .blocks_assignment()
+        );
+        assert!(
+            !scheduler
+                .workers()
+                .get(new)
+                .expect("active")
+                .drain
+                .blocks_assignment()
+        );
     }
 
     fn exec_req(name: &str, digest_seed: &[u8], priority: i32) -> AdmissionRequest {

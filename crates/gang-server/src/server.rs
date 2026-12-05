@@ -1274,16 +1274,7 @@ impl<D: Deployment> Server<D> {
     ) -> Result<(), ServerError> {
         let core = &*self.core;
         self.warn_startup();
-        let warm = core
-            .host
-            .clock
-            .timeout(std::time::Duration::from_secs(5), self.cache.warm_cache())
-            .await;
-        match warm {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "cache warmup failed"),
-            Err(error) => tracing::warn!(%error, "cache warmup timed out"),
-        }
+        warm_cache(&self.cache, &*core.host.clock).await;
         let stores = self.cache_stores()?;
         let leadership = controller_leadership(core, &self.controller, self.leadership.clone());
         let record_order = Arc::new(crate::records::RecordOrder::default());
@@ -1293,9 +1284,18 @@ impl<D: Deployment> Server<D> {
             core.host.clock.clone(),
             self.worker_lifecycle_settings,
         ));
+        let dispatch_limits: Vec<_> = self
+            .fleets
+            .iter()
+            .map(|fleet| fleet.policy.instances.max().get())
+            .collect();
         let spec = ControllerSpec {
             fleets: self.fleets.catalog(),
-            max_workers: self.fleets.max_instances(),
+            dispatch_limits: &dispatch_limits,
+            max_workers: self.fleets.max_instances().saturating_add(
+                (self.fleets.len() as u64)
+                    .saturating_mul(u64::from(self.scaling.max_cordons.max(1))),
+            ),
             client_action_timeout: self.client_action_timeout.get(),
             control_acquire_timeout: self.control_settings.poll_interval,
             retirement_fence: Some(leadership.fence().clone()),
@@ -1389,6 +1389,17 @@ impl<D: Deployment> Server<D> {
             provisioner: Arc::clone(&self.provisioner),
             lifecycle: Arc::clone(lifecycle),
         })))
+    }
+}
+
+async fn warm_cache(cache: &impl CacheStorePort, clock: &impl Clock) {
+    let warm = clock
+        .timeout(Duration::from_secs(5), cache.warm_cache())
+        .await;
+    match warm {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "cache warmup failed"),
+        Err(error) => tracing::warn!(%error, "cache warmup timed out"),
     }
 }
 

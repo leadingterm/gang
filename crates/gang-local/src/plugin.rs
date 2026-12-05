@@ -285,7 +285,7 @@ impl ProvisionerPort for Local {
         held: &Held,
         fleet: Fleet<'_, LocalFleetOptions>,
         desired: u32,
-    ) -> impl Future<Output = Result<(), PortError>> + Send {
+    ) -> impl Future<Output = Result<gang_spi::CapacityChange, PortError>> + Send {
         let fleet = OwnedFleet::of(fleet);
         let deadline = held.deadline();
         self.blocking(move |state| {

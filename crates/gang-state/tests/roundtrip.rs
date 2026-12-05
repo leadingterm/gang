@@ -343,6 +343,7 @@ fn random_fleet(rng: &mut Rng, fleet: &str) -> Result<Fleet, Box<dyn Error>> {
             boot_grace: Duration::from_mins(2),
         },
         desired: rng.small() % 9,
+        rollout: None,
         launch_failure: rng.chance(50).then(|| gang_wire::LaunchFailure {
             reason: "capacity unavailable".to_owned(),
         }),

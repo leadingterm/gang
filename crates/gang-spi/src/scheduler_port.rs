@@ -153,6 +153,22 @@ pub trait SchedulerPort: Send + Sync {
         instance: &InstanceId,
     ) -> Result<(), PortError>;
 
+    /// Cordons the old instance and activates the observed standby atomically.
+    ///
+    /// # Errors
+    /// Returns a port error if the standby is no longer ready or the swap cannot be applied.
+    async fn swap_instance(
+        &self,
+        fleet: &FleetName,
+        instance: &InstanceId,
+        standby: &WorkerId,
+    ) -> Result<(), PortError> {
+        let _ = (fleet, instance, standby);
+        Err(PortError::Unsupported {
+            operation: "swap rollout worker",
+        })
+    }
+
     /// Requests or checks retirement of a specific observed worker generation. A pending or
     /// unauthorized session returns `None`; it does not authorize removal from the fleet.
     ///
@@ -416,6 +432,8 @@ impl WorkerProtocol {
 /// Placement diagnostics for a worker.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkerPlacement {
+    /// Connected and eligible to take a dispatch slot when one becomes free.
+    pub standby: bool,
     /// Capacity held for an operation.
     pub headroom: Option<HeadroomHold>,
     /// CPU admission observations by tier.
@@ -873,6 +891,8 @@ pub struct ControllerSpec<'a> {
     /// Every fleet's properties in preference order: what the scheduler declares and how
     /// queued actions are matched.
     pub fleets: &'a FleetCatalog,
+    /// Maximum dispatchable instances per fleet, in catalog order.
+    pub dispatch_limits: &'a [u32],
     /// The most workers the fleets run at once, one per instance: the sum of their
     /// `max_instances`.
     pub max_workers: u64,

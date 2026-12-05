@@ -106,6 +106,12 @@ impl Census {
 /// Errors returned by [`CordonRegistry`] operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CordonError {
+    /// The replacement worker disconnected or is no longer ready to take work.
+    #[error("replacement worker `{worker}` is unavailable")]
+    ReplacementUnavailable {
+        /// The standby connection observed by the reconciler.
+        worker: gang_types::WorkerId,
+    },
     /// The named fleet does not exist in the configured [`FleetCatalog`].
     #[error("unknown fleet `{fleet}`")]
     UnknownFleet {

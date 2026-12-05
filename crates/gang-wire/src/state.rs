@@ -748,6 +748,9 @@ pub struct Fleet {
     pub policy: Policy,
     /// The number of instances the fleet wants.
     pub desired: u32,
+    /// Latest leader-observed rollout, absent when the generation is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<FleetRollout>,
     /// Why the newest launch attempt failed while the request is unmet and no launch is in
     /// flight; absent when the request is met, a launch is in flight, or the provider cannot tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -764,6 +767,52 @@ pub struct Fleet {
     pub worker_cache: FleetWorkerCache,
     /// The fleet's share of demand.
     pub demand: Demand,
+}
+
+/// Progress towards the provider's target worker generation.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct FleetRollout {
+    /// Opaque identity of the target generation.
+    pub generation: String,
+    /// Provider-visible stale members, including members being removed.
+    pub stale: u32,
+    /// Whether this generation began with stale members.
+    pub replacement_required: bool,
+    /// Overall rollout deadline in Unix milliseconds.
+    pub deadline_unix_millis: u64,
+    /// First replacement deadline in Unix milliseconds.
+    pub first_replacement_deadline_unix_millis: u64,
+    /// Current serving replacement instance IDs eligible for running-version verification.
+    pub current_workers: Vec<String>,
+    /// Why the rollout needs attention, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<RolloutStall>,
+}
+
+/// A worker rollout progress failure.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct RolloutStall {
+    /// Machine-readable stall reason.
+    pub reason: RolloutStallReason,
+    /// Provider ID of the stalled member, when one is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+}
+
+wire_enum! {
+    /// The condition preventing timely rollout progress.
+    pub enum RolloutStallReason {
+        /// A member did not finish draining within its bound.
+        DrainDeadline = "DRAIN_DEADLINE",
+        /// The rollout's overall deadline elapsed with stale members remaining.
+        RolloutDeadline = "ROLLOUT_DEADLINE",
+        /// The configured rollout budget does not permit any replacements.
+        SurgeDisabled = "SURGE_DISABLED",
+    }
 }
 
 /// The provisioner's reason for an unmet fleet request with no launch in flight.

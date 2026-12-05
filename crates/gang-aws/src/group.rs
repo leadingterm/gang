@@ -3,7 +3,8 @@
 
 use aws_sdk_autoscaling::operation::describe_auto_scaling_groups::DescribeAutoScalingGroupsOutput;
 use aws_sdk_autoscaling::types::{
-    AutoScalingGroup, Instance as AutoScalingInstance, LaunchTemplateOverrides, LifecycleState,
+    AutoScalingGroup, Instance as AutoScalingInstance, LaunchTemplateOverrides,
+    LaunchTemplateSpecification, LifecycleState,
 };
 use gang_spi::InstanceGeneration;
 use gang_types::{FleetName, InstanceId, InstanceLifecycle};
@@ -57,6 +58,8 @@ impl LaunchCandidates<'_> {
 /// An auto scaling group with owned operational state and metadata borrowed from its snapshot.
 #[derive(Debug)]
 pub(crate) struct Group<'snapshot> {
+    /// The immutable target template, if the provider specifies one.
+    pub generation: Option<(&'snapshot str, u64)>,
     /// The group's name.
     pub name: String,
     /// The desired capacity; a negative capacity reads as zero.
@@ -111,6 +114,7 @@ impl<'snapshot> Group<'snapshot> {
         let warm = group.warm_pool_size().map_or(0, capacity_of);
         let launch_candidates = launch_candidates(group);
         Ok(Self {
+            generation: template.and_then(template_generation),
             name: name.to_owned(),
             desired: capacity_of(desired),
             max_size: capacity_of(max_size),
@@ -243,38 +247,25 @@ fn member(
         healthy: instance
             .health_status()
             .is_some_and(|state| state.eq_ignore_ascii_case("healthy")),
-        generation: template.zip(instance.launch_template()).map_or(
-            InstanceGeneration::Unknown,
-            |(current, launched)| match (
-                current.launch_template_id(),
-                current.version(),
-                launched.launch_template_id(),
-                launched.version(),
-            ) {
-                (Some(id), Some(version), Some(actual_id), Some(actual_version))
-                    if !id.is_empty()
-                        && id == actual_id
-                        && !version.is_empty()
-                        && !actual_version.is_empty()
-                        && version.bytes().all(|byte| byte.is_ascii_digit())
-                        && actual_version.bytes().all(|byte| byte.is_ascii_digit()) =>
-                {
-                    match (version.parse::<u64>(), actual_version.parse::<u64>()) {
-                        (Ok(target), Ok(actual))
-                            if target > 0 && actual > 0 && target == actual =>
-                        {
-                            InstanceGeneration::Current
-                        }
-                        (Ok(target), Ok(actual)) if actual > 0 && actual < target => {
-                            InstanceGeneration::Stale
-                        }
-                        _ => InstanceGeneration::Unknown,
-                    }
-                }
-                _ => InstanceGeneration::Unknown,
-            },
-        ),
+        generation: match (
+            template.and_then(template_generation),
+            instance.launch_template().and_then(template_generation),
+        ) {
+            (Some(target), Some(actual)) if target == actual => InstanceGeneration::Current,
+            (Some(_), Some(_)) => InstanceGeneration::Stale,
+            _ => InstanceGeneration::Unknown,
+        },
     })
+}
+
+fn template_generation(template: &LaunchTemplateSpecification) -> Option<(&str, u64)> {
+    let id = template.launch_template_id().filter(|id| !id.is_empty())?;
+    let version = template.version()?;
+    if !version.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let version: u64 = version.parse().ok()?;
+    (version != 0).then_some((id, version))
 }
 
 /// Whether a member counts toward its group's live capacity.
@@ -471,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn generation_requires_matching_template_ids_and_resolved_positive_versions() -> TestResult {
+    fn generation_requires_known_template_ids_and_resolved_positive_versions() -> TestResult {
         let target = LaunchTemplateSpecification::builder()
             .launch_template_id("lt-123")
             .version("2")
@@ -479,11 +470,11 @@ mod tests {
         for (id, version, expected) in [
             ("lt-123", "1", InstanceGeneration::Stale),
             ("lt-123", "2", InstanceGeneration::Current),
-            ("lt-123", "3", InstanceGeneration::Unknown),
+            ("lt-123", "3", InstanceGeneration::Stale),
             ("lt-123", "$Latest", InstanceGeneration::Unknown),
             ("lt-123", "0", InstanceGeneration::Unknown),
             ("lt-123", "+1", InstanceGeneration::Unknown),
-            ("lt-other", "1", InstanceGeneration::Unknown),
+            ("lt-other", "1", InstanceGeneration::Stale),
         ] {
             let instance = Instance::builder()
                 .instance_id("i-test")

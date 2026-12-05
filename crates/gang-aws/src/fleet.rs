@@ -18,8 +18,8 @@ use aws_smithy_types::retry::RetryConfig;
 use gang_aws_sdk::call_error;
 use gang_clock::{Clock, Tick, Timestamp};
 use gang_spi::{
-    Fence, FleetIncarnation, FleetInstance, FleetSupply, LaunchFailure, RecoveryHealth,
-    RecoveryMember, RemovalIntent, RemovalProgress, WorkerRetirementApproval,
+    CapacityChange, Fence, FleetIncarnation, FleetInstance, FleetSupply, LaunchFailure,
+    RecoveryHealth, RecoveryMember, RemovalIntent, RemovalProgress, WorkerRetirementApproval,
 };
 use gang_types::{Fleet, InstanceId, InstanceLifecycle, NonZeroDuration};
 use tokio::sync::Mutex;
@@ -420,6 +420,15 @@ impl Fleets {
         }
         let member_count: usize = groups.groups().map(|group| group.members.len()).sum();
         let now = self.clock.wall();
+        into.target_generation = groups
+            .groups()
+            .map(|group| {
+                group
+                    .generation
+                    .map(|(id, version)| format!("{id}:{version}"))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join(","));
         into.desired = desired;
         into.requested = Some(
             groups
@@ -474,7 +483,7 @@ impl Fleets {
         fence: &Fence,
         fleet: Fleet<'_, AwsFleetOptions>,
         desired: u32,
-    ) -> Result<(), AwsError> {
+    ) -> Result<CapacityChange, AwsError> {
         // Serialize fresh mutation reads and writes with observation fills.
         let mut observation = self.observation.lock().await;
         *observation = None;
@@ -528,22 +537,26 @@ impl Fleets {
         fleet: Fleet<'_, AwsFleetOptions>,
         groups: FleetGroups<'_>,
         desired: u32,
-    ) -> Result<(), AwsError> {
+    ) -> Result<CapacityChange, AwsError> {
         match groups {
             FleetGroups::Plain(group) => {
-                if group.reported() < desired {
-                    self.set_capacity(fence, &group, desired).await?;
+                let target = if group.reported() < desired {
+                    desired
                 } else {
-                    let target = desired.max(group.live());
-                    if target < group.desired {
-                        self.set_capacity(fence, &group, target).await?;
-                    }
-                }
-                Ok(())
+                    desired.max(group.live()).min(group.desired)
+                };
+                let to = self.set_capacity(fence, &group, target).await?;
+                Ok(CapacityChange {
+                    from: group.desired,
+                    to,
+                })
             }
             FleetGroups::Fallback { spot, twin, policy } => {
                 let failed = self.spot_down(&spot, policy).await?;
                 let down = failed.is_some();
+                let from = spot.desired.saturating_add(twin.desired);
+                let mut spot_desired = spot.desired;
+                let mut twin_desired = twin.desired;
                 for write in
                     fallback::writes(Counts::from(&spot), Counts::from(&twin), down, desired)
                 {
@@ -560,9 +573,16 @@ impl Fleets {
                             "spot fallback: writing desired capacity"
                         );
                     }
-                    self.set_capacity(fence, group, write.desired).await?;
+                    let target = self.set_capacity(fence, group, write.desired).await?;
+                    match write.tier {
+                        Tier::Spot => spot_desired = target,
+                        Tier::OnDemand => twin_desired = target,
+                    }
                 }
-                Ok(())
+                Ok(CapacityChange {
+                    from,
+                    to: spot_desired.saturating_add(twin_desired),
+                })
             }
         }
     }
@@ -574,10 +594,10 @@ impl Fleets {
         fence: &Fence,
         group: &Group<'_>,
         desired: u32,
-    ) -> Result<(), AwsError> {
+    ) -> Result<u32, AwsError> {
         let desired = group.capacity_target(desired);
         if desired == group.desired {
-            return Ok(());
+            return Ok(desired);
         }
         let wanted = i32::try_from(desired).map_err(|_| AwsError::Config {
             field: "desired",
@@ -629,7 +649,8 @@ impl Fleets {
             SET_DESIRED_CAPACITY,
             request,
         )
-        .await
+        .await?;
+        Ok(desired)
     }
 
     /// Spot is down only when recent activity proves growth blocked and no instance is launching.
@@ -1955,6 +1976,7 @@ mod tests {
         assert_eq!(
             into,
             FleetSupply {
+                target_generation: Some("lt-test:2".to_owned()),
                 abandoned: 0,
                 desired: 3,
                 requested: Some(3),
@@ -2051,6 +2073,7 @@ mod tests {
         let harness = Harness::start().await?;
         harness.add_group(FLEET, 1, &[("i-new", "InService")]);
         let mut into = FleetSupply {
+            target_generation: None,
             abandoned: 0,
             desired: 99,
             requested: None,
@@ -2077,6 +2100,7 @@ mod tests {
         assert_eq!(
             into,
             FleetSupply {
+                target_generation: Some("lt-test:2".to_owned()),
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),

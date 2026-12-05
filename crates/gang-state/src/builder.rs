@@ -161,6 +161,11 @@ impl Builder {
                 scheduler_known = Some(known);
             }
         }
+        if !matches!(inputs.pass, PassStatus::Observed { .. }) {
+            for (row, pass) in cur.fleets.iter_mut().zip(inputs.fleets) {
+                row.rollout = pass.rollout.as_ref().map(fleet_rollout);
+            }
+        }
         self.project_launch_warnings(cur, inputs);
         let running = cur
             .fleets
@@ -1024,6 +1029,35 @@ fn physical_worker<'a>(
 
 /// Overwrites one fleet row from its policy, supply, and outlook. The properties are rebuilt only
 /// when they differ from the row's.
+fn fleet_rollout(rollout: &gang_reconciler::FleetRollout) -> gang_wire::FleetRollout {
+    use gang_reconciler::RolloutStall;
+    use gang_wire::RolloutStallReason;
+
+    gang_wire::FleetRollout {
+        generation: rollout.generation.clone(),
+        stale: rollout.stale,
+        replacement_required: rollout.replacement_required,
+        deadline_unix_millis: rollout.deadline.as_unix_millis(),
+        first_replacement_deadline_unix_millis: rollout.first_replacement_deadline.as_unix_millis(),
+        current_workers: rollout
+            .current_workers
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        stalled: rollout.stalled.as_ref().map(|stall| {
+            let (reason, instance) = match stall {
+                RolloutStall::Drain(instance) => (
+                    RolloutStallReason::DrainDeadline,
+                    Some(instance.to_string()),
+                ),
+                RolloutStall::Deadline => (RolloutStallReason::RolloutDeadline, None),
+                RolloutStall::SurgeDisabled => (RolloutStallReason::SurgeDisabled, None),
+            };
+            gang_wire::RolloutStall { reason, instance }
+        }),
+    }
+}
+
 fn fill_fleet(row: &mut Fleet, pass: &FleetPass, properties: &FleetProperties) {
     let policy = &pass.policy;
     name::write_of::<name::Fleets>(&mut row.name, &policy.name);

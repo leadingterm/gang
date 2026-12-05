@@ -28,7 +28,7 @@ use gang_spi::{
 use gang_tls::{Alpn, ClientIdentity, ConnectorSettings, Dialer, ServerTrust, TlsConnector};
 use gang_types::{
     CertificatePem, FleetCatalog, FleetName, InstanceId, NonZeroDuration, PrivateKeyPem,
-    SaturatingInto, Url,
+    SaturatingInto, Url, WorkerId,
 };
 use http::{Request, Response};
 use http_body_util::BodyExt;
@@ -87,6 +87,8 @@ pub struct EngineControllerSpec<'a, C, A, U> {
     pub stores: ControllerStores<C, A, U>,
     /// Configured fleets in preference order.
     pub fleets: &'a FleetCatalog,
+    /// Maximum dispatchable instances per fleet, in catalog order.
+    pub dispatch_limits: &'a [u32],
     /// Maximum aggregate workers across all configured fleets.
     pub max_workers: u64,
     /// Timeout before a zero-watcher operation is dropped or cancelled.
@@ -526,7 +528,10 @@ impl Engine {
                 .map_err(|err| PortError::from(EngineError::Rates(err)))?,
         };
         let policy = build_scheduler_policy(&self.config, spec)?;
-        let scheduler = Scheduler::new(policy, spec.fleets, learned)
+        let mut scheduler = Scheduler::new(policy, spec.fleets, learned)
+            .map_err(|err| PortError::from(EngineError::Policy(err)))?;
+        scheduler
+            .set_dispatch_limits(spec.dispatch_limits)
             .map_err(|err| PortError::from(EngineError::Policy(err)))?;
 
         let handoff = HandOff::new();
@@ -724,7 +729,19 @@ impl SchedulerPort for Engine {
     ) -> Result<(), PortError> {
         self.live_controller()?
             .handle
-            .replace_instance(fleet, instance)
+            .replace_instance(fleet, instance, None)
+            .await
+    }
+
+    async fn swap_instance(
+        &self,
+        fleet: &FleetName,
+        instance: &InstanceId,
+        standby: &WorkerId,
+    ) -> Result<(), PortError> {
+        self.live_controller()?
+            .handle
+            .replace_instance(fleet, instance, Some(standby))
             .await
     }
 
@@ -775,6 +792,7 @@ impl SchedulerPort for Engine {
             worker_admission: spec.worker_admission.clone(),
             stores,
             fleets: spec.fleets,
+            dispatch_limits: spec.dispatch_limits,
             max_workers: spec.max_workers,
             client_action_timeout: spec.client_action_timeout,
             attempt_budget: spec.attempt_budget,
@@ -1846,6 +1864,7 @@ mod tests {
             stores: test_stores(content, actions),
             fleets: &catalog,
             max_workers: 4,
+            dispatch_limits: &[],
             client_action_timeout: Duration::from_secs(30),
             attempt_budget: Duration::from_mins(2),
             observations: &sink,
@@ -1870,6 +1889,7 @@ mod tests {
                 },
                 fleets: &catalog_clone,
                 max_workers: 4,
+                dispatch_limits: &[],
                 client_action_timeout: Duration::from_secs(30),
                 attempt_budget: Duration::from_mins(2),
                 observations: &sink_clone,
@@ -2372,6 +2392,7 @@ mod tests {
                 stores,
                 fleets: &catalog,
                 max_workers: 4,
+                dispatch_limits: &[],
                 client_action_timeout: Duration::from_secs(30),
                 attempt_budget: Duration::from_mins(2),
                 observations: &sink,

@@ -242,17 +242,18 @@ macro_rules! provisioner_plugin {
                 held: &Held,
                 fleet: Fleet<'_, Self::FleetOptions>,
                 desired: u32,
-            ) -> Result<(), PortError> {
+            ) -> Result<gang_spi::CapacityChange, PortError> {
                 held.check()?;
                 self.record(fleet.options);
                 let mut current = self.desired.lock();
                 held.check()?;
+                let from = *current;
                 *current = if desired < *current {
                     desired.max(1)
                 } else {
                     desired
                 };
-                Ok(())
+                Ok(gang_spi::CapacityChange { from, to: *current })
             }
 
             async fn terminate(

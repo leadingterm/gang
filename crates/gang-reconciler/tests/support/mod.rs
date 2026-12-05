@@ -505,16 +505,27 @@ impl Harness {
                             .expect("planned worker is connected");
                     }
                 }
-                Action::ReplaceInstance(instance) => {
+                Action::ReplaceInstance(ref instance)
+                | Action::SwapInstance { ref instance, .. } => {
                     let name = instance.as_str();
                     self.set_draining(name, true)
                         .expect("planned worker is connected");
                     if let Some(cordon) = self.snapshot.cordons.iter_mut().find(|cordon| {
-                        cordon.fleet == step.fleet && cordon.instance.as_ref() == &instance
+                        cordon.fleet == step.fleet && cordon.instance.as_ref() == instance
                     }) {
                         cordon.replacing = true;
                     }
+                    if let Action::SwapInstance { standby, .. } = step.action {
+                        self.snapshot
+                            .workers
+                            .iter_mut()
+                            .find(|worker| worker.id == standby)
+                            .expect("planned standby is connected")
+                            .placement
+                            .standby = false;
+                    }
                 }
+                Action::RolloutStalled(_) => {}
                 Action::CancelDrain(worker, _) => {
                     if let Some(instance) = worker.instance_name() {
                         self.set_draining(instance, false)

@@ -418,7 +418,7 @@ impl ProvisionerPort for HungProvisioner {
         _held: &Held,
         _fleet: Fleet<'_, Opaque>,
         _desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         std::future::pending().await
     }
 
@@ -468,7 +468,7 @@ impl ProvisionerPort for SlowReadProvisioner {
         held: &Held,
         fleet: Fleet<'_, Opaque>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         self.clock
             .sleep(VALID_FOR.saturating_sub(Duration::from_millis(5)))
             .await;

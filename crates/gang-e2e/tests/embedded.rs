@@ -707,6 +707,7 @@ fn spawn_controller(
             clock: Arc::new(gang_clock::SystemClock::new()),
             fleets: &fleets,
             max_workers: 8,
+            dispatch_limits: &[],
             observations: &observations,
             client_action_timeout: CLIENT_ACTION_TIMEOUT,
             attempt_budget,
@@ -1250,6 +1251,7 @@ async fn a_second_controller_is_refused() -> TestResult {
         clock: Arc::new(gang_clock::SystemClock::new()),
         fleets: &fleets,
         max_workers: 8,
+        dispatch_limits: &[],
         observations: &observations,
         client_action_timeout: CLIENT_ACTION_TIMEOUT,
         attempt_budget: gang_config::WorkerConfig::default()
@@ -1282,6 +1284,7 @@ async fn one_original_controller_drains_and_fresh_adapters_republish() -> TestRe
         clock: Arc::new(gang_clock::SystemClock::new()),
         fleets: &fleets,
         max_workers: 8,
+        dispatch_limits: &[],
         observations: &observations,
         client_action_timeout: CLIENT_ACTION_TIMEOUT,
         attempt_budget: gang_config::WorkerConfig::default()
@@ -4128,6 +4131,7 @@ async fn learned_history_flushes_after_controller_drain_and_exit() -> TestResult
                 clock: Arc::new(gang_clock::SystemClock::new()),
                 fleets: &fleets,
                 max_workers: 8,
+                dispatch_limits: &[],
                 observations: &observations,
                 client_action_timeout: CLIENT_ACTION_TIMEOUT,
                 attempt_budget,

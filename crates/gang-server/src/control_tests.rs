@@ -66,7 +66,7 @@ impl ProvisionerPort for PartialFailureProvisioner {
         held: &Held,
         fleet: Fleet<'_, Opaque>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         self.inner.set_desired_capacity(held, fleet, desired).await
     }
 
@@ -118,7 +118,7 @@ impl ProvisionerPort for DiagnosticProvisioner {
         held: &Held,
         fleet: Fleet<'_, Opaque>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         self.inner.set_desired_capacity(held, fleet, desired).await
     }
 
@@ -167,7 +167,7 @@ impl ProvisionerPort for PausedSupplyProvisioner {
         held: &Held,
         fleet: Fleet<'_, Opaque>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         self.inner.set_desired_capacity(held, fleet, desired).await
     }
 
@@ -243,7 +243,7 @@ impl ProvisionerPort for RegistrationProvisioner {
         held: &Held,
         fleet: Fleet<'_, Opaque>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         self.inner.set_desired_capacity(held, fleet, desired).await
     }
 
@@ -293,7 +293,7 @@ impl ProvisionerPort for LapsingProvisioner {
         held: &Held,
         fleet: Fleet<'_, Opaque>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         self.inner.set_desired_capacity(held, fleet, desired).await
     }
 
@@ -356,7 +356,7 @@ impl ProvisionerPort for CommittedTerminationProvisioner {
         held: &Held,
         fleet: Fleet<'_, Opaque>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         self.inner.set_desired_capacity(held, fleet, desired).await
     }
 
@@ -509,6 +509,7 @@ fn source_profiles() -> gang_reconciler::SourceProfiles {
 /// `desired`.
 fn supply_with(name: &str, launched_at: Timestamp, desired: u32) -> FleetSupply {
     FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -760,6 +761,7 @@ async fn a_supplied_exit_is_recorded_as_an_exited_early_event() -> TestResult {
     fleet.set_supply(
         &fleet_name(),
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -815,6 +817,7 @@ async fn exit_survives_failed_audit() -> TestResult {
     fleet.set_supply(
         &fleet_name(),
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             exits: vec![InstanceExit {
@@ -890,6 +893,7 @@ async fn exit_survives_leadership_lapse() -> TestResult {
     fleet.set_supply(
         &fleet_name(),
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             exits: vec![InstanceExit {
@@ -991,6 +995,7 @@ async fn exit_survives_failed_acknowledgement() -> TestResult {
     fleet.set_supply(
         &fleet_name(),
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             exits: vec![exit.clone()],
@@ -2638,6 +2643,7 @@ async fn registrations_follow_snapshot_worker_id_order() -> TestResult {
     fleet.set_supply(
         &fleet_name(),
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -2707,6 +2713,7 @@ async fn vanished_worker_is_recorded_as_deregistered_from_the_fleet_it_was_in() 
     fleet.set_supply(
         &second,
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -2786,6 +2793,7 @@ async fn unchanged_worker_set_records_nothing_on_the_next_pass() -> TestResult {
     fleet.set_supply(
         &fleet_name(),
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -2849,6 +2857,7 @@ async fn failed_worker_event_recording_is_not_published() -> TestResult {
     fleet.set_supply(
         &fleet_name(),
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -4008,7 +4017,7 @@ impl ProvisionerPort for EventProvisioner {
         held: &Held,
         fleet: Fleet<'_, Opaque>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         self.inner.set_desired_capacity(held, fleet, desired).await
     }
 

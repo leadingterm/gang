@@ -339,6 +339,8 @@ The current state. Embedded resources (fleets, workers, instances, actions, even
 
 A fleet's `policy.min` is the fewest instances the fleet keeps at this pass: `min_instances`, raised by a scheduled minimum in force.
 
+When the controller knows the fleet's launch generation, `rollout` reports its opaque `generation`, `stale` provider members, and absolute `deadlineUnixMillis` and `firstReplacementDeadlineUnixMillis` deadlines. `currentWorkers` lists serving replacement instance IDs that can be attested after a stale member has left the provider census. An optional `stalled` reports a `DRAIN_DEADLINE`, `ROLLOUT_DEADLINE`, or `SURGE_DISABLED` reason, and the stalled instance ID when known. See [the rollout rules](SPECIFICATION.md#32-execution-engine--scheduler-gang-engine-gang-scheduler-gang-cas).
+
 ```sh
 curl -H "Authorization: Bearer $TOKEN" https://gang.example.com/v1/state
 ```
@@ -1133,7 +1135,7 @@ curl -H "Authorization: Bearer $TOKEN" 'https://gang.example.com/v1/events?pageS
 
 - **Order.** Events are listed by sequence number, descending, so a chain of pages walks backward in time. `nextPageToken` resumes after the last event of the page.
 - **Live and history.** The history is this list. Live events come only from `GET /v1/state:watch`: its snapshot `events` and every delta's `events` are full `Event` resources with the same shape. There is no long poll, no `since` and no `before`. A client that holds the newest events of a stream and wants older ones lists from the newest, and stops at the first event it already holds, deduplicating by `name`.
-- **Event.** `createTime` is when the event was recorded and `fleet` is the fleet it concerns. `cause` is present for an autoscaler decision and omitted for worker joins and leaves, early exits, launch failures, and events recorded before causes existed. Its values are `DEMAND`, `MINIMUM`, `IDLE_TIMEOUT`, `UTILIZATION`, `ORPHAN`, `DRAIN_FINISHED` and `MAX_DRAIN_WAIT`; a client tolerates a value it does not know. `UTILIZATION` means a worker was cordoned because measured fleet load stayed below the configured waterline for the full dwell. Beside the common fields exactly one member describes the change:
+- **Event.** `createTime` is when the event was recorded and `fleet` is the fleet it concerns. `cause` is present for an autoscaler decision and omitted for worker joins and leaves, early exits, launch failures, and events recorded before causes existed. Its values are `DEMAND`, `MINIMUM`, `VERSION_SKEW`, `IDLE_TIMEOUT`, `UTILIZATION`, `ORPHAN`, `DRAIN_FINISHED` and `MAX_DRAIN_WAIT`; a client tolerates a value it does not know. `VERSION_SKEW` means the controller bought surge capacity or exchanged a dispatch slot for a current launch generation. `UTILIZATION` means a worker was cordoned because measured fleet load stayed below the configured waterline for the full dwell. Scale events report provider-confirmed desired-capacity changes, not proposed changes. Beside the common fields exactly one member describes the change:
 
   | Member | Fields |
   |---|---|

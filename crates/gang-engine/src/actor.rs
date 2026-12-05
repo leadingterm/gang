@@ -418,6 +418,8 @@ pub enum ControlMsg {
         fleet: gang_types::FleetName,
         /// Physical instance identifier.
         instance: InstanceId,
+        /// Exact standby session to activate, if the fleet has no free dispatch slots.
+        standby: Option<WorkerId>,
         /// Result of installing the replacement intent.
         reply: oneshot::Sender<Result<(), CordonError>>,
     },
@@ -1016,9 +1018,10 @@ impl<C: Clock> ControllerActor<C> {
             ControlMsg::ReplaceInstance {
                 fleet,
                 instance,
+                standby,
                 reply,
             } => {
-                self.replace_instance(now, &fleet, &instance, reply);
+                self.replace_instance(now, &fleet, &instance, standby.as_ref(), reply);
             }
             ControlMsg::RetireWorker {
                 worker,
@@ -1090,11 +1093,16 @@ impl<C: Clock> ControllerActor<C> {
         now: Now,
         fleet: &gang_types::FleetName,
         instance: &InstanceId,
+        standby: Option<&WorkerId>,
         reply: oneshot::Sender<Result<(), CordonError>>,
     ) {
-        let result = self
-            .scheduler
-            .replace_instance(fleet, instance, &mut self.effects);
+        let result = if let Some(standby) = standby {
+            self.scheduler
+                .swap_instance(now, fleet, instance, standby, &mut self.effects)
+        } else {
+            self.scheduler
+                .replace_instance(fleet, instance, &mut self.effects)
+        };
         self.drain_effects(now);
         let _ = reply.send(result);
     }

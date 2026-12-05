@@ -18,7 +18,7 @@ use gang_spi::{
     ActionsView, ControllerDrain, FleetResourceCapacity, FleetSupply, LearnedHistory,
     ListingLimits, PortError, SchedulerSnapshot, WorkerAdmission,
 };
-use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration, OperationName};
+use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration, OperationName, WorkerId};
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -653,12 +653,14 @@ impl ControllerHandle {
         &self,
         fleet: &FleetName,
         instance: &InstanceId,
+        standby: Option<&WorkerId>,
     ) -> Result<(), PortError> {
         let permit = self.reserve_control().await?;
         let (reply, result) = oneshot::channel();
         permit.send(ControlMsg::ReplaceInstance {
             fleet: fleet.clone(),
             instance: instance.clone(),
+            standby: standby.cloned(),
             reply,
         });
         result

@@ -1,6 +1,6 @@
 //! Slab-indexed worker registry, physical instance generation tracking, and `WorkerId` minting.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -55,6 +55,7 @@ impl DrainSources {
     const CORDON: u8 = 1 << 2;
     const CONTROLLER: u8 = 1 << 3;
     const PAUSED: u8 = 1 << 4;
+    const STANDBY: u8 = 1 << 5;
 
     /// Returns `true` when any drain source (`going_away`, `instance`, or `controller`) is active.
     #[must_use]
@@ -72,6 +73,16 @@ impl DrainSources {
     #[must_use]
     pub const fn is_paused(self) -> bool {
         (self.0 & Self::PAUSED) != 0
+    }
+
+    /// Whether the controller is holding this worker outside the fleet's dispatch limit.
+    #[must_use]
+    pub const fn is_standby(self) -> bool {
+        (self.0 & Self::STANDBY) != 0
+    }
+
+    fn can_take_slot(self) -> bool {
+        !self.is_draining() && !self.is_cordoned()
     }
 
     /// Returns `true` when the worker sent `GoingAway`.
@@ -579,6 +590,8 @@ pub struct WorkerRegistry {
     fleet_lookup: HashMap<String, usize>,
     next_assign_seq: u64,
     cpu_tuning: gang_config::CpuTuning,
+    dispatch_limits: Vec<u32>,
+    dispatch_hosts: HashSet<Arc<InstanceId>>,
 }
 
 impl Default for WorkerRegistry {
@@ -591,6 +604,8 @@ impl Default for WorkerRegistry {
             fleet_lookup: HashMap::new(),
             next_assign_seq: 1,
             cpu_tuning: gang_config::CpuTuning::default(),
+            dispatch_limits: Vec::new(),
+            dispatch_hosts: HashSet::new(),
         }
     }
 }
@@ -598,6 +613,80 @@ impl Default for WorkerRegistry {
 impl WorkerRegistry {
     pub(crate) fn set_cpu_tuning(&mut self, tuning: gang_config::CpuTuning) {
         self.cpu_tuning = tuning;
+    }
+
+    pub(crate) fn set_dispatch_limits(&mut self, limits: &[u32]) {
+        self.dispatch_limits = limits.to_vec();
+    }
+
+    pub(crate) fn fleet_count(&self) -> usize {
+        self.by_fleet.len()
+    }
+
+    pub(crate) fn fleet_index(&self, fleet: &FleetName) -> Option<usize> {
+        self.fleet_lookup.get(fleet.as_str()).copied()
+    }
+
+    pub(crate) fn reserve_dispatch_slot(&mut self, key: WorkerKey) {
+        if self.dispatch_limits.is_empty() {
+            return;
+        }
+        let Some(worker) = self.get_mut(key) else {
+            return;
+        };
+        worker.drain.set(DrainSources::STANDBY, true);
+    }
+
+    pub(crate) fn fill_dispatch_slots(
+        &mut self,
+        fleet: usize,
+        preferred: Option<WorkerKey>,
+        promoted: &mut Vec<WorkerKey>,
+    ) {
+        let Some(&limit) = self.dispatch_limits.get(fleet) else {
+            return;
+        };
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut hosts = std::mem::take(&mut self.dispatch_hosts);
+        for &key in self.fleet_workers(fleet) {
+            if let Some(worker) = self.get(key)
+                && worker.is_compatible()
+                && worker.drain.can_take_slot()
+                && !worker.drain.is_standby()
+            {
+                hosts.insert(Arc::clone(&worker.instance));
+            }
+        }
+        if let Some(key) = preferred {
+            self.promote(key, limit, &mut hosts, promoted);
+        }
+        for index in 0..self.fleet_workers(fleet).len() {
+            let key = self.fleet_workers(fleet)[index];
+            self.promote(key, limit, &mut hosts, promoted);
+        }
+        hosts.clear();
+        self.dispatch_hosts = hosts;
+    }
+
+    fn promote(
+        &mut self,
+        key: WorkerKey,
+        limit: usize,
+        hosts: &mut HashSet<Arc<InstanceId>>,
+        promoted: &mut Vec<WorkerKey>,
+    ) {
+        let Some(worker) = self.get_mut(key) else {
+            return;
+        };
+        if worker.is_compatible()
+            && worker.drain.can_take_slot()
+            && worker.drain.is_standby()
+            && (hosts.len() < limit || hosts.contains(&worker.instance))
+        {
+            hosts.insert(Arc::clone(&worker.instance));
+            worker.drain.set(DrainSources::STANDBY, false);
+            promoted.push(key);
+        }
     }
     /// Creates an empty registry matching the fleets in `catalog`.
     ///
@@ -621,6 +710,8 @@ impl WorkerRegistry {
             fleet_lookup,
             next_assign_seq: 1,
             cpu_tuning: gang_config::CpuTuning::default(),
+            dispatch_limits: Vec::new(),
+            dispatch_hosts: HashSet::new(),
         })
     }
 
@@ -715,6 +806,10 @@ impl WorkerRegistry {
         drain.set(DrainSources::INSTANCE, instance_entry.draining);
         drain.set(DrainSources::CORDON, instance_entry.cordoned);
         drain.set(DrainSources::CONTROLLER, controller_draining);
+        drain.set(
+            DrainSources::STANDBY,
+            self.dispatch_limits.get(fleet).is_some(),
+        );
 
         let mut flags = WorkerFlags::default();
         flags.set(

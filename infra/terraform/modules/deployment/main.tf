@@ -272,6 +272,22 @@ module "load_balancer" {
 }
 
 
+resource "aws_cloudwatch_metric_alarm" "worker_rollout" {
+  for_each            = toset([for fleet in var.fleets : fleet.name])
+  alarm_name          = "${var.name}-${each.key}-worker-rollout-stalled"
+  alarm_description   = "Worker rollout has stale members and exceeded its overall or drain deadline. Read Gang /v1/state for the reason and affected member."
+  namespace           = "Gang/${var.name}"
+  metric_name         = "gang.control.worker.rollout_stalled"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "missing"
+  dimensions          = { fleet = each.key }
+  tags                = var.tags
+}
+
 module "worker_fleet" {
   source = "../worker-fleet"
 

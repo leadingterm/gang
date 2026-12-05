@@ -2308,6 +2308,7 @@ mod tests {
             worker_admission: None,
             fleets: &catalog,
             max_workers: 8,
+            dispatch_limits: &[],
             client_action_timeout: std::time::Duration::from_mins(1),
             attempt_budget: gang_config::WorkerConfig::default()
                 .attempt_budget(gang_config::ActionsConfig::default().timeout),
@@ -2557,6 +2558,7 @@ mod tests {
             worker_admission: None,
             fleets: &catalog,
             max_workers: 8,
+            dispatch_limits: &[],
             client_action_timeout: std::time::Duration::from_mins(1),
             attempt_budget: gang_config::WorkerConfig::default()
                 .attempt_budget(gang_config::ActionsConfig::default().timeout),
@@ -2605,6 +2607,7 @@ mod tests {
             worker_admission: None,
             fleets: &catalog,
             max_workers: 8,
+            dispatch_limits: &[],
             client_action_timeout: std::time::Duration::from_mins(1),
             attempt_budget: gang_config::WorkerConfig::default()
                 .attempt_budget(gang_config::ActionsConfig::default().timeout),

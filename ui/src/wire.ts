@@ -271,7 +271,7 @@ bytes: number, };
 
 export type CacheStore = "CAS" | "AC";
 
-export type Cause = "DEMAND" | "MINIMUM" | "IDLE_TIMEOUT" | "UTILIZATION" | "ORPHAN" | "DRAIN_FINISHED" | "MAX_DRAIN_WAIT";
+export type Cause = "DEMAND" | "MINIMUM" | "VERSION_SKEW" | "IDLE_TIMEOUT" | "UTILIZATION" | "ORPHAN" | "DRAIN_FINISHED" | "MAX_DRAIN_WAIT";
 
 export type Closed = { 
 /**
@@ -589,6 +589,10 @@ policy: Policy,
  */
 desired: number, 
 /**
+ * Latest leader-observed rollout, absent when the generation is not known.
+ */
+rollout?: FleetRollout, 
+/**
  * Why the newest launch attempt failed while the request is unmet and no launch is in
  * flight; absent when the request is met, a launch is in flight, or the provider cannot tell.
  */
@@ -631,6 +635,36 @@ desired: number,
  * Maximum instances at observation time.
  */
 max: number, };
+
+export type FleetRollout = { 
+/**
+ * Opaque identity of the target generation.
+ */
+generation: string, 
+/**
+ * Provider-visible stale members, including members being removed.
+ */
+stale: number, 
+/**
+ * Whether this generation began with stale members.
+ */
+replacementRequired: boolean, 
+/**
+ * Overall rollout deadline in Unix milliseconds.
+ */
+deadlineUnixMillis: number, 
+/**
+ * First replacement deadline in Unix milliseconds.
+ */
+firstReplacementDeadlineUnixMillis: number, 
+/**
+ * Current serving replacement instance IDs eligible for running-version verification.
+ */
+currentWorkers: Array<string>, 
+/**
+ * Why the rollout needs attention, if any.
+ */
+stalled?: RolloutStall, };
 
 export type FleetWorkerCache = { 
 /**
@@ -1042,6 +1076,18 @@ permissions: Array<Permission>,
  * References `principals/{id}` of the principals that hold the role.
  */
 principals: Array<string>, };
+
+export type RolloutStall = { 
+/**
+ * Machine-readable stall reason.
+ */
+reason: RolloutStallReason, 
+/**
+ * Provider ID of the stalled member, when one is known.
+ */
+instance?: string, };
+
+export type RolloutStallReason = "DRAIN_DEADLINE" | "ROLLOUT_DEADLINE" | "SURGE_DISABLED";
 
 export type RunningAction = { 
 /**
