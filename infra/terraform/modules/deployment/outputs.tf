@@ -72,6 +72,13 @@ output "worker_fleets" {
   value       = module.worker_fleet.worker_fleets
 }
 
+output "worker_rollout_alarms" {
+  description = "Worker rollout alarm names and ARNs, indexed by fleet and reason for caller-owned notification routing."
+  value = {
+    for key, alarm in aws_cloudwatch_metric_alarm.worker_rollout : key => { name = alarm.alarm_name, arn = alarm.arn }
+  }
+}
+
 output "controller_log_group_name" {
   description = "CloudWatch Logs group receiving controller logs and EMF metrics."
   value       = module.controller.log_group_name

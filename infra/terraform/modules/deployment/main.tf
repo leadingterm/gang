@@ -206,6 +206,7 @@ module "controller" {
 
   name                          = "${var.name}-controller"
   shape                         = local.controller_shape
+  ecs_migration_phase           = var.ecs_migration_phase
   controller_count              = var.controller_count
   subnet_ids                    = values(module.network.private_subnet_ids)
   target_groups                 = local.group && var.load_balancer != null ? module.load_balancer[0].target_groups : {}
@@ -272,13 +273,22 @@ module "load_balancer" {
 }
 
 
+locals {
+  worker_rollout_alarm_reasons = {
+    drain_stalled    = "A replacement worker has not finished draining within max_drain_wait. Find the affected instance in the controller logs or /v1/state."
+    removal_stalled  = "The provider still lists an acknowledged retirement after max_drain_wait. Find the affected instance in the controller logs or /v1/state."
+    rollout_deadline = "The fleet still has stale workers after its absolute rollout deadline. Read Gang /v1/state for progress."
+    surge_disabled   = "The fleet has stale workers but the rollout surge budget is zero. Check scaling.max_cordons."
+  }
+}
+
 resource "aws_cloudwatch_metric_alarm" "worker_rollout" {
   for_each = {
-    for dimensions in setproduct([for fleet in var.fleets : fleet.name], ["drain_deadline", "rollout_deadline", "surge_disabled"]) :
+    for dimensions in setproduct([for fleet in var.fleets : fleet.name], keys(local.worker_rollout_alarm_reasons)) :
     "${dimensions[0]}/${dimensions[1]}" => { fleet = dimensions[0], reason = dimensions[1] }
   }
   alarm_name          = "${var.name}-${each.value.fleet}-worker-rollout-${each.value.reason}"
-  alarm_description   = "Worker rollout has stale members and exceeded its overall or drain deadline. Read Gang /v1/state for the reason and affected member."
+  alarm_description   = local.worker_rollout_alarm_reasons[each.value.reason]
   namespace           = "Gang/${var.name}"
   metric_name         = "gang.control.worker.rollout_stalled"
   statistic           = "Maximum"
@@ -295,7 +305,7 @@ module "worker_fleet" {
   source = "../worker-fleet"
 
   name_prefix                             = "${var.name}-worker"
-  controller_rollout_ready                = module.controller.worker_rollout_ready
+  controller_allows_worker_generation     = module.controller.allows_worker_generation
   subnet_ids                              = module.network.private_subnet_ids
   security_group_id                       = module.network.worker_security_group_id
   cache_bucket_arn                        = module.storage.cache_bucket_arn

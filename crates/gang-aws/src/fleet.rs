@@ -423,12 +423,17 @@ impl Fleets {
         into.target_generation = groups
             .groups()
             .map(|group| {
-                group
-                    .generation
-                    .map(|(id, version)| format!("{id}:{version}"))
+                group.generation.map(|(id, version)| {
+                    (
+                        group.name.clone(),
+                        gang_spi::LaunchTemplateVersion {
+                            id: id.to_owned(),
+                            version,
+                        },
+                    )
+                })
             })
-            .collect::<Option<Vec<_>>>()
-            .map(|parts| parts.join(","));
+            .collect();
         into.desired = desired;
         into.requested = Some(
             groups
@@ -1016,6 +1021,18 @@ mod tests {
     /// `2026-01-01T00:00:00Z` in Unix milliseconds.
     const LAUNCHED_MILLIS: u64 = 1_767_225_600_000;
     const LAUNCHED_RFC3339: &str = "2026-01-01T00:00:00.000Z";
+
+    fn expected_test_generation()
+    -> std::collections::BTreeMap<String, gang_spi::LaunchTemplateVersion> {
+        [(
+            FLEET.to_owned(),
+            gang_spi::LaunchTemplateVersion {
+                id: "lt-test".to_owned(),
+                version: 2,
+            },
+        )]
+        .into()
+    }
 
     #[tokio::test]
     async fn supply_batches_concurrent_fleets_and_expires_at_interval() -> TestResult {
@@ -1976,7 +1993,7 @@ mod tests {
         assert_eq!(
             into,
             FleetSupply {
-                target_generation: Some("lt-test:2".to_owned()),
+                target_generation: Some(expected_test_generation()),
                 abandoned: 0,
                 desired: 3,
                 requested: Some(3),
@@ -2100,7 +2117,7 @@ mod tests {
         assert_eq!(
             into,
             FleetSupply {
-                target_generation: Some("lt-test:2".to_owned()),
+                target_generation: Some(expected_test_generation()),
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),

@@ -2044,6 +2044,10 @@ mod tests {
         scheduler.retain_drains(now(5).tick, Duration::from_secs(1), &remaining);
         scheduler.retain_drains(now(7).tick, Duration::from_secs(1), &remaining);
         scheduler.on_worker_lost(now(8), new, &mut effects);
+        let mut snapshot = SchedulerSnapshot::default();
+        scheduler.snapshot(now(8), &mut snapshot);
+        assert_eq!(snapshot.workers.len(), 1);
+        assert!(snapshot.workers[0].draining);
         assert!(
             scheduler
                 .workers()
@@ -2120,7 +2124,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_drain_reacquires_a_slot_at_twelve() {
+    fn cancelled_drain_keeps_worker_on_standby_when_all_slots_are_taken() {
         let (mut scheduler, workers, mut effects) = register_at_limit();
         let (fleet, instance) = (
             FleetName::try_new("small").expect("fleet"),

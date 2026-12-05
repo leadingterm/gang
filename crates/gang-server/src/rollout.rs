@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_reconciler::{FleetPass, FleetRollout, HostedSnapshot, RolloutStall};
 use gang_spi::{
-    ExpiringRecordPort, FleetIncarnation, InstanceGeneration, PortError, RecordChange, RecordKind,
+    ExpiringRecordPort, FleetIncarnation, InstanceGeneration, LaunchTemplateVersion, PortError,
+    RecordChange, RecordKind,
 };
 use gang_types::{InstanceId, InstanceLifecycle};
 use opentelemetry::KeyValue;
@@ -20,13 +22,22 @@ pub(crate) struct Rollouts {
     retirements: Vec<(FleetIncarnation, Timestamp)>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Checkpoint {
-    generation: String,
+    generation: BTreeMap<String, LaunchTemplateVersion>,
     initial_stale: u32,
     initial_current: Vec<InstanceId>,
     deadline: Timestamp,
     first_replacement_deadline: Timestamp,
+    #[serde(default)]
+    drains: Vec<DrainStart>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct DrainStart {
+    instance: InstanceId,
+    launched_at: Timestamp,
+    started_at: Timestamp,
 }
 
 impl Rollouts {
@@ -62,6 +73,7 @@ impl Rollouts {
             .await
         {
             tracing::warn!(%error, "cannot read committed retirement times");
+            return Err(error);
         }
         for (index, (fleet, checkpoint)) in fleets.iter_mut().zip(&mut self.checkpoints).enumerate()
         {
@@ -101,10 +113,20 @@ impl Rollouts {
             let Some(checkpoint) = checkpoint else {
                 continue;
             };
-            let drain = stalled_retirement(&self.retirements, fleet, now);
-            let stalled = checkpoint.stall(stale, drain, self.surge, now);
+            if let Some(next) = checkpoint.observe_drains(fleet, hosted, index, now) {
+                update_checkpoint(repository, lifecycle, fleet, checkpoint, next, now).await?;
+            }
+            let drain = checkpoint.stalled_drain(&self.retirements, fleet, hosted, index, now);
+            let removal = stalled_retirement(&self.retirements, fleet, now);
+            let rollout = checkpoint.stall(stale, self.surge, now);
             checkpoint.retain_witnesses(stale, &mut serving);
-            record_stall(&self.overdue, &fleet.policy.name, stalled.as_ref());
+            record_stalls(
+                &self.overdue,
+                &fleet.policy.name,
+                drain.as_ref(),
+                removal.as_ref(),
+                rollout.as_ref(),
+            );
             fleet.rollout = Some(FleetRollout {
                 generation: generation.clone(),
                 stale,
@@ -112,18 +134,82 @@ impl Rollouts {
                 deadline: checkpoint.deadline,
                 first_replacement_deadline: checkpoint.first_replacement_deadline,
                 current_workers: serving,
-                stalled,
+                stalled: drain.or(removal).or(rollout),
             });
         }
         Ok(())
     }
+
+    pub(crate) async fn start_drain<R: ExpiringRecordPort>(
+        &mut self,
+        repository: &R,
+        lifecycle: &WorkerLifecycle,
+        fleet: &FleetPass,
+        index: usize,
+        instance: &InstanceId,
+        now: Timestamp,
+    ) -> Result<(), PortError> {
+        let Some(checkpoint) = self.checkpoints.get_mut(index).and_then(Option::as_mut) else {
+            return Ok(());
+        };
+        let Some(member) = fleet.supply.instances.iter().find(|member| {
+            member.id == *instance && member.generation == InstanceGeneration::Stale
+        }) else {
+            return Ok(());
+        };
+        if checkpoint.drains.iter().any(|entry| entry.matches(member)) {
+            return Ok(());
+        }
+        let mut next = checkpoint.clone();
+        next.drains.push(DrainStart::new(member, now));
+        update_checkpoint(repository, lifecycle, fleet, checkpoint, next, now).await
+    }
 }
 
-fn stalled_retirement<'a>(
-    retirements: &'a [(FleetIncarnation, Timestamp)],
+fn record_stalls(
+    gauge: &Gauge<u64>,
+    fleet: &gang_types::FleetName,
+    drain: Option<&RolloutStall>,
+    removal: Option<&RolloutStall>,
+    rollout: Option<&RolloutStall>,
+) {
+    for (reason, stall) in [
+        ("drain_stalled", drain),
+        ("removal_stalled", removal),
+        (
+            "rollout_deadline",
+            rollout.filter(|stall| matches!(stall, RolloutStall::Deadline)),
+        ),
+        (
+            "surge_disabled",
+            rollout.filter(|stall| matches!(stall, RolloutStall::SurgeDisabled)),
+        ),
+    ] {
+        let labels = [
+            KeyValue::new("fleet", fleet.to_string()),
+            KeyValue::new("reason", reason),
+        ];
+        if let Some(RolloutStall::Drain(instance) | RolloutStall::Removal(instance)) = stall {
+            let [fleet, reason] = labels;
+            gauge.record(
+                1,
+                &[
+                    fleet,
+                    reason,
+                    KeyValue::new("instance", instance.to_string()),
+                ],
+            );
+        } else {
+            gauge.record(u64::from(stall.is_some()), &labels);
+        }
+    }
+}
+
+fn stalled_retirement(
+    retirements: &[(FleetIncarnation, Timestamp)],
     fleet: &FleetPass,
     now: Timestamp,
-) -> Option<&'a InstanceId> {
+) -> Option<RolloutStall> {
     retirements
         .iter()
         .filter(|(incarnation, committed)| {
@@ -137,35 +223,46 @@ fn stalled_retirement<'a>(
         })
         .map(|(incarnation, _)| &incarnation.instance)
         .min()
+        .cloned()
+        .map(RolloutStall::Removal)
 }
 
-fn record_stall(gauge: &Gauge<u64>, fleet: &gang_types::FleetName, stall: Option<&RolloutStall>) {
-    for reason in ["drain_deadline", "rollout_deadline", "surge_disabled"] {
-        let active = matches!(
-            (stall, reason),
-            (Some(RolloutStall::Drain(_)), "drain_deadline")
-                | (Some(RolloutStall::Deadline), "rollout_deadline")
-                | (Some(RolloutStall::SurgeDisabled), "surge_disabled")
-        );
-        let labels = [
-            KeyValue::new("fleet", fleet.to_string()),
-            KeyValue::new("reason", reason),
-        ];
-        if let Some(RolloutStall::Drain(instance)) = stall
-            && active
-        {
-            gauge.record(
-                1,
-                &[
-                    labels[0].clone(),
-                    labels[1].clone(),
-                    KeyValue::new("instance", instance.to_string()),
-                ],
-            );
-        } else {
-            gauge.record(u64::from(active), &labels);
+impl DrainStart {
+    fn new(member: &gang_spi::FleetInstance, now: Timestamp) -> Self {
+        Self {
+            instance: member.id.clone(),
+            launched_at: member.launched_at,
+            started_at: now,
         }
     }
+
+    fn matches(&self, member: &gang_spi::FleetInstance) -> bool {
+        member.id == self.instance && member.launched_at == self.launched_at
+    }
+}
+
+async fn update_checkpoint<R: ExpiringRecordPort>(
+    repository: &R,
+    lifecycle: &WorkerLifecycle,
+    fleet: &FleetPass,
+    checkpoint: &mut Checkpoint,
+    mut next: Checkpoint,
+    now: Timestamp,
+) -> Result<(), PortError> {
+    next.drains.retain(|entry| {
+        fleet
+            .supply
+            .instances
+            .iter()
+            .any(|member| entry.matches(member))
+    });
+    let key = checkpoint_key(fleet);
+    let expected = records::get::<_, Checkpoint>(repository, &key, now)
+        .await?
+        .map(|record| record.version);
+    store_checkpoint(repository, lifecycle, key, expected, &next, now).await?;
+    *checkpoint = next;
+    Ok(())
 }
 
 fn serving_current(fleet: &FleetPass, hosted: &HostedSnapshot, index: usize) -> Vec<InstanceId> {
@@ -201,10 +298,7 @@ async fn load_or_start<R: ExpiringRecordPort>(
     checkpoint: Checkpoint,
     now: Timestamp,
 ) -> Result<Checkpoint, PortError> {
-    let key = records::key(
-        RecordKind::FleetRollout,
-        fleet.policy.name.as_str().as_bytes(),
-    );
+    let key = checkpoint_key(fleet);
     let previous = records::get::<_, Checkpoint>(repository, &key, now).await?;
     let expected = match previous {
         Some(record)
@@ -216,7 +310,26 @@ async fn load_or_start<R: ExpiringRecordPort>(
         Some(record) => Some(record.version),
         None => None,
     };
-    let body = serde_json::to_vec(&checkpoint).map_err(PortError::backend)?;
+    store_checkpoint(repository, lifecycle, key, expected, &checkpoint, now).await?;
+    Ok(checkpoint)
+}
+
+fn checkpoint_key(fleet: &FleetPass) -> gang_spi::RecordKey {
+    records::key(
+        RecordKind::FleetRollout,
+        fleet.policy.name.as_str().as_bytes(),
+    )
+}
+
+async fn store_checkpoint<R: ExpiringRecordPort>(
+    repository: &R,
+    lifecycle: &WorkerLifecycle,
+    key: gang_spi::RecordKey,
+    expected: Option<gang_spi::RecordVersion>,
+    checkpoint: &Checkpoint,
+    now: Timestamp,
+) -> Result<(), PortError> {
+    let body = serde_json::to_vec(checkpoint).map_err(PortError::backend)?;
     lifecycle
         .store_rollout(
             repository,
@@ -228,11 +341,63 @@ async fn load_or_start<R: ExpiringRecordPort>(
             },
             now,
         )
-        .await?;
-    Ok(checkpoint)
+        .await
 }
 
 impl Checkpoint {
+    fn observe_drains(
+        &self,
+        fleet: &FleetPass,
+        hosted: &HostedSnapshot,
+        index: usize,
+        now: Timestamp,
+    ) -> Option<Self> {
+        let mut observed = fleet
+            .supply
+            .instances
+            .iter()
+            .filter(|member| {
+                member.generation == InstanceGeneration::Stale
+                    && hosted.is_cordoned(index, member.id.as_str())
+                    && !self.drains.iter().any(|entry| entry.matches(member))
+            })
+            .peekable();
+        observed.peek()?;
+        let mut next = self.clone();
+        next.drains
+            .extend(observed.map(|member| DrainStart::new(member, now)));
+        Some(next)
+    }
+
+    fn stalled_drain(
+        &self,
+        retirements: &[(FleetIncarnation, Timestamp)],
+        fleet: &FleetPass,
+        hosted: &HostedSnapshot,
+        index: usize,
+        now: Timestamp,
+    ) -> Option<RolloutStall> {
+        self.drains
+            .iter()
+            .filter(|entry| {
+                now.saturating_duration_since(entry.started_at) >= fleet.policy.max_drain_wait
+                    && fleet
+                        .supply
+                        .instances
+                        .iter()
+                        .any(|member| entry.matches(member))
+                    && hosted.is_cordoned(index, entry.instance.as_str())
+                    && !retirements.iter().any(|(incarnation, _)| {
+                        incarnation.fleet == fleet.policy.name
+                            && incarnation.instance == entry.instance
+                            && incarnation.launched_at == entry.launched_at
+                    })
+            })
+            .map(|entry| &entry.instance)
+            .min()
+            .cloned()
+            .map(RolloutStall::Drain)
+    }
     fn retain_witnesses(&self, stale: u32, serving: &mut Vec<InstanceId>) {
         if stale >= self.initial_stale {
             serving.clear();
@@ -244,29 +409,27 @@ impl Checkpoint {
         }
     }
 
-    fn new(generation: &str, stale: u32, surge: u32, now: Timestamp, cycle: Duration) -> Self {
+    fn new(
+        generation: &BTreeMap<String, LaunchTemplateVersion>,
+        stale: u32,
+        surge: u32,
+        now: Timestamp,
+        cycle: Duration,
+    ) -> Self {
         let waves = stale.div_ceil(surge.max(1));
         Self {
-            generation: generation.to_owned(),
+            generation: generation.clone(),
             initial_stale: stale,
             initial_current: Vec::new(),
             deadline: now + cycle.saturating_mul(waves),
             first_replacement_deadline: now + cycle.saturating_mul(u32::from(stale != 0)),
+            drains: Vec::new(),
         }
     }
 
-    fn stall(
-        &self,
-        stale: u32,
-        drain: Option<&InstanceId>,
-        surge: u32,
-        now: Timestamp,
-    ) -> Option<RolloutStall> {
+    fn stall(&self, stale: u32, surge: u32, now: Timestamp) -> Option<RolloutStall> {
         if stale == 0 {
             return None;
-        }
-        if let Some(instance) = drain {
-            return Some(RolloutStall::Drain(instance.clone()));
         }
         if surge == 0 {
             return Some(RolloutStall::SurgeDisabled);
@@ -283,7 +446,7 @@ mod tests {
     fn last_stale_scaled_in_without_a_launch_uses_existing_serving_witness()
     -> gang_testkit::TestResult {
         let mut checkpoint = Checkpoint::new(
-            "generation",
+            &BTreeMap::new(),
             4,
             1,
             Timestamp::UNIX_EPOCH,
@@ -300,7 +463,7 @@ mod tests {
     #[test]
     fn production_budget_and_stall_boundary_follow_initial_stale_count() {
         let start = Timestamp::from_unix_millis(1000);
-        let checkpoint = Checkpoint::new("generation", 11, 1, start, Duration::from_mins(35));
+        let checkpoint = Checkpoint::new(&BTreeMap::new(), 11, 1, start, Duration::from_mins(35));
         let deadline = start + Duration::from_mins(385);
         assert_eq!(checkpoint.deadline, deadline);
         assert_eq!(
@@ -308,13 +471,13 @@ mod tests {
             start + Duration::from_mins(35)
         );
         assert_eq!(
-            checkpoint.stall(1, None, 1, start + Duration::from_mins(384)),
+            checkpoint.stall(1, 1, start + Duration::from_mins(384)),
             None
         );
         assert_eq!(
-            checkpoint.stall(1, None, 1, deadline),
+            checkpoint.stall(1, 1, deadline),
             Some(RolloutStall::Deadline)
         );
-        assert_eq!(checkpoint.stall(0, None, 1, deadline), None);
+        assert_eq!(checkpoint.stall(0, 1, deadline), None);
     }
 }

@@ -875,13 +875,8 @@ where
                 match self.authorize_retirement(step.fleet, instance, *mode).await {
                     Ok(ManagedRemoval::Observed) => Ok(None),
                     Ok(progress) => {
-                        if progress == ManagedRemoval::Authorized
-                            && !self
-                                .pending_terminations
-                                .iter()
-                                .any(|pending| termination_matches(pending, step.fleet, instance))
-                        {
-                            self.pending_terminations.push(step.clone());
+                        if progress == ManagedRemoval::Authorized {
+                            retain_termination(&mut self.pending_terminations, step, instance);
                         }
                         self.reconciler.forget_order(step.fleet, instance);
                         continue;
@@ -889,14 +884,28 @@ where
                     Err(error) => Err(error),
                 }
             } else {
-                Self::apply(
-                    self.provisioner,
-                    self.scheduler,
-                    &self.configs,
+                let checkpoint = Self::checkpoint_replacement(
+                    &mut self.rollouts,
+                    self.repository,
+                    self.lifecycle.as_ref().map(|(owner, _)| *owner),
+                    &self.passes[step.fleet],
                     step,
-                    &self.fence,
+                    self.clock.wall(),
                 )
-                .await
+                .await;
+                match checkpoint {
+                    Ok(()) => {
+                        Self::apply(
+                            self.provisioner,
+                            self.scheduler,
+                            &self.configs,
+                            step,
+                            &self.fence,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                }
             };
             match result {
                 Ok(Some(change)) if change.from == change.to => {}
@@ -937,25 +946,57 @@ where
                     return PassOutcome::Skipped(SkipReason::SchedulerUnavailable);
                 }
                 Err(error) => {
-                    if let Action::Terminate { instance, .. } = &step.action {
-                        if !self
-                            .pending_terminations
-                            .iter()
-                            .any(|pending| termination_matches(pending, step.fleet, instance))
-                        {
-                            self.pending_terminations.push(step.clone());
-                        }
-                        self.reconciler.forget_order(step.fleet, instance);
-                    }
-                    self.step_outcomes
-                        .add(1, &step_outcome(&step.action, "failed", "backend"));
-                    tracing::warn!(?step, %error, "control step failed");
-                    Self::remember_step_error(&mut self.pass_error, &self.configs, step, &error);
+                    Self::record_step_failure(
+                        &mut self.pending_terminations,
+                        &mut self.reconciler,
+                        &self.step_outcomes,
+                        &mut self.pass_error,
+                        &self.configs,
+                        step,
+                        &error,
+                    );
                     failed += 1;
                 }
             }
         }
         PassOutcome::Completed { applied, failed }
+    }
+
+    fn record_step_failure(
+        pending_terminations: &mut Vec<PlanStep>,
+        reconciler: &mut Reconciler,
+        outcomes: &Counter<u64>,
+        pass_error: &mut Option<String>,
+        configs: &[FleetConfig<'_, P>],
+        step: &PlanStep,
+        error: &PortError,
+    ) {
+        if let Action::Terminate { instance, .. } = &step.action {
+            retain_termination(pending_terminations, step, instance);
+            reconciler.forget_order(step.fleet, instance);
+        }
+        outcomes.add(1, &step_outcome(&step.action, "failed", "backend"));
+        tracing::warn!(?step, %error, "control step failed");
+        Self::remember_step_error(pass_error, configs, step, error);
+    }
+
+    async fn checkpoint_replacement(
+        rollouts: &mut Rollouts,
+        repository: &R,
+        lifecycle: Option<&WorkerLifecycle>,
+        fleet: &FleetPass,
+        step: &PlanStep,
+        now: Timestamp,
+    ) -> Result<(), PortError> {
+        if let Some(lifecycle) = lifecycle
+            && let Action::SwapInstance { instance, .. } | Action::ReplaceInstance(instance) =
+                &step.action
+        {
+            rollouts
+                .start_drain(repository, lifecycle, fleet, step.fleet, instance, now)
+                .await?;
+        }
+        Ok(())
     }
 
     fn forget_unapplied_terminations(&mut self, first: usize) {
@@ -1233,6 +1274,15 @@ fn action_label(action: &Action) -> &'static str {
         Action::SwapInstance { .. } => "swap_instance",
         Action::CancelDrain(..) => "cancel_drain",
         Action::Terminate { .. } => "terminate",
+    }
+}
+
+fn retain_termination(pending: &mut Vec<PlanStep>, step: &PlanStep, instance: &InstanceId) {
+    if !pending
+        .iter()
+        .any(|entry| termination_matches(entry, step.fleet, instance))
+    {
+        pending.push(step.clone());
     }
 }
 

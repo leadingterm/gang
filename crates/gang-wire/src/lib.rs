@@ -88,8 +88,8 @@ pub use state::{
     Actions, BucketUsage, Cache, CacheReads, CacheStore, Connections, CpuAdmissionSignal, Demand,
     Fleet, FleetInstanceSample, FleetRollout, FleetWorkerCache, HeadroomHold, InfrastructurePhase,
     InfrastructureReason, InfrastructureStatus, Instance, InstanceCounts, InstanceSize,
-    LaunchFailure, LaunchWarning, Lifecycle, Named, Pass, PassState, PendingReason, Phase,
-    PhaseSpan, Policy, PriorityTier, Queue, QueuedAction, Recent, Reservation, RolloutStall,
-    RolloutStallReason, RunningAction, Sample, SkipReason, State, StoreUsage, Truncated, Worker,
-    WorkerCache, WorkerCounts, WorkerCpuAdmission,
+    LaunchFailure, LaunchTemplateVersion, LaunchWarning, Lifecycle, Named, Pass, PassState,
+    PendingReason, Phase, PhaseSpan, Policy, PriorityTier, Queue, QueuedAction, Recent,
+    Reservation, RolloutStall, RolloutStallReason, RunningAction, Sample, SkipReason, State,
+    StoreUsage, Truncated, Worker, WorkerCache, WorkerCounts, WorkerCpuAdmission,
 };

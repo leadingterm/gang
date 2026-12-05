@@ -158,6 +158,8 @@ pub enum DrainReason {
     IdleTimeout,
     /// N−1 capacity held the load waterline for a full dwell.
     Utilization,
+    /// A rollout no longer needs the surplus instance it launched.
+    VersionSkew,
 }
 
 impl From<DrainReason> for ScalingCause {
@@ -165,6 +167,7 @@ impl From<DrainReason> for ScalingCause {
         match reason {
             DrainReason::IdleTimeout => Self::IdleTimeout,
             DrainReason::Utilization => Self::Utilization,
+            DrainReason::VersionSkew => Self::VersionSkew,
         }
     }
 }

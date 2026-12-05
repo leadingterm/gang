@@ -18,6 +18,7 @@ use serde_json::Number;
 const DIMENSIONS: &[&str] = &[
     "class", "fleet", "reason", "resource", "result", "role", "tier",
 ];
+const PROPERTIES: &[&str] = &["instance"];
 const MAX_BUCKETS: usize = 100;
 
 /// Exports Gang metrics as raw EMF log records without making AWS API calls.
@@ -106,8 +107,8 @@ struct Record<'a> {
     aggregation: Aggregation,
     #[serde(flatten)]
     dimensions: BTreeMap<&'a str, &'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    instance: Option<&'a str>,
+    #[serde(flatten)]
+    properties: BTreeMap<&'a str, &'a str>,
     #[serde(flatten)]
     value: BTreeMap<&'a str, Sample>,
 }
@@ -298,7 +299,7 @@ impl<W: Write> Batch<'_, W> {
         aggregation: Aggregation,
         value: Option<Sample>,
     ) -> io::Result<()> {
-        let Some(identity) = series_identity(metric.name(), attributes) else {
+        let Some(identity) = series_identity(attributes) else {
             self.drop_series(metric.name(), DropReason::InvalidDimensions);
             return Ok(());
         };
@@ -343,7 +344,7 @@ impl<W: Write> Batch<'_, W> {
             },
             aggregation,
             dimensions: identity.dimensions,
-            instance: identity.instance,
+            properties: identity.properties,
             value: BTreeMap::from([(name, value)]),
         };
         self.line.clear();
@@ -361,7 +362,7 @@ impl<W: Write> Batch<'_, W> {
                 "Count",
                 SeriesIdentity {
                     dimensions: BTreeMap::from([("reason", reason.label())]),
-                    instance: None,
+                    properties: BTreeMap::new(),
                 },
                 Aggregation::Counter,
                 Sample::Number(count.into()),
@@ -393,16 +394,15 @@ fn cloudwatch_unit(unit: &str) -> &'static str {
 
 struct SeriesIdentity<'a> {
     dimensions: BTreeMap<&'a str, &'a str>,
-    instance: Option<&'a str>,
+    properties: BTreeMap<&'a str, &'a str>,
 }
 
 fn series_identity<'a>(
-    metric: &str,
     attributes: impl Iterator<Item = &'a KeyValue>,
 ) -> Option<SeriesIdentity<'a>> {
     let mut identity = SeriesIdentity {
         dimensions: BTreeMap::new(),
-        instance: None,
+        properties: BTreeMap::new(),
     };
     for attr in attributes {
         let key = attr.key.as_str();
@@ -411,12 +411,11 @@ fn series_identity<'a>(
                 identity.dimensions.insert("overflow", "true");
             }
             Value::String(value)
-                if key == "instance"
-                    && metric == "gang.control.worker.rollout_stalled"
-                    && !value.as_str().is_empty()
+                if PROPERTIES.contains(&key)
+                    && !value.as_str().trim().is_empty()
                     && value.as_str().len() <= 1024 =>
             {
-                identity.instance = Some(value.as_str());
+                identity.properties.insert(key, value.as_str());
             }
             Value::String(value)
                 if DIMENSIONS.contains(&key)
@@ -478,18 +477,18 @@ mod tests {
     }
 
     #[test]
-    fn rollout_stall_instance_is_a_log_property_not_a_dimension() {
+    fn allowlisted_instance_is_a_log_property_independent_of_metric_name() {
         let lines = Lines::default();
         let provider = provider(&lines);
         provider
             .meter("gang.control")
-            .u64_gauge("gang.control.worker.rollout_stalled")
+            .u64_gauge("gang.test.instance_status")
             .build()
             .record(
                 1,
                 &[
                     KeyValue::new("fleet", "workers"),
-                    KeyValue::new("reason", "drain_deadline"),
+                    KeyValue::new("reason", "drain_stalled"),
                     KeyValue::new("instance", "i-stalled"),
                 ],
             );
@@ -500,7 +499,7 @@ mod tests {
             json!([["fleet", "reason"]])
         );
         assert_eq!(records[0]["instance"], "i-stalled");
-        assert_eq!(records[0]["gang.control.worker.rollout_stalled"], 1);
+        assert_eq!(records[0]["gang.test.instance_status"], 1);
     }
 
     #[test]

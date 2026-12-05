@@ -83,7 +83,11 @@ impl DrainSources {
     }
 
     pub(crate) fn can_take_slot(self) -> bool {
-        !self.is_draining() && !self.is_cordoned() && self.0 & Self::PROVIDER_ABSENT == 0
+        !self.is_draining() && !self.is_cordoned() && !self.is_provider_absent()
+    }
+
+    pub(crate) const fn is_provider_absent(self) -> bool {
+        self.0 & Self::PROVIDER_ABSENT != 0
     }
 
     /// Returns `true` when the worker sent `GoingAway`.

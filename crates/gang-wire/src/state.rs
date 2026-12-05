@@ -774,8 +774,8 @@ pub struct Fleet {
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields)]
 pub struct FleetRollout {
-    /// Opaque identity of the target generation.
-    pub generation: String,
+    /// Effective launch template by Auto Scaling group name.
+    pub generation: BTreeMap<String, LaunchTemplateVersion>,
     /// Provider-visible stale members, including members being removed.
     pub stale: u32,
     /// Whether this generation began with stale members.
@@ -795,6 +795,16 @@ pub struct FleetRollout {
     pub stalled: Option<RolloutStall>,
 }
 
+/// A group's effective launch template selection.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+pub struct LaunchTemplateVersion {
+    /// The EC2 launch template identifier.
+    pub id: String,
+    /// Its resolved numeric version.
+    #[ts(type = "number")]
+    pub version: u64,
+}
+
 /// A worker rollout progress failure.
 #[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -811,7 +821,9 @@ wire_enum! {
     /// The condition preventing timely rollout progress.
     pub enum RolloutStallReason {
         /// A member did not finish draining within its bound.
-        DrainDeadline = "DRAIN_DEADLINE",
+        DrainStalled = "DRAIN_STALLED",
+        /// The provider has not removed a committed retirement within its bound.
+        RemovalStalled = "REMOVAL_STALLED",
         /// The rollout's overall deadline elapsed with stale members remaining.
         RolloutDeadline = "ROLLOUT_DEADLINE",
         /// The configured rollout budget does not permit any replacements.

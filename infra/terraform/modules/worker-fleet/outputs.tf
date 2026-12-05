@@ -13,8 +13,13 @@ output "worker_fleets" {
   description = "Group membership and applied launch generation for each worker fleet."
   value = {
     for name, template in aws_launch_template.this : name => {
-      asg_names  = [for group in local.group_names : aws_autoscaling_group.this[group].name if local.groups[group].fleet == name]
-      generation = join(",", [for group in local.group_names : "${template.id}:${template.latest_version}" if local.groups[group].fleet == name])
+      asg_names = [for group in local.group_names : aws_autoscaling_group.this[group].name if local.groups[group].fleet == name]
+      generation = {
+        for group in local.group_names : aws_autoscaling_group.this[group].name => {
+          id      = template.id
+          version = template.latest_version
+        } if local.groups[group].fleet == name
+      }
     }
   }
 }

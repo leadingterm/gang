@@ -1,10 +1,11 @@
 //! One fleet as a reconcile pass sees it: its configuration, its supply, and its outlook.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_config::FleetPolicy;
-use gang_spi::FleetSupply;
+use gang_spi::{FleetSupply, LaunchTemplateVersion};
 use gang_types::InstanceId;
 
 use crate::Demand;
@@ -79,7 +80,7 @@ pub struct FleetPass {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FleetRollout {
     /// The target launch generation.
-    pub generation: String,
+    pub generation: BTreeMap<String, LaunchTemplateVersion>,
     /// Provider-visible stale members, including members being removed.
     pub stale: u32,
     /// Whether this generation began with stale members.
@@ -99,6 +100,8 @@ pub struct FleetRollout {
 pub enum RolloutStall {
     /// The identified stale member is still draining at its bound.
     Drain(InstanceId),
+    /// The identified stale member was authorized for retirement but has not been removed.
+    Removal(InstanceId),
     /// The rollout deadline passed with stale members remaining.
     Deadline,
     /// Surge was disabled, leaving no reserved replacement capacity.

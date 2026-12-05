@@ -320,8 +320,10 @@ if [[ $mode == --controller-only ]]; then
   exit 0
 fi
 workers=$(jq -ec '.worker_fleets | select(type == "object" and all(to_entries[];
-  (.key | test("^[A-Za-z0-9_-]+$")) and (.value.generation | type == "string" and length > 0) and
-  (.value.asg_names | type == "array" and length > 0 and all(.[]; type == "string" and test("^[A-Za-z0-9_-]+$")))))' <<<"$gang") || {
+  (.key | test("^[A-Za-z0-9_-]+$")) and (.value as $fleet |
+    ($fleet.asg_names | type == "array" and length > 0 and all(.[]; type == "string" and test("^[A-Za-z0-9_-]+$"))) and
+    ($fleet.generation | type == "object" and keys == ($fleet.asg_names | sort) and
+      all(.[]; (.id | type == "string" and length > 0) and (.version | type == "number" and . > 0 and floor == .))))))' <<<"$gang") || {
   echo '::error::missing or invalid Terraform worker_fleets output' >&2; exit 1
 }
 if [[ $workers == '{}' ]]; then exit 0; fi
@@ -337,7 +339,7 @@ read_worker_state() (
     .headers.authorization | select(type == "array" and length == 1) | .[0]
     | select(type == "string" and test("\\ABearer [A-Za-z0-9._~+/-]+=*\\z"))
   ' 2>/dev/null); then
-    echo '::error::failed to obtain Gang credentials for worker rollout state' >&2; exit 1
+    echo 'failed to obtain Gang credentials for worker rollout state; retrying within the verification deadline' >&2; exit 75
   fi
   remaining=$((deadline - $(date +%s%3N)))
   if (( remaining <= 0 )); then exit 75; fi
@@ -362,14 +364,15 @@ worker_projection() {
     def millis: capture("\\A(?<seconds>[^.]+)\\.(?<ms>[0-9]{3})Z\\z")
       | (((.seconds + "Z") | fromdateiso8601) * 1000 + (.ms | tonumber));
     def rollout:
-      type == "object" and (.generation | type == "string") and (.stale | uint(4294967295)) and
+      type == "object" and (.generation | type == "object") and (.stale | uint(4294967295)) and
       (.deadlineTime | millis | uint(9007199254740991)) and (.firstReplacementDeadlineTime | millis | uint(9007199254740991)) and
       (.currentInstances | type == "array" and all(.[]; instance)) and
       (.stalled | . == null or (type == "object" and (.reason | type == "string") and (.instance | . == null or instance)));
     (.fleets | if type != "array" or length != (map(.name) | unique | length) then error("invalid fleets") else INDEX(.name) end) as $fleets
     | $workers | to_entries | map(("fleets/" + .key) as $name | .value.generation as $generation
       | $fleets[$name].rollout as $rollout
-      | if $rollout == null or $rollout.generation != $generation then {name: $name, rollout: null}
+      | if $rollout == null then {name: $name, rollout: null}
+        elif $rollout.generation != $generation then {name: $name, rollout: null, changed: true}
         elif ([$rollout | rollout] != [true]) then error("invalid rollout projection")
         else {name: $name, rollout: $rollout,
           overall: ($rollout.deadlineTime | millis), first: ($rollout.firstReplacementDeadlineTime | millis),
@@ -384,8 +387,15 @@ kill -0 "$pid" || exit 1
 exec "/proc/$pid/exe" -V' '{commands: [$command]}')
 
 declare -a observed_stale=() attested=() confirmed=() commands=() instances=()
-state_deadline=$(($(date +%s%3N) + 60000))
+started=$(date +%s%3N)
+ssm_probe_timeout_seconds=${GANG_SSM_PROBE_TIMEOUT_SECONDS:-120}
+if [[ ! $ssm_probe_timeout_seconds =~ ^[1-9][0-9]{0,3}$ ]]; then
+  echo '::error::invalid GANG_SSM_PROBE_TIMEOUT_SECONDS' >&2; exit 1
+fi
+late_attestation_deadline=$((started + ssm_probe_timeout_seconds * 1000))
+state_deadline=$((started + 60000))
 backoff=1000
+matched='[]'
 while :; do
   fresh_state=0
   if [[ ! -s $dir/state ]] || (( $(date +%s%3N) < state_deadline )); then
@@ -404,6 +414,10 @@ while :; do
   fi
   backoff=1000
   projection=$(worker_projection) || { echo '::error::invalid worker rollout state' >&2; exit 1; }
+  if jq -e --argjson matched "$matched" 'any(.[]; .name as $name | .changed == true and ($matched | index($name) != null))' <<<"$projection" >/dev/null; then
+    echo '::error::worker rollout generation changed during verification' >&2; exit 1
+  fi
+  matched=$(jq -c --argjson matched "$matched" '$matched + [.[] | select(.rollout != null) | .name] | unique' <<<"$projection")
   if jq -e 'any(.[]; .rollout == null)' <<<"$projection" >/dev/null; then
     remaining=$((state_deadline - $(date +%s%3N)))
     if (( remaining <= 0 )); then
@@ -443,6 +457,12 @@ while :; do
     if [[ $ids == '[]' && -z ${confirmed[index]} ]] && (( now >= first )); then
       echo "::error::first replacement did not complete for $fleet before first replacement deadline" >&2; exit 1
     fi
+    attestation_deadline=$first
+    if (( started >= first )); then attestation_deadline=$late_attestation_deadline; fi
+    if (( overall < attestation_deadline )); then attestation_deadline=$overall; fi
+    if [[ -z ${confirmed[index]} ]] && (( now >= attestation_deadline )); then
+      echo "::error::worker attestation deadline elapsed for $fleet" >&2; exit 1
+    fi
     if [[ -z ${attested[index]} ]]; then
       if ! jq -e --arg id "${instances[index]}" 'index($id) != null' <<<"$ids" >/dev/null; then
         commands[index]=
@@ -452,7 +472,7 @@ while :; do
       fi
       instance=${instances[index]}
       probe_deadline=$((now + 5000))
-      if (( overall < probe_deadline )); then probe_deadline=$overall; fi
+      if (( attestation_deadline < probe_deadline )); then probe_deadline=$attestation_deadline; fi
       end=$(((probe_deadline + 999) / 1000))
       if [[ -n $instance && -z ${commands[index]} ]]; then
         aws_status=0
@@ -474,7 +494,7 @@ while :; do
             *)
               commands[index]=
               now=$(date +%s%3N)
-              if [[ $status == Success ]] && (( now < overall )) &&
+              if [[ $status == Success ]] && (( now < attestation_deadline )) &&
                 jq -e --arg expected "gang $expected" '.ResponseCode == 0 and (.StandardOutputContent | type == "string" and rtrimstr("\n") == $expected)' <<<"$invocation" >/dev/null; then
                 attested[index]=$instance
                 reread=1
@@ -486,9 +506,9 @@ while :; do
         fi
       fi
     fi
-    if [[ -z ${attested[index]} ]]; then
+    if [[ -z ${confirmed[index]} ]]; then
       outstanding=1
-      if [[ $ids == '[]' ]] && (( first < next_deadline )); then next_deadline=$first; fi
+      if (( attestation_deadline < next_deadline )); then next_deadline=$attestation_deadline; fi
     fi
     if (( overall < next_deadline )); then next_deadline=$overall; fi
     if [[ $mode == --follow-workers ]]; then outstanding=1; fi

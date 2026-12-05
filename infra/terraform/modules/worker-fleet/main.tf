@@ -153,7 +153,7 @@ resource "aws_launch_template" "this" {
 
   lifecycle {
     precondition {
-      condition     = var.controller_rollout_ready
+      condition     = var.controller_allows_worker_generation
       error_message = "The controller did not converge to the deployed revision; worker launch templates cannot change."
     }
 

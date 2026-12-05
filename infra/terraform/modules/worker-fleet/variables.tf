@@ -230,7 +230,7 @@ variable "manage_outbound_web_identity_federation" {
   nullable    = false
 }
 
-variable "controller_rollout_ready" {
+variable "controller_allows_worker_generation" {
   description = "Whether the deployment's controller can own worker launch generation changes."
   type        = bool
   default     = true

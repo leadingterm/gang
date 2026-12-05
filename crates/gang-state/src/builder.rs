@@ -1034,7 +1034,19 @@ fn fleet_rollout(rollout: &gang_reconciler::FleetRollout) -> gang_wire::FleetRol
     use gang_wire::RolloutStallReason;
 
     gang_wire::FleetRollout {
-        generation: rollout.generation.clone(),
+        generation: rollout
+            .generation
+            .iter()
+            .map(|(group, template)| {
+                (
+                    group.clone(),
+                    gang_wire::LaunchTemplateVersion {
+                        id: template.id.clone(),
+                        version: template.version,
+                    },
+                )
+            })
+            .collect(),
         stale: rollout.stale,
         replacement_required: rollout.replacement_required,
         deadline_time: rollout.deadline,
@@ -1047,7 +1059,11 @@ fn fleet_rollout(rollout: &gang_reconciler::FleetRollout) -> gang_wire::FleetRol
         stalled: rollout.stalled.as_ref().map(|stall| {
             let (reason, instance) = match stall {
                 RolloutStall::Drain(instance) => (
-                    RolloutStallReason::DrainDeadline,
+                    RolloutStallReason::DrainStalled,
+                    Some(name::of::<name::Instances>(instance)),
+                ),
+                RolloutStall::Removal(instance) => (
+                    RolloutStallReason::RemovalStalled,
                     Some(name::of::<name::Instances>(instance)),
                 ),
                 RolloutStall::Deadline => (RolloutStallReason::RolloutDeadline, None),

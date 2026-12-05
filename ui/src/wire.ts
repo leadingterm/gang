@@ -638,9 +638,9 @@ max: number, };
 
 export type FleetRollout = { 
 /**
- * Opaque identity of the target generation.
+ * Effective launch template by Auto Scaling group name.
  */
-generation: string, 
+generation: { [key in string]: LaunchTemplateVersion }, 
 /**
  * Provider-visible stale members, including members being removed.
  */
@@ -787,6 +787,16 @@ export type LaunchFailure = {
  * The provider's failure message, verbatim.
  */
 reason: string, };
+
+export type LaunchTemplateVersion = { 
+/**
+ * The EC2 launch template identifier.
+ */
+id: string, 
+/**
+ * Its resolved numeric version.
+ */
+version: number, };
 
 export type LaunchWarning = { 
 /**
@@ -1087,7 +1097,7 @@ reason: RolloutStallReason,
  */
 instance?: string, };
 
-export type RolloutStallReason = "DRAIN_DEADLINE" | "ROLLOUT_DEADLINE" | "SURGE_DISABLED";
+export type RolloutStallReason = "DRAIN_STALLED" | "REMOVAL_STALLED" | "ROLLOUT_DEADLINE" | "SURGE_DISABLED";
 
 export type RunningAction = { 
 /**

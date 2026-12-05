@@ -217,18 +217,18 @@ fn graph_node(node: &str) -> Option<&str> {
     node.trim().strip_prefix("\"[root] ")?.strip_suffix('"')
 }
 
-fn validate_plan_dependencies(graph: &str, required: &[PlanDependency]) -> Result<(), RunError> {
+fn validate_plan_dependencies(graph: &str, checks: &[PlanDependency]) -> Result<(), RunError> {
     let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (from, to) in graph.lines().filter_map(|line| line.split_once(" -> ")) {
         if let (Some(from), Some(to)) = (graph_node(from), graph_node(to)) {
             edges.entry(from).or_default().push(to);
         }
     }
-    for check in required {
-        let resource = format!("{} (expand)", check.resource);
-        let requires = format!("{} (expand)", check.requires);
+    for check in checks {
+        let root_node = format!("{} (expand)", check.resource);
+        let prerequisite_node = format!("{} (expand)", check.requires);
         let mut seen = BTreeSet::new();
-        let mut pending = vec![resource.as_str()];
+        let mut pending = vec![root_node.as_str()];
         while let Some(node) = pending.pop() {
             if seen.insert(node)
                 && let Some(dependencies) = edges.get(node)
@@ -236,7 +236,7 @@ fn validate_plan_dependencies(graph: &str, required: &[PlanDependency]) -> Resul
                 pending.extend(dependencies);
             }
         }
-        if !seen.contains(requires.as_str()) {
+        if !seen.contains(prerequisite_node.as_str()) {
             return Err(evidence(format!(
                 "plan graph: {} must depend on {}",
                 check.resource, check.requires

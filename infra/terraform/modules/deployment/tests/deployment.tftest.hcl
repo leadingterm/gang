@@ -1185,10 +1185,24 @@ run "fallback_fleet_gets_an_on_demand_twin" {
   assert {
     condition = (
       output.worker_fleets["gang-worker-x86-64"].asg_names == ["gang-worker-x86-64", "gang-worker-x86-64-on-demand"] &&
-      output.worker_fleets["gang-worker-x86-64"].generation == "lt-0123456789abcdef0:39,lt-0123456789abcdef0:39" &&
-      output.worker_fleets["gang-worker-aarch64"].generation == "lt-0123456789abcdef0:39"
+      jsonencode(output.worker_fleets["gang-worker-x86-64"].generation) == jsonencode({
+        gang-worker-x86-64           = { id = "lt-0123456789abcdef0", version = 39 }
+        gang-worker-x86-64-on-demand = { id = "lt-0123456789abcdef0", version = 39 }
+      }) &&
+      jsonencode(output.worker_fleets["gang-worker-aarch64"].generation) == jsonencode({
+        gang-worker-aarch64 = { id = "lt-0123456789abcdef0", version = 39 }
+      })
     )
-    error_message = "The verifier must bind each fleet to all applied launch-template versions in provisioner order."
+    error_message = "The verifier must bind each fleet to the launch-template ID and version of each provider group."
+  }
+
+  assert {
+    condition = alltrue([
+      for reason in ["drain_stalled", "removal_stalled", "rollout_deadline", "surge_disabled"] :
+      output.worker_rollout_alarms["gang-worker-x86-64/${reason}"].name == "gang-gang-worker-x86-64-worker-rollout-${reason}" &&
+      aws_cloudwatch_metric_alarm.worker_rollout["gang-worker-x86-64/${reason}"].dimensions.reason == reason
+    ])
+    error_message = "Each rollout failure reason needs its own routable alarm."
   }
 
   assert {

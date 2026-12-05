@@ -751,6 +751,17 @@ mod tests {
 
     const GRACE: NonZeroDuration = NonZeroDuration::from_secs(90);
 
+    fn test_generation() -> std::collections::BTreeMap<String, gang_spi::LaunchTemplateVersion> {
+        [(
+            "worker-fleet".to_owned(),
+            gang_spi::LaunchTemplateVersion {
+                id: "lt-target".to_owned(),
+                version: 8,
+            },
+        )]
+        .into()
+    }
+
     #[test]
     fn stranded_capacity_counts_only_consecutive_fresh_observations() {
         let clock = TestClock::new(Timestamp::from_unix_millis(200_000));
@@ -896,7 +907,7 @@ mod tests {
         let (first, lease, keeper) = term(&repository, &clock, "first").await?;
         let policies = crate::test_support_fleet::fleets();
         let mut fleet = FleetPass::new(policies.policies()[0].clone());
-        fleet.supply.target_generation = Some("lt-target:8".to_owned());
+        fleet.supply.target_generation = Some(test_generation());
         for (id, generation) in [
             ("i-old", InstanceGeneration::Stale),
             ("i-older", InstanceGeneration::Stale),
@@ -993,6 +1004,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_replacement_uses_its_original_drain_deadline_after_takeover() -> TestResult {
+        use gang_reconciler::{FleetPass, HostedSnapshot, RolloutStall};
+        use gang_spi::{FleetInstance, InstanceCordon, InstanceGeneration, SchedulerSnapshot};
+        let repository = FakeRepository::default();
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(200_000)));
+        let (first, lease, keeper) = term(&repository, &clock, "first").await?;
+        let mut fleet = FleetPass::new(crate::test_support_fleet::fleets().policies()[0].clone());
+        fleet.supply.target_generation = Some(test_generation());
+        let instance = InstanceId::try_new("i-draining")?;
+        fleet.supply.instances.push(FleetInstance {
+            id: instance.clone(),
+            lifecycle: gang_types::InstanceLifecycle::InService,
+            launched_at: clock.wall(),
+            release_first: false,
+            generation: InstanceGeneration::Stale,
+        });
+        let mut hosted = HostedSnapshot::default();
+        let mut progress = crate::rollout::Rollouts::new(1, 1);
+        progress
+            .observe(
+                &repository,
+                &first,
+                std::slice::from_mut(&mut fleet),
+                &hosted,
+                clock.wall(),
+            )
+            .await?;
+        progress
+            .start_drain(&repository, &first, &fleet, 0, &instance, clock.wall())
+            .await?;
+        keeper.revoke();
+        repository.release(&lease).await?;
+        clock.advance(
+            fleet
+                .policy
+                .max_drain_wait
+                .saturating_sub(Duration::from_secs(1)),
+        );
+        let (second, _, _keeper) = term(&repository, &clock, "second").await?;
+
+        let mut busy = rollout_worker(&fleet.policy.name, &instance, clock.wall())?;
+        busy.running_actions = 1;
+        busy.draining = true;
+        hosted.replace(&mut SchedulerSnapshot {
+            workers: vec![busy],
+            cordons: vec![InstanceCordon {
+                fleet: 0,
+                instance: Arc::new(instance.clone()),
+                replacing: true,
+            }],
+            ..SchedulerSnapshot::default()
+        });
+        let mut successor = crate::rollout::Rollouts::new(1, 1);
+        successor
+            .observe(
+                &repository,
+                &second,
+                std::slice::from_mut(&mut fleet),
+                &hosted,
+                clock.wall(),
+            )
+            .await?;
+        assert_eq!(
+            fleet.rollout.as_ref().ok_or("missing rollout")?.stalled,
+            None
+        );
+        clock.advance(Duration::from_secs(1));
+        successor
+            .observe(
+                &repository,
+                &second,
+                std::slice::from_mut(&mut fleet),
+                &hosted,
+                clock.wall(),
+            )
+            .await?;
+        assert_eq!(
+            fleet.rollout.ok_or("missing rollout")?.stalled,
+            Some(RolloutStall::Drain(instance))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inherited_idle_stale_cordon_alarms_at_the_drain_bound_on_both_fleets() -> TestResult {
+        use gang_reconciler::{FleetPass, HostedSnapshot, RolloutStall};
+        use gang_spi::{FleetInstance, InstanceCordon, InstanceGeneration, SchedulerSnapshot};
+        for (cap, physical) in [(4, 4), (12, 13)] {
+            let repository = FakeRepository::default();
+            let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(200_000)));
+            let (leader, _, _keeper) = term(&repository, &clock, "leader").await?;
+            let mut policy = crate::test_support_fleet::fleets().policies()[0].clone();
+            policy.instances = gang_config::InstanceBounds::try_new(
+                cap,
+                std::num::NonZeroU32::new(cap).ok_or("zero cap")?,
+            )?;
+            let mut fleet = FleetPass::new(policy);
+            fleet.supply.desired = physical;
+            fleet.supply.target_generation = Some(test_generation());
+            let mut snapshot = SchedulerSnapshot::default();
+            for index in 0..physical {
+                let id = InstanceId::try_new(format!("i-worker-{index}"))?;
+                let mut worker = rollout_worker(&fleet.policy.name, &id, clock.wall())?;
+                worker.running_actions = u32::from(index != 0);
+                worker.draining = index == 0;
+                snapshot.workers.push(worker);
+                fleet.supply.instances.push(FleetInstance {
+                    id,
+                    lifecycle: gang_types::InstanceLifecycle::InService,
+                    launched_at: clock.wall(),
+                    release_first: false,
+                    generation: if index == 0 {
+                        InstanceGeneration::Stale
+                    } else {
+                        InstanceGeneration::Current
+                    },
+                });
+            }
+            let instance = InstanceId::try_new("i-worker-0")?;
+            snapshot.cordons.push(InstanceCordon {
+                fleet: 0,
+                instance: Arc::new(instance.clone()),
+                replacing: false,
+            });
+            let mut hosted = HostedSnapshot::default();
+            hosted.replace(&mut snapshot);
+            let mut progress = crate::rollout::Rollouts::new(1, 1);
+            for elapsed in [
+                Duration::ZERO,
+                fleet
+                    .policy
+                    .max_drain_wait
+                    .saturating_sub(Duration::from_secs(1)),
+                Duration::from_secs(1),
+            ] {
+                clock.advance(elapsed);
+                progress
+                    .observe(
+                        &repository,
+                        &leader,
+                        std::slice::from_mut(&mut fleet),
+                        &hosted,
+                        clock.wall(),
+                    )
+                    .await?;
+                let expected = (elapsed == Duration::from_secs(1))
+                    .then(|| RolloutStall::Drain(instance.clone()));
+                assert_eq!(
+                    fleet.rollout.as_ref().ok_or("missing rollout")?.stalled,
+                    expected
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn committed_retirement_stall_clock_survives_takeover() -> TestResult {
         use gang_reconciler::{FleetPass, HostedSnapshot, RolloutStall};
         use gang_spi::{FleetInstance, InstanceGeneration};
@@ -1000,7 +1168,7 @@ mod tests {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(200_000)));
         let (first, lease, keeper) = term(&repository, &clock, "first").await?;
         let mut fleet = FleetPass::new(crate::test_support_fleet::fleets().policies()[0].clone());
-        fleet.supply.target_generation = Some("lt-target:8".to_owned());
+        fleet.supply.target_generation = Some(test_generation());
         let mut worker = member(RecoveryHealth::Healthy)?;
         worker.incarnation.fleet.clone_from(&fleet.policy.name);
         fleet.supply.instances.push(FleetInstance {
@@ -1071,7 +1239,7 @@ mod tests {
             .await?;
         assert_eq!(
             fleet.rollout.ok_or("missing rollout")?.stalled,
-            Some(RolloutStall::Drain(worker.incarnation.instance))
+            Some(RolloutStall::Removal(worker.incarnation.instance))
         );
         Ok(())
     }

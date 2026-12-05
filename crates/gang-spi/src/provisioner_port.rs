@@ -1,5 +1,6 @@
 //! Provisioner: how many workers exist and how to change that.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 
@@ -404,7 +405,7 @@ pub struct CapacityChange {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FleetSupply {
     /// Immutable target generation across all provider groups, when known.
-    pub target_generation: Option<String>,
+    pub target_generation: Option<BTreeMap<String, LaunchTemplateVersion>>,
     /// The instances that exist and have not ended, pending ones included. It falls by itself
     /// when an instance exits and is not replaced (a finished pod or job); an autoscaling
     /// group keeps its stored value.
@@ -457,6 +458,15 @@ pub enum InstanceGeneration {
     Stale,
     /// The provider cannot determine the instance's generation.
     Unknown,
+}
+
+/// The effective launch template selected by a provider group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchTemplateVersion {
+    /// Provider launch template identifier.
+    pub id: String,
+    /// Exact resolved version of the launch template.
+    pub version: u64,
 }
 
 /// One instance of a fleet.

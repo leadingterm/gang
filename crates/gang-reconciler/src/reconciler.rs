@@ -692,7 +692,7 @@ impl Reconciler {
         hosted: Hosted,
         (worker, owned, replacing, since): (usize, bool, bool, Tick),
     ) -> Standing {
-        let kind = if replacing {
+        let kind = if replacing || (owned && version_skew(view.supply, instance)) {
             DrainKind::Replacement
         } else if owned {
             DrainKind::Surplus
@@ -949,7 +949,7 @@ impl Reconciler {
         {
             Action::StartDrain {
                 worker: pass.hosted.snapshot().workers[standby.worker].id.clone(),
-                reason: DrainReason::IdleTimeout,
+                reason: DrainReason::VersionSkew,
                 summary: None,
             }
         } else {
@@ -1164,9 +1164,17 @@ impl Reconciler {
         cause: TerminationCause,
         plan: &mut Plan,
     ) {
-        let replacing = pass
-            .hosted
-            .is_replacing(view.index, &view.policy.name, instance.as_str());
+        let stale_drain = cause == TerminationCause::DrainFinished
+            && pass.hosted.is_cordoned(view.index, instance.as_str())
+            && view
+                .supply
+                .instances
+                .iter()
+                .any(|member| member.id == *instance && version_skew(view.supply, member));
+        let replacing = stale_drain
+            || pass
+                .hosted
+                .is_replacing(view.index, &view.policy.name, instance.as_str());
         let target = view
             .needed
             .max(view.ceiling)
@@ -1326,6 +1334,10 @@ impl Reconciler {
         });
         self.observations.reset_dwell(index);
     }
+}
+
+fn version_skew(supply: &FleetSupply, instance: &FleetInstance) -> bool {
+    supply.target_generation.is_some() && instance.generation == InstanceGeneration::Stale
 }
 
 fn purchase_target(needed: u32, retaining: u32, maximum: u32) -> u32 {
