@@ -151,6 +151,7 @@ struct VfsOverlap {
     markers: [gang_types::Digest; 2],
     arrivals: tokio::sync::watch::Sender<OverlapArrival>,
     inherited: [gang_types::Digest; 3],
+    marker_fetches: std::sync::atomic::AtomicUsize,
     inherited_reads: std::sync::atomic::AtomicUsize,
 }
 
@@ -177,6 +178,7 @@ impl VfsOverlap {
             markers,
             arrivals: tokio::sync::watch::Sender::new(OverlapArrival::Empty),
             inherited,
+            marker_fetches: std::sync::atomic::AtomicUsize::new(0),
             inherited_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -185,6 +187,8 @@ impl VfsOverlap {
         if !self.markers.contains(&digest) {
             return Ok(());
         }
+        self.marker_fetches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut arrivals = self.arrivals.subscribe();
         self.arrivals.send_if_modified(|arrival| {
             *arrival = match *arrival {
@@ -4675,13 +4679,14 @@ async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
             result = async { tokio::try_join!(run_action(&channel, &first.digest), run_action(&channel, &second.digest)) } => result?,
         };
         assert_eq!(overlap.inherited_reads.load(Ordering::Relaxed), 0, "upload read unchanged input content");
-        let baseline = vfs_resources::after_overlap(&mut resource_events, startup).await?;
-        assert!(baseline.store_owned_bytes > 0, "warm cache did not retain resident content");
-        let mut resources = ResourceProof { events: &mut resource_events, baseline };
+        vfs_resources::after_overlap(&mut resource_events, startup).await?;
+        assert_eq!(overlap.marker_fetches.load(Ordering::Relaxed), 2, "expected one upstream fetch for each cold marker");
+        let mut resources = ResourceProof { events: &mut resource_events, baseline: startup };
         let worker_descriptors = vfs_resources::descriptor_count(std::process::id())?;
         let warm = run_action(&channel, &first.digest).await?;
         assert_eq!(warm.result.as_ref().map(|result| result.exit_code), Some(0), "warm execution: {warm:?}");
         resources.settled().await?;
+        assert_eq!(overlap.marker_fetches.load(Ordering::Relaxed), 2, "warm execution fetched its marker again");
         assert_eq!(vfs_resources::descriptor_count(std::process::id())?, worker_descriptors, "warm execution left worker descriptors open");
         assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
         assert_eq!(overlap.inherited_reads.load(Ordering::Relaxed), 0, "warm upload read unchanged input content");
@@ -4818,7 +4823,7 @@ async fn assert_vfs_pressure(
 ) -> TestResult {
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncWriteExt as _;
-    use vfs_resources::{Phase, Resources, descriptor_count};
+    use vfs_resources::descriptor_count;
 
     upload_blobs(channel, action.blobs).await?;
     let worker = std::process::id();
@@ -4867,11 +4872,7 @@ async fn assert_vfs_pressure(
         Some(0),
         "mmap pressure: {response:?}"
     );
-    let settled = vfs_resources::next(resources.events, Phase::Settled).await?;
-    settled.assert_released(Resources {
-        store_owned_bytes: resources.baseline.store_owned_bytes + u64::from(PRESSURE_FILES) * 2,
-        ..resources.baseline
-    });
+    resources.settled().await?;
     assert_eq!(
         descriptor_count(worker)?,
         worker_baseline,

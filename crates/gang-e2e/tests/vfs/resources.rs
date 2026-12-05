@@ -60,23 +60,18 @@ pub(crate) async fn next(
 pub(crate) async fn after_overlap(
     events: &mut ResourceEvents,
     startup: Resources,
-) -> std::io::Result<Resources> {
+) -> std::io::Result<()> {
     let samples = [
         next(events, Phase::Settled).await?,
         next(events, Phase::Settled).await?,
     ];
-    samples
-        .into_iter()
-        .find(|sample| {
-            *sample
-                == Resources {
-                    store_owned_bytes: sample.store_owned_bytes,
-                    ..startup
-                }
-        })
-        .ok_or_else(|| {
-            std::io::Error::other(format!("overlapping attempts did not drain: {samples:?}"))
-        })
+    if samples.contains(&startup) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "overlapping attempts did not return to {startup:?}: {samples:?}"
+        )))
+    }
 }
 
 pub(crate) struct ResourceProof<'a> {
