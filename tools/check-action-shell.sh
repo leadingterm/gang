@@ -2,9 +2,15 @@
 # Check the injected remote action environment against the shipped rootfs.
 set -euo pipefail
 
+if [[ ${1-} == --check-config && $# == 1 ]]; then
+  check_config=true
+elif (( $# == 0 )); then
+  check_config=false
+else
+  echo 'Usage: tools/check-action-shell.sh [--check-config]' >&2
+  exit 2
+fi
 : "${GANG_BAZELRC:?GANG_BAZELRC must be set by the Nix devShell}"
-: "${GANG_E2E_ACTION_ROOTFS:?GANG_E2E_ACTION_ROOTFS must be set by the Nix devShell}"
-: "${GANG_E2E_BWRAP:?GANG_E2E_BWRAP must be set by the Nix devShell}"
 BAZEL=${BAZEL:-bazel}
 
 scratch=$(mktemp -d /tmp/gang-action-shell.XXXXXX)
@@ -18,7 +24,7 @@ cleanup() {
       if (( status == 0 )); then status=1; fi
     fi
   done
-  if ! rm -rf "$scratch"; then
+  if ! find "$scratch" -type d ! -perm -u+w -exec chmod u+w -- {} + || ! rm -rf "$scratch"; then
     echo 'failed to remove action-shell temporary directory' >&2
     if (( status == 0 )); then status=1; fi
   fi
@@ -27,7 +33,35 @@ cleanup() {
 trap cleanup EXIT
 grep -Fvx 'try-import %workspace%/.bazelrc.local' "$(dirname "${BASH_SOURCE[0]}")/../.bazelrc" >"$scratch/workspace.bazelrc"
 
-query_args=(--remote_executor= --remote_cache=)
+audit_configs=(gang_actions_arm64 gang_actions_x86_64)
+if [[ $check_config == true ]]; then
+  for config in "${audit_configs[@]}"; do
+    for command in aquery test; do
+      probe=()
+      if [[ $command == aquery ]]; then probe=("set()"); else probe=(//bazel/action_environment:BUILD.bazel); fi
+      result=0
+      "$BAZEL" "${startup[@]}" --output_base="$scratch/bazel-output" "$command" "${probe[@]}" \
+        --announce_rc --config="$config" --nobuild >"$scratch/options" 2>&1 || result=$?
+      if grep -Eq -- '--(credential_helper|remote_(executor|cache|downloader))([=[:space:]]|$)' "$scratch/options"; then
+        printf 'Offline %s config %s sets remote transport or credentials\n' "$command" "$config" >&2
+        exit 1
+      fi
+      if (( result != 0 )) && ! { [[ $command == test ]] && (( result == 4 )); }; then
+        cat "$scratch/options" >&2
+        exit 1
+      fi
+      if ! grep -Fq "Found applicable config definition build:$config " "$scratch/options"; then
+        printf 'Bazel did not expand %s for %s\n' "$config" "$command" >&2
+        exit 1
+      fi
+    done
+  done
+  exit 0
+fi
+
+: "${GANG_E2E_ACTION_ROOTFS:?GANG_E2E_ACTION_ROOTFS must be set by the Nix devShell}"
+: "${GANG_E2E_BWRAP:?GANG_E2E_BWRAP must be set by the Nix devShell}"
+query_args=()
 if [[ -n ${BAZEL_REPOSITORY_CACHE:-} ]]; then
   query_args+=(--repository_cache="$BAZEL_REPOSITORY_CACHE")
 fi
@@ -42,9 +76,9 @@ client_path_actions() {
     end
   ' "$1"
 }
-for config in gang gang_x86_64; do
+for config in "${audit_configs[@]}"; do
   cpu=aarch64
-  if [[ $config == gang_x86_64 ]]; then cpu=k8; fi
+  if [[ $config == gang_actions_x86_64 ]]; then cpu=k8; fi
   "$BAZEL" "${startup[@]}" --output_base="$scratch/bazel-output" \
     aquery 'mnemonic(".*", deps(//...))' --config="$config" "${query_args[@]}" \
     --repo_contents_cache="$scratch/bazel-output/repos" \
@@ -89,8 +123,8 @@ js_path=$(jq -r '[.actions[] | select(.mnemonic == "JsRunBinary")][0].environmen
 genrule_shell=$(jq -r '[.actions[] | select(.mnemonic == "Genrule")][0].arguments[0]' "$scratch/actions.json")
 
 case $(uname -m) in
-  aarch64) config=gang ;;
-  x86_64) config=gang_x86_64 ;;
+  aarch64) config=gang_actions_arm64 ;;
+  x86_64) config=gang_actions_x86_64 ;;
   *) echo 'execution digest comparison requires a native Linux Gang execution architecture' >&2; exit 1 ;;
 esac
 mkdir "$scratch/other-workspace"

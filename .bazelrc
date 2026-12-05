@@ -42,34 +42,41 @@ build:release --host_compilation_mode=opt
 # Development targets and executes on the same Linux ISA; native builds use :local.
 # Bazel 8 uses the legacy CPU values in output paths even with platform toolchain resolution.
 build:gang --config=gang_remote
-build:gang --cpu=aarch64
-build:gang --host_cpu=aarch64
-build:gang --platforms=@zig_sdk//libc_aware/platform:linux_arm64_musl
-build:gang --extra_execution_platforms=//bazel/platforms:linux_arm64_exec
+build:gang --config=gang_actions_arm64
 build:gang_x86_64 --config=gang_remote
-build:gang_x86_64 --cpu=k8
-build:gang_x86_64 --host_cpu=k8
-build:gang_x86_64 --platforms=@zig_sdk//libc_aware/platform:linux_amd64_musl
-build:gang_x86_64 --extra_execution_platforms=//bazel/platforms:linux_x86_64_exec
+build:gang_x86_64 --config=gang_actions_x86_64
+
+build:gang_actions_arm64 --config=gang_actions
+build:gang_actions_arm64 --cpu=aarch64
+build:gang_actions_arm64 --host_cpu=aarch64
+build:gang_actions_arm64 --platforms=@zig_sdk//libc_aware/platform:linux_arm64_musl
+build:gang_actions_arm64 --extra_execution_platforms=//bazel/platforms:linux_arm64_exec
+build:gang_actions_x86_64 --config=gang_actions
+build:gang_actions_x86_64 --cpu=k8
+build:gang_actions_x86_64 --host_cpu=k8
+build:gang_actions_x86_64 --platforms=@zig_sdk//libc_aware/platform:linux_amd64_musl
+build:gang_actions_x86_64 --extra_execution_platforms=//bazel/platforms:linux_x86_64_exec
+
+# Actions must be identical whether examined offline or sent to Gang.
+build:gang_actions --compilation_mode=fastbuild
+build:gang_actions --host_compilation_mode=fastbuild
+build:gang_actions --nobuild_runfile_links
+build:gang_actions --shell_executable=/bin/bash
+build:gang_actions --action_env=PATH=/bin:/usr/bin
+build:gang_actions --host_action_env=PATH=/bin:/usr/bin
+test:gang_actions --test_env=PATH=/bin:/usr/bin
 
 build:gang_remote --remote_executor=grpcs://build.leadingterm.com
-build:gang_remote --compilation_mode=fastbuild
-build:gang_remote --host_compilation_mode=fastbuild
 build:gang_remote --remote_cache=grpcs://build.leadingterm.com
 build:gang_remote --credential_helper=build.leadingterm.com=gang
 build:gang_remote --spawn_strategy=remote
 build:gang_remote --noremote_local_fallback
 build:gang_remote --remote_download_outputs=minimal
-build:gang_remote --nobuild_runfile_links
 build:gang_remote --remote_retries=12
 build:gang_remote --remote_retry_max_delay=5s
 build:gang_remote --grpc_keepalive_time=10s
 build:gang_remote --grpc_keepalive_timeout=30s
 # Keep the shared remote fleet fed without tying concurrency to the client's CPU count.
 build:gang_remote --jobs=128
-build:gang_remote --shell_executable=/bin/bash
-build:gang_remote --action_env=PATH=/bin:/usr/bin
-build:gang_remote --host_action_env=PATH=/bin:/usr/bin
-test:gang_remote --test_env=PATH=/bin:/usr/bin
 
 try-import %workspace%/.bazelrc.local

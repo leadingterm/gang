@@ -11,6 +11,7 @@ portable() {
   export PYTHONDONTWRITEBYTECODE=1
   "${BAZEL:-bazel}" run --config=local --remote_executor= --remote_cache= //:gazelle.check
   tools/check-required-jobs_test.sh
+  tools/check-action-shell.sh --check-config
   tools/nix-vm_test.sh
   tools/check-opentofu-tests.sh
   tools/ci-pr_test.sh
