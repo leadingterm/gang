@@ -27,7 +27,6 @@ impl From<&WorkerState> for Activity {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
 
     use gang_clock::Timestamp;
     use gang_spi::WorkerState;
@@ -43,7 +42,7 @@ mod tests {
             fleet: FleetName::try_new("aarch64-fleet")?,
             environment: Some("host:test".parse()?),
             running_actions,
-            max_inflight_actions: NonZeroU32::new(4),
+            max_inflight_actions: Some(4),
             capacity: None,
             reserved: None,
             cache: None,

@@ -1,7 +1,6 @@
 //! Scheduler: the embedded remote execution scheduler, its workers, and what it holds.
 
 use crate::UploadSessionStore;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -482,8 +481,8 @@ pub struct WorkerState {
     pub protocol: WorkerProtocol,
     /// Actions it is running.
     pub running_actions: u32,
-    /// Actions it accepts at once; `None` when the worker accepts any number.
-    pub max_inflight_actions: Option<NonZeroU32>,
+    /// Effective concurrent action ceiling; zero means none, `None` means unlimited.
+    pub max_inflight_actions: Option<u32>,
     /// Worker resource capacity from the scheduler ledger, absent when unavailable or malformed.
     pub capacity: Option<ActionResources>,
     /// Resources currently reserved in the scheduler ledger, absent when unavailable or malformed.
@@ -927,6 +926,8 @@ pub enum StoreAccess {
 pub struct WorkerSpec {
     /// Shared action scheduling and enforcement policy.
     pub actions: Arc<gang_config::ActionsConfig>,
+    /// How input trees are staged.
+    pub input_trees: gang_config::InputTrees,
     /// The worker's action cgroup pool, if supported.
     pub memory_pool: Option<ActionMemoryPool>,
     /// The instance the worker runs on; the plugin names the worker with

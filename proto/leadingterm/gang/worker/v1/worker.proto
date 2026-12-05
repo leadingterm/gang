@@ -16,6 +16,9 @@ service WorkerService {
 
 // Frame sent from a worker to the controller on the session stream.
 message WorkerMessage {
+  // Current finite attempt capacity after discounting unreaped helpers. Zero means no slots.
+  optional uint32 effective_max_inflight = 9;
+
   // Payload variant for a worker-to-controller message.
   oneof kind {
     // Initial generation registration; must be the first frame on the stream.

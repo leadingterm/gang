@@ -387,6 +387,7 @@ mod harness {
             );
 
             WorkerRegistration {
+                effective_max_inflight: None,
                 protocol: if stale {
                     gang_spi::WorkerProtocol::LegacyNativeLink
                 } else {

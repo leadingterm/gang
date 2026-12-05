@@ -2,7 +2,11 @@ load("//bazel/rust:defs.bzl", "workspace_rust_binary", "workspace_rust_library")
 
 workspace_rust_library(
     name = "gang_main",
-    dev_deps = ["//crates/gang-testkit:gang_testkit"],
+    dev_deps = [
+        "//crates/gang-testkit:gang_testkit",
+        "//crates/gang-cas:gang_cas",
+        "//crates/vfs-store:vfs_store",
+    ],
     proc_macro_deps = ["//crates/gang-macros:gang_macros"],
     test_env = select({
         "@platforms//os:linux": {

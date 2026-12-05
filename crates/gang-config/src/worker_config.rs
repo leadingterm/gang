@@ -1,6 +1,6 @@
 //! The `[worker]` section: settings of `gang worker` that are not plugin choices.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_types::{Bytes, NonZeroBytes, NonZeroDuration, Percent};
@@ -61,6 +61,128 @@ const DEFAULT_TREE_PIN_PERCENT: Percent = Percent::from_percent(50);
 
 /// The default number of background graveyard deletion workers: 2.
 const DEFAULT_GRAVEYARD_WORKERS: NonZeroUsize = NonZeroUsize::new(2).expect("2 is non-zero");
+const DEFAULT_INPUT_TREE_NODES: NonZeroUsize =
+    NonZeroUsize::new(250_000).expect("250,000 is non-zero");
+
+/// Descriptor budget per VFS lease, including its two live worker descriptors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct DescriptorsPerLease(u64);
+
+impl DescriptorsPerLease {
+    /// Returns the descriptor allowance per lease.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A VFS lease descriptor allowance that cannot cover both live descriptors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a VFS lease requires at least two descriptors")]
+pub struct DescriptorsPerLeaseError;
+
+impl TryFrom<u64> for DescriptorsPerLease {
+    type Error = DescriptorsPerLeaseError;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        if value < 2 {
+            return Err(DescriptorsPerLeaseError);
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<DescriptorsPerLease> for u64 {
+    fn from(value: DescriptorsPerLease) -> Self {
+        value.get()
+    }
+}
+
+/// Resource limits for lazy input trees on a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WorkerVfsConfig {
+    /// Maximum concurrent lazy attempts. Unset uses the worker's whole CPU cores.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_inflight: Option<NonZeroU32>,
+    /// Minimum leases per slot, reducing the slot count if needed. Defaults to 16.
+    pub guaranteed_leases: NonZeroUsize,
+    /// Maximum number of lease slots in the worker-wide descriptor budget. Defaults to 65,536.
+    pub max_leases: NonZeroUsize,
+    /// Descriptor allowance per lease, including operating headroom. Defaults to 8; at least 2.
+    pub descriptors_per_lease: DescriptorsPerLease,
+    /// Descriptors excluded from the lease budget for other worker work. Defaults to 64.
+    pub reserved_descriptors: u64,
+    /// Memory budget for each supervisor's handle table. Defaults to 32 MiB.
+    pub handle_memory: NonZeroBytes,
+    /// Maximum number of FUSE requests executing concurrently per attempt. Defaults to 256.
+    pub max_requests: NonZeroUsize,
+    /// Maximum acquisition attempts for a transient lease failure. Defaults to 3.
+    pub lease_attempts: NonZeroU32,
+    /// Base of the jittered exponential lease retry delay. Defaults to 25 milliseconds.
+    pub lease_retry_base: NonZeroDuration,
+    /// End-to-end deadline for one lease acquisition, including download queueing and retries.
+    /// Defaults to 30 seconds and never extends the attempt deadline.
+    pub lease_timeout: NonZeroDuration,
+    /// Deadline for the startup mount and sandbox probe. Defaults to 30 seconds.
+    pub probe_timeout: NonZeroDuration,
+    /// Time an unreaped helper may occupy an admission before the worker cordons. Defaults to 30 seconds.
+    pub helper_reap_timeout: NonZeroDuration,
+}
+
+impl Default for WorkerVfsConfig {
+    fn default() -> Self {
+        const {
+            Self {
+                max_inflight: None,
+                guaranteed_leases: NonZeroUsize::new(16).expect("16 is non-zero"),
+                max_leases: NonZeroUsize::new(65_536).expect("65,536 is non-zero"),
+                descriptors_per_lease: DescriptorsPerLease(8),
+                reserved_descriptors: 64,
+                handle_memory: NonZeroBytes::mib(32),
+                max_requests: NonZeroUsize::new(256).expect("256 is non-zero"),
+                lease_attempts: NonZeroU32::new(3).expect("3 is non-zero"),
+                lease_retry_base: NonZeroDuration::from_millis(25),
+                lease_timeout: NonZeroDuration::from_secs(30),
+                probe_timeout: NonZeroDuration::from_secs(30),
+                helper_reap_timeout: NonZeroDuration::from_secs(30),
+            }
+        }
+    }
+}
+
+impl WorkerVfsConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Thread limits for the worker's Tokio runtime, excluding child processes and dedicated threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WorkerRuntimeConfig {
+    /// Scheduler threads. Lazy workers default to the host's available parallelism.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_threads: Option<NonZeroUsize>,
+    /// Maximum blocking threads, excluding scheduler threads. Defaults to 512.
+    pub max_blocking_threads: NonZeroUsize,
+}
+
+impl Default for WorkerRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            worker_threads: None,
+            max_blocking_threads: NonZeroUsize::new(512).unwrap_or(NonZeroUsize::MIN),
+        }
+    }
+}
+
+impl WorkerRuntimeConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// Settings of `gang worker`. Every field has a default, so the section may be omitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +217,12 @@ pub struct WorkerConfig {
     pub enrollment_max_response_size: NonZeroBytes,
     /// Process open-file limit. Defaults to 24,576.
     pub max_open_files: OpenFileLimit,
+    /// Tokio scheduler and blocking pool bounds for the worker daemon.
+    #[serde(skip_serializing_if = "WorkerRuntimeConfig::is_default")]
+    pub runtime: WorkerRuntimeConfig,
+    /// Resource limits for lazy input trees. Eager workers do not use these settings.
+    #[serde(skip_serializing_if = "WorkerVfsConfig::is_default")]
+    pub vfs: WorkerVfsConfig,
     /// Longest time the outputs of one action may take to upload. Defaults to 10 minutes.
     pub upload_timeout: WholeSeconds,
     /// Longest time the inputs of one action may take to download. Defaults to 10 minutes.
@@ -107,6 +235,9 @@ pub struct WorkerConfig {
     pub keepalive_interval: WholeSeconds,
     /// Maximum concurrent blob downloads on the worker. Defaults to 64.
     pub download_concurrency: NonZeroUsize,
+    /// Maximum expanded input paths, including the root, in every staging mode. Defaults to 250,000.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_input_tree_nodes: Option<NonZeroUsize>,
     /// Maximum individual blob size eligible for batched CAS transfers. Defaults to 1 MiB.
     pub batch_blob_max: NonZeroBytes,
     /// Maximum concurrent CPU-bound upload hashing and compression tasks. Defaults to unset,
@@ -128,6 +259,15 @@ pub struct WorkerConfig {
 }
 
 impl WorkerConfig {
+    /// Returns the configured input-node limit or its worker-wide default.
+    #[must_use]
+    pub const fn max_input_tree_nodes(&self) -> NonZeroUsize {
+        match self.max_input_tree_nodes {
+            Some(nodes) => nodes,
+            None => DEFAULT_INPUT_TREE_NODES,
+        }
+    }
+
     /// The maximum time for an attempt, including download, execution and upload.
     #[must_use]
     pub fn attempt_budget(&self, action_timeout: WholeSeconds) -> Duration {
@@ -168,11 +308,14 @@ impl Default for WorkerConfig {
             enrollment_request_timeout: DEFAULT_ENROLLMENT_REQUEST_TIMEOUT,
             enrollment_max_response_size: DEFAULT_ENROLLMENT_MAX_RESPONSE_SIZE,
             max_open_files: OpenFileLimit::default(),
+            runtime: WorkerRuntimeConfig::default(),
+            vfs: WorkerVfsConfig::default(),
             upload_timeout: WholeSeconds::from_units(10 * 60),
             download_timeout: WholeSeconds::from_units(10 * 60),
             connect_timeout: WholeSeconds::from_units(5),
             keepalive_interval: WholeSeconds::from_units(30),
             download_concurrency: DEFAULT_DOWNLOAD_CONCURRENCY,
+            max_input_tree_nodes: None,
             batch_blob_max: DEFAULT_BATCH_BLOB_MAX,
             hash_concurrency: None,
             compress_min_size: DEFAULT_COMPRESS_MIN_SIZE,
@@ -193,6 +336,48 @@ mod tests {
 
     use super::WorkerConfig;
     use crate::WholeSeconds;
+
+    #[test]
+    fn runtime_rejects_empty_thread_pools() {
+        for setting in ["worker_threads", "max_blocking_threads"] {
+            assert!(toml::from_str::<WorkerConfig>(&format!("[runtime]\n{setting} = 0")).is_err());
+        }
+    }
+
+    #[test]
+    fn vfs_settings_round_trip_with_omitted_fields() -> Result<(), Box<dyn std::error::Error>> {
+        let default_worker: toml::Table =
+            toml::from_str(&toml::to_string(&WorkerConfig::default())?)?;
+        assert!(!default_worker.contains_key("vfs"));
+        let worker: WorkerConfig =
+            toml::from_str("[vfs]\nmax_inflight = 3\nhandle_memory = '16MiB'\nmax_requests = 128")?;
+        assert_eq!(worker.vfs.max_inflight.unwrap().get(), 3);
+        assert_eq!(worker.vfs.handle_memory, gang_types::NonZeroBytes::mib(16));
+        assert_eq!(worker.vfs.max_requests.get(), 128);
+        assert_eq!(worker.vfs.guaranteed_leases.get(), 16);
+        let encoded = toml::to_string(&worker)?;
+        assert_eq!(toml::from_str::<WorkerConfig>(&encoded)?, worker);
+        assert!(toml::from_str::<WorkerConfig>("max_input_tree_nodes = 0").is_err());
+        let limited: WorkerConfig = toml::from_str("max_input_tree_nodes = 1")?;
+        assert_eq!(limited.max_input_tree_nodes(), NonZeroUsize::MIN);
+        assert_eq!(
+            toml::from_str::<WorkerConfig>(&toml::to_string(&limited)?)?,
+            limited
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vfs_descriptor_allowance_rejects_less_than_two() -> Result<(), Box<dyn std::error::Error>> {
+        for invalid in [0, 1] {
+            let config = format!("[vfs]\ndescriptors_per_lease = {invalid}");
+            assert!(toml::from_str::<WorkerConfig>(&config).is_err());
+        }
+        let worker: WorkerConfig = toml::from_str("[vfs]\ndescriptors_per_lease = 2")?;
+        assert_eq!(worker.vfs.descriptors_per_lease.get(), 2);
+        assert_eq!(worker.vfs.max_inflight, None);
+        Ok(())
+    }
 
     #[test]
     fn attempt_budget_includes_both_transfers() {

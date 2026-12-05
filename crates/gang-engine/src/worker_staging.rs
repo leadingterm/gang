@@ -24,6 +24,8 @@ use gang_cas::{
     BlobMode, CacheKey, CasPin, DiskCas, FetchOutcome, OwnedInput, Tiered, TreeCache, TreeLease,
 };
 use gang_config::WorkerConfig;
+#[cfg(target_os = "linux")]
+use gang_config::WorkerVfsConfig;
 use gang_reapi::build::bazel::remote::execution::v2 as reapi;
 use gang_reapi::build::bazel::remote::execution::v2::content_addressable_storage_client::ContentAddressableStorageClient;
 use gang_reapi::from_proto;
@@ -38,17 +40,17 @@ use tonic::transport::Channel;
 
 use vfs_store::{BlockingScope, FileLease};
 
+#[cfg(target_os = "linux")]
+use crate::vfs_attempt::{MountAttempt, spawn_supervisor};
+#[cfg(target_os = "linux")]
+use crate::vfs_broker::AttemptLeases;
+#[cfg(target_os = "linux")]
+use crate::vfs_manifest;
+#[cfg(target_os = "linux")]
+use crate::vfs_message::MountSettings;
+
 /// Maximum REAPI directory tree nesting depth accepted during staging.
 const MAX_TREE_DEPTH: usize = 256;
-
-/// Default concurrent blob downloads / directory fetches.
-const DEFAULT_DOWNLOAD_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(64).expect("64 is non-zero");
-
-/// Default minimum recursive file count for read-only tree binding.
-const DEFAULT_TREE_CACHE_MIN_FILES: NonZeroUsize = NonZeroUsize::new(512).expect("512 is non-zero");
-
-/// Default byte budget for the decoded REAPI `Directory` LRU cache.
-const DEFAULT_DIRECTORY_CACHE_BUDGET: NonZeroBytes = NonZeroBytes::mib(64);
 
 /// Reserved worker subdirectories that must never be targeted by attempt or action paths.
 const RESERVED_WORK_DIRS: [&str; 2] = [".graveyard", ".side_channels"];
@@ -58,6 +60,8 @@ const RESERVED_WORK_DIRS: [&str; 2] = [".graveyard", ".side_channels"];
 pub struct StageConfig {
     /// Maximum concurrent blob downloads and directory fetches.
     pub download_concurrency: NonZeroUsize,
+    /// Maximum expanded input nodes, including the root.
+    pub max_input_tree_nodes: NonZeroUsize,
     /// Minimum recursive file count for an input subtree to be bound via [`TreeCache`].
     pub tree_cache_min_files: NonZeroUsize,
     /// Byte budget for decoded REAPI `Directory` entries in [`DirectoryCache`].
@@ -66,11 +70,7 @@ pub struct StageConfig {
 
 impl Default for StageConfig {
     fn default() -> Self {
-        Self {
-            download_concurrency: DEFAULT_DOWNLOAD_CONCURRENCY,
-            tree_cache_min_files: DEFAULT_TREE_CACHE_MIN_FILES,
-            directory_cache_budget: DEFAULT_DIRECTORY_CACHE_BUDGET,
-        }
+        Self::from_worker_config(&WorkerConfig::default())
     }
 }
 
@@ -80,6 +80,7 @@ impl StageConfig {
     pub const fn from_worker_config(config: &WorkerConfig) -> Self {
         Self {
             download_concurrency: config.download_concurrency,
+            max_input_tree_nodes: config.max_input_tree_nodes(),
             tree_cache_min_files: config.tree_cache_min_files,
             directory_cache_budget: config.directory_cache_budget,
         }
@@ -128,9 +129,35 @@ pub struct StagedAttempt {
     tree_leases: Vec<TreeLease>,
     blob_pins: Vec<CasPin>,
     _owned_inputs: Vec<OwnedInput>,
+    #[cfg(target_os = "linux")]
+    lazy: Option<LazyTree>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct LazyTree {
+    pub(crate) mount: MountAttempt,
+    pub(crate) root: Digest,
+    pub(crate) directories: HashMap<Digest, reapi::Directory>,
+}
+
+#[cfg(target_os = "linux")]
+impl fmt::Debug for LazyTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LazyTree").finish_non_exhaustive()
+    }
 }
 
 impl StagedAttempt {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn lazy(&self) -> Option<&LazyTree> {
+        self.lazy.as_ref()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_lazy(&mut self) -> Option<LazyTree> {
+        self.lazy.take()
+    }
+
     /// Returns the attempt identifier.
     #[must_use]
     pub const fn attempt_id(&self) -> &AttemptId {
@@ -449,6 +476,17 @@ struct TreeInventory {
     symlinks: Vec<InputSymlink>,
 }
 
+pub(crate) struct AttemptInputs {
+    pub(crate) attempt_id: AttemptId,
+    pub(crate) action: reapi::Action,
+    pub(crate) command: reapi::Command,
+    pub(crate) cwd_rel: PathBuf,
+    pub(crate) output_paths_rel: Vec<PathBuf>,
+    pub(crate) directories: HashMap<Digest, reapi::Directory>,
+    pub(crate) root: Digest,
+    inventory: TreeInventory,
+}
+
 /// Stages an assigned action attempt into `<work_root>/<attempt_id>`.
 ///
 /// # Errors
@@ -542,23 +580,16 @@ where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
     S: ContentStore,
 {
-    let attempt_id = AttemptId::try_from(assign.attempt.as_str())?;
-    let action = resolve_action(assign, tiered).await?;
-    let command = resolve_command(assign, &action, tiered).await?;
-
-    let cwd_rel = validate_relative_path(&command.working_directory, true)?;
-    let output_paths_rel = collect_and_validate_outputs(&command, &cwd_rel)?;
-
-    let (dir_map, root_digest) = resolve_input_tree(
-        action.input_root_digest.as_ref(),
-        tiered,
-        dir_cache,
-        remote_tree,
-        config.download_concurrency,
-    )
-    .await?;
-
-    let inventory = build_inventory(root_digest, &dir_map)?;
+    let AttemptInputs {
+        attempt_id,
+        action,
+        command,
+        cwd_rel,
+        output_paths_rel,
+        directories: dir_map,
+        root: root_digest,
+        inventory,
+    } = preflight_attempt(assign, tiered, dir_cache, remote_tree, config).await?;
 
     match stage_attempt_inventory(
         attempt_id,
@@ -594,6 +625,209 @@ where
         }
         Err(error) => Err(error),
     }
+}
+
+pub(crate) async fn preflight_attempt<F, S>(
+    assign: &worker_proto::Assign,
+    tiered: &Tiered<F, S>,
+    dir_cache: &DirectoryCache,
+    remote_tree: Option<&RemoteTreeSource>,
+    config: &StageConfig,
+) -> Result<AttemptInputs, StagingError>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
+    let attempt_id = AttemptId::try_from(assign.attempt.as_str())?;
+    let action = resolve_action(assign, tiered).await?;
+    let command = resolve_command(assign, &action, tiered).await?;
+
+    let cwd_rel = validate_relative_path(&command.working_directory, true)?;
+    let output_paths_rel = collect_and_validate_outputs(&command, &cwd_rel)?;
+
+    let (dir_map, root_digest) = resolve_input_tree(
+        action.input_root_digest.as_ref(),
+        tiered,
+        dir_cache,
+        remote_tree,
+        config.download_concurrency,
+    )
+    .await?;
+
+    let inventory = build_inventory(root_digest, &dir_map, config.max_input_tree_nodes.get())?;
+
+    Ok(AttemptInputs {
+        attempt_id,
+        action,
+        command,
+        cwd_rel,
+        output_paths_rel,
+        directories: dir_map,
+        root: root_digest,
+        inventory,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stage_lazy_in_worker<F, S, K>(
+    assign: &worker_proto::Assign,
+    work_root: &Path,
+    entrypoint: &Path,
+    tiered: &Tiered<F, S>,
+    dir_cache: &DirectoryCache,
+    remote_tree: Option<&RemoteTreeSource>,
+    config: &StageConfig,
+    blocking: &BlockingScope,
+    leases: AttemptLeases,
+    vfs: &WorkerVfsConfig,
+    clock: K,
+    deadline: gang_clock::Timestamp,
+    starting: &mut Option<crate::vfs_attempt::StartingMount>,
+) -> Result<StagedAttempt, StagingError>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+    K: gang_clock::Clock + 'static,
+{
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", attempt = %assign.attempt, "VFS preflight starting");
+    let AttemptInputs {
+        attempt_id,
+        action,
+        command,
+        cwd_rel,
+        directories,
+        root,
+        inventory,
+        ..
+    } = preflight_attempt(assign, tiered, dir_cache, remote_tree, config).await?;
+    let mount_settings =
+        MountSettings::new(vfs, config.max_input_tree_nodes, leases.caller_tasks());
+    let authorized = inventory
+        .files
+        .iter()
+        .map(|file| (file.digest, file.executable))
+        .collect();
+    let mut work_dirs = output_parent_dirs(&cwd_rel, &command)?;
+    work_dirs.push(cwd_rel.clone());
+    let work_root = work_root.to_path_buf();
+    let error_path = work_root.clone();
+    let attempt_name = attempt_id.as_str().to_owned();
+    let (attempt_dir, directories, manifest) = blocking
+        .run(move |cancelled| {
+            let attempt_dir = prepare_lazy_directory(work_root, &attempt_name, cancelled)?;
+            check_cancelled(cancelled)?;
+            let manifest = vfs_manifest::encode(
+                root,
+                &directories,
+                &work_dirs,
+                mount_settings.manifest_entries(),
+            )
+            .map_err(|source| StagingError::Io {
+                path: attempt_dir.join("vfs-manifest"),
+                source,
+            })?;
+            check_cancelled(cancelled)?;
+            Ok::<_, StagingError>((attempt_dir, directories, manifest))
+        })
+        .await
+        .map_err(|source| StagingError::Io {
+            path: error_path,
+            source,
+        })??;
+    if blocking.is_cancelled() {
+        return Err(StagingError::Cancelled);
+    }
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", attempt = %assign.attempt, "VFS starting mount supervisor");
+    let started = start_mount(
+        entrypoint,
+        &attempt_dir,
+        manifest,
+        mount_settings,
+        leases.clone(),
+        starting,
+    )
+    .await?;
+    tracing::debug!(target: "gang_engine::vfs_diagnostics", attempt = %assign.attempt, "VFS mount supervisor ready");
+    let mount = MountAttempt::new(started, tiered.clone(), authorized, leases, clock, deadline);
+    if blocking.is_cancelled() {
+        mount.cancel().await;
+        return Err(StagingError::Cancelled);
+    }
+    let work_dir = attempt_dir.join("work");
+    let working_dir = work_dir.join(cwd_rel);
+    let tmp_dir = attempt_dir.join("tmp");
+    Ok(StagedAttempt {
+        attempt_id,
+        attempt_dir,
+        work_dir,
+        working_dir,
+        tmp_dir,
+        action,
+        command,
+        read_only_trees: Vec::new(),
+        tree_leases: Vec::new(),
+        blob_pins: Vec::new(),
+        _owned_inputs: Vec::new(),
+        lazy: Some(LazyTree {
+            mount,
+            root,
+            directories,
+        }),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_lazy_directory(
+    work_root: PathBuf,
+    attempt_name: &str,
+    cancelled: &AtomicBool,
+) -> Result<PathBuf, StagingError> {
+    check_cancelled(cancelled)?;
+    let canonical_root = fs::canonicalize(&work_root).map_err(|source| StagingError::Io {
+        path: work_root,
+        source,
+    })?;
+    let attempt_dir = canonical_root.join(attempt_name);
+    fs::create_dir(&attempt_dir).map_err(|source| StagingError::Io {
+        path: attempt_dir.clone(),
+        source,
+    })?;
+    for name in ["work", "tmp", "vfs-lower", "vfs-upper", "vfs-work"] {
+        check_cancelled(cancelled)?;
+        let path = attempt_dir.join(name);
+        fs::create_dir(&path).map_err(|source| StagingError::Io { path, source })?;
+    }
+    Ok(attempt_dir)
+}
+
+#[cfg(target_os = "linux")]
+async fn start_mount(
+    entrypoint: &Path,
+    attempt_dir: &Path,
+    manifest: std::os::fd::OwnedFd,
+    settings: MountSettings,
+    admission: AttemptLeases,
+    starting: &mut Option<crate::vfs_attempt::StartingMount>,
+) -> Result<crate::vfs_attempt::StartedMount, StagingError> {
+    let guard = spawn_supervisor(entrypoint, attempt_dir, admission).map_err(|source| {
+        StagingError::Io {
+            path: entrypoint.to_path_buf(),
+            source,
+        }
+    })?;
+    let ready = starting
+        .insert(guard)
+        .ready(manifest, settings)
+        .await
+        .map_err(|source| StagingError::Io {
+            path: entrypoint.to_path_buf(),
+            source,
+        })?;
+    Ok(starting
+        .take()
+        .ok_or(StagingError::Cancelled)?
+        .into_started(ready))
 }
 
 const MISSING_SCAN_BATCH_SIZE: usize = 256;
@@ -701,6 +935,8 @@ where
             tree_leases,
             blob_pins,
             _owned_inputs: owned_inputs,
+            #[cfg(target_os = "linux")]
+            lazy: None,
         })
     }
     .await;
@@ -712,7 +948,7 @@ where
     result
 }
 
-async fn expand_missing_input_blobs<F, S>(
+pub(crate) async fn expand_missing_input_blobs<F, S>(
     initial: Vec<Digest>,
     root_digest: Digest,
     dir_map: &HashMap<Digest, reapi::Directory>,
@@ -1078,6 +1314,9 @@ where
         frontier = next_frontier;
     }
 
+    if dir_map.len() != queued.len() {
+        dir_map.retain(|digest, _| queued.contains(digest));
+    }
     Ok((dir_map, root_digest))
 }
 
@@ -1167,7 +1406,6 @@ async fn fetch_tree_via_grpc(
 }
 
 /// Expansion budgets apply to paths, including repeated occurrences of a shared Directory.
-const MAX_EXPANDED_NODES: usize = 250_000;
 const MAX_EXPANDED_PATH_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -1188,6 +1426,7 @@ fn measure_expansion(
     directories: &HashMap<Digest, reapi::Directory>,
     measured: &mut HashMap<Digest, ExpansionSize>,
     visiting: &mut HashSet<Digest>,
+    max_nodes: usize,
 ) -> Result<ExpansionSize, StagingError> {
     if let Some(size) = measured.get(&digest) {
         return Ok(*size);
@@ -1218,7 +1457,7 @@ fn measure_expansion(
             .path_bytes
             .checked_add(name.len())
             .ok_or_else(expansion_error)?;
-        if size.nodes > MAX_EXPANDED_NODES || size.path_bytes > MAX_EXPANDED_PATH_BYTES {
+        if size.nodes > max_nodes || size.path_bytes > MAX_EXPANDED_PATH_BYTES {
             return Err(expansion_error());
         }
     }
@@ -1231,7 +1470,8 @@ fn measure_expansion(
             field: "directory.digest",
             source,
         })?;
-        let child_size = measure_expansion(child_digest, directories, measured, visiting)?;
+        let child_size =
+            measure_expansion(child_digest, directories, measured, visiting, max_nodes)?;
         size.nodes = size
             .nodes
             .checked_add(child_size.nodes)
@@ -1250,7 +1490,7 @@ fn measure_expansion(
             .and_then(|bytes| bytes.checked_add(prefix_bytes))
             .ok_or_else(expansion_error)?;
         size.depth = size.depth.max(child_size.depth + 1);
-        if size.nodes > MAX_EXPANDED_NODES || size.path_bytes > MAX_EXPANDED_PATH_BYTES {
+        if size.nodes > max_nodes || size.path_bytes > MAX_EXPANDED_PATH_BYTES {
             return Err(expansion_error());
         }
         if size.depth > MAX_TREE_DEPTH {
@@ -1267,6 +1507,7 @@ fn measure_expansion(
 fn build_inventory(
     root_digest: Digest,
     dir_map: &HashMap<Digest, reapi::Directory>,
+    max_nodes: usize,
 ) -> Result<TreeInventory, StagingError> {
     struct Frame<'a> {
         digest: Digest,
@@ -1283,6 +1524,7 @@ fn build_inventory(
         dir_map,
         &mut HashMap::new(),
         &mut HashSet::new(),
+        max_nodes,
     )?;
 
     let root_dir = dir_map
@@ -1717,7 +1959,7 @@ fn record_missing(missing: &mut Vec<Digest>, digest: Digest) {
 }
 
 #[allow(deprecated)]
-fn output_parent_dirs(
+pub(crate) fn output_parent_dirs(
     working_dir: &Path,
     command: &reapi::Command,
 ) -> Result<Vec<PathBuf>, StagingError> {
@@ -2009,6 +2251,7 @@ mod tests {
             download_concurrency: NonZeroUsize::new(8).expect("8 is non-zero"),
             tree_cache_min_files: NonZeroUsize::new(min_files).expect("min_files non-zero"),
             directory_cache_budget: NonZeroBytes::mib(8),
+            ..StageConfig::default()
         }
     }
 
@@ -2571,9 +2814,76 @@ mod tests {
             ..Default::default()
         };
         let digest = Digest::from_bytes(&directory.encode_to_vec());
-        let inventory = super::build_inventory(digest, &HashMap::from([(digest, directory)]))?;
+        let directories = HashMap::from([(digest, directory)]);
+        let inventory = super::build_inventory(digest, &directories, 20_001)?;
         assert_eq!(inventory.files.len(), 20_000);
+        assert!(matches!(
+            super::build_inventory(digest, &directories, 20_000),
+            Err(StagingError::InvalidTree { .. })
+        ));
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn eager_and_lazy_share_the_input_node_limit() -> TestResult {
+        use std::io::ErrorKind;
+        use std::time::Duration;
+
+        use gang_clock::{Clock as _, TestClock};
+        use gang_config::WorkerConfig;
+        use gang_types::WorkerLifetime;
+
+        use crate::vfs_broker::{LeaseTransfers, ReapPolicy};
+        use crate::vfs_capacity::LeaseSlots;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let tmp = TempDir::new()?;
+            let slow = MemoryContentStore::new();
+            let root = make_dir(&slow, vec![("file", Digest::EMPTY, false)], vec![], vec![])?;
+            let command = reapi::Command { arguments: vec!["unused".into()], ..Default::default() };
+            let action = reapi::Action {
+                command_digest: Some(to_proto(&store_proto(&slow, &command))?),
+                input_root_digest: Some(to_proto(&root)?),
+                ..Default::default()
+            };
+            let attempt = AttemptId::generate()?;
+            let assign = make_assign(attempt.as_str(), store_proto(&slow, &action), Some(&action), Some(&command))?;
+            let tiered = Tiered::new(open_test_cas(tmp.path(), 1024 * 1024).await?, slow);
+            let directories = DirectoryCache::new(NonZeroBytes::mib(1));
+            let vfs = WorkerConfig::default().vfs;
+            let slots = LeaseSlots::new(None, &vfs, 1_000, WorkerLifetime::LongLived)?;
+            let transfers = Arc::new(LeaseTransfers::new(1, slots, &vfs, NonZeroUsize::MIN, ReapPolicy::default()));
+            let missing_entrypoint = tmp.path().join("absent-supervisor");
+            for nodes in [1, 2] {
+                let worker = WorkerConfig {
+                    max_input_tree_nodes: NonZeroUsize::new(nodes),
+                    ..WorkerConfig::default()
+                };
+                let config = StageConfig::from_worker_config(&worker);
+                let eager_root = tmp.path().join(format!("eager-{nodes}"));
+                let lazy_root = tmp.path().join(format!("lazy-{nodes}"));
+                fs::create_dir(&eager_root)?;
+                fs::create_dir(&lazy_root)?;
+                let eager = stage_attempt(&assign, &eager_root, &tiered, None, &directories, None, &config).await;
+                let clock = TestClock::default();
+                let deadline = clock.wall() + Duration::from_secs(5);
+                let lazy = super::stage_lazy_in_worker(
+                    &assign, &lazy_root, &missing_entrypoint, &tiered, &directories, None,
+                    &config, &BlockingScope::new(), transfers.admit().unwrap(), &vfs,
+                    clock, deadline, &mut None,
+                ).await;
+                if nodes == 1 {
+                    assert!(matches!(eager, Err(StagingError::InvalidTree { .. })), "eager: {eager:?}");
+                    assert!(matches!(lazy, Err(StagingError::InvalidTree { .. })), "lazy: {lazy:?}");
+                    assert!(!lazy_root.join(attempt.as_str()).exists());
+                } else {
+                    assert!(eager?.work_dir().join("file").is_file());
+                    assert!(matches!(&lazy, Err(StagingError::Io { path, source }) if path == &missing_entrypoint && source.kind() == ErrorKind::NotFound), "lazy did not reach supervisor startup: {lazy:?}");
+                }
+            }
+            Ok(())
+        }).await?
     }
 
     #[test]
@@ -2607,7 +2917,11 @@ mod tests {
             map.insert(root, directory);
         }
         assert!(matches!(
-            super::build_inventory(root, &map),
+            super::build_inventory(
+                root,
+                &map,
+                StageConfig::default().max_input_tree_nodes.get()
+            ),
             Err(StagingError::InvalidTree { .. })
         ));
         Ok(())
@@ -2628,6 +2942,7 @@ mod tests {
                 min_files: 2,
                 max_trees: 16,
                 tree_pin_percent: Percent::from_percent(50),
+                ..TreeCacheConfig::default()
             },
         )
         .await?;
@@ -2752,6 +3067,7 @@ mod tests {
                 min_files: 2,
                 max_trees: 16,
                 tree_pin_percent: Percent::from_percent(50),
+                ..TreeCacheConfig::default()
             },
         )
         .await?;
@@ -2857,6 +3173,7 @@ mod tests {
                 min_files: 1,
                 max_trees: 128,
                 tree_pin_percent: Percent::from_percent(50),
+                ..TreeCacheConfig::default()
             },
         )
         .await?;
@@ -2925,6 +3242,7 @@ mod tests {
                 min_files: 1,
                 max_trees: 1,
                 tree_pin_percent: Percent::from_percent(50),
+                ..TreeCacheConfig::default()
             },
         )
         .await?;
@@ -3182,6 +3500,7 @@ mod tests {
                 min_files: 2,
                 max_trees: 16,
                 tree_pin_percent: Percent::from_percent(50),
+                ..TreeCacheConfig::default()
             },
         )
         .await?;

@@ -13,7 +13,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::num::NonZeroUsize;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
@@ -28,7 +28,7 @@ use gang_clock::{Clock, Timestamp};
 use gang_config::WorkerConfig;
 use gang_reapi::build::bazel::remote::execution::v2 as reapi;
 use gang_reapi::to_proto;
-use gang_spi::{ActionStore, BlobStream, ContentStore, PortError};
+use gang_spi::{ActionStore, BlobStream, ContentStore, PortError, Subject};
 use gang_types::Digest;
 use prost::Message as _;
 use rustix::fs::{self as fd_fs, AtFlags, Dir, FileType, Mode, OFlags};
@@ -40,6 +40,7 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Maximum descriptor-anchored output directory traversal depth.
 const MAX_OUTPUT_DEPTH: usize = 256;
+const INHERITED_CHECK_BATCH: usize = 256;
 
 /// Default concurrent slow-store blob uploads when not overridden.
 const DEFAULT_UPLOAD_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(64).expect("64 is non-zero");
@@ -191,6 +192,7 @@ struct RootContext {
     canonical_work_dir: PathBuf,
     lexical_work_dir: PathBuf,
     cwd_rel_to_work: PathBuf,
+    resolve_host_aliases: bool,
 }
 
 impl RootContext {
@@ -204,6 +206,42 @@ impl RootContext {
         // component below the opened work root is resolved without following symlinks.
         let work_fd = fd_fs::open(work_dir, directory_flags(), Mode::empty())
             .map_err(|source| output_io(work_dir, source))?;
+        Self::from_root(
+            work_dir,
+            working_dir,
+            work_fd.as_fd(),
+            canonical_work_dir,
+            lexical_work_dir,
+            true,
+        )
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn at(root: BorrowedFd<'_>, work_dir: &Path, working_dir: &Path) -> Result<Self, UploadError> {
+        if !work_dir.is_absolute() {
+            return Err(UploadError::InvalidPath {
+                path: work_dir.display().to_string(),
+                reason: "work root must be absolute",
+            });
+        }
+        Self::from_root(
+            work_dir,
+            working_dir,
+            root,
+            work_dir.to_path_buf(),
+            work_dir.to_path_buf(),
+            false,
+        )
+    }
+
+    fn from_root(
+        work_dir: &Path,
+        working_dir: &Path,
+        root: BorrowedFd<'_>,
+        canonical_work_dir: PathBuf,
+        lexical_work_dir: PathBuf,
+        resolve_host_aliases: bool,
+    ) -> Result<Self, UploadError> {
         let cwd_rel_to_work = working_dir
             .strip_prefix(work_dir)
             .map_err(|_| UploadError::InvalidPath {
@@ -211,12 +249,13 @@ impl RootContext {
                 reason: "working directory is outside work root",
             })?
             .to_path_buf();
-        let working_fd = open_directory_path(&work_fd, &cwd_rel_to_work)?;
+        let working_fd = open_directory_path(root, &cwd_rel_to_work)?;
         Ok(Self {
             working_fd,
             canonical_work_dir,
             lexical_work_dir,
             cwd_rel_to_work,
+            resolve_host_aliases,
         })
     }
 
@@ -244,6 +283,9 @@ impl RootContext {
             .ok()
             .map(Path::to_path_buf)
             .or_else(|| {
+                if !self.resolve_host_aliases {
+                    return None;
+                }
                 canonicalize_longest_existing_prefix(&normalized_abs).and_then(|canon| {
                     canon
                         .strip_prefix(&self.canonical_work_dir)
@@ -285,6 +327,7 @@ struct FileCollector<'a, F, S> {
     #[cfg(test)]
     before_hash: Option<Arc<dyn Fn() + Send + Sync>>,
     files: Vec<CollectedFile>,
+    inherited: Vec<Digest>,
     pending: Vec<OpenedFile>,
     counted_inodes: HashSet<(u64, u64)>,
     cas_shared_bytes: u64,
@@ -308,6 +351,7 @@ where
             #[cfg(test)]
             before_hash,
             files: Vec::new(),
+            inherited: Vec::new(),
             pending: Vec::with_capacity(config.hash_concurrency.get()),
             counted_inodes: HashSet::new(),
             cas_shared_bytes: 0,
@@ -336,6 +380,32 @@ where
         if self.pending.len() == self.config.hash_concurrency.get() {
             self.flush().await?;
         }
+        Ok(index)
+    }
+
+    async fn push_inherited(
+        &mut self,
+        path: PathBuf,
+        file: &reapi::FileNode,
+    ) -> Result<usize, UploadError> {
+        let proto = file.digest.as_ref().ok_or_else(|| {
+            output_io(
+                &path,
+                io::Error::new(io::ErrorKind::InvalidData, "lower file has no digest"),
+            )
+        })?;
+        let digest = gang_reapi::from_proto(proto)?;
+        self.flush().await?;
+        let index = self.files.len();
+        self.files.push(CollectedFile {
+            abs_path: path,
+            executable: file.is_executable,
+            size: digest.size(),
+            dev: 0,
+            ino: 0,
+            digest,
+        });
+        self.inherited.push(digest);
         Ok(index)
     }
 
@@ -509,6 +579,102 @@ where
 {
     let upload_start = clock.wall();
     let roots = RootContext::new(input.work_dir, input.working_dir)?;
+    let action_digest = input.action_digest;
+    let cacheable = input.exit_code == 0 && !input.do_not_cache;
+    let mut outcome = collect_outputs_inner(
+        input,
+        roots,
+        None,
+        upload_start,
+        tiered,
+        clock,
+        config,
+        blocking,
+        #[cfg(test)]
+        before_hash,
+    )
+    .await?;
+    if cacheable && let Some(store) = action_store {
+        store
+            .put(
+                action_digest,
+                Bytes::from(outcome.action_result.encode_to_vec()),
+            )
+            .await?;
+        outcome.cached_action_result = true;
+    }
+    Ok(outcome)
+}
+
+pub(crate) struct MountedOutputs<'a> {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) merged: BorrowedFd<'a>,
+    pub(crate) upper: BorrowedFd<'a>,
+    pub(crate) lower_root: Digest,
+    pub(crate) lower_dirs: &'a HashMap<Digest, reapi::Directory>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) async fn collect_mounted_outputs_with_scope<F, S>(
+    input: UploadInput<'_>,
+    layers: MountedOutputs<'_>,
+    tiered: &Tiered<F, S>,
+    clock: &dyn Clock,
+    config: &UploadConfig,
+    blocking: &BlockingScope,
+) -> Result<UploadOutcome, UploadError>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
+    let upload_start = clock.wall();
+    let merged = layers
+        .merged
+        .try_clone_to_owned()
+        .map_err(|source| output_io(input.work_dir, source))?;
+    let work_dir = input.work_dir.to_path_buf();
+    let working_dir = input.working_dir.to_path_buf();
+    let error_path = work_dir.clone();
+    let roots = blocking
+        .run(move |cancelled| {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(UploadError::Cancelled);
+            }
+            RootContext::at(merged.as_fd(), &work_dir, &working_dir)
+        })
+        .await
+        .map_err(|source| output_io(&error_path, source))??;
+    collect_outputs_inner(
+        input,
+        roots,
+        Some(&layers),
+        upload_start,
+        tiered,
+        clock,
+        config,
+        blocking,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[allow(deprecated, clippy::too_many_arguments)]
+async fn collect_outputs_inner<F, S>(
+    input: UploadInput<'_>,
+    roots: RootContext,
+    layers: Option<&MountedOutputs<'_>>,
+    upload_start: Timestamp,
+    tiered: &Tiered<F, S>,
+    clock: &dyn Clock,
+    config: &UploadConfig,
+    blocking: &BlockingScope,
+    #[cfg(test)] before_hash: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<UploadOutcome, UploadError>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
     let use_output_paths = !input.command.output_paths.is_empty();
 
     let mut collector = FileCollector::new(
@@ -526,6 +692,7 @@ where
         input.command,
         input.working_dir,
         &roots,
+        layers,
         use_output_paths,
         &mut collector,
         &mut top_files,
@@ -539,6 +706,17 @@ where
     let stderr_plan =
         plan_stdio(input.stderr, config.inline_stdio_max_bytes, &mut collector).await?;
     collector.flush().await?;
+    if !collector.inherited.is_empty() {
+        collector.inherited.sort_unstable();
+        collector.inherited.dedup();
+        let mut missing = Vec::new();
+        for batch in collector.inherited.chunks(INHERITED_CHECK_BATCH) {
+            tiered.slow().find_missing(batch, &mut missing).await?;
+            if let Some(digest) = missing.first() {
+                return Err(PortError::NotFound(Subject::Blob(*digest)).into());
+            }
+        }
+    }
     let files = &collector.files;
 
     let BuiltDirectories {
@@ -577,22 +755,10 @@ where
         clock.wall(),
     )?;
 
-    let cached_action_result = if input.exit_code == 0 && !input.do_not_cache {
-        if let Some(store) = action_store {
-            let encoded = Bytes::from(action_result.encode_to_vec());
-            store.put(input.action_digest, encoded).await?;
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
     Ok(UploadOutcome {
         action_result,
         cas_shared_bytes: collector.cas_shared_bytes,
-        cached_action_result,
+        cached_action_result: false,
     })
 }
 
@@ -740,7 +906,7 @@ fn output_io(path: &Path, source: impl Into<io::Error>) -> UploadError {
     }
 }
 
-fn open_directory_path(root: &OwnedFd, path: &Path) -> Result<OwnedFd, UploadError> {
+fn open_directory_path(root: impl std::os::fd::AsFd, path: &Path) -> Result<OwnedFd, UploadError> {
     let mut directory = fd_fs::openat(root, ".", directory_flags(), Mode::empty())
         .map_err(|source| output_io(path, source))?;
     for component in path.components() {
@@ -763,16 +929,96 @@ fn open_directory_path(root: &OwnedFd, path: &Path) -> Result<OwnedFd, UploadErr
     Ok(directory)
 }
 
+async fn scoped_directory(
+    root: BorrowedFd<'_>,
+    path: &Path,
+    blocking: Option<&BlockingScope>,
+) -> Result<OwnedFd, UploadError> {
+    let Some(blocking) = blocking else {
+        return open_directory_path(root, path);
+    };
+    let root = root
+        .try_clone_to_owned()
+        .map_err(|source| output_io(path, source))?;
+    let path = path.to_path_buf();
+    let diagnostic = path.clone();
+    blocking
+        .run(move |cancelled| {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(UploadError::Cancelled);
+            }
+            open_directory_path(&root, &path)
+        })
+        .await
+        .map_err(|source| output_io(&diagnostic, source))?
+}
+
+async fn scoped_output(
+    directory: BorrowedFd<'_>,
+    name: &Path,
+    diagnostic: &Path,
+    blocking: Option<&BlockingScope>,
+) -> Result<Option<OpenOutput>, UploadError> {
+    let Some(blocking) = blocking else {
+        return open_output(directory, name, diagnostic, false);
+    };
+    let directory = directory
+        .try_clone_to_owned()
+        .map_err(|source| output_io(diagnostic, source))?;
+    let name = name.to_path_buf();
+    let path = diagnostic.to_path_buf();
+    let error_path = path.clone();
+    blocking
+        .run(move |cancelled| {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(UploadError::Cancelled);
+            }
+            open_output(directory.as_fd(), &name, &path, true)
+        })
+        .await
+        .map_err(|source| output_io(&error_path, source))?
+}
+
+fn directory_names(
+    fd: BorrowedFd<'_>,
+    path: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<String>, UploadError> {
+    let listing_fd = fd_fs::openat(fd, ".", directory_flags(), Mode::empty())
+        .map_err(|source| output_io(path, source))?;
+    let mut directory = Dir::new(listing_fd).map_err(|source| output_io(path, source))?;
+    let mut names = Vec::new();
+    while let Some(entry) = directory.read() {
+        if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::Acquire)) {
+            return Err(UploadError::Cancelled);
+        }
+        let entry = entry.map_err(|source| output_io(path, source))?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let name = name.to_str().map_err(|_| UploadError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "output filename is not valid UTF-8",
+        })?;
+        names.push(name.to_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
 enum OpenOutput {
     Symlink(PathBuf),
     File(File),
+    InheritedOrUpper,
     Directory(OwnedFd),
 }
 
 fn open_output(
-    directory: &OwnedFd,
+    directory: BorrowedFd<'_>,
     name: &Path,
     diagnostic: &Path,
+    metadata_only: bool,
 ) -> Result<Option<OpenOutput>, UploadError> {
     let stat = match fd_fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
@@ -791,6 +1037,7 @@ fn open_output(
             fd_fs::openat(directory, name, directory_flags(), Mode::empty())
                 .map_err(|source| output_io(diagnostic, source))?,
         ),
+        FileType::RegularFile if metadata_only => OpenOutput::InheritedOrUpper,
         FileType::RegularFile => {
             // NONBLOCK prevents a concurrent replacement with a FIFO from blocking the worker.
             let fd = fd_fs::openat(
@@ -833,6 +1080,7 @@ async fn collect_declared_outputs<F, S>(
     command: &reapi::Command,
     working_dir: &Path,
     roots: &RootContext,
+    layers: Option<&MountedOutputs<'_>>,
     use_output_paths: bool,
     collector: &mut FileCollector<'_, F, S>,
     top_files: &mut Vec<TopLevelFile>,
@@ -843,6 +1091,7 @@ where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
     S: ContentStore,
 {
+    let metadata_scope = layers.map(|_| collector.blocking);
     let declarations = if use_output_paths {
         vec![(&command.output_paths, DeclaredOutputKind::Any)]
     } else {
@@ -859,7 +1108,9 @@ where
             }
             let rel = validate_output_path(raw, expected == DeclaredOutputKind::Directory)?;
             let parent = rel.parent().unwrap_or_else(|| Path::new(""));
-            let directory = match open_directory_path(&roots.working_fd, parent) {
+            let directory = match scoped_directory(roots.working_fd.as_fd(), parent, metadata_scope)
+                .await
+            {
                 Ok(fd) => fd,
                 Err(UploadError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
                     continue;
@@ -868,7 +1119,8 @@ where
             };
             let name = rel.file_name().map_or_else(|| Path::new("."), Path::new);
             let abs = working_dir.join(&rel);
-            let Some(output) = open_output(&directory, name, &abs)? else {
+            let Some(output) = scoped_output(directory.as_fd(), name, &abs, metadata_scope).await?
+            else {
                 continue;
             };
             match output {
@@ -884,8 +1136,25 @@ where
                         file_index: idx,
                     });
                 }
+                OpenOutput::InheritedOrUpper if expected != DeclaredOutputKind::Directory => {
+                    let idx = collect_mounted_file(
+                        layers.ok_or_else(|| {
+                            output_io(&rel, io::Error::other("mounted output without layers"))
+                        })?,
+                        roots,
+                        &rel,
+                        abs,
+                        collector,
+                    )
+                    .await?;
+                    top_files.push(TopLevelFile {
+                        rel_path: raw.clone(),
+                        file_index: idx,
+                    });
+                }
                 OpenOutput::Directory(fd) if expected != DeclaredOutputKind::File => {
-                    let tree = walk_output_directory(&fd, &rel, roots, collector, 0).await?;
+                    let tree =
+                        walk_output_directory(&fd, &rel, roots, layers, collector, 0).await?;
                     top_dirs.push(TopLevelDir {
                         rel_path: raw.clone(),
                         tree,
@@ -916,6 +1185,7 @@ async fn walk_output_directory<F, S>(
     fd: &OwnedFd,
     dir_rel_to_cwd: &Path,
     roots: &RootContext,
+    layers: Option<&MountedOutputs<'_>>,
     collector: &mut FileCollector<'_, F, S>,
     depth: usize,
 ) -> Result<CollectedDirNode, UploadError>
@@ -930,27 +1200,25 @@ where
         });
     }
     let mut node = CollectedDirNode::new();
-    let listing_fd = fd_fs::openat(fd, ".", directory_flags(), Mode::empty())
-        .map_err(|source| output_io(dir_rel_to_cwd, source))?;
-    let mut directory = Dir::new(listing_fd).map_err(|source| output_io(dir_rel_to_cwd, source))?;
-    let mut names = Vec::new();
-    while let Some(entry) = directory.read() {
-        let entry = entry.map_err(|source| output_io(dir_rel_to_cwd, source))?;
-        let name = entry.file_name();
-        if name == c"." || name == c".." {
-            continue;
-        }
-        let name = name.to_str().map_err(|_| UploadError::InvalidPath {
-            path: dir_rel_to_cwd.display().to_string(),
-            reason: "output filename is not valid UTF-8",
-        })?;
-        names.push(name.to_owned());
-    }
-    drop(directory);
-    names.sort();
+    let metadata_scope = layers.map(|_| collector.blocking);
+    let names = if let Some(blocking) = metadata_scope {
+        let listing_fd = fd
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|source| output_io(dir_rel_to_cwd, source))?;
+        let path = dir_rel_to_cwd.to_path_buf();
+        blocking
+            .run(move |cancelled| directory_names(listing_fd.as_fd(), &path, Some(cancelled)))
+            .await
+            .map_err(|source| output_io(dir_rel_to_cwd, source))??
+    } else {
+        directory_names(fd.as_fd(), dir_rel_to_cwd, None)?
+    };
     for name in names {
         let rel = dir_rel_to_cwd.join(&name);
-        let Some(output) = open_output(fd, Path::new(&name), &rel)? else {
+        let Some(output) =
+            scoped_output(fd.as_fd(), Path::new(&name), &rel, metadata_scope).await?
+        else {
             continue;
         };
         match output {
@@ -962,11 +1230,25 @@ where
                 let idx = collector.push(rel, file).await?;
                 node.files.push((name, idx));
             }
+            OpenOutput::InheritedOrUpper => {
+                let idx = collect_mounted_file(
+                    layers.ok_or_else(|| {
+                        output_io(&rel, io::Error::other("mounted output without layers"))
+                    })?,
+                    roots,
+                    &rel,
+                    rel.clone(),
+                    collector,
+                )
+                .await?;
+                node.files.push((name, idx));
+            }
             OpenOutput::Directory(child) => {
                 let subtree = Box::pin(walk_output_directory(
                     &child,
                     &rel,
                     roots,
+                    layers,
                     collector,
                     depth + 1,
                 ))
@@ -976,6 +1258,120 @@ where
         }
     }
     Ok(node)
+}
+
+async fn collect_mounted_file<F, S>(
+    layers: &MountedOutputs<'_>,
+    roots: &RootContext,
+    rel: &Path,
+    diagnostic: PathBuf,
+    collector: &mut FileCollector<'_, F, S>,
+) -> Result<usize, UploadError>
+where
+    F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
+    S: ContentStore,
+{
+    let path = join_rel(&roots.cwd_rel_to_work, rel);
+    if let Some(file) = open_upper_file(layers.upper, &path, collector.blocking).await? {
+        return collector.push(diagnostic, file).await;
+    }
+    collector
+        .push_inherited(diagnostic, lower_output(layers, &path)?)
+        .await
+}
+
+async fn open_upper_file(
+    upper: BorrowedFd<'_>,
+    path: &Path,
+    blocking: &BlockingScope,
+) -> Result<Option<File>, UploadError> {
+    let upper = upper
+        .try_clone_to_owned()
+        .map_err(|source| output_io(path, source))?;
+    let job_path = path.to_path_buf();
+    blocking
+        .run(move |cancelled| {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(UploadError::Cancelled);
+            }
+            let parent = job_path.parent().unwrap_or_else(|| Path::new(""));
+            let directory = match open_directory_path(&upper, parent) {
+                Ok(fd) => fd,
+                Err(UploadError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            let name = job_path.file_name().ok_or_else(|| {
+                output_io(
+                    &job_path,
+                    io::Error::new(io::ErrorKind::InvalidInput, "missing filename"),
+                )
+            })?;
+            let fd = match fd_fs::openat(
+                &directory,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(source) => return Err(output_io(&job_path, source)),
+            };
+            let stat = fd_fs::fstat(&fd).map_err(|source| output_io(&job_path, source))?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(UploadError::OutputKindMismatch {
+                    path: job_path.display().to_string(),
+                    expected: "regular file",
+                    actual: "non-regular file",
+                });
+            }
+            Ok(Some(File::from(fd)))
+        })
+        .await
+        .map_err(|source| output_io(path, source))?
+}
+
+fn lower_output<'a>(
+    layers: &MountedOutputs<'a>,
+    path: &Path,
+) -> Result<&'a reapi::FileNode, UploadError> {
+    let invalid = |reason| output_io(path, io::Error::new(io::ErrorKind::InvalidData, reason));
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("empty lower file path"))?;
+    let name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or_else(|| invalid("invalid lower filename"))?;
+    let mut directory = layers
+        .lower_dirs
+        .get(&layers.lower_root)
+        .ok_or_else(|| invalid("missing lower root directory"))?;
+    for component in parent.components() {
+        let Component::Normal(name) = component else {
+            return Err(invalid("invalid lower path"));
+        };
+        let name = name
+            .to_str()
+            .ok_or_else(|| invalid("invalid lower directory name"))?;
+        let child = directory
+            .directories
+            .iter()
+            .find(|child| child.name == name)
+            .and_then(|child| child.digest.as_ref())
+            .ok_or_else(|| invalid("lower directory missing or wrong type"))?;
+        let digest = gang_reapi::from_proto(child)?;
+        directory = layers
+            .lower_dirs
+            .get(&digest)
+            .ok_or_else(|| invalid("lower directory digest missing"))?;
+    }
+    directory
+        .files
+        .iter()
+        .find(|file| file.name == name)
+        .ok_or_else(|| invalid("lower file missing or wrong type"))
 }
 
 async fn plan_stdio<F, S>(
@@ -1776,6 +2172,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mounted_outputs_use_upper_and_inherited_metadata() -> TestResult {
+        use std::os::fd::AsFd as _;
+
+        let tmp = TempDir::new()?;
+        let merged = tmp.path().join("merged");
+        let upper = tmp.path().join("upper");
+        let logical = tmp.path().join("logical");
+        fs::create_dir_all(merged.join("cwd/out/deep"))?;
+        fs::create_dir_all(upper.join("cwd/out"))?;
+        fs::write(merged.join("cwd/top"), b"wrong merged top")?;
+        fs::write(merged.join("cwd/out/local"), b"wrong merged local")?;
+        fs::write(merged.join("cwd/out/deep/inherited"), b"must not read")?;
+        fs::write(upper.join("cwd/top"), b"upper top")?;
+        fs::write(upper.join("cwd/out/local"), b"upper local")?;
+        let merged_fd = fs::File::open(&merged)?;
+        let upper_fd = fs::File::open(&upper)?;
+        let inherited = Digest::from_bytes(b"inherited bytes");
+        let mut lower = reapi::Directory {
+            files: vec![reapi::FileNode {
+                name: "inherited".into(),
+                digest: Some(gang_reapi::to_proto(&inherited)?),
+                is_executable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut dirs = std::collections::HashMap::new();
+        for name in ["deep", "out", "cwd"] {
+            let digest = Digest::from_bytes(&lower.encode_to_vec());
+            dirs.insert(digest, lower);
+            lower = reapi::Directory {
+                directories: vec![reapi::DirectoryNode {
+                    name: name.into(),
+                    digest: Some(gang_reapi::to_proto(&digest)?),
+                }],
+                ..Default::default()
+            };
+        }
+        let root_digest = Digest::from_bytes(&lower.encode_to_vec());
+        dirs.insert(root_digest, lower);
+        let disk = DiskCas::open(
+            tmp.path().join("cas"),
+            1024 * 1024,
+            ScratchLedger::new(tmp.path().to_owned()),
+        )
+        .await?;
+        let slow = MemoryContentStore::new();
+        slow.write(
+            inherited,
+            BlobStream::from_bytes(Bytes::from_static(b"inherited bytes")),
+        )
+        .await?;
+        let tiered = Tiered::new(disk, slow.clone());
+        let command = reapi::Command {
+            output_paths: vec!["top".into(), "out".into()],
+            ..Default::default()
+        };
+        let clock = TestClock::new(Timestamp::from_unix_millis(1_000));
+        let collect = async || {
+            super::collect_mounted_outputs_with_scope(
+                UploadInput {
+                    action_digest: Digest::from_bytes(b"action"),
+                    do_not_cache: false,
+                    exit_code: 0,
+                    command: &command,
+                    work_dir: &logical,
+                    working_dir: &logical.join("cwd"),
+                    stdout: None,
+                    stderr: None,
+                    timing: ExecutionTiming::default(),
+                },
+                super::MountedOutputs {
+                    merged: merged_fd.as_fd(),
+                    upper: upper_fd.as_fd(),
+                    lower_root: root_digest,
+                    lower_dirs: &dirs,
+                },
+                &tiered,
+                &clock,
+                &test_config(),
+                &BlockingScope::new(),
+            )
+            .await
+        };
+        let outcome = collect().await?;
+        assert_mounted_collection(&slow, &outcome.action_result, inherited)?;
+        assert!(slow.remove(inherited).is_some());
+        let failure = collect().await;
+        assert!(
+            matches!(failure, Err(UploadError::Store(PortError::NotFound(gang_spi::Subject::Blob(digest)))) if digest == inherited)
+        );
+        Ok(())
+    }
+
+    fn assert_mounted_collection(
+        slow: &MemoryContentStore,
+        result: &reapi::ActionResult,
+        inherited: Digest,
+    ) -> TestResult {
+        let top = &result.output_files[0];
+        assert_eq!(
+            from_proto(top.digest.as_ref().ok_or("missing top digest")?)?,
+            Digest::from_bytes(b"upper top")
+        );
+        let tree_digest = from_proto(
+            result.output_directories[0]
+                .tree_digest
+                .as_ref()
+                .ok_or("missing tree digest")?,
+        )?;
+        let tree = reapi::Tree::decode(slow.get_bytes(tree_digest).ok_or("missing tree")?)?;
+        let tree_root = tree.root.ok_or("missing root")?;
+        let files: BTreeMap<_, _> = tree_root
+            .files
+            .iter()
+            .map(|file| (file.name.as_str(), file))
+            .collect();
+        assert_eq!(
+            from_proto(
+                files["local"]
+                    .digest
+                    .as_ref()
+                    .ok_or("missing local digest")?
+            )?,
+            Digest::from_bytes(b"upper local")
+        );
+        let inherited_file = tree
+            .children
+            .iter()
+            .flat_map(|directory| &directory.files)
+            .find(|file| file.name == "inherited")
+            .ok_or("missing inherited file")?;
+        assert_eq!(
+            from_proto(
+                inherited_file
+                    .digest
+                    .as_ref()
+                    .ok_or("missing inherited digest")?
+            )?,
+            inherited
+        );
+        assert!(inherited_file.is_executable);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn uploads_files_empty_dirs_tree_symlinks_and_caches_only_zero_exit() -> TestResult {
         let tmp = TempDir::new()?;
         let work_dir = tmp.path().join("attempt/work");
@@ -2303,6 +2845,8 @@ mod tests {
 
     #[tokio::test]
     async fn uploads_verified_handles_after_output_paths_are_replaced() -> TestResult {
+        use std::os::fd::AsFd as _;
+
         let tmp = TempDir::new()?;
         let work = tmp.path().join("work");
         let outside = tmp.path().join("outside");
@@ -2313,9 +2857,10 @@ mod tests {
         let roots = super::RootContext::new(&work, &work)?;
         let directory = super::open_directory_path(&roots.working_fd, std::path::Path::new("out"))?;
         let Some(super::OpenOutput::File(file)) = super::open_output(
-            &directory,
+            directory.as_fd(),
             std::path::Path::new("data"),
             &work.join("out/data"),
+            false,
         )?
         else {
             return Err("expected verified file descriptor".into());

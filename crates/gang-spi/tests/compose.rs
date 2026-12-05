@@ -17,13 +17,13 @@ use gang_spi::{
     ApiRequestBody, ApiResponseBody, ApiService, Authenticated, AuthenticationPort, BlobStream,
     BuildError, ByteRange, CacheStorePort, CertificateSignerPort, ContentStore,
     ControllerConnections, ControllerEndpoints, ControllerReady, ControllerSpec, ControllerStores,
-    ExpiringRecordPort, FleetInstance, FleetSupply, GateDecision, Listening, LoginPort,
-    LoginRequest, LoginSupport, NetworkAccess, NodeLifecyclePort, Peer, Plugin, PluginContext,
-    PortError, PreemptionNotice, ProofVerifierPort, ProvisionerPort, RecordId, RecordKey,
-    RecordKind, RecordVersion, Rejection, RequestGate, RequestScope, SchedulerPort,
+    EagerAttempt, ExpiringRecordPort, FleetInstance, FleetSupply, GateDecision, Listening,
+    LoginPort, LoginRequest, LoginSupport, NetworkAccess, NodeLifecyclePort, Peer, Plugin,
+    PluginContext, PortError, PreemptionNotice, ProofVerifierPort, ProvisionerPort, RecordId,
+    RecordKey, RecordKind, RecordVersion, Rejection, RequestGate, RequestScope, SchedulerPort,
     SchedulerSnapshot, Scheme, ScratchVolumePort, SignatureAlgorithm, StateRepositoryPort,
     StoreAccess, StoreKind, Subject, WorkerSpec, WorkerStores, WorkerTls, WorkloadCredentialPort,
-    full_body,
+    Workspace, full_body,
 };
 use gang_testkit::must_ready as ready;
 use gang_types::{
@@ -262,7 +262,9 @@ fn execute(sandbox: &Sandbox) -> Result<ActionExecutionOutcome, Box<dyn Error>> 
         command: gang_spi::ActionCommand::from_argv(&argv).ok_or("empty argv")?,
         launcher: &[],
         environment: &[],
-        action_directory: Path::new("/work"),
+        workspace: Workspace::Eager(EagerAttempt {
+            root: Path::new("/work"),
+        }),
         working_directory: Path::new("/work"),
         read_only_trees: &[],
         ephemeral_dirs: &[],
@@ -736,6 +738,7 @@ fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
         work_directory: PathBuf::from("/work"),
         fast_cas_directory: PathBuf::from("/work/cas"),
         fast_cas_budget: Bytes::new(1024),
+        input_trees: gang_config::InputTrees::Bind,
         trees_directory: None,
         entrypoint: PathBuf::from("/usr/bin/gang"),
         retirement_marker: None,
@@ -858,6 +861,8 @@ fn sandbox_builds_the_selected_plugin_and_dispatches_by_variant() -> Result<(), 
     assert_eq!(boxed.environment().as_str(), "host:test");
     assert!(!direct.supports_tree_cache());
     assert!(boxed.supports_tree_cache());
+    assert!(!direct.supports_lazy_inputs());
+    assert!(boxed.supports_lazy_inputs());
     assert_eq!(execute(&direct)?, ActionExecutionOutcome::Exited(5));
     assert_eq!(execute(&boxed)?, ActionExecutionOutcome::Exited(6));
     Ok(())

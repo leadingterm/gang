@@ -131,6 +131,9 @@ pub enum Rejection {
     /// The worker has entered retirement and cannot resume assignments.
     #[error("the worker is retiring")]
     WorkerRetiring,
+    /// The local worker cannot allocate space on its disk volume.
+    #[error("the local worker disk has insufficient space")]
+    DiskShortage,
     /// An attempt could not increase its own scratch reservation.
     #[error("the attempt needs {required_bytes} bytes of scratch")]
     AttemptScratchQuota {

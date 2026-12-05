@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt as _;
+use gang_config::WorkerConfig;
 use gang_reapi::build::bazel::remote::execution::v2::Directory;
 use gang_reapi::from_proto;
 use gang_spi::{ByteRange, ContentStore, PortError, Rejection};
@@ -36,12 +37,8 @@ use crate::lru::{BlobMode, CacheKey};
 use crate::pins::CasPin;
 use crate::tiered::{FetchOutcome, Tiered};
 
-const DEFAULT_MIN_FILES: usize = 512;
-const DEFAULT_MAX_TREES: usize = 256;
-const DEFAULT_TREE_PIN_PERCENT: u8 = 50;
 const DOT_TMP_DIR_NAME: &str = ".tmp";
 const MAX_TREE_DEPTH: usize = 256;
-const MAX_EXPANDED_NODES: usize = 250_000;
 const MAX_EXPANDED_PATH_BYTES: usize = 64 * 1024 * 1024;
 
 static TREE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -57,19 +54,28 @@ pub struct TreeCacheConfig {
     pub max_trees: usize,
     /// Percentage (`1..=100`) of [`DiskCas`] budget usable for distinct tree pins (default `50`).
     pub tree_pin_percent: Percent,
+    /// Maximum expanded input nodes, including the root.
+    pub max_input_tree_nodes: NonZeroUsize,
 }
 
 impl Default for TreeCacheConfig {
     fn default() -> Self {
-        Self {
-            min_files: DEFAULT_MIN_FILES,
-            max_trees: DEFAULT_MAX_TREES,
-            tree_pin_percent: Percent::from_percent(DEFAULT_TREE_PIN_PERCENT),
-        }
+        Self::from_worker_config(&WorkerConfig::default())
     }
 }
 
 impl TreeCacheConfig {
+    /// Uses the worker's tree cache settings and shared input-node limit.
+    #[must_use]
+    pub const fn from_worker_config(config: &WorkerConfig) -> Self {
+        Self {
+            min_files: config.tree_cache_min_files.get(),
+            max_trees: config.tree_cache_max_trees.get(),
+            tree_pin_percent: config.tree_pin_percent,
+            max_input_tree_nodes: config.max_input_tree_nodes(),
+        }
+    }
+
     /// Computes the maximum distinct `tree_pinned_bytes` allowed for `fast_cas_budget`.
     #[must_use]
     pub fn max_tree_pinned_bytes(&self, fast_cas_budget: u64) -> u64 {
@@ -481,7 +487,11 @@ impl TreeCache {
             return Ok(Some(lease));
         }
 
-        let plan = build_tree_plan(root, directories)?;
+        let plan = build_tree_plan(
+            root,
+            directories,
+            self.inner.config.max_input_tree_nodes.get(),
+        )?;
         if plan.files.len() < self.inner.config.min_files || self.inner.config.max_trees == 0 {
             return Ok(None);
         }
@@ -514,7 +524,11 @@ impl TreeCache {
             return Ok(Some(lease));
         }
 
-        let plan = build_tree_plan(root, directories)?;
+        let plan = build_tree_plan(
+            root,
+            directories,
+            self.inner.config.max_input_tree_nodes.get(),
+        )?;
         if plan.files.len() < self.inner.config.min_files || self.inner.config.max_trees == 0 {
             return Ok(None);
         }
@@ -669,6 +683,7 @@ fn measure_expansion(
     directories: &HashMap<Digest, Directory>,
     memo: &mut HashMap<Digest, Expansion>,
     visiting: &mut HashSet<Digest>,
+    max_nodes: usize,
 ) -> Result<Expansion, PortError> {
     if let Some(&expansion) = memo.get(&digest) {
         return Ok(expansion);
@@ -713,7 +728,8 @@ fn measure_expansion(
         })?;
         let child_digest = from_proto(proto)
             .map_err(|err| PortError::rejected(Rejection::MalformedRequest, err))?;
-        let child_expansion = measure_expansion(child_digest, directories, memo, visiting)?;
+        let child_expansion =
+            measure_expansion(child_digest, directories, memo, visiting, max_nodes)?;
         expansion.nodes = expansion
             .nodes
             .checked_add(child_expansion.nodes)
@@ -731,11 +747,11 @@ fn measure_expansion(
             .and_then(|bytes| bytes.checked_add(prefix_bytes))
             .ok_or_else(expansion_limit)?;
         expansion.depth = expansion.depth.max(child_expansion.depth + 1);
-        if expansion.nodes > MAX_EXPANDED_NODES || expansion.path_bytes > MAX_EXPANDED_PATH_BYTES {
+        if expansion.nodes > max_nodes || expansion.path_bytes > MAX_EXPANDED_PATH_BYTES {
             return Err(expansion_limit());
         }
     }
-    if expansion.nodes > MAX_EXPANDED_NODES || expansion.path_bytes > MAX_EXPANDED_PATH_BYTES {
+    if expansion.nodes > max_nodes || expansion.path_bytes > MAX_EXPANDED_PATH_BYTES {
         return Err(expansion_limit());
     }
     if expansion.depth > MAX_TREE_DEPTH {
@@ -752,8 +768,15 @@ fn measure_expansion(
 fn build_tree_plan(
     root: Digest,
     directories: &HashMap<Digest, Directory>,
+    max_nodes: usize,
 ) -> Result<TreePlan, PortError> {
-    measure_expansion(root, directories, &mut HashMap::new(), &mut HashSet::new())?;
+    measure_expansion(
+        root,
+        directories,
+        &mut HashMap::new(),
+        &mut HashSet::new(),
+        max_nodes,
+    )?;
     let mut plan = TreePlan {
         dirs: Vec::new(),
         files: Vec::new(),
@@ -1414,7 +1437,9 @@ mod tests {
     #[test]
     fn rejects_exponential_dag_before_expanding_paths() {
         let (root, directories) = diamond_directories(30, 1);
-        let error = super::build_tree_plan(root, &directories).expect_err("exponential expansion");
+        let limit = TreeCacheConfig::default().max_input_tree_nodes.get();
+        let error =
+            super::build_tree_plan(root, &directories, limit).expect_err("exponential expansion");
         assert!(matches!(
             error,
             gang_spi::PortError::Rejected {
@@ -1433,9 +1458,10 @@ mod tests {
     #[test]
     fn limits_path_bytes_independently_of_node_count() {
         let (root, directories) = diamond_directories(16, 255);
-        assert!(super::build_tree_plan(root, &directories).is_err());
+        let limit = TreeCacheConfig::default().max_input_tree_nodes.get();
+        assert!(super::build_tree_plan(root, &directories, limit).is_err());
         let (root, directories) = diamond_directories(10, 1);
-        let plan = super::build_tree_plan(root, &directories).expect("bounded diamond");
+        let plan = super::build_tree_plan(root, &directories, limit).expect("bounded diamond");
         assert_eq!(plan.dirs.len(), 2046);
     }
 
@@ -1452,9 +1478,10 @@ mod tests {
             ..Directory::default()
         };
         let root = Digest::from_bytes(&directory.encode_to_vec());
-        let plan =
-            super::build_tree_plan(root, &HashMap::from([(root, directory)])).expect("canary fits");
+        let directories = HashMap::from([(root, directory)]);
+        let plan = super::build_tree_plan(root, &directories, 20_001).expect("canary fits");
         assert_eq!(plan.files.len(), 20_000);
+        assert!(super::build_tree_plan(root, &directories, 20_000).is_err());
     }
 
     struct TempDir {
@@ -1648,6 +1675,7 @@ mod tests {
                     min_files: 1,
                     max_trees: 1,
                     tree_pin_percent: Percent::from_percent(100),
+                    ..TreeCacheConfig::default()
                 },
                 move |evicted| {
                     if let Some((enter, released)) = gate.lock().take() {
@@ -1710,6 +1738,7 @@ mod tests {
                 min_files: 1,
                 max_trees: 1,
                 tree_pin_percent: Percent::from_percent(100),
+                ..TreeCacheConfig::default()
             },
         )
         .await?;
@@ -1890,6 +1919,7 @@ mod tests {
                 min_files: 1,
                 max_trees: 1,
                 tree_pin_percent: Percent::from_percent(50),
+                ..TreeCacheConfig::default()
             },
         )
         .await?;
@@ -1944,6 +1974,7 @@ mod tests {
                 min_files: 1,
                 max_trees: 1,
                 tree_pin_percent: Percent::from_percent(100),
+                ..TreeCacheConfig::default()
             },
             {
                 let evicted_queue = Arc::clone(&evicted_queue);
@@ -2034,6 +2065,7 @@ mod tests {
                 min_files: 1,
                 max_trees: 16,
                 tree_pin_percent: Percent::from_percent(50),
+                ..TreeCacheConfig::default()
             },
         )
         .await?;

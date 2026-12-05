@@ -39,7 +39,7 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::path::Path;
 
-    use gang_spi::{ActionCommand, ActionExecutionSpec, NetworkAccess};
+    use gang_spi::{ActionCommand, ActionExecutionSpec, EagerAttempt, NetworkAccess, Workspace};
 
     use super::command;
 
@@ -56,7 +56,9 @@ mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &launcher,
             environment: &[],
-            action_directory: Path::new("/work"),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: Path::new("/work"),
+            }),
             working_directory: Path::new("/work"),
             network: NetworkAccess::Offline,
             memory_cgroup: None,

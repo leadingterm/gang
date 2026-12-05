@@ -8,6 +8,9 @@ pub(crate) enum NoopError {
     /// A no-op sandbox cannot claim an isolated root filesystem.
     #[error("noop sandbox requires a host environment identity")]
     RootfsEnvironment,
+    /// Mounted workspaces require an isolating sandbox.
+    #[error("noop sandbox does not support mounted workspaces")]
+    MountedWorkspace,
     /// The per-action TMPDIR could not be created.
     #[error("cannot create the temporary directory")]
     TemporaryDirectory(#[source] io::Error),

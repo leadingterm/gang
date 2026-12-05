@@ -70,8 +70,8 @@ mod tests {
     use std::time::Duration;
 
     use gang_spi::{
-        ActionCommand, ActionExecutionOutcome, ActionExecutionSpec, ActionLimits, NetworkAccess,
-        Termination,
+        ActionCommand, ActionExecutionOutcome, ActionExecutionSpec, ActionLimits, EagerAttempt,
+        NetworkAccess, Termination, Workspace,
     };
     use gang_testkit::{CallLog, ChildTest, RecordingLimits, ScriptedSandbox};
 
@@ -121,7 +121,9 @@ mod tests {
                             ephemeral_dirs: &[],
                             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
                             environment: &[],
-                            action_directory: directory.path(),
+                            workspace: Workspace::Eager(EagerAttempt {
+                                root: directory.path(),
+                            }),
                             working_directory: directory.path(),
                             network: NetworkAccess::Offline,
                             memory_cgroup: None,

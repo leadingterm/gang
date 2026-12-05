@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use gang_spi::{
     ActionLimits, ActionLimitsPort, ActionMemoryPool, ActionUsage, GUARD_LINK_NAME, GUARD_READY,
     Plugin, PluginContext, PortError,
 };
+
 use gang_types::Bytes;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -19,6 +20,9 @@ use crate::config::CgroupConfig;
 use crate::controller::{CgroupScope, Controller};
 use crate::errors::CgroupError;
 use crate::fs::Kernel;
+
+/// The guardian runtime and the dedicated thread that reaps it.
+pub(crate) const GUARDIAN_TASKS: usize = gang_spi::GUARD_RUNTIME_TASKS + 1;
 
 /// The `[limits.cgroup]` plugin. Runs every action in its own cgroup v2 scope
 /// (memory, CPU, pids) under the worker's delegated subtree. Linux only.
@@ -40,7 +44,12 @@ impl Plugin for Cgroup {
         let join = context.config_path.with_file_name(gang_spi::JOIN_LINK_NAME);
         let guard_timeout = config.guardian_ready_timeout.get();
         Ok(Self {
-            controller: Controller::new(Kernel::new(root), SystemClock::new(), config, join),
+            controller: Controller::new(
+                Arc::new(Kernel::new(root)),
+                SystemClock::new(),
+                config,
+                join,
+            ),
             guard: context.config_path.with_file_name(GUARD_LINK_NAME),
             guard_timeout,
         })

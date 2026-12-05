@@ -100,6 +100,10 @@ pub(crate) fn parse(args: &[OsString]) -> std::result::Result<Parsed, clap::Erro
 /// exits with failure, except the local worker bootstrap, which writes a plain line instead.
 #[must_use]
 pub fn run(args: &[OsString]) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = crate::vfs_command::dispatch(args) {
+        return code;
+    }
     if let Some(call) = multicall(args) {
         let subject = call.subject();
         let result = match call {
@@ -204,6 +208,7 @@ mod tests {
     use std::path::PathBuf;
 
     use clap::error::ErrorKind;
+    use gang_types::Fix as _;
 
     use super::*;
 
@@ -255,6 +260,41 @@ mod tests {
             ExitCode::SUCCESS
         );
         assert!(!state.exists());
+    }
+
+    #[test]
+    fn config_check_requires_cgroup_limits_for_lazy_input_trees() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("gang.toml");
+        let lazy = format!(
+            "{}\n[execution]\ninput_trees = \"lazy\"\n",
+            crate::config_file::tests::VALID_LOCAL_CONFIG
+        );
+        std::fs::write(&path, &lazy).expect("write configuration without limits");
+        let error = check_config(path.clone()).expect_err("lazy requires a cgroup");
+        assert!(matches!(
+            &error,
+            MainError::LazyInputTreesRequireCgroup { path: reported } if reported == &path
+        ));
+        let fix = error.fix().expect("missing cgroup has an operator fix");
+        assert!(fix.contains("[limits.cgroup]"));
+
+        std::fs::write(&path, format!("{lazy}\n[limits.cgroup]\n"))
+            .expect("write configuration with default cgroup limits");
+        assert_eq!(
+            check_config(path.clone()).expect("lazy accepts the default PID ceiling"),
+            ExitCode::SUCCESS
+        );
+
+        std::fs::write(&path, format!("{lazy}\n[limits.cgroup]\nmax_pids = 0\n"))
+            .expect("write configuration with zero PID ceiling");
+        assert!(matches!(
+            check_config(path),
+            Err(MainError::ParseConfig {
+                source: gang_config::ConfigError::Gang(_),
+                ..
+            })
+        ));
     }
 
     #[test]

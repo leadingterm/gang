@@ -130,7 +130,7 @@ fn fill_workers(
             current_build: worker.is_current_build(),
             protocol: worker.protocol,
             running_actions: worker.inflight_attempts,
-            max_inflight_actions: worker.max_inflight,
+            max_inflight_actions: worker.slot_ceiling(),
             capacity: Some(worker.ledger.capacity()),
             reserved: Some(worker.ledger.reserved()),
             cache: worker.cache_stats,
@@ -292,6 +292,7 @@ mod tests {
                 "0.3.9",
                 false,
                 WorkerRegistration {
+                    effective_max_inflight: None,
                     protocol: gang_spi::WorkerProtocol::NativeV1,
                     instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
                     fleet: FleetName::try_new(fleet).expect("fleet"),

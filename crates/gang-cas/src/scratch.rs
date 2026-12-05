@@ -21,6 +21,7 @@ struct Ledger {
 struct LedgerState {
     attempt_promised: u64,
     attempt_pending: u64,
+    attempt_owned: u64,
     store_pending: u64,
     store_owned: u64,
     store_peak: u64,
@@ -82,6 +83,9 @@ impl ScratchLedger {
         let Some(total) = state.attempt_promised.checked_add(bytes) else {
             return Err(free);
         };
+        if state.attempt_owned.checked_add(total).is_none() {
+            return Err(free);
+        }
         state.attempt_promised = total;
         Ok(AttemptReservation {
             attempt: Arc::new(Attempt {
@@ -117,6 +121,31 @@ impl ScratchLedger {
             peak: state.store_peak,
         }
     }
+
+    /// Returns a coherent snapshot of live attempt and shared-store bytes.
+    #[must_use]
+    pub fn live_usage(&self) -> LiveScratchUsage {
+        let state = self.ledger.state.lock();
+        LiveScratchUsage {
+            attempt_promised: state.attempt_promised,
+            attempt_owned: state.attempt_owned,
+            store_promised: state.store_pending,
+            store_owned: state.store_owned,
+        }
+    }
+}
+
+/// Live scratch promises and allocations across all attempts and the shared store, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveScratchUsage {
+    /// Attempt bytes promised but not yet allocated, including unused reservations.
+    pub attempt_promised: u64,
+    /// Attempt bytes currently allocated.
+    pub attempt_owned: u64,
+    /// Shared-store bytes promised but not yet allocated.
+    pub store_promised: u64,
+    /// Shared-store bytes currently allocated.
+    pub store_owned: u64,
 }
 
 struct Attempt {
@@ -215,6 +244,10 @@ impl AttemptQuota {
             .attempt_promised
             .checked_add(growth)
             .ok_or_else(fail)?;
+        accounting
+            .attempt_owned
+            .checked_add(attempt_promised)
+            .ok_or_else(fail)?;
         let attempt_pending = accounting
             .attempt_pending
             .checked_add(bytes)
@@ -257,6 +290,7 @@ impl QuotaCharge for ScratchCharge {
         let mut accounting = self.attempt.ledger.state.lock();
         accounting.attempt_promised -= self.bytes;
         accounting.attempt_pending -= self.bytes;
+        accounting.attempt_owned += self.bytes;
         state.pending -= self.bytes;
         state.owned += self.bytes;
         self.allocated = true;
@@ -268,6 +302,7 @@ impl Drop for ScratchCharge {
         let mut state = self.attempt.state.lock();
         if self.allocated {
             state.owned -= self.bytes;
+            self.attempt.ledger.state.lock().attempt_owned -= self.bytes;
             self.attempt.ledger.changed.notify_waiters();
             return;
         }
@@ -397,10 +432,83 @@ mod tests {
 
     use vfs_store::{Capacity, Quota};
 
-    use super::{QuotaCharge, ScratchLedger, ScratchUsage, StoreScratchUsage};
+    use super::{LiveScratchUsage, QuotaCharge, ScratchLedger, ScratchUsage, StoreScratchUsage};
 
     fn ledger(free: u64) -> ScratchLedger {
         ScratchLedger::with_probe(PathBuf::new(), move |_| Some(free))
+    }
+
+    #[test]
+    fn live_usage_tracks_attempts_and_store_through_late_drop() {
+        let ledger = ledger(100);
+        let attempt = ledger.try_admit(40).unwrap();
+        let mut charge = attempt.quota().reserve(30).unwrap();
+        let other = ledger.try_admit(10).unwrap();
+        let mut store_owned = ledger.store_quota().reserve(7).unwrap();
+        store_owned.mark_allocated();
+        let store_pending = ledger.store_quota().reserve(5).unwrap();
+        assert_eq!(
+            ledger.live_usage(),
+            LiveScratchUsage {
+                attempt_promised: 50,
+                attempt_owned: 0,
+                store_promised: 5,
+                store_owned: 7,
+            }
+        );
+        charge.mark_allocated();
+        charge.mark_allocated();
+        assert_eq!(
+            ledger.live_usage(),
+            LiveScratchUsage {
+                attempt_promised: 20,
+                attempt_owned: 30,
+                store_promised: 5,
+                store_owned: 7,
+            }
+        );
+        drop(attempt);
+        assert_eq!(
+            ledger.live_usage(),
+            LiveScratchUsage {
+                attempt_promised: 10,
+                attempt_owned: 30,
+                store_promised: 5,
+                store_owned: 7,
+            }
+        );
+        drop(charge);
+        assert_eq!(
+            ledger.live_usage(),
+            LiveScratchUsage {
+                attempt_promised: 10,
+                attempt_owned: 0,
+                store_promised: 5,
+                store_owned: 7,
+            }
+        );
+        drop((other, store_pending, store_owned));
+        assert_eq!(
+            ledger.live_usage(),
+            LiveScratchUsage {
+                attempt_promised: 0,
+                attempt_owned: 0,
+                store_promised: 0,
+                store_owned: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn aggregate_attempt_accounting_rejects_overflow() {
+        let ledger = ledger(u64::MAX);
+        let attempt = ledger.try_admit(u64::MAX).unwrap();
+        let mut charge = attempt.quota().reserve(u64::MAX).unwrap();
+        charge.mark_allocated();
+        assert!(ledger.try_admit(1).is_err());
+        assert!(attempt.quota().reserve(1).is_err());
+        drop(charge);
+        assert!(ledger.try_admit(1).is_ok());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use tempfile::TempDir;
 
 use crate::fs::{
     CONTROLLERS, CPU_MAX, CPU_STAT, CPU_WEIGHT, Cgroupfs, EVENTS, KILL, MEMORY_EVENTS, MEMORY_MAX,
-    MEMORY_OOM_GROUP, MEMORY_PEAK, MEMORY_SWAP_MAX, PIDS_MAX, PROCS, SUBTREE_CONTROL,
+    MEMORY_OOM_GROUP, MEMORY_PEAK, MEMORY_SWAP_MAX, PIDS_CURRENT, PIDS_MAX, PROCS, SUBTREE_CONTROL,
     child_directories,
 };
 
@@ -32,13 +32,14 @@ const PIDS: &str = "pids";
 pub(crate) const OWN_START: u64 = 1_000;
 
 /// Interface files that exist only while the parent delegates their controller.
-const GATED_FILES: [(&str, &str); 6] = [
+const GATED_FILES: [(&str, &str); 7] = [
     (MEMORY_MAX, MEMORY),
     (MEMORY_SWAP_MAX, MEMORY),
     (MEMORY_OOM_GROUP, MEMORY),
     (CPU_MAX, CPU),
     (CPU_WEIGHT, CPU),
     (PIDS_MAX, PIDS),
+    (PIDS_CURRENT, PIDS),
 ];
 
 #[derive(Default)]
@@ -61,6 +62,7 @@ struct State {
     deaths_after_kill: u32,
     /// Files whose every write fails with `PermissionDenied`.
     rejected_writes: BTreeSet<String>,
+    discarded_writes: BTreeSet<String>,
     /// Interface files the kernel does not provide: newly created cgroups are not seeded with
     /// them, and gated ones are absent.
     unseeded: BTreeSet<String>,
@@ -190,6 +192,11 @@ impl TestTree {
     /// Makes every write to `file` fail with `PermissionDenied`.
     pub(crate) fn reject_writes_of(self, file: &str) -> Self {
         self.state.lock().rejected_writes.insert(file.to_owned());
+        self
+    }
+
+    pub(crate) fn discard_writes_of(self, file: &str) -> Self {
+        self.state.lock().discarded_writes.insert(file.to_owned());
         self
     }
 
@@ -362,7 +369,26 @@ impl Cgroupfs for TestTree {
         if file == EVENTS {
             return self.events(cgroup);
         }
-        fs::read_to_string(self.absolute(cgroup).join(file))
+        match fs::read_to_string(self.absolute(cgroup).join(file)) {
+            Err(error)
+                if file == PIDS_MAX
+                    && error.kind() == io::ErrorKind::NotFound
+                    && self.has_file(cgroup, file) =>
+            {
+                Ok("max\n".to_owned())
+            }
+            Err(error)
+                if file == PIDS_CURRENT
+                    && error.kind() == io::ErrorKind::NotFound
+                    && self.has_file(cgroup, file) =>
+            {
+                Ok(format!(
+                    "{}\n",
+                    u32::from(self.member().starts_with(cgroup))
+                ))
+            }
+            result => result,
+        }
     }
 
     fn write(&self, cgroup: &Path, file: &str, value: &str) -> io::Result<()> {
@@ -376,6 +402,9 @@ impl Cgroupfs for TestTree {
         }
         if !dir.is_dir() {
             return Err(io::ErrorKind::NotFound.into());
+        }
+        if state.discarded_writes.contains(file) {
+            return Ok(());
         }
         match file {
             PROCS => state.member = cgroup.to_path_buf(),

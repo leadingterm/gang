@@ -1,5 +1,8 @@
 //! Synchronous entry point into a multi-threaded tokio runtime.
 
+use gang_config::WorkerRuntimeConfig;
+use tokio::runtime::Builder;
+
 use crate::errors::{MainError, Result};
 
 /// Runs `future` to completion on a fresh multi-threaded runtime with all drivers enabled;
@@ -8,10 +11,32 @@ pub(crate) fn block_on<T, E>(future: impl Future<Output = std::result::Result<T,
 where
     MainError: From<E>,
 {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(MainError::Runtime)?;
+    run(&mut Builder::new_multi_thread(), future)
+}
+
+pub(crate) fn block_on_worker<T, E>(
+    config: WorkerRuntimeConfig,
+    future: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    MainError: From<E>,
+{
+    let mut builder = Builder::new_multi_thread();
+    if let Some(threads) = config.worker_threads {
+        builder.worker_threads(threads.get());
+    }
+    builder.max_blocking_threads(config.max_blocking_threads.get());
+    run(&mut builder, future)
+}
+
+fn run<T, E>(
+    builder: &mut Builder,
+    future: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    MainError: From<E>,
+{
+    let runtime = builder.enable_all().build().map_err(MainError::Runtime)?;
     Ok(runtime.block_on(future)?)
 }
 
