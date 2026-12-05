@@ -391,7 +391,7 @@ impl<F: Cgroupfs + 'static, C: Clock> Controller<F, C> {
             cpu_time: parse::cpu_time(&self.read(cgroup, CPU_STAT)?)?,
             oom_kills: match self.fs.read(cgroup, MEMORY_EVENTS) {
                 Ok(text) => parse::oom_kills(&text)?,
-                Err(error) if error.kind() == ErrorKind::NotFound => 0,
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
                 Err(error) => return Err(CgroupError::io(&cgroup.join(MEMORY_EVENTS))(error)),
             },
         })

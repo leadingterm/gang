@@ -140,7 +140,7 @@ impl ActionLimitsPort for Fake {
         Ok(ActionUsage {
             peak_memory: Some(Bytes::new(u64::from(scope.number))),
             cpu_time: Duration::from_secs(u64::from(scope.number)),
-            oom_kills: 0,
+            oom_kills: Some(0),
         })
     }
 
@@ -926,7 +926,7 @@ fn limits_port_reaches_the_selected_plugin() -> Result<(), Box<dyn Error>> {
         ActionUsage {
             peak_memory: Some(Bytes::new(8)),
             cpu_time: Duration::from_secs(8),
-            oom_kills: 0,
+            oom_kills: Some(0),
         }
     );
     Ok(())

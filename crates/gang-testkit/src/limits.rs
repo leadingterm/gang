@@ -194,7 +194,7 @@ impl ActionLimitsPort for RecordingLimits {
         Ok(ActionUsage {
             peak_memory: Some(Bytes::new(4096)),
             cpu_time: Duration::from_millis(7),
-            oom_kills: self.oom_kills,
+            oom_kills: Some(self.oom_kills),
         })
     }
 
@@ -359,7 +359,7 @@ mod tests {
             ActionUsage {
                 peak_memory: Some(Bytes::new(4096)),
                 cpu_time: Duration::from_millis(7),
-                oom_kills: 0,
+                oom_kills: Some(0),
             }
         );
         Ok(())

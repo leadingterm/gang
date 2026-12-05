@@ -205,7 +205,7 @@ async fn enters_starts_waits_and_leaves_in_order() -> Result<(), Box<dyn Error>>
     .await?;
 
     assert_eq!(outcome.outcome, ActionExecutionOutcome::Exited(3));
-    assert_eq!(outcome.usage.map(|usage| usage.oom_kills), Some(2));
+    assert_eq!(outcome.usage.and_then(|usage| usage.oom_kills), Some(2));
     assert_eq!(
         log.calls(),
         [
@@ -435,7 +435,7 @@ async fn termination_during_startup_drops_start_and_leaves_scope() -> Result<(),
             ActionExecutionOutcome::Signaled(Termination::Terminate.signal())
         );
         assert_eq!(
-            outcome.usage.map(|usage| usage.oom_kills),
+            outcome.usage.and_then(|usage| usage.oom_kills),
             with_limits.then_some(2)
         );
         if with_limits {
@@ -502,7 +502,7 @@ async fn signal_error_during_startup_drops_start_and_preserves_usage() -> Result
         let failure = outcome.expect_err("signal stream must fail");
         assert!(matches!(failure.error, ExecError::Signals(_)));
         assert_eq!(
-            failure.usage.map(|usage| usage.oom_kills),
+            failure.usage.and_then(|usage| usage.oom_kills),
             with_limits.then_some(2)
         );
         if with_limits {

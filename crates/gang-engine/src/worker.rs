@@ -1659,6 +1659,7 @@ where
         working_dir: staged.working_dir(),
         stdout: Some(captured_for_upload(run_outcome.stdout)),
         stderr: Some(captured_for_upload(run_outcome.stderr)),
+        action_usage: run_outcome.action_usage,
         timing: ExecutionTiming {
             worker: worker_id.as_str().to_owned(),
             queued: None,
@@ -2291,6 +2292,7 @@ pub(crate) mod tests {
     use gang_reapi::build::bazel::remote::execution::v2::{self as reapi};
     use gang_reapi::from_proto;
     use gang_reapi::google::bytestream::byte_stream_server::ByteStreamServer;
+    use gang_reapi::leadingterm::gang::reapi::v1::ActionUsage as PublicActionUsage;
     use gang_reapi::leadingterm::gang::worker::v1 as proto;
     use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
     use gang_reapi::leadingterm::gang::worker::v1::worker_message::Kind as WorkerKind;
@@ -2532,8 +2534,21 @@ pub(crate) mod tests {
                 scope.as_os_str().as_encoded_bytes(),
             )?;
         }
+        let usage = match std::env::var("TEST_ACTION_USAGE").as_deref() {
+            Ok("with-peak") => Some(gang_spi::ActionUsage {
+                cpu_time: Duration::new(2, 123_456_789),
+                peak_memory: Some(GangBytes::new(123_457)),
+                oom_kills: Some(0),
+            }),
+            Ok("without-peak") => Some(gang_spi::ActionUsage {
+                cpu_time: Duration::new(2, 123_456_789),
+                peak_memory: None,
+                oom_kills: None,
+            }),
+            _ => None,
+        };
         let report =
-            gang_spi::ActionReport::new(gang_spi::ReportedAction::ActionExited { code: 0 }, None);
+            gang_spi::ActionReport::new(gang_spi::ReportedAction::ActionExited { code: 0 }, usage);
         fs::write(path, report.encode()?)?;
         WRITE_OUTPUT_CHILD.complete();
         Ok(())
@@ -2935,6 +2950,43 @@ pub(crate) mod tests {
             return Err("expected ActionResult".into());
         };
         Ok(action_result)
+    }
+
+    fn assert_action_usage(
+        result: &reapi::ActionResult,
+        measurement: &str,
+        expected: Option<(Option<u64>, Option<u64>)>,
+    ) -> TestResult {
+        let metadata = result
+            .execution_metadata
+            .as_ref()
+            .ok_or("missing execution metadata")?;
+        if let Some((peak_memory_bytes, oom_kills)) = expected {
+            assert_eq!(
+                metadata.auxiliary_metadata.len(),
+                1,
+                "{measurement} must carry one usage entry"
+            );
+            let usage = &metadata.auxiliary_metadata[0];
+            assert_eq!(
+                usage.type_url,
+                "type.googleapis.com/leadingterm.gang.reapi.v1.ActionUsage"
+            );
+            assert_eq!(
+                PublicActionUsage::decode(usage.value.as_slice())?,
+                PublicActionUsage {
+                    cpu_time: Some(prost_types::Duration {
+                        seconds: 2,
+                        nanos: 123_456_789
+                    }),
+                    peak_memory_bytes,
+                    oom_kills,
+                }
+            );
+        } else {
+            assert!(metadata.auxiliary_metadata.is_empty());
+        }
+        Ok(())
     }
 
     async fn assert_output_and_cached(
@@ -3883,15 +3935,6 @@ pub(crate) mod tests {
             let spec = test_spec(&root, WorkerLifetime::LongLived, true)?;
             let content = Arc::new(MemoryContentStore::new());
             let actions = Arc::new(MemoryActionStore::new());
-            let (action_digest, action_bytes, cmd_bytes) = seed_action_in_store(
-                &content,
-                WRITE_OUTPUT_CHILD,
-                Vec::new(),
-                vec!["result.txt".to_owned()],
-                vec![("input.txt".to_owned(), Bytes::from_static(b"in"))],
-            )
-            .await?;
-
             let (controller, mut sessions) = MockController::new();
             let (addr, server) = spawn_mock_server(controller, None).await?;
             let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -3913,22 +3956,46 @@ pub(crate) mod tests {
             assert!(!root.join("work/stale-file").exists());
             assert!(!root.join("work/.graveyard/old").exists());
 
-            let attempt_id = "00000000-0000-4000-8000-000000000101";
-            session
-                .outbound_tx
-                .send(Ok(assign_frame(
-                    attempt_id,
-                    action_digest,
-                    Some(action_bytes),
-                    Some(cmd_bytes),
-                    1024,
-                )?))
+            for (attempt_id, measurement, expected) in [
+                (
+                    "00000000-0000-4000-8000-000000000101",
+                    "with-peak",
+                    Some((Some(123_457), Some(0))),
+                ),
+                (
+                    "00000000-0000-4000-8000-000000000102",
+                    "without-peak",
+                    Some((None, None)),
+                ),
+                ("00000000-0000-4000-8000-000000000103", "unmeasured", None),
+            ] {
+                let (action_digest, action_bytes, cmd_bytes) = seed_action_in_store(
+                    &content,
+                    WRITE_OUTPUT_CHILD,
+                    vec![reapi::command::EnvironmentVariable {
+                        name: "TEST_ACTION_USAGE".to_owned(),
+                        value: measurement.to_owned(),
+                    }],
+                    vec!["result.txt".to_owned()],
+                    vec![("input.txt".to_owned(), Bytes::from_static(b"in"))],
+                )
                 .await?;
-
-            let action_result =
-                expect_accept_executed_completed(&mut session.inbound_rx, attempt_id).await?;
-            assert_output_and_cached(&content, &actions, action_digest, &action_result).await?;
-            assert!(!spec.work_directory.join(attempt_id).exists());
+                session
+                    .outbound_tx
+                    .send(Ok(assign_frame(
+                        attempt_id,
+                        action_digest,
+                        Some(action_bytes),
+                        Some(cmd_bytes),
+                        1024,
+                    )?))
+                    .await?;
+                let result =
+                    expect_accept_executed_completed(&mut session.inbound_rx, attempt_id).await?;
+                assert_action_usage(&result, measurement, expected)?;
+                assert_output_and_cached(&content, &actions, action_digest, &result).await?;
+                assert!(!spec.work_directory.join(attempt_id).exists());
+            }
 
             let _ = stop_tx.send(());
             worker_handle.await??;
@@ -3936,7 +4003,7 @@ pub(crate) mod tests {
                 !spec
                     .work_directory
                     .join(".graveyard")
-                    .join(attempt_id)
+                    .join("00000000-0000-4000-8000-000000000101")
                     .exists()
             );
             assert!(matches!(

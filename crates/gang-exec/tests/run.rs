@@ -491,8 +491,11 @@ fn reports_oom_without_exposing_path_or_changing_status() -> Result<(), Box<dyn 
     assert_eq!(status, ExitCode::SUCCESS);
     let report = ActionReport::decode(&fs::read(&path)?)?;
     assert_eq!(report.outcome, ReportedAction::ActionExited { code: 0 });
-    assert!(report.oom_killed);
-    assert_eq!(report.peak_memory_kb, Some(4));
+    assert_eq!(report.usage.and_then(|usage| usage.oom_kills), Some(1));
+    assert_eq!(
+        report.usage.and_then(|usage| usage.peak_memory),
+        Some(Bytes::new(4096))
+    );
     let sandbox = started.lock()[0].1.clone();
     assert_eq!(
         sandbox.started()[0].environment,
@@ -544,8 +547,11 @@ fn oom_report_preserves_nonzero_action_status() -> Result<(), Box<dyn Error>> {
         assert_eq!(status, ExitCode::SUCCESS);
         let report = ActionReport::decode(&fs::read(&path)?)?;
         assert_eq!(report.outcome, ReportedAction::ActionExited { code });
-        assert!(report.oom_killed);
-        assert_eq!(report.peak_memory_kb, Some(4));
+        assert_eq!(report.usage.and_then(|usage| usage.oom_kills), Some(1));
+        assert_eq!(
+            report.usage.and_then(|usage| usage.peak_memory),
+            Some(Bytes::new(4096))
+        );
         fs::remove_file(&path)?;
     }
     Ok(())
@@ -585,8 +591,11 @@ fn setup_failure_reports_scope_usage_and_keeps_original_error() -> Result<(), Bo
         assert!(
             matches!(report.outcome, ReportedAction::WrapperFailed { cause } if !cause.is_empty())
         );
-        assert_eq!(report.oom_killed, kills > 0);
-        assert_eq!(report.peak_memory_kb, Some(4));
+        assert_eq!(report.usage.and_then(|usage| usage.oom_kills), Some(kills));
+        assert_eq!(
+            report.usage.and_then(|usage| usage.peak_memory),
+            Some(Bytes::new(4096))
+        );
         fs::remove_file(&path)?;
     }
     let target = fixture.base.join("victim");
@@ -800,7 +809,10 @@ fn publishes_scope_metadata_before_start_with_aliased_work_root() -> Result<(), 
     assert_eq!(status, ExitCode::SUCCESS);
     let report = ActionReport::decode(&fs::read(&path)?)?;
     assert_eq!(report.outcome, ReportedAction::ActionExited { code: 0 });
-    assert_eq!(report.peak_memory_kb, Some(4));
+    assert_eq!(
+        report.usage.and_then(|usage| usage.peak_memory),
+        Some(Bytes::new(4096))
+    );
     assert_eq!(fs::read(path.with_file_name("report.pid"))?, b"12345");
     Ok(())
 }

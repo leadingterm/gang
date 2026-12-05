@@ -217,13 +217,13 @@ pub struct ActionLimits {
 }
 
 /// What an action used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionUsage {
     /// The highest memory the action held at once, if the kernel exposes it.
     pub peak_memory: Option<Bytes>,
     /// The CPU time the action consumed.
     pub cpu_time: Duration,
     /// Processes killed by any kernel OOM killer in this scope or its descendants, as counted
-    /// by the hierarchical `oom_kill` entry of the scope's `memory.events`.
-    pub oom_kills: u64,
+    /// by the hierarchical `oom_kill` entry of the scope's `memory.events`, when available.
+    pub oom_kills: Option<u64>,
 }

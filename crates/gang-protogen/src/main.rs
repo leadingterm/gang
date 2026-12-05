@@ -1,6 +1,6 @@
 //! Code generator for `gang-reapi` checked-in protobuf and gRPC bindings.
 //!
-//! Compiles the vendored `REAPI v2` / Google protos and `leadingterm.gang.worker.v1` using
+//! Compiles the vendored `REAPI v2` / Google protos and Gang protos using
 //! `protox` (no external `protoc` binary required) and `tonic-prost-build`, optionally formats
 //! the generated files with `rustfmt`, and either writes them to an output directory (`--out`)
 //! or checks an existing directory for byte-for-byte drift (`--check`).
@@ -22,6 +22,7 @@ const INPUT_PROTOS: &[&str] = &[
     "google/rpc/code.proto",
     "google/rpc/error_details.proto",
     "google/rpc/status.proto",
+    "leadingterm/gang/reapi/v1/action_usage.proto",
     "leadingterm/gang/worker/v1/worker.proto",
 ];
 

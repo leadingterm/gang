@@ -439,7 +439,7 @@ mod tests {
         ActionUsage {
             peak_memory: peak.map(Bytes::new),
             cpu_time: Duration::ZERO,
-            oom_kills,
+            oom_kills: Some(oom_kills),
         }
     }
 
@@ -450,12 +450,7 @@ mod tests {
         let dir = root.path().join(".side_channels/a17");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("report");
-        for (peak, kills, expected_peak) in [
-            (None, 0, None),
-            (Some(1025), 0, Some(2)),
-            (Some(2050), 3, Some(3)),
-            (None, 2, None),
-        ] {
+        for (peak, kills) in [(None, 0), (Some(1025), 0), (Some(2050), 3), (None, 2)] {
             let outcome = ReportedAction::ActionExited { code: 75 };
             report(
                 &action,
@@ -464,8 +459,7 @@ mod tests {
             );
             let decoded = ActionReport::decode(&std::fs::read(&path)?)?;
             assert_eq!(decoded.outcome, outcome);
-            assert_eq!(decoded.oom_killed, kills > 0);
-            assert_eq!(decoded.peak_memory_kb, expected_peak);
+            assert_eq!(decoded.usage, Some(usage(peak, kills)));
             std::fs::remove_file(&path)?;
         }
         Ok(())

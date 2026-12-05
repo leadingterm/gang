@@ -68,18 +68,19 @@ pub(crate) fn cpu_time(text: &str) -> Result<Duration, CgroupError> {
 }
 
 /// Parses the hierarchical count of processes killed by an OOM killer.
-pub(crate) fn oom_kills(text: &str) -> Result<u64, CgroupError> {
+pub(crate) fn oom_kills(text: &str) -> Result<Option<u64>, CgroupError> {
     let Some(line) = text
         .lines()
         .find(|line| line.split_whitespace().next() == Some("oom_kill"))
     else {
-        return Ok(0);
+        return Ok(None);
     };
     let mut fields = line.split_whitespace();
     let _ = fields.next();
     fields
         .next()
         .and_then(|value| value.parse().ok())
+        .map(Some)
         .ok_or_else(|| CgroupError::Malformed {
             what: MEMORY_EVENTS,
             content: text.to_owned(),
