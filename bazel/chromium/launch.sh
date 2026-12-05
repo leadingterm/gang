@@ -26,4 +26,5 @@ libraries="$runtime/lib/$multiarch:$runtime/usr/lib/$multiarch"
 exec "$browser_dir/loader" --inhibit-cache \
   --library-path "$libraries:$runtime/usr/lib/$multiarch/pulseaudio:$browser_dir" \
   "$browser_dir/chromium-headless-shell" \
-  --disable-features=FontDataServiceLinux --disable-dev-shm-usage --no-zygote "--browser-subprocess-path=$0" "$@"
+  --disable-features=FontDataServiceLinux --enable-features=BackgroundResourceFetch:background-font-response-processor/false \
+  --disable-dev-shm-usage --no-zygote "--browser-subprocess-path=$0" "$@"

@@ -6,7 +6,7 @@ export const tracePage = async (page) => {
   const requests = new Map();
   page.on("Network.requestWillBeSent", ({ requestId, request }) => requests.set(requestId, request.url));
   page.on("Network.responseReceived", ({ type, response }) => {
-    if (type === "Font" || response.status >= 400) console.error(`Chromium HTTP ${response.status} ${type} ${response.mimeType} ${response.url}`);
+    if (type === "Font" || type === "EventSource" || response.status >= 400) console.error(`Chromium HTTP ${response.status} ${type} ${response.mimeType} ${response.url}`);
   });
   page.on("Network.loadingFailed", ({ requestId, type, errorText, blockedReason, canceled }) => {
     if (!canceled) console.error(`Chromium request failed: ${type} ${requests.get(requestId) ?? requestId}: ${errorText}${blockedReason ? ` (${blockedReason})` : ""}`);
