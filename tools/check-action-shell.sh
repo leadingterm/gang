@@ -41,7 +41,7 @@ if [[ $check_config == true ]]; then
       if [[ $command == aquery ]]; then probe=("set()"); else probe=(//bazel/action_environment:BUILD.bazel); fi
       result=0
       "$BAZEL" "${startup[@]}" --output_base="$scratch/bazel-output" "$command" "${probe[@]}" \
-        --announce_rc --config="$config" --nobuild >"$scratch/options" 2>&1 || result=$?
+        --announce_rc --config="$config" >"$scratch/options" 2>&1 || result=$?
       if grep -Eq -- '--(credential_helper|remote_(executor|cache|downloader))([=[:space:]]|$)' "$scratch/options"; then
         printf 'Offline %s config %s sets remote transport or credentials\n' "$command" "$config" >&2
         exit 1
