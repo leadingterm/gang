@@ -396,9 +396,7 @@ impl Graveyard {
             .to_str()
             .and_then(|text| AttemptId::try_from(text).ok());
         let Some(dest) = self.move_into_graveyard(attempt_dir, name)? else {
-            if let (Some(sampling), Some(attempt_id)) = (&self.inner.shared.sampling, &attempt) {
-                sampling.on_graveyard_processed(attempt_id);
-            }
+            attempt_processed(&self.inner.shared, attempt.as_ref(), true);
             return Ok(());
         };
 
@@ -628,7 +626,9 @@ fn process_job(shared: &PoolShared, job: GraveyardJob) -> bool {
             reclaimable,
             attempt,
         } => {
-            if let Err(error) = remove_any_path(&path) {
+            let removal = remove_any_path(&path);
+            let removed = removal.is_ok();
+            if let Err(error) = removal {
                 shared.failures.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     path = %path.display(),
@@ -637,9 +637,7 @@ fn process_job(shared: &PoolShared, job: GraveyardJob) -> bool {
                 );
             }
             shared.pending.complete(reclaimable);
-            if let (Some(sampling), Some(attempt_id)) = (&shared.sampling, &attempt) {
-                sampling.on_graveyard_processed(attempt_id);
-            }
+            attempt_processed(shared, attempt.as_ref(), removed);
         }
         GraveyardJob::Tree {
             evicted,
@@ -662,6 +660,16 @@ fn process_job(shared: &PoolShared, job: GraveyardJob) -> bool {
         }
     }
     true
+}
+
+fn attempt_processed(shared: &PoolShared, attempt: Option<&AttemptId>, removed: bool) {
+    let Some(attempt) = attempt else { return };
+    if let Some(sampling) = &shared.sampling {
+        sampling.on_graveyard_processed(attempt);
+    }
+    tracing::debug!(target: "gang_engine::graveyard", attempt = attempt.as_str(), removed,
+        "attempt directory cleanup completed"
+    );
 }
 
 fn finish_cgroup_attempt(

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -83,37 +83,60 @@ impl DescriptorSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Phase {
+enum Phase {
     Start,
     Settled,
 }
 
-type ResourceRecord = (Phase, std::io::Result<Snapshot>);
+enum ResourceRecord {
+    Start(io::Result<Snapshot>),
+    Settled(String, Resources),
+}
 
-pub(crate) type ResourceEvents = mpsc::UnboundedReceiver<ResourceRecord>;
+pub(crate) struct ResourceEvents {
+    snapshots: mpsc::UnboundedReceiver<ResourceRecord>,
+    cleanup: mpsc::UnboundedReceiver<(String, bool)>,
+    cleaned: BTreeMap<String, bool>,
+}
 
-pub(crate) async fn next(
-    events: &mut ResourceEvents,
-    expected: Phase,
-) -> std::io::Result<Resources> {
-    let (phase, snapshot) = events.recv().await.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "missing VFS resource snapshot",
-        )
-    })?;
-    assert_eq!(phase, expected, "unexpected VFS resource snapshot phase");
-    Ok(snapshot?.resources)
+impl ResourceEvents {
+    pub(crate) async fn startup(&mut self) -> io::Result<Snapshot> {
+        let Some(ResourceRecord::Start(snapshot)) = self.snapshots.recv().await else {
+            return Err(io::Error::other("missing VFS startup snapshot"));
+        };
+        snapshot
+    }
+
+    async fn settled(&mut self) -> io::Result<Resources> {
+        let Some(ResourceRecord::Settled(attempt, resources)) = self.snapshots.recv().await else {
+            return Err(io::Error::other("missing VFS settlement snapshot"));
+        };
+        let removed = loop {
+            if let Some(removed) = self.cleaned.remove(&attempt) {
+                break removed;
+            }
+            let (completed, removed) = self.cleanup.recv().await.ok_or_else(|| {
+                io::Error::other(format!("missing graveyard cleanup for {attempt}"))
+            })?;
+            if completed == attempt {
+                break removed;
+            }
+            self.cleaned.insert(completed, removed);
+        };
+        if !removed {
+            return Err(io::Error::other(format!(
+                "failed to remove retired attempt {attempt}"
+            )));
+        }
+        Ok(resources)
+    }
 }
 
 pub(crate) async fn after_overlap(
     events: &mut ResourceEvents,
     startup: Resources,
 ) -> std::io::Result<()> {
-    let samples = [
-        next(events, Phase::Settled).await?,
-        next(events, Phase::Settled).await?,
-    ];
+    let samples = [events.settled().await?, events.settled().await?];
     if samples.contains(&startup) {
         Ok(())
     } else {
@@ -130,9 +153,7 @@ pub(crate) struct ResourceProof<'a> {
 
 impl ResourceProof<'_> {
     pub(crate) async fn settled(&mut self) -> std::io::Result<()> {
-        next(self.events, Phase::Settled)
-            .await?
-            .assert_released(self.baseline);
+        self.events.settled().await?.assert_released(self.baseline);
         Ok(())
     }
 }
@@ -140,6 +161,8 @@ impl ResourceProof<'_> {
 #[derive(Default)]
 struct ResourceEvent {
     phase: Option<Phase>,
+    attempt: Option<String>,
+    removed: Option<bool>,
     leases_outstanding: Option<u64>,
     resident_pins: Option<u64>,
     attempt_promised_bytes: Option<u64>,
@@ -168,12 +191,22 @@ impl Visit for ResourceEvent {
     fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "phase" {
-            self.phase = match value {
-                "start" => Some(Phase::Start),
-                "settled" => Some(Phase::Settled),
-                _ => None,
-            };
+        match field.name() {
+            "phase" => {
+                self.phase = match value {
+                    "start" => Some(Phase::Start),
+                    "settled" => Some(Phase::Settled),
+                    _ => None,
+                }
+            }
+            "attempt" => self.attempt = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if field.name() == "removed" {
+            self.removed = Some(value);
         }
     }
 
@@ -190,21 +223,45 @@ impl Visit for ResourceEvent {
     }
 }
 
-struct ResourceLayer(mpsc::UnboundedSender<ResourceRecord>);
+struct ResourceLayer {
+    snapshots: mpsc::UnboundedSender<ResourceRecord>,
+    cleanup: mpsc::UnboundedSender<(String, bool)>,
+}
 
 impl<S: tracing::Subscriber> Layer<S> for ResourceLayer {
     fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
-        if event.metadata().target() != "gang_engine::vfs_resources" {
+        let target = event.metadata().target();
+        if !matches!(
+            target,
+            "gang_engine::vfs_resources" | "gang_engine::graveyard"
+        ) {
             return;
         }
         let mut resource_event = ResourceEvent::default();
         event.record(&mut resource_event);
-        if let Some((phase, resources)) = resource_event.into_record() {
-            let snapshot = descriptor_count(std::process::id()).map(|descriptors| Snapshot {
-                resources,
-                descriptors,
-            });
-            let _ = self.0.send((phase, snapshot));
+        let attempt = resource_event.attempt.take();
+        if target == "gang_engine::graveyard" {
+            if let (Some(attempt), Some(removed)) = (attempt, resource_event.removed) {
+                let _ = self.cleanup.send((attempt, removed));
+            }
+            return;
+        }
+        match resource_event.into_record() {
+            Some((Phase::Start, resources)) => {
+                let snapshot = DescriptorSnapshot::capture().map(|snapshot| Snapshot {
+                    resources,
+                    descriptors: snapshot.0.len(),
+                });
+                let _ = self.snapshots.send(ResourceRecord::Start(snapshot));
+            }
+            Some((Phase::Settled, resources)) => {
+                if let Some(attempt) = attempt {
+                    let _ = self
+                        .snapshots
+                        .send(ResourceRecord::Settled(attempt, resources));
+                }
+            }
+            None => {}
         }
     }
 }
@@ -213,6 +270,56 @@ pub(crate) fn capture() -> (
     impl Layer<tracing_subscriber::Registry> + Send + Sync,
     ResourceEvents,
 ) {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    (ResourceLayer(sender), receiver)
+    let (snapshot_tx, snapshots) = mpsc::unbounded_channel();
+    let (cleanup_tx, cleanup) = mpsc::unbounded_channel();
+    (
+        ResourceLayer {
+            snapshots: snapshot_tx,
+            cleanup: cleanup_tx,
+        },
+        ResourceEvents {
+            snapshots,
+            cleanup,
+            cleaned: BTreeMap::new(),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Poll;
+
+    use futures::poll;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn settlement_waits_for_its_own_unlink() -> gang_testkit::TestResult {
+        let (snapshot_tx, snapshots) = mpsc::unbounded_channel();
+        let (cleanup_tx, cleanup) = mpsc::unbounded_channel();
+        let mut events = ResourceEvents {
+            snapshots,
+            cleanup,
+            cleaned: BTreeMap::new(),
+        };
+        let baseline = Resources::default();
+        snapshot_tx
+            .send(ResourceRecord::Settled("first".into(), baseline))
+            .unwrap();
+        snapshot_tx
+            .send(ResourceRecord::Settled("second".into(), baseline))
+            .unwrap();
+        cleanup_tx.send(("second".into(), true))?;
+
+        {
+            let mut first = std::pin::pin!(events.settled());
+            assert!(poll!(first.as_mut()).is_pending());
+            cleanup_tx.send(("first".into(), true))?;
+            assert!(
+                matches!(poll!(first.as_mut()), Poll::Ready(Ok(resources)) if resources == baseline)
+            );
+        }
+        assert_eq!(events.settled().await?, baseline);
+        Ok(())
+    }
 }

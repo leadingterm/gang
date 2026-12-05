@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use tonic::Code;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::resources::{self, Phase, Resources, Snapshot};
+use super::resources::{self, Resources, Snapshot};
 
 use crate::{
     Harness, TestGate, TrackedContentStore, VfsFault, VfsFixture, WORKER_INSTANCE, WorkerPaths,
@@ -169,18 +169,12 @@ async fn worker_child() -> TestResult {
         receiver,
         gang_config::InputTrees::Lazy,
     );
-    loop {
-        tokio::select! {
-            record = snapshots.recv() => match record.ok_or("resource capture closed before startup")? {
-                (Phase::Start, snapshot) => {
-                    assert_vfs_worker_task_ceiling()?;
-                    write_snapshot(snapshot?)?;
-                    break;
-                }
-                (Phase::Settled, _) => {}
-            },
-            result = &mut worker => return Err(format!("worker exited before startup: {result:?}").into()),
+    tokio::select! {
+        snapshot = snapshots.startup() => {
+            assert_vfs_worker_task_ceiling()?;
+            write_snapshot(snapshot?)?;
         }
+        result = &mut worker => return Err(format!("worker exited before startup: {result:?}").into()),
     }
     let (eof, stdin_closed) = oneshot::channel();
     tokio::task::spawn_blocking(move || {

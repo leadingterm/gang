@@ -4732,7 +4732,7 @@ async fn start_vfs_worker(
 
 #[cfg(target_os = "linux")]
 async fn run_vfs_vm() -> TestResult {
-    use vfs_resources::{Phase, ResourceProof, Resources};
+    use vfs_resources::{ResourceProof, Resources};
 
     let (mut receipts, mut events) = vfs_status::subscribe()?;
     let VfsFixture {
@@ -4764,7 +4764,7 @@ async fn run_vfs_vm() -> TestResult {
         pressure: Some(Arc::clone(&pressure)),
     });
     let harness = start_vfs_worker(paths, entrypoint, fleet, store).await?;
-    let baseline = vfs_resources::next(&mut events, Phase::Start).await?;
+    let baseline = events.startup().await?.resources;
     assert_eq!(
         baseline,
         Resources::default(),
