@@ -32,7 +32,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
           SHA: ${{ github.sha }}
-        run: python3 tools/queue_ci.py --sha "$SHA" --github-output "$GITHUB_OUTPUT" --require-working-sets
+        run: python3 tools/queue_ci.py cache --sha "$SHA" --github-output "$GITHUB_OUTPUT"
 
   promote:
     needs: [select]

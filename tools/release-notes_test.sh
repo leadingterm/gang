@@ -55,8 +55,7 @@ gh() {
   cmp "$EXPECTED_NOTES" "$notes" || return 1
   [[ $generated == true && $verified == true && $prerelease == "$EXPECTED_PRERELEASE" ]] || return 1
   [[ $linux_x86 == 1 && $linux_arm == 1 && $changelog == 1 && $sums == 1 && $fixture == 1 ]] || return 1
-  if [[ $DARWIN == true ]]; then [[ $darwin == 1 ]] || return 1
-  else [[ $darwin == 0 ]] || return 1; fi
+  [[ $darwin == 1 ]] || return 1
   printf 'published\n' >"$capture"
 }
 export -f gh
@@ -64,32 +63,34 @@ cases=0
 for TAG in v1.2.3 v1.2.3-rc.1; do
   export TAG EXPECTED_PRERELEASE=false
   if [[ $TAG == *-* ]]; then EXPECTED_PRERELEASE=true; fi
-  for DARWIN in true false; do
-    export DARWIN
-    root="$scratch/$TAG-$DARWIN"
-    mkdir -p "$root/dist"
-    : >"$root/dist/gang-x86_64-unknown-linux-musl"
-    : >"$root/dist/gang-aarch64-unknown-linux-musl"
-    if [[ $DARWIN == true ]]; then : >"$root/dist/gang-aarch64-apple-darwin"; fi
-    (cd "$root" && bash --noprofile --norc -euo pipefail "$render")
-    cmp "$FIXTURE" "$root/dist/CHANGELOG.md"
-    if (cd "$root/dist" && bash --noprofile --norc -euo pipefail "$sums"); then
-      printf 'missing upgrade fixture must prevent checksum publication\n' >&2
-      exit 1
-    fi
-    printf '{}\n' >"$root/dist/gang-upgrade-fixture.json"
-    (cd "$root/dist" && bash --noprofile --norc -euo pipefail "$sums" && sha256sum --check --strict SHA256SUMS)
-    [[ $(grep -c '  CHANGELOG.md$' "$root/dist/SHA256SUMS") == 1 ]]
-    [[ $(grep -c '  gang-upgrade-fixture.json$' "$root/dist/SHA256SUMS") == 1 ]]
-    export EXPECTED_NOTES="$scratch/expected.md"
-    cat "$FIXTURE" > "$EXPECTED_NOTES"
-    printf '\n\n%s\n' "Binaries built and tested by CI run $RUN_URL. Primary public AMIs of each architecture: gang-amis.json." >> "$EXPECTED_NOTES"
-    if [[ $DARWIN == false ]]; then printf '\n%s\n' 'The macOS binary is not included in this release.' >> "$EXPECTED_NOTES"; fi
-    (cd "$root/dist" && bash --noprofile --norc -euo pipefail "$publish")
-    [[ -f $capture ]]
-    rm "$capture"
-    ((cases += 1))
-  done
+  root="$scratch/$TAG"
+  mkdir -p "$root/dist"
+  printf 'binary\n' >"$root/dist/gang-x86_64-unknown-linux-musl"
+  printf 'binary\n' >"$root/dist/gang-aarch64-unknown-linux-musl"
+  (cd "$root" && bash --noprofile --norc -euo pipefail "$render")
+  cmp "$FIXTURE" "$root/dist/CHANGELOG.md"
+  printf '{}\n' >"$root/dist/gang-upgrade-fixture.json"
+  if (cd "$root/dist" && bash --noprofile --norc -euo pipefail "$sums"); then
+    printf 'missing Darwin binary must prevent checksum publication\n' >&2
+    exit 1
+  fi
+  printf 'binary\n' >"$root/dist/gang-aarch64-apple-darwin"
+  rm "$root/dist/gang-upgrade-fixture.json"
+  if (cd "$root/dist" && bash --noprofile --norc -euo pipefail "$sums"); then
+    printf 'missing upgrade fixture must prevent checksum publication\n' >&2
+    exit 1
+  fi
+  printf '{}\n' >"$root/dist/gang-upgrade-fixture.json"
+  (cd "$root/dist" && bash --noprofile --norc -euo pipefail "$sums" && sha256sum --check --strict SHA256SUMS)
+  [[ $(grep -c '  CHANGELOG.md$' "$root/dist/SHA256SUMS") == 1 ]]
+  [[ $(grep -c '  gang-upgrade-fixture.json$' "$root/dist/SHA256SUMS") == 1 ]]
+  export EXPECTED_NOTES="$scratch/expected.md"
+  cat "$FIXTURE" > "$EXPECTED_NOTES"
+  printf '\n\n%s\n' "Binaries built and tested by CI run $RUN_URL. Primary public AMIs of each architecture: gang-amis.json." >> "$EXPECTED_NOTES"
+  (cd "$root/dist" && bash --noprofile --norc -euo pipefail "$publish")
+  [[ -f $capture ]]
+  rm "$capture"
+  ((cases += 1))
 done
 export RENDER_FAIL=true
 rm "$SECTION"

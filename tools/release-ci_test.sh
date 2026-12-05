@@ -8,10 +8,7 @@ body="$scratch/locate.sh"
 yq -er '.jobs.locate.steps[] | select(.name == "Find the CI run to release") | .run' "$script_dir/../.github/workflows/release.yml" >"$body"
 validation="$scratch/validate.sh"
 yq -er '.jobs.locate.steps[] | select(.name == "Validate release changelog") | .run' "$script_dir/../.github/workflows/release.yml" >"$validation"
-selector="$scratch/binaries.sh"
-yq -er '.jobs.publish.steps[] | select(.name == "Select qualified CI inputs") | .run' "$script_dir/../.github/workflows/release.yml" >"$selector"
-[[ $(yq -er '.jobs.publish.steps[] | select(.id == "binaries") | .env.RUN_ID' "$script_dir/../.github/workflows/release.yml") == "\${{ needs.locate.outputs.run-id }}" ]]
-[[ $(yq -er '.jobs.publish.steps[] | select(.with["artifact-ids"]) | .with["artifact-ids"]' "$script_dir/../.github/workflows/release.yml") == "\${{ steps.binaries.outputs.artifact-ids }}" ]]
+[[ $(yq -er '.jobs.publish.steps[] | select(.with["artifact-ids"]) | .with["artifact-ids"]' "$script_dir/../.github/workflows/release.yml") == "\${{ needs.locate.outputs.release-artifact-ids }}" ]]
 [[ $(yq -er '.jobs.publish.steps[] | select(.with["artifact-ids"]) | .with["run-id"]' "$script_dir/../.github/workflows/release.yml") == "\${{ needs.locate.outputs.run-id }}" ]]
 workflow="$script_dir/../.github/workflows/release.yml"
 yq -o=json '.jobs' "$workflow" | jq -e '
@@ -45,7 +42,7 @@ yq -o=json '.jobs' "$workflow" | jq -e '
     and ($jobs.images.strategy.matrix.include | length == 2)
     and ($jobs.amis["if"] == "${{ !cancelled() && ((github.event_name == '\''push'\'' && needs.locate.result == '\''success'\'' && needs.images.result == '\''success'\'') || (github.event_name == '\''workflow_dispatch'\'' && startsWith(github.ref, '\''refs/tags/v'\''))) }}")
     and ([$jobs.images.steps[] | select((.uses // "") | startswith("aws-actions/configure-aws-credentials@"))] == [])
-    and ($jobs.locate.outputs == {"run-id":"${{ steps.ci.outputs.run-id }}"})
+    and ($jobs.locate.outputs == {"run-id":"${{ steps.ci.outputs.run-id }}", "release-artifact-ids":"${{ steps.ci.outputs.release-artifact-ids }}"})
     and ($jobs.locate.permissions == {"actions":"read", "contents":"read"})
     and ([$jobs.locate.steps[] | select((.uses // "") | startswith("actions/checkout@")) | .with] == [{"ref":"${{ github.sha }}", "fetch-depth":0, "persist-credentials":false}])
     and ([$jobs.locate.steps[] | select(.id == "ci") | [.env.GH_TOKEN, .env.GH_REPO, .env.SHA]] == [["${{ github.token }}", "${{ github.repository }}", "${{ github.sha }}"]])
@@ -93,7 +90,7 @@ python3() {
   case ${1:-} in
     tools/queue_ci.py)
       printf '%s\n' "$@" > "$CALLS"
-      [[ $# == 5 && $2 == --sha && $3 == "$SHA" && $4 == --github-output && $5 == "$GITHUB_OUTPUT" ]] || return 1
+      [[ $# == 6 && $2 == release && $3 == --sha && $4 == "$SHA" && $5 == --github-output && $6 == "$GITHUB_OUTPUT" ]] || return 1
       if [[ $CASE == failure ]]; then return 23; fi
       printf 'run-id=202\n' >> "$GITHUB_OUTPUT"
       ;;
@@ -106,6 +103,16 @@ python3() {
 }
 export -f python3
 cases=0
+private_job="$scratch/private-locate.sh"
+[[ $(yq -er '.jobs.locate.steps[0].if' "$workflow") == "github.event_name == 'push' && github.event.repository.private" ]]
+yq -er '.jobs.locate.steps[0].run' "$workflow" >"$private_job"
+printf '\nprintf reached > "%s"\n' "$CALLS" >>"$private_job"
+rm -f "$CALLS"
+status=0
+bash --noprofile --norc -euo pipefail "$private_job" >"$scratch/case.log" 2>&1 || status=$?
+[[ $status == 1 && ! -e $CALLS ]]
+[[ $(<"$scratch/case.log") == '::error::Release publication requires the public repository because private mirrors skip the macOS job.' ]]
+((cases += 1))
 for CASE in success failure; do
   export CASE
   : >"$GITHUB_OUTPUT"
@@ -139,49 +146,6 @@ status=0
 (( status != 0 ))
 [[ ! -e $CALLS ]]
 ((cases += 1))
-gh() {
-  [[ $* == "api --paginate repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?per_page=100" ]] || return 1
-  case "$CASE" in
-    artifact_api_failure) return 23 ;;
-    invalid_artifacts) printf '{"artifacts":null}\n'; return ;;
-  esac
-  local x86='{"id":1,"name":"gang-x86_64-unknown-linux-musl","expired":false}'
-  local arm=',{"id":2,"name":"gang-aarch64-unknown-linux-musl","expired":false}'
-  local darwin=',{"id":3,"name":"gang-aarch64-apple-darwin","expired":false}'
-  local fixture=',{"id":4,"name":"gang-upgrade-fixture","expired":false}'
-  if [[ $CASE == missing_artifact ]]; then arm=''; fi
-  if [[ $CASE == expired_artifact ]]; then x86='{"id":1,"name":"gang-x86_64-unknown-linux-musl","expired":true}'; fi
-  if [[ $CASE == no_darwin ]]; then darwin=''; fi
-  if [[ $CASE == expired_darwin ]]; then darwin=',{"id":3,"name":"gang-aarch64-apple-darwin","expired":true}'; fi
-  case "$CASE" in
-    missing_fixture) fixture='' ;;
-    expired_fixture) fixture=',{"id":4,"name":"gang-upgrade-fixture","expired":true}' ;;
-    duplicate_fixture) fixture+=$fixture ;;
-    duplicate_id) fixture=',{"id":2,"name":"gang-upgrade-fixture","expired":false}' ;;
-  esac
-  printf '{"artifacts":[%s%s%s%s]}\n' "$x86" "$arm" "$darwin" "$fixture"
-}
-export -f gh
-export RUN_ID=202
-for scenario in direct:1,2,3,4 no_darwin:1,2,4 expired_darwin:1,2,4 missing_artifact:fail expired_artifact:fail artifact_api_failure:fail invalid_artifacts:fail missing_fixture:fail expired_fixture:fail duplicate_fixture:fail duplicate_id:fail; do
-  export CASE=${scenario%:*}
-  expected=${scenario#*:}
-  : >"$GITHUB_OUTPUT"
-  status=0
-  bash --noprofile --norc -euo pipefail "$selector" >"$scratch/case.log" 2>&1 || status=$?
-  if [[ $expected == fail ]]; then
-    if (( status == 0 )) || [[ -s $GITHUB_OUTPUT ]]; then
-      printf '%s unexpectedly selected artifacts\n' "$CASE" >&2
-      cat "$scratch/case.log" >&2
-      exit 1
-    fi
-  elif (( status != 0 )) || [[ $(<"$GITHUB_OUTPUT") != "artifact-ids=$expected" ]]; then
-    printf '%s did not select artifacts %s\n' "$CASE" "$expected" >&2
-    cat "$scratch/case.log" >&2
-    exit 1
-  fi
-  ((cases += 1))
-done
 # Exercise the real bootstrap with isolated filesystem paths and fake privileged commands.
 mkdir -p "$scratch/bin" "$scratch/etc/gang"
 entrypoint=$(<"$script_dir/../infra/container/entrypoint.sh")

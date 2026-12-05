@@ -28,13 +28,19 @@ jobs:
   locate:
     if: ${{ !(github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 5
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: read
     outputs:
       run-id: ${{ steps.ci.outputs.run-id }}
+      release-artifact-ids: ${{ steps.ci.outputs.release-artifact-ids }}
     steps:
+      - name: Reject private tag publication
+        if: github.event_name == 'push' && github.event.repository.private
+        run: |
+          echo '::error::Release publication requires the public repository because private mirrors skip the macOS job.'
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -62,7 +68,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
-        run: python3 tools/queue_ci.py --sha "$SHA" --github-output "$GITHUB_OUTPUT"
+        run: python3 tools/queue_ci.py release --sha "$SHA" --github-output "$GITHUB_OUTPUT"
 
   # Build each architecture's disk image from the binaries CI tested.
   images:
@@ -360,31 +366,9 @@ jobs:
           path: .source
           fetch-depth: 0
           persist-credentials: false
-      - name: Select qualified CI inputs
-        id: binaries
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RUN_ID: ${{ needs.locate.outputs.run-id }}
-        run: |
-          ids="$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
-            | jq -rs '
-              if length == 0 or any(.[]; (.artifacts | type) != "array") then error("invalid artifacts") else
-                [.[].artifacts[] | select(.expired == false and
-                  (.name == "gang-x86_64-unknown-linux-musl" or .name == "gang-aarch64-unknown-linux-musl" or .name == "gang-aarch64-apple-darwin" or .name == "gang-upgrade-fixture"))] as $inputs
-                | if ([$inputs[] | select(.name == "gang-x86_64-unknown-linux-musl")] | length) != 1
-                  or ([$inputs[] | select(.name == "gang-aarch64-unknown-linux-musl")] | length) != 1
-                  or ([$inputs[] | select(.name == "gang-aarch64-apple-darwin")] | length) > 1
-                  or ([$inputs[] | select(.name == "gang-upgrade-fixture")] | length) != 1
-                  or any($inputs[]; (.id | type) != "number" or .id <= 0 or .id != (.id | floor))
-                  or ([$inputs[].id] | unique | length) != ($inputs | length)
-                  then error("missing or invalid qualified CI artifacts")
-                  else [$inputs[].id | tostring] | join(",") end
-              end')"
-          echo "artifact-ids=$ids" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ steps.binaries.outputs.artifact-ids }}
+          artifact-ids: ${{ needs.locate.outputs.release-artifact-ids }}
           path: dist
           merge-multiple: true
           run-id: ${{ needs.locate.outputs.run-id }}
@@ -413,6 +397,9 @@ jobs:
       - name: Write SHA256SUMS
         working-directory: dist
         run: |
+          test -s gang-x86_64-unknown-linux-musl
+          test -s gang-aarch64-unknown-linux-musl
+          test -s gang-aarch64-apple-darwin
           test -s gang-upgrade-fixture.json
           sha256sum gang-* CHANGELOG.md >SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -431,9 +418,6 @@ jobs:
           cat "$SECTION" > "$NOTES"
           printf '\n\n%s\n' \
             "Binaries built and tested by CI run $RUN_URL. Primary public AMIs of each architecture: gang-amis.json." >> "$NOTES"
-          if [[ ! -f gang-aarch64-apple-darwin ]]; then
-            printf '\n%s\n' "The macOS binary is not included in this release." >> "$NOTES"
-          fi
           prerelease=()
           if [[ "$TAG" == *-* ]]; then
             prerelease=(--prerelease)
