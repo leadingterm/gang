@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use gang_cas::EvictedTree;
 use gang_clock::Clock;
-use gang_os::cgroup::{Removal, kill, remove_empty};
+use gang_os::cgroup::{Removal, kill, remove_empty, scope_tasks};
 use gang_os::fs::{PRIVATE_DIR, ensure_private_dir, remove_dir_optional};
 use gang_spi::{ActionMemoryPool, CgroupCleanup};
 use gang_types::{AttemptId, NonZeroDuration};
@@ -143,6 +143,12 @@ impl ScopeRetirement<'_> {
             Ok(()) => self.job = None,
             Err(ScopeDrainError::Reclaim(error)) => return Err(error),
             Err(ScopeDrainError::Busy) => {
+                tracing::warn!(
+                    cgroup = %job.path.display(),
+                    timeout = ?self.pool.completion_drain,
+                    snapshot = ?scope_tasks(&job.path),
+                    "action cgroup still populated at completion deadline"
+                );
                 return Err(gang_os::PathIo::new(
                     "drain action cgroup",
                     &job.path,
