@@ -1,4 +1,6 @@
+import contextlib
 import copy
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +11,7 @@ from github_api import GitHubApiError
 
 SHA = "a" * 40
 TREE = "b" * 40
+RELEASE_MODE = ["release", "--repository-visibility", "public"]
 
 
 def run(run_id=1):
@@ -54,32 +57,46 @@ class QueueCiTest(unittest.TestCase):
     def setUp(self):
         self.api = FakeApi()
 
-    def select(self, working=False):
-        return queue_ci.select_queue_run(self.api, SHA, working)
+    def select_release(self):
+        return queue_ci.select_release_run(self.api, SHA)
+
+    def select_cache(self):
+        return queue_ci.select_cache_run(self.api, SHA)
 
     def rejected(self):
         with self.assertRaises(ValueError):
-            self.select(True)
+            self.select_cache()
 
     def test_selection_and_actual_cli_output(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "output"
-            self.assertEqual(queue_ci.main(["--sha", SHA, "--github-output", str(path), "--require-working-sets"], self.api), 0)
+            self.assertEqual(queue_ci.main(["cache", "--sha", SHA, "--github-output", str(path)], self.api), 0)
             self.assertEqual(path.read_text(), f"run-id=1\ntree-sha={TREE}\nx86-working-set-artifact-ids=3,4,5,6,7\narm-working-set-artifact-ids=8,9,10\n")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "output"
-            self.assertEqual(queue_ci.main(["--sha", SHA, "--github-output", str(path)], self.api), 0)
-            self.assertIn("release-artifact-ids=1,2,11,12\n", path.read_text())
+            self.assertEqual(queue_ci.main([*RELEASE_MODE, "--sha", SHA, "--github-output", str(path)], self.api), 0)
+            self.assertEqual(path.read_text(), f"run-id=1\ntree-sha={TREE}\nrelease-artifact-ids=1,2,11,12\n")
+
+    def test_private_release_fails_before_api_access(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(queue_ci.GitHubApi, "from_env") as factory,
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            path = Path(directory) / "output"
+            args = ["release", "--repository-visibility", "private", "--sha", SHA, "--github-output", str(path)]
+            self.assertEqual(queue_ci.main(args), 1)
+            self.assertIn("requires a public repository", stderr.getvalue())
+            factory.assert_not_called()
+            self.assertFalse(path.exists())
 
     def test_invalid_sha_and_ancestry(self):
         for sha in ("A" * 40, "a" * 39, "a" * 41):
             with self.assertRaises(ValueError):
-                queue_ci.select_queue_run(self.api, sha)
+                queue_ci.select_release_run(self.api, sha)
         for status in ("behind", "diverged"):
             self.api.status = status
             self.rejected()
         self.api.status = "identical"
-        self.assertEqual(self.select().run_id, 1)
+        self.assertEqual(self.select_release().run_id, 1)
 
     def test_run_trust_and_exact_head(self):
         mutations = {"event": "pull_request", "head_sha": "c" * 40, "head_branch": "main",
@@ -101,7 +118,7 @@ class QueueCiTest(unittest.TestCase):
     def test_run_status_and_required_tree_id(self):
         self.api.runs[0]["status"] = "in_progress"
         self.api.runs[0]["conclusion"] = None
-        self.assertEqual(self.select().run_id, 1)
+        self.assertEqual(self.select_release().run_id, 1)
         self.api.runs[0]["status"] = "queued"
         self.rejected()
         for field in ("status", "conclusion"):
@@ -132,25 +149,40 @@ class QueueCiTest(unittest.TestCase):
             self.rejected()
         self.api.jobs[1] = [job for job in original if job["name"] != "macos"]
         with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, "macos.*exactly one job"):
-            self.select()
-        self.assertEqual(self.select(True).run_id, 1)
+            self.select_release()
+        self.assertEqual(self.select_cache().run_id, 1)
 
     def test_release_rejects_missing_darwin_artifact_after_success(self):
         self.api.artifacts[1] = [artifact for artifact in self.api.artifacts[1] if artifact["name"] != queue_ci.DARWIN]
         with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, "macos.*gang-aarch64-apple-darwin"):
-            self.select()
+            self.select_release()
+        self.assertEqual(self.select_cache().run_id, 1)
 
     def test_release_rejects_missing_upgrade_fixture(self):
         self.api.artifacts[1].pop()
         with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, "linux-x86_64-bundle.*gang-upgrade-fixture"):
-            self.select()
+            self.select_release()
 
     def test_release_waits_for_macos_even_if_artifact_exists(self):
         macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
         macos.update(status="in_progress", conclusion=None)
         with patch.object(queue_ci.time, "sleep", side_effect=lambda _: macos.update(status="completed", conclusion="success")) as wait:
-            self.assertEqual(self.select().release_artifact_ids, (1, 2, 11, 12))
+            self.assertEqual(self.select_release().artifact_ids, (1, 2, 11, 12))
             wait.assert_called_once_with(queue_ci.MACOS_POLL_SECONDS)
+
+    def test_changed_required_check_is_named_after_macos_wait(self):
+        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
+        cross = next(job for job in self.api.jobs[1] if job["name"] == "cross")
+        macos.update(status="in_progress", conclusion=None)
+
+        def finish_jobs(_):
+            macos.update(status="completed", conclusion="success")
+            cross["conclusion"] = "failure"
+
+        with patch.object(queue_ci.time, "sleep", side_effect=finish_jobs):
+            with self.assertRaises(queue_ci.ReleaseQualificationError) as error:
+                self.select_release()
+            self.assertEqual(error.exception.job, "cross")
 
     def test_release_rejects_failed_macos_even_if_artifact_exists(self):
         macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
@@ -158,7 +190,7 @@ class QueueCiTest(unittest.TestCase):
             with self.subTest(conclusion=conclusion):
                 macos["conclusion"] = conclusion
                 with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, f"macos.*{conclusion}"):
-                    self.select()
+                    self.select_release()
 
     def test_release_wait_is_bounded(self):
         macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
@@ -167,7 +199,7 @@ class QueueCiTest(unittest.TestCase):
               patch.object(queue_ci, "MACOS_WAIT_SECONDS", 10),
               patch.object(queue_ci.time, "sleep") as wait):
             with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, "macos.*timed out"):
-                self.select()
+                self.select_release()
             wait.assert_called_once_with(10)
 
     def test_artifact_validation(self):
@@ -192,7 +224,7 @@ class QueueCiTest(unittest.TestCase):
             else:
                 self.api.artifacts[1].append({**darwin, "id": 13})
             with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, "macos.*unexpired.*darwin"):
-                self.select()
+                self.select_release()
 
     def test_arm_working_sets_missing_or_duplicate_fail_closed(self):
         original = copy.deepcopy(self.api.artifacts[1])
@@ -209,22 +241,22 @@ class QueueCiTest(unittest.TestCase):
         self.api.jobs[2] = copy.deepcopy(self.api.jobs[1])
         self.api.jobs[2][0]["conclusion"] = "failure"
         self.api.artifacts[2] = copy.deepcopy(self.api.artifacts[1])
-        self.assertEqual(self.select(True).run_id, 1)
+        self.assertEqual(self.select_cache().run_id, 1)
         self.api.jobs[2][0]["conclusion"] = "success"
-        self.assertEqual(self.select(True).run_id, 2)
+        self.assertEqual(self.select_cache().run_id, 2)
 
     def test_pagination_errors_fail_closed(self):
         for key in ("workflow_runs", "jobs", "artifacts"):
             self.api.fail_pages = key
             with self.subTest(key=key), self.assertRaises(GitHubApiError):
-                self.select(True)
+                self.select_cache()
 
     def test_malformed_page_and_from_env(self):
         with patch.object(self.api, "pages", return_value=iter([{"workflow_runs": None}])):
             with self.assertRaises(ValueError):
-                self.select()
+                self.select_release()
         with tempfile.TemporaryDirectory() as directory, patch.object(queue_ci.GitHubApi, "from_env", return_value=self.api) as factory:
-            self.assertEqual(queue_ci.main(["--sha", SHA, "--github-output", str(Path(directory) / "out")]), 0)
+            self.assertEqual(queue_ci.main([*RELEASE_MODE, "--sha", SHA, "--github-output", str(Path(directory) / "out")]), 0)
             factory.assert_called_once_with()
 
 

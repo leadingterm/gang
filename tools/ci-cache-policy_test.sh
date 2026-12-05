@@ -60,7 +60,7 @@ yq -o=json '.' "$promotion" | jq -e '
     .with["cache-job"]] == ["${{ matrix.cache-job }}"]) and
   (.jobs.promote.strategy.matrix.include == [{"arch":"x86", "cache-job":"linux-x86_64"}, {"arch":"arm", "cache-job":"linux-arm64"}]) and
   ([.jobs.select.steps[] | select(.name == "Select qualified queue run") |
-    .run | contains("--require-working-sets")] == [true]) and
+    .run | contains("tools/queue_ci.py cache ")] == [true]) and
   ([.jobs.promote.steps[] | .run // "" | select(test("bazel (build|test)"))] | length == 0)
 ' >/dev/null
 

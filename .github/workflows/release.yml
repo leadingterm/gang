@@ -15,7 +15,7 @@ permissions:
 
 env:
   # Only a pushed v* tag publishes a release.
-  PUBLISH: ${{ github.event_name == 'push' }}
+  PUBLISH: ${{ github.event_name == 'push' && !github.event.repository.private }}
   BACKFILL: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v') }}
   AMI_PUBLISHER_ROLE: arn:aws:iam::072320588884:role/LTPublicArtifactsGangPublisher
   AMI_CONFIG_REGION: eu-west-2
@@ -42,7 +42,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Validate release changelog
-        if: ${{ github.event_name == 'push' }}
+        if: ${{ github.event_name == 'push' && !github.event.repository.private }}
         env:
           RELEASE_COMMIT: ${{ github.sha }}
           TAG: ${{ github.ref_name }}
@@ -52,7 +52,7 @@ jobs:
           python3 tools/changelog.py --repo . render --ref "$RELEASE_COMMIT" \
             --tag "$TAG" --output "$CHANGELOG" --section-output "$SECTION"
       - name: Require the latest published predecessor
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && !github.event.repository.private
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -63,7 +63,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
-        run: python3 tools/queue_ci.py --sha "$SHA" --github-output "$GITHUB_OUTPUT"
+          VISIBILITY: ${{ github.event.repository.private && 'private' || 'public' }}
+        run: python3 tools/queue_ci.py release --repository-visibility "$VISIBILITY" --sha "$SHA" --github-output "$GITHUB_OUTPUT"
 
   # Build each architecture's disk image from the binaries CI tested.
   images:
