@@ -601,7 +601,6 @@ fn prepare_sampler(
     spec: &WorkerRuntimeSpec,
     sampling: SamplingRegistry,
     graveyard_pending: Arc<GraveyardPending>,
-    disk_per_instance_bytes: u64,
 ) -> WorkerSampler<SystemProbe> {
     WorkerSampler::with_registry(
         SamplingConfig {
@@ -614,7 +613,10 @@ fn prepare_sampler(
             disk: spec.actions.disk,
             memory_pool: spec.memory_pool.as_ref().map(|pool| pool.cgroup.clone()),
             work_directory: spec.work_directory.clone(),
-            disk_per_instance_bytes,
+            disk_per_instance_bytes: spec
+                .properties
+                .capacity(property::DISK_KB)
+                .map_or(0, |kb| kb.saturating_mul(1024)),
         },
         sampling,
         SystemProbe::new(graveyard_pending),
@@ -691,12 +693,7 @@ where
     };
 
     let memory_capacity = spec.memory_pool.as_ref().map(|pool| pool.capacity.as_u64());
-    let sampler = prepare_sampler(
-        spec,
-        sampling.clone(),
-        Arc::clone(&graveyard_pending),
-        disk_per_instance_bytes,
-    );
+    let sampler = prepare_sampler(spec, sampling.clone(), graveyard_pending);
 
     let retirement = WorkerRetirement::load(spec.retirement_marker.clone())?;
     let (admission, admission_rx) = tokio::sync::watch::channel(proto::AdmissionState {
