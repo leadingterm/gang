@@ -22,9 +22,7 @@ libraries="$runtime/lib/$multiarch:$runtime/usr/lib/$multiarch"
 # --inhibit-cache excludes the worker's ld.so.cache; --library-path finds the declared libraries.
 # Send shared memory to test scratch instead of /dev/shm. Launch subprocesses through this wrapper
 # instead of using the zygote or re-executing /proc/self/exe (which points at the bundled loader).
-# Recheck this flag on repin: Chromium 156's FontDataServiceLinux aborts in Skia's FontConfigInterface::countFamilies().
 exec "$browser_dir/loader" --inhibit-cache \
   --library-path "$libraries:$runtime/usr/lib/$multiarch/pulseaudio:$browser_dir" \
-  "$browser_dir/chromium-headless-shell" \
-  --disable-features=FontDataServiceLinux --enable-features=BackgroundResourceFetch:background-font-response-processor/false \
+  "$browser_dir/headless_shell" \
   --disable-dev-shm-usage --no-zygote "--browser-subprocess-path=$0" "$@"
