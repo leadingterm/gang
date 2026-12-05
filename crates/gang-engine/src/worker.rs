@@ -1342,24 +1342,25 @@ where
                 runner.await
             }
         };
-        return match result {
-            Ok(outcome) => Ok(outcome),
-            Err(error) => {
-                if let Some(reason) = kill
-                    .reason()
-                    .filter(|reason| *reason != proto::KillReason::Unspecified)
-                {
-                    return Err(attempt_kill_status(reason));
-                }
-                Err(lazy_failure_status(runtime, lazy).await.unwrap_or_else(|| {
-                    if lazy.mount.crashed().is_cancelled() {
-                        rpc_status(rpc_proto::Code::Unavailable, "input mount failed")
-                    } else {
-                        runner_error_status(&error)
-                    }
-                }))
+        let runner_error = match result {
+            Ok(outcome) if outcome.kill != Some(proto::KillReason::Unspecified) => {
+                return Ok(outcome);
             }
+            Ok(_) => None,
+            Err(error) => Some(error),
         };
+        if let Some(reason) = kill
+            .reason()
+            .filter(|reason| *reason != proto::KillReason::Unspecified)
+        {
+            return Err(attempt_kill_status(reason));
+        }
+        return Err(lazy_failure_status(runtime, lazy).await.unwrap_or_else(|| {
+            match runner_error {
+                Some(error) if !lazy.mount.crashed().is_cancelled() => runner_error_status(&error),
+                _ => rpc_status(rpc_proto::Code::Unavailable, "input mount failed"),
+            }
+        }));
     }
     run_attempt(
         spec,
