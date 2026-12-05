@@ -22,9 +22,33 @@ mod reapi_execution;
 mod refusals;
 mod retention;
 mod serve;
+#[cfg(all(test, target_os = "linux"))]
+mod staging_space;
 mod standing;
 #[cfg(test)]
 mod upload_handoff;
+#[cfg(target_os = "linux")]
+mod vfs_attempt;
+#[cfg(target_os = "linux")]
+mod vfs_broker;
+#[cfg(any(target_os = "linux", test))]
+mod vfs_capacity;
+#[cfg(target_os = "linux")]
+mod vfs_manifest;
+#[cfg(target_os = "linux")]
+mod vfs_message;
+#[cfg(target_os = "linux")]
+mod vfs_mounts;
+#[cfg(target_os = "linux")]
+mod vfs_probe;
+#[cfg(target_os = "linux")]
+mod vfs_remote;
+#[cfg(target_os = "linux")]
+mod vfs_retirement;
+#[cfg(target_os = "linux")]
+mod vfs_socket;
+#[cfg(target_os = "linux")]
+mod vfs_supervise;
 mod worker;
 mod worker_graveyard;
 mod worker_retirement;
@@ -54,6 +78,14 @@ pub use reapi_bytestream::{ByteStreamConfig, ByteStreamService};
 pub use reapi_capabilities::{CapabilitiesConfig, CapabilitiesService};
 pub use reapi_cas::{BlobPermit, CasConfig, CasService, InflightBlobBudget};
 pub use reapi_execution::{ExecutionService, ExecutionServiceConfig, OperationsService};
+#[cfg(any(target_os = "linux", test))]
+pub use vfs_capacity::LeaseBudgetError;
+#[cfg(target_os = "linux")]
+pub use vfs_capacity::TaskBudgetError;
+#[cfg(target_os = "linux")]
+pub use vfs_retirement::StuckHelper;
+#[cfg(target_os = "linux")]
+pub use vfs_supervise::{VFS_SUPERVISOR_TASKS, enter_vfs_mounts, run_vfs_supervisor};
 pub use worker::{DEFAULT_WORKER_MAX_MESSAGE_SIZE, WorkerError, WorkerRuntimeSpec, run_worker};
 pub use worker_graveyard::{GRAVEYARD_DIR, Graveyard, GraveyardError};
 pub use worker_runner::{

@@ -2,6 +2,7 @@
 
 use gang_spi::{
     ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, PortError, SandboxedAction,
+    Workspace,
 };
 use gang_spi::{Plugin, PluginContext};
 use gang_types::AbsolutePathBuf;
@@ -48,9 +49,12 @@ impl ActionIsolationPort for Noop {
     ///
     /// # Errors
     ///
-    /// [`PortError`] when the temporary directory cannot be created or the command cannot be
-    /// started.
+    /// [`PortError`] when the workspace is mounted, the temporary directory cannot be created,
+    /// or the command cannot be started.
     async fn start(&self, spec: &ActionExecutionSpec<'_>) -> Result<SandboxedAction, PortError> {
+        if matches!(spec.workspace, Workspace::Mounted(_)) {
+            return Err(PortError::config(NoopError::MountedWorkspace));
+        }
         let mut builder = tempfile::Builder::new();
         builder.prefix("gang-action-");
         let temporary_directory = match &self.scratch_dir {

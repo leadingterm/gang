@@ -1000,7 +1000,7 @@ mod tests {
             fleet: fleet.name.clone(),
             environment: Some(fleet.action_environment.clone()),
             running_actions: running,
-            max_inflight_actions: Some(nonzero_u32(16)),
+            max_inflight_actions: Some(16),
             capacity: None,
             reserved: None,
             cache: None,

@@ -1,7 +1,9 @@
 //! Action limits: the platform properties an action requests and the environment variables the worker exports them to.
 
+use std::fmt;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gang_types::{
@@ -36,6 +38,15 @@ pub const GUARD_LINK_NAME: &str = "gang-guard";
 
 /// The guardian writes this byte after it can observe worker death.
 pub const GUARD_READY: u8 = 1;
+
+/// Maximum tasks in one worker guardian, including the blocking pidfd wait.
+pub const GUARD_RUNTIME_TASKS: usize = 2;
+
+/// Maximum tasks in one action wrapper, including its blocking resolver.
+pub const EXEC_RUNTIME_TASKS: usize = 2;
+
+/// Tasks created by the launcher before it joins the action cgroup.
+pub const JOIN_RUNTIME_TASKS: usize = 1;
 
 /// The name of the link to the `gang` binary, beside `gang exec`'s entrypoint and sandbox file,
 /// through which a command starts inside an action's limits scope:
@@ -105,7 +116,7 @@ pub trait ActionLimitsPort: Send + Sync {
 }
 
 /// The worker-wide kernel memory backstop for action scopes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ActionMemoryPool {
     /// Absolute path to the action pool cgroup.
     pub cgroup: PathBuf,
@@ -117,6 +128,53 @@ pub struct ActionMemoryPool {
     pub completion_drain: Duration,
     /// Delay between synchronous removal probes.
     pub removal_poll: NonZeroDuration,
+    /// Process scopes, when the limits adapter actually installs `pids.max` on action scopes.
+    pub task_scopes: Option<ActionTaskScopes>,
+}
+
+/// The two cgroup scopes whose tasks can access one action mount.
+#[derive(Clone)]
+pub struct ActionTaskScopes {
+    /// Its fixed task allowance for helpers owned by the limits adapter.
+    pub worker_helpers: usize,
+    /// The enforced task ceiling on each action cgroup.
+    pub action_tasks: NonZeroU32,
+    enforce: Arc<EnforceWorkerTasks>,
+}
+
+type EnforceWorkerTasks = dyn Fn(NonZeroU32) -> Result<(), PortError> + Send + Sync;
+
+impl ActionTaskScopes {
+    /// Publishes the action ceiling and the adapter that owns the worker ceiling.
+    pub fn new(
+        worker_helpers: usize,
+        action_tasks: NonZeroU32,
+        enforce: impl Fn(NonZeroU32) -> Result<(), PortError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            worker_helpers,
+            action_tasks,
+            enforce: Arc::new(enforce),
+        }
+    }
+
+    /// Validates and installs the task ceiling on the calling worker.
+    ///
+    /// # Errors
+    /// Returns the limits adapter's error if it cannot enforce the ceiling.
+    pub fn enforce_worker_tasks(&self, ceiling: NonZeroU32) -> Result<(), PortError> {
+        (self.enforce)(ceiling)
+    }
+}
+
+impl fmt::Debug for ActionTaskScopes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ActionTaskScopes")
+            .field("worker_helpers", &self.worker_helpers)
+            .field("action_tasks", &self.action_tasks)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Delay between cgroup reclaim attempts, in whole milliseconds from 1 ms to 60 s.

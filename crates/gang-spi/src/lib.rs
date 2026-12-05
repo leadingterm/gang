@@ -91,8 +91,9 @@ pub use infrastructure::{
 };
 pub use isolation_port::{
     ActionCommand, ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort,
-    EXEC_LINK_NAME, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS, NETWORK_ENV, NetworkAccess, OVERLAY_WORK_DIR,
-    RESET_LINK_NAME, ReadOnlyTree, SandboxedAction, Termination,
+    EXEC_LINK_NAME, EagerAttempt, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS, MountedWork, NETWORK_ENV,
+    NetworkAccess, OVERLAY_WORK_DIR, RESET_LINK_NAME, ReadOnlyTree, SandboxedAction, Termination,
+    Workspace,
 };
 pub use lease_port::{
     Acquisition, CandidateGeneration, ControllerId, LeaderLeasePort, Lease, LeaseCandidate,
@@ -101,8 +102,9 @@ pub use lease_port::{
 pub use lifecycle_port::{InstanceIdentity, NodeLifecyclePort, PreemptionNotice, WorkerEvacuation};
 pub use limits_port::{
     ACTION_CGROUP_ROOT, ACTION_POOL_PREFIX, ActionLimits, ActionLimitsPort, ActionMemoryPool,
-    ActionScope, ActionUsage, CGROUP_POOL_FILE, CPU_COUNT_ENV, CgroupCleanup, CgroupRetryInterval,
-    GUARD_LINK_NAME, GUARD_READY, JOIN_LINK_NAME, MEMORY_KB_ENV, SIDE_CHANNEL_FILE_ENV,
+    ActionScope, ActionTaskScopes, ActionUsage, CGROUP_POOL_FILE, CPU_COUNT_ENV, CgroupCleanup,
+    CgroupRetryInterval, EXEC_RUNTIME_TASKS, GUARD_LINK_NAME, GUARD_READY, GUARD_RUNTIME_TASKS,
+    JOIN_LINK_NAME, JOIN_RUNTIME_TASKS, MEMORY_KB_ENV, SIDE_CHANNEL_FILE_ENV,
 };
 pub use observation_port::{
     Call, CallOutcome, ConnectionCounts, Delivery, Executed, ExecutionTimes, Observation,

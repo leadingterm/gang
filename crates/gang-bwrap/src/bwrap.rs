@@ -4,8 +4,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
 use gang_spi::{
-    ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, NetworkAccess, PortError,
-    SandboxedAction,
+    ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, MountedWork, NetworkAccess,
+    PortError, SandboxedAction, Workspace,
 };
 use gang_spi::{Plugin, PluginContext};
 use gang_types::ActionEnvironment;
@@ -23,11 +23,11 @@ const RESERVED: [&str; 4] = ["/proc", "/dev", "/tmp", "/gang-reset"];
 /// The most bytes read from bwrap's info report; the report is one small JSON object, well under this.
 const INFO_LIMIT: u64 = 4096;
 
-fn prepare_overlays(spec: &ActionExecutionSpec<'_>) -> Result<(), BwrapError> {
+fn prepare_overlays(spec: &ActionExecutionSpec<'_>, action: &Path) -> Result<(), BwrapError> {
     if spec.read_only_trees.is_empty() {
         return Ok(());
     }
-    let overlays = spec.action_directory.join(OVERLAYS_DIR);
+    let overlays = action.join(OVERLAYS_DIR);
     std::fs::create_dir(&overlays)
         .map_err(|error| BwrapError::OverlayDirectory(overlays.clone(), error))?;
     for index in 0..spec.read_only_trees.len() {
@@ -207,6 +207,51 @@ fn validate_egress_paths(egress: Option<&EgressPrograms>) -> Result<(), PortErro
 /// With limits, `bwrap` is started through the scope's launcher, so the sandbox and every process
 /// in it run inside the scope.
 impl Bwrap {
+    fn validate_path(&self, action: &Path) -> Result<(), BwrapError> {
+        if !action.is_absolute()
+            || action
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            || self
+                .entries
+                .iter()
+                .any(|entry| action.starts_with(entry) || entry.starts_with(action))
+            || RESERVED.iter().any(|reserved| {
+                let reserved = Path::new(reserved);
+                action == reserved
+                    || reserved.starts_with(action)
+                    || (reserved != Path::new("/tmp") && action.starts_with(reserved))
+            })
+        {
+            return Err(BwrapError::ActionDirectory(action.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_mounted(
+        &self,
+        spec: &ActionExecutionSpec<'_>,
+        mounted: &MountedWork<'_>,
+    ) -> Result<(), BwrapError> {
+        self.validate_path(mounted.root)?;
+        self.validate_path(mounted.tmp)?;
+        if mounted.root.file_name() != Some(std::ffi::OsStr::new("work"))
+            || mounted.tmp.file_name() != Some(std::ffi::OsStr::new("tmp"))
+            || mounted.root.parent() != mounted.tmp.parent()
+            || !spec.working_directory.is_absolute()
+            || spec
+                .working_directory
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            || !spec.working_directory.starts_with(mounted.root)
+            || !spec.read_only_trees.is_empty()
+            || !spec.ephemeral_dirs.is_empty()
+        {
+            return Err(BwrapError::InvalidMountedWorkspace);
+        }
+        Ok(())
+    }
+
     pub(crate) fn spawn(
         &self,
         spec: &ActionExecutionSpec<'_>,
@@ -251,28 +296,20 @@ impl ActionIsolationPort for Bwrap {
         true
     }
 
+    fn supports_lazy_inputs(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     async fn start(&self, spec: &ActionExecutionSpec<'_>) -> Result<SandboxedAction, PortError> {
-        let action = spec.action_directory;
-        if !action.is_absolute()
-            || action
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-            || self
-                .entries
-                .iter()
-                .any(|entry| action.starts_with(entry) || entry.starts_with(action))
-            || RESERVED.iter().any(|reserved| {
-                let reserved = Path::new(reserved);
-                action == reserved
-                    || reserved.starts_with(action)
-                    || (reserved != Path::new("/tmp") && action.starts_with(reserved))
-            })
-        {
-            return Err(BwrapError::ActionDirectory(action.to_path_buf()).into());
+        match &spec.workspace {
+            Workspace::Eager(eager) => {
+                self.validate_path(eager.root)?;
+                validate_read_only_trees(spec, eager.root)?;
+                validate_ephemeral_dirs(spec, eager.root)?;
+                prepare_overlays(spec, eager.root)?;
+            }
+            Workspace::Mounted(mounted) => self.validate_mounted(spec, mounted)?,
         }
-        validate_read_only_trees(spec)?;
-        validate_ephemeral_dirs(spec)?;
-        prepare_overlays(spec)?;
         let setup = async {
             let resolver: Option<std::fs::File> = match spec.network {
                 NetworkAccess::Offline => None,
@@ -437,7 +474,8 @@ pub(super) mod tests {
     use std::time::Duration;
 
     use gang_spi::{
-        ActionCommand, ActionExecutionSpec, ActionIsolationPort, NetworkAccess, PortError,
+        ActionCommand, ActionExecutionSpec, ActionIsolationPort, EagerAttempt, NetworkAccess,
+        PortError, Workspace,
     };
     #[cfg(target_os = "linux")]
     use gang_spi::{ActionExecutionOutcome, Termination};
@@ -486,7 +524,7 @@ pub(super) mod tests {
         let spec = ActionExecutionSpec {
             command: ActionCommand::from_argv(&argv).ok_or("empty command")?,
             environment: &[],
-            action_directory: root.path(),
+            workspace: Workspace::Eager(EagerAttempt { root: root.path() }),
             working_directory: root.path(),
             read_only_trees: &trees,
             ephemeral_dirs: &[],
@@ -494,13 +532,13 @@ pub(super) mod tests {
             memory_cgroup: None,
             launcher: &[],
         };
-        prepare_overlays(&spec)?;
+        prepare_overlays(&spec, root.path())?;
         for index in 0..trees.len() {
             let scratch = root.path().join(format!(".overlays/{index}"));
             assert!(scratch.join("upper").is_dir());
             assert!(!scratch.join("work").exists());
         }
-        assert!(prepare_overlays(&spec).is_err());
+        assert!(prepare_overlays(&spec, root.path()).is_err());
         Ok(())
     }
 
@@ -578,7 +616,9 @@ pub(super) mod tests {
                 ephemeral_dirs: &[],
                 command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
                 environment: &[],
-                action_directory: Path::new(path),
+                workspace: Workspace::Eager(EagerAttempt {
+                    root: Path::new(path),
+                }),
                 working_directory: Path::new(path),
                 network: NetworkAccess::Offline,
                 memory_cgroup: None,
@@ -591,7 +631,9 @@ pub(super) mod tests {
             ephemeral_dirs: &[],
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             environment: &[],
-            action_directory: Path::new("/tmp/action"),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: Path::new("/tmp/action"),
+            }),
             working_directory: Path::new("/tmp/action"),
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -734,7 +776,9 @@ pub(super) mod tests {
             ephemeral_dirs: &[],
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             environment: &[],
-            action_directory: directory.path(),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
             working_directory: directory.path(),
             network: NetworkAccess::PublicEgress {
                 policy: &policy,
@@ -771,7 +815,9 @@ pub(super) mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: directory.path(),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
             working_directory: directory.path(),
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -823,7 +869,9 @@ pub(super) mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: directory.path(),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
             working_directory: directory.path(),
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -854,7 +902,9 @@ pub(super) mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: directory.path(),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
             working_directory: directory.path(),
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -891,7 +941,9 @@ pub(super) mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: directory.path(),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
             working_directory: directory.path(),
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -939,7 +991,9 @@ pub(super) mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: directory.path(),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
             working_directory: directory.path(),
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -974,7 +1028,9 @@ pub(super) mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: directory.path(),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
             working_directory: directory.path(),
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -1025,7 +1081,9 @@ pub(super) mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: directory.path(),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
             working_directory: directory.path(),
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -1066,7 +1124,9 @@ pub(super) mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: directory.path(),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
             working_directory: directory.path(),
             network: NetworkAccess::Offline,
             memory_cgroup: None,

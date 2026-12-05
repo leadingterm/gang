@@ -9,7 +9,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::num::NonZeroU32;
 use std::time::Duration;
 
 use gang_clock::Timestamp;
@@ -826,7 +825,7 @@ fn fill_workers(
                 .count();
             row.phases.drain(..ended);
             row.running = worker.running_actions;
-            row.slots = worker.max_inflight_actions.map(NonZeroU32::get);
+            row.slots = worker.max_inflight_actions;
             row.capacity = worker.capacity.map(reservation);
             row.reserved = worker.reserved.map(reservation);
             row.cache = worker.cache.map(worker_cache);

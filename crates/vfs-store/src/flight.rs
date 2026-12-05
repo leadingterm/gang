@@ -40,12 +40,33 @@ pub(crate) struct Flight<Key: Eq + Hash, Value> {
     work: Work<Value>,
 }
 
+/// Drops the flight before registering any cleanup that releasing it started.
 pub(crate) struct Waiter<Key: Eq + Hash, Value> {
     flight: Arc<Flight<Key, Value>>,
+    released: TrackReleasedFlight,
+}
+
+struct TrackReleasedFlight {
     scope: WorkScope,
+    jobs: Option<Arc<BlockingJobs>>,
+}
+
+impl Drop for TrackReleasedFlight {
+    fn drop(&mut self) {
+        if let Some(jobs) = self.jobs.take() {
+            self.scope.track(jobs);
+        }
+    }
 }
 
 impl<Key: Eq + Hash, Value> Waiter<Key, Value> {
+    fn new(flight: Arc<Flight<Key, Value>>, scope: WorkScope) -> Self {
+        Self {
+            flight,
+            released: TrackReleasedFlight { scope, jobs: None },
+        }
+    }
+
     pub(crate) async fn result(&self) -> Arc<Value> {
         self.flight.work.clone().await
     }
@@ -58,11 +79,6 @@ impl<Key: Eq + Hash, Value> Waiter<Key, Value> {
         }
         state.delivered = true;
         true
-    }
-
-    /// Retains a completed flight while its transient result is live.
-    pub(crate) fn retain(&self) -> Arc<Flight<Key, Value>> {
-        Arc::clone(&self.flight)
     }
 
     pub(crate) fn close_completed(&self) {
@@ -85,13 +101,16 @@ impl<Key: Eq + Hash, Value> Drop for Waiter<Key, Value> {
     fn drop(&mut self) {
         let mut state = self.flight.state.lock();
         state.waiters -= 1;
-        if state.waiters == 0 && !state.completed {
+        if !state.completed {
+            if state.waiters != 0 {
+                return;
+            }
             if state.status == FlightStatus::Open {
                 state.status = FlightStatus::Closed;
             }
             self.flight.jobs.cancel();
-            self.scope.track(Arc::clone(&self.flight.jobs));
         }
+        self.released.jobs = Some(Arc::clone(&self.flight.jobs));
     }
 }
 
@@ -187,7 +206,7 @@ where
         }
         state.waiters += 1;
         drop(state);
-        Some(Waiter { flight, scope })
+        Some(Waiter::new(flight, scope))
     }
 
     /// Removes any active or retained flight for `key`, marks it closed and poisoned at
@@ -258,13 +277,7 @@ where
             if state.status == FlightStatus::Open {
                 state.waiters += 1;
                 drop(state);
-                return Some((
-                    Waiter {
-                        flight: active,
-                        scope,
-                    },
-                    false,
-                ));
+                return Some((Waiter::new(active, scope), false));
             }
             drop(state);
             index.remove(&key);
@@ -295,13 +308,7 @@ where
             .shared(),
         });
         index.insert(key, Arc::downgrade(&active));
-        Some((
-            Waiter {
-                flight: active,
-                scope,
-            },
-            true,
-        ))
+        Some((Waiter::new(active, scope), true))
     }
 }
 
@@ -341,8 +348,7 @@ mod tests {
         assert_eq!(*follower.result().await, 19);
         assert!(follower.claim_delivery());
         assert!(!follower.claim_delivery());
-        let retained = follower.retain();
-        drop(follower);
+        let retained = Arc::new(follower);
         let (again, created) = table.join(1, &jobs, WorkScope::default(), |_| async { 20 });
         assert!(!created);
         assert_eq!(*again.result().await, 19);
@@ -461,16 +467,15 @@ mod tests {
         assert_eq!(replacement.poisoned_generation(), None);
         assert!(!*replacement.result().await);
 
-        let retained = replacement.retain();
+        let retained = Arc::new(replacement);
         assert!(table.join_existing(&1, WorkScope::default()).is_some());
         assert!(table.poison(&1, 9));
-        assert_eq!(replacement.poisoned_generation(), Some(9));
+        assert_eq!(retained.poisoned_generation(), Some(9));
         assert!(table.join_existing(&1, WorkScope::default()).is_none());
 
         let _ = send.send(());
         assert!(*active.result().await);
         drop(active);
-        drop(replacement);
         drop(retained);
     }
 

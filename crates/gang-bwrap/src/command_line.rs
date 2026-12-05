@@ -1,11 +1,10 @@
 //! The `bwrap` command line of one action.
 
-use std::ffi::OsStr;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::path::{Component, Path};
 use std::process::Command;
 
-use gang_spi::{ActionExecutionSpec, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS};
+use gang_spi::{ActionExecutionSpec, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS, MountedWork, Workspace};
 
 use crate::bwrap::Bwrap;
 use crate::errors::BwrapError;
@@ -20,27 +19,30 @@ fn has_parent_dir(path: &Path) -> bool {
 }
 
 /// Validates `spec.read_only_trees`: at most [`MAX_RO_BINDS`] entries, each with an absolute
-/// source without `..` and a target strictly inside `spec.action_directory` without `..`.
-pub(crate) fn validate_read_only_trees(spec: &ActionExecutionSpec<'_>) -> Result<(), BwrapError> {
+/// source without `..` and a target strictly inside the action directory without `..`.
+pub(crate) fn validate_read_only_trees(
+    spec: &ActionExecutionSpec<'_>,
+    action: &Path,
+) -> Result<(), BwrapError> {
     if spec.read_only_trees.len() > MAX_RO_BINDS {
         return Err(BwrapError::TooManyReadOnlyTrees {
             count: spec.read_only_trees.len(),
             max: MAX_RO_BINDS,
         });
     }
-    let overlays = spec.action_directory.join(OVERLAYS_DIR);
+    let overlays = action.join(OVERLAYS_DIR);
     for (index, tree) in spec.read_only_trees.iter().enumerate() {
         let valid_source = tree.source.is_absolute() && !has_parent_dir(tree.source);
         let valid_target = tree.target.is_absolute()
             && !has_parent_dir(tree.target)
-            && tree.target != spec.action_directory
-            && tree.target.starts_with(spec.action_directory)
+            && tree.target != action
+            && tree.target.starts_with(action)
             && !tree.target.starts_with(&overlays)
             && !overlays.starts_with(tree.target);
         let valid_work = tree.work_directory.is_absolute()
             && !has_parent_dir(tree.work_directory)
-            && !tree.work_directory.starts_with(spec.action_directory)
-            && !spec.action_directory.starts_with(tree.work_directory)
+            && !tree.work_directory.starts_with(action)
+            && !action.starts_with(tree.work_directory)
             && !tree.work_directory.starts_with(tree.source)
             && !tree.source.starts_with(tree.work_directory)
             && !spec.read_only_trees[..index].iter().any(|other| {
@@ -61,7 +63,10 @@ pub(crate) fn validate_read_only_trees(spec: &ActionExecutionSpec<'_>) -> Result
 }
 
 /// Validates bounded, disjoint scratch mounts inside the action directory.
-pub(crate) fn validate_ephemeral_dirs(spec: &ActionExecutionSpec<'_>) -> Result<(), BwrapError> {
+pub(crate) fn validate_ephemeral_dirs(
+    spec: &ActionExecutionSpec<'_>,
+    action: &Path,
+) -> Result<(), BwrapError> {
     if spec.ephemeral_dirs.len() > MAX_EPHEMERAL_DIRS {
         return Err(BwrapError::TooManyEphemeralDirs {
             count: spec.ephemeral_dirs.len(),
@@ -71,12 +76,12 @@ pub(crate) fn validate_ephemeral_dirs(spec: &ActionExecutionSpec<'_>) -> Result<
     for (index, dir) in spec.ephemeral_dirs.iter().enumerate() {
         let valid = dir.is_absolute()
             && !has_parent_dir(dir)
-            && *dir != spec.action_directory
-            && dir.starts_with(spec.action_directory)
+            && *dir != action
+            && dir.starts_with(action)
             && !spec.working_directory.starts_with(dir)
             && (spec.read_only_trees.is_empty()
-                || (!dir.starts_with(spec.action_directory.join(OVERLAYS_DIR))
-                    && !spec.action_directory.join(OVERLAYS_DIR).starts_with(dir)))
+                || (!dir.starts_with(action.join(OVERLAYS_DIR))
+                    && !action.join(OVERLAYS_DIR).starts_with(dir)))
             && !spec
                 .read_only_trees
                 .iter()
@@ -123,9 +128,13 @@ impl Bwrap {
         info_fd: RawFd,
         network: Option<BorrowedFd<'_>>,
     ) -> Result<Command, BwrapError> {
-        validate_read_only_trees(spec)?;
-        validate_ephemeral_dirs(spec)?;
-        let action_directory = spec.action_directory.as_os_str();
+        match &spec.workspace {
+            Workspace::Eager(eager) => {
+                validate_read_only_trees(spec, eager.root)?;
+                validate_ephemeral_dirs(spec, eager.root)?;
+            }
+            Workspace::Mounted(mounted) => self.validate_mounted(spec, mounted)?,
+        }
         let outer = network
             .and(self.egress.as_ref())
             .map_or(&self.program, |egress| &egress.program);
@@ -165,26 +174,28 @@ impl Bwrap {
             command.arg("--share-net");
         }
         command.arg("--info-fd").arg(info_fd.to_string());
-        command.args([
-            OsStr::new("--bind"),
-            action_directory,
-            action_directory,
-            OsStr::new("--chdir"),
-            spec.working_directory.as_os_str(),
-        ]);
-        let overlays = spec.action_directory.join(OVERLAYS_DIR);
-        for (index, tree) in spec.read_only_trees.iter().enumerate() {
-            let scratch = overlays.join(index.to_string());
-            command
-                .arg("--overlay-src")
-                .arg(tree.source)
-                .arg("--overlay")
-                .arg(scratch.join("upper"))
-                .arg(tree.work_directory)
-                .arg(tree.target);
+        match &spec.workspace {
+            Workspace::Eager(eager) => {
+                command.arg("--bind").arg(eager.root).arg(eager.root);
+            }
+            Workspace::Mounted(mounted) => bind_mounted(&mut command, mounted),
         }
-        if !spec.read_only_trees.is_empty() {
-            command.arg("--tmpfs").arg(overlays);
+        command.arg("--chdir").arg(spec.working_directory);
+        if let Workspace::Eager(eager) = &spec.workspace {
+            let overlays = eager.root.join(OVERLAYS_DIR);
+            for (index, tree) in spec.read_only_trees.iter().enumerate() {
+                let scratch = overlays.join(index.to_string());
+                command
+                    .arg("--overlay-src")
+                    .arg(tree.source)
+                    .arg("--overlay")
+                    .arg(scratch.join("upper"))
+                    .arg(tree.work_directory)
+                    .arg(tree.target);
+            }
+            if !spec.read_only_trees.is_empty() {
+                command.arg("--tmpfs").arg(overlays);
+            }
         }
         if let Some(resolver) = network {
             command
@@ -215,6 +226,11 @@ impl Bwrap {
     }
 }
 
+fn bind_mounted(command: &mut Command, mounted: &MountedWork<'_>) {
+    command.arg("--bind").arg(mounted.root).arg(mounted.root);
+    command.arg("--bind").arg(mounted.tmp).arg(mounted.tmp);
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};
@@ -226,8 +242,8 @@ mod tests {
 
     use gang_spi::ActionIsolationPort;
     use gang_spi::{
-        ActionCommand, ActionExecutionSpec, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS, NetworkAccess,
-        ReadOnlyTree,
+        ActionCommand, ActionExecutionSpec, EagerAttempt, MAX_EPHEMERAL_DIRS, MAX_RO_BINDS,
+        MountedWork, NetworkAccess, ReadOnlyTree, Workspace,
     };
     use gang_spi::{Plugin, PluginContext};
 
@@ -272,7 +288,9 @@ mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &environment,
-            action_directory,
+            workspace: Workspace::Eager(EagerAttempt {
+                root: action_directory,
+            }),
             working_directory,
             memory_cgroup: None,
             network,
@@ -556,7 +574,9 @@ mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &launcher,
             environment: &[],
-            action_directory: Path::new("/work/a"),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: Path::new("/work/a"),
+            }),
             working_directory: Path::new("/work/a"),
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -607,7 +627,9 @@ mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: directory.path(),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: directory.path(),
+            }),
             working_directory: directory.path(),
             network: NetworkAccess::Offline,
             memory_cgroup: None,
@@ -646,7 +668,9 @@ mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: Path::new("/work/a"),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: Path::new("/work/a"),
+            }),
             working_directory: Path::new("/work/a/work"),
             read_only_trees: &trees,
             network: NetworkAccess::Offline,
@@ -723,7 +747,9 @@ mod tests {
             command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
             launcher: &[],
             environment: &[],
-            action_directory: Path::new("/work/a"),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: Path::new("/work/a"),
+            }),
             working_directory: Path::new("/work/a/work"),
             read_only_trees: &refs[..MAX_RO_BINDS],
             ephemeral_dirs: &[],
@@ -773,7 +799,9 @@ mod tests {
                 command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
                 launcher: &[],
                 environment: &[],
-                action_directory: Path::new("/work/a"),
+                workspace: Workspace::Eager(EagerAttempt {
+                    root: Path::new("/work/a"),
+                }),
                 working_directory: Path::new("/work/a"),
                 read_only_trees: &trees,
                 network: NetworkAccess::Offline,
@@ -795,12 +823,125 @@ mod tests {
             command: ActionCommand::from_argv(argv).expect("fixture command"),
             launcher: &[],
             environment: &[],
-            action_directory: Path::new("/work/a"),
+            workspace: Workspace::Eager(EagerAttempt {
+                root: Path::new("/work/a"),
+            }),
             working_directory: Path::new("/work/a/work/sub"),
             read_only_trees: &[],
             ephemeral_dirs: &[],
             network: NetworkAccess::Offline,
             memory_cgroup: None,
+        }
+    }
+
+    #[test]
+    fn mounted_workspace_binds_only_work_and_tmp() {
+        let sandbox = bwrap();
+        let argv = [OsString::from("/bin/true")];
+        let spec = ActionExecutionSpec {
+            workspace: Workspace::Mounted(MountedWork {
+                root: Path::new("/work/a/work"),
+                tmp: Path::new("/work/a/tmp"),
+            }),
+            ..mount_spec(&argv)
+        };
+        let rendered = args(
+            &sandbox
+                .command(&spec, INFO_FD, None)
+                .expect("valid mounted workspace"),
+        );
+        let binds: Vec<_> = rendered
+            .windows(3)
+            .filter(|args| args[0] == "--bind")
+            .collect();
+        assert_eq!(
+            binds,
+            vec![
+                &["--bind", "/work/a/work", "/work/a/work"][..],
+                &["--bind", "/work/a/tmp", "/work/a/tmp"][..],
+            ]
+        );
+        assert!(
+            !rendered.iter().any(|arg| arg == "--overlay"
+                || arg == "--overlay-src"
+                || arg == "/work/a/.overlays")
+        );
+    }
+
+    #[test]
+    fn mounted_workspace_rejects_eager_mounts_and_invalid_paths() {
+        let sandbox = bwrap();
+        let argv = [OsString::from("/bin/true")];
+        let mounted = || {
+            Workspace::Mounted(MountedWork {
+                root: Path::new("/work/a/work"),
+                tmp: Path::new("/work/a/tmp"),
+            })
+        };
+        let tree = [ReadOnlyTree {
+            source: Path::new("/cas/x"),
+            target: Path::new("/work/a/work/x"),
+            work_directory: Path::new("/side/x"),
+        }];
+        let scratch = [Path::new("/work/a/work/scratch")];
+        for spec in [
+            ActionExecutionSpec {
+                workspace: mounted(),
+                read_only_trees: &tree,
+                ..mount_spec(&argv)
+            },
+            ActionExecutionSpec {
+                workspace: mounted(),
+                ephemeral_dirs: &scratch,
+                ..mount_spec(&argv)
+            },
+            ActionExecutionSpec {
+                workspace: mounted(),
+                working_directory: Path::new("/work/a/tmp"),
+                ..mount_spec(&argv)
+            },
+            ActionExecutionSpec {
+                workspace: Workspace::Mounted(MountedWork {
+                    root: Path::new("/work/a/work"),
+                    tmp: Path::new("/work/b/tmp"),
+                }),
+                ..mount_spec(&argv)
+            },
+            ActionExecutionSpec {
+                workspace: Workspace::Mounted(MountedWork {
+                    root: Path::new("/work/a/work"),
+                    tmp: Path::new("/work/a/other"),
+                }),
+                ..mount_spec(&argv)
+            },
+            ActionExecutionSpec {
+                workspace: Workspace::Mounted(MountedWork {
+                    root: Path::new("/work/a/../work"),
+                    tmp: Path::new("/work/a/tmp"),
+                }),
+                ..mount_spec(&argv)
+            },
+            ActionExecutionSpec {
+                workspace: Workspace::Mounted(MountedWork {
+                    root: Path::new("work/a/work"),
+                    tmp: Path::new("work/a/tmp"),
+                }),
+                ..mount_spec(&argv)
+            },
+            ActionExecutionSpec {
+                workspace: Workspace::Mounted(MountedWork {
+                    root: Path::new("/proc/work"),
+                    tmp: Path::new("/proc/tmp"),
+                }),
+                ..mount_spec(&argv)
+            },
+            ActionExecutionSpec {
+                workspace: mounted(),
+                working_directory: Path::new("/work/a/work/../tmp"),
+                ..mount_spec(&argv)
+            },
+        ] {
+            assert!(sandbox.command(&spec, INFO_FD, None).is_err());
         }
     }
 

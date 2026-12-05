@@ -167,7 +167,7 @@ impl Drop for Job {
     }
 }
 
-/// Tracks blocking work abandoned by acquisitions in this scope.
+/// Tracks abandoned acquisition work and released transient cleanup in this scope.
 #[derive(Clone, Default)]
 pub struct WorkScope {
     jobs: Arc<Mutex<Vec<Arc<BlockingJobs>>>>,
@@ -188,7 +188,7 @@ impl WorkScope {
         }
     }
 
-    /// Waits for tracked blocking work after the scope's acquisitions are dropped.
+    /// Waits for tracked blocking work after the scope's acquisitions and leases are dropped.
     pub async fn drain(&self) {
         let jobs = self.jobs.lock().clone();
         for job in jobs {

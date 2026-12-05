@@ -37,6 +37,7 @@ fn action_pool(capacity: NonZeroBytes) -> ActionMemoryPool {
         cleanup: gang_spi::CgroupCleanup::default(),
         completion_drain: Duration::from_millis(150),
         removal_poll: NonZeroDuration::from_millis(10),
+        task_scopes: None,
     }
 }
 
@@ -140,6 +141,7 @@ async fn wrong_image_is_rejected_before_enrollment_and_registration() {
                     .parse()
                     .expect("valid E2 identity"),
                 supports_tree_cache: false,
+                supports_lazy_inputs: false,
             })
         },
         future::pending(),
@@ -195,6 +197,7 @@ async fn selected_root_is_pinned_before_identity_and_serialization() {
                     .parse()
                     .expect("valid identity"),
                 supports_tree_cache: false,
+                supports_lazy_inputs: false,
             })
         },
         future::pending(),
@@ -358,7 +361,7 @@ async fn limits_are_prepared_once_before_the_first_worker_starts() {
         harness.limits.prepared_reserve(),
         Some(NonZeroBytes::gib(2).get())
     );
-    assert_eq!(only_spec(&harness).memory_pool, None);
+    assert!(only_spec(&harness).memory_pool.is_none());
 }
 
 #[tokio::test]
@@ -383,7 +386,11 @@ async fn memory_pool_and_actions_reach_the_scheduler() {
         Some(NonZeroBytes::gib(2).get())
     );
     let spec = only_spec(&harness);
-    assert_eq!(spec.memory_pool, Some(pool));
+    let prepared = spec
+        .memory_pool
+        .expect("scheduler receives the prepared pool");
+    assert_eq!(prepared.cgroup, pool.cgroup);
+    assert_eq!(prepared.capacity, pool.capacity);
     assert!(std::sync::Arc::ptr_eq(&spec.actions, &actions));
 }
 
@@ -424,7 +431,11 @@ async fn measured_pool_smaller_than_estimate_enrolls_and_preserves_action_ceilin
         Some(NonZeroBytes::gib(1).get())
     );
     let spec = only_spec(&harness);
-    assert_eq!(spec.memory_pool, Some(pool));
+    let prepared = spec
+        .memory_pool
+        .expect("scheduler receives the prepared pool");
+    assert_eq!(prepared.cgroup, pool.cgroup);
+    assert_eq!(prepared.capacity, pool.capacity);
     assert_eq!(spec.properties.get(property::MEMORY_KB), Some("63722496"));
     assert_eq!(
         spec.properties.capacity(property::MEMORY_KB),
@@ -563,7 +574,7 @@ async fn no_limits_plugin_passes_no_pool() {
     .expect("a worker without limits starts");
     assert_eq!(harness.limits.prepared_reserve(), None);
     let spec = only_spec(&harness);
-    assert_eq!(spec.memory_pool, None);
+    assert!(spec.memory_pool.is_none());
     let physical = gang_os::physical_memory().expect("physical memory is readable");
     let expected = physical.saturating_sub(NonZeroBytes::gib(2).get()).get() / 1024;
     assert_eq!(
@@ -1758,6 +1769,35 @@ async fn trees_directory_requires_read_only_binds_and_input_trees_bind() {
         let layout = Layout::new(&harness.volume);
         let expected = expect_trees.then(|| layout.trees_directory());
         assert_eq!(spec.trees_directory, expected);
+    }
+}
+
+#[tokio::test]
+async fn lazy_inputs_require_sandbox_support_and_reach_scheduler() {
+    for supported in [false, true] {
+        let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
+        harness.scheduler.set_behaviour(Behaviour::Finish);
+        let mut settings = harness.settings();
+        settings.execution.input_trees = gang_config::InputTrees::Lazy;
+        let result = gang_worker::run(
+            harness.parts(false),
+            settings,
+            harness.build_limits(),
+            harness.build_sandbox_capabilities(true, supported),
+            future::pending(),
+        )
+        .await;
+        if supported {
+            result.expect("supported sandbox registers");
+            let spec = only_spec(&harness);
+            assert_eq!(spec.input_trees, gang_config::InputTrees::Lazy);
+            assert!(spec.trees_directory.is_none());
+        } else {
+            assert!(
+                matches!(result, Err(WorkerError::Config(ref message)) if message == "lazy input trees require Linux bubblewrap")
+            );
+            assert!(harness.scheduler.specs().is_empty());
+        }
     }
 }
 

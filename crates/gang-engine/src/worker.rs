@@ -19,6 +19,7 @@ use gang_cas::{
     AttemptReservation, Compression, DiskCas, RemoteCas, RemoteCasConfig, ScratchLedger, Tiered,
     TreeCache, TreeCacheConfig,
 };
+use gang_clock::Tick;
 use gang_clock::{Clock, Timestamp};
 use gang_config::ActionsConfig;
 use gang_config::WorkerConfig;
@@ -44,6 +45,10 @@ use tonic::transport::Channel;
 use vfs_store::{BlockingScope, ResidentAdmissionMetrics};
 
 use crate::reapi_cas::port_error_to_rpc_status;
+#[cfg(target_os = "linux")]
+use crate::vfs_broker::{LeaseFailure, LeaseTransfers};
+#[cfg(target_os = "linux")]
+use crate::vfs_capacity::LeaseSlots;
 use crate::worker_graveyard::{Graveyard, GraveyardError, sweep_work_root};
 use crate::worker_retirement::WorkerRetirement;
 use crate::worker_runner::{
@@ -54,7 +59,7 @@ use crate::worker_sampling::{
     GraveyardPending, KillTrigger, KillWaiter, SamplingConfig, SamplingRegistry, SystemProbe,
     WorkerSampler, kill_channel,
 };
-use crate::worker_service::ATTEMPT_SCRATCH_QUOTA_TYPE;
+use crate::worker_service::{ATTEMPT_SCRATCH_QUOTA_TYPE, CapacityFailure};
 use crate::worker_session::{
     ConnectError, ConnectedChannel, SessionConfig, SessionConnector, SessionError, SessionEvent,
     SessionOutbound, TelemetrySource, run_session,
@@ -65,7 +70,7 @@ use crate::worker_staging::{
 };
 use crate::worker_upload::{
     CapturedOutput as UploadCapturedOutput, ExecutionTiming, UploadConfig, UploadError,
-    UploadInput, upload_outputs_with_scope,
+    UploadInput, UploadOutcome, upload_outputs_with_scope,
 };
 
 /// Default maximum `gRPC` frame size for worker session messages (16 `MiB`).
@@ -76,8 +81,12 @@ pub const DEFAULT_WORKER_MAX_MESSAGE_SIZE: NonZeroBytes = NonZeroBytes::mib(16);
 pub struct WorkerRuntimeSpec {
     /// Shared action scheduling and enforcement policy.
     pub actions: Arc<ActionsConfig>,
+    /// How input trees are staged.
+    pub input_trees: gang_config::InputTrees,
     /// Worker-local tuning (concurrency, batch limits, cache budgets, graveyard pool size).
     pub worker: WorkerConfig,
+    /// Dedicated threads started by the worker host outside the runtime.
+    pub dedicated_tasks: usize,
     /// Action memory pool `cgroup`, when kernel limits are active.
     pub memory_pool: Option<ActionMemoryPool>,
     /// Physical instance hosting this worker.
@@ -113,12 +122,37 @@ pub struct WorkerRuntimeSpec {
 }
 
 /// Fatal errors returned by [`run_worker`].
-#[derive(Debug, thiserror::Error, gang_spi::PortFailure)]
+#[derive(Debug, thiserror::Error, gang_spi::PortFailure, gang_types::Fix)]
 pub enum WorkerError {
     /// Worker specification or configuration was invalid.
     #[error("invalid worker configuration: {0}")]
     #[failure(config)]
     Config(String),
+    /// Lazy execution was requested without prepared kernel task bounds.
+    #[error("lazy input trees require enforced [limits.cgroup] task scopes")]
+    #[failure(config)]
+    #[fix("configure [limits.cgroup] with an enforced action task ceiling")]
+    MissingMountTaskScopes,
+    /// The prepared worker task scope could not enforce the configured runtime budget.
+    #[cfg(target_os = "linux")]
+    #[error("cannot enforce lazy worker task budget")]
+    #[failure(config)]
+    MountTaskBudget(#[source] crate::TaskBudgetError),
+    /// The descriptor limit cannot support a lazy input lease slot.
+    #[cfg(target_os = "linux")]
+    #[error("cannot establish lazy worker descriptor budget")]
+    #[failure(config)]
+    MountLeaseBudget(#[source] crate::LeaseBudgetError),
+    /// The startup probe could not obtain one of the newly configured slots.
+    #[cfg(target_os = "linux")]
+    #[error("no lazy input slot for startup probe")]
+    #[failure(config)]
+    MountProbeAdmission,
+    /// The lazy mount probe could not execute successfully.
+    #[cfg(target_os = "linux")]
+    #[error("lazy input probe failed")]
+    #[failure(config)]
+    MountProbe(#[source] std::io::Error),
     /// Controller session failed fatally (for example certificate or principal revocation).
     #[error(transparent)]
     #[failure(transparent)]
@@ -131,6 +165,11 @@ pub enum WorkerError {
     #[error("worker drained after action cgroup reclamation exhausted its retry budget")]
     #[failure(backend)]
     CgroupCleanupExhausted,
+    /// A lazy mount helper did not exit before the advertised host health deadline.
+    #[cfg(target_os = "linux")]
+    #[error("worker drained after a VFS {0} remained live past the helper reap deadline")]
+    #[failure(unavailable)]
+    StuckVfsHelper(crate::StuckHelper),
     /// Opening or operating [`DiskCas`] or [`TreeCache`] failed.
     #[error("local cache failure: {0}")]
     #[failure(transparent)]
@@ -268,9 +307,22 @@ struct WorkerTelemetry {
     sampling: SamplingRegistry,
     evacuation: Option<tokio::sync::watch::Receiver<Option<gang_spi::WorkerEvacuation>>>,
     admission: tokio::sync::watch::Receiver<proto::AdmissionState>,
+    #[cfg(target_os = "linux")]
+    lazy_transfers: Option<Arc<LeaseTransfers>>,
 }
 
 impl TelemetrySource for WorkerTelemetry {
+    fn slot_capacity(&self) -> Option<tokio::sync::watch::Receiver<u32>> {
+        #[cfg(target_os = "linux")]
+        {
+            self.lazy_transfers
+                .as_ref()
+                .map(|transfers| transfers.retirements.slot_capacity())
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     fn start_session(&self) {
         self.sampling.start_session();
     }
@@ -356,6 +408,8 @@ struct WorkerRuntime<C, A, K> {
     via_controller: bool,
     active_kills: Arc<Mutex<HashMap<String, KillTrigger>>>,
     executing_attempts: Arc<AtomicUsize>,
+    #[cfg(target_os = "linux")]
+    lazy_transfers: Option<Arc<LeaseTransfers>>,
 }
 
 struct AttemptControl {
@@ -437,6 +491,8 @@ where
 {
     start_orphan_reaper();
     let prepared = prepare_worker_runtime(spec, stores, clock).await?;
+    #[cfg(target_os = "linux")]
+    log_vfs_resources(&prepared.runtime, None);
     run_prepared_worker(spec, prepared, connector, clock, stop).await
 }
 
@@ -468,7 +524,15 @@ where
             .await;
     }));
 
-    let session_config = build_session_config(spec);
+    #[cfg(target_os = "linux")]
+    let max_inflight = prepared
+        .runtime
+        .lazy_transfers
+        .as_deref()
+        .map_or(0, LeaseTransfers::max_inflight);
+    #[cfg(not(target_os = "linux"))]
+    let max_inflight = 0;
+    let session_config = build_session_config(spec, max_inflight);
     let (events_tx, events_rx) = mpsc::channel(session_config.event_buffer.get());
     let session_stop = Arc::new(Notify::new());
     let session_stop_rx = Arc::clone(&session_stop);
@@ -500,6 +564,11 @@ where
     .await;
 
     drain_worker_caches(&prepared.runtime).await;
+    #[cfg(target_os = "linux")]
+    if let Some(transfers) = &prepared.runtime.lazy_transfers {
+        let retired = transfers.retirements.settle(transfers.max_inflight()).await;
+        return result.and(retired.map_err(WorkerError::StuckVfsHelper));
+    }
     result
 }
 
@@ -532,7 +601,6 @@ fn prepare_sampler(
     spec: &WorkerRuntimeSpec,
     sampling: SamplingRegistry,
     graveyard_pending: Arc<GraveyardPending>,
-    disk_per_instance_bytes: u64,
 ) -> WorkerSampler<SystemProbe> {
     WorkerSampler::with_registry(
         SamplingConfig {
@@ -545,7 +613,10 @@ fn prepare_sampler(
             disk: spec.actions.disk,
             memory_pool: spec.memory_pool.as_ref().map(|pool| pool.cgroup.clone()),
             work_directory: spec.work_directory.clone(),
-            disk_per_instance_bytes,
+            disk_per_instance_bytes: spec
+                .properties
+                .capacity(property::DISK_KB)
+                .map_or(0, |kb| kb.saturating_mul(1024)),
         },
         sampling,
         SystemProbe::new(graveyard_pending),
@@ -567,6 +638,7 @@ where
         .await
         .map_err(|err| WorkerError::Config(format!("work cleanup task failed: {err}")))??;
 
+    verify_input_sandbox(spec)?;
     let graveyard_pending = Arc::new(GraveyardPending::new());
     let sampling = SamplingRegistry::new(spec.actions.cpu, spec.actions.memory, spec.actions.disk);
     let graveyard = Graveyard::open(
@@ -579,6 +651,9 @@ where
             .map_or_else(Default::default, |pool| pool.cleanup),
     )
     .await?;
+
+    #[cfg(target_os = "linux")]
+    let lazy_transfers = prepare_lazy_mode(spec, clock, &graveyard).await?;
 
     let disk_reservations = ScratchLedger::new(spec.work_directory.clone())
         .with_scratch_wait(clock.clone(), spec.worker.scratch_wait.get());
@@ -617,17 +692,8 @@ where
         }
     };
 
-    let disk_per_instance_bytes = spec
-        .properties
-        .capacity(property::DISK_KB)
-        .map_or(0, |kb| kb.saturating_mul(1024));
     let memory_capacity = spec.memory_pool.as_ref().map(|pool| pool.capacity.as_u64());
-    let sampler = prepare_sampler(
-        spec,
-        sampling.clone(),
-        Arc::clone(&graveyard_pending),
-        disk_per_instance_bytes,
-    );
+    let sampler = prepare_sampler(spec, sampling.clone(), graveyard_pending);
 
     let retirement = WorkerRetirement::load(spec.retirement_marker.clone())?;
     let (admission, admission_rx) = tokio::sync::watch::channel(proto::AdmissionState {
@@ -640,6 +706,8 @@ where
         sampling: sampling.clone(),
         evacuation: spec.evacuation.clone(),
         admission: admission_rx,
+        #[cfg(target_os = "linux")]
+        lazy_transfers: lazy_transfers.clone(),
     };
 
     let runtime = Arc::new(WorkerRuntime {
@@ -656,6 +724,8 @@ where
         via_controller,
         active_kills: Arc::new(Mutex::new(HashMap::new())),
         executing_attempts: Arc::new(AtomicUsize::new(0)),
+        #[cfg(target_os = "linux")]
+        lazy_transfers,
     });
 
     Ok(PreparedWorker {
@@ -667,6 +737,74 @@ where
     })
 }
 
+fn verify_input_sandbox(spec: &WorkerRuntimeSpec) -> Result<(), WorkerError> {
+    if spec.input_trees == gang_config::InputTrees::Lazy
+        && (!cfg!(target_os = "linux") || spec.properties.sandbox() != "bwrap")
+    {
+        return Err(WorkerError::Config(
+            "lazy input trees require Linux and bwrap".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn prepare_lazy_mode<K: Clock + Clone + 'static>(
+    spec: &WorkerRuntimeSpec,
+    clock: &K,
+    graveyard: &Graveyard,
+) -> Result<Option<Arc<LeaseTransfers>>, WorkerError> {
+    if spec.input_trees != gang_config::InputTrees::Lazy {
+        return Ok(None);
+    }
+    let vfs = &spec.worker.vfs;
+    let soft_limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    let leases = worker_lease_slots(spec, soft_limit).map_err(WorkerError::MountLeaseBudget)?;
+    let pool = spec
+        .memory_pool
+        .as_ref()
+        .ok_or(WorkerError::MissingMountTaskScopes)?;
+    let scopes = pool
+        .task_scopes
+        .as_ref()
+        .ok_or(WorkerError::MissingMountTaskScopes)?;
+    let caller_tasks = crate::vfs_capacity::enforce_tasks(
+        &spec.worker,
+        scopes,
+        leases.max_inflight(),
+        spec.dedicated_tasks,
+    )
+    .map_err(WorkerError::MountTaskBudget)?;
+    let transfers = Arc::new(LeaseTransfers::new(
+        spec.worker.download_concurrency.get(),
+        leases,
+        vfs,
+        caller_tasks,
+        crate::vfs_broker::ReapPolicy {
+            clock: Arc::new(clock.clone()),
+            grace: pool.completion_drain,
+            poll: pool.removal_poll.get(),
+        },
+    ));
+    let probe = transfers.admit().ok_or(WorkerError::MountProbeAdmission)?;
+    crate::vfs_probe::probe_worker(spec, clock, (graveyard, pool), probe)
+        .await
+        .map_err(WorkerError::MountProbe)?;
+    Ok(Some(transfers))
+}
+
+#[cfg(target_os = "linux")]
+fn worker_lease_slots(
+    spec: &WorkerRuntimeSpec,
+    soft_limit: Option<u64>,
+) -> Result<LeaseSlots, crate::LeaseBudgetError> {
+    let cpu_millicores = spec
+        .properties
+        .capacity(property::CPU_MILLICORES)
+        .unwrap_or(0);
+    LeaseSlots::new(soft_limit, &spec.worker.vfs, cpu_millicores, spec.lifetime)
+}
+
 async fn open_optional_tree_cache(
     spec: &WorkerRuntimeSpec,
     graveyard: &Graveyard,
@@ -676,11 +814,7 @@ async fn open_optional_tree_cache(
         return Ok(None);
     };
     let hook_graveyard = graveyard.clone();
-    let config = TreeCacheConfig {
-        min_files: spec.worker.tree_cache_min_files.get(),
-        max_trees: spec.worker.tree_cache_max_trees.get(),
-        tree_pin_percent: spec.worker.tree_pin_percent,
-    };
+    let config = TreeCacheConfig::from_worker_config(&spec.worker);
     let cache = TreeCache::open_with_evict_hook(
         trees_dir,
         Some(graveyard.dir().to_path_buf()),
@@ -714,7 +848,7 @@ where
     let mut current_worker_id: Option<WorkerId> = None;
     let mut current_outbound: Option<SessionOutbound> = None;
     let mut controller_draining = false;
-    let mut cleanup_draining = false;
+    let mut cleanup_draining = None;
     let mut leader_epoch = None;
     let mut single_use_claimed = false;
     let single_use = matches!(runtime.spec.lifetime, WorkerLifetime::SingleUse);
@@ -722,9 +856,11 @@ where
     let mut session_finished = false;
 
     loop {
-        if !cleanup_draining && runtime.graveyard.cgroup_cordon_required() {
-            cleanup_draining = true;
-            tracing::warn!("worker cordoning after stuck action cgroups accumulated");
+        if cleanup_draining.is_none()
+            && let Some(error) = cleanup_cordon_reason(runtime)
+        {
+            tracing::warn!(%error, "worker cordoning after cleanup failed");
+            cleanup_draining = Some(error);
             if let Some(outbound) = &current_outbound {
                 let _ = outbound.going_away().await;
             }
@@ -737,8 +873,8 @@ where
                 .await;
         }
         if attempt_tasks.is_empty() {
-            if cleanup_draining {
-                fatal_error = Some(WorkerError::CgroupCleanupExhausted);
+            if let Some(error) = cleanup_draining.take() {
+                fatal_error = Some(error);
                 break;
             }
             if single_use && single_use_claimed {
@@ -772,7 +908,7 @@ where
                 break;
             }
             Some(_) = attempt_tasks.join_next(), if !attempt_tasks.is_empty() => {}
-            () = runtime.graveyard.cgroup_cordon_requested(), if !cleanup_draining => {}
+            () = cleanup_cordon_requested(runtime), if cleanup_draining.is_none() => {}
             event = events_rx.recv() => {
                 let Some(event) = event else {
                     break;
@@ -785,7 +921,7 @@ where
                         ..
                     } => {
                         current_worker_id = Some(worker_id);
-                        if cleanup_draining {
+                        if cleanup_draining.is_some() {
                             let _ = outbound.going_away().await;
                         }
                         current_outbound = Some(outbound);
@@ -809,10 +945,8 @@ where
                             admission.send_modify(|state| state.evacuating = reason as i32);
                         }
                     }
-                    SessionEvent::Kill(kill) => {
-                        let reason = proto::KillReason::try_from(kill.reason)
-                            .unwrap_or(proto::KillReason::Unspecified);
-                        if let Some(trigger) = runtime.active_kills.lock().get(&kill.attempt).cloned() {
+                    SessionEvent::Kill { attempt, reason } => {
+                        if let Some(trigger) = runtime.active_kills.lock().get(&attempt).cloned() {
                             let _ = trigger.kill(reason);
                         }
                     }
@@ -852,7 +986,7 @@ where
                         };
                         let evacuating = admission.borrow().evacuating != proto::EvacuationReason::Unspecified as i32;
                         let draining = controller_draining
-                            || runtime.graveyard.cgroup_cordon_required()
+                            || cleanup_cordon_reason(runtime).is_some()
                             || retirement.retiring()
                             || evacuating
                             || (single_use && single_use_claimed);
@@ -891,7 +1025,7 @@ where
                                 continue;
                             }
                         };
-                        if runtime.graveyard.cgroup_cordon_required() {
+                        if cleanup_cordon_reason(runtime).is_some() {
                             drop(reservation);
                             decline_draining(&outbound, &assign.attempt, &runtime.spec.work_directory).await;
                             continue;
@@ -964,6 +1098,33 @@ async fn decline_draining(outbound: &SessionOutbound, attempt: &str, work_direct
         .await;
 }
 
+fn cleanup_cordon_reason<C, A, K>(runtime: &WorkerRuntime<C, A, K>) -> Option<WorkerError> {
+    #[cfg(target_os = "linux")]
+    if let Some(helper) = runtime
+        .lazy_transfers
+        .as_ref()
+        .and_then(|transfers| transfers.retirements.stuck())
+    {
+        return Some(WorkerError::StuckVfsHelper(helper));
+    }
+    runtime
+        .graveyard
+        .cgroup_cordon_required()
+        .then_some(WorkerError::CgroupCleanupExhausted)
+}
+
+async fn cleanup_cordon_requested<C, A, K>(runtime: &WorkerRuntime<C, A, K>) {
+    #[cfg(target_os = "linux")]
+    if let Some(transfers) = runtime.lazy_transfers.as_ref() {
+        tokio::select! {
+            () = runtime.graveyard.cgroup_cordon_requested() => {},
+            () = transfers.retirements.cordon_requested() => {},
+        }
+        return;
+    }
+    runtime.graveyard.cgroup_cordon_requested().await;
+}
+
 async fn drain_attempts(tasks: &mut JoinSet<()>) {
     while tasks.join_next().await.is_some() {}
 }
@@ -1007,8 +1168,12 @@ async fn execute_assigned_attempt<C, A, K>(
     };
 
     let input_fetch_start = runtime.clock.wall();
-    let (staging, input_fetch) =
-        stage_assigned_attempt(&runtime, &assign, &kill_waiter, &reservation).await;
+    let tiered = runtime
+        .tiered
+        .track_reads()
+        .for_attempt(reservation.quota());
+    let (staging, mut input_fetch) =
+        stage_assigned_attempt(&runtime, &assign, &kill_waiter, &reservation, &tiered).await;
     let mut staged = match staging {
         Ok(staged) => staged,
         Err(status) => {
@@ -1017,7 +1182,7 @@ async fn execute_assigned_attempt<C, A, K>(
                 0,
                 0,
             );
-            drop(reservation);
+            release_reservation(&runtime, &attempt_id, reservation);
             send_attempt_status(&outbound, attempt_id.as_str(), status, Some(input_fetch)).await;
             return;
         }
@@ -1033,31 +1198,19 @@ async fn execute_assigned_attempt<C, A, K>(
     };
 
     let run_spec = build_run_spec(&runtime.spec, &assign, &attempt_id, &staged);
-    let cgroup_cleanup = runtime
-        .spec
-        .memory_pool
-        .as_ref()
-        .map(|pool| (&runtime.graveyard, pool));
-    let run_outcome = match run_attempt(
-        &run_spec,
-        &runtime.clock,
-        Some(&runtime.sampling),
-        kill_waiter.clone(),
-        kill_trigger,
-        cgroup_cleanup,
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            staged.release_for_upload();
-            let _ = retire_guard.retire_now();
-            drop(reservation);
-            let status = runner_error_status(&error);
-            send_attempt_status(&outbound, attempt_id.as_str(), status, Some(input_fetch)).await;
-            return;
-        }
-    };
+    let run_outcome =
+        match run_staged_attempt(&runtime, &staged, &run_spec, &kill_waiter, kill_trigger).await {
+            Ok(outcome) => outcome,
+            Err(status) => {
+                staged.release_for_upload();
+                drain_staged_attempt(&mut staged, &tiered).await;
+                let _ = retire_guard.retire_now();
+                release_reservation(&runtime, &attempt_id, reservation);
+                send_attempt_status(&outbound, attempt_id.as_str(), status, Some(input_fetch))
+                    .await;
+                return;
+            }
+        };
     // Release TreeLeases and input CasPins immediately on child exit BEFORE upload (`§6.3`).
     staged.release_for_upload();
     retire_guard.walk_bytes = run_outcome.usage.peak_disk_bytes.unwrap_or(0);
@@ -1068,8 +1221,9 @@ async fn execute_assigned_attempt<C, A, K>(
     // Emit `ConnectRequest::Executed` immediately before upload (`§6.4`).
     let executed_proto = run_outcome.to_executed_proto(&attempt_id);
     if outbound.executed(executed_proto.clone()).await.is_err() {
+        drain_staged_attempt(&mut staged, &tiered).await;
         let _ = retire_guard.retire_now();
-        drop(reservation);
+        release_reservation(&runtime, &attempt_id, reservation);
         return;
     }
 
@@ -1077,7 +1231,8 @@ async fn execute_assigned_attempt<C, A, K>(
         &runtime,
         &assign,
         &attempt_id,
-        &staged,
+        &mut staged,
+        &tiered,
         run_outcome,
         executed_proto.status,
         worker_id,
@@ -1088,11 +1243,146 @@ async fn execute_assigned_attempt<C, A, K>(
         &kill_waiter,
     )
     .await;
+    drain_staged_attempt(&mut staged, &tiered).await;
+    let reads = tiered.read_stats();
+    input_fetch.local_blobs = reads.local_blobs;
+    input_fetch.local_bytes = reads.local_bytes;
+    input_fetch.remote_blobs = reads.remote_blobs;
+    input_fetch.remote_bytes = reads.remote_bytes;
     outcome.input_fetch = Some(input_fetch);
-
     let _ = retire_guard.retire_now();
-    drop(reservation);
+    release_reservation(&runtime, &attempt_id, reservation);
     let _ = outbound.completed(outcome).await;
+}
+
+fn release_reservation<C: ContentStore, A, K>(
+    runtime: &WorkerRuntime<C, A, K>,
+    attempt: &AttemptId,
+    reservation: AttemptReservation,
+) {
+    drop(reservation);
+    #[cfg(target_os = "linux")]
+    log_vfs_resources(runtime, Some(attempt));
+    #[cfg(not(target_os = "linux"))]
+    let _ = (runtime, attempt);
+}
+
+#[cfg(target_os = "linux")]
+fn log_vfs_resources<C: ContentStore, A, K>(
+    runtime: &WorkerRuntime<C, A, K>,
+    attempt: Option<&AttemptId>,
+) {
+    let Some(transfers) = &runtime.lazy_transfers else {
+        return;
+    };
+    let usage = runtime.disk_reservations.live_usage();
+    tracing::info!(target: "gang_engine::vfs_resources",
+        phase = if attempt.is_some() { "settled" } else { "start" },
+        attempt = attempt.map(AttemptId::as_str),
+        leases_outstanding = transfers.outstanding(),
+        resident_pins = runtime.tiered.disk().pinned_objects(),
+        attempt_promised_bytes = usage.attempt_promised,
+        attempt_owned_bytes = usage.attempt_owned,
+        store_promised_bytes = usage.store_promised,
+        store_owned_bytes = usage.store_owned,
+        "lazy input resources"
+    );
+}
+
+async fn run_staged_attempt<C, A, K>(
+    runtime: &WorkerRuntime<C, A, K>,
+    staged: &StagedAttempt,
+    spec: &RunSpec,
+    kill: &KillWaiter,
+    trigger: KillTrigger,
+) -> Result<RunOutcome, rpc_proto::Status>
+where
+    C: ContentStore,
+    A: ActionStore,
+    K: Clock + Clone + 'static,
+{
+    let cgroup_cleanup = runtime
+        .spec
+        .memory_pool
+        .as_ref()
+        .map(|pool| (&runtime.graveyard, pool));
+    #[cfg(not(target_os = "linux"))]
+    let _ = staged;
+    #[cfg(target_os = "linux")]
+    if let Some(lazy) = staged.lazy() {
+        let supervisor = lazy
+            .mount
+            .pidfd()
+            .ok_or_else(|| rpc_status(rpc_proto::Code::Unavailable, "input mount unavailable"))?;
+        let admission = lazy.mount.admission().ok_or_else(|| {
+            rpc_status(
+                rpc_proto::Code::Unavailable,
+                "input mount admission unavailable",
+            )
+        })?;
+        let runner = crate::worker_runner::run_attempt_in_mount(
+            spec,
+            &runtime.clock,
+            Some(&runtime.sampling),
+            kill.clone(),
+            trigger.clone(),
+            crate::worker_runner::MountedLaunch {
+                supervisor,
+                admission,
+            },
+            cgroup_cleanup,
+        );
+        tokio::pin!(runner);
+        let result = tokio::select! {
+            result = &mut runner => result,
+            () = lazy.mount.crashed().cancelled() => {
+                let _ = trigger.kill(proto::KillReason::Unspecified);
+                runner.await
+            }
+        };
+        let runner_error = match result {
+            Ok(outcome) if outcome.kill != Some(proto::KillReason::Unspecified) => {
+                return Ok(outcome);
+            }
+            Ok(_) => None,
+            Err(error) => Some(error),
+        };
+        if let Some(reason) = kill
+            .reason()
+            .filter(|reason| *reason != proto::KillReason::Unspecified)
+        {
+            return Err(attempt_kill_status(reason));
+        }
+        return Err(lazy_failure_status(runtime, lazy).await.unwrap_or_else(
+            || match runner_error {
+                Some(error) if !lazy.mount.crashed().is_cancelled() => runner_error_status(&error),
+                _ => rpc_status(rpc_proto::Code::Unavailable, "input mount failed"),
+            },
+        ));
+    }
+    run_attempt(
+        spec,
+        &runtime.clock,
+        Some(&runtime.sampling),
+        kill.clone(),
+        trigger,
+        cgroup_cleanup,
+    )
+    .await
+    .map_err(|error| runner_error_status(&error))
+}
+
+async fn drain_staged_attempt<C: ContentStore>(
+    staged: &mut StagedAttempt,
+    tiered: &Tiered<DiskCas, WorkerContentStore<C>>,
+) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = staged;
+    #[cfg(target_os = "linux")]
+    if let Some(lazy) = staged.take_lazy() {
+        lazy.mount.cancel().await;
+    }
+    tiered.drain_attempt().await;
 }
 
 async fn send_attempt_status(
@@ -1111,7 +1401,8 @@ async fn finalize_executed_attempt<C, A, K>(
     runtime: &WorkerRuntime<C, A, K>,
     assign: &proto::Assign,
     attempt_id: &AttemptId,
-    staged: &StagedAttempt,
+    staged: &mut StagedAttempt,
+    tiered: &Tiered<DiskCas, WorkerContentStore<C>>,
     run_outcome: RunOutcome,
     executed_status: Option<rpc_proto::Status>,
     worker_id: WorkerId,
@@ -1126,6 +1417,22 @@ where
     A: ActionStore,
     K: Clock + Clone + 'static,
 {
+    #[cfg(target_os = "linux")]
+    if let Some(lazy) = staged.lazy()
+        && kill_waiter
+            .reason()
+            .is_none_or(|reason| reason == proto::KillReason::Unspecified)
+    {
+        if let Some(status) = lazy_failure_status(runtime, lazy).await {
+            return completed_status(attempt_id.as_str().to_owned(), status);
+        }
+        if lazy.mount.crashed().is_cancelled() {
+            return completed_status(
+                attempt_id.as_str().to_owned(),
+                rpc_status(rpc_proto::Code::Unavailable, "input mount failed"),
+            );
+        }
+    }
     if let Some(reason) = kill_waiter.reason() {
         return completed_status(attempt_id.as_str().to_owned(), attempt_kill_status(reason));
     }
@@ -1146,6 +1453,7 @@ where
                 attempt_id,
                 action_digest,
                 staged,
+                tiered,
                 run_outcome,
                 worker_id,
                 worker_start,
@@ -1165,6 +1473,7 @@ async fn stage_assigned_attempt<C, A, K>(
     assign: &proto::Assign,
     kill_waiter: &KillWaiter,
     reservation: &AttemptReservation,
+    tiered: &Tiered<DiskCas, WorkerContentStore<C>>,
 ) -> (
     Result<StagedAttempt, rpc_proto::Status>,
     proto::InputFetchStats,
@@ -1175,26 +1484,59 @@ where
     K: Clock + Clone + 'static,
 {
     let started = runtime.clock.monotonic();
-    let tiered = runtime
-        .tiered
-        .track_reads()
-        .for_attempt(reservation.quota());
-    let remote_tree = if runtime.via_controller {
-        runtime
-            .shared_channel
-            .lock()
-            .clone()
-            .map(|channel| RemoteTreeSource {
-                channel,
-                instance_name: runtime.spec.instance_name.clone(),
-                max_message_size: runtime.spec.max_message_size,
-            })
-    } else {
-        None
-    };
+    let remote_tree = remote_tree_source(runtime);
 
     let stage_config = StageConfig::from_worker_config(&runtime.spec.worker);
     let blocking = BlockingScope::new();
+    #[cfg(target_os = "linux")]
+    let mut starting = None;
+    let stage = async {
+        #[cfg(target_os = "linux")]
+        if let Some(transfers) = &runtime.lazy_transfers {
+            let leases = transfers
+                .admit()
+                .ok_or_else(|| CapacityFailure::VfsLeaseBudget.status())?;
+            return crate::worker_staging::stage_lazy_in_worker(
+                assign,
+                &runtime.spec.work_directory,
+                &runtime.spec.entrypoint,
+                tiered,
+                &runtime.dir_cache,
+                remote_tree.as_ref(),
+                &stage_config,
+                &blocking,
+                leases,
+                &runtime.spec.worker.vfs,
+                runtime.clock.clone(),
+                assign
+                    .attempt_deadline
+                    .as_ref()
+                    .and_then(proto_timestamp_to_wall)
+                    .unwrap_or_else(|| {
+                        runtime.clock.wall()
+                            + runtime
+                                .spec
+                                .worker
+                                .attempt_budget(runtime.spec.actions.timeout)
+                    }),
+                &mut starting,
+            )
+            .await
+            .map_err(|error| staging_error_status(&error));
+        }
+        stage_attempt_in_worker(
+            assign,
+            &runtime.spec.work_directory,
+            tiered,
+            runtime.tree_cache.as_ref(),
+            &runtime.dir_cache,
+            remote_tree.as_ref(),
+            &stage_config,
+            &blocking,
+        )
+        .await
+        .map_err(|error| staging_error_status(&error))
+    };
     let staged_result = tokio::select! {
         biased;
         reason = kill_waiter.wait() => {
@@ -1202,42 +1544,26 @@ where
         }
         result = runtime.clock.timeout(
             runtime.spec.worker.download_timeout.get(),
-            Box::pin(stage_attempt_in_worker(
-                assign,
-                &runtime.spec.work_directory,
-                &tiered,
-                runtime.tree_cache.as_ref(),
-                &runtime.dir_cache,
-                remote_tree.as_ref(),
-                &stage_config,
-                &blocking,
-            )),
-        ) => result.map(|staged| staged.map_err(|error| staging_error_status(&error))),
+            Box::pin(stage),
+        ) => result,
     };
 
     let staged = staged_result.unwrap_or_else(|_| Err(staging_timeout_status()));
     let elapsed = runtime.clock.monotonic().saturating_duration_since(started);
     if staged.is_err() {
+        #[cfg(target_os = "linux")]
+        if let Some(starting) = starting.take() {
+            starting.cancel().await;
+        }
         blocking.cancel_and_join().await;
         tiered.drain_attempt().await;
     }
     let reads = tiered.read_stats();
-    let usage = reservation.usage();
-    let store_usage = runtime.disk_reservations.store_usage();
-    tracing::info!(
-        attempt = %assign.attempt,
-        scratch_reserved_bytes = usage.reserved,
-        scratch_grown_bytes = usage.grown,
-        scratch_promised_bytes = usage.promised,
-        scratch_owned_bytes = usage.owned,
-        scratch_peak_bytes = usage.peak,
-        store_scratch_promised_bytes = store_usage.promised,
-        store_scratch_owned_bytes = store_usage.owned,
-        store_scratch_peak_bytes = store_usage.peak,
-        store_local_corruptions = tiered.disk().local_corruptions(),
-        store_warm_verifications = tiered.disk().warm_verifications(),
-        store_warm_verified_bytes = tiered.disk().warm_verified_bytes(),
-        "attempt scratch usage"
+    log_scratch_usage(
+        &assign.attempt,
+        reservation,
+        &runtime.disk_reservations,
+        tiered.disk(),
     );
     let remote_source = if runtime.via_controller {
         proto::InputFetchSource::Controller
@@ -1257,13 +1583,50 @@ where
     )
 }
 
+fn remote_tree_source<C, A, K>(runtime: &WorkerRuntime<C, A, K>) -> Option<RemoteTreeSource> {
+    if !runtime.via_controller {
+        return None;
+    }
+    Some(RemoteTreeSource {
+        channel: runtime.shared_channel.lock().clone()?,
+        instance_name: runtime.spec.instance_name.clone(),
+        max_message_size: runtime.spec.max_message_size,
+    })
+}
+
+fn log_scratch_usage(
+    attempt: &str,
+    reservation: &AttemptReservation,
+    ledger: &ScratchLedger,
+    disk: &DiskCas,
+) {
+    let usage = reservation.usage();
+    let store_usage = ledger.store_usage();
+    tracing::info!(
+        attempt,
+        scratch_reserved_bytes = usage.reserved,
+        scratch_grown_bytes = usage.grown,
+        scratch_promised_bytes = usage.promised,
+        scratch_owned_bytes = usage.owned,
+        scratch_peak_bytes = usage.peak,
+        store_scratch_promised_bytes = store_usage.promised,
+        store_scratch_owned_bytes = store_usage.owned,
+        store_scratch_peak_bytes = store_usage.peak,
+        store_local_corruptions = disk.local_corruptions(),
+        store_warm_verifications = disk.warm_verifications(),
+        store_warm_verified_bytes = disk.warm_verified_bytes(),
+        "attempt scratch usage"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_upload_and_build_completed<C, A, K>(
     runtime: &WorkerRuntime<C, A, K>,
     assign: &proto::Assign,
     attempt_id: &AttemptId,
     action_digest: Digest,
-    staged: &StagedAttempt,
+    staged: &mut StagedAttempt,
+    tiered: &Tiered<DiskCas, WorkerContentStore<C>>,
     run_outcome: RunOutcome,
     worker_id: WorkerId,
     worker_start: Timestamp,
@@ -1277,7 +1640,16 @@ where
     A: ActionStore,
     K: Clock + Clone + 'static,
 {
-    let upload_config = UploadConfig::from_worker_config(&runtime.spec.worker);
+    #[cfg(target_os = "linux")]
+    if staged
+        .lazy()
+        .is_some_and(|lazy| lazy.mount.root().is_none())
+    {
+        return completed_status(
+            attempt_id.as_str().to_owned(),
+            rpc_status(rpc_proto::Code::Unavailable, "input mount unavailable"),
+        );
+    }
     let upload_input = UploadInput {
         action_digest,
         do_not_cache: assign.do_not_cache,
@@ -1298,44 +1670,284 @@ where
         },
     };
 
-    let blocking = BlockingScope::new();
-    let upload_res = tokio::select! {
-        biased;
-        reason = kill_waiter.wait() => {
-            blocking.cancel_and_join().await;
-            return completed_status(attempt_id.as_str().to_owned(), attempt_kill_status(reason));
-        }
-        result = runtime.clock.timeout(
-            runtime.spec.worker.upload_timeout.get(),
-            Box::pin(upload_outputs_with_scope(
-                upload_input,
-                &runtime.tiered,
-                Some(&runtime.action_store),
-                &runtime.clock,
-                &upload_config,
-                &blocking,
-            )),
-        ) => result,
-    };
-
-    match upload_res {
-        Ok(Ok(outcome)) => {
-            retire_guard.cas_shared_bytes = outcome.cas_shared_bytes;
-            proto::Completed {
-                attempt: attempt_id.as_str().to_owned(),
-                outcome: Some(proto::completed::Outcome::Result(outcome.action_result)),
-                input_fetch: None,
-            }
-        }
-        Ok(Err(error)) => {
-            blocking.cancel_and_join().await;
-            completed_status(attempt_id.as_str().to_owned(), upload_error_status(&error))
-        }
-        Err(_elapsed) => {
-            blocking.cancel_and_join().await;
-            completed_status(attempt_id.as_str().to_owned(), upload_timeout_status())
+    let deadline = runtime.clock.monotonic() + runtime.spec.worker.upload_timeout.get();
+    let outcome =
+        match collect_attempt_outputs(runtime, staged, tiered, upload_input, deadline, kill_waiter)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(status) => return completed_status(attempt_id.as_str().to_owned(), status),
+        };
+    #[cfg(target_os = "linux")]
+    if let Some(lazy) = staged.take_lazy() {
+        let publication = (outcome.action_result.exit_code == 0 && !assign.do_not_cache).then_some(
+            OutputPublication {
+                action: action_digest,
+                result: &outcome.action_result,
+            },
+        );
+        if let Err(status) = finish_mounted_outputs(
+            runtime,
+            lazy,
+            tiered,
+            attempt_id,
+            publication,
+            deadline,
+            kill_waiter,
+        )
+        .await
+        {
+            return completed_status(attempt_id.as_str().to_owned(), status);
         }
     }
+    retire_guard.cas_shared_bytes = outcome.cas_shared_bytes;
+    proto::Completed {
+        attempt: attempt_id.as_str().to_owned(),
+        outcome: Some(proto::completed::Outcome::Result(outcome.action_result)),
+        input_fetch: None,
+    }
+}
+
+async fn collect_attempt_outputs<C, A, K>(
+    runtime: &WorkerRuntime<C, A, K>,
+    staged: &StagedAttempt,
+    tiered: &Tiered<DiskCas, WorkerContentStore<C>>,
+    input: UploadInput<'_>,
+    deadline: Tick,
+    kill: &KillWaiter,
+) -> Result<UploadOutcome, rpc_proto::Status>
+where
+    C: ContentStore,
+    A: ActionStore,
+    K: Clock + Clone + 'static,
+{
+    #[cfg(not(target_os = "linux"))]
+    let _ = (staged, tiered);
+    let blocking = BlockingScope::new();
+    let config = UploadConfig::from_worker_config(&runtime.spec.worker);
+    let upload = async {
+        #[cfg(target_os = "linux")]
+        if let Some(lazy) = staged.lazy() {
+            use rustix::fs::{self, Mode, OFlags};
+            use std::os::fd::AsFd as _;
+
+            let root = lazy.mount.root().ok_or_else(|| UploadError::Io {
+                path: staged.work_dir().to_path_buf(),
+                source: std::io::Error::other("input mount unavailable"),
+            })?;
+            let upper_path = staged.attempt_dir().join("vfs-upper");
+            let upper = fs::open(
+                &upper_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|source| UploadError::Io {
+                path: upper_path,
+                source: source.into(),
+            })?;
+            return crate::worker_upload::collect_mounted_outputs_with_scope(
+                input,
+                crate::worker_upload::MountedOutputs {
+                    merged: root,
+                    upper: upper.as_fd(),
+                    lower_root: lazy.root,
+                    lower_dirs: &lazy.directories,
+                },
+                tiered,
+                &runtime.clock,
+                &config,
+                &blocking,
+            )
+            .await;
+        }
+        upload_outputs_with_scope(
+            input,
+            &runtime.tiered,
+            Some(&runtime.action_store),
+            &runtime.clock,
+            &config,
+            &blocking,
+        )
+        .await
+    };
+    let mount_crashed = async {
+        #[cfg(target_os = "linux")]
+        if let Some(lazy) = staged.lazy() {
+            return lazy.mount.crashed().cancelled().await;
+        }
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::select! {
+        biased;
+        reason = kill.wait() => Err(attempt_kill_status(reason)),
+        () = mount_crashed => Err(rpc_status(rpc_proto::Code::Unavailable, "input mount failed")),
+        result = runtime.clock.timeout_at(deadline, Box::pin(upload)) => match result {
+            Ok(result) => result.map_err(|error| upload_error_status(&error)),
+            Err(_) => Err(upload_timeout_status()),
+        },
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(lazy) = staged.lazy() {
+        if result.is_err() || lazy.mount.failure().is_some() {
+            lazy.mount.abort();
+        }
+        blocking.cancel_and_join().await;
+        if kill
+            .reason()
+            .is_none_or(|reason| reason == proto::KillReason::Unspecified)
+            && let Some(failure) = lazy_failure_status(runtime, lazy).await
+        {
+            return Err(failure);
+        }
+        return result;
+    }
+    if result.is_err() {
+        blocking.cancel_and_join().await;
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+struct OutputPublication<'a> {
+    action: Digest,
+    result: &'a gang_reapi::build::bazel::remote::execution::v2::ActionResult,
+}
+
+#[cfg(target_os = "linux")]
+async fn finish_mounted_outputs<C, A, K>(
+    runtime: &WorkerRuntime<C, A, K>,
+    mut lazy: crate::worker_staging::LazyTree,
+    tiered: &Tiered<DiskCas, WorkerContentStore<C>>,
+    attempt: &AttemptId,
+    publication: Option<OutputPublication<'_>>,
+    deadline: Tick,
+    kill: &KillWaiter,
+) -> Result<(), rpc_proto::Status>
+where
+    C: ContentStore,
+    A: ActionStore,
+    K: Clock + Clone + 'static,
+{
+    let drain_start = runtime.clock.monotonic();
+    let finished = tokio::select! {
+        biased;
+        reason = kill.wait() => {
+            lazy.mount.cancel().await;
+            return Err(attempt_kill_status(reason));
+        }
+        result = runtime.clock.timeout_at(deadline, lazy.mount.finish()) => {
+            let Ok(result) = result else {
+                lazy.mount.cancel().await;
+                return Err(upload_timeout_status());
+            };
+            result
+        }
+    };
+    if let Some(failure) = lazy_failure_status(runtime, &lazy).await {
+        lazy.mount.cancel().await;
+        return Err(failure);
+    }
+    let Ok(stats) = finished else {
+        lazy.mount.cancel().await;
+        return Err(rpc_status(
+            rpc_proto::Code::Unavailable,
+            "input mount failed",
+        ));
+    };
+    tiered.drain_attempt().await;
+    let elapsed = runtime
+        .clock
+        .monotonic()
+        .saturating_duration_since(drain_start);
+    tracing::info!(%attempt, read_bytes = stats.read_bytes, demand_nodes = stats.demand_nodes,
+        executable_acquisitions = stats.executable_acquisitions,
+        shed_requests = stats.shed_requests,
+        drain_millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        "lazy input demand");
+    if let Some(reason) = kill.reason() {
+        return Err(attempt_kill_status(reason));
+    }
+    let Some(publication) = publication else {
+        return Ok(());
+    };
+    let put = runtime.action_store.put(
+        publication.action,
+        Bytes::from(publication.result.encode_to_vec()),
+    );
+    let result = tokio::select! {
+        biased;
+        reason = kill.wait() => return Err(attempt_kill_status(reason)),
+        result = runtime.clock.timeout_at(deadline, put) => result,
+    };
+    result
+        .map_err(|_| upload_timeout_status())?
+        .map_err(|error| rpc_status(rpc_proto::Code::Unavailable, error.to_string()))
+}
+
+#[cfg(target_os = "linux")]
+async fn lazy_failure_status<C, A, K>(
+    runtime: &WorkerRuntime<C, A, K>,
+    lazy: &crate::worker_staging::LazyTree,
+) -> Option<rpc_proto::Status>
+where
+    C: ContentStore,
+    A: ActionStore,
+    K: Clock + Clone + 'static,
+{
+    let failure = lazy.mount.failure()?;
+    Some(lease_failure_status(runtime, failure, lazy.root, &lazy.directories).await)
+}
+
+#[cfg(target_os = "linux")]
+async fn lease_failure_status<C, A, K>(
+    runtime: &WorkerRuntime<C, A, K>,
+    failure: &LeaseFailure,
+    root: Digest,
+    directories: &HashMap<Digest, gang_reapi::build::bazel::remote::execution::v2::Directory>,
+) -> rpc_proto::Status
+where
+    C: ContentStore,
+    A: ActionStore,
+    K: Clock + Clone + 'static,
+{
+    use gang_spi::{Rejection, Subject};
+    let LeaseFailure::Backing { digest, cause } = failure else {
+        return CapacityFailure::VfsLeaseBudget.status();
+    };
+    if let PortError::NotFound(Subject::Blob(_)) = cause {
+        let missing = crate::worker_staging::expand_missing_input_blobs(
+            vec![*digest],
+            root,
+            directories,
+            &runtime.tiered,
+            None,
+        )
+        .await
+        .unwrap_or_else(|_| vec![*digest]);
+        return gang_reapi::missing_blobs_rpc_status(
+            &missing,
+            format!("missing {} input blob(s)", missing.len()),
+        );
+    }
+    let code = match cause {
+        PortError::Rejected {
+            reason: Rejection::DigestMismatch,
+            ..
+        } => rpc_proto::Code::DataLoss,
+        PortError::Rejected {
+            reason:
+                Rejection::ResourceExhausted
+                | Rejection::DiskShortage
+                | Rejection::AttemptScratchQuota { .. },
+            ..
+        } => return store_error_status(cause),
+        PortError::Rejected {
+            reason: Rejection::PolicyDenied | Rejection::PrincipalRevoked | Rejection::InvalidProof,
+            ..
+        } => rpc_proto::Code::PermissionDenied,
+        _ => rpc_proto::Code::Unavailable,
+    };
+    rpc_status(code, "input blob acquisition failed")
 }
 
 fn attempt_kill_status(reason: proto::KillReason) -> rpc_proto::Status {
@@ -1375,7 +1987,7 @@ fn captured_for_upload(output: crate::worker_runner::CapturedOutput) -> UploadCa
     }
 }
 
-fn build_session_config(spec: &WorkerRuntimeSpec) -> SessionConfig {
+fn build_session_config(spec: &WorkerRuntimeSpec, max_inflight: u32) -> SessionConfig {
     let cpu_physical = spec
         .properties
         .capacity(property::CPU_MILLICORES)
@@ -1431,7 +2043,7 @@ fn build_session_config(spec: &WorkerRuntimeSpec) -> SessionConfig {
             memory_bytes: ceiling_mem,
             disk_bytes: ceiling_disk,
         }),
-        max_inflight: u32::from(single_use),
+        max_inflight: if single_use { 1 } else { max_inflight },
         single_use,
         environment,
         retirement: spec.retirement_marker.is_some(),
@@ -1614,7 +2226,8 @@ fn runner_error_status(error: &RunnerError) -> rpc_proto::Status {
         | RunnerError::Wrapper { .. }
         | RunnerError::UnverifiedScope
         | RunnerError::Spawn { .. }
-        | RunnerError::Wait { .. } => rpc_proto::Code::Unavailable,
+        | RunnerError::Wait { .. }
+        | RunnerError::RetiringGroup => rpc_proto::Code::Unavailable,
     };
     rpc_status(code, gang_types::error_chain(error).to_string())
 }
@@ -1636,6 +2249,10 @@ fn store_error_status(error: &PortError) -> rpc_proto::Status {
     match error {
         PortError::Config(_) => rpc_status(rpc_proto::Code::FailedPrecondition, error.to_string()),
         PortError::Backend(_) => rpc_status(rpc_proto::Code::Unknown, error.to_string()),
+        PortError::Rejected {
+            reason: Rejection::DiskShortage,
+            ..
+        } => CapacityFailure::DiskShortage.status(),
         PortError::Rejected {
             reason: Rejection::AttemptScratchQuota { required_bytes },
             ..
@@ -1795,6 +2412,7 @@ pub(crate) mod tests {
                 entrypoint: "/test/gang-exec".into(),
                 source: std::io::ErrorKind::Interrupted.into(),
             },
+            RunnerError::RetiringGroup,
         ];
         for error in &errors {
             assert_eq!(
@@ -1858,7 +2476,7 @@ pub(crate) mod tests {
         let overflow = StagingError::Store(PortError::refused(Rejection::AttemptScratchQuota {
             required_bytes: 2048,
         }));
-        let shortage = StagingError::Store(PortError::refused(Rejection::ResourceExhausted));
+        let shortage = StagingError::Store(PortError::refused(Rejection::DiskShortage));
         assert_eq!(
             decode_worker_status(staging_error_status(&overflow)),
             CompletionStatus::ScratchQuota(NonZeroBytes::kib(2))
@@ -1866,7 +2484,7 @@ pub(crate) mod tests {
         assert!(matches!(
             decode_worker_status(staging_error_status(&shortage)),
             CompletionStatus::Failed(WorkerFailure {
-                code: WorkerFailureCode::ResourceExhausted,
+                code: WorkerFailureCode::DiskShortage,
                 ..
             })
         ));
@@ -2074,6 +2692,7 @@ pub(crate) mod tests {
         Ok(WorkerRuntimeSpec {
             actions: Arc::new(ActionsConfig::default()),
             worker,
+            dedicated_tasks: 0,
             memory_pool: None,
             instance: InstanceId::try_new("inst-e5")?,
             properties,
@@ -2083,6 +2702,7 @@ pub(crate) mod tests {
             evacuation: None,
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(32),
+            input_trees: gang_config::InputTrees::Bind,
             admission_metrics: ResidentAdmissionMetrics::default(),
             trees_directory: with_trees.then(|| root.join("trees")),
             entrypoint: std::env::current_exe()?,
@@ -2096,11 +2716,25 @@ pub(crate) mod tests {
     #[test]
     fn worker_registers_physical_cpu_capacity() -> TestResult {
         let spec = test_spec(Path::new("/tmp"), WorkerLifetime::LongLived, false)?;
-        let config = build_session_config(&spec);
+        let config = build_session_config(&spec, 0);
         assert_eq!(
             config.register.capacity.expect("capacity").cpu_millicores,
             4_000
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lazy_registration_advertises_cpu_or_descriptor_capacity() -> TestResult {
+        let mut spec = test_spec(Path::new("/tmp"), WorkerLifetime::LongLived, false)?;
+        spec.input_trees = gang_config::InputTrees::Lazy;
+        let open_files = u64::try_from(spec.worker.max_open_files.get())?;
+        for (limit, expected_slots) in [(open_files, 4), (64 + 3 * 16 * 8, 3)] {
+            let slots = super::worker_lease_slots(&spec, Some(limit))?;
+            let config = build_session_config(&spec, slots.max_inflight());
+            assert_eq!(config.register.max_inflight, expected_slots);
+        }
         Ok(())
     }
 
@@ -2484,6 +3118,7 @@ pub(crate) mod tests {
             },
             completion_drain: Duration::ZERO,
             removal_poll: gang_types::NonZeroDuration::from_millis(1),
+            task_scopes: None,
         })
     }
 
@@ -2680,10 +3315,16 @@ pub(crate) mod tests {
                 .disk_reservations
                 .try_admit(0)
                 .map_err(|_| "scratch admission failed")?;
-            let status = stage_assigned_attempt(&prepared.runtime, &assign, &waiter, &reservation)
-                .await
-                .0
-                .expect_err("already killed attempt started staging");
+            let tiered = prepared
+                .runtime
+                .tiered
+                .track_reads()
+                .for_attempt(reservation.quota());
+            let status =
+                stage_assigned_attempt(&prepared.runtime, &assign, &waiter, &reservation, &tiered)
+                    .await
+                    .0
+                    .expect_err("already killed attempt started staging");
             assert_eq!(status.code, code as i32);
             assert!(!spec.work_directory.join(&assign.attempt).exists());
         }

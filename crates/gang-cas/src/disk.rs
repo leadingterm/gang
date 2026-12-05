@@ -228,6 +228,12 @@ impl DiskCas {
         self.inner.verified.warm_verified_bytes()
     }
 
+    /// Returns the number of resident objects with at least one lease or tree pin.
+    #[must_use]
+    pub fn pinned_objects(&self) -> u64 {
+        self.inner.lru.pinned_objects()
+    }
+
     /// Returns distinct bytes currently held by [`PinKind::Tree`] pins.
     #[must_use]
     pub fn tree_pinned_bytes(&self) -> u64 {

@@ -796,7 +796,9 @@ impl SchedulerPort for Engine {
     ) -> Result<(), PortError> {
         let runtime_spec = WorkerRuntimeSpec {
             actions: Arc::clone(&spec.actions),
+            input_trees: spec.input_trees,
             worker: self.config.worker.clone(),
+            dedicated_tasks: self.config.worker_dedicated_tasks,
             memory_pool: spec.memory_pool.clone(),
             instance: spec.instance.clone(),
             properties: spec.properties.clone(),
@@ -1712,6 +1714,7 @@ mod tests {
         let spec = WorkerRuntimeSpec {
             actions: Arc::new(ActionsConfig::default()),
             worker: WorkerConfig::default(),
+            dedicated_tasks: 0,
             memory_pool: None,
             instance: InstanceId::try_new("i-tls")?,
             properties: props,
@@ -1721,6 +1724,7 @@ mod tests {
             evacuation: None,
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(16),
+            input_trees: gang_config::InputTrees::Bind,
             admission_metrics: vfs_store::ResidentAdmissionMetrics::default(),
             trees_directory: None,
             entrypoint: std::env::current_exe()?,
@@ -2123,6 +2127,7 @@ mod tests {
     ) -> TestResult<WorkerRuntimeSpec> {
         Ok(WorkerRuntimeSpec {
             actions: Arc::new(ActionsConfig::default()),
+            dedicated_tasks: 0,
             worker: WorkerConfig {
                 connect_timeout: WholeSeconds::from_units(2),
                 graveyard_workers: NonZeroUsize::new(2).ok_or("nonzero")?,
@@ -2137,6 +2142,7 @@ mod tests {
             evacuation: None,
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(32),
+            input_trees: gang_config::InputTrees::Bind,
             admission_metrics: vfs_store::ResidentAdmissionMetrics::default(),
             trees_directory: None,
             entrypoint: std::env::current_exe()?,

@@ -561,11 +561,21 @@ impl Harness {
         &self,
         supports_tree_cache: bool,
     ) -> impl FnOnce(SandboxKey, &mut SandboxConfig) -> Result<SandboxInfo, PortError> + use<> {
+        self.build_sandbox_capabilities(supports_tree_cache, false)
+    }
+
+    /// Builds a sandbox with explicit staging capabilities.
+    pub fn build_sandbox_capabilities(
+        &self,
+        supports_tree_cache: bool,
+        supports_lazy_inputs: bool,
+    ) -> impl FnOnce(SandboxKey, &mut SandboxConfig) -> Result<SandboxInfo, PortError> + use<> {
         let environment = self.sandbox_environment.clone();
         move |_, _| {
             Ok(SandboxInfo {
                 environment: environment.map_err(PortError::config)?,
                 supports_tree_cache,
+                supports_lazy_inputs,
             })
         }
     }
