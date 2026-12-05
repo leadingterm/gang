@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use gang_types::CpuWeight;
 
 use crate::PathIo;
+pub use crate::scope_tasks::{ScopeTask, ScopeTasks, scope_tasks};
 
 /// Root of the unified cgroup v2 hierarchy.
 const UNIFIED_ROOT: &str = "/sys/fs/cgroup";
