@@ -822,6 +822,8 @@ wire_enum! {
     pub enum RolloutStallReason {
         /// A member did not finish draining within its bound.
         DrainStalled = "DRAIN_STALLED",
+        /// A drained stale worker cannot approve retirement with its role-only certificate.
+        UnboundWorker = "UNBOUND_WORKER",
         /// The provider has not removed a committed retirement within its bound.
         RemovalStalled = "REMOVAL_STALLED",
         /// The rollout's overall deadline elapsed with stale members remaining.

@@ -1198,7 +1198,7 @@ run "fallback_fleet_gets_an_on_demand_twin" {
 
   assert {
     condition = alltrue([
-      for reason in ["drain_stalled", "removal_stalled", "rollout_deadline", "surge_disabled"] :
+      for reason in ["drain_stalled", "unbound_worker", "removal_stalled", "rollout_deadline", "surge_disabled"] :
       output.worker_rollout_alarms["gang-worker-x86-64/${reason}"].name == "gang-gang-worker-x86-64-worker-rollout-${reason}" &&
       aws_cloudwatch_metric_alarm.worker_rollout["gang-worker-x86-64/${reason}"].dimensions.reason == reason
     ])

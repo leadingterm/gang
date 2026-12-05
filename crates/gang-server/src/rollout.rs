@@ -197,7 +197,14 @@ fn record_stalls(
     rollout: Option<&RolloutStall>,
 ) {
     for (reason, stall) in [
-        ("drain_stalled", drain),
+        (
+            "drain_stalled",
+            drain.filter(|stall| matches!(stall, RolloutStall::Drain(_))),
+        ),
+        (
+            "unbound_worker",
+            drain.filter(|stall| matches!(stall, RolloutStall::Unbound(_))),
+        ),
         ("removal_stalled", removal),
         (
             "rollout_deadline",
@@ -212,7 +219,12 @@ fn record_stalls(
             KeyValue::new("fleet", fleet.to_string()),
             KeyValue::new("reason", reason),
         ];
-        if let Some(RolloutStall::Drain(instance) | RolloutStall::Removal(instance)) = stall {
+        if let Some(
+            RolloutStall::Drain(instance)
+            | RolloutStall::Removal(instance)
+            | RolloutStall::Unbound(instance),
+        ) = stall
+        {
             let [fleet, reason] = labels;
             gauge.record(
                 1,
@@ -424,10 +436,23 @@ impl Checkpoint {
                             && incarnation.launched_at == entry.launched_at
                     })
             })
-            .map(|entry| &entry.instance)
+            .map(|entry| {
+                let workers = &hosted.snapshot().workers;
+                let mut session = hosted.workers_on(&fleet.policy.name, &entry.instance);
+                let idle_unbound = session.next().is_some_and(|worker| {
+                    let worker = &workers[worker];
+                    worker.placement.unbound && worker.draining && worker.running_actions == 0
+                }) && session.next().is_none();
+                (!idle_unbound, &entry.instance)
+            })
             .min()
-            .cloned()
-            .map(RolloutStall::Drain)
+            .map(|(ordinary_drain, instance)| {
+                if ordinary_drain {
+                    RolloutStall::Drain(instance.clone())
+                } else {
+                    RolloutStall::Unbound(instance.clone())
+                }
+            })
     }
     fn retain_witnesses(&self, stale: u32, serving: &mut Vec<InstanceId>) {
         if stale >= self.initial_stale {
@@ -524,6 +549,7 @@ mod tests {
         let samples = samples.0.lock();
         for reason in [
             "drain_stalled",
+            "unbound_worker",
             "removal_stalled",
             "rollout_deadline",
             "surge_disabled",

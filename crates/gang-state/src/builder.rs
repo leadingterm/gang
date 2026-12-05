@@ -1062,6 +1062,10 @@ fn fleet_rollout(rollout: &gang_reconciler::FleetRollout) -> gang_wire::FleetRol
                     RolloutStallReason::DrainStalled,
                     Some(name::of::<name::Instances>(instance)),
                 ),
+                RolloutStall::Unbound(instance) => (
+                    RolloutStallReason::UnboundWorker,
+                    Some(name::of::<name::Instances>(instance)),
+                ),
                 RolloutStall::Removal(instance) => (
                     RolloutStallReason::RemovalStalled,
                     Some(name::of::<name::Instances>(instance)),

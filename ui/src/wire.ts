@@ -1097,7 +1097,7 @@ reason: RolloutStallReason,
  */
 instance?: string, };
 
-export type RolloutStallReason = "DRAIN_STALLED" | "REMOVAL_STALLED" | "ROLLOUT_DEADLINE" | "SURGE_DISABLED";
+export type RolloutStallReason = "DRAIN_STALLED" | "UNBOUND_WORKER" | "REMOVAL_STALLED" | "ROLLOUT_DEADLINE" | "SURGE_DISABLED";
 
 export type RunningAction = { 
 /**

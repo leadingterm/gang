@@ -276,6 +276,7 @@ module "load_balancer" {
 locals {
   worker_rollout_alarm_reasons = {
     drain_stalled    = "A replacement worker has not finished draining within max_drain_wait. Find the affected instance in the controller logs or /v1/state."
+    unbound_worker   = "An idle stale worker could not approve retirement within max_drain_wait because its session lacks instance identity. Find the affected instance in /v1/state and check certificate enrollment."
     removal_stalled  = "The provider still lists an acknowledged retirement after max_drain_wait. Find the affected instance in the controller logs or /v1/state."
     rollout_deadline = "The fleet still has stale workers after its absolute rollout deadline. Read Gang /v1/state for progress."
     surge_disabled   = "The fleet has stale workers but the rollout surge budget is zero. Check scaling.max_cordons."

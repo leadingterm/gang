@@ -225,6 +225,7 @@ worker_state() {
     worker_first_timeout) ids='[]' ;;
     worker_elapsed) overall=0 ;;
     worker_stalled) stalled='{"reason":"DRAIN_STALLED","instance":"instances/i-first"}' ;;
+    worker_unbound) stalled='{"reason":"UNBOUND_WORKER","instance":"instances/i-first"}' ;;
     worker_removal_stalled) stalled='{"reason":"REMOVAL_STALLED","instance":"instances/i-first"}' ;;
     worker_replaced) if (( now > 0 )); then ids='["i-next"]'; fi ;;
     worker_follow|worker_late_follow|sqlite_worker) if (( now >= 15 )); then stale=0; fi ;;
@@ -399,7 +400,7 @@ for CASE in healthy long_rollout invalid_stop_timeout task_unhealthy task_health
 done
 
 export GANG_SSM_PROBE_TIMEOUT_SECONDS=4
-for CASE in worker_zero worker_zero_completed worker_zero_before_attestation worker_zero_after_attestation worker_zero_wrong_attestation worker_confirm_after_first worker_first_timeout worker_elapsed worker_stalled worker_removal_stalled worker_deferred worker_follow worker_follow_timeout worker_missing worker_initial_wait worker_pending worker_replaced worker_groups worker_parallel worker_generation worker_registration worker_bad_version worker_late_bad_version worker_denied worker_no_credentials worker_transient_credentials sqlite_worker worker_late_hosted worker_late_follow worker_preapply_zero worker_transient; do
+for CASE in worker_zero worker_zero_completed worker_zero_before_attestation worker_zero_after_attestation worker_zero_wrong_attestation worker_confirm_after_first worker_first_timeout worker_elapsed worker_stalled worker_unbound worker_removal_stalled worker_deferred worker_follow worker_follow_timeout worker_missing worker_initial_wait worker_pending worker_replaced worker_groups worker_parallel worker_generation worker_registration worker_bad_version worker_late_bad_version worker_denied worker_no_credentials worker_transient_credentials sqlite_worker worker_late_hosted worker_late_follow worker_preapply_zero worker_transient; do
   : >"$CALLS"
   : >"$CURL_CALLS"
   : >"$SLEEPS"
@@ -435,10 +436,13 @@ for CASE in worker_zero worker_zero_completed worker_zero_before_attestation wor
       [[ $status != 0 && -s $CALLS ]]
       grep -F 'worker attestation deadline elapsed for fleets/worker-one' "$scratch/out" >/dev/null
       if [[ $CASE == worker_bad_version ]]; then [[ $(<"$CLOCK") == 10 ]]; else [[ $(<"$CLOCK") == 15 ]]; fi ;;
-    worker_stalled|worker_removal_stalled)
+    worker_stalled|worker_unbound|worker_removal_stalled)
       [[ $status != 0 && ! -s $CALLS ]]
-      reason=DRAIN_STALLED
-      if [[ $CASE == worker_removal_stalled ]]; then reason=REMOVAL_STALLED; fi
+      case $CASE in
+        worker_stalled) reason=DRAIN_STALLED ;;
+        worker_unbound) reason=UNBOUND_WORKER ;;
+        worker_removal_stalled) reason=REMOVAL_STALLED ;;
+      esac
       grep -F "worker rollout stalled for fleets/worker-one: {\"reason\":\"$reason\",\"instance\":\"instances/i-first\"}" "$scratch/out" >/dev/null ;;
     worker_missing)
       [[ $status != 0 && $(<"$CLOCK") == 60 && ! -s $CALLS ]]

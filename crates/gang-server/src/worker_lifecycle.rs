@@ -1595,7 +1595,12 @@ mod tests {
     async fn inherited_idle_stale_cordon_alarms_at_the_drain_bound_on_both_fleets() -> TestResult {
         use gang_reconciler::{FleetPass, HostedSnapshot, RolloutStall};
         use gang_spi::{FleetInstance, InstanceCordon, InstanceGeneration, SchedulerSnapshot};
-        for (cap, physical) in [(4, 4), (12, 13)] {
+        for (cap, physical, unbound, busy) in [
+            (4, 4, false, false),
+            (12, 13, false, false),
+            (12, 13, true, false),
+            (12, 13, true, true),
+        ] {
             let repository = FakeRepository::default();
             let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(200_000)));
             let (leader, _, _keeper) = term(&repository, &clock, "leader").await?;
@@ -1611,8 +1616,9 @@ mod tests {
             for index in 0..physical {
                 let id = InstanceId::try_new(format!("i-worker-{index}"))?;
                 let mut worker = rollout_worker(&fleet.policy.name, &id, clock.wall())?;
-                worker.running_actions = u32::from(index != 0);
+                worker.running_actions = u32::from(index != 0 || busy);
                 worker.draining = index == 0;
+                worker.placement.unbound = index == 0 && unbound;
                 snapshot.workers.push(worker);
                 fleet.supply.instances.push(FleetInstance {
                     id,
@@ -1653,8 +1659,13 @@ mod tests {
                         clock.wall(),
                     )
                     .await?;
-                let expected = (elapsed == Duration::from_secs(1))
-                    .then(|| RolloutStall::Drain(instance.clone()));
+                let expected = (elapsed == Duration::from_secs(1)).then(|| {
+                    if unbound && !busy {
+                        RolloutStall::Unbound(instance.clone())
+                    } else {
+                        RolloutStall::Drain(instance.clone())
+                    }
+                });
                 assert_eq!(
                     fleet.rollout.as_ref().ok_or("missing rollout")?.stalled,
                     expected

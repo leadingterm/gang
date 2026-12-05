@@ -100,6 +100,8 @@ pub struct FleetRollout {
 pub enum RolloutStall {
     /// The identified stale member is still draining at its bound.
     Drain(InstanceId),
+    /// A stale, drained member cannot approve retirement with its role-only certificate.
+    Unbound(InstanceId),
     /// The identified stale member was authorized for retirement but has not been removed.
     Removal(InstanceId),
     /// The rollout deadline passed with stale members remaining.

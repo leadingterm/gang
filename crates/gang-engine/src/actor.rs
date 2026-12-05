@@ -996,6 +996,7 @@ impl<C: Clock> ControllerActor<C> {
             ControlMsg::Snapshot { mut into, reply } => {
                 self.advance_due_timers(now);
                 self.scheduler.snapshot(now, &mut into);
+                self.mark_unbound_workers(&mut into);
                 let _ = reply.send(into);
             }
             ControlMsg::Actions {
@@ -1345,6 +1346,18 @@ impl<C: Clock> ControllerActor<C> {
 
     fn retirement_epoch(&self) -> Option<LeaseEpoch> {
         self.retirement_fence.as_ref()?.active_epoch()
+    }
+
+    fn mark_unbound_workers(&self, snapshot: &mut SchedulerSnapshot) {
+        let registry = self.scheduler.workers();
+        for worker in &mut snapshot.workers {
+            worker.placement.unbound = registry
+                .lookup_id(&worker.id)
+                .and_then(|key| self.worker_outbound.get(&key))
+                .is_some_and(|channel| {
+                    channel.session_version.is_some() && channel.instance_proof.is_none()
+                });
+        }
     }
 
     fn can_cancel_drain(&self, fleet: &gang_types::FleetName, instance: &InstanceId) -> bool {
@@ -2649,6 +2662,39 @@ mod tests {
 
     fn set_draining(actor: &mut ControllerActor<TestClock>, key: WorkerKey, draining: bool) {
         drain_reply(actor, key, draining).expect("set draining");
+    }
+
+    #[test]
+    fn unbound_draining_session_cannot_approve_retirement() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let worker = register_for_retirement(&mut actor, 1, false, false, None);
+        set_draining(&mut actor, worker.key, true);
+        let (reply, mut receiver) = oneshot::channel();
+        actor.handle_control_msg(ControlMsg::Snapshot {
+            into: SchedulerSnapshot::default(),
+            reply,
+        });
+        let snapshot = receiver.try_recv().expect("snapshot");
+        assert!(
+            snapshot
+                .workers
+                .iter()
+                .any(|row| row.id == worker.worker_id && row.placement.unbound)
+        );
+        let now = actor.now();
+        assert!(
+            actor
+                .retire_worker(now, &worker.worker_id, now.wall)
+                .is_none()
+        );
+        actor.clock.advance(actor.config.legacy_settle.get());
+        let now = actor.now();
+        assert!(
+            actor
+                .retire_worker(now, &worker.worker_id, now.wall)
+                .is_none()
+        );
     }
 
     fn assert_retiring(result: Result<(), PortError>) {
