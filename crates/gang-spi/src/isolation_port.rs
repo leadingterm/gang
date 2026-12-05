@@ -38,6 +38,11 @@ pub trait ActionIsolationPort: Send + Sync {
         false
     }
 
+    /// Whether this sandbox supports lazy input mounts.
+    fn supports_lazy_inputs(&self) -> bool {
+        false
+    }
+
     /// Starts the action with the caller's standard streams and returns as soon as it is running.
     ///
     /// # Errors
@@ -198,10 +203,35 @@ impl<'a> ActionCommand<'a> {
 pub struct ReadOnlyTree<'a> {
     /// Absolute host path to the immutable directory tree.
     pub source: &'a Path,
-    /// Target path strictly inside [`ActionExecutionSpec::action_directory`].
+    /// Target path strictly inside [`EagerAttempt::root`].
     pub target: &'a Path,
     /// Empty overlayfs work directory outside the sampled action directory.
     pub work_directory: &'a Path,
+}
+
+/// An action directory whose inputs have been staged eagerly.
+#[derive(Debug, Clone, Copy)]
+pub struct EagerAttempt<'a> {
+    /// Host path containing the action's inputs and outputs.
+    pub root: &'a Path,
+}
+
+/// An action directory supplied by a lazy input mount.
+#[derive(Debug, Clone, Copy)]
+pub struct MountedWork<'a> {
+    /// Host path of the mounted action directory.
+    pub root: &'a Path,
+    /// Host path of the action's temporary directory.
+    pub tmp: &'a Path,
+}
+
+/// The action's input and output workspace.
+#[derive(Debug, Clone, Copy)]
+pub enum Workspace<'a> {
+    /// Inputs were staged eagerly.
+    Eager(EagerAttempt<'a>),
+    /// Inputs are supplied by a mount.
+    Mounted(MountedWork<'a>),
 }
 
 /// An action to run.
@@ -211,16 +241,14 @@ pub struct ActionExecutionSpec<'a> {
     pub command: ActionCommand<'a>,
     /// The complete environment of the command.
     pub environment: &'a [(OsString, OsString)],
-    /// The directory that holds everything of this one action: its inputs, its outputs and the
-    /// working directory. The only writable location besides temporary space; a sandbox that
-    /// isolates exposes all of it, so inputs outside the working directory resolve.
-    pub action_directory: &'a Path,
-    /// The directory the command runs in, inside `action_directory`.
+    /// The action's workspace, containing its inputs, outputs and working directory.
+    pub workspace: Workspace<'a>,
+    /// The directory the command runs in, inside the workspace root.
     pub working_directory: &'a Path,
-    /// Immutable input subtrees mounted inside `action_directory` when
+    /// Eager-only immutable input subtrees mounted inside the root when
     /// [`ActionIsolationPort::supports_tree_cache`] is `true`; at most [`MAX_RO_BINDS`].
     pub read_only_trees: &'a [ReadOnlyTree<'a>],
-    /// Action-local scratch directories strictly inside `action_directory`, such as
+    /// Eager-only action-local scratch directories strictly inside the root, such as
     /// `TEST_TMPDIR`, that a sandbox may mount as ephemeral in-memory tmpfs.
     /// Contains at most [`MAX_EPHEMERAL_DIRS`] entries.
     pub ephemeral_dirs: &'a [&'a Path],

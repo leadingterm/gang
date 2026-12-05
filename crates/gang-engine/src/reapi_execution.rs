@@ -31,8 +31,7 @@ use gang_reapi::google::longrunning::{
 use gang_reapi::google::rpc::{Code as RpcCode, ErrorInfo, Status as RpcStatus};
 use gang_reapi::to_proto;
 use gang_scheduler::{
-    AdmissionError, AdmissionRequest, ExecuteError, OperationUpdate, TerminalFailure,
-    WorkerFailure, WorkerFailureCode,
+    AdmissionError, AdmissionRequest, ExecuteError, OperationUpdate, TerminalFailure, WorkerFailure,
 };
 use gang_spi::{ActionStore, Authenticated, BlobStream, ByteRange, ContentStore, Origin};
 use gang_types::{
@@ -48,6 +47,7 @@ use crate::controller::{ControllerExecuteError, ControllerHandle};
 use crate::handoff::HandOff;
 use crate::observer::{ENDUSER_ID, origin as build_origin};
 use crate::reapi_cas::{map_port_error, parse_proto_digest, validate_sha256_function};
+use crate::worker_service::worker_failure_rpc_code;
 
 /// Default interval between keepalive `Operation` frames on an idle stream.
 const DEFAULT_KEEPALIVE_INTERVAL: NonZeroDuration = NonZeroDuration::from_secs(30);
@@ -442,10 +442,7 @@ fn terminal_failure_status(failure: &TerminalFailure, service_domain: Option<&st
 }
 
 fn worker_failure_status(failure: &WorkerFailure, service_domain: Option<&str>) -> RpcStatus {
-    let code = match failure.code {
-        WorkerFailureCode::ResourceExhausted => RpcCode::ResourceExhausted as i32,
-        WorkerFailureCode::Retryable(code) | WorkerFailureCode::Permanent(code) => code,
-    };
+    let code = worker_failure_rpc_code(failure.code);
     let mut details: Vec<_> = failure
         .details
         .iter()
@@ -999,7 +996,7 @@ mod tests {
         ActorConfig, CompletionPayload, ControllerRuntime, RegisteredWorker, WorkerOutbound,
     };
     use crate::controller::{ControllerHandle, LearnedSlot, spawn_controller};
-    use crate::worker_service::decode_worker_status;
+    use crate::worker_service::{CapacityFailure, decode_worker_status};
 
     fn test_catalog() -> FleetCatalog {
         let fleet = FleetProperties::new(
@@ -1043,6 +1040,7 @@ mod tests {
 
     fn worker_reg(instance: &str, seed: u8) -> WorkerRegistration {
         WorkerRegistration {
+            effective_max_inflight: None,
             protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
             fleet: FleetName::try_new("small").expect("fleet"),
@@ -1448,16 +1446,21 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn legacy_internal_and_deadline_statuses_still_retry() {
         for code in [RpcCode::Internal, RpcCode::DeadlineExceeded] {
-            assert_completion_requeues(code).await;
+            assert_completion_requeues(worker_error(code), false).await;
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn capacity_failure_places_retry_on_another_worker() {
-        assert_completion_requeues(RpcCode::ResourceExhausted).await;
+    async fn disk_shortage_places_retry_on_another_worker() {
+        assert_completion_requeues(CapacityFailure::DiskShortage.status(), true).await;
     }
 
-    async fn assert_completion_requeues(code: RpcCode) {
+    #[tokio::test(flavor = "current_thread")]
+    async fn vfs_lease_budget_allows_immediate_worker_reuse() {
+        assert_completion_requeues(CapacityFailure::VfsLeaseBudget.status(), false).await;
+    }
+
+    async fn assert_completion_requeues(status: RpcStatus, expect_disk_hold: bool) {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
         let h = setup_service(&clock, None);
         let mut first = h
@@ -1494,7 +1497,7 @@ mod tests {
                 first.key,
                 WorkerEvent::Completed(WorkerCompleted {
                     attempt_id,
-                    status: decode_worker_status(worker_error(code)),
+                    status: decode_worker_status(status),
                     execution_timestamps: None,
                 }),
             )
@@ -1505,7 +1508,7 @@ mod tests {
             .register_worker(worker_reg("i-second", 2))
             .await
             .expect("worker barrier");
-        if code == RpcCode::ResourceExhausted {
+        if expect_disk_hold {
             let _barrier = h
                 .controller
                 .register_worker(worker_reg("i-barrier", 3))
@@ -1513,16 +1516,16 @@ mod tests {
                 .expect("assignment barrier");
             assert!(
                 first.outbound.try_recv().is_err(),
-                "capacity hold must prevent immediate reuse"
+                "disk hold must prevent immediate reuse"
             );
             assert!(
                 matches!(second.outbound.try_recv(), Ok(WorkerOutbound::Assign(_))),
-                "replacement worker must receive capacity retry"
+                "replacement worker must receive the disk-shortage retry"
             );
         } else {
             assert!(
                 matches!(first.outbound.try_recv(), Ok(WorkerOutbound::Assign(_))),
-                "legacy {code:?} must retry"
+                "retry without a disk hold must immediately reuse the first worker"
             );
         }
         h.controller.shutdown().await.expect("shutdown");

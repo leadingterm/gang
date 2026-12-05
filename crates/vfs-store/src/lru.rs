@@ -350,6 +350,7 @@ pub struct ShardedLru<Key: IndexKey> {
     generation_clock: AtomicU64,
     size_bytes: AtomicU64,
     pinned_bytes: AtomicU64,
+    pinned_objects: AtomicU64,
     tree_pinned_bytes: AtomicU64,
     evictions: AtomicU64,
     evicted_bytes: AtomicU64,
@@ -373,6 +374,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
             generation_clock: AtomicU64::new(1),
             size_bytes: AtomicU64::new(0),
             pinned_bytes: AtomicU64::new(0),
+            pinned_objects: AtomicU64::new(0),
             tree_pinned_bytes: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             evicted_bytes: AtomicU64::new(0),
@@ -543,6 +545,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
             if now_pinned && !was_pinned {
                 shard.unlink(idx);
                 self.pinned_bytes.fetch_add(entry_size, Ordering::Relaxed);
+                self.pinned_objects.fetch_add(1, Ordering::Relaxed);
             } else if !now_pinned {
                 shard.move_to_front(idx);
             }
@@ -582,6 +585,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
         self.entry_count.fetch_add(1, Ordering::Relaxed);
         if pinned {
             self.pinned_bytes.fetch_add(size, Ordering::Relaxed);
+            self.pinned_objects.fetch_add(1, Ordering::Relaxed);
             if tree_pins > 0 {
                 self.tree_pinned_bytes.fetch_add(size, Ordering::Relaxed);
             }
@@ -664,6 +668,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
         if !was_pinned {
             shard.unlink(idx);
             self.pinned_bytes.fetch_add(size, Ordering::Relaxed);
+            self.pinned_objects.fetch_add(1, Ordering::Relaxed);
         }
         if !was_tree_pinned && now_tree_pinned {
             self.tree_pinned_bytes.fetch_add(size, Ordering::Relaxed);
@@ -713,6 +718,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
         if !was_pinned {
             shard.unlink(idx);
             self.pinned_bytes.fetch_add(size, Ordering::Relaxed);
+            self.pinned_objects.fetch_add(1, Ordering::Relaxed);
         }
         Some(generation)
     }
@@ -768,6 +774,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
             );
         }
         if was_pinned && !now_pinned {
+            self.unpin_object();
             let _ =
                 self.pinned_bytes
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -897,6 +904,7 @@ impl<Key: IndexKey> ShardedLru<Key> {
                 Some(current.saturating_sub(1))
             });
         if was_pinned {
+            self.unpin_object();
             let _ =
                 self.pinned_bytes
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -923,6 +931,20 @@ impl<Key: IndexKey> ShardedLru<Key> {
     #[must_use]
     pub fn pinned_bytes(&self) -> u64 {
         self.pinned_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of resident entries with at least one lease or tree pin.
+    #[must_use]
+    pub fn pinned_objects(&self) -> u64 {
+        self.pinned_objects.load(Ordering::Relaxed)
+    }
+
+    fn unpin_object(&self) {
+        let _ = self
+            .pinned_objects
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                Some(count.saturating_sub(1))
+            });
     }
 
     /// Returns total distinct bytes across entries with at least one tree pin.
@@ -1004,6 +1026,45 @@ mod tests {
         assert_eq!(lru.len(), 1);
         assert_eq!(lru.evictions(), 0);
         assert_eq!(lru.evicted_bytes(), 0);
+    }
+
+    #[test]
+    fn pinned_objects_count_distinct_residencies_including_zero_size() {
+        let lru = ShardedLru::new();
+        let (empty, _) = key(b"empty", 0);
+        let (other, size) = key(b"other", 1);
+        assert_eq!(lru.pinned_objects(), 0);
+
+        lru.insert(empty, 0);
+        assert!(lru.pin(empty, PinKind::Lease));
+        assert!(lru.pin_tree_within_cap(empty, 0));
+        lru.insert_pinned(empty, 0, PinKind::Lease);
+        assert_eq!(lru.pinned_objects(), 1);
+        assert_eq!(lru.pinned_bytes(), 0);
+
+        lru.insert_pinned(other, size, PinKind::Tree);
+        assert_eq!(lru.pinned_objects(), 2);
+        assert!(lru.unpin(empty, PinKind::Lease));
+        assert!(lru.unpin(empty, PinKind::Tree));
+        assert_eq!(lru.pinned_objects(), 2);
+        assert!(lru.unpin(empty, PinKind::Lease));
+        assert_eq!(lru.pinned_objects(), 1);
+
+        lru.insert_pinned(empty, 0, PinKind::Tree);
+        assert_eq!(lru.pinned_objects(), 2);
+        assert_eq!(lru.remove(empty), Some(0));
+        assert_eq!(lru.pinned_objects(), 1);
+        assert!(!lru.unpin(empty, PinKind::Tree));
+        assert_eq!(lru.remove(other), Some(size));
+        assert_eq!(lru.pinned_objects(), 0);
+
+        lru.insert(empty, 0);
+        assert!(lru.pin_tree_within_cap(empty, 0));
+        assert_eq!(lru.pinned_objects(), 1);
+        assert!(lru.unpin(empty, PinKind::Tree));
+        assert_eq!(lru.pinned_objects(), 0);
+        assert_eq!(lru.remove(empty), Some(0));
+        assert_eq!(lru.pinned_objects(), 0);
     }
 
     #[test]

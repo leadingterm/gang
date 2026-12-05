@@ -74,13 +74,13 @@ fn default_poll_interval() -> Duration {
     CgroupConfig::default().removal_poll_interval.get()
 }
 
-fn controller(tree: TestTree) -> TestController {
+fn controller(tree: impl Into<Arc<TestTree>>) -> TestController {
     controller_with(tree, CgroupConfig::default())
 }
 
-fn controller_with(tree: TestTree, config: CgroupConfig) -> TestController {
+fn controller_with(tree: impl Into<Arc<TestTree>>, config: CgroupConfig) -> TestController {
     Controller::new(
-        tree,
+        tree.into(),
         Arc::new(TestClock::default()),
         config,
         PathBuf::from(JOIN),
@@ -639,6 +639,86 @@ async fn enter_before_prepare_fails_and_creates_nothing() {
     );
     assert_eq!(controller.fs.member(), subtree());
     assert!(!controller.fs.exists(&actions()));
+}
+
+#[tokio::test]
+async fn prepare_restores_unlimited_worker_tasks_after_a_lazy_run() {
+    let controller = controller(delegated());
+    let pool = controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    pool.task_scopes
+        .unwrap()
+        .enforce_worker_tasks(std::num::NonZeroU32::new(700).unwrap())
+        .unwrap();
+    let pool = controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    assert_eq!(
+        trimmed(&controller.fs, &worker(), "pids.max").as_deref(),
+        Some("max")
+    );
+    let scopes = pool.task_scopes.unwrap();
+    assert_eq!(scopes.action_tasks.get(), 4096);
+}
+
+#[tokio::test]
+async fn task_ceiling_rejects_a_write_that_does_not_take_effect() {
+    let controller = controller(delegated().discard_writes_of("pids.max"));
+    let pool = controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    let scopes = pool.task_scopes.unwrap();
+    let error = scopes
+        .enforce_worker_tasks(NonZeroU32::new(700).unwrap())
+        .unwrap_err();
+    let gang_spi::PortError::Backend(source) = error else {
+        panic!("{error:?}")
+    };
+    assert!(matches!(
+        source.downcast_ref::<CgroupError>(),
+        Some(CgroupError::WorkerTaskReadback { ceiling: 700 })
+    ));
+}
+
+#[tokio::test]
+async fn task_ceiling_rejects_a_tighter_ancestor_or_too_many_live_tasks() {
+    let controller = controller(delegated());
+    let pool = controller.prepare(Bytes::new(RESERVE)).await.unwrap();
+    let scopes = pool.task_scopes.unwrap();
+    let limit = std::num::NonZeroU32::new(700).unwrap();
+    let ancestor_limit = controller.fs.absolute(&subtree()).join("pids.max");
+    let live = controller.fs.absolute(&worker()).join("pids.current");
+    std::fs::write(&ancestor_limit, "699").unwrap();
+    let error = scopes.enforce_worker_tasks(limit).unwrap_err();
+    let gang_spi::PortError::Config(source) = error else {
+        panic!("{error:?}")
+    };
+    assert!(matches!(
+        source.downcast_ref::<CgroupError>(),
+        Some(CgroupError::AncestorTasks {
+            limit: 699,
+            required: 700,
+            ..
+        })
+    ));
+    std::fs::write(ancestor_limit, "700").unwrap();
+    std::fs::write(&live, "701").unwrap();
+    let error = scopes.enforce_worker_tasks(limit).unwrap_err();
+    let gang_spi::PortError::Config(source) = error else {
+        panic!("{error:?}")
+    };
+    assert!(matches!(
+        source.downcast_ref::<CgroupError>(),
+        Some(CgroupError::LiveWorkerTasks {
+            current: 701,
+            ceiling: 700
+        })
+    ));
+    assert_eq!(
+        controller.fs.read(&worker(), "pids.max").unwrap().trim(),
+        "max"
+    );
+    std::fs::write(live, "700").unwrap();
+    scopes.enforce_worker_tasks(limit).unwrap();
+    assert_eq!(
+        trimmed(&controller.fs, &worker(), "pids.max").as_deref(),
+        Some("700")
+    );
 }
 
 #[tokio::test]

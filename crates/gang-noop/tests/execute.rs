@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use gang_noop::{Noop, NoopConfig};
 use gang_spi::{
-    ActionCommand, ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, NetworkAccess,
-    PortError,
+    ActionCommand, ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, EagerAttempt,
+    MountedWork, NetworkAccess, PortError, Workspace,
 };
 use gang_spi::{Plugin, PluginContext};
 use gang_testkit::ChildTest;
@@ -116,7 +116,9 @@ fn host() -> Result<(), Box<dyn Error>> {
         command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
         launcher: &[],
         environment: &environment,
-        action_directory: &working_directory,
+        workspace: Workspace::Eager(EagerAttempt {
+            root: &working_directory,
+        }),
         working_directory: &working_directory,
         network: NetworkAccess::Offline,
         memory_cgroup: None,
@@ -200,7 +202,9 @@ async fn spec_run(
         command: ActionCommand::from_argv(argv).ok_or("empty argv")?,
         launcher: &[],
         environment,
-        action_directory: working_directory,
+        workspace: Workspace::Eager(EagerAttempt {
+            root: working_directory,
+        }),
         working_directory,
         network: NetworkAccess::Offline,
         memory_cgroup: None,
@@ -245,6 +249,32 @@ async fn reports_the_exit_code() -> Result<(), Box<dyn Error>> {
     .await?;
 
     assert_eq!(outcome, ActionExecutionOutcome::Exited(7));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_mounted_workspace_before_starting_action() -> Result<(), Box<dyn Error>> {
+    let noop = noop()?;
+    let dir = tempfile::tempdir()?;
+    let argv = action_argv()?;
+    let environment = action_environment("report", None);
+    let spec = ActionExecutionSpec {
+        command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
+        environment: &environment,
+        workspace: Workspace::Mounted(MountedWork {
+            root: dir.path(),
+            tmp: dir.path(),
+        }),
+        working_directory: dir.path(),
+        read_only_trees: &[],
+        ephemeral_dirs: &[],
+        network: NetworkAccess::Offline,
+        memory_cgroup: None,
+        launcher: &[],
+    };
+
+    assert!(matches!(noop.start(&spec).await, Err(PortError::Config(_))));
+    assert!(!dir.path().join("out").exists());
     Ok(())
 }
 
@@ -379,7 +409,7 @@ async fn dropping_the_running_action_kills_it() -> Result<(), Box<dyn Error>> {
         command: ActionCommand::from_argv(&argv).ok_or("empty argv")?,
         launcher: &[],
         environment: &environment,
-        action_directory: dir.path(),
+        workspace: Workspace::Eager(EagerAttempt { root: dir.path() }),
         working_directory: dir.path(),
         network: NetworkAccess::Offline,
         memory_cgroup: None,

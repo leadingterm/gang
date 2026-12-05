@@ -175,4 +175,7 @@ pub use server_config::{
     EndpointTrust, LeadershipConfig, ServerConfig, ServerRole, ServerTransport, Transport,
     WorkerLifecycleConfig,
 };
-pub use worker_config::WorkerConfig;
+pub use worker_config::{
+    DescriptorsPerLease, DescriptorsPerLeaseError, WorkerConfig, WorkerRuntimeConfig,
+    WorkerVfsConfig,
+};

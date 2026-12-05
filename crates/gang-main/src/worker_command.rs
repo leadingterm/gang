@@ -1,11 +1,12 @@
 //! `gang worker`: composes one worker from the configured plugins and runs it until shutdown.
 
+use std::num::NonZeroUsize;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use gang_client::ClientOptions;
 use gang_clock::{Clock, SystemClock};
-use gang_config::{GangConfig, WorkerConfig};
+use gang_config::{GangConfig, InputTrees, WorkerConfig};
 use gang_engine::{Engine, EngineConfig};
 use gang_spi::{ActionIsolationPort, PluginContext, SchedulerPort};
 use gang_types::{AuthenticationSettings, ProviderName, Url};
@@ -37,10 +38,30 @@ impl WorkerDeployment for GangWorker {
 /// Runs `gang worker` with the configuration and endpoint flags in `args` until shutdown.
 pub(crate) fn run(args: WorkerArgs, out: &Output) -> Result<ExitCode> {
     logging::init(out.stderr_ansi())?;
-    let loaded = LoadedConfig::load_for_startup(&args.config)?;
+    let mut loaded = LoadedConfig::load_for_startup(&args.config)?;
+    if loaded.config.execution.input_trees == InputTrees::Lazy {
+        loaded
+            .config
+            .worker
+            .runtime
+            .worker_threads
+            .get_or_insert_with(|| {
+                std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+            });
+    }
     let metrics = loaded.config.metrics.clone();
-    logging::with_metrics(logging::MetricsRole::Worker, &metrics, || {
-        runtime::block_on(serve(loaded, args.endpoint, args.worker_endpoint))
+    with_worker_runtime(loaded.config.worker.runtime, &metrics, |dedicated_tasks| {
+        serve(loaded, args.endpoint, args.worker_endpoint, dedicated_tasks)
+    })
+}
+
+fn with_worker_runtime<T, Run: Future<Output = Result<T>>>(
+    runtime: gang_config::WorkerRuntimeConfig,
+    metrics: &gang_config::MetricsConfig,
+    worker: impl FnOnce(usize) -> Run,
+) -> Result<T> {
+    logging::with_metrics(logging::MetricsRole::Worker, metrics, || {
+        runtime::block_on_worker(runtime, worker(logging::METRICS_READER_TASKS))
     })
 }
 
@@ -50,6 +71,7 @@ async fn serve(
     loaded: LoadedConfig,
     endpoint_flag: Option<Url>,
     worker_endpoint_flag: Option<Url>,
+    dedicated_tasks: usize,
 ) -> Result<ExitCode> {
     let shutdown = gang_os::shutdown_signal().map_err(MainError::Signals)?;
     let LoadedConfig { path, config, .. } = loaded;
@@ -77,8 +99,11 @@ async fn serve(
     let worker_endpoint = effective_endpoint(worker_endpoint_flag, worker_endpoint);
     let provisioner = Provisioner::build(provisioner, &context)?;
     let cache = Cache::build(cache, &context)?;
-    let scheduler = Engine::try_new(EngineConfig::for_worker(worker_endpoint, &worker))
-        .map_err(MainError::Scheduler)?;
+    let scheduler = Engine::try_new(EngineConfig {
+        worker_dedicated_tasks: dedicated_tasks,
+        ..EngineConfig::for_worker(worker_endpoint, &worker)
+    })
+    .map_err(MainError::Scheduler)?;
     let controller_endpoints = public_endpoint
         .into_iter()
         .chain(std::iter::once(
@@ -122,6 +147,7 @@ async fn serve(
             Ok(SandboxInfo {
                 environment: sandbox.environment().clone(),
                 supports_tree_cache: sandbox.supports_tree_cache(),
+                supports_lazy_inputs: sandbox.supports_lazy_inputs(),
             })
         },
         shutdown,
@@ -216,6 +242,118 @@ mod tests {
 
     use super::*;
     use crate::signer_pin::file_signer;
+
+    #[cfg(target_os = "linux")]
+    const TASK_CEILING_HELPER: gang_testkit::ChildTest =
+        gang_testkit::ChildTest::new("worker_command::tests::worker_task_ceiling_child");
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_runtime_with_metrics_stays_within_declared_tasks() -> gang_testkit::TestResult {
+        let output = TASK_CEILING_HELPER.command()?.output()?;
+        TASK_CEILING_HELPER.assert_completed(&output);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "child of worker_runtime_with_metrics_stays_within_declared_tasks"]
+    fn worker_task_ceiling_child() -> gang_testkit::TestResult {
+        use gang_cas::Compression;
+        use vfs_store::ResidentAdmissionMetrics;
+
+        fn thread_count() -> std::io::Result<usize> {
+            std::fs::read_dir("/proc/self/task")?.try_fold(0, |count, task| task.map(|_| count + 1))
+        }
+
+        let baseline = thread_count()?;
+        let scheduler = NonZeroUsize::new(2).unwrap();
+        let blocking = NonZeroUsize::MIN;
+        let runtime = gang_config::WorkerRuntimeConfig {
+            worker_threads: Some(scheduler),
+            max_blocking_threads: blocking,
+        };
+        let directory = tempfile::tempdir()?;
+        let graveyard = NonZeroUsize::MIN;
+        let mut spec = gang_engine::WorkerRuntimeSpec {
+            actions: Arc::new(gang_config::ActionsConfig::default()),
+            input_trees: InputTrees::Bind,
+            worker: WorkerConfig {
+                runtime,
+                graveyard_workers: graveyard,
+                ..WorkerConfig::default()
+            },
+            dedicated_tasks: 0,
+            memory_pool: None,
+            instance: gang_types::InstanceId::try_new("task-ceiling")?,
+            properties: gang_types::FleetProperties::new(
+                &gang_types::FleetName::try_new("task-ceiling")?,
+                gang_types::Isa::X86_64,
+                &"noop",
+                &"host:test".parse()?,
+                gang_types::Resources {
+                    vcpus: 2,
+                    memory: gang_types::Bytes::gib(4),
+                    disk: gang_types::Bytes::gib(8),
+                },
+                &gang_types::FleetActionPolicy::default(),
+                [],
+            ),
+            lifetime: gang_types::WorkerLifetime::LongLived,
+            work_directory: directory.path().join("work"),
+            retirement_marker: None,
+            evacuation: None,
+            fast_cas_directory: directory.path().join("cas"),
+            fast_cas_budget: gang_types::Bytes::mib(16),
+            admission_metrics: ResidentAdmissionMetrics::default(),
+            trees_directory: None,
+            entrypoint: std::env::current_exe()?,
+            instance_name: String::new(),
+            gang_version: env!("CARGO_PKG_VERSION").to_owned(),
+            max_message_size: gang_engine::DEFAULT_WORKER_MAX_MESSAGE_SIZE,
+            remote_compression: Compression::default(),
+        };
+        with_worker_runtime(
+            runtime,
+            &gang_config::MetricsConfig::default(),
+            |dedicated_tasks| async move {
+                spec.dedicated_tasks = dedicated_tasks;
+                let without_exporter =
+                    baseline + scheduler.get() + blocking.get() + graveyard.get();
+                let declared = without_exporter + spec.dedicated_tasks;
+                let stores = gang_spi::WorkerStores::<
+                    gang_testkit::MemoryContentStore,
+                    gang_testkit::MemoryActionStore,
+                >::ViaController;
+                let sample_and_stop = async move {
+                    let steady = tokio::task::spawn_blocking(thread_count)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        steady <= declared,
+                        "worker has {steady} live threads, declared at most {declared}"
+                    );
+                    assert!(steady > without_exporter, "the metrics reader was not live");
+                };
+                let clock = SystemClock::new();
+                let worker = gang_engine::run_worker(
+                    &spec,
+                    stores,
+                    std::future::pending,
+                    &clock,
+                    sample_and_stop,
+                );
+                Ok(
+                    tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+                        .await
+                        .expect("worker sampled its live threads and shut down"),
+                )
+            },
+        )??;
+        TASK_CEILING_HELPER.complete();
+        Ok(())
+    }
 
     fn endpoint() -> Url {
         Url::parse("https://127.0.0.1:8443").expect("test endpoint is a valid url")

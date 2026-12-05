@@ -22,6 +22,8 @@ pub struct SandboxInfo {
     pub environment: ActionEnvironment,
     /// Whether the selected sandbox isolates cached trees from action writes.
     pub supports_tree_cache: bool,
+    /// Whether the sandbox supports lazy input mounts.
+    pub supports_lazy_inputs: bool,
 }
 
 use crate::credentials::Enroller;
@@ -245,7 +247,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         &fleet.policy.action_environment,
         build_sandbox,
     )?;
-    let bind_trees = sandbox_info.supports_tree_cache && execution.input_trees == InputTrees::Bind;
+    let bind_trees = bind_trees(execution.input_trees, &sandbox_info)?;
     let network_granted = fleet
         .policy
         .actions
@@ -296,6 +298,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
     };
     let spec = WorkerSpec {
         actions,
+        input_trees: file.execution.input_trees,
         memory_pool,
         instance: identity.instance,
         properties,
@@ -315,6 +318,15 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         stores,
     };
     Ok((plan, limits))
+}
+
+fn bind_trees(input_trees: InputTrees, sandbox: &SandboxInfo) -> Result<bool, WorkerError> {
+    if input_trees == InputTrees::Lazy && !sandbox.supports_lazy_inputs {
+        return Err(WorkerError::Config(
+            "lazy input trees require Linux bubblewrap".to_owned(),
+        ));
+    }
+    Ok(sandbox.supports_tree_cache && input_trees == InputTrees::Bind)
 }
 
 /// Resolves and pins the selected sandbox before checking its local identity.
@@ -778,6 +790,7 @@ mod tests {
                 Ok(SandboxInfo {
                     environment: "host:test".parse().expect("env"),
                     supports_tree_cache: false,
+                    supports_lazy_inputs: false,
                 })
             },
             std::future::pending(),

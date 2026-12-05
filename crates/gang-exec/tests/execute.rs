@@ -11,7 +11,8 @@ use futures::{Stream, StreamExt};
 use gang_exec::{Action, ExecError, ExecFailure, ExecutionHooks, execute, exit_status};
 use gang_spi::{
     ActionCommand, ActionExecutionOutcome, ActionExecutionSpec, ActionIsolationPort, ActionLimits,
-    ActionLimitsPort, ActionScope, NetworkAccess, PortError, SandboxedAction, Termination,
+    ActionLimitsPort, ActionScope, EagerAttempt, NetworkAccess, PortError, SandboxedAction,
+    Termination, Workspace,
 };
 use gang_testkit::{CallLog, LimitsStep, RecordingLimits, ScriptedSandbox};
 use gang_types::{Bytes, NonZeroBytes};
@@ -40,7 +41,9 @@ fn action<'a>(
             ephemeral_dirs: &[],
             command: ActionCommand::from_argv(argv).ok_or("empty argv")?,
             environment: &[],
-            action_directory,
+            workspace: Workspace::Eager(EagerAttempt {
+                root: action_directory,
+            }),
             working_directory,
             network: NetworkAccess::Offline,
             memory_cgroup: None,

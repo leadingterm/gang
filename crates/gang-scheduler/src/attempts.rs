@@ -208,8 +208,8 @@ pub struct ExecutedReport<'a> {
 pub enum WorkerFailureCode {
     /// A retryable status, including ambiguous failures from older workers.
     Retryable(i32),
-    /// Worker capacity failure; hold this worker until its next keepalive before reusing it.
-    ResourceExhausted,
+    /// Local worker disk shortage; hold this worker until its next keepalive before reusing it.
+    DiskShortage,
     /// A permanent failure whose wire code is retained for the client.
     Permanent(i32),
 }
@@ -1107,7 +1107,7 @@ impl Attempts {
                 queue,
             ),
             CompletionStatus::Failed(failure) => {
-                if failure.code == WorkerFailureCode::ResourceExhausted {
+                if failure.code == WorkerFailureCode::DiskShortage {
                     let _ = workers.set_disk_hold(attempt.worker);
                 }
                 handle_worker_failure(key, &attempt, failure, actions, operations, queue)
@@ -1874,6 +1874,7 @@ mod tests {
             "0.3.9",
             false,
             WorkerRegistration {
+                effective_max_inflight: None,
                 protocol: gang_spi::WorkerProtocol::NativeV1,
                 instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
                 fleet: FleetName::try_new("build-x86").expect("fleet"),
@@ -2193,9 +2194,10 @@ mod tests {
         for code in [
             WorkerFailureCode::Retryable(2),
             WorkerFailureCode::Retryable(4),
+            WorkerFailureCode::Retryable(8),
             WorkerFailureCode::Retryable(13),
             WorkerFailureCode::Retryable(14),
-            WorkerFailureCode::ResourceExhausted,
+            WorkerFailureCode::DiskShortage,
             WorkerFailureCode::Permanent(9),
             WorkerFailureCode::Permanent(15),
         ] {
@@ -2235,11 +2237,16 @@ mod tests {
                     env.ops.get(op).expect("operation").stage,
                     OperationStage::Queued
                 );
-                if code == WorkerFailureCode::ResourceExhausted {
+                if code == WorkerFailureCode::DiskShortage {
                     assert_eq!(
                         env.workers.on_keepalive(env.worker, now(4), None, None),
                         Some(true),
-                        "capacity retry must hold the worker until keepalive"
+                        "disk-shortage retry must hold the worker until keepalive"
+                    );
+                } else {
+                    assert!(
+                        !env.workers.get(env.worker).expect("worker").has_disk_hold(),
+                        "retryable status {code:?} must not hold the worker"
                     );
                 }
                 let last = test_failure(code, "last failure");
@@ -2812,7 +2819,7 @@ mod tests {
             .expect("d2");
 
         // Old attempt aid1 finally completes: releases disk on w_first, does NOT complete `op`.
-        let failure = test_failure(WorkerFailureCode::ResourceExhausted, "killed");
+        let failure = test_failure(WorkerFailureCode::DiskShortage, "killed");
         let c1 = attempts.on_completed(
             CompletedReport {
                 attempt_id: &aid1,

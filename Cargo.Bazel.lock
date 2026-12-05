@@ -1,5 +1,5 @@
 {
-  "checksum": "21efcfa4c36352f3f1beb9aab03450a93e2c3dbcf9a01a087160aae56ca88d4b",
+  "checksum": "f753ffb61a6d3908ceb3855a8cfb582a46610d3c37ba45c83a7ab45114618230",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -11072,6 +11072,14 @@
             {
               "id": "tower 0.5.3",
               "target": "tower"
+            },
+            {
+              "id": "tracing 0.1.44",
+              "target": "tracing"
+            },
+            {
+              "id": "tracing-subscriber 0.3.23",
+              "target": "tracing_subscriber"
             }
           ],
           "selects": {}
@@ -24052,12 +24060,14 @@
             "default",
             "event",
             "fs",
+            "mount",
             "net",
             "process",
             "pty",
             "std",
             "stdio",
-            "termios"
+            "termios",
+            "thread"
           ],
           "selects": {}
         },

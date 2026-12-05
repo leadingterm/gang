@@ -1305,6 +1305,10 @@ macro_rules! sandbox_port {
                 $binds_ro
             }
 
+            fn supports_lazy_inputs(&self) -> bool {
+                $binds_ro
+            }
+
             async fn start(
                 &self,
                 _spec: &ActionExecutionSpec<'_>,

@@ -247,7 +247,7 @@ fn queued_vector_planning_and_final_dispatch_do_not_allocate_after_warmup() -> T
             .workers
             .last_mut()
             .ok_or("missing worker")?
-            .max_inflight_actions = std::num::NonZeroU32::new(16);
+            .max_inflight_actions = Some(16);
     }
     h.set_desired_capacity(X86, 2);
     h.queue_sized(X86, 1000, x86_resources(1000))?;

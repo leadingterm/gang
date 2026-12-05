@@ -2036,6 +2036,8 @@ dependencies = [
  "toml",
  "tonic",
  "tower",
+ "tracing",
+ "tracing-subscriber",
  "tungstenite",
  "x509-cert 0.3.0",
 ]
@@ -2091,7 +2093,11 @@ dependencies = [
  "tonic-prost",
  "tower",
  "tracing",
+ "unix-ready",
+ "vfs-fuse",
+ "vfs-mount",
  "vfs-store",
+ "vfs-view",
  "zstd",
 ]
 
@@ -2178,6 +2184,7 @@ dependencies = [
  "gang-authn",
  "gang-aws",
  "gang-bwrap",
+ "gang-cas",
  "gang-cgroup",
  "gang-client",
  "gang-clock",
@@ -2220,6 +2227,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-width 0.2.3",
  "url",
+ "vfs-store",
 ]
 
 [[package]]

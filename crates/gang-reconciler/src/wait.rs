@@ -943,7 +943,7 @@ mod tests {
             fleet: policy.name.clone(),
             environment: Some(policy.action_environment.clone()),
             running_actions: running,
-            max_inflight_actions: Some(nonzero_u32(cap)),
+            max_inflight_actions: Some(cap),
             capacity: None,
             reserved: None,
             cache: None,

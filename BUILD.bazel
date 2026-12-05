@@ -30,7 +30,7 @@ exports_files([
     "Cargo.toml",
     "MODULE.bazel",
     "clippy.toml",
-    "e2e/sample/BUILD.bazel",
+    "flake.lock",
     "tools/e2e-gate.sh",
 ])
 

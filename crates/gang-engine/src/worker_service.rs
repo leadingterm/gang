@@ -26,7 +26,7 @@ use std::time::Duration;
 use futures::stream::{self, BoxStream};
 use gang_clock::{Clock, SystemClock, Timestamp};
 use gang_reapi::build::bazel::remote::execution::v2::ActionResult;
-use gang_reapi::google::rpc::{Code as RpcCode, Status as RpcStatus};
+use gang_reapi::google::rpc::{Code as RpcCode, ErrorInfo, Status as RpcStatus};
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::completed::Outcome as CompletedOutcome;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
@@ -303,16 +303,17 @@ impl WorkerService for WorkerGrpcService {
                 status
             })?;
 
-        let register_proto = match first_frame {
+        let (register_proto, effective_max_inflight) = match first_frame {
             Some(proto::WorkerMessage {
                 kind: Some(WorkerKind::Register(reg)),
-            }) => reg,
-            Some(proto::WorkerMessage { kind: Some(_) }) => {
+                effective_max_inflight,
+            }) => (reg, effective_max_inflight),
+            Some(proto::WorkerMessage { kind: Some(_), .. }) => {
                 return Err(Status::invalid_argument(
                     "first worker frame must be Register",
                 ));
             }
-            Some(proto::WorkerMessage { kind: None }) => {
+            Some(proto::WorkerMessage { kind: None, .. }) => {
                 return Err(Status::invalid_argument(
                     "first worker frame missing kind; expected Register",
                 ));
@@ -327,7 +328,7 @@ impl WorkerService for WorkerGrpcService {
         let retirement = register_proto.retirement;
         let mut register_proto = register_proto;
         let admission = register_proto.admission.take();
-        let registration = parse_register_frame(register_proto)?;
+        let registration = parse_register_frame(register_proto, effective_max_inflight)?;
         let proof = authenticate_instance(caller.as_ref(), bound_instance, &registration.instance)?;
         let registered = self
             .controller
@@ -444,6 +445,7 @@ async fn run_inbound_loop(
     };
     let mut executed_meta: HashMap<AttemptId, ExecutedMeta> = HashMap::new();
     let mut protocol_error_tx = Some(protocol_error_tx);
+    let mut advertised_slots = None;
 
     loop {
         let frame = match inbound.message().await {
@@ -458,6 +460,19 @@ async fn run_inbound_loop(
             }
         };
 
+        if let Some(slots) = frame.effective_max_inflight
+            && advertised_slots != Some(slots)
+            && matches!(frame.kind, Some(ref kind) if !matches!(kind, WorkerKind::Register(_) | WorkerKind::GoingAway(_)))
+        {
+            if controller
+                .worker_event(worker_key, WorkerEvent::EffectiveSlots(slots))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            advertised_slots = Some(slots);
+        }
         let result = dispatch_inbound_frame(
             frame,
             &controller,
@@ -649,6 +664,10 @@ fn parse_reported_completion(
     worker_id: &WorkerId,
 ) -> Result<(WorkerCompleted, CompletionPayload), InboundError> {
     let input_fetch = completed.input_fetch;
+    let completion_code = match completed.outcome.as_ref() {
+        Some(CompletedOutcome::Status(status)) => status.code,
+        _ => RpcCode::Ok as i32,
+    };
     let mut parsed = parse_completed_frame(completed, executed_meta)?;
     if let Some(stats) = input_fetch {
         let remote_source = proto::InputFetchSource::try_from(stats.remote_source)
@@ -662,6 +681,8 @@ fn parse_reported_completion(
             remote_blobs = stats.remote_blobs,
             remote_bytes = stats.remote_bytes,
             remote_source,
+            completion_code,
+            executed_exit_code = parsed.0.execution_timestamps.map(|_| parsed.1.exit_code),
             "worker input hydration finished"
         );
         parsed.1.input_fetch = Some(InputHydration {
@@ -716,7 +737,10 @@ pub(crate) fn authenticate_instance(
     }
 }
 
-fn parse_register_frame(reg: proto::Register) -> Result<WorkerRegistration, Status> {
+fn parse_register_frame(
+    reg: proto::Register,
+    effective_max_inflight: Option<u32>,
+) -> Result<WorkerRegistration, Status> {
     let instance = InstanceId::try_new(reg.instance)
         .map_err(|err| Status::invalid_argument(format!("invalid register.instance: {err}")))?;
     let fleet = FleetName::try_new(reg.fleet)
@@ -762,6 +786,7 @@ fn parse_register_frame(reg: proto::Register) -> Result<WorkerRegistration, Stat
         capacity,
         ceilings,
         max_inflight,
+        effective_max_inflight,
         single_use: reg.single_use,
         environment,
         uuid_bytes,
@@ -982,6 +1007,60 @@ fn parse_completed_frame(
 
 pub(super) const ATTEMPT_SCRATCH_QUOTA_TYPE: &str =
     "type.googleapis.com/leadingterm.gang.worker.v1.AttemptScratchQuota";
+const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const WORKER_ERROR_DOMAIN: &str = "gang.worker";
+
+#[derive(Clone, Copy)]
+pub(super) enum CapacityFailure {
+    DiskShortage,
+    #[cfg(any(target_os = "linux", test))]
+    VfsLeaseBudget,
+}
+
+impl CapacityFailure {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::DiskShortage => "DISK_SHORTAGE",
+            #[cfg(any(target_os = "linux", test))]
+            Self::VfsLeaseBudget => "VFS_LEASE_BUDGET",
+        }
+    }
+
+    pub(super) fn status(self) -> RpcStatus {
+        let message = match self {
+            Self::DiskShortage => "worker scratch volume is out of space",
+            #[cfg(any(target_os = "linux", test))]
+            Self::VfsLeaseBudget => "attempt VFS lease budget exhausted",
+        };
+        RpcStatus {
+            code: RpcCode::ResourceExhausted as i32,
+            message: message.to_owned(),
+            details: vec![prost_types::Any {
+                type_url: ERROR_INFO_TYPE.to_owned(),
+                value: ErrorInfo {
+                    reason: self.reason().to_owned(),
+                    domain: WORKER_ERROR_DOMAIN.to_owned(),
+                    ..ErrorInfo::default()
+                }
+                .encode_to_vec(),
+            }],
+        }
+    }
+
+    fn matches(self, detail: &prost_types::Any) -> bool {
+        detail.type_url == ERROR_INFO_TYPE
+            && ErrorInfo::decode(detail.value.as_slice()).is_ok_and(|info| {
+                info.domain == WORKER_ERROR_DOMAIN && info.reason == self.reason()
+            })
+    }
+}
+
+pub(super) const fn worker_failure_rpc_code(code: WorkerFailureCode) -> i32 {
+    match code {
+        WorkerFailureCode::DiskShortage => RpcCode::ResourceExhausted as i32,
+        WorkerFailureCode::Retryable(code) | WorkerFailureCode::Permanent(code) => code,
+    }
+}
 
 pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
     let code = match RpcCode::try_from(status.code) {
@@ -1008,7 +1087,14 @@ pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
     let digests = gang_reapi::extract_missing_blobs(&status);
     let failure = WorkerFailure {
         code: match code {
-            RpcCode::ResourceExhausted => WorkerFailureCode::ResourceExhausted,
+            RpcCode::ResourceExhausted
+                if status
+                    .details
+                    .iter()
+                    .any(|detail| CapacityFailure::DiskShortage.matches(detail)) =>
+            {
+                WorkerFailureCode::DiskShortage
+            }
             RpcCode::InvalidArgument
             | RpcCode::FailedPrecondition
             | RpcCode::DataLoss
@@ -1338,7 +1424,7 @@ mod tests {
             runtime,
         );
         let mut owner = controller
-            .register_worker(parse_register_frame(sample_register("owner"))?)
+            .register_worker(parse_register_frame(sample_register("owner"), None)?)
             .await?;
         let mut watch = controller
             .execute(exec_spec("operations/ownership", b"owner", None))
@@ -1350,7 +1436,7 @@ mod tests {
         };
         let attempt: AttemptId = assign.attempt.parse()?;
         let foreign = controller
-            .register_worker(parse_register_frame(sample_register("foreign"))?)
+            .register_worker(parse_register_frame(sample_register("foreign"), None)?)
             .await?;
         let bad = Digest::from_bytes(b"untrusted");
         let good = Digest::from_bytes(b"legitimate");
@@ -1389,7 +1475,7 @@ mod tests {
             .worker_event(owner.key, completed(attempt, bad))
             .await?;
         let _barrier = controller
-            .register_worker(parse_register_frame(sample_register("barrier"))?)
+            .register_worker(parse_register_frame(sample_register("barrier"), None)?)
             .await?;
         assert_eq!(*content.invalidated.lock(), vec![good]);
         controller.shutdown().await?;
@@ -1583,6 +1669,41 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn only_recognized_disk_error_info_triggers_disk_shortage() {
+        let disk = CapacityFailure::DiskShortage.status();
+        let mut malformed = disk.clone();
+        malformed.details[0].value = vec![0xff];
+        let mut foreign = disk.clone();
+        foreign.details[0].value = ErrorInfo {
+            domain: "other.worker".to_owned(),
+            reason: "DISK_SHORTAGE".to_owned(),
+            ..ErrorInfo::default()
+        }
+        .encode_to_vec();
+        let mut untyped = disk.clone();
+        untyped.details.clear();
+
+        for status in [
+            malformed,
+            foreign,
+            untyped,
+            CapacityFailure::VfsLeaseBudget.status(),
+        ] {
+            let CompletionStatus::Failed(failure) = decode_worker_status(status) else {
+                panic!("capacity failure must not succeed");
+            };
+            assert_eq!(
+                failure.code,
+                WorkerFailureCode::Retryable(RpcCode::ResourceExhausted as i32)
+            );
+        }
+        let CompletionStatus::Failed(failure) = decode_worker_status(disk) else {
+            panic!("local disk shortage must not succeed");
+        };
+        assert_eq!(failure.code, WorkerFailureCode::DiskShortage);
     }
 
     #[test]
@@ -1871,6 +1992,7 @@ mod tests {
         let mut client = WorkerServiceClient::new(channel);
         let (tx, rx) = mpsc::channel::<proto::WorkerMessage>(16);
         tx.send(proto::WorkerMessage {
+            effective_max_inflight: None,
             kind: Some(WorkerKind::Register(sample_register(instance))),
         })
         .await?;
@@ -2175,11 +2297,11 @@ mod tests {
 
         // Cancel op 1 while running on Worker 2 -> Worker 2 must receive Kill(Cancelled)!
         controller.cancel(watch1.key()).await?;
-        let SessionEvent::Kill(kill) = recv_event(&mut ev2_rx).await? else {
+        let SessionEvent::Kill { attempt, reason } = recv_event(&mut ev2_rx).await? else {
             return Err("expected Kill on worker 2".into());
         };
-        assert_eq!(kill.attempt, assign2.attempt);
-        assert_eq!(kill.reason, proto::KillReason::Cancelled as i32);
+        assert_eq!(attempt, assign2.attempt);
+        assert_eq!(reason, proto::KillReason::Cancelled);
 
         stop1.notify_one();
         stop2.notify_one();
@@ -2359,6 +2481,7 @@ mod tests {
             .await?;
         let mut raw_client = WorkerServiceClient::new(channel);
         let req_stream = stream::iter(vec![proto::WorkerMessage {
+            effective_max_inflight: None,
             kind: Some(WorkerKind::Register(sample_register("inst-late"))),
         }]);
         let err = raw_client
@@ -2399,6 +2522,7 @@ mod tests {
         crashed
             .tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Accept(proto::Accept {
                     attempt: assign.attempt,
                 })),
@@ -2500,51 +2624,36 @@ mod tests {
             .await?;
         let mut client = WorkerServiceClient::new(channel);
 
-        // 1. Non-Register first frame -> INVALID_ARGUMENT.
-        let err = client
-            .connect(stream::iter(vec![proto::WorkerMessage {
-                kind: Some(WorkerKind::KeepAlive(proto::KeepAlive::default())),
-            }]))
-            .await
-            .expect_err("KeepAlive as first frame must fail");
-        assert_eq!(err.code(), Code::InvalidArgument);
-
-        // 2. Empty first frame -> INVALID_ARGUMENT.
-        let err = client
-            .connect(stream::iter(vec![proto::WorkerMessage { kind: None }]))
-            .await
-            .expect_err("empty first frame must fail");
-        assert_eq!(err.code(), Code::InvalidArgument);
-
-        // 3. Immediate EOF before Register -> INVALID_ARGUMENT.
         let err = client
             .connect(stream::empty())
             .await
             .expect_err("empty stream must fail");
         assert_eq!(err.code(), Code::InvalidArgument);
 
-        // 4. Register with unknown fleet / missing capacity -> INVALID_ARGUMENT.
         let mut unknown_fleet = sample_register("inst-bad-fleet");
         unknown_fleet.fleet = "does-not-exist".to_owned();
-        let err = client
-            .connect(stream::iter(vec![proto::WorkerMessage {
-                kind: Some(WorkerKind::Register(unknown_fleet)),
-            }]))
-            .await
-            .expect_err("unknown fleet must fail");
-        assert_eq!(err.code(), Code::InvalidArgument);
-
         let mut missing_cap = sample_register("inst-no-cap");
         missing_cap.capacity = None;
-        let err = client
-            .connect(stream::iter(vec![proto::WorkerMessage {
-                kind: Some(WorkerKind::Register(missing_cap)),
-            }]))
-            .await
-            .expect_err("missing capacity must fail");
-        assert_eq!(err.code(), Code::InvalidArgument);
+        let invalid_frames = [
+            (
+                "KeepAlive as first frame",
+                Some(WorkerKind::KeepAlive(proto::KeepAlive::default())),
+            ),
+            ("empty first frame", None),
+            ("unknown fleet", Some(WorkerKind::Register(unknown_fleet))),
+            ("missing capacity", Some(WorkerKind::Register(missing_cap))),
+        ];
+        for (case, kind) in invalid_frames {
+            let err = client
+                .connect(stream::iter([proto::WorkerMessage {
+                    effective_max_inflight: None,
+                    kind,
+                }]))
+                .await
+                .expect_err(case);
+            assert_eq!(err.code(), Code::InvalidArgument, "{case}");
+        }
 
-        // 5. Registration handshake timeout -> DEADLINE_EXCEEDED.
         let (_silent_tx, silent_rx) = mpsc::channel::<proto::WorkerMessage>(1);
         let silent_stream = stream::unfold(silent_rx, |mut rx| async move {
             rx.recv().await.map(|msg| (msg, rx))
@@ -2558,11 +2667,10 @@ mod tests {
             .expect_err("silent stream must time out");
         assert_eq!(timeout_err.code(), Code::DeadlineExceeded);
 
-        // 6. Duplicate Register after registration -> server closes stream with INVALID_ARGUMENT
-        //    and evicts worker via worker_lost.
         let (dup_tx, dup_rx) = mpsc::channel::<proto::WorkerMessage>(4);
         dup_tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Register(sample_register("inst-dup"))),
             })
             .await?;
@@ -2575,6 +2683,7 @@ mod tests {
 
         dup_tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Register(sample_register("inst-dup"))),
             })
             .await?;
@@ -2635,6 +2744,7 @@ mod tests {
         };
         gen2.tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Accept(proto::Accept {
                     attempt: assign.attempt.clone(),
                 })),
@@ -2642,6 +2752,7 @@ mod tests {
             .await?;
         gen2.tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Executed(proto::Executed {
                     attempt: assign.attempt.clone(),
                     usage: Some(proto::ResourceUsage::default()),
@@ -2655,6 +2766,7 @@ mod tests {
             .await?;
         gen2.tx
             .send(proto::WorkerMessage {
+                effective_max_inflight: None,
                 kind: Some(WorkerKind::Completed(proto::Completed {
                     input_fetch: None,
                     attempt: assign.attempt,

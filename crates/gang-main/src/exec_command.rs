@@ -20,6 +20,16 @@ pub(crate) fn run(entrypoint: &Path, argv: &[OsString]) -> Result<ExitCode> {
     )?)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn run_mounted(entrypoint: &Path, argv: &[OsString]) -> Result<ExitCode> {
+    Ok(gang_exec::run_in_mounted_work::<Plugins, _, _>(
+        entrypoint,
+        argv,
+        |key, plugin, context| Sandbox::build(key, plugin, context).map_err(|error| error.source),
+        |config, context| Limits::build(config, context).map_err(|error| error.source),
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;

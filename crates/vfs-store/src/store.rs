@@ -393,7 +393,7 @@ where
             }
             Holding::Transient { .. } => {
                 let fetched = read_transient && backing.fetched && waiter.claim_delivery();
-                FileLease::new(file, waiter.retain(), false, fetched)
+                FileLease::new(file, Arc::new(waiter), false, fetched)
             }
         }
     }
