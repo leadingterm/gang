@@ -46,8 +46,8 @@ yq -o=json '.jobs' "$workflow" | jq -e '
     and ($jobs.locate.permissions == {"actions":"read", "contents":"read"})
     and ([$jobs.locate.steps[] | select((.uses // "") | startswith("actions/checkout@")) | .with] == [{"ref":"${{ github.sha }}", "fetch-depth":0, "persist-credentials":false}])
     and ([$jobs.locate.steps[] | select(.id == "ci") | [.env.GH_TOKEN, .env.GH_REPO, .env.SHA]] == [["${{ github.token }}", "${{ github.repository }}", "${{ github.sha }}"]])
-    and ([$jobs.locate.steps[] | select(.name == "Require the latest published predecessor") | [."if", .env.GH_TOKEN, .env.TAG, .run]] == [["github.event_name == '\''push'\'' && !github.event.repository.private", "${{ github.token }}", "${{ github.ref_name }}", "python3 tools/release_predecessor.py check --candidate \"$TAG\""]])
-    and ([$jobs.locate.steps[] | select(.name == "Validate release changelog") | [."if", .env.RELEASE_COMMIT, .env.TAG, .env.CHANGELOG, .env.SECTION]] == [["${{ github.event_name == '\''push'\'' && !github.event.repository.private }}", "${{ github.sha }}", "${{ github.ref_name }}", "${{ runner.temp }}/validated-changelog.md", "${{ runner.temp }}/validated-section.md"]])
+    and ([$jobs.locate.steps[] | select(.name == "Require the latest published predecessor") | [."if", .env.GH_TOKEN, .env.TAG, .run]] == [["github.event_name == '\''push'\''", "${{ github.token }}", "${{ github.ref_name }}", "python3 tools/release_predecessor.py check --candidate \"$TAG\""]])
+    and ([$jobs.locate.steps[] | select(.name == "Validate release changelog") | [."if", .env.RELEASE_COMMIT, .env.TAG, .env.CHANGELOG, .env.SECTION]] == [["${{ github.event_name == '\''push'\'' }}", "${{ github.sha }}", "${{ github.ref_name }}", "${{ runner.temp }}/validated-changelog.md", "${{ runner.temp }}/validated-section.md"]])
     and (([$jobs.locate.steps[] | .name // .uses] | index("Validate release changelog")) > ([$jobs.locate.steps[] | .uses // .name] | map(startswith("actions/checkout@")) | index(true)))
     and (([$jobs.locate.steps[] | .name] | index("Validate release changelog")) < ([$jobs.locate.steps[] | .name] | index("Find the CI run to release")))
     and ([$jobs.locate.steps[] | select(.id == "dry-run")] == [])
@@ -84,13 +84,13 @@ for CONFIG_VALUE in \
     [[ ! -s $GITHUB_ENV && ! -s $scratch/config-output ]]
   fi
 done
-export VISIBILITY=public GH_REPO=example-org/gang SHA=0123456789012345678901234567890123456789
+export GH_REPO=example-org/gang SHA=0123456789012345678901234567890123456789
 export GITHUB_OUTPUT="$scratch/output" CALLS="$scratch/calls"
 python3() {
   case ${1:-} in
     tools/queue_ci.py)
       printf '%s\n' "$@" > "$CALLS"
-      [[ $# == 8 && $2 == release && $3 == --repository-visibility && $4 == "$VISIBILITY" && $5 == --sha && $6 == "$SHA" && $7 == --github-output && $8 == "$GITHUB_OUTPUT" ]] || return 1
+      [[ $# == 6 && $2 == release && $3 == --sha && $4 == "$SHA" && $5 == --github-output && $6 == "$GITHUB_OUTPUT" ]] || return 1
       if [[ $CASE == failure ]]; then return 23; fi
       printf 'run-id=202\n' >> "$GITHUB_OUTPUT"
       ;;
@@ -103,6 +103,16 @@ python3() {
 }
 export -f python3
 cases=0
+private_job="$scratch/private-locate.sh"
+[[ $(yq -er '.jobs.locate.steps[0].if' "$workflow") == "github.event_name == 'push' && github.event.repository.private" ]]
+yq -er '.jobs.locate.steps[0].run' "$workflow" >"$private_job"
+printf '\nprintf reached > "%s"\n' "$CALLS" >>"$private_job"
+rm -f "$CALLS"
+status=0
+bash --noprofile --norc -euo pipefail "$private_job" >"$scratch/case.log" 2>&1 || status=$?
+[[ $status == 1 && ! -e $CALLS ]]
+[[ $(<"$scratch/case.log") == '::error::Release publication requires the public repository because private mirrors skip the macOS job.' ]]
+((cases += 1))
 for CASE in success failure; do
   export CASE
   : >"$GITHUB_OUTPUT"

@@ -1,6 +1,4 @@
-import contextlib
 import copy
-import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +9,6 @@ from github_api import GitHubApiError
 
 SHA = "a" * 40
 TREE = "b" * 40
-RELEASE_MODE = ["release", "--repository-visibility", "public"]
 
 
 def run(run_id=1):
@@ -74,19 +71,8 @@ class QueueCiTest(unittest.TestCase):
             self.assertEqual(path.read_text(), f"run-id=1\ntree-sha={TREE}\nx86-working-set-artifact-ids=3,4,5,6,7\narm-working-set-artifact-ids=8,9,10\n")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "output"
-            self.assertEqual(queue_ci.main([*RELEASE_MODE, "--sha", SHA, "--github-output", str(path)], self.api), 0)
+            self.assertEqual(queue_ci.main(["release", "--sha", SHA, "--github-output", str(path)], self.api), 0)
             self.assertEqual(path.read_text(), f"run-id=1\ntree-sha={TREE}\nrelease-artifact-ids=1,2,11,12\n")
-
-    def test_private_release_fails_before_api_access(self):
-        with (tempfile.TemporaryDirectory() as directory,
-              patch.object(queue_ci.GitHubApi, "from_env") as factory,
-              contextlib.redirect_stderr(io.StringIO()) as stderr):
-            path = Path(directory) / "output"
-            args = ["release", "--repository-visibility", "private", "--sha", SHA, "--github-output", str(path)]
-            self.assertEqual(queue_ci.main(args), 1)
-            self.assertIn("requires a public repository", stderr.getvalue())
-            factory.assert_not_called()
-            self.assertFalse(path.exists())
 
     def test_invalid_sha_and_ancestry(self):
         for sha in ("A" * 40, "a" * 39, "a" * 41):
@@ -256,7 +242,7 @@ class QueueCiTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.select_release()
         with tempfile.TemporaryDirectory() as directory, patch.object(queue_ci.GitHubApi, "from_env", return_value=self.api) as factory:
-            self.assertEqual(queue_ci.main([*RELEASE_MODE, "--sha", SHA, "--github-output", str(Path(directory) / "out")]), 0)
+            self.assertEqual(queue_ci.main(["release", "--sha", SHA, "--github-output", str(Path(directory) / "out")]), 0)
             factory.assert_called_once_with()
 
 

@@ -37,11 +37,6 @@ class ReleaseQualificationError(ValueError):
         super().__init__(f"CI run {run_id} job {job}: {reason}")
 
 
-class PrivateRepositoryReleaseError(ValueError):
-    def __init__(self):
-        super().__init__("release publication requires a public repository: the macos job is skipped on private mirrors")
-
-
 @dataclass(frozen=True)
 class ReleaseRun:
     run_id: int
@@ -216,15 +211,12 @@ def main(argv: list[str] | None = None, api: GitHubApi | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     release = modes.add_parser("release")
-    release.add_argument("--repository-visibility", choices=("public", "private"), required=True)
     cache = modes.add_parser("cache")
     for mode in (release, cache):
         mode.add_argument("--sha", required=True)
         mode.add_argument("--github-output", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.mode == "release" and args.repository_visibility == "private":
-            raise PrivateRepositoryReleaseError()
         client = api if api is not None else GitHubApi.from_env()
         if args.mode == "release":
             result = select_release_run(client, args.sha)
