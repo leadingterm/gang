@@ -271,6 +271,8 @@ async fn lazy_worker_sigkill() -> TestResult {
         let baseline = startup_snapshot(&mut worker_stdout).await?;
         baseline.resources.assert_released(Resources::default());
         let worker_pid = worker.id().ok_or("worker has no pid")?;
+        let worker_leaf = gang_os::cgroup::of_process(worker_pid)?.ok_or("worker leaf missing")?;
+        assert_eq!(worker_leaf.parent(), Some(scope.as_path()), "worker did not move into its leaf");
         let channel = public_channel(harness.public_port).await?;
         let action = build_vfs_vm_action(&probe, rootfs_id, "fault", &work, &fast, true)?;
         upload_blobs(&channel, action.blobs).await?;
@@ -333,7 +335,7 @@ async fn lazy_worker_sigkill() -> TestResult {
         fault.cancelled.notified().await;
         assert!(matches!(cached_result(&channel, &action.digest).await, Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(|status| status.code() == Code::NotFound)));
         assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
-        let mut restarted = child(harness.worker_port, scratch.path(), &entrypoint, rootfs_id, &scope)?;
+        let mut restarted = child(harness.worker_port, scratch.path(), &entrypoint, rootfs_id, &worker_leaf)?;
         let mut restarted_stdout = BufReader::new(restarted.stdout.take().ok_or("restarted worker stdout missing")?);
         let restarted_baseline = startup_snapshot(&mut restarted_stdout).await?;
         restarted_baseline.resources.assert_released(baseline.resources);
