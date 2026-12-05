@@ -79,7 +79,8 @@
     description = "Ship ${unit} journal records to CloudWatch Logs";
     wantedBy = [target];
     partOf = [target];
-    after = ["network-online.target"];
+    requires = ["gang-config.service"];
+    after = ["gang-config.service" "network-online.target"];
     wants = ["network-online.target"];
     environment.GANG_LOG_UNIT = "${unit}.service";
     serviceConfig = {

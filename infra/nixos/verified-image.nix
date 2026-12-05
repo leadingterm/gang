@@ -31,17 +31,7 @@
     "fetch-ec2-metadata.service" = "copies the instance's user data, host name and SSH key from IMDS";
     "gang-config.service" = "reads the name of its SSM parameter from the user data and the region from IMDS";
   };
-  roleUnits = {
-    controller = {
-      "gang-server.service" = "requires gang-config.service and runs on the gang.toml it writes";
-      "gang-server-logs.service" = "gets the controller log destination from EC2 user data";
-    };
-    worker = {
-      "gang-scratch.service" = "requires gang-config.service and reads the scratch mount point from the gang.toml it writes";
-      "gang-worker.service" = "requires gang-config.service and runs on the gang.toml it writes";
-      "gang-worker-logs.service" = "gets the worker log destination from EC2 user data";
-    };
-  };
+  roleUnits = import ./role-units.nix;
   roles = nixos.config.gang.roles;
   runs = {
     controller = {
