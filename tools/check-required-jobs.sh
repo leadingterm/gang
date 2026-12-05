@@ -34,6 +34,15 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   def no_continue:
     require((."continue-on-error" == null or ."continue-on-error" == false) and .permissions == null
       and all(.steps[]?; ."continue-on-error" == null or ."continue-on-error" == false); "critical work must not continue on error or override permissions");
+  def pr_job($dependencies):
+    no_continue | require(deps == $dependencies and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "PR job must require its producers and be bounded")
+    | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout | select(.with."fetch-depth" == 0)] | length == 1; "PR job must check out the test merge with full history")
+    | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with."cache-save" == null)] | length == 1; "PR job must set up Nix without saving its cache")
+    | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel") | .with] == [{"cache-job":"linux-x86_64","restore-only":"true"}]; "PR job must use the trusted fastbuild x86 baseline read-only");
+  def pr_phase($phase; $command):
+    require([.steps[]? | select(.name == $phase and (.run // "" | contains($command)) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .if == null and ."timeout-minutes" == 24)] | length == 1; "PR phase must run bounded validation: " + $phase);
+  def artifact_downloads:
+    [.steps[] | select((.uses // "") | startswith("actions/download-artifact@")) | [.with.name, .with.pattern, .with["run-id"], .with["github-token"], .with.repository]];
   "e2e-published-upgrades" as $upgrades
   | ["nix-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "linux-arm64-bundle", "linux-arm64-checks", "cross-build", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades] as $critical
   | $ci[0] as $c | $pr[0] as $p
@@ -109,24 +118,23 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require(([$steps[] | select(.value.name == "Build gang and e2e harness") | .key] | first) < ([$steps[] | select(.value.uses == "./.github/actions/upload-gang") | .key] | first); "bundle must be built before upload")
   | $p | require((.on | keys) == ["pull_request"]; "PR workflow must trigger only on pull_request")
   | require(.permissions == {"contents":"read","actions":"read"}; "PR permissions must be read-only")
-  | require((.jobs | keys | sort) == ["dependencies", "preflight", "proof-union", "proof-warm", "readiness"]; "unexpected or missing PR job")
+  | require((.jobs | keys | sort) == ["binary", "dependencies", "preflight", "proof-union", "proof-warm", "readiness"]; "unexpected or missing PR job")
+  | require(all(.jobs[].steps[]?; ((.uses // "") | (startswith("actions/cache/save@") or . == "./.github/actions/save-bazel-cache") | not)); "PR preflight cannot publish persistent cache state")
   | $p.jobs.dependencies | no_continue
   | require(deps == [] and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "cold dependencies must be PR-only and bounded")
   | require(.strategy == {"fail-fast":false,"matrix":{"seed":["aws-ec2","aws-storage","tofu"]}}; "cold preflight requires all dependency seeds")
   | require([.steps[] | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "seeds must use the same merge SHA")
   | require([.steps[] | select(.uses == "./.github/actions/setup-bazel" and .with == {"cache-job":"linux-x86_64","restore-only":"true","lookup-only":"true"})] | length == 1; "seeds must look up the trusted baseline without publishing")
   | require([.steps[] | select(.name == "Build cold dependency seed" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''" and ."timeout-minutes" == 24 and (.run | contains("23m bazel build")))] | length == 1; "run bounded dependency builds on cache miss")
-  | $p.jobs.preflight | no_continue
-  | require(deps == ["dependencies"] and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "preflight must require the bounded dependency jobs")
-  | require(.strategy == {"fail-fast":false,"matrix":{"phase":["portable","binary","checks-1","checks-2","checks-3","checks-4","checks-5","checks-fixtures"]}}; "preflight must cover every phase without cancelling other shards")
-
-  | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout | select(.with."fetch-depth" == 0)] | length == 1; "preflight must check out the test merge with full history")
-  | require([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with."cache-save" == null)] | length == 1; "preflight must set up Nix without saving its cache")
-  | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."cache-job" == "linux-x86_64" and .with."restore-only" == "true")] | length == 1; "preflight must use the trusted x86 baseline read-only")
-  | require([.steps[]? | select(.uses == "./.github/actions/setup-bazel" and .with."compilation-mode" != null)] | length == 0; "preflight must use the default fastbuild mode")
-  | require([.steps[]? | select((.run // "" | startswith("timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" \"$PHASE\"\n")) and .env.BASE == "${{ github.event.pull_request.base.sha }}" and .env.HEAD == "${{ github.sha }}" and .env.PHASE == "${{ matrix.phase }}" and .if == null and ."timeout-minutes" == 24)] | length == 1; "preflight must validate each phase and cancel before the export deadline")
-  | require(all($p.jobs[].steps[]?; ((.uses // "") | (startswith("actions/cache/save@") or . == "./.github/actions/save-bazel-cache") | not)); "PR preflight cannot publish persistent cache state")
-  | require([.steps[] | select((.uses // "") | startswith("actions/download-artifact@")) | [.with.name, .with.pattern, .with["run-id"], .with["github-token"]]] == [[null,"preflight-dependencies-aws-*-${{ github.run_attempt }}",null,null],["preflight-dependencies-tofu-${{ github.run_attempt }}",null,null,null]]; "preflight may consume only seeds from the current attempt")
+  | $p.jobs.binary | pr_job(["dependencies"])
+  | pr_phase("Run binary preflight"; "timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" binary\n")
+  | require(artifact_downloads == [[null,"preflight-dependencies-aws-*-${{ github.run_attempt }}",null,null,null]]; "binary may consume only AWS seeds from the current attempt")
+  | require([.steps[]? | select((.uses // "" | startswith("actions/upload-artifact@")) and .with.name == "preflight-workspace-${{ github.run_attempt }}" and .with."if-no-files-found" == "error" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''")] | length == 1; "successful cold binary must publish the workspace seed for this attempt")
+  | $p.jobs.preflight | pr_job(["binary"])
+  | require(.strategy == {"fail-fast":false,"matrix":{"phase":["portable","checks-1","checks-2","checks-3","checks-4","checks-5","checks-fixtures"]}}; "preflight must cover every check phase without cancelling other shards")
+  | pr_phase("Run PR preflight"; "timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" \"$PHASE\"\n")
+  | require([.steps[]? | select(.name == "Run PR preflight" and .env.PHASE == "${{ matrix.phase }}")] | length == 1; "preflight must receive the selected phase")
+  | require(artifact_downloads == [["preflight-workspace-${{ github.run_attempt }}",null,null,null,null],["preflight-dependencies-tofu-${{ github.run_attempt }}",null,null,null,null]]; "preflight may consume only workspace and OpenTofu seeds from the current attempt")
   | $p.jobs.readiness | readiness("preflight"; "always() && github.event_name == '\''pull_request'\''") | no_continue
   | true
 ' >/dev/null

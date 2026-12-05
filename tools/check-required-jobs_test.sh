@@ -216,13 +216,25 @@ yq -i 'del(.jobs.preflight.strategy.matrix.phase[] | select(. == "checks-fixture
 expect failure 'PR must run the fixture check phase' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i 'del(.jobs.preflight.needs)' "$pr_fixture"
-expect failure 'PR must require the dependency jobs' "$guard" "$fixture" "$pr_fixture"
+expect failure 'PR checks must require the binary workspace seed' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.binary.needs)' "$pr_fixture"
+expect failure 'binary must require the dependency jobs' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '(.jobs.binary.steps[] | select(.name == "Run binary preflight") | .run) = "true"' "$pr_fixture"
+expect failure 'binary must execute preflight command' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.binary.steps[] | select(.with.name // "" | test("^preflight-workspace-")))' "$pr_fixture"
+expect failure 'binary must export the same-attempt workspace seed' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '.jobs.dependencies.strategy.matrix.seed = ["aws-ec2", "tofu"]' "$pr_fixture"
 expect failure 'PR must build all cold seeds' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
-yq -i '(.jobs.preflight.steps[] | select(.with.pattern // "" | test("^preflight-dependencies-aws-")) | .with."run-id") = 1' "$pr_fixture"
-expect failure 'PR must not restore seeds from another run' "$guard" "$fixture" "$pr_fixture"
+yq -i '(.jobs.binary.steps[] | select(.with.pattern // "" | test("^preflight-dependencies-aws-")) | .with."run-id") = 1' "$pr_fixture"
+expect failure 'binary must not restore dependencies from another run' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '(.jobs.preflight.steps[] | select(.with.name // "" | test("^preflight-workspace-")) | .with.name) = "preflight-workspace-1"' "$pr_fixture"
+expect failure 'PR checks must not restore workspace from another attempt' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '.jobs.preflight.if = "true"' "$pr_fixture"
 expect failure 'preflight must be PR-only' "$guard" "$fixture" "$pr_fixture"
