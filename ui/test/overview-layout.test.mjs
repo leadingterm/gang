@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { launch } from "../tools/chromium.mjs";
+import { launch, tracePage } from "../tools/chromium.mjs";
 import { previewServer } from "../tools/preview-server.mjs";
 import { FOCUSED_WIDTHS, FULL_WIDTHS } from "./layout-widths.mjs";
 import { load } from "./sse.ts";
@@ -280,6 +280,7 @@ test("overview tile geometry", { timeout: 120000 }, async () => {
     const origin = `http://127.0.0.1:${server.address().port}`;
     browser = await launch(join(process.env.JS_BINARY__RUNFILES, process.env.CHROMIUM), { profile });
     const page = await browser.newPage();
+    await tracePage(page);
     await page.send("Page.enable");
     await page.send("Network.enable");
     await page.send("Runtime.enable");
@@ -355,6 +356,7 @@ test("overview charts slide only completed counter steps", { timeout: 120000 }, 
     });
     browser = await launch(join(process.env.JS_BINARY__RUNFILES, process.env.CHROMIUM), { profile });
     const page = await browser.newPage();
+    await tracePage(page);
     const wait = async (operation) => {
       let onAbort;
       const aborted = new Promise((_, reject) => {

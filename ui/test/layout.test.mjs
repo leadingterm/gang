@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { launch } from "../tools/chromium.mjs";
+import { launch, tracePage } from "../tools/chromium.mjs";
 import { previewServer } from "../tools/preview-server.mjs";
 import { load } from "./sse.ts";
 import { FOCUSED_WIDTHS, FULL_WIDTHS } from "./layout-widths.mjs";
@@ -582,6 +582,7 @@ test("dashboard layouts", { timeout: 240000 }, async () => {
     const origin = `http://127.0.0.1:${server.address().port}`;
     browser = await launch(join(process.env.JS_BINARY__RUNFILES, process.env.CHROMIUM), { profile });
     const page = await browser.newPage();
+    await tracePage(page);
     await page.send("Page.enable");
     await page.send("Network.enable");
     await page.send("Runtime.enable");

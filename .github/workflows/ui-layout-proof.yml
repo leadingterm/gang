@@ -1,8 +1,10 @@
 name: Linux UI layout proof
 
 on:
+  push:
+    branches: [diagnose/152-layout]
   pull_request:
-    paths: [.github/workflows/ui-layout-proof.yml]
+    paths: [.github/workflows/ui-layout-proof.yml, bazel/chromium/**, ui/test/**, ui/tools/chromium.mjs]
 
 permissions:
   contents: read
@@ -10,9 +12,13 @@ permissions:
 
 jobs:
   layout:
-    if: github.event.pull_request.number == 152 && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'push' || (github.event.pull_request.number == 152 && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [fastbuild, opt]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,7 +27,9 @@ jobs:
       - uses: ./.github/actions/setup-nix
       - name: Test both layout targets
         shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
           printf 'Testing %s\n' "$(git rev-parse HEAD)"
-          bazel test --config=ci --config=local --jobs=2 --keep_going --test_output=errors \
+          bazel test --config=ci --config=local --compilation_mode="$MODE" --jobs=2 --keep_going --test_output=errors \
             //ui:layout_test //ui:overview_layout_test //ui:chromium_test

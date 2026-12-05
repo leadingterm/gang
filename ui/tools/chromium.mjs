@@ -2,6 +2,23 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 
+export const tracePage = async (page) => {
+  const requests = new Map();
+  page.on("Network.requestWillBeSent", ({ requestId, request }) => requests.set(requestId, request.url));
+  page.on("Network.responseReceived", ({ type, response }) => {
+    if (type === "Font" || response.status >= 400) console.error(`Chromium HTTP ${response.status} ${type} ${response.mimeType} ${response.url}`);
+  });
+  page.on("Network.loadingFailed", ({ requestId, type, errorText, blockedReason, canceled }) => {
+    if (!canceled) console.error(`Chromium request failed: ${type} ${requests.get(requestId) ?? requestId}: ${errorText}${blockedReason ? ` (${blockedReason})` : ""}`);
+    requests.delete(requestId);
+  });
+  page.on("Network.loadingFinished", ({ requestId }) => requests.delete(requestId));
+  page.on("Log.entryAdded", ({ entry }) => {
+    if (entry.level === "warning" || entry.level === "error") console.error(`Chromium ${entry.source}: ${entry.text}`);
+  });
+  await page.send("Log.enable");
+};
+
 export const launch = async (program, { profile }) => {
   const child = spawn(program, [
     "--headless", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
