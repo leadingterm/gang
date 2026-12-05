@@ -154,7 +154,7 @@ yq -o=json '.' "$promotion" | jq -e '
 yq -o=json '.runs.steps' "$setup" | jq -e '
   [.[] | select((.uses // "") | startswith("actions/cache/"))] |
   length == 1 and (.[0].uses | startswith("actions/cache/restore@")) and
-  .[0].with["restore-keys"] == "${{ steps.name.outputs.default-inputs }}"
+  .[0].with["restore-keys"] == "${{ steps.name.outputs.default-inputs }}\n${{ env.BAZEL_CACHE_PREFIX }}\n"
 ' >/dev/null
 yq -o=json '.runs.steps' "$save_action" | jq -e '
   ([.[] | select((.uses // "") | startswith("actions/cache/save@")) | .if] == ["steps.admit.outcome == '\''success'\''"]) and

@@ -227,6 +227,15 @@ reset_fixtures
 yq -i 'del(.jobs.preflight.strategy.matrix.phase[] | select(. == "checks-fixtures"))' "$pr_fixture"
 expect failure 'PR must run the fixture check phase' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
+yq -i 'del(.jobs.preflight.needs)' "$pr_fixture"
+expect failure 'PR must require the dependency jobs' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.dependencies.strategy.matrix.seed = ["aws"]' "$pr_fixture"
+expect failure 'PR must build both cold seeds' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '(.jobs.preflight.steps[] | select(.with.name // "" | test("^preflight-dependencies-aws-")) | .with."run-id") = 1' "$pr_fixture"
+expect failure 'PR must not restore seeds from another run' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
 yq -i '.jobs.preflight.if = "true"' "$pr_fixture"
 expect failure 'preflight must be PR-only' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
