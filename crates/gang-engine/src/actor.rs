@@ -779,6 +779,16 @@ struct WorkerChannel {
     legacy_idle: Option<LegacyIdle>,
 }
 
+impl WorkerChannel {
+    fn instance_bound(&self) -> Option<bool> {
+        if self.instance_proof.is_some() {
+            Some(true)
+        } else {
+            self.session_version.map(|_| false)
+        }
+    }
+}
+
 fn reported_evacuation(reason: proto::EvacuationReason) -> Option<WorkerEvacuation> {
     match reason {
         proto::EvacuationReason::Unspecified => None,
@@ -996,7 +1006,7 @@ impl<C: Clock> ControllerActor<C> {
             ControlMsg::Snapshot { mut into, reply } => {
                 self.advance_due_timers(now);
                 self.scheduler.snapshot(now, &mut into);
-                self.mark_unbound_workers(&mut into);
+                self.mark_worker_bindings(&mut into);
                 let _ = reply.send(into);
             }
             ControlMsg::Actions {
@@ -1259,6 +1269,8 @@ impl<C: Clock> ControllerActor<C> {
                     // Caller dropped before taking the outbound stream: evict cleanly.
                     self.worker_outbound.remove(&key);
                     self.scheduler.on_worker_lost(now, key, &mut self.effects);
+                } else {
+                    self.log_worker_binding(key);
                 }
                 self.drain_effects(now);
             }
@@ -1348,15 +1360,30 @@ impl<C: Clock> ControllerActor<C> {
         self.retirement_fence.as_ref()?.active_epoch()
     }
 
-    fn mark_unbound_workers(&self, snapshot: &mut SchedulerSnapshot) {
+    fn log_worker_binding(&self, key: WorkerKey) {
+        if let Some(worker) = self.scheduler.workers().get(key)
+            && let Some(instance_bound) = self
+                .worker_outbound
+                .get(&key)
+                .and_then(WorkerChannel::instance_bound)
+        {
+            tracing::info!(
+                worker = %worker.id,
+                fleet = %worker.fleet_name,
+                instance = %worker.instance,
+                instance_bound,
+                "registered worker session"
+            );
+        }
+    }
+
+    fn mark_worker_bindings(&self, snapshot: &mut SchedulerSnapshot) {
         let registry = self.scheduler.workers();
         for worker in &mut snapshot.workers {
-            worker.placement.unbound = registry
+            worker.placement.instance_bound = registry
                 .lookup_id(&worker.id)
                 .and_then(|key| self.worker_outbound.get(&key))
-                .is_some_and(|channel| {
-                    channel.session_version.is_some() && channel.instance_proof.is_none()
-                });
+                .and_then(WorkerChannel::instance_bound);
         }
     }
 
@@ -2677,10 +2704,9 @@ mod tests {
         });
         let snapshot = receiver.try_recv().expect("snapshot");
         assert!(
-            snapshot
-                .workers
-                .iter()
-                .any(|row| row.id == worker.worker_id && row.placement.unbound)
+            snapshot.workers.iter().any(
+                |row| row.id == worker.worker_id && row.placement.instance_bound == Some(false)
+            )
         );
         let now = actor.now();
         assert!(
@@ -2695,6 +2721,27 @@ mod tests {
                 .retire_worker(now, &worker.worker_id, now.wall)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn worker_session_binding_tracks_reenrollment() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        for (generation, bound) in [(1, false), (2, true)] {
+            let worker = register_for_retirement(&mut actor, generation, false, bound, None);
+            let (reply, mut receiver) = oneshot::channel();
+            actor.handle_control_msg(ControlMsg::Snapshot {
+                into: SchedulerSnapshot::default(),
+                reply,
+            });
+            let snapshot = receiver.try_recv().expect("snapshot");
+            let row = snapshot
+                .workers
+                .iter()
+                .find(|row| row.id == worker.worker_id)
+                .expect("registered worker");
+            assert_eq!(row.placement.instance_bound, Some(bound));
+        }
     }
 
     fn assert_retiring(result: Result<(), PortError>) {

@@ -1074,6 +1074,9 @@ pub struct Worker {
     pub fleet: String,
     /// Reference `instances/{instance}` of the instance the worker runs on.
     pub instance: String,
+    /// Whether the controller verified the connected session's certificate binds its instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_bound: Option<bool>,
     /// The worker's phase.
     pub phase: Phase,
     /// Whether the worker's release differs from the controller's or is unknown.
@@ -1377,6 +1380,25 @@ mod tests {
                 .expect("old worker parses")
                 .stale
         );
+    }
+
+    #[test]
+    fn worker_binding_distinguishes_role_only_from_unreported() {
+        for binding in [None, Some(false), Some(true)] {
+            let worker = Worker {
+                instance_bound: binding,
+                ..Worker::default()
+            };
+            let value = serde_json::to_value(&worker).expect("worker serializes");
+            assert_eq!(
+                value.get("instanceBound"),
+                binding.map(Value::Bool).as_ref()
+            );
+            assert_eq!(
+                serde_json::from_value::<Worker>(value).expect("worker parses"),
+                worker
+            );
+        }
     }
 
     #[test]

@@ -182,6 +182,7 @@ fn worker(slot: usize, phase: Phase, running: u32) -> Result<Worker, Box<dyn Err
         name: worker_name(slot)?,
         fleet: fleet_name("alpha")?,
         instance: instance_name(slot % INSTANCES)?,
+        instance_bound: Some(slot.is_multiple_of(2)),
         phase,
         stale: false,
         phase_time: timestamped(1),

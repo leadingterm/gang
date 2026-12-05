@@ -434,8 +434,8 @@ impl WorkerProtocol {
 pub struct WorkerPlacement {
     /// Connected and eligible to take a dispatch slot when one becomes free.
     pub standby: bool,
-    /// The authenticated session uses a role-only credential for a provider-managed instance.
-    pub unbound: bool,
+    /// Whether the authenticated session's certificate binds its instance, when applicable.
+    pub instance_bound: Option<bool>,
     /// Capacity held for an operation.
     pub headroom: Option<HeadroomHold>,
     /// CPU admission observations by tier.

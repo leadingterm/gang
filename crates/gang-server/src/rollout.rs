@@ -441,7 +441,9 @@ impl Checkpoint {
                 let mut session = hosted.workers_on(&fleet.policy.name, &entry.instance);
                 let idle_unbound = session.next().is_some_and(|worker| {
                     let worker = &workers[worker];
-                    worker.placement.unbound && worker.draining && worker.running_actions == 0
+                    worker.placement.instance_bound == Some(false)
+                        && worker.draining
+                        && worker.running_actions == 0
                 }) && session.next().is_none();
                 (!idle_unbound, &entry.instance)
             })

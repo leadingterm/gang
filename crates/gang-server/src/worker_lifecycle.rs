@@ -1618,7 +1618,7 @@ mod tests {
                 let mut worker = rollout_worker(&fleet.policy.name, &id, clock.wall())?;
                 worker.running_actions = u32::from(index != 0 || busy);
                 worker.draining = index == 0;
-                worker.placement.unbound = index == 0 && unbound;
+                worker.placement.instance_bound = Some(index != 0 || !unbound);
                 snapshot.workers.push(worker);
                 fleet.supply.instances.push(FleetInstance {
                     id,

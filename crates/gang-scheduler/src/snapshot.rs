@@ -218,7 +218,7 @@ fn worker_placement(
     });
     WorkerPlacement {
         standby: worker.drain.is_standby() && worker.drain.can_take_slot(),
-        unbound: false,
+        instance_bound: None,
         headroom,
         cpu_admission,
     }

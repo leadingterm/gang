@@ -727,13 +727,7 @@ pub(crate) fn authenticate_instance(
                 WorkerInstanceMismatch.to_string(),
             ))
         }
-        (None, _) => {
-            tracing::info!(
-                unbound_worker_sessions = 1,
-                "worker may serve without retirement authority"
-            );
-            Ok(None)
-        }
+        (None, _) => Ok(None),
     }
 }
 

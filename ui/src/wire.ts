@@ -1545,6 +1545,10 @@ fleet: string,
  */
 instance: string, 
 /**
+ * Whether the controller verified the connected session's certificate binds its instance.
+ */
+instanceBound?: boolean, 
+/**
  * The worker's phase.
  */
 phase: Phase, 

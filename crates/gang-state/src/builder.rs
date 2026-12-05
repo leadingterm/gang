@@ -848,6 +848,7 @@ fn fill_workers(
 }
 
 fn fill_worker_placement(row: &mut gang_wire::Worker, placement: &gang_spi::WorkerPlacement) {
+    row.instance_bound = placement.instance_bound;
     row.headroom = placement
         .headroom
         .as_ref()
