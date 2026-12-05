@@ -1,0 +1,109 @@
+name: Scratch #152 offline audit proof
+on:
+  push:
+    branches: [diagnose/152-offline-audit]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: nix develop -c bash --noprofile --norc -euo pipefail {0}
+jobs:
+  audit:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            old: gang_x86_64
+            new: gang_actions_x86_64
+          - runner: ubuntu-24.04-arm
+            old: gang
+            new: gang_actions_arm64
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4586d050d9e73e173f40cf7a069eb29672fbf10d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - uses: ./.github/actions/setup-bazel
+        with:
+          restore-only: 'true'
+      - name: Verify config rejection and graph parity
+        env:
+          OLD: ${{ matrix.old }}
+          NEW: ${{ matrix.new }}
+        run: |
+          scratch="$RUNNER_TEMP/audit-proof"
+          mkdir "$scratch"
+          proof="$scratch/proof.rc"
+          git show HEAD^:.bazelrc | grep -Fvx 'try-import %workspace%/.bazelrc.local' > "$scratch/old.full.rc"
+          grep -Ev -- '--(credential_helper|remote_executor|remote_cache)=' "$scratch/old.full.rc" > "$scratch/old.rc"
+          grep -Fvx 'try-import %workspace%/.bazelrc.local' .bazelrc > "$scratch/new.rc"
+          cp .bazelrc "$scratch/source.rc"
+          trap 'cp "$scratch/source.rc" .bazelrc; bazel --output_base="$scratch/base" shutdown' EXIT
+          tools/check-action-shell.sh --check-config
+          printf 'build:%s --config=gang_remote\n' "$NEW" >> .bazelrc
+          if tools/check-action-shell.sh --check-config > "$scratch/red" 2>&1; then
+            echo 'Config reachability regression unexpectedly passed' >&2
+            exit 1
+          fi
+          grep -F 'sets remote transport or credentials' "$scratch/red"
+          cp "$scratch/source.rc" .bazelrc
+          bazel_old=(bazel --nosystem_rc --noworkspace_rc --nohome_rc --output_base="$scratch/base" --bazelrc="$proof" --bazelrc="$GANG_BAZELRC")
+          graph() {
+            local input=$1 config=$2 phase=$3
+            cp "$input" "$proof"
+            "${bazel_old[@]}" aquery 'mnemonic(".*", deps(//...))' --config="$config" \
+              --repository_cache="$BAZEL_REPOSITORY_CACHE" --output=jsonproto \
+              --include_param_files --include_file_write_contents \
+              | jq -r '.actions[] | select(.actionKey != null) | [.mnemonic,.actionKey] | @tsv' \
+              | LC_ALL=C sort > "$scratch/$phase.keys"
+            test -s "$scratch/$phase.keys"
+          }
+          graph "$scratch/old.rc" "$OLD" old
+          graph "$scratch/new.rc" "$NEW" new
+          diff -u "$scratch/old.keys" "$scratch/new.keys"
+          wc -l "$scratch/old.keys"
+          sha256sum "$scratch/old.keys" "$scratch/new.keys"
+      - name: Verify old and new execution digests
+        timeout-minutes: 25
+        env:
+          OLD: ${{ matrix.old }}
+          NEW: ${{ matrix.new }}
+        run: |
+          scratch="$RUNNER_TEMP/audit-proof"
+          proof="$scratch/proof.rc"
+          base="$scratch/execution"
+          bazel_args=(bazel --nosystem_rc --noworkspace_rc --nohome_rc --output_base="$base" --bazelrc="$proof" --bazelrc="$GANG_BAZELRC")
+          trap '"${bazel_args[@]}" shutdown' EXIT
+          run_digests() {
+            local input=$1 config=$2 phase=$3
+            cp "$input" "$proof"
+            "${bazel_args[@]}" test --config="$config" \
+              --repository_cache="$BAZEL_REPOSITORY_CACHE" --disk_cache="$BAZEL_DISK_CACHE" \
+              --spawn_strategy=sandboxed --strategy=TestRunner=sandboxed --jobs=2 --local_resources=cpu=2 \
+              --execution_log_json_file="$scratch/$phase.json" \
+              //infra/scripts:import-image_test //bazel/opentofu:tofu_binary
+            jq -e -s '
+              map(select(.remotable and .cacheable)) |
+              if any(.[]; (.digest.hash | type) != "string") or
+                 (any(.[]; .mnemonic == "TestRunner") | not) or
+                 (any(.[]; .mnemonic == "OpenTofuCompile") | not) then
+                error("missing expected action-cache digests")
+              else
+                map([.targetLabel, .mnemonic, (.listedOutputs // []), .digest.hash, .digest.sizeBytes]) | sort
+              end
+            ' "$scratch/$phase.json" > "$scratch/$phase.exec-keys"
+            "${bazel_args[@]}" clean
+          }
+          run_digests "$scratch/old.rc" "$OLD" old
+          run_digests "$scratch/new.rc" "$NEW" new
+          diff -u "$scratch/old.exec-keys" "$scratch/new.exec-keys"
+          sha256sum "$scratch/old.exec-keys" "$scratch/new.exec-keys"
+      - name: Run production offline audit
+        if: matrix.old == 'gang'
+        timeout-minutes: 25
+        run: tools/check-action-shell.sh
