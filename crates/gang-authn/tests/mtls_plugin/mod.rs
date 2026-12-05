@@ -121,6 +121,69 @@ async fn issue_for_alice(plugin: &Mtls, host: &TestHost) -> IssuedCertificate {
         .expect("a valid proof is issued a certificate")
 }
 
+#[tokio::test]
+async fn ec2_policy_requires_instance_and_preserves_role() {
+    let host = TestHost::new(start());
+    host.accept_proof(PROVIDER, PROOF, "arn:aws:iam::123456789012:role/worker");
+    let plugin = mtls_with(r#"{"provider":"corp","instance_identity":"aws_ec2"}"#);
+    let result = issue(&plugin, &host, PROVIDER, PROOF).await;
+    assert!(result.is_err());
+    assert!(host.authority_requests().is_empty());
+    host.accept_ec2_proof(
+        PROVIDER,
+        "instance-proof",
+        "arn:aws:iam::123456789012:role/worker",
+        "arn:aws:ec2:us-east-1:123456789012:instance/i-1234abcd",
+    );
+    let issued = issue(&plugin, &host, PROVIDER, "instance-proof")
+        .await
+        .unwrap();
+    assert_eq!(
+        issued.record.identity.principal.as_str(),
+        "arn:aws:iam::123456789012:role/worker"
+    );
+    assert_eq!(
+        host.authority_instances()[0].as_ref().unwrap().as_str(),
+        "arn:aws:ec2:us-east-1:123456789012:instance/i-1234abcd"
+    );
+    let rotated = issue(&plugin, &host, PROVIDER, "instance-proof")
+        .await
+        .unwrap();
+    assert_eq!(rotated.record.identity, issued.record.identity);
+    assert_ne!(rotated.record.serial, issued.record.serial);
+    assert_eq!(host.authority_instances()[1], host.authority_instances()[0]);
+}
+
+#[tokio::test]
+async fn role_revocation_rejects_bound_and_unbound_issuance() {
+    let host = TestHost::new(start());
+    let role = "arn:aws:iam::123456789012:role/worker";
+    host.accept_ec2_proof(
+        PROVIDER,
+        PROOF,
+        role,
+        "arn:aws:ec2:us-east-1:123456789012:instance/i-1234abcd",
+    );
+    let role_identity = identity(PROVIDER, role);
+    host.repository()
+        .revoke_principal(&role_identity, host.now())
+        .await
+        .unwrap();
+    for plugin in [
+        mtls(),
+        mtls_with(r#"{"provider":"corp","instance_identity":"aws_ec2"}"#),
+    ] {
+        assert!(matches!(
+            issue(&plugin, &host, PROVIDER, PROOF).await,
+            Err(PortError::Rejected {
+                reason: Rejection::PrincipalRevoked,
+                ..
+            })
+        ));
+    }
+    assert!(host.authority_requests().is_empty());
+}
+
 #[test]
 fn mtls_scheme_is_mtls() {
     assert_eq!(mtls().scheme(), Scheme::Mtls);

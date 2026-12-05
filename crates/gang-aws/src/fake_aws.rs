@@ -4,7 +4,7 @@
 //! the `IMDSv2` paths. Tests seed [`FakeState`], run the real SDK clients against
 //! [`FakeAws::sdk_config`], then inspect what the fake recorded.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::num::NonZeroU32;
@@ -96,10 +96,14 @@ const DENIED_STATUS: u16 = 403;
 /// Operations the controller role is granted: the IAM list in `plugin.rs`, plus KMS and STS.
 const GRANTED_ACTIONS: &[&str] = &[
     "DescribeAutoScalingGroups",
+    "DescribeAutoScalingInstances",
     "SetDesiredCapacity",
+    "DetachInstances",
     "UpdateAutoScalingGroup",
     "TerminateInstanceInAutoScalingGroup",
     "DescribeInstances",
+    "CreateTags",
+    "TerminateInstances",
     "GetWebIdentityToken",
     "GetPublicKey",
     "Sign",
@@ -210,14 +214,6 @@ impl FakeAws {
         imds_client(http_client(), UNREACHABLE_DEADLINE, Some(&self.endpoint))
     }
 
-    /// Returns a client with a test-controlled request timeout.
-    pub(crate) fn imds_client_with_timeout(
-        &self,
-        timeout: NonZeroDuration,
-    ) -> Result<aws_config::imds::Client, AwsError> {
-        imds_client(http_client(), timeout, Some(&self.endpoint))
-    }
-
     /// Stops the endpoint so subsequent requests fail with a connection I/O error.
     pub(crate) async fn stop(&mut self) {
         self.server.abort();
@@ -231,11 +227,6 @@ impl FakeAws {
     pub(crate) fn state(&self) -> MutexGuard<'_, FakeState> {
         self.state.lock()
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum TokenFailure {
-    Timeout,
 }
 
 /// One account-wide Auto Scaling request-start window, shared by every client.
@@ -298,10 +289,6 @@ pub(crate) struct FakeState {
     pub(crate) group_tag: Option<String>,
     /// Failures by operation name; each matching call is answered with the failure.
     pub(crate) failures: HashMap<&'static str, FakeFailure>,
-    /// Transport failure injected into the IMDS token request.
-    pub(crate) token_failure: Option<TokenFailure>,
-    /// Signals that the token endpoint has received a request.
-    pub(crate) token_started: Arc<tokio::sync::Notify>,
     /// Every request received, in order.
     pub(crate) requests: Vec<FakeRequest>,
     /// Optional account-wide Auto Scaling quota and its rejected requests.
@@ -313,6 +300,13 @@ pub(crate) struct FakeState {
     pub(crate) hold_response: Option<&'static str>,
     pub(crate) response_held: Arc<tokio::sync::Notify>,
     pub(crate) release_response: Arc<tokio::sync::Notify>,
+    /// Postpone one matching operation's effects independently of the client connection.
+    pub(crate) hold_write: Option<&'static str>,
+    pub(crate) write_held: Arc<tokio::sync::Notify>,
+    pub(crate) release_write: Arc<tokio::sync::Notify>,
+    pub(crate) write_applied: Arc<tokio::sync::Notify>,
+    pub(crate) removal_markers: HashSet<String>,
+    pub(crate) terminated_instances: HashSet<String>,
     /// Clock to advance after the next protection write is answered.
     pub(crate) advance_after_protection: Option<Arc<TestClock>>,
     /// Scaling activities answered by `DescribeScalingActivities`, in the order they were recorded.
@@ -348,8 +342,6 @@ impl Default for FakeState {
             fleet_tag: None,
             group_tag: None,
             failures: HashMap::new(),
-            token_failure: None,
-            token_started: Arc::new(tokio::sync::Notify::new()),
             requests: Vec::new(),
             account_quota: None,
             throttled: Vec::new(),
@@ -357,6 +349,12 @@ impl Default for FakeState {
             hold_response: None,
             response_held: Arc::new(tokio::sync::Notify::new()),
             release_response: Arc::new(tokio::sync::Notify::new()),
+            hold_write: None,
+            write_held: Arc::new(tokio::sync::Notify::new()),
+            release_write: Arc::new(tokio::sync::Notify::new()),
+            write_applied: Arc::new(tokio::sync::Notify::new()),
+            removal_markers: HashSet::new(),
+            terminated_instances: HashSet::new(),
             advance_after_protection: None,
             activities: Vec::new(),
             target_lifecycle_state: None,
@@ -421,6 +419,10 @@ pub(crate) struct FakeGroup {
     pub(crate) template_kind: FakeTemplateKind,
     /// Whether instances entering the group start protected from scale-in.
     pub(crate) new_instances_protected: bool,
+    /// Processes suspended on the group.
+    pub(crate) suspended_processes: Vec<String>,
+    /// Whether capacity rebalancing is enabled; `None` omits the field.
+    pub(crate) capacity_rebalance: Option<bool>,
     /// `None` when the group has no warm pool; `Some(reuse)` when it has one with that reuse flag.
     pub(crate) reuse_on_scale_in: Option<bool>,
     /// Ids of instances parked in the warm pool in `Warmed:Stopped`.
@@ -451,7 +453,9 @@ impl FakeGroup {
             instance_types: Vec::new(),
             stale_instances: Vec::new(),
             template_kind: FakeTemplateKind::Direct,
-            new_instances_protected: false,
+            new_instances_protected: true,
+            suspended_processes: vec!["Terminate".to_owned(), "AZRebalance".to_owned()],
+            capacity_rebalance: None,
             reuse_on_scale_in: None,
             warm_pool: Vec::new(),
             simulate: false,
@@ -528,7 +532,7 @@ enum QueryService {
 impl QueryService {
     fn of(action: &str) -> Self {
         match action {
-            "DescribeInstances" => Self::Ec2,
+            "DescribeInstances" | "CreateTags" | "TerminateInstances" => Self::Ec2,
             "GetWebIdentityToken" => Self::Sts,
             _ => Self::AutoScaling,
         }
@@ -705,13 +709,44 @@ async fn query(state: &Shared, body: &[u8]) -> Response {
             return xml_response(status_of(failure.status), query_error(service, &failure));
         }
     }
-    let outcome = dispatch(
-        state,
-        &action,
-        &parameters,
-        Some(access_denied(ACCESS_DENIED)),
-        |fake, params| query_operation(fake, &action, params),
-    );
+    let delay = {
+        let mut fake = state.lock();
+        if fake.hold_write == Some(action.as_str()) {
+            fake.hold_write = None;
+            fake.write_held.notify_one();
+            Some((
+                Arc::clone(&fake.release_write),
+                Arc::clone(&fake.write_applied),
+            ))
+        } else {
+            None
+        }
+    };
+    let run = |state: &Shared, action: &str, parameters: &Parameters| {
+        dispatch(
+            state,
+            action,
+            parameters,
+            Some(access_denied(ACCESS_DENIED)),
+            |fake, params| query_operation(fake, action, params),
+        )
+    };
+    let outcome = if let Some((release, applied)) = delay {
+        let state = Arc::clone(state);
+        let action = action.clone();
+        let task = tokio::spawn(async move {
+            release.notified().await;
+            let outcome = run(&state, &action, &parameters);
+            applied.notify_one();
+            outcome
+        });
+        match task.await {
+            Ok(outcome) => outcome,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        run(state, &action, &parameters)
+    };
     let hold = {
         let mut fake = state.lock();
         if fake.hold_response == Some(action.as_str()) {
@@ -742,6 +777,19 @@ fn query_operation(
             action,
             Some(&describe_groups(state, params)?),
         )),
+        "DescribeAutoScalingInstances" => Ok(query_ok(
+            QueryService::AutoScaling,
+            action,
+            Some(&describe_membership(state, params)),
+        )),
+        "DetachInstances" => {
+            detach(state, params)?;
+            Ok(query_ok(
+                QueryService::AutoScaling,
+                action,
+                Some("<Activities/>"),
+            ))
+        }
         "SetDesiredCapacity" => {
             set_desired_capacity(state, params)?;
             Ok(query_ok(QueryService::AutoScaling, action, None))
@@ -768,6 +816,40 @@ fn query_operation(
             action,
             Some(&describe_ec2(state, params)?),
         )),
+        "CreateTags" => {
+            let instance = required(params, "ResourceId.1")?;
+            if !state.launch_times.contains_key(instance)
+                || params.get("Tag.1.Key").map(String::as_str) != Some("gang-retirement")
+                || params.get("Tag.1.Value").map(String::as_str) != Some("authorized")
+            {
+                return Err(invalid("invalid retirement marker"));
+            }
+            state.removal_markers.insert(instance.to_owned());
+            Ok(query_ok(
+                QueryService::Ec2,
+                action,
+                Some("<return>true</return>"),
+            ))
+        }
+        "TerminateInstances" => {
+            let instance = required(params, "InstanceId.1")?;
+            if !state.removal_markers.contains(instance)
+                || state
+                    .groups
+                    .iter()
+                    .any(|group| group.instances.iter().any(|member| member.id == instance))
+            {
+                return Err(access_denied(ACCESS_DENIED));
+            }
+            state.terminated_instances.insert(instance.to_owned());
+            Ok(query_ok(
+                QueryService::Ec2,
+                action,
+                Some(&format!(
+                    "<instancesSet><item><instanceId>{instance}</instanceId><currentState><code>32</code><name>shutting-down</name></currentState></item></instancesSet>"
+                )),
+            ))
+        }
         "GetWebIdentityToken" => Ok(query_ok(
             QueryService::Sts,
             action,
@@ -779,6 +861,58 @@ fn query_operation(
             message: UNKNOWN_OPERATION,
         }),
     }
+}
+
+fn describe_membership(state: &FakeState, params: &Parameters) -> String {
+    let ids = members(params, "InstanceIds.member.");
+    let mut members = String::new();
+    for group in &state.groups {
+        for instance in &group.instances {
+            if ids.is_empty() || ids.contains(&instance.id.as_str()) {
+                write!(
+                    members,
+                    "<member><InstanceId>{instance_id}</InstanceId><AutoScalingGroupName>{group_name}</AutoScalingGroupName><AvailabilityZone>{ZONE}</AvailabilityZone><LifecycleState>{lifecycle}</LifecycleState><HealthStatus>HEALTHY</HealthStatus><ProtectedFromScaleIn>{protection}</ProtectedFromScaleIn></member>",
+                    instance_id = instance.id,
+                    group_name = group.name,
+                    lifecycle = instance.lifecycle_state,
+                    protection = instance.protected,
+                )
+                .expect("writing to a String cannot fail");
+            }
+        }
+    }
+    format!("<AutoScalingInstances>{members}</AutoScalingInstances>")
+}
+
+fn detach(state: &mut FakeState, params: &Parameters) -> Result<(), FakeFailure> {
+    let name = required(params, "AutoScalingGroupName")?;
+    let ids = members(params, "InstanceIds.member.");
+    let decrement = required(params, "ShouldDecrementDesiredCapacity")? == "true";
+    let group = state
+        .groups
+        .iter_mut()
+        .find(|group| group.name == name)
+        .ok_or_else(|| invalid(UNKNOWN_GROUP))?;
+    if ids.len() != 1
+        || ids
+            .iter()
+            .any(|id| !group.instances.iter().any(|member| member.id == *id))
+    {
+        return Err(invalid(UNKNOWN_INSTANCE));
+    }
+    if decrement && group.desired <= group.min_size {
+        return Err(invalid("cannot decrement below minimum"));
+    }
+    group
+        .instances
+        .retain(|member| !ids.contains(&member.id.as_str()));
+    if decrement {
+        group.desired -= 1;
+    }
+    if group.simulate {
+        simulate(group, &mut state.launched, &state.launch_times)?;
+    }
+    Ok(())
 }
 
 fn describe_groups(state: &FakeState, params: &Parameters) -> Result<String, FakeFailure> {
@@ -917,6 +1051,17 @@ fn group_xml(group: &FakeGroup) -> String {
         ),
         None => String::new(),
     };
+    let mut suspended = String::new();
+    for process in &group.suspended_processes {
+        write!(
+            suspended,
+            "<member><ProcessName>{process}</ProcessName></member>"
+        )
+        .expect("writing to a String cannot fail");
+    }
+    let rebalance = group.capacity_rebalance.map_or_else(String::new, |value| {
+        format!("<CapacityRebalance>{value}</CapacityRebalance>")
+    });
     let template = match group.template_kind {
         FakeTemplateKind::Mixed => {
             let overrides = group
@@ -936,7 +1081,7 @@ fn group_xml(group: &FakeGroup) -> String {
         }
     };
     format!(
-        "<member><AutoScalingGroupName>{name}</AutoScalingGroupName><AvailabilityZones>{availability_zones}</AvailabilityZones><CreatedTime>{CREATED_TIME}</CreatedTime><DefaultCooldown>{DEFAULT_COOLDOWN}</DefaultCooldown><DesiredCapacity>{desired}</DesiredCapacity><MinSize>{min_size}</MinSize><MaxSize>{max_size}</MaxSize><HealthCheckType>EC2</HealthCheckType><Instances>{instances}</Instances><NewInstancesProtectedFromScaleIn>{protected}</NewInstancesProtectedFromScaleIn>{warm_pool}{template}</member>",
+        "<member><AutoScalingGroupName>{name}</AutoScalingGroupName><AvailabilityZones>{availability_zones}</AvailabilityZones><CreatedTime>{CREATED_TIME}</CreatedTime><DefaultCooldown>{DEFAULT_COOLDOWN}</DefaultCooldown><DesiredCapacity>{desired}</DesiredCapacity><MinSize>{min_size}</MinSize><MaxSize>{max_size}</MaxSize><HealthCheckType>EC2</HealthCheckType><Instances>{instances}</Instances><NewInstancesProtectedFromScaleIn>{protected}</NewInstancesProtectedFromScaleIn>{warm_pool}{template}<SuspendedProcesses>{suspended}</SuspendedProcesses>{rebalance}</member>",
         name = group.name,
         desired = group.desired,
         min_size = group.min_size,
@@ -1247,9 +1392,8 @@ fn describe_ec2(state: &FakeState, params: &Parameters) -> Result<String, FakeFa
             let tags = group.map_or_else(String::new, |group| format!("<tagSet><item><key>aws:autoscaling:groupName</key><value>{}</value></item></tagSet>", group.name));
             let reason = state.state_reasons.get(id.as_str())
                 .map_or_else(String::new, |code| format!("<stateReason><code>{code}</code></stateReason>"));
-            format!(
-                "<item><instanceId>{id}</instanceId><instanceType>{INSTANCE_TYPE}</instanceType><instanceState><code>16</code><name>running</name></instanceState><launchTime>{launched}</launchTime><placement><availabilityZone>{ZONE}</availabilityZone></placement>{tags}{reason}</item>"
-            )
+            let (code, name) = if state.terminated_instances.contains(id.as_str()) { (48, "terminated") } else { (16, "running") };
+            format!("<item><instanceId>{id}</instanceId><instanceType>{INSTANCE_TYPE}</instanceType><instanceState><code>{code}</code><name>{name}</name></instanceState><launchTime>{launched}</launchTime><placement><availabilityZone>{ZONE}</availabilityZone></placement>{tags}{reason}</item>")
         })
         .collect::<Vec<_>>()
         .concat();
@@ -1430,15 +1574,6 @@ fn json_parameters(body: &[u8]) -> Parameters {
 
 /// `PUT /latest/api/token`: issues the session token with the TTL header `IMDSv2` requires.
 async fn imds_token(State(state): State<Shared>) -> Response {
-    let failure = {
-        let guard = state.lock();
-        guard.token_started.notify_one();
-        guard.token_failure
-    };
-    match failure {
-        Some(TokenFailure::Timeout) => return std::future::pending().await,
-        None => {}
-    }
     match dispatch(
         &state,
         IMDS_TOKEN_OPERATION,

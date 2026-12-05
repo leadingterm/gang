@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_types::{
-    AccessToken, CertSerial, CertificatePem, CertificateRequestPem, Identity, NonZeroDuration,
-    Principal, Proof, ProviderName, Url,
+    AccessToken, CertSerial, CertificatePem, CertificateRequestPem, Ec2InstanceArn, Identity,
+    NonZeroDuration, Principal, Proof, ProviderName, Url,
 };
 
 use crate::{CertificateSignerPort, IssuedCertRecord, PortError, StateRepositoryPort, port};
@@ -22,6 +22,8 @@ use crate::{CertificateSignerPort, IssuedCertRecord, PortError, StateRepositoryP
 pub struct Peer {
     /// The serial of the client certificate the TLS layer verified, when the client presented one.
     pub certificate: Option<CertSerial>,
+    /// The EC2 instance bound to the verified certificate, when present.
+    pub instance: Option<Ec2InstanceArn>,
     /// The effective source IP: supplied by a configured trusted PROXY peer, or the direct socket
     /// peer when no trusted header applies, if the transport knows it.
     pub address: Option<std::net::IpAddr>,
@@ -125,6 +127,22 @@ pub trait AuthenticationHost: AuthenticationVerifier {
         proof: &Proof,
     ) -> impl Future<Output = Result<Principal, PortError>> + Send;
 
+    /// Verifies an EC2 instance proof and admits its role principal.
+    ///
+    /// # Errors
+    /// Returns a verification failure or unsupported.
+    fn verify_ec2_instance(
+        &self,
+        _provider: &ProviderName,
+        _proof: &Proof,
+    ) -> impl Future<Output = Result<crate::VerifiedEc2Worker, PortError>> + Send {
+        async {
+            Err(PortError::Unsupported {
+                operation: "verify_ec2_instance",
+            })
+        }
+    }
+
     /// Signs a client certificate and supplies its record for the plugin to write to the ledger.
     ///
     /// # Errors
@@ -143,6 +161,8 @@ pub struct AuthorityRequest<'a> {
     pub csr: &'a CertificateRequestPem,
     /// Who the certificate identifies.
     pub identity: &'a Identity,
+    /// Verified EC2 instance to bind into the certificate.
+    pub instance: Option<&'a Ec2InstanceArn>,
     /// How long the certificate is valid.
     pub lifetime: NonZeroDuration,
 }

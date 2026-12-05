@@ -19,11 +19,12 @@ impl ExpiringRecordPort for Sqlite {
         _lease: &Lease,
         _sequence: RecordBatchSeq,
         version: RecordVersion,
-        _now: Timestamp,
+        now: Timestamp,
         changes: &[RecordChange<'_>],
     ) -> Result<ApplyRecords, PortError> {
         validate_record_changes(changes).map_err(PortError::backend)?;
         let version = signed("version", version.get())?;
+        let now = millis(now)?;
         let changes = changes
             .iter()
             .map(|change| match *change {
@@ -31,14 +32,43 @@ impl ExpiringRecordPort for Sqlite {
                     key,
                     body,
                     expires_at,
-                } => Ok((key, Some((body.to_vec(), millis(expires_at)?)))),
-                RecordChange::Delete { key } => Ok((key, None)),
+                } => Ok((key, Some((body.to_vec(), millis(expires_at)?)), None)),
+                RecordChange::PutIfVersion {
+                    key,
+                    expected,
+                    body,
+                    expires_at,
+                } => Ok((
+                    key,
+                    Some((body.to_vec(), millis(expires_at)?)),
+                    Some(
+                        expected
+                            .map(|value| signed("version", value.get()))
+                            .transpose()?,
+                    ),
+                )),
+                RecordChange::Delete { key } => Ok((key, None, None)),
             })
             .collect::<Result<Vec<_>, SqliteError>>()?;
         // The process-wide exclusive file lock is SQLite's leadership authority.
         self.run(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for (key, value) in changes {
+            for (key, value, condition) in changes {
+                if let Some(expected) = condition {
+                    let current: Option<(i64, i64)> = tx.query_row(
+                        "SELECT version, expires_at FROM expiring_records WHERE kind = ?1 AND id = ?2",
+                        params![key.kind.as_str(), key.id.as_bytes().as_slice()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    ).optional()?;
+                    let matches = match (current, expected) {
+                        (None, None) => true,
+                        (Some((version, expiry)), Some(expected)) => version == expected && expiry > now,
+                        _ => false,
+                    };
+                    if !matches {
+                        return Ok(ApplyRecords::Fenced);
+                    }
+                }
                 if let Some((body, expiry)) = value {
                     tx.execute(
                         "INSERT INTO expiring_records (kind, id, body, version, expires_at) \

@@ -4,7 +4,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gang_config::{DashboardConfig, EndpointTrust, LeadershipConfig, RoleConfig};
+use gang_config::{
+    DashboardConfig, EndpointTrust, LeadershipConfig, RoleConfig, WorkerLifecycleConfig,
+};
 use gang_spi::LoginClient;
 use gang_types::{
     DeviceCodeTtl, DevicePollInterval, Isa, NonZeroDuration, Percent, ProviderName, SessionMaxAge,
@@ -112,6 +114,8 @@ pub struct ServerSettings {
     pub proxy_protocol: Option<Arc<gang_config::ProxyProtocolConfig>>,
     /// Lease timing for this controller.
     pub leadership: LeadershipConfig,
+    /// Recovery and tombstone timing for worker incarnations.
+    pub worker_lifecycle: WorkerLifecycleConfig,
     /// Whole-attempt budget derived from the actual worker transfer and action settings.
     pub attempt_budget: Duration,
     /// Maximum time allowed for graceful shutdown.

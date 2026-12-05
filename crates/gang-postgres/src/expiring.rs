@@ -206,6 +206,25 @@ impl ExpiringRecordPort for Postgres {
                             &[(&key.kind.as_str(), Type::TEXT), (&key.id.as_bytes().as_slice(), Type::BYTEA), (body, Type::BYTEA), (&version, Type::INT8), (&expires_at, Type::TIMESTAMPTZ)],
                         ).await?;
                     }
+                    RecordChange::PutIfVersion { key, expected, body, expires_at } => {
+                        let expires_at = at(*expires_at)?;
+                        let count = if let Some(expected) = expected {
+                            let expected = signed("version", expected.get())?;
+                            tx.execute_typed(
+                                "UPDATE expiring_records SET body = $3, version = $4, expires_at = $5 \
+                                 WHERE kind = $1 AND id = $2 AND version = $6 AND expires_at > $7",
+                                &[(&key.kind.as_str(), Type::TEXT), (&key.id.as_bytes().as_slice(), Type::BYTEA), (body, Type::BYTEA), (&version, Type::INT8), (&expires_at, Type::TIMESTAMPTZ), (&expected, Type::INT8), (&now, Type::TIMESTAMPTZ)],
+                            ).await?
+                        } else {
+                            tx.execute_typed(
+                                "INSERT INTO expiring_records (kind, id, body, version, expires_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (kind, id) DO NOTHING",
+                                &[(&key.kind.as_str(), Type::TEXT), (&key.id.as_bytes().as_slice(), Type::BYTEA), (body, Type::BYTEA), (&version, Type::INT8), (&expires_at, Type::TIMESTAMPTZ)],
+                            ).await?
+                        };
+                        if count == 0 {
+                            return Ok(Finish::Rollback(ApplyRecords::Fenced));
+                        }
+                    }
                     RecordChange::Delete { key } => {
                         tx.execute_typed(
                             "DELETE FROM expiring_records WHERE kind = $1 AND id = $2",

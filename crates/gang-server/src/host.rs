@@ -113,6 +113,22 @@ impl<K: Stack> AuthenticationHost for Host<K> {
         Ok(principal)
     }
 
+    async fn verify_ec2_instance(
+        &self,
+        provider: &ProviderName,
+        proof: &Proof,
+    ) -> Result<gang_spi::VerifiedEc2Worker, PortError> {
+        let entry = self
+            .providers
+            .get(provider)
+            .ok_or_else(|| PortError::NotFound(Subject::Provider(provider.clone())))?;
+        let worker = entry.verifier.verify_ec2_instance(proof).await?;
+        let identity = Identity::new(provider.clone(), worker.principal.clone());
+        self.admit_principal(&identity).await?;
+        self.observe(&identity).await;
+        Ok(worker)
+    }
+
     async fn issue_certificate(
         &self,
         request: &AuthorityRequest<'_>,
@@ -125,6 +141,7 @@ impl<K: Stack> AuthenticationHost for Host<K> {
                 csr: request.csr,
                 provider: &request.identity.provider,
                 principal: &request.identity.principal,
+                instance: request.instance,
                 lifetime: request.lifetime,
             })
             .await

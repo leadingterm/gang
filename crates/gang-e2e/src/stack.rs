@@ -1212,8 +1212,8 @@ fn read_trimmed(path: &Path) -> Result<String> {
         .map_err(E2eError::io(format!("reading {}", path.display())))
 }
 
-impl System for Stack<'_> {
-    fn start_server(&self) -> Result<()> {
+impl Stack<'_> {
+    pub(crate) fn start_server_command(&self, mut command: std::process::Command) -> Result<()> {
         // The administrator and the API client reach the server a previous start announced,
         // so both are dropped.
         *self.administrator.lock() = None;
@@ -1223,7 +1223,6 @@ impl System for Stack<'_> {
             return Err(E2eError::system("the gang server is already running"));
         }
         let log = self.placement.server_log();
-        let mut command = self.cli.server();
         let started = Instant::now();
         let remaining_startup = || {
             self.settings
@@ -1289,6 +1288,12 @@ impl System for Stack<'_> {
             self.enroll_developer(pin)?;
         }
         Ok(())
+    }
+}
+
+impl System for Stack<'_> {
+    fn start_server(&self) -> Result<()> {
+        self.start_server_command(self.cli.server())
     }
 
     fn kill_server(&self) -> Result<()> {

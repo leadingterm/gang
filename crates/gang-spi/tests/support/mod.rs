@@ -1139,6 +1139,20 @@ impl ExpiringRecordPort for Memory {
     ) -> Result<ApplyRecords, PortError> {
         validate_record_changes(changes).map_err(PortError::backend)?;
         let mut state = self.state.lock();
+        for change in changes {
+            if let RecordChange::PutIfVersion { key, expected, .. } = change {
+                let matches = match (state.records.get(key), expected) {
+                    (None, None) => true,
+                    (Some(record), Some(expected)) => {
+                        record.version == *expected && now < record.expires_at
+                    }
+                    _ => false,
+                };
+                if !matches {
+                    return Ok(ApplyRecords::Fenced);
+                }
+            }
+        }
         let Some(row) = state.lease.as_mut().filter(|row| {
             row.holder.as_ref() == Some(&lease.holder)
                 && row.epoch == lease.epoch
@@ -1154,6 +1168,12 @@ impl ExpiringRecordPort for Memory {
                     key,
                     body,
                     expires_at,
+                }
+                | RecordChange::PutIfVersion {
+                    key,
+                    body,
+                    expires_at,
+                    ..
                 } => {
                     state.records.insert(
                         key,

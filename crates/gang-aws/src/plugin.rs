@@ -24,7 +24,9 @@
 //! - `autoscaling:SetDesiredCapacity`
 //! - `autoscaling:UpdateAutoScalingGroup`
 //! - `autoscaling:SetInstanceProtection`
-//! - `autoscaling:TerminateInstanceInAutoScalingGroup`
+//! - `autoscaling:DetachInstances`
+//! - `ec2:CreateTags` (scoped to fleet instances)
+//! - `ec2:TerminateInstances` (scoped to fleet instances)
 //! - `ec2:DescribeInstances`
 //! - `sts:GetWebIdentityToken`
 
@@ -35,9 +37,9 @@ use gang_clock::{Clock, SystemClock};
 use gang_spi::{
     FleetSupply, Held, InstanceIdentity, MountedScratchVolume, NodeLifecyclePort, Plugin,
     PluginContext, PortError, PreemptionNotice, ProvisionerPort, ScratchVolumePort,
-    TerminationMode, WorkloadCredentialPort,
+    WorkloadCredentialPort,
 };
-use gang_types::{Fleet, InstanceId, Proof, WorkerLifetime};
+use gang_types::{Ec2InstanceArn, Fleet, FleetName, InstanceId, Proof, WorkerLifetime};
 use tokio::sync::OnceCell;
 
 use crate::config::{AwsConfig, AwsFleetOptions};
@@ -97,7 +99,8 @@ impl Runtime {
                 events,
                 autoscaling.clone(),
             )
-            .with_observation_interval(config.supply_poll_interval.get()),
+            .with_observation_interval(config.supply_poll_interval.get())
+            .with_mutation_timing(config.mutation_deadline, config.mutation_grace),
             metadata: Metadata::new(imds, config.fleet_tag_key.as_str()),
             web_identity: WebIdentity::new(sdk, config),
             #[cfg(test)]
@@ -220,6 +223,23 @@ impl ProvisionerPort for Aws {
         Ok(())
     }
 
+    async fn reconcile_fleet(
+        &self,
+        fence: &gang_spi::Fence,
+        fleet: Fleet<'_, AwsFleetOptions>,
+    ) -> Result<(), PortError> {
+        fence
+            .run(async |held| self.converge(held, fleet).await)
+            .await
+            .map_err(PortError::from)?;
+        self.runtime()
+            .await?
+            .fleets
+            .restore_protection(fence, fleet)
+            .await?;
+        Ok(())
+    }
+
     async fn acknowledge_event(
         &self,
         held: &Held,
@@ -245,31 +265,109 @@ impl ProvisionerPort for Aws {
         Ok(())
     }
 
-    async fn set_desired_capacity(
+    async fn reconcile_capacity(
         &self,
-        held: &Held,
+        fence: &gang_spi::Fence,
         fleet: Fleet<'_, AwsFleetOptions>,
         desired: u32,
     ) -> Result<(), PortError> {
-        let runtime = self.runtime().await?;
-        runtime
+        self.runtime()
+            .await?
             .fleets
-            .set_desired_capacity(held, fleet, desired)
-            .await?;
-        Ok(())
+            .set_desired_capacity(fence, fleet, desired)
+            .await
+            .map_err(|error| match error {
+                AwsError::UnknownMutation { .. } => {
+                    PortError::unavailable(gang_spi::FleetMutationUnsettled(Some(Box::new(error))))
+                }
+                AwsError::MutationUnsettled => {
+                    PortError::unavailable(gang_spi::FleetMutationUnsettled(None))
+                }
+                other => other.into(),
+            })
     }
 
-    async fn terminate(
+    fn requires_retirement_approval(&self) -> bool {
+        true
+    }
+
+    async fn prepare_worker(
         &self,
-        held: &Held,
-        fleet: Fleet<'_, AwsFleetOptions>,
+        fence: &gang_spi::Fence,
+        fleet: &FleetName,
         instance: &InstanceId,
-        mode: TerminationMode,
-    ) -> Result<(), PortError> {
-        let runtime = self.runtime().await?;
-        runtime
+        identity: Option<&Ec2InstanceArn>,
+    ) -> Result<gang_spi::FleetIncarnation, PortError> {
+        fence.active_epoch().ok_or(gang_spi::LeaseLapsed)?;
+        self.runtime()
+            .await?
             .fleets
-            .terminate(held, fleet, instance, mode)
+            .admit(fleet, instance, identity)
+            .map_err(|error| match error {
+                AwsError::RetirementIdentity => {
+                    PortError::rejected(gang_spi::Rejection::InvalidProof, error)
+                }
+                error => error.into(),
+            })
+    }
+
+    async fn verify_retirement(
+        &self,
+        fence: &gang_spi::Fence,
+        fleet: Fleet<'_, AwsFleetOptions>,
+        approval: &gang_spi::WorkerRetirementApproval,
+    ) -> Result<gang_spi::FleetIncarnation, PortError> {
+        Ok(self
+            .runtime()
+            .await?
+            .fleets
+            .verify_retirement(fence, fleet, approval)
+            .await?)
+    }
+
+    async fn reconcile_removal(
+        &self,
+        fence: &gang_spi::Fence,
+        fleet: Fleet<'_, AwsFleetOptions>,
+        incarnation: &gang_spi::FleetIncarnation,
+        intent: gang_spi::RemovalIntent,
+    ) -> Result<gang_spi::RemovalProgress, PortError> {
+        Ok(self
+            .runtime()
+            .await?
+            .fleets
+            .reconcile_removal(fence, fleet, incarnation, intent)
+            .await?)
+    }
+
+    async fn confirms_worker_absent(
+        &self,
+        incarnation: &gang_spi::FleetIncarnation,
+    ) -> Result<bool, PortError> {
+        Ok(self
+            .runtime()
+            .await?
+            .fleets
+            .confirms_worker_absent(incarnation))
+    }
+
+    fn registration_grace(&self) -> Option<gang_types::NonZeroDuration> {
+        Some(self.config.registration_grace)
+    }
+
+    fn takeover_grace(&self) -> std::time::Duration {
+        self.config.mutation_grace.get()
+    }
+
+    async fn recovery_members(
+        &self,
+        fleet: Fleet<'_, AwsFleetOptions>,
+        into: &mut Vec<gang_spi::RecoveryMember>,
+    ) -> Result<(), PortError> {
+        self.runtime()
+            .await?
+            .fleets
+            .recovery_members(fleet, into)
             .await?;
         Ok(())
     }
@@ -288,6 +386,15 @@ impl NodeLifecyclePort for Aws {
     async fn preemption_notice(&self) -> Result<Option<PreemptionNotice>, PortError> {
         let runtime = self.runtime().await?;
         Ok(runtime.metadata.preemption_notice().await?)
+    }
+
+    async fn rebalance_recommended(&self) -> Result<bool, PortError> {
+        Ok(self
+            .runtime()
+            .await?
+            .metadata
+            .rebalance_recommended()
+            .await?)
     }
 
     async fn parked(&self) -> Result<bool, PortError> {
@@ -331,9 +438,7 @@ mod tests {
     const REGION: &str = "us-east-1";
     const SCRATCH: &str = "/mnt/scratch";
     const GROUP: &str = "gang-worker-x86-64";
-    const OTHER_GROUP: &str = "gang-worker-arm64";
     const INSTANCE: &str = "i-0000000000000001";
-    const OTHER_INSTANCE: &str = "i-0000000000000002";
     const LAUNCH_TIME: &str = "2026-01-01T00:00:00Z";
     const IN_SERVICE: &str = "InService";
 
@@ -526,7 +631,11 @@ mod tests {
             ..FakeGroup::new("gang-worker-x86-64-on-demand", 0, &[])
         });
         harness.add_activity(GROUP, "Failed", &rfc3339_ago(30));
-        let aws = with_fake(&harness.fake).await?;
+        let mut aws = with_fake(&harness.fake).await?;
+        aws.runtime
+            .get_mut()
+            .ok_or("expected initialized AWS runtime")?
+            .fleets = harness.fleets;
         let fleet = fleet_with(
             GROUP,
             AwsFleetOptions {
@@ -577,27 +686,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminate_with_a_missing_group_is_a_config_error() -> TestResult {
+    async fn unmanaged_mutations_are_unsupported_without_provider_calls() -> TestResult {
         let harness = Harness::start().await?;
-        harness.add_group(OTHER_GROUP, 1, &[(OTHER_INSTANCE, IN_SERVICE)]);
-        harness.add_launch(OTHER_INSTANCE, LAUNCH_TIME);
         let aws = with_fake(&harness.fake).await?;
-
-        let result = gang_testkit::fence::with_held(async |held| {
-            aws.terminate(
-                held,
-                fleet(GROUP).expect("test value is valid").view(),
-                &InstanceId::try_new(OTHER_INSTANCE).expect("test value is valid"),
-                TerminationMode::ScaleIn,
-            )
-            .await
+        let test_fleet = fleet(GROUP)?;
+        let instance = InstanceId::try_new(INSTANCE)?;
+        gang_testkit::fence::with_held(async |held| {
+            assert!(matches!(
+                aws.set_desired_capacity(held, test_fleet.view(), 1).await,
+                Err(PortError::Unsupported {
+                    operation: "set desired capacity"
+                })
+            ));
+            assert!(matches!(
+                aws.terminate(
+                    held,
+                    test_fleet.view(),
+                    &instance,
+                    gang_spi::TerminationMode::ScaleIn
+                )
+                .await,
+                Err(PortError::Unsupported {
+                    operation: "unmanaged fleet termination"
+                })
+            ));
+            Ok::<(), PortError>(())
         })
-        .await;
-
-        assert!(matches!(
-            &result,
-            Err(gang_spi::RunError::Failed(PortError::Config(cause))) if cause.to_string().contains(GROUP)
-        ));
+        .await?;
+        assert!(harness.request_log().is_empty());
         Ok(())
     }
 

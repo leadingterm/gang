@@ -104,7 +104,7 @@ pub use fleet_properties::{FleetProperties, MatchKind};
 pub use fleet_set::{FleetSet, FleetSetIter, MAX_FLEETS};
 pub use gang_macros::Fix;
 pub use headroom_percent::HeadroomPercent;
-pub use identity::Identity;
+pub use identity::{Ec2InstanceArn, Ec2InstanceArnError, Identity};
 pub use instance_lifecycle::InstanceLifecycle;
 pub use isa::Isa;
 pub use jws::{Es256Key, Jwk};

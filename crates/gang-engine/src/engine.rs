@@ -79,6 +79,10 @@ pub struct EngineControllerSpec<'a, C, A, U> {
     pub clock: Arc<dyn Clock>,
     /// Bound on control-plane enqueueing before returning [`PortError::Unavailable`].
     pub control_acquire_timeout: NonZeroDuration,
+    /// Shared validity used to fence the worker retirement protocol.
+    pub retirement_fence: Option<gang_spi::Fence>,
+    /// Durable registration gate for provider-managed worker incarnations.
+    pub worker_admission: Option<Arc<dyn gang_spi::WorkerAdmission>>,
     /// Typed content and action stores served by the controller.
     pub stores: ControllerStores<C, A, U>,
     /// Configured fleets in preference order.
@@ -424,7 +428,8 @@ impl Engine {
     /// # Errors
     ///
     /// Returns [`PortError::Unavailable`] when the controller is not serving or control acquisition
-    /// times out, or [`PortError::Backend`] if `fleet` is unknown.
+    /// times out, or [`PortError::Backend`] if `fleet` is unknown. Returns [`PortError::Rejected`]
+    /// if retirement prevents the worker from resuming assignments.
     pub async fn set_draining(
         &self,
         fleet: &FleetName,
@@ -530,23 +535,26 @@ impl Engine {
             scheduler_batch: self.config.scheduler_batch,
             worker_outbound_depth: self.config.worker_outbound_depth,
             assign_inline_max: self.config.assign_inline_max,
+            legacy_settle: self.config.legacy_settle,
         };
         let content = Arc::clone(&spec.stores.content);
         let runtime = ControllerRuntime {
             observations: Some(spec.observations.clone()),
             handoff: Some(handoff.clone()),
             control_acquire_timeout: Some(spec.control_acquire_timeout),
+            retirement_fence: spec.retirement_fence.clone(),
             invalidate_existence: Some(Arc::new(move |digests| {
                 content.invalidate_existence(digests);
             })),
         };
-        let (handle, actor_task) = spawn_controller(
+        let (mut handle, actor_task) = spawn_controller(
             scheduler,
             Arc::clone(&spec.clock),
             actor_config,
             self.learned.clone(),
             runtime,
         );
+        handle.set_worker_admission(spec.worker_admission.clone());
         term_guard.actor_task = Some(actor_task);
 
         let (public_routes, worker_routes, bytestream_shutdowns) =
@@ -720,6 +728,17 @@ impl SchedulerPort for Engine {
             .await
     }
 
+    async fn retire_worker(
+        &self,
+        worker: &gang_types::WorkerId,
+        incarnation: Timestamp,
+    ) -> Result<Option<gang_spi::WorkerRetirementApproval>, PortError> {
+        self.live_controller()?
+            .handle
+            .retire_worker(worker, incarnation)
+            .await
+    }
+
     async fn retain_drains(
         &self,
         now: Tick,
@@ -752,6 +771,8 @@ impl SchedulerPort for Engine {
             scaling: Arc::clone(&spec.scaling),
             clock: Arc::clone(&spec.clock),
             control_acquire_timeout: spec.control_acquire_timeout,
+            retirement_fence: spec.retirement_fence.clone(),
+            worker_admission: spec.worker_admission.clone(),
             stores,
             fleets: spec.fleets,
             max_workers: spec.max_workers,
@@ -781,6 +802,8 @@ impl SchedulerPort for Engine {
             properties: spec.properties.clone(),
             lifetime: spec.lifetime,
             work_directory: spec.work_directory.clone(),
+            retirement_marker: spec.retirement_marker.clone(),
+            evacuation: spec.evacuation.clone(),
             fast_cas_directory: spec.fast_cas_directory.clone(),
             fast_cas_budget: spec.fast_cas_budget,
             admission_metrics: self
@@ -1694,6 +1717,8 @@ mod tests {
             properties: props,
             lifetime: WorkerLifetime::LongLived,
             work_directory: root.join("work"),
+            retirement_marker: None,
+            evacuation: None,
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(16),
             admission_metrics: vfs_store::ResidentAdmissionMetrics::default(),
@@ -1812,6 +1837,8 @@ mod tests {
             scaling: Arc::new(ScalingConfig::default()),
             clock: Arc::new(SystemClock::new()),
             control_acquire_timeout: NonZeroDuration::from_secs(1),
+            retirement_fence: None,
+            worker_admission: None,
             stores: test_stores(content, actions),
             fleets: &catalog,
             max_workers: 4,
@@ -1830,6 +1857,8 @@ mod tests {
                 scaling: Arc::new(ScalingConfig::default()),
                 clock: Arc::new(SystemClock::new()),
                 control_acquire_timeout: NonZeroDuration::from_secs(1),
+                retirement_fence: None,
+                worker_admission: None,
                 stores: ControllerStores {
                     uploads: Arc::new(gang_testkit::MemoryUploadSessionStore::default()),
                     content: Arc::new(MemoryContentStore::new()),
@@ -2104,6 +2133,8 @@ mod tests {
             properties: props,
             lifetime: WorkerLifetime::LongLived,
             work_directory: root.join("work"),
+            retirement_marker: None,
+            evacuation: None,
             fast_cas_directory: root.join("cas"),
             fast_cas_budget: GangBytes::mib(32),
             admission_metrics: vfs_store::ResidentAdmissionMetrics::default(),
@@ -2330,6 +2361,8 @@ mod tests {
                 scaling: Arc::new(ScalingConfig::default()),
                 clock: Arc::new(SystemClock::new()),
                 control_acquire_timeout: NonZeroDuration::from_secs(2),
+                retirement_fence: None,
+                worker_admission: None,
                 stores,
                 fleets: &catalog,
                 max_workers: 4,

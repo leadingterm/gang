@@ -16,9 +16,9 @@ use gang_scheduler::{
 };
 use gang_spi::{
     ActionsView, ControllerDrain, FleetResourceCapacity, FleetSupply, LearnedHistory,
-    ListingLimits, PortError, SchedulerSnapshot,
+    ListingLimits, PortError, SchedulerSnapshot, WorkerAdmission,
 };
-use gang_types::{FleetName, InstanceId, NonZeroDuration, OperationName};
+use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration, OperationName};
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -47,7 +47,7 @@ pub enum ControllerExecuteError {
 }
 
 /// Errors returned by [`ControllerHandle::register_worker`].
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Error)]
 pub enum ControllerRegisterError {
     /// Controller actor has exited.
     #[error("controller actor is closed")]
@@ -55,7 +55,14 @@ pub enum ControllerRegisterError {
     /// Scheduler rejected the worker registration.
     #[error(transparent)]
     Register(#[from] RegisterError),
+    /// The provisioner or durable lifecycle record cannot admit this worker.
+    #[error("worker admission failed: {0}")]
+    Admission(#[source] PortError),
 }
+
+#[derive(Debug, Error)]
+#[error("resuming a draining session requires a bound worker certificate")]
+struct WorkerAdmissionProofRequired;
 
 #[derive(Debug)]
 enum LearnedSlotState {
@@ -270,6 +277,7 @@ pub struct ControllerHandle {
     learned: LearnedSlot,
     clock: Arc<dyn Clock>,
     control_acquire_timeout: Option<NonZeroDuration>,
+    worker_admission: Option<Arc<dyn WorkerAdmission>>,
 }
 
 impl std::fmt::Debug for ControllerHandle {
@@ -283,6 +291,10 @@ impl std::fmt::Debug for ControllerHandle {
 }
 
 impl ControllerHandle {
+    pub(crate) fn set_worker_admission(&mut self, admission: Option<Arc<dyn WorkerAdmission>>) {
+        self.worker_admission = admission;
+    }
+
     /// Returns a reference to the shared [`LearnedSlot`].
     #[must_use]
     pub const fn learned_slot(&self) -> &LearnedSlot {
@@ -391,10 +403,48 @@ impl ControllerHandle {
         &self,
         registration: WorkerRegistration,
     ) -> Result<RegisteredWorker, ControllerRegisterError> {
+        self.register_session(registration, false, None, None).await
+    }
+
+    pub(crate) async fn register_session(
+        &self,
+        registration: WorkerRegistration,
+        retirement: bool,
+        admission: Option<gang_reapi::leadingterm::gang::worker::v1::AdmissionState>,
+        instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
+    ) -> Result<RegisteredWorker, ControllerRegisterError> {
+        if self.worker_admission.is_some()
+            && admission.as_ref().is_some_and(|state| {
+                state.retiring
+                    || state.evacuating()
+                        != gang_reapi::leadingterm::gang::worker::v1::EvacuationReason::Unspecified
+            })
+            && instance_proof.is_none()
+        {
+            return Err(ControllerRegisterError::Admission(PortError::unavailable(
+                WorkerAdmissionProofRequired,
+            )));
+        }
+        let session_version = match &self.worker_admission {
+            Some(gate) => Some(
+                gate.admit(
+                    &registration.fleet,
+                    &registration.instance,
+                    instance_proof.as_ref().map(|(instance, _)| instance),
+                )
+                .await
+                .map_err(ControllerRegisterError::Admission)?,
+            ),
+            None => None,
+        };
         let (reply_tx, reply_rx) = oneshot::channel();
         self.worker_tx
             .send(WorkerMsg::Register {
                 registration: Box::new(registration),
+                retirement,
+                admission,
+                instance_proof,
+                session_version,
                 reply: reply_tx,
             })
             .await
@@ -403,6 +453,53 @@ impl ControllerHandle {
             .await
             .map_err(|_| ControllerRegisterError::Closed)?
             .map_err(ControllerRegisterError::Register)
+    }
+
+    pub(crate) async fn worker_retired(
+        &self,
+        worker: WorkerKey,
+        acknowledgment: gang_reapi::leadingterm::gang::worker::v1::Retirement,
+    ) -> Result<(), ControllerClosed> {
+        self.worker_tx
+            .send(WorkerMsg::Retired {
+                worker,
+                acknowledgment,
+            })
+            .await
+            .map_err(|_| ControllerClosed)
+    }
+
+    pub(crate) async fn report_worker_admission(
+        &self,
+        worker: WorkerKey,
+        evacuation: Option<gang_spi::WorkerEvacuation>,
+        admission: Option<gang_reapi::leadingterm::gang::worker::v1::AdmissionState>,
+    ) -> Result<(), ControllerClosed> {
+        self.worker_tx
+            .send(WorkerMsg::Admission {
+                worker,
+                evacuation,
+                admission,
+            })
+            .await
+            .map_err(|_| ControllerClosed)
+    }
+
+    pub(crate) async fn retire_worker(
+        &self,
+        worker: &gang_types::WorkerId,
+        incarnation: Timestamp,
+    ) -> Result<Option<gang_spi::WorkerRetirementApproval>, PortError> {
+        let permit = self.reserve_control().await?;
+        let (reply, result) = oneshot::channel();
+        permit.send(ControlMsg::RetireWorker {
+            worker: worker.clone(),
+            incarnation,
+            reply,
+        });
+        result
+            .await
+            .map_err(|_| PortError::unavailable(ControllerClosed))
     }
 
     /// Delivers one inbound worker protocol event (`Accept`, `Decline`, `Executed`, `Completed`,
@@ -527,7 +624,8 @@ impl ControllerHandle {
     /// # Errors
     ///
     /// Returns [`PortError::Unavailable`] if the actor has stopped or enqueueing times out, or
-    /// [`PortError::Backend`] if `fleet` is unknown.
+    /// [`PortError::Backend`] if `fleet` is unknown. Returns [`PortError::Rejected`] if
+    /// retirement prevents the worker from resuming assignments.
     pub async fn set_draining(
         &self,
         fleet: &FleetName,
@@ -545,7 +643,6 @@ impl ControllerHandle {
         reply_rx
             .await
             .map_err(|_| PortError::unavailable(ControllerClosed))?
-            .map_err(PortError::backend)
     }
 
     /// Installs permanent physical replacement intent.
@@ -804,6 +901,7 @@ where
         learned: learned_slot.clone(),
         clock: dyn_clock,
         control_acquire_timeout,
+        worker_admission: None,
     };
 
     let inboxes = ActorInboxes {
@@ -997,6 +1095,7 @@ mod tests {
             learned: LearnedSlot::empty(),
             clock: Arc::new(TestClock::new(Timestamp::UNIX_EPOCH)),
             control_acquire_timeout: None,
+            worker_admission: None,
         };
         let requested = gang_types::OperationId::from_random_bytes([1; 16]);
         let response = handle.operation_attribution(requested);
@@ -1020,6 +1119,7 @@ mod tests {
             scheduler_batch: NonZeroUsize::new(2).expect("2"),
             worker_outbound_depth: NonZeroUsize::new(32).expect("32"),
             assign_inline_max: Bytes::kib(64),
+            ..ActorConfig::default()
         };
         let (handle, task) = spawn_controller(
             make_scheduler(test_policy()),
@@ -1469,6 +1569,7 @@ mod tests {
             observations: Some(sink),
             handoff: None,
             control_acquire_timeout: None,
+            retirement_fence: None,
             invalidate_existence: None,
         };
         let (handle, task) = spawn_controller(

@@ -296,6 +296,20 @@ variable "worker_fleet_names" {
   }
 }
 
+variable "worker_fleet_tag" {
+  description = "EC2 worker fleet tag key and exact logical fleet names the controller may retire."
+  type = object({
+    key    = string
+    values = set(string)
+  })
+  nullable = false
+
+  validation {
+    condition     = var.worker_fleet_tag.key != "" && var.worker_fleet_tag.key != "gang-retirement" && length(var.worker_fleet_tag.values) > 0
+    error_message = "worker_fleet_tag must identify at least one fleet and use a key distinct from the worker lifecycle journal."
+  }
+}
+
 variable "tags" {
   description = "Tags merged into every taggable resource of the module."
   type        = map(string)

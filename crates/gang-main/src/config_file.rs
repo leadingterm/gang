@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use gang_config::{Document, GangConfig};
+use gang_config::{ConfigError, Document, GangConfig, ServerRole};
 
 use crate::errors::{MainError, Result};
 use crate::local_record::ServerDirectory;
@@ -87,6 +87,23 @@ impl LoadedConfig {
                 path,
                 source: gang_config::ConfigError::NoopFleetRequiresLocal(fleet.policy.name.clone()),
             });
+        }
+        if config.server.role != ServerRole::CacheProxy
+            && let ProvisionerConfig::Aws(aws) = &config.provisioner
+        {
+            let leadership = &config.server.leadership;
+            let budget = leadership
+                .ttl
+                .get()
+                .saturating_sub(leadership.clock_skew)
+                .saturating_sub(leadership.renew_interval.get());
+            let deadline = aws.mutation_deadline.get();
+            if deadline > budget {
+                return Err(MainError::ParseConfig {
+                    path,
+                    source: ConfigError::FleetMutationExceedsLease { deadline, budget },
+                });
+            }
         }
         Ok(Self { path, config })
     }

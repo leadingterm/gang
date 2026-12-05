@@ -15,7 +15,7 @@ use gang_spi::{Accepted, Peer};
 use gang_testkit::TestSigner;
 use gang_tls::Listener;
 use gang_tls::{Alpn, ClientAuth, RevocationSet, ServerTrust, TransportError};
-use gang_types::{NonZeroDuration, Percent, TrustDomain};
+use gang_types::{Ec2InstanceArn, NonZeroDuration, Percent, TrustDomain};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use crate::test_support::{
@@ -314,6 +314,60 @@ async fn required_client_certificate_identifies_the_caller() {
     client.expect("client with a certificate connects");
     let accepted = accepted.expect("endpoint accepts the client");
     assert_eq!(accepted.peer.certificate, Some(issued.serial.clone()));
+    assert_eq!(accepted.peer.instance, None);
+}
+
+#[tokio::test]
+async fn negotiated_worker_tls_preserves_the_instance_across_rotation() -> gang_testkit::TestResult
+{
+    let clock = start_clock();
+    let authority = Arc::new(authority(&clock).await);
+    let (listener, dialer) = memory_listener();
+    let mut endpoint = Tls::secured(
+        listener,
+        Arc::clone(&authority),
+        policy(
+            ClientAuth::Required,
+            Alpn::H2,
+            RevocationSet::from_serials(Vec::new()),
+            handshake_settings(),
+            REISSUE_AT,
+        ),
+        Arc::clone(&clock),
+    )
+    .await?;
+    let instance =
+        Ec2InstanceArn::try_from("arn:aws:ec2:us-east-1:123456789012:instance/i-1234abcd")?;
+    let role = "arn:aws:iam::123456789012:role/worker";
+    let mut previous = None;
+    for _ in 0..2 {
+        let (issued, key) = crate::test_support_crypto::client_certificate_for_instance(
+            &authority,
+            PROVIDER,
+            role,
+            Some(&instance),
+        )
+        .await;
+        let (client, accepted) = tokio::join!(
+            tls_client(
+                &dialer,
+                HOST,
+                authority.certificate(),
+                Some((&issued.certificate, &key)),
+                &clock,
+            ),
+            endpoint.accept()
+        );
+        let _client = client?;
+        let peer = accepted
+            .ok_or("authenticated worker connection was not accepted")?
+            .peer;
+        assert_eq!(peer.certificate.as_ref(), Some(&issued.serial));
+        assert_eq!(peer.instance.as_ref(), Some(&instance));
+        assert_ne!(peer.certificate, previous);
+        previous = peer.certificate;
+    }
+    Ok(())
 }
 
 #[tokio::test]

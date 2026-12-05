@@ -19,8 +19,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::num::NonZeroU32;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures::stream::{self, BoxStream};
@@ -39,11 +39,13 @@ use gang_scheduler::{
     WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
     WorkerFailureDetail, WorkerKey, WorkerRegistration,
 };
-use gang_spi::{InputHydration, InputSource, WorkerCacheStats};
+use gang_spi::{Authenticated, InputHydration, InputSource, PortError, WorkerCacheStats};
 use gang_types::{
-    ActionEnvironment, ActionResources, AttemptId, Bytes, FleetName, InstanceId, NonZeroBytes,
-    NonZeroDuration, WorkerId,
+    ActionEnvironment, ActionResources, AttemptId, Bytes, Ec2InstanceArn, FleetName, InstanceId,
+    NonZeroBytes, NonZeroDuration, WorkerId,
 };
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -288,6 +290,8 @@ impl WorkerService for WorkerGrpcService {
         &self,
         request: Request<Streaming<proto::WorkerMessage>>,
     ) -> Result<Response<Self::ConnectStream>, Status> {
+        let caller = request.extensions().get::<Authenticated>().cloned();
+        let bound_instance = request.extensions().get::<Ec2InstanceArn>().cloned();
         let mut inbound = request.into_inner();
         let first_frame = self
             .clock
@@ -320,10 +324,14 @@ impl WorkerService for WorkerGrpcService {
             }
         };
 
+        let retirement = register_proto.retirement;
+        let mut register_proto = register_proto;
+        let admission = register_proto.admission.take();
         let registration = parse_register_frame(register_proto)?;
+        let proof = authenticate_instance(caller.as_ref(), bound_instance, &registration.instance)?;
         let registered = self
             .controller
-            .register_worker(registration)
+            .register_session(registration, retirement, admission, proof)
             .await
             .map_err(map_register_error)?;
 
@@ -349,6 +357,7 @@ impl WorkerService for WorkerGrpcService {
             kind: Some(ControllerKind::Registered(proto::Registered {
                 worker_id: registered.worker_id.as_str().to_owned(),
                 keepalive_interval: Some(duration_to_proto(self.config.keepalive_interval.get())),
+                leader_epoch: registered.leader_epoch,
             })),
         };
 
@@ -547,37 +556,64 @@ async fn dispatch_inbound_frame(
                 .map_err(|_| InboundError::ControllerClosed)
         }
         WorkerKind::KeepAlive(keep_alive) => {
-            let cache = keep_alive.cache.map(cache_stats_from_proto);
-            let memory_capacity = keep_alive.memory_capacity.map(Bytes::new);
-            let inflight = keep_alive
-                .inflight
-                .into_iter()
-                .map(|update| {
-                    Ok(gang_scheduler::AttemptUsageUpdate {
-                        attempt_id: parse_attempt_id(update.attempt, "AttemptUsageUpdate.attempt")?,
-                        cpu_millicores: update.observed_cpu_millicores,
-                        memory: Bytes::new(update.working_set_memory_bytes),
-                    })
-                })
-                .collect::<Result<Vec<_>, InboundError>>()?;
-            controller
-                .worker_event(
-                    worker_key,
-                    WorkerEvent::KeepAlive {
-                        cache,
-                        memory_capacity,
-                        load: keep_alive.load.map(worker_load),
-                        inflight,
-                    },
-                )
-                .await
-                .map_err(|_| InboundError::ControllerClosed)
+            dispatch_keep_alive(keep_alive, controller, worker_key).await
         }
         WorkerKind::GoingAway(_) => controller
             .worker_event(worker_key, WorkerEvent::GoingAway)
             .await
             .map_err(|_| InboundError::ControllerClosed),
+        WorkerKind::Retired(acknowledgment) => controller
+            .worker_retired(worker_key, acknowledgment)
+            .await
+            .map_err(|_| InboundError::ControllerClosed),
     }
+}
+
+async fn dispatch_keep_alive(
+    keep_alive: proto::KeepAlive,
+    controller: &ControllerHandle,
+    worker_key: WorkerKey,
+) -> Result<(), InboundError> {
+    let evacuation = match keep_alive.evacuation() {
+        proto::EvacuationReason::Unspecified => None,
+        proto::EvacuationReason::RebalanceRecommendation => {
+            Some(gang_spi::WorkerEvacuation::RebalanceRecommendation)
+        }
+        proto::EvacuationReason::SpotInterruption => {
+            Some(gang_spi::WorkerEvacuation::SpotInterruption)
+        }
+    };
+    let cache = keep_alive.cache.map(cache_stats_from_proto);
+    let memory_capacity = keep_alive.memory_capacity.map(Bytes::new);
+    let inflight = keep_alive
+        .inflight
+        .into_iter()
+        .map(|update| {
+            Ok(gang_scheduler::AttemptUsageUpdate {
+                attempt_id: parse_attempt_id(update.attempt, "AttemptUsageUpdate.attempt")?,
+                cpu_millicores: update.observed_cpu_millicores,
+                memory: Bytes::new(update.working_set_memory_bytes),
+            })
+        })
+        .collect::<Result<Vec<_>, InboundError>>()?;
+    if evacuation.is_some() || keep_alive.admission.is_some() {
+        controller
+            .report_worker_admission(worker_key, evacuation, keep_alive.admission)
+            .await
+            .map_err(|_| InboundError::ControllerClosed)?;
+    }
+    controller
+        .worker_event(
+            worker_key,
+            WorkerEvent::KeepAlive {
+                cache,
+                memory_capacity,
+                load: keep_alive.load.map(worker_load),
+                inflight,
+            },
+        )
+        .await
+        .map_err(|_| InboundError::ControllerClosed)
 }
 
 fn worker_load(load: proto::WorkerLoad) -> gang_scheduler::WorkerLoadSnapshot {
@@ -642,6 +678,42 @@ fn parse_reported_completion(
         });
     }
     Ok(parsed)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("worker certificate does not identify the registered instance")]
+struct WorkerInstanceMismatch;
+
+pub(crate) fn authenticate_instance(
+    caller: Option<&Authenticated>,
+    bound_instance: Option<Ec2InstanceArn>,
+    instance: &InstanceId,
+) -> Result<Option<(Ec2InstanceArn, Timestamp)>, Status> {
+    let Some(caller) = caller else {
+        return Ok(None);
+    };
+    match (bound_instance, caller.valid_until) {
+        (Some(arn), Some(expires)) if arn.instance() == instance => Ok(Some((arn, expires))),
+        (Some(_), _) => {
+            static MISMATCHES: LazyLock<Counter<u64>> = LazyLock::new(|| {
+                opentelemetry::global::meter("gang.control")
+                    .u64_counter("gang.control.worker.identity_mismatches")
+                    .build()
+            });
+            MISMATCHES.add(1, &[KeyValue::new("reason", "register")]);
+            tracing::warn!("worker registration rejected: invalid instance proof");
+            Err(Status::permission_denied(
+                WorkerInstanceMismatch.to_string(),
+            ))
+        }
+        (None, _) => {
+            tracing::info!(
+                unbound_worker_sessions = 1,
+                "worker may serve without retirement authority"
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn parse_register_frame(reg: proto::Register) -> Result<WorkerRegistration, Status> {
@@ -716,6 +788,13 @@ fn parse_resources(
 pub(crate) fn map_register_error(err: ControllerRegisterError) -> Status {
     match err {
         ControllerRegisterError::Closed => Status::unavailable("controller is shutting down"),
+        ControllerRegisterError::Admission(PortError::Rejected { .. }) => {
+            Status::permission_denied("worker admission rejected")
+        }
+        ControllerRegisterError::Admission(error) => {
+            tracing::debug!(%error, "worker admission unavailable");
+            Status::unavailable("worker admission unavailable")
+        }
         ControllerRegisterError::Register(RegisterError::HandingOff) => {
             Status::failed_precondition("controller is handing off leadership")
         }
@@ -1054,6 +1133,42 @@ mod tests {
             sample.higher_tier_cpu,
             Some(gang_scheduler::HigherTierCpuLoad::new(gate, interactive))
         );
+    }
+
+    #[test]
+    fn bound_worker_cannot_register_another_instance() -> gang_testkit::TestResult {
+        let instance = gang_types::Ec2InstanceArn::try_from(
+            "arn:aws:ec2:us-east-1:123456789012:instance/i-1234abcd",
+        )?;
+        let identity = gang_types::Identity::new(
+            gang_types::ProviderName::try_new("aws")?,
+            gang_types::Principal::try_new("arn:aws:iam::123456789012:role/worker")?,
+        );
+        let expires = gang_clock::Timestamp::from_unix_millis(10_000);
+        let caller = gang_spi::Authenticated {
+            identity: std::sync::Arc::new(identity),
+            valid_until: Some(expires),
+        };
+        let foreign = gang_types::InstanceId::try_new("i-8765abcd")?;
+        assert_eq!(
+            super::authenticate_instance(Some(&caller), Some(instance.clone()), &foreign)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            super::authenticate_instance(Some(&caller), None, &foreign)?,
+            None
+        );
+        assert_eq!(
+            super::authenticate_instance(
+                Some(&caller),
+                Some(instance.clone()),
+                instance.instance()
+            )?,
+            Some((instance, expires))
+        );
+        Ok(())
     }
 
     #[test]
@@ -1589,6 +1704,8 @@ mod tests {
             }),
             max_inflight: 4,
             single_use: false,
+            retirement: false,
+            admission: None,
             environment: Some(proto::ActionEnvironment {
                 identity: "host:test".to_owned(),
             }),

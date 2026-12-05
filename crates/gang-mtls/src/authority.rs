@@ -6,8 +6,8 @@ use der::Decode;
 use gang_clock::{Clock, Timestamp};
 use gang_spi::{CertificateSignerPort, SignatureAlgorithm};
 use gang_types::{
-    CertSerial, CertificatePem, CertificateRequestPem, NonZeroDuration, Principal, ProviderName,
-    TrustDomain,
+    CertSerial, CertificatePem, CertificateRequestPem, Ec2InstanceArn, NonZeroDuration, Principal,
+    ProviderName, TrustDomain,
 };
 use p256::ecdsa::VerifyingKey;
 use spki::SubjectPublicKeyInfoOwned;
@@ -112,6 +112,7 @@ impl<S: CertificateSignerPort, C: Clock> CertificateAuthority<S, C> {
             &profile::key_identifier(&csr.public_key),
             &self.key_id,
             &spiffe_id,
+            request.instance,
         )?;
         self.issue(
             window,
@@ -188,6 +189,8 @@ pub struct ClientCertificateRequest<'a> {
     pub provider: &'a ProviderName,
     /// The authenticated principal the certificate is issued to.
     pub principal: &'a Principal,
+    /// Verified EC2 instance to bind alongside the principal.
+    pub instance: Option<&'a Ec2InstanceArn>,
     /// How long the certificate remains valid after issuance.
     pub lifetime: NonZeroDuration,
 }
@@ -268,6 +271,7 @@ mod tests {
                 csr: &csr,
                 provider: &provider,
                 principal: &principal,
+                instance: None,
                 lifetime: NonZeroDuration::from_hours(1),
             })
             .await

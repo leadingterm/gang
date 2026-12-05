@@ -1,6 +1,6 @@
 # ADR-22: Warm pools hold stopped standby instances
 
-Status: Accepted. Builds on ADR-11 and ADR-23.
+Status: Accepted for warm launches. [ADR-65](adr-65-fleet-retirement.md) supersedes reuse on scale-in.
 
 ## Context
 - A fleet may keep stopped instances in an EC2 Auto Scaling warm pool. Scale-out starts them first; scale-in stops them.

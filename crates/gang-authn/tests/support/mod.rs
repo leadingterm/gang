@@ -12,7 +12,9 @@ use gang_spi::{
     IssuedCertRecord, IssuedCertificate, Peer, PortError, Rejection, StateRepositoryPort, Subject,
 };
 use gang_testkit::{FakeRepository, TestSigner};
-use gang_types::{CertSerial, CertificatePem, Identity, Principal, Proof, ProviderName, Url};
+use gang_types::{
+    CertSerial, CertificatePem, Ec2InstanceArn, Identity, Principal, Proof, ProviderName, Url,
+};
 use http::HeaderMap;
 use http::header::{AUTHORIZATION, HeaderValue};
 use parking_lot::Mutex;
@@ -31,10 +33,12 @@ pub struct TestHost {
     signer: TestSigner,
     providers: Mutex<BTreeSet<ProviderName>>,
     proofs: Mutex<BTreeMap<(ProviderName, String), Principal>>,
+    instances: Mutex<BTreeMap<(ProviderName, String), Ec2InstanceArn>>,
     revoked: Mutex<BTreeSet<Identity>>,
     rejecting: AtomicBool,
     next_serial: AtomicU64,
     authority: Mutex<Vec<(Identity, Duration)>>,
+    authority_instances: Mutex<Vec<Option<Ec2InstanceArn>>>,
 }
 
 impl TestHost {
@@ -54,10 +58,12 @@ impl TestHost {
             signer: TestSigner::authority().expect("the authority seed is a valid scalar"),
             providers: Mutex::new(BTreeSet::new()),
             proofs: Mutex::new(BTreeMap::new()),
+            instances: Mutex::new(BTreeMap::new()),
             revoked: Mutex::new(BTreeSet::new()),
             rejecting: AtomicBool::new(false),
             next_serial: AtomicU64::new(0),
             authority: Mutex::new(Vec::new()),
+            authority_instances: Mutex::new(Vec::new()),
         }
     }
 
@@ -80,6 +86,14 @@ impl TestHost {
             .insert((provider, proof.to_owned()), principal);
     }
 
+    pub fn accept_ec2_proof(&self, provider: &str, proof: &str, principal: &str, instance: &str) {
+        self.accept_proof(provider, proof, principal);
+        self.instances.lock().insert(
+            (ProviderName::try_new(provider).unwrap(), proof.to_owned()),
+            Ec2InstanceArn::try_from(instance).unwrap(),
+        );
+    }
+
     /// Makes every proof fail verification while `reject` is true.
     pub fn reject_proofs(&self, reject: bool) {
         self.rejecting.store(reject, Ordering::SeqCst);
@@ -94,6 +108,10 @@ impl TestHost {
     #[must_use]
     pub fn authority_requests(&self) -> Vec<(Identity, Duration)> {
         self.authority.lock().clone()
+    }
+
+    pub fn authority_instances(&self) -> Vec<Option<Ec2InstanceArn>> {
+        self.authority_instances.lock().clone()
     }
 
     /// How many times the authority's signer has been asked for its public key.
@@ -163,6 +181,24 @@ impl AuthenticationHost for TestHost {
         Ok(principal)
     }
 
+    async fn verify_ec2_instance(
+        &self,
+        provider: &ProviderName,
+        proof: &Proof,
+    ) -> Result<gang_spi::VerifiedEc2Worker, PortError> {
+        let principal = self.verify(provider, proof).await?;
+        let instance = self
+            .instances
+            .lock()
+            .get(&(provider.clone(), proof.expose().to_owned()))
+            .cloned()
+            .ok_or_else(|| PortError::refused(Rejection::InvalidProof))?;
+        Ok(gang_spi::VerifiedEc2Worker {
+            principal,
+            instance,
+        })
+    }
+
     async fn issue_certificate(
         &self,
         request: &AuthorityRequest<'_>,
@@ -170,6 +206,9 @@ impl AuthenticationHost for TestHost {
         self.authority
             .lock()
             .push((request.identity.clone(), request.lifetime.get()));
+        self.authority_instances
+            .lock()
+            .push(request.instance.cloned());
         let number = self.next_serial.fetch_add(1, Ordering::SeqCst) + 1;
         let serial = CertSerial::from_be_bytes(&number.to_be_bytes())
             .map_err(|error| PortError::backend(error.to_string()))?;

@@ -567,6 +567,10 @@ pub(crate) fn map_port_error(error: &PortError) -> Status {
             reason: Rejection::InvalidProof,
             ..
         } => Status::unauthenticated(error.to_string()),
+        PortError::Rejected {
+            reason: Rejection::WorkerRetiring,
+            ..
+        } => Status::failed_precondition(error.to_string()),
         PortError::Unsupported { .. } => Status::unimplemented(error.to_string()),
         PortError::Unavailable(_) => Status::unavailable(error.to_string()),
         PortError::Config(_) | PortError::Backend(_) => Status::internal(error.to_string()),
@@ -597,6 +601,10 @@ pub(crate) fn port_error_to_rpc_status(error: &PortError) -> RpcStatus {
             reason: Rejection::InvalidProof,
             ..
         } => RpcCode::Unauthenticated,
+        PortError::Rejected {
+            reason: Rejection::WorkerRetiring,
+            ..
+        } => RpcCode::FailedPrecondition,
         PortError::Unsupported { .. } => RpcCode::Unimplemented,
         PortError::Unavailable(_) => RpcCode::Unavailable,
         PortError::Config(_) | PortError::Backend(_) => RpcCode::Internal,
