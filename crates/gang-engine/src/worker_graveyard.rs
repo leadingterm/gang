@@ -129,17 +129,32 @@ pub(crate) struct ScopeRetirement<'a> {
 
 impl ScopeRetirement<'_> {
     pub(crate) async fn finish(mut self, clock: &dyn Clock) -> Result<(), gang_os::PathIo> {
-        if let Some(job) = self.job.as_mut()
-            && drain_scope(
-                self.pool.completion_drain,
-                self.pool.removal_poll,
-                clock,
-                || job.reclaim(),
-            )
-            .await?
-                != Removal::Busy
+        let Some(job) = self.job.as_mut() else {
+            return Ok(());
+        };
+        match drain_scope(
+            self.pool.completion_drain,
+            self.pool.removal_poll,
+            clock,
+            || job.reclaim(),
+        )
+        .await
         {
-            self.job = None;
+            Ok(()) => self.job = None,
+            Err(ScopeDrainError::Reclaim(error)) => return Err(error),
+            Err(ScopeDrainError::Busy) => {
+                return Err(gang_os::PathIo::new(
+                    "drain action cgroup",
+                    &job.path,
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "scope still populated after {:?}",
+                            self.pool.completion_drain
+                        ),
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -153,21 +168,25 @@ impl Drop for ScopeRetirement<'_> {
     }
 }
 
+enum ScopeDrainError {
+    Reclaim(gang_os::PathIo),
+    Busy,
+}
+
 async fn drain_scope(
     timeout: Duration,
     poll: NonZeroDuration,
     clock: &dyn Clock,
     mut reclaim: impl FnMut() -> Result<Removal, gang_os::PathIo>,
-) -> Result<Removal, gang_os::PathIo> {
+) -> Result<(), ScopeDrainError> {
     let deadline = clock.monotonic() + timeout;
     loop {
-        match reclaim()? {
-            Removal::Busy => {}
-            removed => return Ok(removed),
+        if reclaim().map_err(ScopeDrainError::Reclaim)? != Removal::Busy {
+            return Ok(());
         }
         let remaining = deadline.saturating_duration_since(clock.monotonic());
         if remaining.is_zero() {
-            return Ok(Removal::Busy);
+            return Err(ScopeDrainError::Busy);
         }
         clock.sleep(remaining.min(poll.get())).await;
     }
@@ -741,10 +760,10 @@ mod tests {
         }));
         assert!(futures::poll!(ready.as_mut()).is_pending());
         clock.advance(Duration::from_millis(10));
-        assert_eq!(
-            futures::poll!(ready.as_mut()).map(|result| result.unwrap()),
-            std::task::Poll::Ready(Removal::Removed)
-        );
+        assert!(matches!(
+            futures::poll!(ready.as_mut()),
+            std::task::Poll::Ready(Ok(()))
+        ));
 
         let mut busy = std::pin::pin!(drain_scope(timeout, poll, &clock, || Ok(Removal::Busy)));
         assert!(futures::poll!(busy.as_mut()).is_pending());
@@ -753,9 +772,12 @@ mod tests {
         clock.advance(Duration::from_millis(4));
         assert!(futures::poll!(busy.as_mut()).is_pending());
         clock.advance(Duration::from_millis(1));
-        assert_eq!(
-            futures::poll!(busy.as_mut()).map(|result| result.unwrap()),
-            std::task::Poll::Ready(Removal::Busy)
+        assert!(
+            matches!(
+                futures::poll!(busy.as_mut()),
+                std::task::Poll::Ready(Err(ScopeDrainError::Busy))
+            ),
+            "an attempt must not proceed to output capture while its scope remains busy"
         );
         Ok(())
     }
