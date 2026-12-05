@@ -1,5 +1,11 @@
+use std::collections::BTreeSet;
 use std::fmt;
+use std::fs;
+use std::io;
+use std::os::fd::AsRawFd as _;
+use std::path::PathBuf;
 
+use rustix::fs::{Dir, Mode, OFlags};
 use tokio::sync::mpsc;
 use tracing::Event;
 use tracing::field::{Field, Visit};
@@ -31,6 +37,49 @@ pub(crate) struct Snapshot {
 pub(crate) fn descriptor_count(pid: u32) -> std::io::Result<usize> {
     std::fs::read_dir(format!("/proc/{pid}/fd"))?
         .try_fold(0, |count, entry| entry.map(|_| count + 1))
+}
+
+pub(crate) struct DescriptorSnapshot(BTreeSet<(i32, PathBuf)>);
+
+impl DescriptorSnapshot {
+    pub(crate) fn capture() -> io::Result<Self> {
+        let directory = rustix::fs::open(
+            "/proc/self/fd",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut entries = Dir::new(directory)?;
+        let observer = entries.fd()?.as_raw_fd();
+        let mut descriptors = BTreeSet::new();
+        for entry in &mut entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let Ok(number) = name.parse::<i32>() else {
+                continue;
+            };
+            if number == observer {
+                continue;
+            }
+            match fs::read_link(format!("/proc/self/fd/{number}")) {
+                Ok(target) => {
+                    descriptors.insert((number, target));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Self(descriptors))
+    }
+
+    pub(crate) fn assert_no_new(&self, baseline: &Self) {
+        let unexpected: Vec<_> = self.0.difference(&baseline.0).collect();
+        assert!(
+            unexpected.is_empty(),
+            "worker retained new descriptors: {unexpected:?}"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

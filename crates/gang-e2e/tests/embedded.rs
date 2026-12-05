@@ -4739,12 +4739,12 @@ async fn lazy_vfs_vm_outputs_and_eio() -> TestResult {
         vfs_resources::after_overlap(&mut resource_events, startup).await?;
         assert_eq!(overlap.marker_fetches.load(Ordering::Relaxed), 2, "expected one upstream fetch for each cold marker");
         let mut resources = ResourceProof { events: &mut resource_events, baseline: startup };
-        let worker_descriptors = vfs_resources::descriptor_count(std::process::id())?;
+        let worker_descriptors = vfs_resources::DescriptorSnapshot::capture()?;
         let warm = run_action(&channel, &first.digest).await?;
         assert_eq!(warm.result.as_ref().map(|result| result.exit_code), Some(0), "warm execution: {warm:?}");
         resources.settled().await?;
         assert_eq!(overlap.marker_fetches.load(Ordering::Relaxed), 2, "warm execution fetched its marker again");
-        assert_eq!(vfs_resources::descriptor_count(std::process::id())?, worker_descriptors, "warm execution left worker descriptors open");
+        vfs_resources::DescriptorSnapshot::capture()?.assert_no_new(&worker_descriptors);
         assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
         assert_eq!(overlap.inherited_reads.load(Ordering::Relaxed), 0, "warm upload read unchanged input content");
         for (digest, marker, response) in [(&first.digest, "first-marker", first_result), (&second.digest, "second-marker", second_result)] {
@@ -4885,10 +4885,11 @@ async fn assert_vfs_pressure(
 ) -> TestResult {
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncWriteExt as _;
-    use vfs_resources::descriptor_count;
+    use vfs_resources::{DescriptorSnapshot, descriptor_count};
 
     upload_blobs(channel, action.blobs).await?;
     let worker = std::process::id();
+    let worker_descriptors = DescriptorSnapshot::capture()?;
     let worker_baseline = descriptor_count(worker)?;
     let execution = run_action(channel, &action.digest);
     tokio::pin!(execution);
@@ -4935,11 +4936,7 @@ async fn assert_vfs_pressure(
         "mmap pressure: {response:?}"
     );
     resources.settled().await?;
-    assert_eq!(
-        descriptor_count(worker)?,
-        worker_baseline,
-        "mmap pressure leaked worker descriptors"
-    );
+    DescriptorSnapshot::capture()?.assert_no_new(&worker_descriptors);
     assert!(
         !Path::new(&format!("/proc/{supervisor}/fd")).exists(),
         "mmap pressure supervisor was not reaped"

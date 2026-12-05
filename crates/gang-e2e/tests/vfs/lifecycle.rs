@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tonic::Code;
 use tonic::transport::Channel;
 
-use super::resources::{ResourceProof, descriptor_count};
+use super::resources::{DescriptorSnapshot, ResourceProof, descriptor_count};
 use super::status::Receipt;
 use crate::{TestAction, TestResult, VfsFault};
 
@@ -27,11 +27,11 @@ pub(crate) async fn run(
     [action, cancelled]: [TestAction; 2],
 ) -> TestResult {
     let mountinfo = std::fs::read("/proc/self/mountinfo")?;
-    let worker_descriptors = descriptor_count(std::process::id())?;
+    let worker_descriptors = DescriptorSnapshot::capture()?;
     kill_supervisor(channel, work, fault, receipts, resources, attempts, action).await?;
-    assert_cleanup(work, &mountinfo, worker_descriptors)?;
+    assert_cleanup(work, &mountinfo, &worker_descriptors)?;
     cancel_attempt(channel, work, fault, receipts, resources, cancelled).await?;
-    assert_cleanup(work, &mountinfo, worker_descriptors)
+    assert_cleanup(work, &mountinfo, &worker_descriptors)
 }
 
 async fn kill_supervisor(
@@ -153,13 +153,17 @@ fn assert_reaped(pid: Pid) {
     );
 }
 
-fn assert_cleanup(work: &Path, mountinfo: &[u8], worker_descriptors: usize) -> TestResult {
+fn assert_cleanup(
+    work: &Path,
+    mountinfo: &[u8],
+    worker_descriptors: &DescriptorSnapshot,
+) -> TestResult {
     assert!(
         supervisors(work)?.is_empty(),
         "worker left a supervisor running"
     );
     assert_eq!(std::fs::read("/proc/self/mountinfo")?, mountinfo);
-    assert_eq!(descriptor_count(std::process::id())?, worker_descriptors);
+    DescriptorSnapshot::capture()?.assert_no_new(worker_descriptors);
     Ok(())
 }
 
