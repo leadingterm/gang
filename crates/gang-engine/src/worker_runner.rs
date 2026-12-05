@@ -694,18 +694,7 @@ async fn run_attempt_inner<K: Clock>(
     if let (Some(registry), Some(pid)) = (sampler, wrapper.child.id()) {
         registry.set_pgid(&spec.attempt, pid);
     }
-    let pipes = WrapperPipes {
-        stdout: capture_pipe(
-            wrapper.child.stdout.take(),
-            spec.max_output_bytes,
-            dirs.attempt_dir.join("stdout"),
-        ),
-        stderr: capture_pipe(
-            wrapper.child.stderr.take(),
-            spec.max_output_bytes,
-            dirs.attempt_dir.join("stderr"),
-        ),
-    };
+    let pipes = WrapperPipes::capture(&mut wrapper.child, spec.max_output_bytes, &dirs.attempt_dir);
 
     let kill_reason = match supervise_child(wrapper, spec, started, clock, &kill_waiter).await {
         Ok(outcome) => outcome,
@@ -754,6 +743,15 @@ async fn run_attempt_inner<K: Clock>(
 struct WrapperPipes {
     stdout: Option<PipeTask>,
     stderr: Option<PipeTask>,
+}
+
+impl WrapperPipes {
+    fn capture(child: &mut Child, limit: usize, attempt_dir: &Path) -> Self {
+        Self {
+            stdout: capture_pipe(child.stdout.take(), limit, attempt_dir.join("stdout")),
+            stderr: capture_pipe(child.stderr.take(), limit, attempt_dir.join("stderr")),
+        }
+    }
 }
 
 struct WrapperOutput {
@@ -2719,6 +2717,7 @@ mod tests {
                 cleanup: gang_spi::CgroupCleanup::default(),
                 completion_drain: Duration::ZERO,
                 removal_poll: NonZeroDuration::from_millis(1),
+                task_scopes: None,
             };
             fs::create_dir(&pool.cgroup)?;
             let graveyard = Graveyard::open(
