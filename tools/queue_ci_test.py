@@ -65,7 +65,12 @@ class QueueCiTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "output"
             self.assertEqual(queue_ci.main(["--sha", SHA, "--github-output", str(path), "--require-working-sets"], self.api), 0)
-            self.assertEqual(path.read_text(), f"run-id=1\ntree-sha={TREE}\nx86-working-set-artifact-ids=3,4,5,6,7\narm-working-set-artifact-ids=8,9,10\n")
+            self.assertEqual(
+                path.read_text(),
+                f"run-id=1\ntree-sha={TREE}\nx86-working-set-artifact-ids=3,4,5,6,7\n"
+                "arm-working-set-artifact-ids=8,9\nx86-opt-working-set-artifact-id=10\n"
+                "arm-opt-working-set-artifact-id=11\n",
+            )
         self.assertEqual(self.select().x86_working_set_artifact_ids, ())
 
     def test_invalid_sha_and_ancestry(self):
@@ -149,9 +154,9 @@ class QueueCiTest(unittest.TestCase):
         self.api.artifacts[1].append({"name": queue_ci.DARWIN, "id": 12, "expired": False})
         self.rejected()
 
-    def test_arm_working_sets_missing_or_duplicate_fail_closed(self):
+    def test_working_sets_missing_or_duplicate_fail_closed(self):
         original = copy.deepcopy(self.api.artifacts[1])
-        for name in queue_ci.ARM_WORKING:
+        for name in queue_ci.WORKING:
             with self.subTest(name=name):
                 self.api.artifacts[1] = [artifact for artifact in copy.deepcopy(original) if artifact["name"] != name]
                 self.rejected()

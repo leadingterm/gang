@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the real import shell boundary with fake AWS subprocesses. Bash and coreutils
-# come from the pinned test PATH; jq and zstd are declared runfiles from the pinned devShell repo.
+# come from the test environment; jq and zstd are pinned Bazel runfiles.
 set -euo pipefail
 
 case "$IMPORT_IMAGE" in
@@ -11,10 +11,15 @@ case "$IMPORT_JQ" in
   /*) jq_path="$IMPORT_JQ" ;;
   *) jq_path="$PWD/$IMPORT_JQ" ;;
 esac
-tool_dir=$(dirname -- "$jq_path")
+case "$IMPORT_ZSTD" in
+  /*) zstd_path="$IMPORT_ZSTD" ;;
+  *) zstd_path="$PWD/$IMPORT_ZSTD" ;;
+esac
 fixtures="$TEST_TMPDIR/fixtures"
 mkdir -p "$fixtures"
-PATH="$fixtures:$tool_dir:$PATH"
+ln -s "$jq_path" "$fixtures/jq"
+ln -s "$zstd_path" "$fixtures/zstd"
+PATH="$fixtures:$PATH"
 export PATH
 
 cat >"$fixtures/coldsnap" <<'COLDSNAP'

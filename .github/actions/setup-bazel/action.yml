@@ -1,19 +1,24 @@
 name: Set up Bazel
-description: >-
-  Configure Bazel for this runner and restore the disk and repository archive caches that
-  .github/actions/save-bazel-cache saved (docs/SPECIFICATION.md 7.1). Runs after
-  .github/actions/setup-nix.
+description: Configure Bazel and restore the trusted architecture/mode working set after setup-nix.
 inputs:
   cache-job:
     description: Shared cache identity (defaults to the current job).
     default: ''
   restore-only:
-    description: Restore without saving a cache.
+    description: Disable publication even on the default branch.
     default: 'false'
+  lookup-only:
+    description: Check for a compatible baseline without downloading it.
+    default: 'false'
+  compilation-mode:
+    description: Bazel compilation mode (fastbuild for checks, opt for release bundles).
+    default: fastbuild
+  local-cpus:
+    description: Local Bazel CPU slots for fastbuild checks; opt always uses two.
+    default: '2'
 runs:
   using: composite
   steps:
-    # Pull requests save under their merge ref; default-branch snapshots use a run-specific key.
     - name: Name the Bazel caches
       id: name
       shell: bash
@@ -21,115 +26,103 @@ runs:
         CACHE_JOB: ${{ inputs.cache-job || github.job }}
         OS: ${{ runner.os }}
         ARCH: ${{ runner.arch }}
+        COMPILATION_MODE: ${{ inputs.compilation-mode }}
         INPUTS: ${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'flake.lock') }}
-        EVENT: ${{ github.event_name }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        SHA: ${{ github.sha }}
         RUN: ${{ github.run_id }}-${{ github.run_attempt }}
       run: |
-        platform="bazel-v3-$CACHE_JOB-$OS-$ARCH"
-        scope=default
-        suffix=$RUN
-        if [[ $EVENT == pull_request ]]; then
-          scope="pr${PR_NUMBER}"
-          suffix=$SHA
-        fi
+        case "$COMPILATION_MODE" in
+          fastbuild) config=ci ;;
+          opt) config=release ;;
+          *) printf 'Unsupported Bazel compilation mode: %s\n' "$COMPILATION_MODE" >&2; exit 2 ;;
+        esac
+        prefix="bazel-v3-$CACHE_JOB-$OS-$ARCH-$COMPILATION_MODE-default-"
         {
           echo "BAZEL_DISK_CACHE=$HOME/.cache/bazel-disk"
           echo "BAZEL_REPOSITORY_CACHE=$HOME/.cache/bazel-repository"
-          echo "BAZEL_DISK_CACHE_KEY=$platform-$scope-$INPUTS-$suffix"
+          echo "BAZEL_CACHE_SNAPSHOT=$HOME/.cache/bazel-snapshot"
+          echo "BAZEL_DISK_CACHE_KEY=$prefix$INPUTS-$RUN"
+          echo "BAZEL_CACHE_PREFIX=$prefix"
           echo "BAZEL_CACHE_JOB=$CACHE_JOB"
-          echo "BAZEL_DISK_CACHE_EPOCH=$RUNNER_TEMP/bazel-disk-cache-epoch"
+          echo "BAZEL_CONFIG=$config"
         } >> "$GITHUB_ENV"
-        {
-          echo "default-inputs=$platform-default-$INPUTS-"
-          echo "default=$platform-default-"
-          echo "pr-inputs=$platform-pr${PR_NUMBER}-$INPUTS-"
-          echo "pr=$platform-pr${PR_NUMBER}-"
-        } >> "$GITHUB_OUTPUT"
-    # The runner's home rc, read by every Bazel command of the job, nested ones included. Actions run
-    # without HOME, so zig's default cache /tmp/zig-cache would live in the sandbox's per-action /tmp
-    # and every C compile and link would rebuild the C runtimes: zig gets one persistent directory,
-    # writable inside the sandbox.
+        echo "default-inputs=$prefix$INPUTS-" >> "$GITHUB_OUTPUT"
+    # The generated Zig wrapper uses /tmp/zig-cache on Linux and /var/tmp/zig-cache on Darwin.
+    # Keep that runner-owned directory writable and shared across local action sandboxes.
+    # The opt EC2 compile alone used 10.1 GiB on the 16 GB runner; limit opt to two slots.
     - name: Configure Bazel for this runner
       shell: bash
+      env:
+        OS: ${{ runner.os }}
+        LOCAL_CPUS: ${{ inputs.local-cpus }}
       run: |
-        zig_cache=/var/tmp/zig-cache
+        case "$LOCAL_CPUS" in
+          2|3|4) ;;
+          *) printf 'Unsupported local Bazel CPU slots: %s\n' "$LOCAL_CPUS" >&2; exit 2 ;;
+        esac
+        if [[ $BAZEL_CONFIG == release ]]; then LOCAL_CPUS=2; fi
+        zig_cache=/tmp/zig-cache
+        if [[ $OS == macOS ]]; then zig_cache=/var/tmp/zig-cache; fi
         mkdir -p "$zig_cache"
         cat > "$HOME/.bazelrc" <<EOF
-        build --config=ci
+        build --config=$BAZEL_CONFIG
         build --config=local
+        build --local_resources=cpu=$LOCAL_CPUS
         build --disk_cache=$BAZEL_DISK_CACHE
         build --repository_cache=$BAZEL_REPOSITORY_CACHE
-        build --repo_env=HERMETIC_CC_TOOLCHAIN_CACHE_PREFIX=$zig_cache
         build --sandbox_writable_path=$zig_cache
         EOF
-    # Only canonical Linux architecture caches use shared storage; other jobs keep local caches.
-    # On PRs, layer the PR working set over the default-branch baseline.
-    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      id: base
-      if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && github.event_name == 'pull_request'
-      with:
-        path: |
-          ${{ env.BAZEL_DISK_CACHE }}
-          ${{ env.BAZEL_REPOSITORY_CACHE }}/content_addressable
-        key: ${{ steps.name.outputs.default-inputs }}baseline
-        restore-keys: |
-          ${{ steps.name.outputs.default-inputs }}
-          ${{ steps.name.outputs.default }}
-    - name: Record trusted Bazel baseline
-      if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && github.event_name == 'pull_request'
-      shell: bash
-      run: |
-        manifest="$RUNNER_TEMP/bazel-base-manifest"
-        nix develop -c tools/ci-cache.sh manifest "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" > "$manifest"
-        echo "BAZEL_BASE_MANIFEST=$manifest" >> "$GITHUB_ENV"
-    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      id: pr
-      if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && github.event_name == 'pull_request'
-      env:
-        TAR_OPTIONS: --skip-old-files
-      with:
-        path: |
-          ${{ env.BAZEL_DISK_CACHE }}
-          ${{ env.BAZEL_REPOSITORY_CACHE }}/content_addressable
-        key: ${{ env.BAZEL_DISK_CACHE_KEY }}
-        restore-keys: |
-          ${{ steps.name.outputs.pr-inputs }}
-          ${{ steps.name.outputs.pr }}
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: restore
-      if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && github.event_name != 'pull_request'
+      if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64'))
       with:
-        path: |
-          ${{ env.BAZEL_DISK_CACHE }}
-          ${{ env.BAZEL_REPOSITORY_CACHE }}/content_addressable
+        path: ${{ env.BAZEL_CACHE_SNAPSHOT }}
         key: ${{ env.BAZEL_DISK_CACHE_KEY }}
+        lookup-only: ${{ inputs.lookup-only }}
         restore-keys: |
           ${{ steps.name.outputs.default-inputs }}
-          ${{ steps.name.outputs.default }}
-    - name: Record restored Bazel cache
-      if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64'))
+          ${{ env.BAZEL_CACHE_PREFIX }}
+    - name: Verify the PR baseline ref
+      if: github.event_name == 'pull_request' && steps.restore.outputs.cache-matched-key != ''
       shell: bash
       env:
-        BASE_PRESENT: ${{ steps.base.outputs.cache-matched-key != '' }}
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
       run: |
+        inventory=$(gh api "repos/$GH_REPO/actions/caches?key=$RESTORED_KEY&per_page=100" --paginate)
+        if ! jq -es --arg key "$RESTORED_KEY" --arg ref "refs/heads/$DEFAULT_BRANCH" '
+          [.[].actions_caches[] | select(.key == $key)] | length == 1 and .[0].ref == $ref
+        ' <<< "$inventory" >/dev/null; then
+          echo '::error::Restored Bazel cache is not uniquely scoped to the default branch'
+          exit 1
+        fi
+        echo "Bazel baseline verified: refs/heads/$DEFAULT_BRANCH $RESTORED_KEY" | tee -a "$GITHUB_STEP_SUMMARY"
+    - name: Record restored Bazel cache
+      if: inputs.lookup-only != 'true' && runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64'))
+      shell: bash
+      run: |
+        if [[ -d $BAZEL_CACHE_SNAPSHOT ]]; then
+          if [[ -d $BAZEL_CACHE_SNAPSHOT/disk ]]; then
+            mv -T -- "$BAZEL_CACHE_SNAPSHOT/disk" "$BAZEL_DISK_CACHE"
+          fi
+          if [[ -d $BAZEL_CACHE_SNAPSHOT/repository ]]; then
+            mv -T -- "$BAZEL_CACHE_SNAPSHOT/repository" "$BAZEL_REPOSITORY_CACHE"
+          fi
+          rmdir -- "$BAZEL_CACHE_SNAPSHOT"
+        fi
         manifest="$RUNNER_TEMP/bazel-restored-manifest"
         nix develop -c tools/ci-cache.sh manifest "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" > "$manifest"
+        printf 'Restored Bazel entries: '
+        nix develop -c tools/ci-cache.sh counts "$manifest"
         echo "BAZEL_RESTORED_MANIFEST=$manifest" >> "$GITHUB_ENV"
-        echo "BAZEL_BASE_PRESENT=$BASE_PRESENT" >> "$GITHUB_ENV"
-    # Bazel refreshes used entries, allowing a successful job to export its working set.
     - name: Mark the start of the build
       shell: bash
       env:
-        SAVE: ${{ runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && steps.restore.outputs.cache-hit != 'true' && steps.pr.outputs.cache-hit != 'true' && inputs.restore-only != 'true' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
-        CURRENT_CACHE_HIT: ${{ steps.restore.outputs.cache-hit == 'true' || steps.pr.outputs.cache-hit == 'true' }}
+        SAVE: ${{ runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64')) && steps.restore.outputs.cache-hit != 'true' && inputs.restore-only != 'true' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
-        BASE_KEY: ${{ steps.base.outputs.cache-matched-key }}
-        PR_KEY: ${{ steps.pr.outputs.cache-matched-key }}
       run: |
         echo "BAZEL_DISK_CACHE_SAVE=$SAVE" >> "$GITHUB_ENV"
-        echo "BAZEL_CURRENT_CACHE_HIT=$CURRENT_CACHE_HIT" >> "$GITHUB_ENV"
-        echo "Bazel caches restored: base=${BASE_KEY:-none}, PR=${PR_KEY:-none}, current=${RESTORED_KEY:-none}" >> "$GITHUB_STEP_SUMMARY"
+        echo "Bazel baseline restored: ${RESTORED_KEY:-none} (requested $BAZEL_DISK_CACHE_KEY)" | tee -a "$GITHUB_STEP_SUMMARY"
+        echo "BAZEL_BASELINE_KEY=$RESTORED_KEY" >> "$GITHUB_ENV"
         echo "BAZEL_DISK_CACHE_EPOCH_SECONDS=$(date +%s)" >> "$GITHUB_ENV"
-        touch "$BAZEL_DISK_CACHE_EPOCH"

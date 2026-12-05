@@ -19,13 +19,16 @@ yq -o=json '.' "$repo/.github/workflows/cache-promotion.yml" | jq -e '
   [.jobs.promote.steps[] | select(.name == "Promote Bazel cache")] as $merge |
   ($download | length == 1) and
   ($download[0].uses | startswith("actions/download-artifact@")) and
-  ($download[0].with["artifact-ids"] == "${{ needs.select.outputs[matrix.arch] }}") and
+  ($download[0].with["artifact-ids"] == "${{ needs.select.outputs[matrix.cache-set] }}") and
   ($download[0].with["run-id"] == "${{ needs.select.outputs.run-id }}") and
   ($download[0].with["github-token"] == "${{ github.token }}") and
   ($download[0].with["merge-multiple"] == false) and
   ($merge | length == 1) and
   ($merge[0].uses == "./.github/actions/save-bazel-cache") and
   ($merge[0].with.mode == "merge") and ($merge[0].with.prune == "true") and
+  ($merge[0].with["snapshot-budget"] == "${{ matrix.snapshot-budget }}") and
+  ([.jobs.promote.strategy.matrix.include[] | [.arch, .["cache-set"], .["compilation-mode"]]] | sort) ==
+  [["arm","arm","fastbuild"], ["arm","arm-opt","opt"], ["x86","x86","fastbuild"], ["x86","x86-opt","opt"]] and
   ($merge[0].with["merge-path"] == $download[0].with.path)
 ' >/dev/null
 cd "$repo"
@@ -56,12 +59,13 @@ setup_case() {
   export HOME="$case_dir/home" RUNNER_TEMP="$case_dir/runner"
   export BAZEL_DISK_CACHE="$HOME/.cache/bazel-disk"
   export BAZEL_REPOSITORY_CACHE="$HOME/.cache/bazel-repository"
+  export BAZEL_CACHE_SNAPSHOT="$HOME/.cache/bazel-snapshot"
   export GITHUB_OUTPUT="$case_dir/output" GITHUB_STEP_SUMMARY="$case_dir/summary"
   export GITHUB_ENV="$case_dir/env"
-  export MERGE_PATH="$case_dir/download" MODE=merge SNAPSHOT_BUDGET=1000000
-  export EVENT=pull_request BAZEL_CACHE_JOB=linux-x86_64 BAZEL_DISK_CACHE_KEY=test-key
+  export MERGE_PATH="$case_dir/download" SNAPSHOT_BUDGET=1000000
+  export BAZEL_DISK_CACHE_KEY=test-key
   export BAZEL_DISK_CACHE_EPOCH_SECONDS=1704067200
-  unset BAZEL_BASE_MANIFEST BAZEL_BASE_PRESENT BAZEL_ADDITIONAL_USED_MANIFEST BAZEL_RESTORED_MANIFEST
+  unset BAZEL_RESTORED_MANIFEST
   mkdir -p "$RUNNER_TEMP" "$BAZEL_DISK_CACHE/cas/00" \
     "$BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key3" \
     "$BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key4"
@@ -85,18 +89,19 @@ run_prepare() {
 }
 
 assert_snapshot() {
+  local disk="$BAZEL_CACHE_SNAPSHOT/disk" repository="$BAZEL_CACHE_SNAPSHOT/repository"
   [[ $(<"$GITHUB_OUTPUT") == $'has-snapshot=false\nhas-snapshot=true' ]]
-  cmp "$fixture/disk/ac/00/$key1" "$BAZEL_DISK_CACHE/ac/00/$key1"
+  cmp "$fixture/disk/ac/00/$key1" "$disk/ac/00/$key1"
   cmp "$fixture/repository/content_addressable/sha256/$key2/file" \
-    "$BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key2/file"
+    "$repository/content_addressable/sha256/$key2/file"
   cmp "$fixture/repository/content_addressable/sha256/$key2/id-test" \
-    "$BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key2/id-test"
-  [[ $(<"$BAZEL_DISK_CACHE/cas/00/$key3") == 'used restored CAS' ]]
-  [[ -f $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key3/file ]]
-  [[ -f $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key3/id-used ]]
-  [[ ! -e $BAZEL_DISK_CACHE/cas/00/$key4 ]]
-  [[ ! -e $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key4 ]]
-  [[ ! -e $BAZEL_DISK_CACHE/live-base ]]
+    "$repository/content_addressable/sha256/$key2/id-test"
+  [[ $(<"$disk/cas/00/$key3") == 'used restored CAS' ]]
+  [[ -f $repository/content_addressable/sha256/$key3/file ]]
+  [[ -f $repository/content_addressable/sha256/$key3/id-used ]]
+  [[ ! -e $disk/cas/00/$key4 ]]
+  [[ ! -e $repository/content_addressable/sha256/$key4 ]]
+  [[ ! -e $disk/live-base && -f $BAZEL_DISK_CACHE/live-base ]]
 }
 
 zero="$scratch/zero"
@@ -144,23 +149,8 @@ printf '%s\0' "disk/cas/00/$key5" >>"$five/download/bazel-working-set-x86-lint/u
 printf '%s\0' "repository/content_addressable/sha256/$key6/file" >>"$five/download/bazel-working-set-x86-4/used"
 run_prepare "$five"
 assert_snapshot
-[[ $(<"$BAZEL_DISK_CACHE/cas/00/$key5") == 'lint output' ]]
-[[ $(<"$BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key6/file") == 'shard output' ]]
-
-trusted="$scratch/trusted"
-mkdir -p "$trusted/download"
-cp -pR "$scratch/working-set/." "$trusted/download/"
-setup_case "$trusted"
-printf '%s\0' "disk/cas/00/$key3" \
-  "repository/content_addressable/sha256/$key3/file" >"$trusted/base"
-export BAZEL_BASE_MANIFEST="$trusted/base"
-bash -euo pipefail "$body"
-[[ $(<"$GITHUB_OUTPUT") == $'has-snapshot=false\nhas-snapshot=true' ]]
-[[ -f $BAZEL_DISK_CACHE/ac/00/$key1 ]]
-[[ -f $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key2/file ]]
-[[ ! -e $BAZEL_DISK_CACHE/cas/00/$key3 ]]
-[[ ! -e $BAZEL_REPOSITORY_CACHE/content_addressable/sha256/$key3 ]]
-[[ ! -e $BAZEL_DISK_CACHE/cas/00/$key4 ]]
+[[ $(<"$BAZEL_CACHE_SNAPSHOT/disk/cas/00/$key5") == 'lint output' ]]
+[[ $(<"$BAZEL_CACHE_SNAPSHOT/repository/content_addressable/sha256/$key6/file") == 'shard output' ]]
 
 metadata="$scratch/metadata"
 for child in shard-a shard-b; do
@@ -255,29 +245,20 @@ fi
 [[ ! -e $RUNNER_TEMP/bazel-working-set/used ]]
 [[ $(<"$BAZEL_DISK_CACHE/cas/00/$key3") == 'used restored CAS' ]]
 
-# Execute the whole preparation body to observe the effective compressed cap.
-# Only a PR with a restored x86 base uses the larger delta budget.
-for event in pull_request push; do
-  for base_present in true false; do
-    for job in linux-x86_64 linux-arm64; do
-      cap=3000000000
-      if [[ $event == pull_request ]]; then
-        cap=300000000
-        if [[ $job == linux-x86_64 && $base_present == true ]]; then cap=400000000; fi
-      fi
-      for override in '' 9000000000 1000000; do
-        budget_case="$scratch/budget-$event-$base_present-$job-${override:-default}"
-        mkdir -p "$budget_case/download"
-        cp -pR "$scratch/working-set/." "$budget_case/download/"
-        setup_case "$budget_case"
-        export EVENT=$event BAZEL_BASE_PRESENT=$base_present BAZEL_CACHE_JOB=$job SNAPSHOT_BUDGET=$override
-        bash -euo pipefail "$body"
-        expected=$cap
-        if [[ -n $override && $override -lt $cap ]]; then expected=$override; fi
-        [[ $(<"$GITHUB_OUTPUT") == $'has-snapshot=false\nhas-snapshot=true' ]]
-        [[ $(<"$GITHUB_STEP_SUMMARY") == *"(budget $expected)"* ]]
-      done
-    done
-  done
+for cap in 1000000000 2000000000 2250000000; do
+  budget_case="$scratch/budget-$cap"
+  mkdir -p "$budget_case/download"
+  cp -pR "$scratch/working-set/." "$budget_case/download/"
+  setup_case "$budget_case"
+  SNAPSHOT_BUDGET=$cap bash -euo pipefail "$body"
+  [[ $(<"$GITHUB_OUTPUT") == $'has-snapshot=false\nhas-snapshot=true' ]]
+  [[ $(<"$GITHUB_STEP_SUMMARY") == *" limit=$cap;"* ]]
 done
+refused="$scratch/refused"
+mkdir -p "$refused/download"
+cp -pR "$scratch/working-set/." "$refused/download/"
+setup_case "$refused"
+if SNAPSHOT_BUDGET=1 bash -euo pipefail "$body"; then exit 1; fi
+[[ $(<"$GITHUB_OUTPUT") == has-snapshot=false && ! -e $BAZEL_CACHE_SNAPSHOT ]]
+grep -qx 'Bazel snapshot refused; key: test-key' "$GITHUB_STEP_SUMMARY"
 printf 'Bazel cache fan-in: four x86 shards and lint; artifact layouts; exact used sets; producer deltas; and compressed budget caps passed\n'

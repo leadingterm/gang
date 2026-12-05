@@ -14,9 +14,10 @@ CHECKS = frozenset(("release-validation", "lint", "cross", "linux-x86_64", "linu
 LINUX = ("gang-x86_64-unknown-linux-musl", "gang-aarch64-unknown-linux-musl")
 DARWIN = "gang-aarch64-apple-darwin"
 X86_WORKING = tuple(f"bazel-working-set-x86-{n}" for n in (1, 2, 3, 4, "lint"))
-
-ARM_WORKING = tuple(f"bazel-working-set-arm64-{name}" for name in ("bundle", "checks", "cross"))
-WORKING = X86_WORKING + ARM_WORKING
+ARM_WORKING = tuple(f"bazel-working-set-arm64-{name}" for name in ("checks", "cross"))
+X86_OPT = "bazel-working-set-x86-bundle"
+ARM_OPT = "bazel-working-set-arm64-bundle"
+WORKING = X86_WORKING + ARM_WORKING + (X86_OPT, ARM_OPT)
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,8 @@ class QueueRun:
     tree_sha: str
     x86_working_set_artifact_ids: tuple[int, ...]
     arm_working_set_artifact_ids: tuple[int, ...]
+    x86_opt_working_set_artifact_id: int | None
+    arm_opt_working_set_artifact_id: int | None
 
 
 def mapping(value: object) -> dict:
@@ -127,8 +130,12 @@ def select_queue_run(api: GitHubApi, sha: str, require_working_sets: bool = Fals
             ids.extend(found[DARWIN])
         if len(ids) != len(set(ids)):
             continue
-        return QueueRun(run_id, tree, tuple(found[name][0] for name in X86_WORKING) if require_working_sets else (),
-                        tuple(found[name][0] for name in ARM_WORKING) if require_working_sets else ())
+        if not require_working_sets:
+            return QueueRun(run_id, tree, (), (), None, None)
+        return QueueRun(
+            run_id, tree, tuple(found[name][0] for name in X86_WORKING),
+            tuple(found[name][0] for name in ARM_WORKING), found[X86_OPT][0], found[ARM_OPT][0],
+        )
     raise ValueError("no qualified merge-queue CI run for commit")
 
 
@@ -144,6 +151,9 @@ def main(argv: list[str] | None = None, api: GitHubApi | None = None) -> int:
             output.write(f"run-id={result.run_id}\ntree-sha={result.tree_sha}\n")
             output.write("x86-working-set-artifact-ids=" + ",".join(map(str, result.x86_working_set_artifact_ids)) + "\n")
             output.write("arm-working-set-artifact-ids=" + ",".join(map(str, result.arm_working_set_artifact_ids)) + "\n")
+            if args.require_working_sets:
+                output.write(f"x86-opt-working-set-artifact-id={result.x86_opt_working_set_artifact_id}\n")
+                output.write(f"arm-opt-working-set-artifact-id={result.arm_opt_working_set_artifact_id}\n")
     except (GitHubApiError, ValueError, OSError) as error:
         print(f"queue CI selection failed: {error}", file=sys.stderr)
         return 1

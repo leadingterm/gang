@@ -5,12 +5,16 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/gang-ci-pr-test.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 mkdir -p "$scratch/repo/tools" "$scratch/tmp"
-cp "$script_dir/ci-pr.sh" "$scratch/repo/tools/ci-pr.sh"
+cp "$script_dir/ci-pr.sh" "$script_dir/ci-targets.sh" "$scratch/repo/tools/"
 cat > "$scratch/repo/tools/lint.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'lint %s\n' "$*" >> "$LOG"
 [[ ${FAIL_LINT:-0} != 1 ]]
+SH
+cat > "$scratch/repo/tools/check-ci-cache.sh" <<'SH'
+printf 'cache probe\n' >> "$LOG"
+[[ ${FAIL_PROBE:-0} != 1 ]]
 SH
 cat > "$scratch/repo/tools/ci_pr_targets.py" <<'PY'
 import os
@@ -38,24 +42,65 @@ SH
 chmod +x "$scratch/repo/tools/lint.sh" "$scratch/bazel"
 export LOG="$scratch/log" BAZEL="$scratch/bazel" TMPDIR="$scratch/tmp"
 script="$scratch/repo/tools/ci-pr.sh"
+export MANIFEST='{"lint":["//bazel/opentofu/runner:runner_clippy_test","//crates/gang-e2e:local_clippy_test","//crates/gang-server:gang_server_clippy_test"],"unit":["//crates/gang-e2e:local_unit_test","//crates/gang-server:gang_server_unit_test"],"build_binary":true}'
+for phase in checks-1 checks-2 checks-3 checks-4 checks-5 checks-fixtures; do
+  : > "$LOG"
+  "$script" base head "$phase"
+  awk '/^\/\// { print }' "$LOG" > "$scratch/$phase"
+done
+cat > "$scratch/expected-fixtures" <<'EOF'
+//bazel/opentofu/runner:runner_clippy_test
+//crates/gang-e2e:local_clippy_test
+//crates/gang-e2e:local_unit_test
+EOF
+cat > "$scratch/expected-regular" <<'EOF'
+//crates/gang-server:gang_server_clippy_test
+//crates/gang-server:gang_server_unit_test
+EOF
+cmp "$scratch/expected-fixtures" "$scratch/checks-fixtures"
+cat "$scratch/checks-"[1-4] | LC_ALL=C sort > "$scratch/regular"
+cmp "$scratch/expected-regular" "$scratch/regular"
+printf '//crates/gang-server:gang_server_clippy_test\n' > "$scratch/expected-checks-4"
+printf '//crates/gang-server:gang_server_unit_test\n' > "$scratch/expected-checks-1"
+cmp "$scratch/expected-checks-4" "$scratch/checks-4"
+cmp "$scratch/expected-checks-1" "$scratch/checks-1"
+test ! -s "$scratch/checks-5"
+MANIFEST='{"lint":["//crates/gang-engine:gang_engine_clippy_test"],"unit":["//crates/gang-engine:gang_engine_unit_test"],"build_binary":true}'
+: > "$LOG"
+for phase in checks-{1..5} checks-fixtures; do "$script" base head "$phase"; done
+printf '%s\n' '//crates/gang-engine:gang_engine_clippy_test' '//crates/gang-engine:gang_engine_unit_test' > "$scratch/expected-moved"
+awk '/^\/\// { print }' "$LOG" | LC_ALL=C sort > "$scratch/moved"
+cmp "$scratch/expected-moved" "$scratch/moved"
+: > "$LOG"
 export MANIFEST='{"lint":["//crate:crate_clippy_test","//crate:crate_rustfmt_test"],"unit":["//crate:crate_unit_test"],"build_binary":true}'
-"$script" base head
+"$script" base head portable
+"$script" base head binary
+for shard in 1 2 3 4; do
+  "$script" base head "checks-$shard"
+done
 cat > "$scratch/expected" <<'EOF'
 lint --portable
+cache probe
 selector base head
 bazel build
+selector base head
 bazel test
 //crate:crate_clippy_test
+selector base head
+bazel test
 //crate:crate_rustfmt_test
+selector base head
 bazel test
 //crate:crate_unit_test
+selector base head
 EOF
 cmp "$scratch/expected" "$LOG"
 : > "$LOG"
 export MANIFEST='{"lint":["//:root_clippy_test"],"unit":[],"build_binary":false}'
-"$script" base head
+"$script" base head binary
+"$script" base head checks-1
 cat > "$scratch/expected" <<'EOF'
-lint --portable
+selector base head
 selector base head
 bazel test
 //:root_clippy_test
@@ -64,11 +109,11 @@ cmp "$scratch/expected" "$LOG"
 
 while IFS= read -r manifest; do
   : > "$LOG"
-  if env MANIFEST="$manifest" "$script" base head; then
+  if env MANIFEST="$manifest" "$script" base head checks-1; then
     echo 'Invalid manifest was accepted' >&2
     exit 1
   fi
-  printf 'lint --portable\nselector base head\n' > "$scratch/expected"
+  printf 'selector base head\n' > "$scratch/expected"
   cmp "$scratch/expected" "$LOG"
 done <<'EOF'
 {}
@@ -83,17 +128,20 @@ done <<'EOF'
 not json
 EOF
 export MANIFEST='{"lint":["//:root_clippy_test"],"unit":[],"build_binary":true}'
-for failure in FAIL_LINT FAIL_SELECTOR FAIL_BAZEL; do
+for phase_failure in 'portable FAIL_LINT' 'portable FAIL_PROBE' 'binary FAIL_SELECTOR' 'binary FAIL_BAZEL' 'checks-1 FAIL_BAZEL'; do
+  read -r phase failure <<<"$phase_failure"
   : > "$LOG"
-  if env "$failure=1" "$script" base head; then
+  if env "$failure=1" "$script" base head "$phase"; then
     echo "$failure was ignored" >&2
     exit 1
   fi
 done
-if "$script" base; then
-  echo 'Missing argument was accepted' >&2
-  exit 1
-fi
+for bad_phase in '' checks-0 checks-6; do
+  if "$script" base head "$bad_phase"; then
+    echo "Invalid preflight phase was accepted: $bad_phase" >&2
+    exit 1
+  fi
+done
 if [[ -n $(find "$TMPDIR" -mindepth 1 -print -quit) ]]; then
   echo 'Temporary files were not cleaned up' >&2
   exit 1

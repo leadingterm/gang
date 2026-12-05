@@ -172,23 +172,23 @@ js_binary(
 genrule(
     name = "layout_fonts",
     srcs = [
-        "@chromium//:mono_font",
-        "@chromium//:sans_font",
+        "@chromium_fonts//:ttf/DejaVuSansMono.ttf",
+        "@chromium_fonts//:ttf/DejaVuSans.ttf",
     ],
     outs = [
         "test/fonts/DejaVuSans.ttf",
         "test/fonts/DejaVuSansMono.ttf",
     ],
     cmd = """
-        cp $(location @chromium//:sans_font) $(location test/fonts/DejaVuSans.ttf)
-        cp $(location @chromium//:mono_font) $(location test/fonts/DejaVuSansMono.ttf)
+        cp $(location @chromium_fonts//:ttf/DejaVuSans.ttf) $(location test/fonts/DejaVuSans.ttf)
+        cp $(location @chromium_fonts//:ttf/DejaVuSansMono.ttf) $(location test/fonts/DejaVuSansMono.ttf)
     """,
 )
 
 BROWSER_LAYOUT_DATA = [
     ":dist",
     ":layout_fonts",
-    "@chromium",
+    "//bazel/chromium:chromium",
 ] + glob(["fixtures/*"]) + [
     "headers.json",
     "test/fonts.conf",
@@ -198,7 +198,7 @@ BROWSER_LAYOUT_DATA = [
     "tools/preview-server.mjs",
 ]
 
-# Checks every screen in the devShell's pinned Chromium; screenshots are opt-in.
+# Checks every screen in pinned Chromium; screenshots are opt-in.
 js_test(
     name = "layout_test",
     size = "medium",
@@ -206,11 +206,9 @@ js_test(
     data = BROWSER_LAYOUT_DATA,
     entry_point = "test/layout.test.mjs",
     env = {
-        "CHROMIUM": "$(rlocationpath @chromium)",
+        "CHROMIUM": "$(rlocationpath //bazel/chromium:chromium)",
         "FONTCONFIG_FILE": "$(rlocationpath test/fonts.conf)",
     },
-    # The external browser stays where the repository rule links it.
-    no_copy_to_bin = ["@chromium"],
 )
 
 js_test(
@@ -228,10 +226,9 @@ js_test(
     data = BROWSER_LAYOUT_DATA,
     entry_point = "test/overview-layout.test.mjs",
     env = {
-        "CHROMIUM": "$(rlocationpath @chromium)",
+        "CHROMIUM": "$(rlocationpath //bazel/chromium:chromium)",
         "FONTCONFIG_FILE": "$(rlocationpath test/fonts.conf)",
     },
-    no_copy_to_bin = ["@chromium"],
 )
 
 js_binary(
@@ -251,15 +248,14 @@ js_test(
         "tools/chromium.mjs",
         ":chromium_fixture",
         ":layout_fonts",
-        "@chromium",
+        "//bazel/chromium",
     ],
     entry_point = "test/chromium.test.mjs",
     env = {
-        "CHROMIUM": "$(rlocationpath @chromium)",
+        "CHROMIUM": "$(rlocationpath //bazel/chromium:chromium)",
         "CHROMIUM_FIXTURE": "$(rlocationpath :chromium_fixture)",
         "FONTCONFIG_FILE": "$(rlocationpath test/fonts.conf)",
     },
-    no_copy_to_bin = ["@chromium"],
 )
 
 # The recorded wire fixtures, shared with the Rust schema tests that check the types against them.

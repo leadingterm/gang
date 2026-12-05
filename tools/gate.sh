@@ -42,13 +42,13 @@ fi
 tools/lint.sh
 bazel=${BAZEL:-bazel}
 # Disable inherited remote services without disabling the local disk cache.
-flags=(--config=local --compilation_mode=opt --remote_cache= --remote_executor=)
+flags=(--config=local --remote_cache= --remote_executor=)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 BAZEL="$bazel" tools/ci-targets.sh --query | tools/ci-targets.sh 1 1 >"$scratch/targets"
-"$bazel" test "${flags[@]}" --skip_incompatible_explicit_targets --target_pattern_file="$scratch/targets"
-"$bazel" build "${flags[@]}" //crates/gang-e2e:bundle
-bundle=$(dirname "$("$bazel" cquery "${flags[@]}" --output=files //crates/gang-e2e:bundle/local)")
+"$bazel" test "${flags[@]}" --config=ci --skip_incompatible_explicit_targets --target_pattern_file="$scratch/targets"
+"$bazel" build "${flags[@]}" --config=release //crates/gang-e2e:bundle
+bundle=$(dirname "$("$bazel" cquery "${flags[@]}" --config=release --output=files //crates/gang-e2e:bundle/local)")
 gang="$bundle/gang"
 while IFS= read -r selection; do
   read -r -a arguments <<<"$selection"

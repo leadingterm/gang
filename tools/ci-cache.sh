@@ -217,6 +217,19 @@ case ${1-} in
     fi
     sort -zu "$scratch/manifest"
     ;;
+  counts)
+    (( $# == 2 )) || fail 'usage: counts MANIFEST'
+    validate_manifest "$2" >"$scratch/manifest"
+    ac=0 cas=0 archives=0
+    while IFS= read -r -d '' rel; do
+      case $rel in
+        repository/*/file) archives=$((archives + 1)) ;;
+        disk/ac/* | disk/*/ac/*) ac=$((ac + 1)) ;;
+        disk/cas/* | disk/*/cas/*) cas=$((cas + 1)) ;;
+      esac
+    done <"$scratch/manifest"
+    printf 'AC=%d CAS=%d repository archives=%d\n' "$ac" "$cas" "$archives"
+    ;;
   select)
     # Manifests are NUL-delimited staging-relative paths; repository checksums
     # are selected as complete payload-and-marker units, independent of mtime.
@@ -322,11 +335,17 @@ case ${1-} in
     done <"$scratch/sources"
     ;;
   limit)
-    (( $# == 3 )) || fail 'usage: limit DESTINATION MAX_COMPRESSED_BYTES'
+    (( $# == 3 || $# == 4 )) || fail 'usage: limit DESTINATION MAX_COMPRESSED_BYTES [ARCHIVE]'
     if [[ ! $3 =~ ^[0-9]+$ ]] || ! (( 10#$3 > 0 )); then
       fail 'limit must be a positive integer'
     fi
     max=$((10#$3)); dest=$(canonical "$2")
+    archive=
+    if (( $# == 4 )); then
+      archive=$(canonical "$4")
+      separate "$dest" "$archive"
+      [[ ! -e $archive ]] || fail "archive already exists: $archive"
+    fi
     validate_tree "$dest"
     measure() {
       tar -C "$dest" -cf - . | zstd -q -3 -T0 -o "$scratch/cache.zst" -f
@@ -345,49 +364,44 @@ case ${1-} in
       }')
       (( needed > 0 )) || needed=1
     }
-    : >"$scratch/oldest"
-    if [[ -d $dest/disk ]]; then
-      find "$dest/disk" -type f -printf '%T@ %p\0' | sort -zn >"$scratch/oldest"
-    fi
-    exec 3<"$scratch/oldest"
-    while (( bytes > max )); do
-      estimate
-      removed=0
-      count=0
-      while (( removed < needed )) && IFS= read -r -d '' entry <&3; do
-        file=${entry#* }
-        size=$(stat -c %s -- "$file")
-        rm -- "$file"
-        removed=$((removed + size))
-        count=$((count + 1))
-      done
-      (( count > 0 )) || break
-      find "$dest/disk" -depth -mindepth 1 -type d -empty -delete
-      measure
-    done
-    exec 3<&-
-    if (( bytes > max )) && [[ -d $dest/repository/content_addressable ]]; then
-      find "$dest/repository/content_addressable" -type f -name file -printf '%T@ %h\0' | sort -zn >"$scratch/oldest"
+    for group in repository disk; do
+      (( bytes > max )) || break
+      if [[ $group == disk ]]; then
+        [[ -d $dest/disk ]] || continue
+        find "$dest/disk" -type f -printf '%T@ %p\0' | sort -zn >"$scratch/oldest"
+      else
+        [[ -d $dest/repository/content_addressable ]] || continue
+        find "$dest/repository/content_addressable" -type f -name file -printf '%T@ %h\0' | sort -zn >"$scratch/oldest"
+      fi
       exec 3<"$scratch/oldest"
       while (( bytes > max )); do
         estimate
         removed=0
         count=0
         while (( removed < needed )) && IFS= read -r -d '' entry <&3; do
-          dir=${entry#* }
-          size=$(du -sb -- "$dir")
-          size=${size%%$'\t'*}
-          rm -r -- "$dir"
+          unit=${entry#* }
+          if [[ $group == disk ]]; then
+            size=$(stat -c %s -- "$unit")
+            rm -- "$unit"
+          else
+            size=$(du -sb -- "$unit")
+            size=${size%%$'\t'*}
+            rm -r -- "$unit"
+          fi
           removed=$((removed + size))
           count=$((count + 1))
         done
         (( count > 0 )) || break
+        if [[ $group == disk ]]; then
+          find "$dest/disk" -depth -mindepth 1 -type d -empty -delete
+        fi
         measure
       done
       exec 3<&-
-    fi
+    done
     printf 'ci-cache: compressed bytes before=%s after=%s limit=%s\n' "$before" "$bytes" "$max" >&2
     (( bytes <= max )) || fail 'cache cannot fit limit'
+    if [[ -n $archive ]]; then mv -- "$scratch/cache.zst" "$archive"; fi
     ;;
-  *) fail 'usage: ci-cache.sh {export|manifest|select|subtract|merge|limit} ...' ;;
+  *) fail 'usage: ci-cache.sh {export|manifest|counts|select|subtract|merge|limit} ...' ;;
 esac

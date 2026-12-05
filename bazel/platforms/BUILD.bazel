@@ -51,3 +51,16 @@ platform(
     ),
     visibility = ["//visibility:public"],
 )
+
+platform(
+    name = "linux_x86_64_exec",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    exec_properties = dict(
+        EXEC_PROPERTIES,
+        ISA = "x86-64",
+    ),
+    visibility = ["//visibility:public"],
+)
