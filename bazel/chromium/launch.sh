@@ -29,6 +29,6 @@ libraries="$runtime/lib/$multiarch:$runtime/usr/lib/$multiarch"
 # Recheck this flag on repin: Chromium 156's FontDataServiceLinux aborts in Skia's FontConfigInterface::countFamilies().
 exec "$browser_dir/loader" --inhibit-cache \
   --library-path "$libraries:$runtime/usr/lib/$multiarch/pulseaudio:$browser_dir" \
-  "$browser_dir/chromium-headless-shell" \
+  "$browser_dir/chromium" \
   --disable-features=FontDataServiceLinux --disable-dev-shm-usage \
   "--zygote-cmd-prefix=./${0##*/} --gang-zygote" "--browser-subprocess-path=$PWD/${0##*/}" "$@"
