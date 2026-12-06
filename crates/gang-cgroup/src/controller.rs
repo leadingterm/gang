@@ -169,11 +169,7 @@ impl<F: Cgroupfs + 'static, C: Clock> Controller<F, C> {
             cgroup: self.fs.absolute(&actions),
             capacity,
             cleanup: self.config.cleanup,
-            completion_drain: self
-                .config
-                .completion_drain_timeout
-                .get()
-                .min(self.config.removal_timeout),
+            removal_timeout: self.config.removal_timeout,
             removal_poll: self.config.removal_poll_interval,
             task_scopes: Some(ActionTaskScopes::new(
                 crate::cgroup::GUARDIAN_TASKS,

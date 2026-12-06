@@ -129,6 +129,9 @@ pub struct WorkerVfsConfig {
     pub probe_timeout: NonZeroDuration,
     /// Time an unreaped helper may occupy an admission before the worker cordons. Defaults to 30 seconds.
     pub helper_reap_timeout: NonZeroDuration,
+    /// How long an attempt waits for its wrapper group or mount supervisor to exit before they are
+    /// left to deferred retirement. Defaults to 150 milliseconds.
+    pub helper_reap_grace: NonZeroDuration,
 }
 
 impl Default for WorkerVfsConfig {
@@ -147,6 +150,7 @@ impl Default for WorkerVfsConfig {
                 lease_timeout: NonZeroDuration::from_secs(30),
                 probe_timeout: NonZeroDuration::from_secs(30),
                 helper_reap_timeout: NonZeroDuration::from_secs(30),
+                helper_reap_grace: NonZeroDuration::from_millis(150),
             }
         }
     }
@@ -364,6 +368,22 @@ mod tests {
             toml::from_str::<WorkerConfig>(&toml::to_string(&limited)?)?,
             limited
         );
+        Ok(())
+    }
+
+    #[test]
+    fn helper_reap_grace_is_configurable_and_nonzero() -> Result<(), Box<dyn std::error::Error>> {
+        let default = WorkerConfig::default();
+        assert_eq!(
+            default.vfs.helper_reap_grace,
+            gang_types::NonZeroDuration::from_millis(150)
+        );
+        let worker: WorkerConfig = toml::from_str("[vfs]\nhelper_reap_grace = '40ms'")?;
+        assert_eq!(
+            worker.vfs.helper_reap_grace,
+            gang_types::NonZeroDuration::from_millis(40)
+        );
+        assert!(toml::from_str::<WorkerConfig>("[vfs]\nhelper_reap_grace = '0s'").is_err());
         Ok(())
     }
 

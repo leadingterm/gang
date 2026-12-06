@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::mem;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +27,8 @@ use gang_os::cgroup::{Removal, kill, remove_empty, scope_tasks};
 use gang_os::fs::{PRIVATE_DIR, ensure_private_dir, remove_dir_optional};
 use gang_spi::{ActionMemoryPool, CgroupCleanup};
 use gang_types::{AttemptId, NonZeroDuration};
+use opentelemetry::global;
+use opentelemetry::metrics::Meter;
 use parking_lot::{Condvar, Mutex};
 use rustix::fs::{Mode, OFlags, fchmod, openat};
 use tokio::sync::Notify;
@@ -109,6 +112,20 @@ impl ScopeCleanup {
         }
         Ok(())
     }
+}
+
+/// A killed action scope that is removed once its tasks are gone.
+trait ActionScope {
+    fn path(&self) -> &Path;
+
+    /// Kills the scope once, then removes it if it is empty.
+    fn reclaim(&mut self) -> Result<Removal, gang_os::PathIo>;
+}
+
+impl ActionScope for ScopeCleanup {
+    fn path(&self) -> &Path {
+        &self.path
+    }
 
     fn reclaim(&mut self) -> Result<Removal, gang_os::PathIo> {
         self.submit_kill()?;
@@ -128,18 +145,23 @@ pub(crate) struct ScopeRetirement<'a> {
 }
 
 impl ScopeRetirement<'_> {
-    pub(crate) async fn finish(mut self, clock: &dyn Clock) -> Result<(), gang_os::PathIo> {
+    /// Waits for the killed scope to empty and removes it, bounded by `removal_timeout`.
+    ///
+    /// Tasks that outlive the kill are stragglers. They are logged and counted, and never fail
+    /// the attempt when they exit within the bound. A scope still populated at the bound is an
+    /// infrastructure failure and stays with the graveyard.
+    ///
+    /// # Errors
+    ///
+    /// [`ScopeDrainError`] when the scope cannot be killed or removed, or still holds tasks at
+    /// the bound.
+    pub(crate) async fn finish(mut self, clock: &dyn Clock) -> Result<(), ScopeDrainError> {
         let Some(job) = self.job.as_mut() else {
             return Ok(());
         };
-        drain_scope(
-            self.pool.completion_drain,
-            self.pool.removal_poll,
-            clock,
-            || job.reclaim(),
-        )
-        .await
-        .map_err(|error| error.for_scope(&job.path, self.pool.completion_drain))?;
+        let timeout = self.pool.removal_timeout;
+        let meter = global::meter("gang.worker.action");
+        drain_scope(job, &meter, timeout, self.pool.removal_poll, clock).await?;
         self.job = None;
         Ok(())
     }
@@ -153,49 +175,62 @@ impl Drop for ScopeRetirement<'_> {
     }
 }
 
-enum ScopeDrainError {
+/// Why an action scope could not be emptied. Both are infrastructure failures: the attempt is
+/// retried and the action's own result is discarded.
+#[derive(Debug)]
+pub(crate) enum ScopeDrainError {
+    /// Killing or removing the scope failed.
     Reclaim(gang_os::PathIo),
-    Busy,
+    /// The scope still held tasks when the removal bound elapsed.
+    Busy {
+        /// The scope, now left to the graveyard.
+        scope: PathBuf,
+        /// The bound that elapsed.
+        timeout: Duration,
+    },
 }
 
-impl ScopeDrainError {
-    fn for_scope(self, scope: &Path, timeout: Duration) -> gang_os::PathIo {
-        match self {
-            Self::Reclaim(error) => error,
-            Self::Busy => {
-                tracing::warn!(
-                    cgroup = %scope.display(),
-                    timeout = ?timeout,
-                    snapshot = ?scope_tasks(scope),
-                    "action cgroup still populated at completion deadline"
-                );
-                gang_os::PathIo::new(
-                    "drain action cgroup",
-                    scope,
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("scope still populated after {timeout:?}"),
-                    ),
-                )
-            }
-        }
-    }
-}
-
+/// Polls `scope` until it is removed or `timeout` elapses. A scope that was still populated after
+/// its kill is logged with a bounded task sample and, once it empties in time, counted on `meter`.
 async fn drain_scope(
+    scope: &mut impl ActionScope,
+    meter: &Meter,
     timeout: Duration,
     poll: NonZeroDuration,
     clock: &dyn Clock,
-    mut reclaim: impl FnMut() -> Result<Removal, gang_os::PathIo>,
 ) -> Result<(), ScopeDrainError> {
     let deadline = clock.monotonic() + timeout;
+    let mut stragglers = false;
     loop {
-        if reclaim().map_err(ScopeDrainError::Reclaim)? != Removal::Busy {
+        if scope.reclaim().map_err(ScopeDrainError::Reclaim)? != Removal::Busy {
+            if stragglers {
+                meter
+                    .u64_counter("gang.worker.action.stragglers_killed")
+                    .with_description("Action scopes whose tasks outlived cgroup.kill and exited within removal_timeout")
+                    .build()
+                    .add(1, &[]);
+            }
             return Ok(());
+        }
+        if !mem::replace(&mut stragglers, true) {
+            tracing::info!(
+                cgroup = %scope.path().display(),
+                snapshot = ?scope_tasks(scope.path()),
+                "killed action cgroup still has tasks; waiting for them to exit"
+            );
         }
         let remaining = deadline.saturating_duration_since(clock.monotonic());
         if remaining.is_zero() {
-            return Err(ScopeDrainError::Busy);
+            tracing::warn!(
+                cgroup = %scope.path().display(),
+                timeout = ?timeout,
+                snapshot = ?scope_tasks(scope.path()),
+                "action cgroup still populated at removal deadline"
+            );
+            return Err(ScopeDrainError::Busy {
+                scope: scope.path().to_path_buf(),
+                timeout,
+            });
         }
         clock.sleep(remaining.min(poll.get())).await;
     }
@@ -752,6 +787,13 @@ mod tests {
     use gang_spi::{BlobStream, CgroupRetryInterval, ContentStore};
     use gang_testkit::TestResult;
     use gang_types::{AttemptId, Digest, Percent};
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::metrics::data::{
+        AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics, SumDataPoint,
+    };
+    use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+    use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
     use tempfile::TempDir;
 
     use super::*;
@@ -764,39 +806,237 @@ mod tests {
         NonZeroUsize::new(value).expect("non-zero")
     }
 
-    #[tokio::test]
-    async fn completion_drain_reclaims_when_ready_and_clamps_the_last_sleep() -> TestResult {
-        let clock = gang_clock::TestClock::default();
-        let poll = NonZeroDuration::from_millis(10);
-        let timeout = Duration::from_millis(15);
-        let mut first = true;
-        let mut ready = std::pin::pin!(drain_scope(timeout, poll, &clock, || {
-            if std::mem::take(&mut first) {
-                return Ok(Removal::Busy);
-            }
-            Ok(Removal::Removed)
-        }));
-        assert!(futures::poll!(ready.as_mut()).is_pending());
-        clock.advance(Duration::from_millis(10));
-        assert!(matches!(
-            futures::poll!(ready.as_mut()),
-            std::task::Poll::Ready(Ok(()))
-        ));
+    const POLL: NonZeroDuration = NonZeroDuration::from_millis(10);
+    const BOUND: Duration = Duration::from_secs(10);
 
-        let mut busy = std::pin::pin!(drain_scope(timeout, poll, &clock, || Ok(Removal::Busy)));
-        assert!(futures::poll!(busy.as_mut()).is_pending());
-        clock.advance(Duration::from_millis(10));
-        assert!(futures::poll!(busy.as_mut()).is_pending());
-        clock.advance(Duration::from_millis(4));
-        assert!(futures::poll!(busy.as_mut()).is_pending());
-        clock.advance(Duration::from_millis(1));
-        assert!(
-            matches!(
-                futures::poll!(busy.as_mut()),
-                std::task::Poll::Ready(Err(ScopeDrainError::Busy))
-            ),
-            "an attempt must not proceed to output capture while its scope remains busy"
+    /// A killed scope that stays populated for `busy_probes` removal probes.
+    struct DyingScope {
+        path: PathBuf,
+        busy_probes: u32,
+        probes: u32,
+    }
+
+    impl DyingScope {
+        fn new(path: impl Into<PathBuf>, busy_probes: u32) -> Self {
+            Self {
+                path: path.into(),
+                busy_probes,
+                probes: 0,
+            }
+        }
+    }
+
+    impl ActionScope for DyingScope {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn reclaim(&mut self) -> Result<Removal, gang_os::PathIo> {
+            self.probes += 1;
+            Ok(if self.probes > self.busy_probes {
+                Removal::Removed
+            } else {
+                Removal::Busy
+            })
+        }
+    }
+
+    /// Every counter value the provider exports, by instrument name.
+    #[derive(Clone, Default)]
+    struct Counters(Arc<Mutex<HashMap<String, u64>>>);
+
+    impl Counters {
+        fn meter(&self) -> (SdkMeterProvider, Meter) {
+            let provider = SdkMeterProvider::builder()
+                .with_reader(
+                    PeriodicReader::builder(self.clone())
+                        .with_interval(Duration::from_hours(1))
+                        .build(),
+                )
+                .build();
+            let meter = provider.meter("gang.worker.action");
+            (provider, meter)
+        }
+
+        fn value(&self, name: &str) -> u64 {
+            self.0.lock().get(name).copied().unwrap_or(0)
+        }
+    }
+
+    impl PushMetricExporter for Counters {
+        fn export(&self, metrics: &ResourceMetrics) -> impl Future<Output = OTelSdkResult> + Send {
+            let mut values = self.0.lock();
+            for metric in metrics.scope_metrics().flat_map(ScopeMetrics::metrics) {
+                if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
+                    let total: u64 = sum.data_points().map(SumDataPoint::value).sum();
+                    values.insert(metric.name().to_owned(), total);
+                }
+            }
+            std::future::ready(Ok(()))
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn temporality(&self) -> Temporality {
+            Temporality::Cumulative
+        }
+    }
+
+    /// Polls `drain` while advancing the virtual clock by one probe interval per poll, up to
+    /// `limit` of virtual time. `None` means the drain was still pending at the limit.
+    fn drive(
+        clock: &gang_clock::TestClock,
+        drain: impl Future<Output = Result<(), ScopeDrainError>>,
+        limit: Duration,
+    ) -> Option<Result<(), ScopeDrainError>> {
+        let mut drain = std::pin::pin!(drain);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut elapsed = Duration::ZERO;
+        loop {
+            if let std::task::Poll::Ready(result) = drain.as_mut().poll(&mut context) {
+                return Some(result);
+            }
+            if elapsed >= limit {
+                return None;
+            }
+            clock.advance(POLL.get());
+            elapsed += POLL.get();
+        }
+    }
+
+    #[test]
+    fn stragglers_that_die_within_the_bound_do_not_fail_the_drain() -> TestResult {
+        let clock = gang_clock::TestClock::default();
+        let counters = Counters::default();
+        let (provider, meter) = counters.meter();
+        // 150 probes at 10ms: a postmaster tearing down shared memory for about 1.5s, ten times
+        // the old 150ms completion drain.
+        let mut scope = DyingScope::new("/test/actions/1-2-0", 150);
+
+        let drained = drive(
+            &clock,
+            drain_scope(&mut scope, &meter, BOUND, POLL, &clock),
+            BOUND,
         );
+
+        assert!(matches!(drained, Some(Ok(()))), "drain failed: {drained:?}");
+        provider.force_flush()?;
+        assert_eq!(counters.value("gang.worker.action.stragglers_killed"), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_scope_the_kill_empties_at_once_is_not_a_straggler() -> TestResult {
+        let clock = gang_clock::TestClock::default();
+        let counters = Counters::default();
+        let (provider, meter) = counters.meter();
+        let mut scope = DyingScope::new("/test/actions/1-2-0", 0);
+
+        let drained = drive(
+            &clock,
+            drain_scope(&mut scope, &meter, BOUND, POLL, &clock),
+            BOUND,
+        );
+
+        assert!(matches!(drained, Some(Ok(()))));
+        provider.force_flush()?;
+        assert_eq!(counters.value("gang.worker.action.stragglers_killed"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_scope_still_populated_at_the_bound_is_a_typed_busy_failure() -> TestResult {
+        let clock = gang_clock::TestClock::default();
+        let counters = Counters::default();
+        let (provider, meter) = counters.meter();
+        let mut scope = DyingScope::new("/test/actions/1-2-0", u32::MAX);
+
+        let drained = drive(
+            &clock,
+            drain_scope(&mut scope, &meter, BOUND, POLL, &clock),
+            BOUND * 2,
+        );
+
+        let Some(Err(ScopeDrainError::Busy {
+            scope: busy,
+            timeout,
+        })) = &drained
+        else {
+            return Err(format!("expected a busy scope, got {drained:?}").into());
+        };
+        assert_eq!(busy.as_path(), Path::new("/test/actions/1-2-0"));
+        assert_eq!(*timeout, BOUND);
+        provider.force_flush()?;
+        assert_eq!(
+            counters.value("gang.worker.action.stragglers_killed"),
+            0,
+            "a scope that never emptied was not killed in time"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_probe_is_a_reclaim_failure_not_a_busy_scope() {
+        struct Broken;
+
+        impl ActionScope for Broken {
+            fn path(&self) -> &Path {
+                Path::new("/test/actions/1-2-0")
+            }
+
+            fn reclaim(&mut self) -> Result<Removal, gang_os::PathIo> {
+                Err(gang_os::PathIo::new(
+                    "remove cgroup",
+                    self.path(),
+                    io::ErrorKind::PermissionDenied.into(),
+                ))
+            }
+        }
+
+        let clock = gang_clock::TestClock::default();
+        let meter = global::meter("gang.worker.action");
+        let drained = drive(
+            &clock,
+            drain_scope(&mut Broken, &meter, BOUND, POLL, &clock),
+            BOUND,
+        );
+        assert!(matches!(drained, Some(Err(ScopeDrainError::Reclaim(_)))));
+    }
+
+    #[tokio::test]
+    async fn beginning_a_retirement_kills_the_scope_before_any_wait() -> TestResult {
+        let work = TempDir::new()?;
+        let scope = work.path().join("123-456-0");
+        fs::create_dir(&scope)?;
+        let control = scope.join("cgroup.kill");
+        fs::write(&control, "0")?;
+        let pool = ActionMemoryPool {
+            cgroup: work.path().to_path_buf(),
+            capacity: gang_types::NonZeroBytes::gib(1),
+            cleanup: CgroupCleanup::default(),
+            removal_timeout: BOUND,
+            removal_poll: POLL,
+            task_scopes: None,
+        };
+        let graveyard = Graveyard::open(
+            work.path(),
+            nz(1),
+            Arc::new(GraveyardPending::new()),
+            None,
+            pool.cleanup,
+        )
+        .await?;
+
+        let retirement = graveyard.begin_cgroup_retirement(&pool, scope);
+
+        assert_eq!(fs::read_to_string(&control)?, "1");
+        drop(retirement);
         Ok(())
     }
 
@@ -837,27 +1077,23 @@ mod tests {
     }
 
     #[test]
-    fn logs_task_snapshot_only_at_busy_completion_deadline() -> TestResult {
+    fn logs_task_snapshot_only_at_busy_removal_deadline() -> TestResult {
         let scope = TempDir::new()?;
         let pid = std::process::id();
         fs::write(scope.path().join("cgroup.threads"), format!("{pid}\n"))?;
         let clock = gang_clock::TestClock::default();
-        let timeout = Duration::ZERO;
-        let poll = NonZeroDuration::from_millis(10);
+        let meter = global::meter("gang.worker.action");
         let warnings = DrainWarnings::default();
 
         gang_testkit::with_subscriber(warnings.clone(), || -> TestResult {
-            let finish = |removal| {
-                drain_scope(timeout, poll, &clock, || Ok(removal))
+            let drain = |busy_probes| {
+                let mut dying = DyingScope::new(scope.path(), busy_probes);
+                drain_scope(&mut dying, &meter, Duration::ZERO, POLL, &clock)
                     .now_or_never()
                     .expect("zero-budget drain completes immediately")
-                    .map_err(|error| error.for_scope(scope.path(), timeout))
             };
-            finish(Removal::Removed)?;
-            assert_eq!(
-                finish(Removal::Busy).unwrap_err().kind(),
-                io::ErrorKind::TimedOut
-            );
+            assert!(drain(0).is_ok());
+            assert!(matches!(drain(1), Err(ScopeDrainError::Busy { .. })));
             Ok(())
         })?;
 
@@ -868,7 +1104,10 @@ mod tests {
             fields.get("cgroup"),
             Some(&scope.path().display().to_string())
         );
-        assert_eq!(fields.get("timeout"), Some(&format!("{timeout:?}")));
+        assert_eq!(
+            fields.get("timeout"),
+            Some(&format!("{:?}", Duration::ZERO))
+        );
         let snapshot = fields
             .get("snapshot")
             .ok_or("busy warning has no task snapshot")?;

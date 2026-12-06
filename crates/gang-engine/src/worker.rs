@@ -782,7 +782,6 @@ async fn prepare_lazy_mode<K: Clock + Clone + 'static>(
         caller_tasks,
         crate::vfs_broker::ReapPolicy {
             clock: Arc::new(clock.clone()),
-            grace: pool.completion_drain,
             poll: pool.removal_poll.get(),
         },
     ));
@@ -2226,6 +2225,7 @@ fn runner_error_status(error: &RunnerError) -> rpc_proto::Status {
         | RunnerError::UsageRead { .. }
         | RunnerError::Wrapper { .. }
         | RunnerError::UnverifiedScope
+        | RunnerError::ScopeBusy { .. }
         | RunnerError::Spawn { .. }
         | RunnerError::Wait { .. }
         | RunnerError::RetiringGroup => rpc_proto::Code::Unavailable,
@@ -2396,11 +2396,10 @@ pub(crate) mod tests {
                 cause: "no sandbox result".into(),
             },
             RunnerError::UnverifiedScope,
-            RunnerError::Io(gang_os::PathIo::new(
-                "drain action cgroup",
-                Path::new("/test/actions/123-456-0"),
-                std::io::ErrorKind::TimedOut.into(),
-            )),
+            RunnerError::ScopeBusy {
+                scope: "/test/actions/123-456-0".into(),
+                timeout: Duration::from_secs(10),
+            },
             RunnerError::Io(gang_os::PathIo::new(
                 "prepare sandbox",
                 Path::new("/test/sandbox"),
@@ -3168,7 +3167,7 @@ pub(crate) mod tests {
                 cordon_limit: std::num::NonZeroU16::MIN,
                 ..gang_spi::CgroupCleanup::default()
             },
-            completion_drain: Duration::ZERO,
+            removal_timeout: Duration::ZERO,
             removal_poll: gang_types::NonZeroDuration::from_millis(1),
             task_scopes: None,
         })

@@ -43,7 +43,7 @@ use tokio::process::{Child, Command};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use crate::worker_graveyard::{Graveyard, ScopeRetirement};
+use crate::worker_graveyard::{Graveyard, ScopeDrainError, ScopeRetirement};
 use crate::worker_sampling::{
     AttemptCgroupSample, AttemptRegistration, AttemptUsage, KillTrigger, KillWaiter,
     SamplingRegistry, TrackedAttemptGuard, read_attempt_disk, read_cgroup_sample,
@@ -153,6 +153,14 @@ pub enum RunnerError {
     /// The worker cannot prove that an action with a memory pool has stopped writing outputs.
     #[error("action did not publish a scope belonging to its worker pool")]
     UnverifiedScope,
+    /// Tasks were still in the action's scope after `cgroup.kill` and the removal bound.
+    #[error("action scope `{}` still populated after {timeout:?}", scope.display())]
+    ScopeBusy {
+        /// The scope the graveyard keeps reclaiming.
+        scope: PathBuf,
+        /// The removal bound that elapsed.
+        timeout: Duration,
+    },
     /// Spawning the action entrypoint failed.
     #[error("failed to spawn action entrypoint `{}`", entrypoint.display())]
     Spawn {
@@ -421,6 +429,15 @@ pub fn build_action_environment<S: BuildHasher>(
         side_channel_report.as_os_str().to_os_string(),
     );
     env.into_iter().collect()
+}
+
+impl From<ScopeDrainError> for RunnerError {
+    fn from(error: ScopeDrainError) -> Self {
+        match error {
+            ScopeDrainError::Reclaim(error) => Self::Io(error),
+            ScopeDrainError::Busy { scope, timeout } => Self::ScopeBusy { scope, timeout },
+        }
+    }
 }
 
 /// Complete stdout or stderr captured in memory or in an attempt-owned spool file.
@@ -762,7 +779,7 @@ struct WrapperOutput {
     stdout: Result<CapturedOutput, RunnerError>,
     stderr: Result<CapturedOutput, RunnerError>,
     cgroup: Option<AttemptCgroupSample>,
-    cgroup_drain: Option<Result<(), gang_os::PathIo>>,
+    cgroup_drain: Option<Result<(), ScopeDrainError>>,
 }
 
 fn capture_pipe<R: AsyncRead + Unpin + Send + 'static>(
@@ -791,15 +808,14 @@ async fn finish_wrapper<K: Clock>(
         .take()
         .and_then(|handoff| handoff.begin(reported_scope.as_deref()));
 
-    let (stdout, stderr) = tokio::join!(
-        collect_pipe(pipes.stdout, clock),
-        collect_pipe(pipes.stderr, clock)
-    );
     let cgroup = final_cgroup_sample(reported_scope.as_deref(), sampler, &spec.attempt);
-    let cgroup_drain = match retirement {
-        Some(retirement) => Some(retirement.finish(clock).await),
-        None => None,
+    let drain = async {
+        match retirement {
+            Some(retirement) => Some(retirement.finish(clock).await),
+            None => None,
+        }
     };
+    let (cgroup_drain, stdout, stderr) = collect_after_drain(drain, pipes, clock).await;
     #[cfg(target_os = "linux")]
     if !wrapper.admission.finish().await {
         return Err(RunnerError::RetiringGroup);
@@ -810,6 +826,28 @@ async fn finish_wrapper<K: Clock>(
         cgroup,
         cgroup_drain,
     })
+}
+
+/// Waits for the action's scope to drain, then collects both pipes.
+///
+/// A task that survived the wrapper holds the pipes open until it exits, so they reach EOF only
+/// once the scope has drained, which may take longer than the pipe's EOF cap. Collecting them
+/// first would charge that wait to the cap and fail an action that succeeded.
+async fn collect_after_drain<K: Clock>(
+    drain: impl Future<Output = Option<Result<(), ScopeDrainError>>>,
+    pipes: WrapperPipes,
+    clock: &K,
+) -> (
+    Option<Result<(), ScopeDrainError>>,
+    Result<CapturedOutput, RunnerError>,
+    Result<CapturedOutput, RunnerError>,
+) {
+    let drain = drain.await;
+    let (stdout, stderr) = tokio::join!(
+        collect_pipe(pipes.stdout, clock),
+        collect_pipe(pipes.stderr, clock)
+    );
+    (drain, stdout, stderr)
 }
 
 fn reported_exit_code(
@@ -1808,7 +1846,7 @@ mod tests {
                     max_retries: 0,
                     ..Default::default()
                 },
-                completion_drain: Duration::ZERO,
+                removal_timeout: Duration::ZERO,
                 removal_poll: NonZeroDuration::from_millis(1),
                 task_scopes: None,
             };
@@ -2664,7 +2702,7 @@ mod tests {
                 cgroup: canonical_work.join("actions"),
                 capacity: NonZeroBytes::gib(1),
                 cleanup: gang_spi::CgroupCleanup::default(),
-                completion_drain: Duration::ZERO,
+                removal_timeout: Duration::ZERO,
                 removal_poll: NonZeroDuration::from_millis(1),
                 task_scopes: None,
             };
@@ -2720,7 +2758,7 @@ mod tests {
                 cgroup: root.join("actions"),
                 capacity: NonZeroBytes::gib(1),
                 cleanup: gang_spi::CgroupCleanup::default(),
-                completion_drain: Duration::ZERO,
+                removal_timeout: Duration::ZERO,
                 removal_poll: NonZeroDuration::from_millis(1),
                 task_scopes: None,
             };
@@ -2752,6 +2790,43 @@ mod tests {
             assert!(matches!(result, Err(RunnerError::UnverifiedScope)));
             Ok(())
         })
+    }
+
+    #[tokio::test]
+    async fn pipes_are_collected_only_after_a_slow_scope_drain() -> gang_testkit::TestResult {
+        use tokio::io::AsyncWriteExt as _;
+
+        let clock = TestClock::default();
+        let spool = tempfile::tempdir()?;
+        // The write end belongs to a straggler that the scope drain is still waiting to exit.
+        let (mut straggler, reader) = tokio::io::duplex(64);
+        let pipes = WrapperPipes {
+            stdout: capture_pipe(Some(reader), 1024, spool.path().join("stdout")),
+            stderr: None,
+        };
+        let drain = async {
+            // Six times the pipe's EOF cap.
+            clock.sleep(POST_EXIT_PIPE_DRAIN_CAP * 6).await;
+            straggler
+                .write_all(b"late output")
+                .await
+                .expect("the pipe is open until the straggler exits");
+            drop(straggler);
+            Some(Ok(()))
+        };
+        let mut collected = pin!(collect_after_drain(drain, pipes, &clock));
+        let (drained, stdout, stderr) = loop {
+            if let std::task::Poll::Ready(done) = futures::poll!(collected.as_mut()) {
+                break done;
+            }
+            clock.advance(Duration::from_millis(10));
+            tokio::task::yield_now().await;
+        };
+
+        assert!(matches!(drained, Some(Ok(()))));
+        assert_eq!(stdout?, CapturedOutput::Bytes(b"late output".to_vec()));
+        assert_eq!(stderr?, CapturedOutput::default());
+        Ok(())
     }
 
     #[test]
