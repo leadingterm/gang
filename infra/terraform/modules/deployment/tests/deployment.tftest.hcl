@@ -496,6 +496,14 @@ run "network_grant_requires_egress" {
   expect_failures = [terraform_data.input_checks]
 }
 
+run "rejects_an_empty_fleet_list" {
+  command = plan
+  variables {
+    fleets = []
+  }
+  expect_failures = [var.fleets]
+}
+
 run "rejects_unknown_capability" {
   command = plan
   variables {
