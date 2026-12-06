@@ -258,6 +258,7 @@ mod harness {
         metrics: SimMetrics,
         headroom: [HeadroomEvents; PriorityTier::DISPATCH_ORDER.len()],
         step_releases: [u64; PriorityTier::DISPATCH_ORDER.len()],
+        fleet_worker_cap: usize,
     }
 
     impl Sim {
@@ -308,6 +309,7 @@ mod harness {
                 metrics: SimMetrics::default(),
                 headroom: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
                 step_releases: [0; PriorityTier::DISPATCH_ORDER.len()],
+                fleet_worker_cap: usize::MAX,
             }
         }
 
@@ -738,6 +740,9 @@ mod harness {
                 );
                 (fleet_idx, inst)
             };
+            if self.scheduler.workers().fleet_workers(fleet_idx).len() >= self.fleet_worker_cap {
+                return;
+            }
             let stale = self.rng.chance(1, 10);
             let single_use = self.rng.chance(1, 6);
             let max_inflight = match self.rng.range(4) {
@@ -3249,25 +3254,10 @@ mod harness {
         for seed in 1_u64..=20 {
             verify_bounded_drain_under_randomized_gate_backfill(seed);
             verify_speculation_under_cleanup_races(seed);
-            let catalog = multi_fleet_catalog();
-            let policy = sim_policy(seed);
-            let mut sim = Sim::new(seed, catalog, policy);
-
-            for fleet_idx in 0..sim.catalog.len() {
-                for slot in 0..2 {
-                    let inst = Arc::new(
-                        InstanceId::try_new(format!("i-f{fleet_idx}-{slot}")).expect("instance"),
-                    );
-                    sim.register_new_worker(fleet_idx, inst, false, false, None)
-                        .expect("initial register");
-                }
-            }
-
-            for _ in 0..500 {
-                sim.step_random();
-            }
-            sim.run_to_quiescence();
-            totals.accumulate(&sim.metrics);
+            totals.accumulate(&soak_seed(seed, Topology::Pairs));
+        }
+        for seed in 21_u64..=40 {
+            totals.accumulate(&soak_seed(seed, Topology::Singletons));
         }
 
         assert!(totals.executes > 800, "executes={}", totals.executes);
@@ -3285,6 +3275,41 @@ mod harness {
         assert!(totals.cordons > 80);
         assert!(totals.retain_drains > 40);
         assert!(totals.backward_wall_jumps > 150);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Topology {
+        /// Every fleet starts with two workers; registrations add more.
+        Pairs,
+        /// Every fleet starts with one worker and random registrations never add a second, so a
+        /// hold pins its fleet's only worker until quiescence.
+        Singletons,
+    }
+
+    /// Runs 500 random steps on `topology`, then quiesces.
+    fn soak_seed(seed: u64, topology: Topology) -> SimMetrics {
+        let mut sim = Sim::new(seed, multi_fleet_catalog(), sim_policy(seed));
+        let workers_per_fleet = match topology {
+            Topology::Pairs => 2,
+            Topology::Singletons => {
+                sim.fleet_worker_cap = 1;
+                1
+            }
+        };
+        for fleet_idx in 0..sim.catalog.len() {
+            for slot in 0..workers_per_fleet {
+                let inst = Arc::new(
+                    InstanceId::try_new(format!("i-f{fleet_idx}-{slot}")).expect("instance"),
+                );
+                sim.register_new_worker(fleet_idx, inst, false, false, None)
+                    .expect("initial register");
+            }
+        }
+        for _ in 0..500 {
+            sim.step_random();
+        }
+        sim.run_to_quiescence();
+        sim.metrics
     }
 
     fn run_handoff_seed(seed: u64) {
