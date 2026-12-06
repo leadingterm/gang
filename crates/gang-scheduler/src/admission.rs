@@ -5,8 +5,8 @@
 //! 1. Validate original client properties against the current capacity catalog.
 //! 2. Compute `QoS` CPU weight and optional gate-tier audit marker.
 //! 3. Look up learned resource reservations from [`ResourceSketch`] (or cold-start defaults).
-//! 4. Narrow the admitted fleets to those whose usable memory holds the learned demand, keeping
-//!    them all when none does (ADR-70), and fit reservations to them.
+//! 4. Narrow the admitted fleets to those that may hold the learned memory demand, keeping them
+//!    all when none may (ADR-70), and fit reservations to them.
 //! 5. Deduplicate (with priority promotion) or insert into [`Operations`] and [`OperationQueue`].
 
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use gang_config::ActionsConfig;
 use gang_types::{
     ActionEnvironment, ActionPin, ActionResources, BuildId, CpuWeight, Digest, FleetCatalog,
-    Mnemonic, OperationName, Refusal, SourceId, TargetLabel, property,
+    FleetSet, Mnemonic, OperationName, Refusal, SourceId, TargetLabel, property,
 };
 use thiserror::Error;
 
@@ -73,13 +73,13 @@ pub struct ActionProfile {
     pub desired_reservation: ActionResources,
     /// CPU reservation in millicores before whole-worker physical-memory promotion.
     pub cpu_before_memory_fit: u64,
-    /// Fleet chosen during initial fitting.
+    /// Fleet chosen during the last fit.
     pub fitted_fleet: usize,
+    /// Fleets that accept the client's declared properties and floors, before learned demand
+    /// narrows them. Every refit narrows from this set, so it widens the candidates as well.
+    pub admitted: FleetSet,
     /// Learned memory demand the candidates were last narrowed by.
     pub memory_demand: MemoryDemand,
-    /// [`CapacityCatalog::revision`] the operation was last fitted at; a later revision refits a
-    /// queued operation.
-    pub capacity_revision: u64,
 }
 
 /// Successful outcome of [`admit_action`].
@@ -204,8 +204,8 @@ pub fn admit_action(
         desired_reservation: fit.desired,
         cpu_before_memory_fit: fit.cpu_before_memory_fit,
         fitted_fleet: fit.fleet,
+        admitted: validated.candidates,
         memory_demand: learned.memory_demand,
-        capacity_revision: capacity.revision(),
     };
 
     let outcome = operations.admit(

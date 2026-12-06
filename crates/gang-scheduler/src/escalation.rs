@@ -194,7 +194,8 @@ pub struct EscalationInput<'a> {
     pub cpu_before_memory_fit: u64,
     /// Immutable original client resource floors.
     pub floors: ClientFloors,
-    /// Candidate fleets admitted at admission time.
+    /// The operation's current candidate fleets: its admitted fleets narrowed to those that may
+    /// hold its learned memory demand (ADR-70).
     pub candidates: FleetSet,
     /// Retry and escalation step counts already consumed by the operation.
     pub retry_counts: RetryCounts,
@@ -504,7 +505,7 @@ mod tests {
             )
             .expect("observed worker");
         assert!(
-            cap.refresh_local(&workers),
+            !cap.refresh_local(&workers).is_empty(),
             "60 GiB lowers the 128 GiB estimate"
         );
         let name = op_name();

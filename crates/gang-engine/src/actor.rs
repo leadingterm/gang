@@ -1095,7 +1095,10 @@ impl<C: Clock> ControllerActor<C> {
                 let _ = reply.send(res);
             }
             ControlMsg::RefreshLocalCapacity { reply } => {
-                let changed = self.scheduler.refresh_local_capacity_observations();
+                let changed = !self
+                    .scheduler
+                    .refresh_local_capacity_observations(self.now())
+                    .is_empty();
                 let _ = reply.send(changed);
             }
             ControlMsg::Shutdown { reply } => {

@@ -79,7 +79,6 @@ pub struct CapacityCatalog {
     memory_mismatches: FleetSet,
     /// Fleets whose sizing memory an observed instance type sets, rebuilt by every refresh.
     memory_observed: FleetSet,
-    revision: u64,
 }
 
 impl CapacityCatalog {
@@ -106,7 +105,6 @@ impl CapacityCatalog {
             memory_mismatch,
             memory_mismatches: FleetSet::EMPTY,
             memory_observed: FleetSet::EMPTY,
-            revision: 0,
         }
     }
 
@@ -120,12 +118,6 @@ impl CapacityCatalog {
     #[must_use]
     pub const fn current(&self) -> &FleetCatalog {
         &self.current
-    }
-
-    /// Monotonic revision incremented whenever [`Self::current`] changes.
-    #[must_use]
-    pub const fn revision(&self) -> u64 {
-        self.revision
     }
 
     /// Fleets whose observed instance types advertise different vCPU counts, which a homogeneous
@@ -182,11 +174,11 @@ impl CapacityCatalog {
     }
 
     /// Records the capacity of each instance type with connected workers as its last
-    /// observation, returning whether the catalog changed. Workers of one type combine by
-    /// dimension minimum. Declared types without connected workers keep their last observation;
-    /// undeclared ones, and workers that report no type, are forgotten
-    /// ([`InstanceCapacities::refresh`]).
-    pub fn refresh_local(&mut self, workers: &WorkerRegistry) -> bool {
+    /// observation, returning the fleets whose sizing, or whether an observation sets their
+    /// memory ([`Self::memory_observed`]), changed. Workers of one type combine by dimension
+    /// minimum. Declared types without connected workers keep their last observation; undeclared
+    /// ones, and workers that report no type, are forgotten ([`InstanceCapacities::refresh`]).
+    pub fn refresh_local(&mut self, workers: &WorkerRegistry) -> FleetSet {
         self.connected.clear();
         for (_, worker) in workers.workers_sorted() {
             if worker.fleet >= self.fleets.len() {
@@ -224,7 +216,8 @@ impl CapacityCatalog {
                 }
             }
         }
-        let mut changed = false;
+        let mut changed = FleetSet::EMPTY;
+        let memory_observed_before = self.memory_observed;
         self.vcpu_mismatches = FleetSet::EMPTY;
         self.memory_mismatches = FleetSet::EMPTY;
         self.memory_observed = FleetSet::EMPTY;
@@ -236,7 +229,7 @@ impl CapacityCatalog {
                 .map(|(_, instance_type, capacity)| (instance_type.as_ref(), *capacity));
             if capacities.refresh(connected) {
                 self.current.set_capacity(fleet, capacities.sizing());
-                changed = true;
+                changed.insert(fleet);
             }
             if capacities.vcpu_mismatch() {
                 self.vcpu_mismatches.insert(fleet);
@@ -244,12 +237,12 @@ impl CapacityCatalog {
             if capacities.memory_mismatch(self.memory_mismatch) {
                 self.memory_mismatches.insert(fleet);
             }
+            if capacities.memory_observed() != memory_observed_before.contains(fleet) {
+                changed.insert(fleet);
+            }
             if capacities.memory_observed() {
                 self.memory_observed.insert(fleet);
             }
-        }
-        if changed {
-            self.revision = self.revision.saturating_add(1);
         }
         changed
     }
@@ -419,6 +412,10 @@ mod tests {
             .expect("register")
     }
 
+    fn fleets(set: FleetSet) -> Vec<usize> {
+        set.iter().collect()
+    }
+
     fn sizing_memory(cap: &CapacityCatalog, fleet: usize) -> Bytes {
         Bytes::kib(cap.fleet(fleet).expect("fleet").physical_memory_kb)
     }
@@ -438,8 +435,9 @@ mod tests {
             ),
             1,
         );
-        assert!(
-            cap.refresh_local(&workers),
+        assert_eq!(
+            fleets(cap.refresh_local(&workers)),
+            [1],
             "the unseen r6id type is sized like r8id, not by the estimate"
         );
         assert_eq!(sizing_memory(&cap, 1), Bytes::mib(125_460));
@@ -455,16 +453,14 @@ mod tests {
             ),
             2,
         );
-        assert!(cap.refresh_local(&workers));
+        assert!(!cap.refresh_local(&workers).is_empty());
         assert_eq!(sizing_memory(&cap, 1), Bytes::mib(124_000));
 
         // Observations of declared types outlive their workers.
         workers.disconnect(first);
         workers.disconnect(second);
-        let revision = cap.revision();
-        assert!(!cap.refresh_local(&workers));
+        assert!(cap.refresh_local(&workers).is_empty());
         assert_eq!(sizing_memory(&cap, 1), Bytes::mib(124_000));
-        assert_eq!(cap.revision(), revision);
         let mut observed = Vec::new();
         cap.observed_capacity(&mut observed);
         let rows: Vec<(usize, Option<&str>, Bytes)> = observed
@@ -496,7 +492,7 @@ mod tests {
             registration("arm", "i-r7gd", 1, Some(R7GD), resources(16, advertised)),
             1,
         );
-        assert!(cap.refresh_local(&workers));
+        assert!(!cap.refresh_local(&workers).is_empty());
         for (seed, stray) in [(2, Some(R8ID)), (3, None)] {
             let instance = format!("i-stray-{seed}");
             let worker = register(
@@ -504,11 +500,11 @@ mod tests {
                 registration("arm", &instance, seed, stray, resources(16, Bytes::gib(40))),
                 2,
             );
-            assert!(cap.refresh_local(&workers));
+            assert!(!cap.refresh_local(&workers).is_empty());
             assert_eq!(sizing_memory(&cap, 2), Bytes::gib(40), "{stray:?}");
 
             workers.disconnect(worker);
-            assert!(cap.refresh_local(&workers));
+            assert!(!cap.refresh_local(&workers).is_empty());
             assert_eq!(
                 sizing_memory(&cap, 2),
                 advertised,
@@ -599,7 +595,7 @@ mod tests {
             registration("arm", "i-r7gd", 1, Some(R7GD), resources(16, advertised)),
             1,
         );
-        assert!(cap.refresh_local(&workers));
+        assert!(!cap.refresh_local(&workers).is_empty());
         assert_eq!(
             sizing_memory(&cap, 2),
             advertised,
@@ -607,14 +603,13 @@ mod tests {
         );
 
         workers.disconnect(worker);
-        assert!(!cap.refresh_local(&workers));
+        assert!(cap.refresh_local(&workers).is_empty());
         assert_eq!(sizing_memory(&cap, 2), advertised);
     }
 
     #[test]
     fn an_undeclared_fleet_lowers_but_never_raises_its_estimate_and_keeps_ceilings() {
         let mut cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
-        assert_eq!(cap.revision(), 0);
         let alpha = cap.fleet(0).expect("alpha");
         assert_eq!(alpha.physical_memory_kb, 63 * 1024 * 1024);
         assert_eq!(alpha.memory_ceiling_kb, 4 * 1024 * 1024);
@@ -625,7 +620,10 @@ mod tests {
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
         let large = registration("alpha", "i-large", 1, None, resources(16, Bytes::gib(122)));
         register(&mut workers, large, 1);
-        assert!(!cap.refresh_local(&workers), "an unknown type may launch");
+        assert!(
+            cap.refresh_local(&workers).is_empty(),
+            "an unknown type may launch"
+        );
         assert_eq!(sizing_memory(&cap, 0), Bytes::gib(63));
 
         let small = registration(
@@ -636,10 +634,12 @@ mod tests {
             resources(16, Bytes::mib(62_229)),
         );
         register(&mut workers, small, 2);
-        assert!(cap.refresh_local(&workers));
-        assert_eq!(cap.revision(), 1);
-        assert!(!cap.refresh_local(&workers));
-        assert_eq!(cap.revision(), 1);
+        assert_eq!(
+            fleets(cap.refresh_local(&workers)),
+            [0],
+            "only alpha's sizing changed"
+        );
+        assert!(cap.refresh_local(&workers).is_empty());
         let alpha = cap.fleet(0).expect("alpha");
         assert_eq!(alpha.physical_memory_kb, 62_229 * 1024);
         assert_eq!(
@@ -663,7 +663,7 @@ mod tests {
                 1,
             );
         }
-        assert!(cap.refresh_local(&workers));
+        assert!(!cap.refresh_local(&workers).is_empty());
         let arm = cap.fleet(2).expect("arm");
         assert_eq!(
             (
@@ -689,7 +689,7 @@ mod tests {
             registration("arm", "i-1", 1, Some(R7GD), first),
             1,
         );
-        assert!(cap.refresh_local(&workers));
+        assert!(!cap.refresh_local(&workers).is_empty());
         let arm = cap.fleet(2).expect("arm");
         assert_eq!(arm.physical_vcpus, 8);
         assert_eq!(arm.physical_cpu_millicores, 8_000);
@@ -705,7 +705,7 @@ mod tests {
             registration("arm", "i-1", 2, Some(R7GD), second),
             2,
         );
-        assert!(cap.refresh_local(&workers));
+        assert!(!cap.refresh_local(&workers).is_empty());
         let arm = cap.fleet(2).expect("arm");
         assert_eq!(arm.physical_vcpus, 12);
         assert_eq!(arm.physical_memory_kb, 48 * 1024 * 1024);

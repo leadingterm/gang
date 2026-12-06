@@ -32,7 +32,7 @@ mod harness {
         OperationKey, OperationStage, OperationUpdate, PriorityTier, QueueKey, RegisterError,
         RehomeReason, RetryCounts, Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted,
         WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey,
-        WorkerRegistration, cmp_reserved_cpu_fraction, weight_for_reservation,
+        WorkerRegistration, cmp_reserved_cpu_fraction, fleets_holding, weight_for_reservation,
     };
     use gang_spi::{
         ActionsView, ControllerDrain, LearnedHistory, ListingLimits, ObservedCapacity,
@@ -291,7 +291,8 @@ mod harness {
         /// Observed declared `(fleet, instance type)` pairs, which must outlive their workers.
         declared_observed: BTreeSet<(usize, String)>,
         observed_rows: Vec<ObservedCapacity>,
-        capacity_revision: u64,
+        /// Each fleet's usable memory and whether an observation sets it, at the last check.
+        fleet_memory: Vec<(u64, bool)>,
         /// Whether registrations report instance types and varied usable memory.
         vary_capacity: bool,
     }
@@ -347,7 +348,7 @@ mod harness {
                 fleet_worker_cap: usize::MAX,
                 declared_observed: BTreeSet::new(),
                 observed_rows: Vec::new(),
-                capacity_revision: 0,
+                fleet_memory: Vec::new(),
                 vary_capacity: false,
             }
         }
@@ -1408,8 +1409,9 @@ mod harness {
             self.check_capacity(context);
         }
 
-        /// Declared observations outlive their workers, and every capacity change refits the
-        /// queued actions to a candidate fleet's current memory limit.
+        /// Declared observations outlive their workers, and every capacity change refits the live
+        /// actions: each keeps every admitted fleet that may hold its demand as a candidate, and
+        /// no queued one reserves more memory than all of its candidates offer.
         fn check_capacity(&mut self, context: &str) {
             let capacity = self.scheduler.capacity();
             capacity.observed_capacity(&mut self.observed_rows);
@@ -1431,18 +1433,48 @@ mod harness {
                 self.step
             );
             self.declared_observed = current;
-            let queued = self
+            let fleets = capacity.current().fleets();
+            let observed = capacity.memory_observed();
+            let fleet_memory: Vec<(u64, bool)> = fleets
+                .iter()
+                .enumerate()
+                .map(|(fleet, properties)| {
+                    (
+                        properties.capacity(property::MEMORY_KB).unwrap_or(0),
+                        observed.contains(fleet),
+                    )
+                })
+                .collect();
+            let live = self
                 .scheduler
                 .operations()
                 .iter()
-                .filter(|(_, op)| op.stage == OperationStage::Queued)
+                .filter(|(_, op)| !op.stage.is_terminal())
                 .count();
-            if capacity.revision() != self.capacity_revision && queued > 0 {
+            if !self.fleet_memory.is_empty() && fleet_memory != self.fleet_memory && live > 0 {
                 self.metrics.capacity_refits += 1;
             }
-            self.capacity_revision = capacity.revision();
-            let fleets = capacity.current().fleets();
+            self.fleet_memory = fleet_memory;
             for (key, op) in self.scheduler.operations().iter() {
+                if op.stage.is_terminal() {
+                    continue;
+                }
+                if let Some(profile) = self.scheduler.profile(key) {
+                    let may_hold = fleets_holding(
+                        capacity.current(),
+                        profile.admitted,
+                        profile.memory_demand,
+                        observed,
+                    );
+                    assert!(
+                        op.candidates & may_hold == may_hold,
+                        "seed={} step={} ({context}): {key:?} has candidates {:?}, \
+                         missing admitted fleets {may_hold:?} that may hold its demand",
+                        self.seed,
+                        self.step,
+                        op.candidates
+                    );
+                }
                 if op.stage != OperationStage::Queued {
                     continue;
                 }
