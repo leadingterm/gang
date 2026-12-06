@@ -414,7 +414,6 @@ impl Reconciler {
             time,
             &self.capacities,
             &self.readiness,
-            &self.pinned,
         );
         let mut orphans = orphan_plan.steps.drain(..);
         for (index, fleet) in fleets.iter_mut().enumerate() {

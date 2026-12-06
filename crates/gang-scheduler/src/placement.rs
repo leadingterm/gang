@@ -53,7 +53,7 @@ pub fn is_eligible(worker: &Worker, op: &Operation) -> bool {
 
 fn check_worker(worker: &Worker, op: &Operation) -> Result<(), Block> {
     let tier = qos::classify(op.priority);
-    if worker.drain.blocks_assignment()
+    if worker.drain().blocks_assignment()
         || !worker.is_compatible()
         || worker.is_single_use_exhausted()
         || !matches!(op.stage, OperationStage::Queued)
@@ -212,7 +212,7 @@ fn serves_operation(worker: &Worker, op: &Operation) -> bool {
         && op
             .environment
             .as_ref()
-            .is_none_or(|pin| worker.environment.as_ref() == Some(pin))
+            .is_none_or(|pin| worker.environment() == Some(pin))
 }
 
 fn fits_total(worker: &Worker, op: &Operation) -> bool {
@@ -222,7 +222,7 @@ fn fits_total(worker: &Worker, op: &Operation) -> bool {
 }
 
 fn can_drain(worker: &Worker) -> bool {
-    !worker.drain.blocks_assignment()
+    !worker.drain().blocks_assignment()
         && worker.is_compatible()
         && (!worker.is_single_use()
             || (!worker.is_single_use_exhausted() && worker.inflight_attempts == 0))
@@ -881,6 +881,49 @@ mod tests {
         .expect("register worker")
     }
 
+    fn new_operation(
+        name: &str,
+        candidates: &[usize],
+        priority: i32,
+        cpu_millicores: u64,
+        mem_gib: u64,
+    ) -> NewOperation {
+        NewOperation {
+            name: OperationName::try_new(name).expect("op name"),
+            action_digest: Digest::from_bytes(name.as_bytes()),
+            platform_key: canonical_platform_key([("ISA", "x86-64")]),
+            skip_cache_lookup: false,
+            do_not_cache: false,
+            source: None,
+            build: None,
+            target: None,
+            mnemonic: None,
+            candidates: FleetSet::try_from_indices(candidates.iter().copied())
+                .expect("candidates"),
+            priority,
+            environment: None,
+            has_explicit_cpu_floor: false,
+            reservation: ActionResources {
+                cpu_millicores,
+                memory: Bytes::gib(mem_gib),
+                disk: Bytes::gib(1),
+            },
+            learned_reservation: None,
+            initial_watchers: 1,
+        }
+    }
+
+    fn admit_new(
+        ops: &mut Operations,
+        queue: &mut OperationQueue,
+        new: NewOperation,
+    ) -> OperationKey {
+        let AdmitOutcome::Inserted { key, .. } = ops.admit(new, now(1), queue) else {
+            panic!("expected insert");
+        };
+        key
+    }
+
     fn admit_op(
         ops: &mut Operations,
         queue: &mut OperationQueue,
@@ -890,36 +933,11 @@ mod tests {
         cpu_millicores: u64,
         mem_gib: u64,
     ) -> OperationKey {
-        let AdmitOutcome::Inserted { key, .. } = ops.admit(
-            NewOperation {
-                name: OperationName::try_new(name).expect("op name"),
-                action_digest: Digest::from_bytes(name.as_bytes()),
-                platform_key: canonical_platform_key([("ISA", "x86-64")]),
-                skip_cache_lookup: false,
-                do_not_cache: false,
-                source: None,
-                build: None,
-                target: None,
-                mnemonic: None,
-                candidates: FleetSet::try_from_indices(candidates.iter().copied())
-                    .expect("candidates"),
-                priority,
-                environment: None,
-                has_explicit_cpu_floor: false,
-                reservation: ActionResources {
-                    cpu_millicores,
-                    memory: Bytes::gib(mem_gib),
-                    disk: Bytes::gib(1),
-                },
-                learned_reservation: None,
-                initial_watchers: 1,
-            },
-            now(1),
+        admit_new(
+            ops,
             queue,
-        ) else {
-            panic!("expected insert");
-        };
-        key
+            new_operation(name, candidates, priority, cpu_millicores, mem_gib),
+        )
     }
 
     struct TierStream {
@@ -2978,10 +2996,9 @@ mod tests {
         name: &str,
         environment: Option<&str>,
     ) -> OperationKey {
-        let key = admit_op(ops, queue, name, &[0], 100, 1_000, 1);
-        ops.get_mut(key).expect("operation").environment =
-            environment.map(|identity| identity.parse().expect("identity"));
-        key
+        let mut new = new_operation(name, &[0], 100, 1_000, 1);
+        new.environment = environment.map(|identity| identity.parse().expect("identity"));
+        admit_new(ops, queue, new)
     }
 
     fn worker_on(workers: &mut WorkerRegistry, seed: u8, environment: &str) -> WorkerKey {

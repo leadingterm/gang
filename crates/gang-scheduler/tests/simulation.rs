@@ -1198,7 +1198,7 @@ mod harness {
                 .get(worker)
                 .expect("assigned worker connected");
             assert!(
-                !w.drain.blocks_assignment()
+                !w.drain().blocks_assignment()
                     && w.is_compatible()
                     && !w.has_disk_hold()
                     && op.candidates.contains(w.fleet),
@@ -1497,7 +1497,7 @@ mod harness {
                 assert_eq!(ws.running_actions, w.inflight_attempts);
                 assert_eq!(ws.capacity, Some(w.ledger.capacity()));
                 assert_eq!(ws.reserved, Some(w.ledger.reserved()));
-                assert_eq!(ws.draining, w.drain.is_draining());
+                assert_eq!(ws.draining, w.drain().is_draining());
                 assert_eq!(ws.current_build, w.is_current_build());
                 assert_eq!(ws.protocol.is_compatible(), w.is_compatible());
             }
@@ -3198,7 +3198,7 @@ mod harness {
             Err(RegisterError::HandingOff)
         );
         for (_, worker) in sim.scheduler.workers().workers_sorted() {
-            assert!(worker.drain.is_draining() && !worker.is_available_for_dispatch());
+            assert!(worker.drain().is_draining() && !worker.is_available_for_dispatch());
         }
         for pair in drain.workers.windows(2) {
             assert!((&pair[0].fleet, &pair[0].instance) < (&pair[1].fleet, &pair[1].instance));
@@ -3703,7 +3703,7 @@ mod harness {
             )
         );
         sim.scheduler
-            .replace_instance(&name, &old, &mut sim.effects)
+            .replace_instance(sim.now(), &name, &old, &mut sim.effects)
             .expect("replace");
         assert!(sim.scheduler.cordons().is_replacing(0, &old));
         reconcile_snapshot(
@@ -3757,7 +3757,7 @@ mod harness {
         for wk in [gen1, gen2, gen3_stale] {
             let w = sim.scheduler.workers().get(wk).expect("worker");
             assert!(
-                w.drain.is_cordoned() && w.drain.is_draining() && !w.is_available_for_dispatch()
+                w.drain().is_cordoned() && w.drain().is_draining() && !w.is_available_for_dispatch()
             );
         }
         assert!(sim.scheduler.cordons().is_replacing(0, &inst));

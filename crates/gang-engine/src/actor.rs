@@ -1116,7 +1116,7 @@ impl<C: Clock> ControllerActor<C> {
                 .swap_instance(now, fleet, instance, standby, &mut self.effects)
         } else {
             self.scheduler
-                .replace_instance(fleet, instance, &mut self.effects)
+                .replace_instance(now, fleet, instance, &mut self.effects)
         };
         self.drain_effects(now);
         let _ = reply.send(result);
@@ -1234,6 +1234,7 @@ impl<C: Clock> ControllerActor<C> {
         let reported_retiring = admission.as_ref().is_some_and(|state| state.retiring);
         if reported_retiring || evacuation.is_some() {
             let _ = self.scheduler.replace_instance(
+                now,
                 &registration.fleet,
                 &registration.instance,
                 &mut self.effects,
@@ -1343,7 +1344,7 @@ impl<C: Clock> ControllerActor<C> {
                         .is_some_and(|(_, expires)| now.wall < *expires)
                     && channel.request.as_ref() == Some(&acknowledgment)
                     && self.scheduler.workers().get(worker).is_some_and(|worker| {
-                        worker.drain.is_draining() && worker.inflight_attempts == 0
+                        worker.drain().is_draining() && worker.inflight_attempts == 0
                     })
                 {
                     channel.acknowledged = true;
@@ -1442,7 +1443,7 @@ impl<C: Clock> ControllerActor<C> {
         let instance = Arc::clone(&worker.instance);
         let _ = self
             .scheduler
-            .replace_instance(&fleet, &instance, &mut self.effects);
+            .replace_instance(now, &fleet, &instance, &mut self.effects);
         channel.evacuation = evacuation.or(channel.evacuation);
         self.drain_effects(now);
     }
@@ -1471,7 +1472,7 @@ impl<C: Clock> ControllerActor<C> {
         let instance = Arc::clone(&worker.instance);
         if self
             .scheduler
-            .replace_instance(&fleet, &instance, &mut self.effects)
+            .replace_instance(now, &fleet, &instance, &mut self.effects)
             .is_ok()
         {
             channel.evacuation = Some(evacuation);
@@ -1508,7 +1509,7 @@ impl<C: Clock> ControllerActor<C> {
         let (instance, expires) = channel.instance_proof.as_ref()?;
         if *expires <= now.wall
             || physical.generations.as_slice() != [key]
-            || !worker.drain.is_draining()
+            || !worker.drain().is_draining()
             || worker.inflight_attempts != 0
         {
             channel.legacy_idle = None;

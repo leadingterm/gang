@@ -19,7 +19,7 @@ use gang_spi::{
 };
 use gang_types::{
     ActionEnvironment, ActionResources, AttemptId, Bytes, FleetCatalog, FleetCountError, FleetName,
-    InstanceId, OperationName,
+    FleetSet, InstanceId, OperationName,
 };
 use thiserror::Error;
 
@@ -221,12 +221,24 @@ pub struct Scheduler {
     profiles: HashMap<OperationKey, ActionProfile>,
     promoted: Vec<WorkerKey>,
     history_operations: HashMap<crate::sketch::SketchKey, BTreeSet<OperationKey>>,
-    /// Queued actions that pin a rootfs, with when none of their candidate fleets first served it.
-    pinned: BTreeMap<OperationKey, Option<Tick>>,
+    /// Interned rootfs identities, so a grace timer is keyed by a small id.
+    rootfs_ids: BTreeMap<ActionEnvironment, u32>,
+    /// The identity of each interned id.
+    rootfs_names: Vec<ActionEnvironment>,
     placement_scratch: Vec<PlacedAssignment>,
     backfill_scratch: Vec<Release>,
     handoff_scratch: HandOffEffects,
     next_attempt_seq: u64,
+}
+
+/// What [`Scheduler::examine_pin`] found for one queued pinned action.
+enum PinState {
+    /// A candidate fleet serves the pin.
+    Served,
+    /// Nothing serves the pin yet; the grace ends at the tick.
+    Waiting(Tick),
+    /// The grace ended or the pin was retired: fail the action.
+    Unserved((OperationKey, OperationName, ActionEnvironment, FleetSet)),
 }
 
 #[derive(Clone, Copy)]
@@ -425,7 +437,8 @@ impl Scheduler {
             profiles: HashMap::new(),
             promoted: Vec::new(),
             history_operations: HashMap::new(),
-            pinned: BTreeMap::new(),
+            rootfs_ids: BTreeMap::new(),
+            rootfs_names: Vec::new(),
             placement_scratch: Vec::new(),
             backfill_scratch: Vec::new(),
             handoff_scratch: HandOffEffects::default(),
@@ -527,13 +540,6 @@ impl Scheduler {
                         .insert(key);
                 }
                 self.profiles.insert(key, profile);
-                if self
-                    .operations
-                    .get(key)
-                    .is_some_and(|op| op.environment.is_some())
-                {
-                    self.pinned.insert(key, None);
-                }
                 if let Some(audit) = gate_audit {
                     out.push(Effect::AuditGateTier(audit));
                 }
@@ -654,6 +660,7 @@ impl Scheduler {
             now.tick + self.policy.worker_timeout,
         );
         self.dispatch_for_worker(worker_key, now, out);
+        self.settle_pins(now, &[], &[], out);
         Ok(worker_key)
     }
 
@@ -786,6 +793,7 @@ impl Scheduler {
                 }
             }
         }
+        self.settle_pins(now, &[], &[], out);
     }
 
     /// Handles worker stream disconnect: releases all attempts on `worker`, updates local capacity
@@ -805,7 +813,7 @@ impl Scheduler {
         let Some(disconnected) = self.workers.disconnect(worker) else {
             return;
         };
-        let retired = disconnected.drain.is_retiring();
+        let retired = disconnected.drain().is_retiring();
         self.fill_dispatch_slots(disconnected.fleet, None, now, out);
         for (operation, attempt) in
             self.attempts
@@ -835,46 +843,92 @@ impl Scheduler {
         }
         Self::report_backfill_requeues(loss.preempted, loss.wasted_cpu, out);
         self.place_requeued(loss.requeued, now, out);
-        self.sweep_unservable(now, retired, out);
+        self.settle_pins(now, &retired, &[], out);
     }
 
-    /// Fails the queued actions pinned to a rootfs that none of their candidate fleets serves any
-    /// more, so they never wait for a worker that cannot come.
+    /// The interned id of a rootfs identity, which names its grace timer.
+    fn rootfs_id(&mut self, identity: &ActionEnvironment) -> u32 {
+        if let Some(&id) = self.rootfs_ids.get(identity) {
+            return id;
+        }
+        let id = u32::try_from(self.rootfs_names.len()).unwrap_or(u32::MAX);
+        self.rootfs_ids.insert(identity.clone(), id);
+        self.rootfs_names.push(identity.clone());
+        id
+    }
+
+    /// Fails the queued pinned actions that no candidate fleet serves any more, so they never wait
+    /// for a worker that cannot come.
     ///
-    /// A transient disconnect is not retirement: the pin is given one `worker_timeout` for a
-    /// worker to reconnect, so attempts requeued by a keepalive blip are not failed. Evidence of
-    /// retirement (`retired`: the drain finished or the instance went away) fails them at once.
-    fn sweep_unservable(&mut self, now: Now, retired: bool, out: &mut Effects) {
-        if self.pinned.is_empty() {
+    /// Work is event-driven: an identity is scanned only when its serving count crossed zero, a
+    /// worker retired for good, or its grace timer fired, and a requeued action is examined alone,
+    /// so a pass with nothing to examine costs nothing. A transient disconnect is not retirement:
+    /// an unserved action gets one `worker_timeout` for a worker to reconnect, held by one timer
+    /// per identity, so attempts requeued by a keepalive blip survive. `retired` names the
+    /// identities of workers retired for good (their drain finished or their instance went away):
+    /// the actions pinned to them that nothing serves fail at once.
+    fn settle_pins(
+        &mut self,
+        now: Now,
+        retired: &[ActionEnvironment],
+        due: &[u32],
+        out: &mut Effects,
+    ) {
+        let mut scanned = self.workers.take_crossed();
+        scanned.extend(retired.iter().cloned());
+        for &id in due {
+            scanned.extend(self.rootfs_names.get(id as usize).cloned());
+        }
+        let requeued = self.operations.take_requeued_pins();
+        if scanned.is_empty() && requeued.is_empty() {
             return;
         }
         let grace = self.policy.worker_timeout;
-        let servable = Servable::new(&self.workers);
-        let mut failed: Vec<(OperationKey, OperationName, ActionEnvironment)> = Vec::new();
-        self.pinned.retain(|&key, since| {
-            let Some(op) = self.operations.get(key) else {
-                return false;
+        let mut failed: Vec<(OperationKey, OperationName, ActionEnvironment, FleetSet)> =
+            Vec::new();
+        let mut waiting: Vec<(ActionEnvironment, Tick)> = Vec::new();
+        for identity in &scanned {
+            let keys: Vec<OperationKey> = self.operations.queued_pinned(identity).collect();
+            let mut earliest: Option<Tick> = None;
+            for key in keys {
+                match self.examine_pin(key, identity, retired.contains(identity), now.tick, grace) {
+                    PinState::Served => {}
+                    PinState::Waiting(deadline) => {
+                        earliest = Some(earliest.map_or(deadline, |old| old.min(deadline)));
+                    }
+                    PinState::Unserved(op) => failed.push(op),
+                }
+            }
+            let id = self.rootfs_id(identity);
+            match earliest {
+                Some(deadline) => self.timers.arm(TimerSubject::Rootfs(id), deadline),
+                None => {
+                    self.timers.disarm(TimerSubject::Rootfs(id));
+                }
+            }
+        }
+        for key in requeued {
+            let Some(identity) = self.operations.get(key).and_then(|op| op.environment.clone())
+            else {
+                continue;
             };
-            let Some(pin) = &op.environment else {
-                return false;
-            };
-            if op.stage != OperationStage::Queued {
-                return false;
+            if scanned.contains(&identity) {
+                continue;
             }
-            if !servable.fleets_serving(pin, op.candidates).is_empty() {
-                *since = None;
-                return true;
+            match self.examine_pin(key, &identity, false, now.tick, grace) {
+                PinState::Served => {}
+                PinState::Waiting(deadline) => waiting.push((identity, deadline)),
+                PinState::Unserved(op) => failed.push(op),
             }
-            let first = *since.get_or_insert(now.tick);
-            if retired || now.tick.saturating_duration_since(first) >= grace {
-                failed.push((key, op.name.clone(), pin.clone()));
-                return false;
+        }
+        for (identity, deadline) in waiting {
+            let timer = TimerSubject::Rootfs(self.rootfs_id(&identity));
+            if !self.timers.is_armed(timer) {
+                self.timers.arm(timer, deadline);
             }
-            true
-        });
-        let offered = servable.offered();
-        for (key, operation, environment) in failed {
-            let offered = offered.clone();
+        }
+        for (key, operation, environment, candidates) in failed {
+            let offered = Servable::new(&self.workers).offered(candidates);
             self.operations.complete(key, &mut self.queue);
             let event = PublishEvent::Failed {
                 operation: key,
@@ -889,21 +943,36 @@ impl Scheduler {
         }
     }
 
-    /// The earliest moment a queued pinned action must be re-examined: one `worker_timeout` after
-    /// none of its candidate fleets first served its rootfs.
-    fn unservable_deadline(&self) -> Option<Tick> {
-        self.pinned
-            .values()
-            .flatten()
-            .min()
-            .map(|since| *since + self.policy.worker_timeout)
+    /// Whether the queued pinned action `key` is served, still within its grace, or must fail.
+    fn examine_pin(
+        &mut self,
+        key: OperationKey,
+        identity: &ActionEnvironment,
+        retired: bool,
+        tick: Tick,
+        grace: Duration,
+    ) -> PinState {
+        let Some(op) = self.operations.get_mut(key) else {
+            return PinState::Served;
+        };
+        if !Servable::new(&self.workers)
+            .fleets_serving(identity, op.candidates)
+            .is_empty()
+        {
+            op.unserved_since = None;
+            return PinState::Served;
+        }
+        let since = *op.unserved_since.get_or_insert(tick);
+        if retired || tick.saturating_duration_since(since) >= grace {
+            return PinState::Unserved((key, op.name.clone(), identity.clone(), op.candidates));
+        }
+        PinState::Waiting(since + grace)
     }
 
     /// Fires all timers due at `now.tick` (ack timeouts, attempt deadlines, worker keepalive
     /// timeouts, and client-less expiries) and attempts placement for any requeued operations.
     pub fn on_timer(&mut self, now: Now, out: &mut Effects) {
         self.queue.advance_headroom(now.tick);
-        self.sweep_unservable(now, false, out);
         let effects = sweep_timers(
             now,
             self.policy.actions.max_worker_loss_retries,
@@ -957,6 +1026,12 @@ impl Scheduler {
         }
         Self::report_backfill_requeues(effects.backfill_requeued, effects.backfill_wasted_cpu, out);
         self.place_requeued(effects.requeued_operations, now, out);
+        self.settle_pins(
+            now,
+            &effects.retired_environments,
+            &effects.rootfs_due,
+            out,
+        );
         for worker in affected_workers {
             self.maybe_rehome_idle(worker, out);
         }
@@ -1009,7 +1084,6 @@ impl Scheduler {
             .next_deadline()
             .into_iter()
             .chain(headroom)
-            .chain(self.unservable_deadline())
             .min()
     }
 
@@ -1058,11 +1132,12 @@ impl Scheduler {
             if self
                 .workers
                 .get(worker_key)
-                .is_some_and(|worker| !worker.drain.is_draining())
+                .is_some_and(|worker| !worker.drain().is_draining())
             {
                 self.dispatch_for_worker(worker_key, now, out);
             }
         }
+        self.settle_pins(now, &[], &[], out);
         Ok(())
     }
 
@@ -1083,12 +1158,14 @@ impl Scheduler {
     /// Returns [`CordonError::UnknownFleet`] if the fleet is not configured.
     pub fn replace_instance(
         &mut self,
+        now: Now,
         fleet: &FleetName,
         instance: &InstanceId,
         out: &mut Effects,
     ) -> Result<(), CordonError> {
         let affected = self.cordons.replace(fleet, instance, &mut self.workers)?;
         self.emit_draining_updates(&affected, out);
+        self.settle_pins(now, &[], &[], out);
         Ok(())
     }
 
@@ -1119,9 +1196,9 @@ impl Scheduler {
                         worker.fleet_name == *fleet
                             && worker.instance.as_ref() != instance
                             && worker.is_compatible()
-                            && worker.drain.is_standby()
-                            && worker.drain.can_take_slot()
-                            && !worker.drain.is_paused()
+                            && worker.drain().is_standby()
+                            && worker.drain().can_take_slot()
+                            && !worker.drain().is_paused()
                             && !worker.has_disk_hold()
                     })
                     .map(|worker| (key, worker.fleet))
@@ -1129,7 +1206,7 @@ impl Scheduler {
             .ok_or_else(|| CordonError::ReplacementUnavailable {
                 worker: standby.clone(),
             })?;
-        self.replace_instance(fleet, instance, out)?;
+        self.replace_instance(now, fleet, instance, out)?;
         self.fill_dispatch_slots(key.1, Some(key.0), now, out);
         Ok(())
     }
@@ -1169,6 +1246,7 @@ impl Scheduler {
                 reason: directive.reason,
             });
         }
+        self.settle_pins(now, &[], &[], out);
         Ok(())
     }
 
@@ -1879,7 +1957,7 @@ impl Scheduler {
             if let Some(worker) = self.workers.get(worker_key) {
                 out.push(Effect::SetWorkerDraining {
                     worker: worker_key,
-                    draining: worker.drain.is_draining(),
+                    draining: worker.drain().is_draining(),
                 });
             }
         }
@@ -2246,6 +2324,186 @@ mod tests {
         }
     }
 
+    /// The identities a failed pinned action was told are served, if `operation` failed that way.
+    fn rootfs_failure(effects: &Effects, operation: OperationKey) -> Option<Vec<String>> {
+        effects.iter().find_map(|effect| match effect {
+            Effect::NotifyWatchers {
+                operation: failed,
+                event: OperationUpdate::Failed(TerminalFailure::RootfsRetired { offered, .. }),
+            } if *failed == operation => Some(offered.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_requeued_pinned_action_still_fails_once_nothing_serves_its_rootfs() {
+        let catalog = two_fleet_catalog();
+        let mut policy = default_policy();
+        policy.worker_timeout = Duration::from_secs(10);
+        let mut scheduler = make_scheduler(&catalog, policy);
+        let mut effects = Effects::new();
+        let old = scheduler
+            .register(
+                now(0),
+                worker_on_rootfs("small", "old", 1, "host:old"),
+                &mut effects,
+            )
+            .expect("old");
+        let running = scheduler
+            .execute(
+                now(1),
+                pinned_req("operations/running", "host:old"),
+                &mut effects,
+            )
+            .expect("dispatched");
+        assert!(extract_assign(&effects).is_some(), "dispatched to the old worker");
+        let mut lost = Effects::new();
+        scheduler.on_worker_lost(now(2), old, &mut lost);
+        assert!(
+            rootfs_failure(&lost, running).is_none(),
+            "a lost worker is a blip, not a retirement"
+        );
+        let mut early = Effects::new();
+        scheduler.on_timer(now(2 + 9), &mut early);
+        assert!(rootfs_failure(&early, running).is_none(), "within the grace");
+        let mut late = Effects::new();
+        scheduler.on_timer(now(2 + 10), &mut late);
+        assert!(
+            rootfs_failure(&late, running).is_some(),
+            "the requeued action must not wait forever: {late:?}"
+        );
+    }
+
+    #[test]
+    fn a_requeued_pinned_action_survives_when_a_worker_reconnects_within_the_grace() {
+        let catalog = two_fleet_catalog();
+        let mut policy = default_policy();
+        policy.worker_timeout = Duration::from_secs(10);
+        let mut scheduler = make_scheduler(&catalog, policy);
+        let mut effects = Effects::new();
+        let old = scheduler
+            .register(
+                now(0),
+                worker_on_rootfs("small", "old", 1, "host:old"),
+                &mut effects,
+            )
+            .expect("old");
+        let running = scheduler
+            .execute(
+                now(1),
+                pinned_req("operations/running", "host:old"),
+                &mut effects,
+            )
+            .expect("dispatched");
+        scheduler.on_worker_lost(now(2), old, &mut Effects::new());
+        let mut reconnect = Effects::new();
+        scheduler
+            .register(
+                now(5),
+                worker_on_rootfs("small", "old", 1, "host:old"),
+                &mut reconnect,
+            )
+            .expect("reconnected");
+        let mut later = Effects::new();
+        scheduler.on_timer(now(30), &mut later);
+        assert!(
+            rootfs_failure(&later, running).is_none(),
+            "the identity is served again, so the grace is cancelled: {later:?}"
+        );
+    }
+
+    #[test]
+    fn a_retiring_disconnect_fails_only_the_pins_of_that_workers_rootfs() {
+        let catalog = two_fleet_catalog();
+        let mut policy = default_policy();
+        policy.worker_timeout = Duration::from_secs(10);
+        let mut scheduler = make_scheduler(&catalog, policy);
+        let mut effects = Effects::new();
+        let mut workers = Vec::new();
+        for (seed, instance, rootfs) in [(1, "old", "host:old"), (2, "mid", "host:mid")] {
+            let mut registration = worker_on_rootfs("small", instance, seed, rootfs);
+            registration.max_inflight = Some(NonZeroU32::MIN);
+            workers.push(
+                scheduler
+                    .register(now(0), registration, &mut effects)
+                    .expect("worker"),
+            );
+        }
+        let mut queued = Vec::new();
+        for (name, rootfs) in [
+            ("operations/old-running", "host:old"),
+            ("operations/mid-running", "host:mid"),
+            ("operations/old-queued", "host:old"),
+            ("operations/mid-queued", "host:mid"),
+        ] {
+            queued.push(
+                scheduler
+                    .execute(now(1), pinned_req(name, rootfs), &mut effects)
+                    .expect("admitted"),
+            );
+        }
+        let (old_queued, mid_queued) = (queued[2], queued[3]);
+        scheduler.on_worker_lost(now(2), workers[1], &mut Effects::new());
+        scheduler
+            .set_draining(
+                now(3),
+                &FleetName::try_new("small").expect("fleet"),
+                &InstanceId::try_new("old").expect("instance"),
+                true,
+                &mut Effects::new(),
+            )
+            .expect("drain");
+        let mut retired = Effects::new();
+        scheduler.on_worker_lost(now(3), workers[0], &mut retired);
+        assert!(
+            rootfs_failure(&retired, old_queued).is_some(),
+            "the retired rootfs fails at once: {retired:?}"
+        );
+        assert!(
+            rootfs_failure(&retired, mid_queued).is_none(),
+            "another rootfs only had a blip and keeps its grace: {retired:?}"
+        );
+    }
+
+    #[test]
+    fn a_queued_pin_fails_when_only_another_fleet_outside_its_candidates_serves_it() {
+        let catalog = two_fleet_catalog();
+        let mut policy = default_policy();
+        policy.worker_timeout = Duration::from_secs(10);
+        let mut scheduler = make_scheduler(&catalog, policy);
+        let mut effects = Effects::new();
+        let small = scheduler
+            .register(
+                now(0),
+                worker_on_rootfs("small", "old-small", 1, "host:old"),
+                &mut effects,
+            )
+            .expect("small");
+        scheduler
+            .register(
+                now(0),
+                worker_on_rootfs("large", "old-large", 2, "host:old"),
+                &mut effects,
+            )
+            .expect("large keeps serving host:old");
+        let mut request = pinned_req("operations/small-only", "host:old");
+        request
+            .platform_properties
+            .insert(property::FLEET.to_owned(), "small".to_owned());
+        let running = scheduler
+            .execute(now(1), request, &mut effects)
+            .expect("the small fleet serves host:old");
+        scheduler.on_worker_lost(now(2), small, &mut Effects::new());
+        let mut late = Effects::new();
+        scheduler.on_timer(now(2 + 10), &mut late);
+        let offered = rootfs_failure(&late, running)
+            .expect("the large fleet is not a candidate, so nothing serves the pin");
+        assert!(
+            !offered.iter().any(|identity| identity == "host:old"),
+            "the refusal lists only what the action's fleets serve: {offered:?}"
+        );
+    }
+
     #[test]
     fn the_legacy_label_is_no_pin_and_a_malformed_pin_is_invalid() {
         let (mut scheduler, _, _) = rollout_scheduler();
@@ -2396,7 +2654,7 @@ mod tests {
                 scheduler
                     .workers()
                     .get(worker)
-                    .is_some_and(|worker| !worker.drain.blocks_assignment())
+                    .is_some_and(|worker| !worker.drain().blocks_assignment())
             })
             .count()
     }

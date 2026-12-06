@@ -14,8 +14,8 @@ use gang_reapi::build::bazel::remote::execution::v2::capabilities_client::Capabi
 use gang_reapi::build::bazel::remote::execution::v2::content_addressable_storage_client::ContentAddressableStorageClient;
 use gang_reapi::build::bazel::remote::execution::v2::execution_client::ExecutionClient;
 use gang_reapi::build::bazel::remote::execution::v2::{
-    Action, ActionResult, BatchReadBlobsRequest, BatchUpdateBlobsRequest, ExecuteRequest,
-    Command, FindMissingBlobsRequest, GetActionResultRequest, GetCapabilitiesRequest,
+    Action, ActionResult, BatchReadBlobsRequest, BatchUpdateBlobsRequest, Command, ExecuteRequest,
+    FindMissingBlobsRequest, GetActionResultRequest, GetCapabilitiesRequest,
     UpdateActionResultRequest, batch_update_blobs_request,
 };
 use gang_reapi::google::bytestream::byte_stream_client::ByteStreamClient;
@@ -29,8 +29,8 @@ use gang_spi::{
 };
 use gang_testkit::{MemoryActionStore, MemoryContentStore, TestResult, TestSigner};
 use gang_types::{Digest, Identity, Principal, ProviderName, Url};
-use prost::Message as _;
 use parking_lot::Mutex;
+use prost::Message as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tonic::transport::Endpoint;
