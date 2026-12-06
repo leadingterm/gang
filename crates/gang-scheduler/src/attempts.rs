@@ -956,7 +956,7 @@ impl Attempts {
         } else {
             None
         };
-        let Some((sketch_key, action_name, candidates, retry_counts)) = snapshot else {
+        let Some((sketch_key, action_name, retry_counts)) = snapshot else {
             if !preempted {
                 self.detach_operation(key, operation);
             }
@@ -994,7 +994,7 @@ impl Attempts {
             current_reservation: reservation,
             cpu_before_memory_fit: report.profile.cpu_before_memory_fit,
             floors: report.profile.floors,
-            candidates,
+            candidates: report.profile.matching,
             retry_counts,
         };
         let escalation = apply_escalation(
@@ -1522,12 +1522,7 @@ fn operation_exec_snapshot(
     operations: &Operations,
     operation: OperationKey,
     history_key: Option<&SketchKey>,
-) -> Option<(
-    SketchKey,
-    OperationName,
-    gang_types::FleetSet,
-    crate::operations::RetryCounts,
-)> {
+) -> Option<(SketchKey, OperationName, crate::operations::RetryCounts)> {
     let op = operations
         .get(operation)
         .filter(|op| op.stage == OperationStage::Running)?;
@@ -1540,7 +1535,6 @@ fn operation_exec_snapshot(
             )
         }),
         op.name.clone(),
-        op.candidates,
         op.retry_counts,
     ))
 }
@@ -1677,9 +1671,11 @@ fn apply_escalation(
                     KillResource::Memory => {
                         op.retry_counts.memory_steps =
                             op.retry_counts.memory_steps.saturating_add(1);
+                        op.escalated_memory = next_reservation.memory;
                     }
                     KillResource::Disk => {
                         op.retry_counts.disk_steps = op.retry_counts.disk_steps.saturating_add(1);
+                        op.escalated_disk = next_reservation.disk;
                     }
                 }
             }
@@ -1715,7 +1711,7 @@ fn scratch_completion(
         current_reservation: attempt.reservation,
         cpu_before_memory_fit: profile.cpu_before_memory_fit,
         floors: profile.floors,
-        candidates: op.candidates,
+        candidates: profile.matching,
         retry_counts: op.retry_counts,
     };
     apply_scratch_escalation(
@@ -1974,10 +1970,11 @@ mod tests {
                 "cmd",
             )),
             floors: ClientFloors::default(),
-            desired_reservation: reservation,
+            learned: reservation,
+            requested: reservation,
             cpu_before_memory_fit: reservation.cpu_millicores,
             fitted_fleet: 0,
-            admitted: gang_types::FleetSet::try_from_indices([0]).expect("admitted"),
+            matching: gang_types::FleetSet::try_from_indices([0]).expect("matching"),
             memory_demand: crate::sketch::MemoryDemand::default(),
         };
         (key, profile)

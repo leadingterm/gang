@@ -32,7 +32,7 @@ mod harness {
         OperationKey, OperationStage, OperationUpdate, PriorityTier, QueueKey, RegisterError,
         RehomeReason, RetryCounts, Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted,
         WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey,
-        WorkerRegistration, cmp_reserved_cpu_fraction, fleets_holding, weight_for_reservation,
+        WorkerRegistration, candidate_fleets, cmp_reserved_cpu_fraction, weight_for_reservation,
     };
     use gang_spi::{
         ActionsView, ControllerDrain, LearnedHistory, ListingLimits, ObservedCapacity,
@@ -1460,16 +1460,17 @@ mod harness {
                     continue;
                 }
                 if let Some(profile) = self.scheduler.profile(key) {
-                    let may_hold = fleets_holding(
+                    let may_hold = candidate_fleets(
                         capacity.current(),
-                        profile.admitted,
+                        profile.admitted(capacity.current()),
                         profile.memory_demand,
                         observed,
+                        (op.escalated_memory, op.escalated_disk),
                     );
                     assert!(
                         op.candidates & may_hold == may_hold,
                         "seed={} step={} ({context}): {key:?} has candidates {:?}, \
-                         missing admitted fleets {may_hold:?} that may hold its demand",
+                         missing admitted fleets {may_hold:?} that may hold it",
                         self.seed,
                         self.step,
                         op.candidates

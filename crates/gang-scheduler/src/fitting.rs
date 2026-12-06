@@ -122,6 +122,41 @@ pub fn fleets_holding(
     }
 }
 
+/// The candidates of a live operation among its `admitted` fleets (ADR-70): those whose action
+/// ceilings hold the memory and disk its own escalation reached, when any does, then of those the
+/// fleets that may hold its learned memory `demand` ([`fleets_holding`]). An escalated operation
+/// so keeps its escalation wherever a fleet can hold it.
+#[must_use]
+pub fn candidate_fleets(
+    catalog: &FleetCatalog,
+    admitted: FleetSet,
+    demand: MemoryDemand,
+    observed: FleetSet,
+    escalated: (Bytes, Bytes),
+) -> FleetSet {
+    let (memory, disk) = escalated;
+    let mut holding_escalation = FleetSet::EMPTY;
+    for fleet in admitted {
+        let Some(properties) = catalog.fleets().get(fleet) else {
+            continue;
+        };
+        let holds = |key, bytes: Bytes| {
+            properties
+                .limit(key)
+                .is_some_and(|limit_kb| bytes.get().div_ceil(1024) <= limit_kb)
+        };
+        if holds(property::MEMORY_KB, memory) && holds(property::DISK_KB, disk) {
+            holding_escalation.insert(fleet);
+        }
+    }
+    let base = if holding_escalation.is_empty() {
+        admitted
+    } else {
+        holding_escalation
+    };
+    fleets_holding(catalog, base, demand, observed)
+}
+
 /// Computes the millicore reservation implied by an explicit `cpu_count` and optional
 /// `cpu_millicores`.
 #[must_use]
@@ -253,15 +288,20 @@ impl LearnedBounds {
     /// Derives lookup bounds from the current catalog and validated request.
     #[must_use]
     pub(crate) fn for_candidates(catalog: &FleetCatalog, validated: &ValidatedProperties) -> Self {
+        Self::for_admitted(catalog, validated.candidates, validated.floors)
+    }
+
+    /// Derives lookup bounds for an action admitted to `admitted` with `floors`.
+    #[must_use]
+    pub(crate) fn for_admitted(
+        catalog: &FleetCatalog,
+        admitted: FleetSet,
+        floors: ClientFloors,
+    ) -> Self {
         Self {
-            floors: validated.floors,
-            memory_ceiling_kb: largest_eligible_memory_kb(
-                catalog,
-                validated.candidates,
-                validated.floors,
-            ),
-            cpu_ceiling_millicores: validated
-                .candidates
+            floors,
+            memory_ceiling_kb: largest_eligible_memory_kb(catalog, admitted, floors),
+            cpu_ceiling_millicores: admitted
                 .iter()
                 .filter_map(|fleet| catalog.fleets().get(fleet))
                 .filter_map(|fleet| fleet.limit(property::CPU_MILLICORES))

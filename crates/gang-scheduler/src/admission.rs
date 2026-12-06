@@ -69,17 +69,56 @@ pub struct ActionProfile {
     pub history_key: Option<crate::sketch::SketchKey>,
     /// Immutable original client resource floors.
     pub floors: ClientFloors,
-    /// Pre-fit desired reservation (after configured minima raising).
-    pub desired_reservation: ActionResources,
+    /// Reservation learned at admission, from history or cold-start defaults. A refit falls back
+    /// to it for each dimension the operation's history no longer has.
+    pub learned: ActionResources,
+    /// Reservation the last fit was asked for: learned, and floored by the operation's own
+    /// escalation. Fitting bounds it by the capacity of the time.
+    pub requested: ActionResources,
     /// CPU reservation in millicores before whole-worker physical-memory promotion.
     pub cpu_before_memory_fit: u64,
     /// Fleet chosen during the last fit.
     pub fitted_fleet: usize,
-    /// Fleets that accept the client's declared properties and floors, before learned demand
-    /// narrows them. Every refit narrows from this set, so it widens the candidates as well.
-    pub admitted: FleetSet,
+    /// Fleets whose declared properties match the client's exact and capability properties, and
+    /// that serve its rootfs pin at admission, whatever their capacity.
+    pub matching: FleetSet,
     /// Learned memory demand the candidates were last narrowed by.
     pub memory_demand: MemoryDemand,
+}
+
+impl ActionProfile {
+    /// Fleets that accept the client's declared properties and floors at `catalog`'s capacity,
+    /// before learned demand narrows them (ADR-70). Derived again at every refit, so a fleet that
+    /// grows to hold a floor becomes admitted.
+    #[must_use]
+    pub fn admitted(&self, catalog: &FleetCatalog) -> FleetSet {
+        admitted_fleets(catalog, self.matching, self.floors)
+    }
+}
+
+/// The fleets whose declared properties match `validated`'s selectors and that serve its rootfs
+/// `pin` now; a pin is matched against fleet identities at admission, like the selectors.
+fn matching_fleets(
+    catalog: &FleetCatalog,
+    validated: &ValidatedProperties,
+    pin: Option<&ActionEnvironment>,
+    workers: &WorkerRegistry,
+) -> FleetSet {
+    let serving = pin.map_or_else(
+        || catalog.all_fleets(),
+        |pin| Servable::new(workers).fleets_serving(pin, catalog.all_fleets()),
+    );
+    catalog.accepting(|key| validated.selectors.get(key).map(String::as_str)) & serving
+}
+
+fn admitted_fleets(catalog: &FleetCatalog, matching: FleetSet, floors: ClientFloors) -> FleetSet {
+    let mut admitted = FleetSet::EMPTY;
+    for fleet in matching {
+        if floors.fits_fleet(catalog, fleet) {
+            admitted.insert(fleet);
+        }
+    }
+    admitted
 }
 
 /// Successful outcome of [`admit_action`].
@@ -178,9 +217,10 @@ pub fn admit_action(
         LearnedBounds::for_candidates(catalog, &validated),
     );
 
+    let matching = matching_fleets(catalog, &validated, environment.as_ref(), workers);
     let candidates = fleets_holding(
         catalog,
-        validated.candidates,
+        admitted_fleets(catalog, matching, validated.floors),
         learned.memory_demand,
         capacity.memory_observed(),
     );
@@ -201,10 +241,11 @@ pub fn admit_action(
     let profile = ActionProfile {
         history_key: Some(history_key),
         floors: validated.floors,
-        desired_reservation: fit.desired,
+        learned: learned.resources,
+        requested: learned.resources,
         cpu_before_memory_fit: fit.cpu_before_memory_fit,
         fitted_fleet: fit.fleet,
-        admitted: validated.candidates,
+        matching,
         memory_demand: learned.memory_demand,
     };
 
