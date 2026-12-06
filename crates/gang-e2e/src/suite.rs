@@ -1952,11 +1952,15 @@ mod tests {
         let expected: Vec<_> = Scenario::ALL
             .iter()
             .copied()
-            .filter(|scenario| scenario.gate() == Gate::Two)
+            .filter(|scenario| scenario.gate() == Gate::Two && !scenario.is_published_only())
             .collect();
         assert_eq!(additions, expected);
         let combined: Vec<_> = Gate::One.scenarios().chain(additions).collect();
-        assert_eq!(combined, Gate::Two.scenarios().collect::<Vec<_>>());
+        let shards_and_published_job: Vec<_> = Gate::Two
+            .scenarios()
+            .filter(|scenario| !scenario.is_published_only())
+            .collect();
+        assert_eq!(combined, shards_and_published_job);
     }
 
     #[test]
