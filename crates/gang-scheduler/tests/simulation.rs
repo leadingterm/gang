@@ -2775,6 +2775,15 @@ mod harness {
     const MIXED_JITTER_PERMILLE: u64 = 200;
     const TEST_MS: u64 = 300_000;
 
+    /// The learned runtimes of the mixed scenario's Interactive compiles, links and tests.
+    fn interactive_history() -> [(String, &'static str, u64); 3] {
+        [
+            ("//mixed:compile".to_owned(), "Compile", COMPILE_MS),
+            ("//mixed:link".to_owned(), "Link", LINK_MS),
+            ("//mixed:test".to_owned(), "Test", TEST_MS),
+        ]
+    }
+
     /// Every filler's learned runtime.
     fn filler_history() -> Vec<(String, &'static str, u64)> {
         let mut history = Vec::new();
@@ -2863,6 +2872,7 @@ mod harness {
         at_ms: u64,
         worker: WorkerKey,
         attempt_id: AttemptId,
+        operation: OperationKey,
     }
 
     /// 15-core workers whose attempts are acknowledged in the step that dispatches them and
@@ -2882,6 +2892,10 @@ mod harness {
         jitter: Rng,
         /// The 8-core Interactive tests of the mixed scenario, in submission order.
         tests: Vec<OperationKey>,
+        /// Every Interactive compile, link and test, with the cores it reserves.
+        interactive: Vec<(OperationKey, u64)>,
+        /// When each operation's attempt completed.
+        ended: HashMap<OperationKey, u64>,
         runtimes: HashMap<OperationKey, u64>,
         finishes: Vec<Finish>,
         /// Free millicore-ms per worker while one of `heads` pins it and other work waits.
@@ -2930,6 +2944,8 @@ mod harness {
                 jitter_permille: 0,
                 jitter: Rng::from_seed(seed),
                 tests: Vec::new(),
+                interactive: Vec::new(),
+                ended: HashMap::new(),
                 runtimes: HashMap::new(),
                 finishes: Vec::new(),
                 held_idle: Vec::new(),
@@ -2968,45 +2984,54 @@ mod harness {
         /// test, completing with jitter drawn from `seed`.
         fn mixed(seed: u64) -> Self {
             let mut history = filler_history();
-            history.push(("//mixed:compile".to_owned(), "Compile", COMPILE_MS));
-            history.push(("//mixed:link".to_owned(), "Link", LINK_MS));
-            history.push(("//mixed:test".to_owned(), "Test", TEST_MS));
+            history.extend(interactive_history());
             let mut fleet = Self::seeded(seed, &history);
             fleet.jitter_permille = MIXED_JITTER_PERMILLE;
             fleet.fill_workers();
             for index in 0..MIXED_HEADS {
                 fleet.submit_head(&format!("operations/head-{index}"));
             }
-            for round in 0..MIXED_ROUNDS {
-                for index in 0..COMPILES_PER_TEST {
-                    let request = drain_request(
-                        &format!("operations/compile-{round}-{index}"),
-                        "//mixed:compile",
-                        "Compile",
-                        100,
-                        (property::CPU_COUNT, 1),
-                    );
-                    fleet.submit(request, COMPILE_MS);
-                }
-                let request = drain_request(
-                    &format!("operations/link-{round}"),
-                    "//mixed:link",
-                    "Link",
-                    100,
-                    (property::CPU_COUNT, 4),
-                );
-                fleet.submit(request, LINK_MS);
-                let request = drain_request(
-                    &format!("operations/test-{round}"),
-                    "//mixed:test",
-                    "Test",
-                    100,
-                    (property::CPU_COUNT, 8),
-                );
-                let test = fleet.submit(request, TEST_MS);
-                fleet.tests.push(test);
-            }
+            fleet.submit_interactive_rounds();
             fleet
+        }
+
+        /// Queues `MIXED_ROUNDS` Interactive rounds of six 1-core compiles, one 4-core link and one
+        /// 8-core test.
+        fn submit_interactive_rounds(&mut self) {
+            let shapes = [
+                ("compile", "Compile", 1, COMPILE_MS, COMPILES_PER_TEST),
+                ("link", "Link", 4, LINK_MS, 1),
+                ("test", "Test", 8, TEST_MS, 1),
+            ];
+            for round in 0..MIXED_ROUNDS {
+                for (name, mnemonic, cores, runtime_ms, count) in shapes {
+                    for index in 0..count {
+                        let request = drain_request(
+                            &format!("operations/{name}-{round}-{index}"),
+                            &format!("//mixed:{name}"),
+                            mnemonic,
+                            100,
+                            (property::CPU_COUNT, cores),
+                        );
+                        let operation = self.submit(request, runtime_ms);
+                        self.interactive.push((operation, cores));
+                        if name == "test" {
+                            self.tests.push(operation);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Core-seconds of learned runtime that `operations` completed by `until_ms`.
+        fn completed_core_s(&self, operations: &[(OperationKey, u64)], until_ms: u64) -> u64 {
+            operations
+                .iter()
+                .filter(|(operation, _)| {
+                    self.ended.get(operation).is_some_and(|&at| at <= until_ms)
+                })
+                .map(|(operation, cores)| cores * self.runtimes[operation] / 1_000)
+                .sum()
         }
 
         /// Milliseconds each of `operations` waited between submission and first dispatch.
@@ -3023,7 +3048,14 @@ mod harness {
         /// A cohort of `SHARDS` whole-worker Gate shards learned at 600 s on the saturated fleet,
         /// then a placeable Gate backlog of 3-core actions that refills every freed slot.
         fn shards() -> Self {
+            Self::shard_cohort(false)
+        }
+
+        /// [`Self::shards`], with the Interactive rounds of the mixed scenario queued behind the
+        /// Gate backlog when `interactive`.
+        fn shard_cohort(interactive: bool) -> Self {
             let mut history = filler_history();
+            history.extend(interactive_history());
             history.push(("//drain:shard".to_owned(), "Shard", SHARD_MS));
             history.push((
                 "//drain:gate-backlog".to_owned(),
@@ -3051,6 +3083,9 @@ mod harness {
                     (property::CPU_COUNT, DRAIN_FILLER_CORES),
                 );
                 fleet.submit(request, SHORT_BACKLOG_MS);
+            }
+            if interactive {
+                fleet.submit_interactive_rounds();
             }
             fleet
         }
@@ -3161,6 +3196,7 @@ mod harness {
                     at_ms: self.sim.tick_ms + scaled_ms,
                     worker,
                     attempt_id,
+                    operation,
                 });
             }
         }
@@ -3192,8 +3228,12 @@ mod harness {
                     .position(|finish| finish.at_ms == at)
                     .expect("due completion");
                 let Finish {
-                    worker, attempt_id, ..
+                    worker,
+                    attempt_id,
+                    operation,
+                    ..
                 } = self.finishes.swap_remove(index);
+                self.ended.insert(operation, at);
                 let executed = WorkerEvent::Executed(WorkerExecuted {
                     attempt_id: attempt_id.clone(),
                     usage: AttemptUsage::default(),
@@ -3452,6 +3492,45 @@ mod harness {
                 "Gate head {rank} started at {started_s} s summed over seeds, after {baseline_s} s with one hold per tier"
             );
         }
+    }
+
+    /// Interactive core-seconds the shard cohort scenario completes by the cohort's two-wave
+    /// window with at most one hold per priority tier, the rule this change replaced (measured at
+    /// 8b73c74; the knob that selected it no longer exists).
+    const ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S: u64 = 43_200;
+    /// The share of that the shipped rule must keep while Gate holds all but one worker: 15%,
+    /// the measured 6,840 core-seconds (15.8%) rounded down to a whole percent.
+    const COHORT_INTERACTIVE_FLOOR_PERCENT: u64 = 15;
+
+    /// The Gate shard cohort with the mixed scenario's Interactive rounds queued behind it. While
+    /// Gate holds 12 of the 13 workers, Interactive keeps a measured floor of its throughput under
+    /// one hold per tier through the cohort's two-wave window, and finishes all of its work by
+    /// 3,600 s, as it does under one hold per tier.
+    #[test]
+    fn a_gate_cohort_leaves_interactive_a_floor() {
+        let mut fleet = DrainFleet::shard_cohort(true);
+        let holds = fleet.workers.len() - 1;
+        let first_wave_ms = filler_ms(drain_order()[holds - 1], DRAIN_FILLERS);
+        let window_end = fleet.started_ms + first_wave_ms + SHARD_MS;
+        let all_done_end = fleet.started_ms + 3_600_000;
+        fleet.run_until(all_done_end);
+        let interactive = fleet.interactive.clone();
+        let in_window = fleet.completed_core_s(&interactive, window_end);
+        assert!(
+            in_window * 100
+                >= ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S * COHORT_INTERACTIVE_FLOOR_PERCENT,
+            "Interactive completed {in_window} core-s by {} s, under {COHORT_INTERACTIVE_FLOOR_PERCENT}% of one hold per tier's {ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S}",
+            (window_end - fleet.started_ms) / 1_000
+        );
+        let total: u64 = interactive
+            .iter()
+            .map(|(operation, cores)| cores * fleet.runtimes[operation] / 1_000)
+            .sum();
+        assert_eq!(
+            fleet.completed_core_s(&interactive, all_done_end),
+            total,
+            "all Interactive work completes by 3,600 s"
+        );
     }
 
     /// The `gang#97` Gate shard cohort: 24 whole-worker shards learned at 600 s on 13 saturated
