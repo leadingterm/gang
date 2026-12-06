@@ -11,7 +11,8 @@ use gang_spi::{
     ProvisionerPort, ScratchVolumePort, ServerEndpoints, Sidecar, WorkloadCredentialPort,
 };
 use gang_types::{
-    Audience, Fleet, FleetName, InstanceId, Isa, Proof, Resources, TokenTtl, WorkerLifetime,
+    Audience, Bytes, Fleet, FleetName, InstanceId, Isa, MemorySettings, Proof, Resources, TokenTtl,
+    WorkerLifetime,
 };
 
 use crate::config::{LocalConfig, LocalFleetOptions};
@@ -101,6 +102,12 @@ impl OwnedFleet {
             instance: self.instance,
             options: &LocalFleetOptions {},
         }
+    }
+}
+
+impl MemorySettings for LocalConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
     }
 }
 

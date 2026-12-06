@@ -8,7 +8,7 @@ use gang_spi::PortFailure;
 use gang_types::FleetName;
 
 /// Every failure the AWS adapters can report. Converted into `PortError` at the port boundary.
-#[derive(Debug, thiserror::Error, PortFailure)]
+#[derive(Debug, thiserror::Error, PortFailure, gang_types::Fix)]
 pub enum AwsError {
     /// An AWS SDK call failed.
     #[error(transparent)]
@@ -92,6 +92,17 @@ pub enum AwsError {
         remaining: Duration,
         /// Configured `min_remaining_lifetime` margin.
         min_remaining_lifetime: Duration,
+    },
+    /// A multipart part is larger than the whole multipart buffer budget, so no upload of the
+    /// blob could ever acquire it.
+    #[error("a {part_size}B multipart part exceeds the {budget}B multipart buffer budget")]
+    #[fix("raise cache.s3.tuning.multipart_buffer_bytes to at least {part_size}B")]
+    #[failure(config)]
+    MultipartBudget {
+        /// Size of the part the upload needs.
+        part_size: u64,
+        /// Configured `multipart_buffer_bytes`.
+        budget: u64,
     },
     /// The scratch volume is not usable.
     #[error(transparent)]

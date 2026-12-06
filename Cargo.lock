@@ -1867,6 +1867,7 @@ name = "gang-cgroup"
 version = "0.4.11"
 dependencies = [
  "gang-clock",
+ "gang-os",
  "gang-spi",
  "gang-types",
  "parking_lot",

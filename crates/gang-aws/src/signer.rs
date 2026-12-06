@@ -6,6 +6,7 @@ use aws_sdk_kms::types::{KeySpec, KeyUsageType, MessageType, SigningAlgorithmSpe
 use aws_smithy_types::Blob;
 use gang_aws_sdk::{call_error, load};
 use gang_spi::{CertificateSignerPort, Plugin, PluginContext, PortError, SignatureAlgorithm};
+use gang_types::{Bytes, MemorySettings};
 use tokio::sync::OnceCell;
 
 use crate::config::KmsSignerConfig;
@@ -30,6 +31,12 @@ pub struct KmsSigner {
 struct PinnedKey {
     arn: String,
     public_key_der: Vec<u8>,
+}
+
+impl MemorySettings for KmsSignerConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
+    }
 }
 
 impl Plugin for KmsSigner {

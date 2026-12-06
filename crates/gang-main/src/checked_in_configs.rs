@@ -36,6 +36,14 @@ fn checked_in_configs() -> Result<Vec<PathBuf>, Box<dyn Error>> {
     Ok(paths)
 }
 
+/// The checked-in config file called `name`.
+pub(crate) fn checked_in_config(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    checked_in_configs()?
+        .into_iter()
+        .find(|path| file_name(path) == name)
+        .ok_or_else(|| format!("no checked-in config is called {name}").into())
+}
+
 /// The file name of `path`, lossily converted; empty when it has none.
 fn file_name(path: &Path) -> String {
     path.file_name()
@@ -100,7 +108,6 @@ fn checked_in_configs_are_present() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
-
 #[test]
 fn checked_in_configs_load_through_the_composed_plugins() -> Result<(), Box<dyn Error>> {
     let mut failures = Vec::new();
@@ -131,7 +138,6 @@ fn checked_in_configs_load_through_the_composed_plugins() -> Result<(), Box<dyn 
     );
     Ok(())
 }
-
 #[test]
 fn aws_mutation_deadline_must_fit_between_renewal_and_lapse() -> Result<(), Box<dyn Error>> {
     let original = checked_in_configs()?
@@ -359,3 +365,25 @@ fn a_dropped_or_corrupted_secret_fails_the_round_trip() -> Result<(), Box<dyn Er
     assert!(secret_mismatches(&document, &reparsed).contains(secret_path));
     Ok(())
 }
+
+/// The deployment module's plan-time check of the controller task's memory reads `memory.json`;
+/// it must state the defaults the production example (`gang.aws.toml`) declares at startup: every
+/// declared budget but the transport budget, which the module renders from its own variable, and
+/// the unbudgeted reserve.
+#[test]
+fn terraform_memory_json_renders_the_declared_defaults() -> Result<(), Box<dyn Error>> {
+    let loaded = LoadedConfig::load(&checked_in_config("gang.aws.toml")?)?;
+    let declared = loaded.config.declared_memory();
+    let other = declared.total().get() - declared.transport.get();
+    let expected = format!(
+        "{{\n  \"other_declared_defaults_bytes\": {other},\n  \"unbudgeted_memory_reserve_bytes\": {}\n}}\n",
+        loaded.config.server.unbudgeted_memory_reserve.as_u64(),
+    );
+    assert_eq!(
+        include_str!("../../../infra/terraform/modules/deployment/memory.json"),
+        expected,
+        "memory.json must render these constants"
+    );
+    Ok(())
+}
+

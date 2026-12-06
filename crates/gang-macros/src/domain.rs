@@ -42,6 +42,12 @@ impl PortSpec {
 /// which identity providers it names. The trait carries `#[settings]`, which records its methods.
 pub const AUTHENTICATION_SETTINGS: &str = "AuthenticationSettings";
 
+/// The controller memory each controller-side domain's configuration budgets: provisioner, cache,
+/// signer, database, identity provider, and client and worker authentication. Sandbox and limits
+/// run on workers and do not declare it. The trait carries `#[settings]`, which records its
+/// methods.
+pub const MEMORY_SETTINGS: &str = "MemorySettings";
+
 /// One plugin domain.
 pub struct Domain {
     /// The key in the `compose!` invocation.
@@ -109,7 +115,7 @@ pub const DOMAINS: [Domain; 9] = [
             PortSpec::plain("ScratchVolumePort"),
             PortSpec::plain("WorkloadCredentialPort"),
         ],
-        config_traits: &[],
+        config_traits: &[MEMORY_SETTINGS],
     },
     Domain {
         key: "cache",
@@ -133,7 +139,7 @@ pub const DOMAINS: [Domain; 9] = [
                 },
             ],
         }],
-        config_traits: &[],
+        config_traits: &[MEMORY_SETTINGS],
     },
     Domain {
         key: "signer",
@@ -141,7 +147,7 @@ pub const DOMAINS: [Domain; 9] = [
         cardinality: Cardinality::ExactlyOne,
         sandbox_selection: false,
         ports: &[PortSpec::plain("CertificateSignerPort")],
-        config_traits: &[],
+        config_traits: &[MEMORY_SETTINGS],
     },
     Domain {
         key: "database",
@@ -153,7 +159,7 @@ pub const DOMAINS: [Domain; 9] = [
             PortSpec::plain("LeaderLeasePort"),
             PortSpec::plain("ExpiringRecordPort"),
         ],
-        config_traits: &[],
+        config_traits: &[MEMORY_SETTINGS],
     },
     Domain {
         key: "sandbox",
@@ -172,7 +178,7 @@ pub const DOMAINS: [Domain; 9] = [
             PortSpec::plain("ProofVerifierPort"),
             PortSpec::plain("LoginPort"),
         ],
-        config_traits: &[],
+        config_traits: &[MEMORY_SETTINGS],
     },
     Domain {
         key: "client_authentication",
@@ -183,7 +189,7 @@ pub const DOMAINS: [Domain; 9] = [
             PortSpec::plain("AuthenticationPort"),
             PortSpec::plain("CredentialLifecyclePort"),
         ],
-        config_traits: &[AUTHENTICATION_SETTINGS],
+        config_traits: &[AUTHENTICATION_SETTINGS, MEMORY_SETTINGS],
     },
     Domain {
         key: "worker_authentication",
@@ -194,7 +200,7 @@ pub const DOMAINS: [Domain; 9] = [
             PortSpec::plain("AuthenticationPort"),
             PortSpec::plain("CredentialLifecyclePort"),
         ],
-        config_traits: &[AUTHENTICATION_SETTINGS],
+        config_traits: &[AUTHENTICATION_SETTINGS, MEMORY_SETTINGS],
     },
     Domain {
         key: "limits",
@@ -311,5 +317,26 @@ mod tests {
             .map(|domain| domain.key)
             .collect();
         assert_eq!(keys, ["client_authentication", "worker_authentication"]);
+    }
+
+    #[test]
+    fn memory_settings_are_on_the_controller_plugin_domains_only() {
+        let keys: Vec<&str> = DOMAINS
+            .iter()
+            .filter(|domain| domain.config_traits.contains(&MEMORY_SETTINGS))
+            .map(|domain| domain.key)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "provisioner",
+                "cache",
+                "signer",
+                "database",
+                "identity_provider",
+                "client_authentication",
+                "worker_authentication",
+            ]
+        );
     }
 }

@@ -20,6 +20,14 @@ const SNAPSHOT_MAGIC: &[u8; 5] = b"GESC\x03";
 const SNAPSHOT_HEADER_BYTES: usize = 5 + 16 + 16 + 4;
 const SNAPSHOT_ROW_BYTES: usize = 48;
 
+/// Estimated resident bytes of one existence entry: the `LruCache` node holds the key and value
+/// plus two list links, and its hash table adds one more pointer-sized slot and a control byte.
+#[must_use]
+pub(crate) fn existence_entry_bytes() -> u64 {
+    let bytes = size_of::<Digest>() + size_of::<Timestamp>() + 3 * size_of::<usize>() + 1;
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
 /// Bounded LRU positive-existence cache keyed by content [`Digest`].
 #[derive(Debug)]
 pub(crate) struct S3ExistenceCache {

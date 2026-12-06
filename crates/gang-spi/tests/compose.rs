@@ -28,8 +28,9 @@ use gang_spi::{
 use gang_testkit::must_ready as ready;
 use gang_types::{
     AuthenticationSettings, Bytes, CertSerial, Digest, Fleet, FleetActionPolicy, FleetCatalog,
-    FleetName, FleetProperties, Identity, InstanceId, InstanceLifecycle, Isa, NetworkRequest,
-    NonZeroBytes, Principal, Proof, ProviderName, RefreshToken, Resources, Url, WorkerLifetime,
+    FleetName, FleetProperties, Identity, InstanceId, InstanceLifecycle, Isa, MemorySettings,
+    NetworkRequest, NonZeroBytes, Principal, Proof, ProviderName, RefreshToken, Resources, Url,
+    WorkerLifetime,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -554,6 +555,17 @@ fn cache_port_reaches_the_selected_plugin_and_delegates_stores() -> Result<(), B
 }
 
 #[test]
+fn composed_cache_declares_the_selected_plugins_memory() -> Result<(), Box<dyn Error>> {
+    let budgeted = CONFIG.replace(
+        "[cache.disk]\nnumber = 10",
+        "[cache.disk]\nnumber = 10\nmemory = \"5MiB\"",
+    );
+    assert_eq!(parse(&budgeted)?.cache.declared_memory(), Bytes::mib(5));
+    assert_eq!(parse(CONFIG)?.cache.declared_memory(), Bytes::new(0));
+    Ok(())
+}
+
+#[test]
 fn unknown_cache_plugin_is_rejected_with_the_accepted_keys() -> Result<(), Box<dyn Error>> {
     let message = rejection(&CONFIG.replace("[cache.disk]", "[cache.gcp]"))?;
 
@@ -592,7 +604,13 @@ fn unknown_signer_plugin_is_rejected_with_the_accepted_keys() -> Result<(), Box<
 
 #[test]
 fn scheduler_ports_reach_their_plugin() -> Result<(), Box<dyn Error>> {
-    let scheduler = Stub::build(NumberConfig { number: 3 }, &context())?;
+    let scheduler = Stub::build(
+        NumberConfig {
+            number: 3,
+            memory: Bytes::new(0),
+        },
+        &context(),
+    )?;
 
     assert_eq!(
         scheduler.endpoints(),
@@ -667,7 +685,13 @@ impl ApiService for TestApi {
 
 #[test]
 fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
-    let scheduler = Stub::build(NumberConfig { number: 3 }, &context())?;
+    let scheduler = Stub::build(
+        NumberConfig {
+            number: 3,
+            memory: Bytes::new(0),
+        },
+        &context(),
+    )?;
     let cache = Cache::build(parse(CONFIG)?.cache, &context())?;
     let controller_stores = ControllerStores {
         uploads: Arc::new(cache.upload_session_store()?),

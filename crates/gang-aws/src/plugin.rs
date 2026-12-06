@@ -39,7 +39,9 @@ use gang_spi::{
     PluginContext, PortError, PreemptionNotice, ProvisionerPort, ScratchVolumePort,
     WorkloadCredentialPort,
 };
-use gang_types::{Ec2InstanceArn, Fleet, FleetName, InstanceId, Proof, WorkerLifetime};
+use gang_types::{
+    Bytes, Ec2InstanceArn, Fleet, FleetName, InstanceId, MemorySettings, Proof, WorkerLifetime,
+};
 use tokio::sync::OnceCell;
 
 use crate::config::{AwsConfig, AwsFleetOptions};
@@ -143,6 +145,12 @@ impl Aws {
             runtime: OnceCell::new_with(Some(runtime)),
             config,
         }
+    }
+}
+
+impl MemorySettings for AwsConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
     }
 }
 

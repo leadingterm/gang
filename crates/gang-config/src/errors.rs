@@ -424,6 +424,28 @@ pub enum Http2BudgetError {
     },
 }
 
+/// The declared memory budgets do not fit the controller's memory limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, gang_types::Fix)]
+pub enum MemoryBudgetError {
+    /// The declared budgets and the unbudgeted reserve exceed the limit.
+    #[error(
+        "the declared memory budgets total {declared}B and the unbudgeted reserve {reserve}B, which exceeds the {limit}B memory limit"
+    )]
+    #[fix(
+        "raise the controller's memory limit to at least {required}B, or lower server.http2.transport_memory_budget, server.max_inflight_blob_bytes, actions.history_memory_budget, actions.retained_operations_memory_budget or the cache plugin's byte budget"
+    )]
+    Exceeds {
+        /// Sum of the declared budgets in bytes.
+        declared: u64,
+        /// `[server] unbudgeted_memory_reserve` in bytes.
+        reserve: u64,
+        /// The declared budgets plus the reserve in bytes.
+        required: u64,
+        /// The cgroup memory limit in bytes.
+        limit: u64,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;

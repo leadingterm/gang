@@ -93,6 +93,13 @@ module "storage" {
 }
 
 locals {
+  # The controller's declared memory: the transport budget this module renders, plus the other
+  # budgets at their defaults and the unbudgeted reserve, both pinned to the Rust constants by a
+  # test (memory.json). The controller refuses to start in a task smaller than this.
+  memory_defaults       = jsondecode(file("${path.module}/memory.json"))
+  byte_units            = { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }
+  transport_budget      = tonumber(regex("^[0-9]+", var.http2_transport_memory_budget)) * local.byte_units[regex("[A-Za-z]+$", var.http2_transport_memory_budget)]
+  declared_memory_bytes = local.transport_budget + local.memory_defaults.other_declared_defaults_bytes + local.memory_defaults.unbudgeted_memory_reserve_bytes
   config_parameter_name = coalesce(var.config_parameter_name, "/${var.name}/gang.toml")
   group                 = var.database.engine != "sqlite"
   controller_shape      = local.group ? "service" : "instance"
@@ -320,6 +327,7 @@ module "controller" {
   security_group_id             = module.network.controller_security_group_id
   eip_allocation_id             = local.group ? null : module.network.controller_eip_allocation_id
   config_parameter_reference    = "${aws_ssm_parameter.config_generation.name}:1"
+  declared_memory_bytes         = local.declared_memory_bytes
   config_parameter_arns         = local.config_parameter_arns
   logs                          = var.controller_logs
   cache_bucket_arn              = module.storage.cache_bucket_arn

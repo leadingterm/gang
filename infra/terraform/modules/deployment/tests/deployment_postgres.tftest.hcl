@@ -252,6 +252,25 @@ variables {
 
 
 
+# The controller module rejects a host whose task memory is below this sum (its own tests pin that);
+# here the deployment must hand it the transport budget it renders plus the pinned defaults.
+run "the_controller_is_given_the_declared_memory_of_the_rendered_budgets" {
+  command = plan
+  variables {
+    database                      = { engine = "postgres", postgres = { rds = {} } }
+    controller_count              = 1
+    hostname                      = "gang.example.com"
+    load_balancer                 = {}
+    nat_mode                      = "per_az"
+    http2_transport_memory_budget = "2GiB"
+  }
+
+  assert {
+    condition     = output.controller_declared_memory_bytes == 2147483648 + 2626682880 + 1610612736
+    error_message = "The declared memory must be the rendered transport budget plus the memory.json defaults and the reserve."
+  }
+}
+
 run "rds_group_shape" {
   command = apply
   variables {

@@ -14,8 +14,8 @@ use gang_config::{
 };
 use gang_types::{
     AbsolutePathBuf, AuthenticationSettings, Bytes, CaPin, ClientSecret, FleetActionPolicy,
-    FleetCountError, FleetName, Isa, MAX_FLEETS, NonZeroBytes, NonZeroDuration, Percent,
-    Permission, PermissionSet, ProviderName, TrustDomain, Url,
+    FleetCountError, FleetName, Isa, MAX_FLEETS, MemorySettings, NonZeroBytes, NonZeroDuration,
+    Percent, Permission, PermissionSet, ProviderName, TrustDomain, Url,
 };
 use serde::{Deserialize, Serialize};
 
@@ -297,6 +297,60 @@ impl PluginSet for Plugins {
             FleetOptions::Aws(aws) => vec![("capacity", aws.capacity.clone())],
             FleetOptions::Local(_) => Vec::new(),
         }
+    }
+}
+
+/// What each test plugin section declares. The powers of two are distinct, so a fold that drops
+/// or doubles one term changes the sum.
+const PROVISIONER_MEMORY: Bytes = Bytes::mib(1);
+const CACHE_MEMORY: Bytes = Bytes::mib(2);
+const SIGNER_MEMORY: Bytes = Bytes::mib(4);
+const DATABASE_MEMORY: Bytes = Bytes::mib(8);
+const IDENTITY_PROVIDER_MEMORY: Bytes = Bytes::mib(16);
+const CLIENT_AUTHENTICATION_MEMORY: Bytes = Bytes::mib(32);
+const WORKER_AUTHENTICATION_MEMORY: Bytes = Bytes::mib(64);
+/// The sum of every test plugin term: 127 MiB.
+const ALL_PLUGIN_MEMORY: Bytes = Bytes::mib(127);
+
+impl MemorySettings for ProvisionerConfig {
+    fn declared_memory(&self) -> Bytes {
+        PROVISIONER_MEMORY
+    }
+}
+
+impl MemorySettings for CacheConfig {
+    fn declared_memory(&self) -> Bytes {
+        CACHE_MEMORY
+    }
+}
+
+impl MemorySettings for SignerConfig {
+    fn declared_memory(&self) -> Bytes {
+        SIGNER_MEMORY
+    }
+}
+
+impl MemorySettings for DatabaseConfig {
+    fn declared_memory(&self) -> Bytes {
+        DATABASE_MEMORY
+    }
+}
+
+impl MemorySettings for IdentityProviderConfig {
+    fn declared_memory(&self) -> Bytes {
+        IDENTITY_PROVIDER_MEMORY
+    }
+}
+
+impl MemorySettings for ClientAuthenticationConfig {
+    fn declared_memory(&self) -> Bytes {
+        CLIENT_AUTHENTICATION_MEMORY
+    }
+}
+
+impl MemorySettings for WorkerAuthenticationConfig {
+    fn declared_memory(&self) -> Bytes {
+        WORKER_AUTHENTICATION_MEMORY
     }
 }
 
@@ -584,6 +638,53 @@ impl Sections {
         self.text().parse()
     }
 }
+#[test]
+fn declared_memory_lists_every_budget_and_the_selected_plugins() -> Result<(), Box<dyn Error>> {
+    let config = Sections::VALID.parse()?;
+    let declared = config.declared_memory();
+    assert_eq!(
+        declared.transport,
+        config.server.http2.transport_memory_budget.get()
+    );
+    assert_eq!(
+        declared.inflight_blobs,
+        config.server.max_inflight_blob_bytes.get()
+    );
+    assert_eq!(declared.history, config.actions.history_memory_budget.get());
+    assert_eq!(
+        declared.retained_operations,
+        config.actions.retained_operations_memory_budget.get()
+    );
+    assert_eq!(
+        declared.plugins, ALL_PLUGIN_MEMORY,
+        "plugin budgets must fold in provisioner, cache, signer, database, identity provider, \
+         client authentication and worker authentication (each 1, 2, 4, 8, 16, 32, 64 MiB)"
+    );
+    assert_eq!(declared.total(), Bytes::mib(1024 + 1024 + 512 + 384 + 127));
+    Ok(())
+}
+
+#[test]
+fn a_cache_proxy_declares_no_scheduler_budgets() -> Result<(), Box<dyn Error>> {
+    let server = "[server]\ntrust_domain = \"gang.internal\"\nrole = \"cache_proxy\"\n";
+    let config = Sections {
+        server,
+        database: "",
+        ..Sections::VALID
+    }
+    .parse()?;
+    let declared = config.declared_memory();
+    assert_eq!(declared.history, Bytes::new(0));
+    assert_eq!(declared.retained_operations, Bytes::new(0));
+    assert_eq!(
+        declared.plugins,
+        Bytes::mib(1 + 2 + 4 + 16 + 32 + 64),
+        "an absent database declares no memory; every other plugin term still counts"
+    );
+    assert_eq!(declared.total(), Bytes::mib(1024 + 1024 + 119));
+    Ok(())
+}
+
 #[test]
 fn proxy_protocol_defaults_to_direct_connections() -> Result<(), Box<dyn Error>> {
     assert!(Sections::VALID.parse()?.server.proxy_protocol.is_none());
