@@ -1,46 +1,39 @@
 name: Scratch enqueue proof
 on:
-  push:
-    branches:
-      - diagnose/enqueue-proof-pr
+  workflow_dispatch:
 permissions: {}
 jobs:
   prove:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 20
     permissions:
       actions: write
       contents: write
       pull-requests: write
     steps:
-      - name: Enqueue with the workflow token, watch for merge-group CI, always dequeue
+      - name: Enqueue with the workflow token, wait for merge-group CI, always dequeue
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          NUMBER: ${{ vars.PROOF_PR || '' }}
         run: |
           set -uo pipefail
           number=$(gh pr list --head diagnose/enqueue-proof-pr --json number --jq '.[0].number')
           node=$(gh api "repos/$GH_REPO/pulls/$number" --jq .node_id)
           head=$(gh api "repos/$GH_REPO/pulls/$number" --jq .head.sha)
           echo "PR $number head $head"
-          for _ in $(seq 1 200); do
-            state=$(gh api graphql -f query="query(\$pr: ID!) { node(id: \$pr) { ... on PullRequest { mergeStateStatus } } }" -f pr="$node" --jq .data.node.mergeStateStatus)
-            echo "mergeStateStatus $state"
-            [[ $state == CLEAN || $state == UNSTABLE ]] && break
-            sleep 20
-          done
+          state=$(gh api graphql -f query="query(\$pr: ID!) { node(id: \$pr) { ... on PullRequest { mergeStateStatus } } }" -f pr="$node" --jq .data.node.mergeStateStatus)
+          echo "mergeStateStatus $state"
           dequeue() {
             gh api graphql -f query="mutation(\$pr: ID!) { dequeuePullRequest(input: {id: \$pr}) { mergeQueueEntry { id } } }" -f pr="$node" 2>&1 | head -3 || true
           }
           trap dequeue EXIT
           gh api graphql -f query="mutation(\$pr: ID!, \$head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: \$pr, expectedHeadOid: \$head}) { mergeQueueEntry { id state } } }" -f pr="$node" -f head="$head" 2>&1 | head -5
-          for _ in $(seq 1 24); do
-            run=$(gh api "repos/$GH_REPO/actions/runs?event=merge_group&per_page=20" --jq '[.workflow_runs[]|select(.head_branch|test("pr-'"$number"'-"))]|.[0]|[.id,.status,.created_at]|@tsv' 2>/dev/null)
-            if [[ -n $run && $run != null* ]]; then echo "MERGE_GROUP_RUN $run"; break; fi
+          found=
+          for _ in $(seq 1 60); do
+            found=$(gh api "repos/$GH_REPO/actions/runs?event=merge_group&per_page=30" --jq "[.workflow_runs[]|select(.head_branch|test(\"pr-$number-\"))][0]|select(.!=null)|[.id,.status,.created_at,.head_branch]|@tsv")
+            if [[ -n $found ]]; then echo "MERGE_GROUP_RUN $found"; break; fi
             sleep 10
           done
-          [[ -n ${run:-} ]] || echo "NO_MERGE_GROUP_RUN_WITHIN_4_MIN"
-          id=${run%%$'\t'*}
-          if [[ -n $id ]]; then gh run cancel "$id" 2>&1 | tail -1; fi
+          [[ -n $found ]] || echo "NO_MERGE_GROUP_RUN_WITHIN_10_MIN"
+          if [[ -n $found ]]; then gh run cancel "${found%%$'\t'*}" 2>&1 | tail -1; fi
