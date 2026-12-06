@@ -92,15 +92,17 @@ pub(crate) struct LearnedReservation {
     pub(crate) memory_demand: MemoryDemand,
 }
 
-/// Narrows `candidates` to the fleets whose usable memory per instance holds a learned memory
-/// `demand`, keeping every candidate when none does (ADR-70). Learned demand never refuses an
-/// action: fitting then clamps it at the largest candidate's usable ceiling, and only a kill at
-/// that ceiling ends the operation.
+/// Narrows `candidates` to the fleets that may hold a learned memory `demand` (ADR-70): those
+/// whose usable memory per instance holds it, and those whose size is not yet `observed`, whose
+/// configured estimate may be low. When none may, every candidate stays. Learned demand never
+/// refuses an action: fitting then clamps it at the largest candidate's usable ceiling, and only a
+/// kill at that ceiling ends the operation.
 #[must_use]
 pub(crate) fn fleets_holding(
     catalog: &FleetCatalog,
     candidates: FleetSet,
     demand: MemoryDemand,
+    observed: FleetSet,
 ) -> FleetSet {
     let mut holding = FleetSet::EMPTY;
     for fleet in candidates {
@@ -109,7 +111,7 @@ pub(crate) fn fleets_holding(
             .get(fleet)
             .and_then(|properties| properties.capacity(property::MEMORY_KB))
             .unwrap_or(0);
-        if demand.fits(usable_kb) {
+        if !observed.contains(fleet) || demand.fits(usable_kb) {
             holding.insert(fleet);
         }
     }

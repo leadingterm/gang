@@ -175,7 +175,12 @@ pub fn admit_action(
         LearnedBounds::for_candidates(catalog, &validated),
     );
 
-    let candidates = fleets_holding(catalog, validated.candidates, learned.memory_demand);
+    let candidates = fleets_holding(
+        catalog,
+        validated.candidates,
+        learned.memory_demand,
+        capacity.memory_observed(),
+    );
 
     let fit = fit_reservation(
         catalog,

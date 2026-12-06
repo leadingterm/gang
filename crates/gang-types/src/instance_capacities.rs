@@ -50,6 +50,15 @@ impl InstanceCapacities {
         vcpus.any(|other| Some(other) != first)
     }
 
+    /// Whether an observed instance type sets the memory the fleet is sized by, rather than the
+    /// configured estimate. An estimate may be low, so only an observed size excludes a demand.
+    #[must_use]
+    pub fn memory_observed(&self) -> bool {
+        self.observed
+            .iter()
+            .any(|(_, capacity)| capacity.memory == self.sizing.memory)
+    }
+
     /// Whether the smallest observed usable memory is below `ratio` of the largest, which the
     /// types of one nominal size never are (ADR-69): their usable memory differs by about 1%.
     #[must_use]
@@ -226,6 +235,25 @@ mod tests {
         assert_eq!(fleet.sizing(), eight, "the minimum still sizes the fleet");
         fleet.refresh([(Some(&r8gd), resources(16, Bytes::mib(124_000)))]);
         assert!(!fleet.vcpu_mismatch(), "a later observation clears it");
+    }
+
+    #[test]
+    fn only_an_observation_that_sets_the_memory_counts_as_observed_sizing() {
+        let estimate = resources(16, Bytes::gib(63));
+        let r7gd = instance_type("r7gd.4xlarge");
+        let mut declared_fleet = InstanceCapacities::new(estimate, declared(&["r7gd.4xlarge"]));
+        assert!(!declared_fleet.memory_observed(), "sized by the estimate");
+        declared_fleet.refresh([(Some(&r7gd), resources(16, Bytes::mib(125_460)))]);
+        assert!(declared_fleet.memory_observed());
+
+        let mut undeclared_fleet = InstanceCapacities::new(estimate, declared(&[]));
+        undeclared_fleet.refresh([(None, resources(16, Bytes::gib(90)))]);
+        assert!(
+            !undeclared_fleet.memory_observed(),
+            "the estimate still bounds a fleet that declares no types"
+        );
+        undeclared_fleet.refresh([(None, resources(16, Bytes::gib(40)))]);
+        assert!(undeclared_fleet.memory_observed());
     }
 
     #[test]

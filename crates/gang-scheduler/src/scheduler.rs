@@ -302,6 +302,7 @@ impl Scheduler {
                 self.capacity.current(),
                 op.candidates,
                 shaped.memory_demand,
+                self.capacity.memory_observed(),
             );
             self.operations
                 .narrow_candidates(operation, candidates, &mut self.queue);
@@ -3153,53 +3154,44 @@ mod tests {
     }
 
     #[test]
-    fn a_demand_no_fleet_holds_keeps_every_candidate() {
+    fn a_demand_narrows_to_fleets_still_sized_by_their_estimate() {
         let cat = FleetCatalog::try_new(vec![
-            fleet_props("estimated", 8, None),
-            fleet_props("observed", 32, None),
+            fleet_props("x86", 64, None),
+            fleet_props("arm", 63, None),
         ])
         .expect("catalog");
         let mut sched = make_scheduler(&cat, default_policy());
-        let mut out = Effects::new();
-        let mut reg = worker_reg("observed", "i-observed", 1, 16_000, 16, 100);
-        reg.max_inflight = NonZeroU32::new(1);
-        let worker = sched.register(now(1), reg, &mut out).expect("worker");
-        sched
-            .execute(
-                now(2),
-                exec_req("operations/first", b"first", 100),
-                &mut out,
-            )
-            .expect("first");
-        let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
-        let sibling = sched
-            .execute(
-                now(3),
-                exec_req("operations/sibling", b"sibling", 100),
-                &mut out,
-            )
-            .expect("sibling");
-        sched.on_worker(
-            now(4),
-            worker,
-            WorkerEvent::Executed(WorkerExecuted {
-                attempt_id,
-                usage: AttemptUsage {
-                    peak_memory: Some(Bytes::gib(26)),
-                    wall_time: Duration::from_secs(10),
-                    ..AttemptUsage::default()
-                },
-                kill: None,
-                side_channel_memory_failure: false,
-                deadline_exceeded: false,
-            }),
-            &mut out,
-        );
-        let op = sched.operations().get(sibling).expect("sibling");
+        register_memory_worker(&mut sched, "x86", 1, 62);
+        let (_, second) = seed_memory_history(&mut sched, 100);
+        let mut request = exec_req("operations/narrowed", b"narrowed", 100);
+        request.target = Some(TargetLabel::try_new("//app:history").expect("target"));
+        let operation = sched
+            .execute(now(second), request, &mut Effects::new())
+            .expect("admitted");
+        let op = sched.operations().get(operation).expect("op");
         assert_eq!(
             op.candidates.iter().collect::<Vec<_>>(),
-            [0, 1],
-            "a demand no fleet holds narrows nothing"
+            [1],
+            "x86 is observed at 62 GiB; arm's estimate may be low, so only arm may hold 100 GiB"
+        );
+    }
+
+    #[test]
+    fn a_demand_no_fleet_may_hold_keeps_every_candidate() {
+        let cat = FleetCatalog::try_new(vec![
+            fleet_props("small", 64, None),
+            fleet_props("large", 128, None),
+        ])
+        .expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        register_memory_worker(&mut sched, "small", 1, 62);
+        register_memory_worker(&mut sched, "large", 2, 120);
+        let (_, second) = seed_memory_history(&mut sched, 126);
+        let reservation = fit_history_action(&mut sched, second, "operations/everywhere");
+        assert_eq!(
+            reservation.memory,
+            Bytes::gib(120),
+            "fitted at the largest candidate's usable ceiling, not refused"
         );
     }
 
