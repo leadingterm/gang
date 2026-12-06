@@ -336,7 +336,7 @@ mod tests {
         use gang_types::Fix as _;
 
         let max_connections = Http2Config::default().max_connections.get();
-        let required = u64::try_from(max_connections)? * 65_535;
+        let required = u64::try_from(max_connections)? * gang_config::MIN_CONNECTION_CHARGE;
         let mut config = EngineConfig::default();
         config.http2.transport_memory_budget =
             NonZeroBytes::new(Bytes::new(required - 1)).ok_or("nonzero budget")?;

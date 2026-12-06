@@ -14,6 +14,8 @@ mod gate;
 mod handoff;
 mod legacy_worker;
 mod observer;
+#[cfg(test)]
+mod probe;
 mod reapi_ac;
 mod reapi_bytestream;
 mod reapi_capabilities;

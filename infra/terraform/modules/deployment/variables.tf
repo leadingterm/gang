@@ -652,11 +652,25 @@ variable "http2_transport_memory_budget" {
   type        = string
   nullable    = false
   default     = "1GiB"
-  description = "Ceiling on the receive-window bytes the controller's HTTP/2 listeners grant to their connections together, as a byte size such as \"1GiB\". Each connection is granted its window from this budget when it opens (at least 64 KiB, so it must cover that for every connection the public and worker listeners can hold), so raise it together with http2_max_connections. Keep it well below the controller task memory: it adds to the cache's 1GiB in-flight blob budget."
+  description = "Ceiling on the transport memory the controller's listeners grant to their connections together (receive windows and send buffers), as a byte size such as \"1GiB\". Every connection the public and worker listeners can hold is charged at least 131071 B (transport.json), so raise it together with http2_max_connections."
 
   validation {
     condition     = can(regex("^[1-9][0-9]*(B|KiB|MiB|GiB|TiB)$", var.http2_transport_memory_budget))
     error_message = "http2_transport_memory_budget must be a nonzero byte size such as \"1GiB\": digits followed by B, KiB, MiB, GiB or TiB, with no spaces or fractions."
+  }
+
+  # The controller refuses to start when the budget cannot fund the minimum charge of every
+  # connection its listeners can hold: the public limit, and per instance the connections of two
+  # worker generations. The instances counted are every fleet's max_instances plus one cordon per
+  # fleet, the default scaling.max_cordons. Rejecting it here saves a failed rollout.
+  validation {
+    condition = !can(regex("^[1-9][0-9]*(B|KiB|MiB|GiB|TiB)$", var.http2_transport_memory_budget)) || (
+      (var.http2_max_connections + jsondecode(file("${path.module}/transport.json")).worker_connections_per_instance * (sum([for fleet in var.fleets : fleet.max_instances]) + length(var.fleets))) *
+      jsondecode(file("${path.module}/transport.json")).minimum_connection_charge_bytes <=
+      tonumber(regex("^[0-9]+", var.http2_transport_memory_budget)) *
+      { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }[regex("[A-Za-z]+$", var.http2_transport_memory_budget)]
+    )
+    error_message = "http2_transport_memory_budget cannot fund the minimum transport charge (transport.json) of every connection the controller's listeners can hold: http2_max_connections public connections, plus worker connections per instance for every fleet's max_instances and one cordon per fleet. Raise the budget or lower http2_max_connections or the fleets' max_instances."
   }
 }
 

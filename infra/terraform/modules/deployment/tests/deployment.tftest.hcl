@@ -2219,3 +2219,28 @@ run "invalid_release_tag" {
   variables { release_tag = "../bad" }
   expect_failures = [var.release_tag]
 }
+
+run "rejects_http2_transport_memory_budget_below_the_listeners_minimum_charge" {
+  command = plan
+
+  variables {
+    http2_max_connections         = 4096
+    http2_transport_memory_budget = "256MiB"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
+}
+
+run "accepts_an_http2_transport_memory_budget_that_funds_every_minimum_charge" {
+  command = plan
+
+  variables {
+    http2_max_connections         = 1
+    http2_transport_memory_budget = "1GiB"
+  }
+
+  assert {
+    condition     = can(regex("(?s)\\[server\\.http2\\][^\\[]*transport_memory_budget = \"1GiB\"\n", output.gang_toml))
+    error_message = "A budget that funds every connection's minimum charge must render."
+  }
+}

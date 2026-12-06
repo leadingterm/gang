@@ -397,9 +397,10 @@ pub enum WaterlinePercentError {
 /// An HTTP/2 transport memory budget too small for its connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, gang_types::Fix)]
 pub enum Http2BudgetError {
-    /// The budget cannot fund the minimum receive window for every connection.
+    /// The budget cannot fund the minimum charge for every connection.
     #[error(
-        "[server.http2] transport_memory_budget is {budget}B; {connections} connections need at least {required}B at the minimum 65535B window"
+        "[server.http2] transport_memory_budget is {budget}B; {connections} connections need at least {required}B, the {}B minimum charge of each",
+        crate::MIN_CONNECTION_CHARGE
     )]
     #[fix(
         "raise server.http2.transport_memory_budget to at least {required}B or lower server.http2.max_connections"
@@ -409,7 +410,7 @@ pub enum Http2BudgetError {
         budget: u64,
         /// Connections the budget must cover.
         connections: usize,
-        /// Smallest budget that gives every connection the minimum window.
+        /// Smallest budget that gives every connection its minimum charge.
         required: u64,
     },
 }

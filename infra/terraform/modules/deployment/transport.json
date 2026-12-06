@@ -1,0 +1,4 @@
+{
+  "worker_connections_per_instance": 6,
+  "minimum_connection_charge_bytes": 131071
+}
