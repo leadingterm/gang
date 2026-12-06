@@ -143,7 +143,10 @@ impl FleetCatalog {
                 declared.push((key, MatchKind::Capability));
             }
         }
-        for key in property::HARMLESS_PROPERTIES {
+        for key in property::HARMLESS_PROPERTIES
+            .into_iter()
+            .chain(property::ENFORCED_PROPERTIES)
+        {
             if !declared.iter().any(|(known, _)| *known == key) {
                 declared.push((key, MatchKind::Ignored));
             }
@@ -174,6 +177,12 @@ impl FleetCatalog {
             columns,
             all,
         })
+    }
+
+    /// Every fleet of the catalog as a set.
+    #[must_use]
+    pub const fn all_fleets(&self) -> FleetSet {
+        self.all
     }
 
     /// Returns every fleet's properties, in preference order.
@@ -244,7 +253,7 @@ impl FleetCatalog {
         let mut mismatch = None;
         for (key, value) in pairs {
             let Some(column) = self.columns.iter().find(|column| column.key == key) else {
-                if property::HARMLESS_PROPERTIES.contains(&key) {
+                if property::is_unmatched(key) {
                     continue;
                 }
                 return Err(Refusal::Unknown {
@@ -639,6 +648,20 @@ mod tests {
                 ("supports-workers", MatchKind::Ignored),
             ]
         );
+    }
+
+    #[test]
+    fn harmless_and_enforced_keys_are_declared_ignored_without_any_fleet() {
+        let catalog = FleetCatalog::try_new(Vec::new()).unwrap();
+        for key in property::HARMLESS_PROPERTIES
+            .into_iter()
+            .chain(property::ENFORCED_PROPERTIES)
+        {
+            assert!(
+                catalog.declared().contains(&(key, MatchKind::Ignored)),
+                "{key}"
+            );
+        }
     }
 
     #[test]

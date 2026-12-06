@@ -347,6 +347,24 @@ async fn assert_promoted(
         info.remote_cache.as_str(),
         "grpc://controller.example.test:443/"
     );
+    let [fleet] = info.action_environments.as_slice() else {
+        panic!(
+            "one fleet is advertised, got {:?}",
+            info.action_environments
+        );
+    };
+    assert_eq!(fleet.fleet, "fleets/example-fleet");
+    assert_eq!(fleet.isa, gang_wire::Isa::X86_64);
+    assert_eq!(
+        fleet.action_environment.as_str(),
+        "host:test",
+        "clients learn the rootfs identity of every fleet"
+    );
+    assert_eq!(
+        info.default_action_environment()
+            .map(gang_types::ActionEnvironment::as_str),
+        Some("host:test"),
+    );
     assert_gates(controller, true).await;
     Ok(())
 }

@@ -968,6 +968,7 @@ mod tests {
 
     fn queued(source: Option<SourceId>, preferred: usize, expected: Option<u64>) -> QueuedDemand {
         QueuedDemand {
+            environment: None,
             source,
             candidates: FleetSet::try_from_indices([preferred]).unwrap(),
             resources: test_resources(),

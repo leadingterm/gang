@@ -49,6 +49,13 @@ curl https://gang.example.com/v1/server
   "remoteCache": "grpcs://gang.example.com:443",
   "caCertificate": "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUdGhpcyBpcyBhbiBleGFtcGxl\n-----END CERTIFICATE-----\n",
   "defaultIsa": "x86-64",
+  "actionEnvironments": [
+    {
+      "fleet": "fleets/workers-x86-64",
+      "isa": "x86-64",
+      "actionEnvironment": "914b5fb54a0c124afdb8c3993f396d20e3a55a04e87c4a2125ac92a0191c9542"
+    }
+  ],
   "version": "0.1.5",
   "authentication": {
     "token": {
@@ -97,6 +104,7 @@ A deployment on a trusted network with no authentication:
 - `remoteExecutor` and `remoteCache` are the endpoints for Bazel's `--remote_executor` and `--remote_cache`; both always use the same public endpoint.
 - `caCertificate` is the certificate authority the client should trust for those endpoints; it is omitted when the server has none, and when `[server] endpoint_trust = "system"`, where a publicly trusted terminator presents the endpoint and clients use their system roots.
 - `defaultIsa` is the instruction set a build gets when it does not name one. `gang bazelrc` writes it as `--remote_default_exec_properties=ISA=<defaultIsa>`.
+- `actionEnvironments` lists the worker rootfs identity of every fleet, in fleet preference order: `{fleet, isa, actionEnvironment}`, where `fleet` is the fleet's resource name `fleets/{fleet}` and `actionEnvironment` is a content digest or a `host:` assertion. A client takes the first entry whose `isa` is `defaultIsa`. `gang bazelrc` writes that identity as `--remote_default_exec_properties=gang_action_environment=<actionEnvironment>` so that it is part of every action's cache key, and writes `--noremote_upload_local_results` with it, so a pinned action's cached result comes only from a worker of that rootfs. The list is omitted when no fleet has one, and by a server that predates it.
 - `version` is the server's Gang version, for display; a server that predates it omits it.
 - `authentication` is a oneof. `token` means the client obtains a bearer token with `POST /v1/session:authenticate`; `none` means no credential is needed. A client that meets a member it does not know must stop and say so.
 - `authentication.token.deviceLogin` names the dashboard sign-in provider when device login is mounted; it is omitted otherwise.

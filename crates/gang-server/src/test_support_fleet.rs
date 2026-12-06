@@ -58,6 +58,7 @@ fn fleet_member(name: &str, max_instances: u32) -> FleetMember<TestPlugins> {
 #[must_use]
 pub fn queued_demand(candidates: FleetSet) -> QueuedDemand {
     QueuedDemand {
+        environment: None,
         source: None,
         candidates,
         resources: ActionResources::default(),

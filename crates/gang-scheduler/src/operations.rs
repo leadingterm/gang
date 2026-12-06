@@ -1,13 +1,13 @@
 //! Slab-indexed operation state, deduplication with priority promotion, watchers, and timeouts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
 use gang_types::{
-    ActionResources, BuildId, CpuWeight, Digest, FleetSet, Mnemonic, OperationName, SourceId,
-    TargetLabel,
+    ActionEnvironment, ActionResources, BuildId, CpuWeight, Digest, FleetSet, Mnemonic,
+    OperationName, SourceId, TargetLabel,
 };
 
 use crate::qos;
@@ -291,6 +291,8 @@ pub struct NewOperation {
     pub mnemonic: Option<Mnemonic>,
     /// Candidate fleet indices in preference order.
     pub candidates: FleetSet,
+    /// The worker rootfs identity the request pins, if it carried one.
+    pub environment: Option<ActionEnvironment>,
     /// Initial `ExecutionPolicy.priority`.
     pub priority: i32,
     /// Whether the client supplied an explicit CPU floor.
@@ -326,6 +328,9 @@ pub struct Operation {
     pub mnemonic: Option<Mnemonic>,
     /// Candidate fleets in preference order.
     pub candidates: FleetSet,
+    /// The worker rootfs identity the request pins; only workers reporting exactly it may run
+    /// the action. `None` runs anywhere the candidate fleets allow.
+    pub environment: Option<ActionEnvironment>,
     /// Current effective priority (never lowered by deduplication).
     pub priority: i32,
     /// Whether the client supplied an explicit CPU floor.
@@ -338,6 +343,8 @@ pub struct Operation {
     pub reservation: ActionResources,
     /// Initial learned reservation snapshot prior to fitting.
     pub learned_reservation: Option<ActionResources>,
+    /// When none of the candidate fleets first stopped serving this queued operation's rootfs.
+    pub(crate) unserved_since: Option<Tick>,
     /// Current lifecycle stage.
     pub stage: OperationStage,
     /// Number of active client streams watching this operation.
@@ -419,6 +426,12 @@ pub struct Operations {
     slab: Slab<Operation>,
     by_name: HashMap<OperationName, OperationKey>,
     dedup: HashMap<DedupKey, OperationKey>,
+    /// The queued operations that pin a rootfs, by identity. Entering [`OperationStage::Queued`]
+    /// indexes an operation and leaving it removes it, so a requeued operation is always found.
+    queued_pins: BTreeMap<ActionEnvironment, BTreeSet<OperationKey>>,
+    /// The pinned operations a requeue returned to the queue since the last
+    /// [`Self::take_requeued_pins`].
+    requeued_pins: Vec<OperationKey>,
     next_seq: u64,
 }
 
@@ -436,7 +449,47 @@ impl Operations {
             slab: Slab::new(),
             by_name: HashMap::new(),
             dedup: HashMap::new(),
+            queued_pins: BTreeMap::new(),
+            requeued_pins: Vec::new(),
             next_seq: 1,
+        }
+    }
+
+    /// The queued operations pinned to the rootfs `pin`.
+    pub fn queued_pinned(
+        &self,
+        pin: &ActionEnvironment,
+    ) -> impl Iterator<Item = OperationKey> + '_ {
+        self.queued_pins.get(pin).into_iter().flatten().copied()
+    }
+
+    /// The pinned operations requeued since the last call, to be re-examined once.
+    pub fn take_requeued_pins(&mut self) -> Vec<OperationKey> {
+        std::mem::take(&mut self.requeued_pins)
+    }
+
+    fn index_pin(&mut self, key: OperationKey) {
+        if let Some(pin) = self
+            .slab
+            .get(key.index, key.generation)
+            .and_then(|op| op.environment.clone())
+        {
+            self.queued_pins.entry(pin).or_default().insert(key);
+        }
+    }
+
+    fn unindex_pin(&mut self, key: OperationKey) {
+        let Some(op) = self.slab.get_mut(key.index, key.generation) else {
+            return;
+        };
+        op.unserved_since = None;
+        if let Some(pin) = &op.environment
+            && let Some(keys) = self.queued_pins.get_mut(pin)
+        {
+            keys.remove(&key);
+            if keys.is_empty() {
+                self.queued_pins.remove(pin);
+            }
         }
     }
 
@@ -530,12 +583,14 @@ impl Operations {
             target: spec.target,
             mnemonic: spec.mnemonic,
             candidates: spec.candidates,
+            environment: spec.environment,
             priority: spec.priority,
             has_explicit_cpu_floor: spec.has_explicit_cpu_floor,
             cpu_weight,
             seq,
             reservation: spec.reservation,
             learned_reservation: spec.learned_reservation,
+            unserved_since: None,
             stage: OperationStage::Queued,
             watchers: spec.initial_watchers,
             client_less_since,
@@ -550,6 +605,7 @@ impl Operations {
         };
         self.next_seq = self.next_seq.saturating_add(1);
         let key = OperationKey::from_raw(index, generation);
+        self.index_pin(key);
         self.by_name.insert(spec.name, key);
         if let Some(dedup_key) = dedup_key {
             self.dedup.insert(dedup_key, key);
@@ -703,6 +759,7 @@ impl Operations {
         queue.dequeue(key, op.candidates, op.priority, op.seq);
         queue.clear_block(op);
         op.stage = OperationStage::Running;
+        self.unindex_pin(key);
         true
     }
 
@@ -718,6 +775,10 @@ impl Operations {
         queue.clear_block(op);
         op.stage = OperationStage::Queued;
         queue.enqueue(key, op.candidates, op.priority, op.seq);
+        if op.environment.is_some() {
+            self.requeued_pins.push(key);
+        }
+        self.index_pin(key);
         true
     }
 
@@ -736,6 +797,7 @@ impl Operations {
         queue.clear_block(op);
         op.stage = OperationStage::Completed;
         op.client_less_since = None;
+        self.unindex_pin(key);
         self.remove_dedup_for(key);
         true
     }
@@ -758,6 +820,7 @@ impl Operations {
         queue.clear_block(op);
         op.stage = OperationStage::Cancelled;
         op.client_less_since = None;
+        self.unindex_pin(key);
         self.remove_dedup_for(key);
         Some(previous)
     }
@@ -783,6 +846,12 @@ impl Operations {
 
     /// Removes `key` from all indices and the slab.
     pub fn remove(&mut self, key: OperationKey, queue: &mut OperationQueue) -> Option<Operation> {
+        if self
+            .get(key)
+            .is_some_and(|op| op.stage == OperationStage::Queued)
+        {
+            self.unindex_pin(key);
+        }
         let mut op = self.slab.remove(key.index, key.generation)?;
         queue.clear_block(&mut op);
         if op.stage == OperationStage::Queued {
@@ -928,6 +997,7 @@ mod tests {
             target: None,
             mnemonic: None,
             candidates: FleetSet::try_from_indices([0]).expect("valid fleet"),
+            environment: None,
             priority,
             has_explicit_cpu_floor: false,
             reservation: ActionResources::default(),

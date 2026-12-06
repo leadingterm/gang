@@ -71,6 +71,8 @@ pub struct SampleParameters {
     pub large_memory_kb: u64,
     /// The sandbox that the sample's `sandbox_requested` probe declares as its `sandbox`.
     pub requested_sandbox: Sandbox,
+    /// The rootfs identity of the noop fleet that the `sandbox_requested` probe pins.
+    pub noop_environment: String,
     /// The dynamically linked glibc program staged as [`GLIBC_TOOL_FILE`]; `None` where the platform has no bwrap.
     pub glibc_tool: Option<PathBuf>,
 }
@@ -134,6 +136,7 @@ pub fn stage(source: &Path, destination: &Path, parameters: &SampleParameters) -
          LARGE_FLEET = \"{}\"\n\
          LARGE_MEMORY_KB = {}\n\
          REQUESTED_SANDBOX = \"{}\"\n\
+         NOOP_ENVIRONMENT = \"{}\"\n\
          SIGNAL_COMMAND = \"{}\"\n",
         escape(&parameters.salt),
         escape(&parameters.action_path),
@@ -153,6 +156,7 @@ pub fn stage(source: &Path, destination: &Path, parameters: &SampleParameters) -
         escape(&parameters.large_fleet),
         parameters.large_memory_kb,
         parameters.requested_sandbox.key(),
+        escape(&parameters.noop_environment),
         escape(crate::hold::SIGNAL_COMMAND),
     );
     let config_path = destination.join(CONFIG_FILE);

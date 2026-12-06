@@ -12,21 +12,24 @@ use std::collections::BTreeMap;
 
 use gang_config::ActionsConfig;
 use gang_types::{
-    ActionResources, BuildId, CpuWeight, Digest, Mnemonic, OperationName, Refusal, SourceId,
-    TargetLabel,
+    ActionEnvironment, ActionPin, ActionResources, BuildId, CpuWeight, Digest, FleetCatalog,
+    Mnemonic, OperationName, Refusal, SourceId, TargetLabel, property,
 };
 use thiserror::Error;
 
 use crate::capacity::CapacityCatalog;
 use crate::fitting::{
-    ClientFloors, LearnedBounds, fit_reservation, lookup_bounded_history, validate_properties,
+    ClientFloors, LearnedBounds, ValidatedProperties, fit_reservation, lookup_bounded_history,
+    validate_properties,
 };
 use crate::operations::{
     AdmitError, AdmitOutcome, NewOperation, Now, OperationKey, Operations, canonical_platform_key,
 };
 use crate::qos::{self, GateAudit};
 use crate::queue::OperationQueue;
+use crate::servable::Servable;
 use crate::sketch::ResourceSketch;
+use crate::workers::WorkerRegistry;
 
 /// Input parameters for admitting one `Execute` request into the scheduler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +109,19 @@ pub enum AdmissionOutcome {
     },
 }
 
+/// What admission reads besides the request: the configured action policy, the fleets' current
+/// capacity catalog and the connected workers, whose rootfs identities decide which pins are
+/// servable.
+#[derive(Debug, Clone, Copy)]
+pub struct AdmissionContext<'a> {
+    /// Action policy: cold start, memory and disk minima.
+    pub actions: &'a ActionsConfig,
+    /// The fleets' current capacity facts.
+    pub capacity: &'a CapacityCatalog,
+    /// The connected workers.
+    pub workers: &'a WorkerRegistry,
+}
+
 /// Errors returned by [`admit_action`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AdmissionError {
@@ -128,21 +144,19 @@ pub enum AdmissionError {
 pub fn admit_action(
     request: AdmissionRequest,
     now: Now,
-    actions: &ActionsConfig,
-    capacity: &CapacityCatalog,
+    context: &AdmissionContext<'_>,
     sketch: &mut ResourceSketch,
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> Result<AdmissionOutcome, AdmissionError> {
+    let AdmissionContext {
+        actions,
+        capacity,
+        workers,
+    } = *context;
     let catalog = capacity.current();
-    let validated = validate_properties(
-        catalog,
-        request
-            .platform_properties
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str())),
-    )
-    .map_err(AdmissionError::Refused)?;
+    let (validated, environment) = validated_request(&request, catalog, Servable::new(workers))
+        .map_err(AdmissionError::Refused)?;
 
     let gate_audit = qos::gate_audit(request.source, request.priority);
     let learned = lookup_bounded_history(
@@ -193,6 +207,7 @@ pub fn admit_action(
             target: request.target,
             mnemonic: request.mnemonic,
             candidates: validated.candidates,
+            environment,
             priority: request.priority,
             has_explicit_cpu_floor: validated.floors.cpu_millicores.is_some(),
             reservation: fit.reservation,
@@ -231,12 +246,63 @@ pub fn admit_action(
     }
 }
 
+/// The request's validated properties, restricted to the candidate fleets that serve its rootfs
+/// pin, and the pin.
+///
+/// A pin none of the request's candidate fleets serves is refused here, naming what is served,
+/// instead of waiting for a worker that cannot come; a malformed pin is invalid.
+fn validated_request(
+    request: &AdmissionRequest,
+    catalog: &FleetCatalog,
+    servable: Servable<'_>,
+) -> Result<(ValidatedProperties, Option<ActionEnvironment>), Refusal> {
+    let validate = |serving| {
+        validate_properties(
+            catalog,
+            request
+                .platform_properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+            serving,
+        )
+    };
+    let Some(pin) = requested_environment(&request.platform_properties)? else {
+        return Ok((validate(catalog.all_fleets())?, None));
+    };
+    let unrestricted = validate(catalog.all_fleets())?;
+    let serving = servable.fleets_serving(&pin, unrestricted.candidates);
+    if serving.is_empty() {
+        return Err(Refusal::Environment {
+            requested: pin.to_string(),
+            offered: servable.offered(unrestricted.candidates),
+        });
+    }
+    Ok((validate(serving)?, Some(pin)))
+}
+
+/// The rootfs identity `properties` pins, if any.
+///
+/// The legacy label of the previous release's clients is no pin.
+fn requested_environment(
+    properties: &BTreeMap<String, String>,
+) -> Result<Option<ActionEnvironment>, Refusal> {
+    match ActionPin::classify(
+        properties
+            .get(property::ACTION_ENVIRONMENT)
+            .map(String::as_str),
+    ) {
+        ActionPin::Absent | ActionPin::Legacy => Ok(None),
+        ActionPin::Pinned(environment) => Ok(Some(environment)),
+        ActionPin::Malformed(requested) => Err(Refusal::InvalidEnvironment { requested }),
+    }
+}
+
 fn operation_platform_key(properties: &BTreeMap<String, String>) -> String {
     canonical_platform_key(
         properties
             .iter()
             .filter(|(key, value)| {
-                !gang_types::property::HARMLESS_PROPERTIES.contains(&key.as_str())
+                !gang_types::property::is_unmatched(key)
                     && !(key.as_str() == gang_types::property::NETWORK
                         && (value.is_empty()
                             || value.as_str() == gang_types::NetworkRequest::NotRequested.as_str()))
@@ -262,6 +328,18 @@ mod tests {
         Now {
             tick: Tick::from_elapsed(Duration::from_secs(secs)),
             wall: Timestamp::from_unix_millis(secs * 1_000),
+        }
+    }
+
+    fn context<'a>(
+        actions: &'a ActionsConfig,
+        capacity: &'a CapacityCatalog,
+        workers: &'a WorkerRegistry,
+    ) -> AdmissionContext<'a> {
+        AdmissionContext {
+            actions,
+            capacity,
+            workers,
         }
     }
 
@@ -328,8 +406,10 @@ mod tests {
             initial_watchers: 1,
         };
 
-        let out1 = admit_action(req1, now(1), &actions, &cap, &mut sk, &mut ops, &mut queue)
-            .expect("admit 1");
+        let workers = WorkerRegistry::default();
+        let context = context(&actions, &cap, &workers);
+        let out1 =
+            admit_action(req1, now(1), &context, &mut sk, &mut ops, &mut queue).expect("admit 1");
         let AdmissionOutcome::Inserted {
             key,
             cpu_weight,
@@ -358,7 +438,7 @@ mod tests {
                 (property::ISA.to_owned(), "x86-64".to_owned()),
                 (
                     property::ACTION_ENVIRONMENT.to_owned(),
-                    "host:other".to_owned(),
+                    property::LEGACY_ACTION_ENVIRONMENT.to_owned(),
                 ),
             ]
             .into_iter()
@@ -373,8 +453,8 @@ mod tests {
             initial_watchers: 1,
         };
 
-        let out2 = admit_action(req2, now(2), &actions, &cap, &mut sk, &mut ops, &mut queue)
-            .expect("admit 2");
+        let out2 =
+            admit_action(req2, now(2), &context, &mut sk, &mut ops, &mut queue).expect("admit 2");
         let AdmissionOutcome::Deduplicated {
             key: dedup_key,
             promoted,
@@ -423,11 +503,11 @@ mod tests {
                 };
                 let mut ops = Operations::new();
                 let mut queue = OperationQueue::new(1).expect("queue");
+                let workers = WorkerRegistry::default();
                 let outcome = admit_action(
                     request,
                     now(1),
-                    &actions,
-                    &cap,
+                    &context(&actions, &cap, &workers),
                     &mut sketch(),
                     &mut ops,
                     &mut queue,
@@ -452,6 +532,68 @@ mod tests {
                 assert_eq!(gate_audit.is_some(), priority == 200);
             }
         }
+    }
+
+    fn pinned(name: &str, pin: &str) -> AdmissionRequest {
+        AdmissionRequest {
+            name: OperationName::try_new(name).expect("name"),
+            action_digest: Digest::from_bytes(name.as_bytes()),
+            command_digest: format!("cmd-{name}"),
+            platform_properties: [
+                (property::ISA.to_owned(), "x86-64".to_owned()),
+                (property::ACTION_ENVIRONMENT.to_owned(), pin.to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            skip_cache_lookup: false,
+            do_not_cache: false,
+            source: None,
+            build: None,
+            target: None,
+            mnemonic: None,
+            priority: 100,
+            initial_watchers: 1,
+        }
+    }
+
+    fn admit_pin(pin: &str) -> Result<AdmissionOutcome, AdmissionError> {
+        let cap = CapacityCatalog::new(catalog());
+        let workers = WorkerRegistry::from_catalog(cap.current()).expect("workers");
+        let actions = ActionsConfig::default();
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        admit_action(
+            pinned("operations/pinned", pin),
+            now(1),
+            &context(&actions, &cap, &workers),
+            &mut sketch(),
+            &mut ops,
+            &mut queue,
+        )
+    }
+
+    #[test]
+    fn a_pin_is_admitted_when_a_candidate_fleet_launches_it_and_refused_otherwise() {
+        assert!(matches!(
+            admit_pin("host:test"),
+            Ok(AdmissionOutcome::Inserted { .. })
+        ));
+        assert!(matches!(
+            admit_pin("host:retired"),
+            Err(AdmissionError::Refused(Refusal::Environment { .. }))
+        ));
+        assert!(matches!(
+            admit_pin("nonsense"),
+            Err(AdmissionError::Refused(Refusal::InvalidEnvironment { .. }))
+        ));
+    }
+
+    #[test]
+    fn the_legacy_label_is_no_pin() {
+        assert!(matches!(
+            admit_pin(property::LEGACY_ACTION_ENVIRONMENT),
+            Ok(AdmissionOutcome::Inserted { .. })
+        ));
     }
 
     #[test]
@@ -479,7 +621,9 @@ mod tests {
             initial_watchers: 1,
         };
 
-        let err = admit_action(req, now(1), &actions, &cap, &mut sk, &mut ops, &mut queue)
+        let workers = WorkerRegistry::default();
+        let context = context(&actions, &cap, &workers);
+        let err = admit_action(req, now(1), &context, &mut sk, &mut ops, &mut queue)
             .expect_err("refused");
         assert!(matches!(
             err,

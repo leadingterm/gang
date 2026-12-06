@@ -1004,6 +1004,13 @@ impl<C: Clock> ControllerActor<C> {
         }
     }
 
+    /// Prunes cordons absent from `census` at the caller's `tick`, then publishes the effects.
+    fn retain_drains(&mut self, now: Now, tick: Tick, grace: Duration, census: &Census) {
+        self.scheduler
+            .retain_drains(now, tick, grace, census, &mut self.effects);
+        self.drain_effects(now);
+    }
+
     fn handle_control_msg(&mut self, msg: ControlMsg) -> bool {
         let now = self.now();
         match msg {
@@ -1051,7 +1058,7 @@ impl<C: Clock> ControllerActor<C> {
                 census,
                 reply,
             } => {
-                self.scheduler.retain_drains(tick, grace, &census);
+                self.retain_drains(now, tick, grace, &census);
                 let _ = reply.send(());
             }
             ControlMsg::HandOff {
@@ -1116,7 +1123,7 @@ impl<C: Clock> ControllerActor<C> {
                 .swap_instance(now, fleet, instance, standby, &mut self.effects)
         } else {
             self.scheduler
-                .replace_instance(fleet, instance, &mut self.effects)
+                .replace_instance(now, fleet, instance, &mut self.effects)
         };
         self.drain_effects(now);
         let _ = reply.send(result);
@@ -1234,6 +1241,7 @@ impl<C: Clock> ControllerActor<C> {
         let reported_retiring = admission.as_ref().is_some_and(|state| state.retiring);
         if reported_retiring || evacuation.is_some() {
             let _ = self.scheduler.replace_instance(
+                now,
                 &registration.fleet,
                 &registration.instance,
                 &mut self.effects,
@@ -1343,7 +1351,7 @@ impl<C: Clock> ControllerActor<C> {
                         .is_some_and(|(_, expires)| now.wall < *expires)
                     && channel.request.as_ref() == Some(&acknowledgment)
                     && self.scheduler.workers().get(worker).is_some_and(|worker| {
-                        worker.drain.is_draining() && worker.inflight_attempts == 0
+                        worker.drain().is_draining() && worker.inflight_attempts == 0
                     })
                 {
                     channel.acknowledged = true;
@@ -1442,7 +1450,7 @@ impl<C: Clock> ControllerActor<C> {
         let instance = Arc::clone(&worker.instance);
         let _ = self
             .scheduler
-            .replace_instance(&fleet, &instance, &mut self.effects);
+            .replace_instance(now, &fleet, &instance, &mut self.effects);
         channel.evacuation = evacuation.or(channel.evacuation);
         self.drain_effects(now);
     }
@@ -1471,7 +1479,7 @@ impl<C: Clock> ControllerActor<C> {
         let instance = Arc::clone(&worker.instance);
         if self
             .scheduler
-            .replace_instance(&fleet, &instance, &mut self.effects)
+            .replace_instance(now, &fleet, &instance, &mut self.effects)
             .is_ok()
         {
             channel.evacuation = Some(evacuation);
@@ -1508,7 +1516,7 @@ impl<C: Clock> ControllerActor<C> {
         let (instance, expires) = channel.instance_proof.as_ref()?;
         if *expires <= now.wall
             || physical.generations.as_slice() != [key]
-            || !worker.drain.is_draining()
+            || !worker.drain().is_draining()
             || worker.inflight_attempts != 0
         {
             channel.legacy_idle = None;
@@ -2807,7 +2815,7 @@ mod tests {
                 .workers()
                 .get(worker.key)
                 .expect("worker")
-                .drain
+                .drain()
                 .is_cordoned()
         );
         assert_retiring(drain_reply(&mut actor, worker.key, false));
@@ -2817,7 +2825,7 @@ mod tests {
                 .workers()
                 .get(worker.key)
                 .expect("worker")
-                .drain
+                .drain()
                 .is_cordoned()
         );
         assert!(
@@ -2826,7 +2834,7 @@ mod tests {
                 .workers()
                 .get(worker.key)
                 .expect("worker")
-                .drain
+                .drain()
                 .is_draining()
         );
         assert!(
@@ -2870,7 +2878,7 @@ mod tests {
                 .workers()
                 .get(worker.key)
                 .expect("worker")
-                .drain
+                .drain()
                 .is_draining()
         );
         assert_eq!(watch.current().update, OperationUpdate::Queued);
@@ -3040,7 +3048,7 @@ mod tests {
                     .workers()
                     .get(worker.key)
                     .expect("worker")
-                    .drain
+                    .drain()
                     .is_draining(),
                 bound
             );

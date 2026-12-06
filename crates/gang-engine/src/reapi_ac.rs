@@ -13,6 +13,7 @@ use gang_reapi::build::bazel::remote::execution::v2::{
     ActionResult, GetActionResultRequest, UpdateActionResultRequest,
 };
 use gang_spi::{ActionStore, ContentStore, PortError};
+use gang_types::ActionPin;
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
@@ -29,6 +30,7 @@ pub struct ActionCacheService<C, A> {
     content: Arc<C>,
     budget: InflightBlobBudget,
     message_limit: u64,
+    guard_pins: bool,
 }
 
 impl<C: ContentStore, A: ActionStore> ActionCacheService<C, A> {
@@ -43,7 +45,15 @@ impl<C: ContentStore, A: ActionStore> ActionCacheService<C, A> {
             content,
             budget,
             message_limit,
+            guard_pins: false,
         }
+    }
+
+    /// Refuses client updates for actions pinned to a worker rootfs: only a worker of that rootfs
+    /// can have produced the result, so a client upload could key it under a rootfs that did not.
+    pub(crate) const fn guarding_pins(mut self) -> Self {
+        self.guard_pins = true;
+        self
     }
 
     pub(crate) const fn with_message_limit(mut self, limit: u64) -> Self {
@@ -164,6 +174,24 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
         let action_result = req
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action_result"))?;
+        if self.guard_pins {
+            match crate::reapi_execution::action_pin(self.content.as_ref(), digest).await? {
+                ActionPin::Absent | ActionPin::Legacy => {}
+                ActionPin::Pinned(_) => {
+                    return Err(Status::permission_denied(
+                        "results of actions pinned to a worker rootfs are written by workers \
+                         only; build with --noremote_upload_local_results",
+                    ));
+                }
+                ActionPin::Malformed(requested) => {
+                    let refusal = gang_types::Refusal::InvalidEnvironment { requested };
+                    return Err(crate::reapi_execution::refusal_status(
+                        &refusal.to_string(),
+                        &refusal,
+                    ));
+                }
+            }
+        }
 
         let size = action_result.encoded_len() as u64;
         let space = framed_len(size);

@@ -124,6 +124,7 @@ pub fn worker_state(
 /// A queued action since `since` milliseconds, with no resource request and priority zero.
 pub fn queued(since: u64, candidates: FleetSet) -> QueuedDemand {
     QueuedDemand {
+        environment: None,
         source: None,
         candidates,
         resources: ActionResources::default(),

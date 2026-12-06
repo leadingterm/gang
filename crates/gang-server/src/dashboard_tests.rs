@@ -385,6 +385,7 @@ async fn warning_api_fixture() -> (
         None,
         Scheme::Token,
         &harness.core.host.providers,
+        Vec::new(),
     )
     .expect("server info");
     let api = Api::new(ApiParts {

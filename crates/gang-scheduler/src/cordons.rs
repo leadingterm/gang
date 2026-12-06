@@ -622,20 +622,20 @@ mod tests {
             .set_draining(&alpha, &host, true, &mut workers)
             .expect("set draining");
         assert_eq!(affected, vec![gen1, gen2]);
-        assert!(workers.get(gen1).expect("gen1").drain.is_draining());
-        assert!(workers.get(gen2).expect("gen2").drain.is_draining());
+        assert!(workers.get(gen1).expect("gen1").drain().is_draining());
+        assert!(workers.get(gen2).expect("gen2").drain().is_draining());
         assert!(
             !workers
                 .get(peer_other_instance)
                 .expect("other")
-                .drain
+                .drain()
                 .blocks_assignment()
         );
         assert!(
             !workers
                 .get(peer_other_fleet)
                 .expect("beta")
-                .drain
+                .drain()
                 .blocks_assignment()
         );
         assert_eq!(snapshot(&cordons).len(), 1);
@@ -653,7 +653,7 @@ mod tests {
                 .on_worker_registered(gen3, &mut workers)
                 .contains(&gen3)
         );
-        assert!(workers.get(gen3).expect("gen3").drain.is_draining());
+        assert!(workers.get(gen3).expect("gen3").drain().is_draining());
         assert!(!workers.get(gen3).expect("gen3").is_available_for_dispatch());
 
         // Clearing ordinary drain lifts drain on connected generations and drops the entry.
@@ -661,7 +661,7 @@ mod tests {
             .set_draining(&alpha, &host, false, &mut workers)
             .expect("clear draining");
         assert_eq!(cleared, vec![gen3]);
-        assert!(!workers.get(gen3).expect("gen3").drain.blocks_assignment());
+        assert!(!workers.get(gen3).expect("gen3").drain().blocks_assignment());
         assert!(workers.get(gen3).expect("gen3").is_available_for_dispatch());
         assert!(cordons.is_empty());
     }
@@ -683,7 +683,7 @@ mod tests {
 
         let w = register_worker(&mut workers, "alpha", "i-cold", 1, WorkerProtocol::NativeV1);
         cordons.on_worker_registered(w, &mut workers);
-        assert!(workers.get(w).expect("w").drain.is_draining());
+        assert!(workers.get(w).expect("w").drain().is_draining());
         assert!(!workers.get(w).expect("w").is_available_for_dispatch());
     }
 
@@ -712,15 +712,21 @@ mod tests {
         cordons
             .replace(&fleet, &host, &mut workers)
             .expect("replace");
-        assert!(workers.get(worker).expect("worker").drain.is_cordoned());
+        assert!(workers.get(worker).expect("worker").drain().is_cordoned());
         cordons
             .set_draining(&fleet, &host, false, &mut workers)
             .expect("uncordon");
-        assert!(workers.get(worker).expect("worker").drain.is_draining());
+        assert!(workers.get(worker).expect("worker").drain().is_draining());
         workers.disconnect(worker);
         let next = register_worker(&mut workers, "alpha", "i-host", 2, WorkerProtocol::NativeV1);
         cordons.on_worker_registered(next, &mut workers);
-        assert!(workers.get(next).expect("reconnected").drain.is_cordoned());
+        assert!(
+            workers
+                .get(next)
+                .expect("reconnected")
+                .drain()
+                .is_cordoned()
+        );
         assert!(cordons.is_replacing(0, &host));
     }
 
@@ -755,11 +761,17 @@ mod tests {
 
         for key in [cur1, cur2, stale] {
             let w = workers.get(key).expect("worker");
-            assert!(w.drain.is_cordoned());
-            assert!(w.drain.is_draining());
+            assert!(w.drain().is_cordoned());
+            assert!(w.drain().is_draining());
             assert!(!w.is_available_for_dispatch());
         }
-        assert!(!workers.get(other).expect("other").drain.blocks_assignment());
+        assert!(
+            !workers
+                .get(other)
+                .expect("other")
+                .drain()
+                .blocks_assignment()
+        );
         assert!(cordons.is_replacing(0, &host));
         assert!(snapshot(&cordons)[0].replacing);
 
@@ -769,8 +781,8 @@ mod tests {
             .expect("uncordon attempt");
         assert_eq!(still_drained, vec![cur1, cur2, stale]);
         assert!(cordons.is_replacing(0, &host));
-        assert!(workers.get(cur1).expect("cur1").drain.is_cordoned());
-        assert!(workers.get(cur1).expect("cur1").drain.is_draining());
+        assert!(workers.get(cur1).expect("cur1").drain().is_cordoned());
+        assert!(workers.get(cur1).expect("cur1").drain().is_draining());
 
         // Even after disconnecting stale and reconnecting with current build, cordon stays.
         workers.disconnect(stale);
@@ -782,14 +794,14 @@ mod tests {
             workers
                 .get(reconnect)
                 .expect("reconnect")
-                .drain
+                .drain()
                 .is_cordoned()
         );
         assert!(
             workers
                 .get(reconnect)
                 .expect("reconnect")
-                .drain
+                .drain()
                 .is_draining()
         );
         assert!(cordons.is_replacing(0, &host));
@@ -821,8 +833,8 @@ mod tests {
         cordons
             .set_draining(&alpha, &host, false, &mut workers)
             .expect("cannot clear replacement");
-        assert!(workers.get(cur).expect("cur").drain.is_cordoned());
-        assert!(workers.get(stale).expect("stale").drain.is_cordoned());
+        assert!(workers.get(cur).expect("cur").drain().is_cordoned());
+        assert!(workers.get(stale).expect("stale").drain().is_cordoned());
     }
 
     #[test]
@@ -916,9 +928,9 @@ mod tests {
 
         // Active worker's self-drain (`GoingAway`) and `paused` intents were NOT dropped!
         let w = workers.get(active).expect("active");
-        assert!(w.drain.is_going_away());
-        assert!(w.drain.is_draining());
-        assert!(w.drain.is_paused());
+        assert!(w.drain().is_going_away());
+        assert!(w.drain().is_draining());
+        assert!(w.drain().is_paused());
     }
 
     #[test]

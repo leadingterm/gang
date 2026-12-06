@@ -1,6 +1,6 @@
 # ADR-61: Digested action root filesystem
 
-Status: Accepted; the identity and admission decision was superseded in the same release.
+Status: Accepted; the identity and admission decision was superseded in v0.3.4, and its request-identity part by ADR-68.
 
 ## Context
 
