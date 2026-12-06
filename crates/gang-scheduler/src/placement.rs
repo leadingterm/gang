@@ -1838,6 +1838,29 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_yield_never_hands_the_worker_to_a_pin_it_does_not_serve() {
+        let mut fleet = HeldSingleton::new(0);
+        let mut new = new_operation("operations/pinned-background", &[0], 0, 1_000, 1);
+        new.environment = Some("host:new".parse().expect("identity"));
+        let pinned = admit_new(&mut fleet.operations, &mut fleet.queue, new);
+        fleet.spend_holder_credit();
+        assert!(
+            fleet.queue.allows_dispatch_on_fleet(0, 0),
+            "Background keeps its credit, so an unpinned peer would pass the hold"
+        );
+
+        assert!(
+            fleet.scan().is_empty(),
+            "the held worker reports no identity, so the pin never reaches it"
+        );
+        assert_eq!(
+            fleet.operations.get(pinned).expect("pinned").stage,
+            OperationStage::Queued
+        );
+        assert_eq!(fleet.hold(), Some((fleet.head, fleet.worker)));
+    }
+
+    #[test]
     fn a_fleet_with_one_drainable_worker_is_a_singleton() {
         let mut fleet = HeldSingleton::new(1);
         assert_eq!(fleet_hold_limit(0, &fleet.workers), 1);
