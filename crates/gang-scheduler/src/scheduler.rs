@@ -2368,7 +2368,10 @@ mod tests {
         assert_eq!(op.reservation.cpu_millicores, 4_000);
         assert_eq!(op.reservation.memory, Bytes::gib(16));
         let learned = op.learned_reservation.expect("larger learned demand");
-        assert_eq!(learned.cpu_millicores, 16_000);
+        // 40 s of CPU over 3 s is a 13333m average; its bucket midpoint with 20% headroom is
+        // 14805m, still far above the 4000m memory fleet, so the demand needs the CPU fleet's
+        // cores and the memory fleet's 16 GiB and is not jointly placeable.
+        assert_eq!(learned.cpu_millicores, 14_805);
         assert_eq!(learned.memory, Bytes::gib(16));
         assert_eq!(
             sched.profiles.get(&sibling).expect("profile").fitted_fleet,
