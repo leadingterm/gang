@@ -74,6 +74,11 @@ case ${1-} in
     (( $# == 2 )) || exit 2
     case $2 in x86|arm) ;; *) exit 2 ;; esac
     bazel shutdown
+    # A cold build links binaries, so an empty Zig cache means the sandboxes never shared it and every link rebuilt Zig's runtime.
+    if [[ -z $(find "$ZIG_CACHE_DIR" -type f -print -quit) ]]; then
+      echo "::error::Zig runtime cache $ZIG_CACHE_DIR is empty after a cold build: sandboxed links are not sharing it" >&2
+      exit 1
+    fi
     staging="$RUNNER_TEMP/workspace-working-set"
     "$cache" export "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" 0 "$staging"
     limit=$(yq -er '.jobs.promote.strategy.matrix.include[] | select(."cache-set" == "'"$2"'") | ."snapshot-budget"' .github/workflows/cache-promotion.yml)

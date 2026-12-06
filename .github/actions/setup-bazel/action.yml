@@ -65,6 +65,7 @@ runs:
         zig_cache=/tmp/zig-cache
         if [[ $OS == macOS ]]; then zig_cache=/var/tmp/zig-cache; fi
         mkdir -p "$zig_cache"
+        echo "ZIG_CACHE_DIR=$zig_cache" >> "$GITHUB_ENV"
         cat > "$HOME/.bazelrc" <<EOF
         build --config=$BAZEL_CONFIG
         build --config=local

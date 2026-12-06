@@ -48,6 +48,14 @@ if grep -qxF "./disk/ac/00/$COMMON_KEY" "$scratch/delta"; then
   echo 'SDK seed republished a shared action' >&2
   exit 1
 fi
+export ZIG_CACHE_DIR="$scratch/zig-cache"
+mkdir -p "$ZIG_CACHE_DIR"
+if "$script_dir/ci-seeds.sh" pack-workspace x86 2>"$scratch/empty-zig-cache.err"; then
+  echo 'pack-workspace accepted an empty Zig cache' >&2
+  exit 1
+fi
+grep -qF 'sandboxed links are not sharing it' "$scratch/empty-zig-cache.err"
+printf 'runtime\n' > "$ZIG_CACHE_DIR/o"
 "$script_dir/ci-seeds.sh" pack-workspace x86
 mkdir -p "$RUNNER_TEMP/seeds/workspace"
 mv "$RUNNER_TEMP/workspace-working-set.tar.zst" "$RUNNER_TEMP/seeds/workspace/"
