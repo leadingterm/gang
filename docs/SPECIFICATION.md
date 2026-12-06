@@ -1308,14 +1308,20 @@ filter ispresent(`gang.cache.admission.rejected`)
 ```
 
 To find work queued while a fleet is idle, compare each fleet's queue depth with its
-measured CPU use (`observed` is a lower bound while workers are unsampled):
+measured CPU use (`observed` is a lower bound while workers are unsampled). Every
+series is sampled every 10 s, so the first stage keeps one value per fleet, tier and minute
+with `max`; the second sums the tiers. CPU records carry no `tier`, so it is defaulted to
+keep them in the first stage:
 
 ```text
 filter ispresent(`gang.scheduler.queue.depth`) or ispresent(`gang.scheduler.cpu.observed`)
   or ispresent(`gang.scheduler.cpu.capacity`)
-| stats sum(`gang.scheduler.queue.depth`) as queued,
+| fields coalesce(tier, "-") as tier_key
+| stats max(`gang.scheduler.queue.depth`) as queued,
         max(`gang.scheduler.cpu.observed`) as observed,
-        max(`gang.scheduler.cpu.capacity`) as capacity by fleet, bin(1m)
+        max(`gang.scheduler.cpu.capacity`) as capacity by fleet, tier_key, bin(1m)
+| stats sum(queued) as queued, max(observed) as observed, max(capacity) as capacity
+  by fleet, `bin(1m)`
 | filter queued > 0 and capacity > 0 and observed / capacity < 0.6
 ```
 
