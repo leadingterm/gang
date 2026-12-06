@@ -30,6 +30,30 @@ resource "terraform_data" "input_checks" {
       condition     = !local.network_granted || var.execution_egress != null
       error_message = "A network grant requires execution_egress."
     }
+    precondition {
+      condition     = !anytrue(local.multiline_string)
+      error_message = "extra_config_toml cannot contain multi-line strings (\"\"\" or '''): write each string on one line with \\n escapes."
+    }
+    precondition {
+      condition     = !anytrue(local.unclosed_value)
+      error_message = "A key's array or inline table must close on its own line: write the value on one line. The line classifier cannot follow a value across lines; brackets inside quotes or comments are ignored."
+    }
+    precondition {
+      condition     = !anytrue(local.quoted_unsafe)
+      error_message = "A quoted key segment cannot contain '.' or whitespace: the classifier splits keys on '.'. Use an unquoted key."
+    }
+    precondition {
+      condition     = !anytrue(local.inline_ancestor)
+      error_message = "An inline table or array cannot sit at a strict ancestor of a worker-read setting (config-readers.json): the classifier cannot see inside it. Write those settings as their own [table] sections."
+    }
+    precondition {
+      condition     = !anytrue(local.unclassifiable)
+      error_message = "Every extra_config_toml line must be a [table] header, a key = value line, a comment or blank."
+    }
+    precondition {
+      condition     = !local.extra_defines_fleets
+      error_message = "extra_config_toml cannot define [fleets] tables: fleets come from var.fleets."
+    }
   }
 }
 
@@ -215,19 +239,44 @@ locals {
   key_paths   = [for i in range(local.line_count) : local.key_names[i] == null ? null : join(".", compact([local.table_paths[i], local.key_names[i]]))]
   own_paths   = [for i in range(local.line_count) : local.header_paths[i] != null ? local.header_paths[i] : local.key_paths[i]]
 
-  # Blank, comment and continuation lines belong to the path of the nearest line above that has one.
-  line_paths = [for i in range(local.line_count) : try(local.own_paths[max([for j, own in local.own_paths : j if own != null && j <= i]...)], "")]
+  # Blank and comment-only lines have no path, so they are never hashed and never anchor a path. A trailing comment
+  # stays part of its key line and is hashed with it. Validation below rejects every other shape the classifier
+  # cannot place, so a line either has its own path or is a blank or comment line.
+  line_paths = [for path in local.own_paths : path == null ? "" : path]
 
-  worker_read = [for i in range(local.line_count) : anytrue([for read in local.worker_reads : local.line_paths[i] == read || startswith(local.line_paths[i], "${read}.")])]
-  in_fleets   = [for i in range(local.line_count) : local.line_paths[i] == "fleets" || startswith(local.line_paths[i], "fleets.")]
+  worker_read = [for path in local.line_paths : anytrue([for read in local.worker_reads : path == read || startswith(path, "${read}.")])]
+  in_fleets   = [for path in local.line_paths : path == "fleets" || startswith(path, "fleets.")]
 
-  # `[[fleets]]` opens the block of var.fleets[k]: gang.toml.tftpl renders the blocks in that order.
-  fleet_ordinals = [for i in range(local.line_count) : length([for j in range(i + 1) : j if local.header_paths[j] == "fleets"]) - 1]
+  # `[[fleets]]` headers open the blocks of var.fleets in order: gang.toml.tftpl renders them that way.
+  fleet_ordinals = [for i in range(local.line_count) : length([for header in slice(local.header_paths, 0, i + 1) : header if header == "fleets"]) - 1]
 
   shared_worker_toml = join("\n", [for i in range(local.line_count) : local.config_lines[i] if local.worker_read[i] && !local.in_fleets[i]])
   fleet_worker_toml = [for k in range(length(var.fleets)) : join("\n", [
     for i in range(local.line_count) : local.config_lines[i] if local.worker_read[i] && local.in_fleets[i] && local.fleet_ordinals[i] == k
   ])]
+}
+
+# Shapes the line classifier cannot place safely. Each list is checked by a precondition on terraform_data.input_checks.
+locals {
+  blank_or_comment = [for line in local.config_lines : trimspace(line) == "" || startswith(trimspace(line), "#")]
+
+  multiline_string = [for line in local.config_lines : strcontains(line, "\"\"\"") || strcontains(line, "'''")]
+
+  # Quotes and comments are removed before brackets are counted, so brackets inside them do not count.
+  bracket_text    = [for line in local.config_lines : replace(replace(line, "/\"[^\"]*\"/", ""), "/#.*$/", "")]
+  unclosed_value  = [for i in range(local.line_count) : local.key_names[i] != null && length(regexall("[\\[{]", local.bracket_text[i])) != length(regexall("[\\]}]", local.bracket_text[i]))]
+  composite_value = [for i in range(local.line_count) : local.key_names[i] != null && !local.unclosed_value[i] && can(regex("^[^=]*=\\s*[\\[{]", local.config_lines[i]))]
+
+  # A quoted key or header segment containing `.` or whitespace would be split or truncated by the classifier.
+  quoted_unsafe = [for i in range(local.line_count) : !local.blank_or_comment[i] && can(regex("\"[^\"]*[\\s.][^\"]*\"", regex("^[^=]*", local.config_lines[i])))]
+
+  # A composite value at a strict ancestor of a worker-read path hides worker bytes inside one classified line.
+  inline_ancestor = [for i in range(local.line_count) : local.composite_value[i] && anytrue([for read in local.worker_reads : local.key_paths[i] != null && startswith(read, "${local.key_paths[i]}.")])]
+
+  unclassifiable = [for i in range(local.line_count) : !local.blank_or_comment[i] && local.header_paths[i] == null && local.key_names[i] == null]
+
+  # `[[fleets]]` in extra_config_toml would add a fleet ordinal beyond var.fleets, and its worker bytes would drop out of every digest.
+  extra_defines_fleets = can(regex("(?m)^\\s*\\[\\[?\\s*\"?fleets\"?\\s*[\\].]", var.extra_config_toml))
 }
 
 # Each fleet's worker generation is a pointer to the controller generation in effect when the bytes that fleet
