@@ -1,6 +1,6 @@
 //! The `[metrics]` section shared by server and worker processes.
 
-use gang_types::{BoundedDuration, NANOS_PER_SECOND};
+use gang_types::{BoundedDuration, NANOS_PER_SECOND, WorkerReads};
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// The metric export interval, in whole seconds from 1 second to 1 hour.
@@ -42,12 +42,14 @@ impl<'de> Deserialize<'de> for MetricsNamespace {
 }
 
 /// Settings of periodic metric export. The section may be omitted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
 pub struct MetricsConfig {
     /// How often to collect and export metrics. Defaults to ten seconds.
+    #[worker_reads(worker)]
     pub interval: MetricsInterval,
     /// `CloudWatch` namespace. Managed deployments use `Gang/<deployment>`.
+    #[worker_reads(worker)]
     pub namespace: MetricsNamespace,
 }
 
@@ -64,7 +66,19 @@ impl Default for MetricsConfig {
 mod tests {
     use std::time::Duration;
 
+    use gang_types::{WorkerReads, worker_paths};
     use super::MetricsConfig;
+
+    #[test]
+    fn worker_reads_pin_the_metrics_classification() {
+        let mut paths = Vec::new();
+        worker_paths("metrics", MetricsConfig::FIELDS, &mut paths);
+        paths.sort();
+        assert_eq!(
+            paths,
+            ["metrics.interval", "metrics.namespace"]
+        );
+    }
 
     #[test]
     fn interval_is_bounded_in_whole_seconds() {

@@ -343,6 +343,9 @@ impl gang_config::PluginSet for Plugins {
     fn option_properties((): &()) -> Vec<(&'static str, String)> {
         Vec::new()
     }
+    fn worker_reads() -> Vec<String> {
+        Vec::new()
+    }
 }
 
 const CONFIG: &str = r#"

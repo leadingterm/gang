@@ -298,6 +298,10 @@ impl PluginSet for Plugins {
             FleetOptions::Local(_) => Vec::new(),
         }
     }
+
+    fn worker_reads() -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl AuthenticationSettings for ClientAuthenticationConfig {

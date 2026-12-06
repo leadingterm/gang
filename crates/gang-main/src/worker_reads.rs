@@ -283,3 +283,52 @@ fn config_readers_json_pins_the_worker_view() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn reads_are_sorted_leaves_that_classification_decides() {
+    let reads = WorkerView::<Plugins>::reads();
+    let mut sorted = reads.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(reads, sorted, "reads() is sorted and deduplicated");
+    for worker_read in [
+        "provisioner.aws.region",
+        "actions.timeout",
+        "cache.s3.bucket",
+        "limits.cgroup.cpu_period",
+        "authentication.workers.mtls.provider",
+    ] {
+        assert!(
+            reads.iter().any(|read| read == worker_read),
+            "{worker_read} is read by a worker"
+        );
+    }
+    for controller_only in [
+        "provisioner.aws.mutation_deadline",
+        "actions.max_job_retries",
+        "cache.s3.tuning.small_blob_cache_bytes",
+        "authentication.workers.mtls.certificate_ttl",
+    ] {
+        assert!(
+            !reads.iter().any(|read| read == controller_only),
+            "{controller_only} is read only by the controller"
+        );
+    }
+    for whole_section in [
+        "provisioner",
+        "cache",
+        "signer",
+        "sandbox",
+        "limits",
+        "authentication.workers",
+        "actions",
+        "execution",
+        "worker",
+        "metrics",
+    ] {
+        assert!(
+            !reads.iter().any(|read| read == whole_section),
+            "{whole_section} is classified key by key, never read whole"
+        );
+    }
+}

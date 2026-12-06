@@ -7,14 +7,16 @@ use gang_types::{AbsolutePathBuf, ActionEnvironment};
 use serde::{Deserialize, Serialize};
 
 /// The `[sandbox.noop]` section.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct NoopConfig {
     /// The operator-asserted host environment identity.
+    #[worker_reads(worker)]
     pub environment: ActionEnvironment,
     /// The absolute directory under which each action's `TMPDIR` is created. When absent, the
     /// system temporary directory is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[worker_reads(worker)]
     pub scratch_dir: Option<AbsolutePathBuf>,
 }
 
@@ -132,5 +134,27 @@ mod tests {
 
         assert_eq!(visits, 0);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod worker_reads_tests {
+    use gang_types::{WorkerField, WorkerReads, worker_paths};
+
+    use super::NoopConfig;
+
+    fn worker_leaves(prefix: &str, fields: &[WorkerField]) -> Vec<String> {
+        let mut paths = Vec::new();
+        worker_paths(prefix, fields, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn noop_sandbox_rolls_workers_for_its_environment_and_scratch_dir() {
+        assert_eq!(
+            worker_leaves("sandbox.noop", NoopConfig::FIELDS),
+            ["sandbox.noop.environment", "sandbox.noop.scratch_dir"],
+        );
     }
 }

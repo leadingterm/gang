@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gang_types::{
     BoundedBytes, BoundedDuration, EnvironmentName, HeadroomPercent, NANOS_PER_SECOND,
-    NonZeroBytes, NonZeroDuration, Percent,
+    NonZeroBytes, NonZeroDuration, Percent, WorkerReads,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -23,8 +23,9 @@ pub type WholeSeconds = BoundedDuration<NANOS_PER_SECOND, 1, { u64::MAX / NANOS_
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct SiblingHistoryTuning(SiblingHistoryLimits);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
+#[worker_reads(controller = "read only by the scheduler's sibling CPU index (gang-scheduler/src/sketch.rs:953)")]
 struct SiblingHistoryLimits {
     max_bytes: NonZeroBytes,
     max_cohorts: NonZeroUsize,
@@ -90,8 +91,9 @@ impl<'de> Deserialize<'de> for SiblingHistoryTuning {
 }
 
 /// Aging policy for blocked queue heads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
+#[worker_reads(controller = "read only by the scheduler's queue headroom holds (gang-scheduler/src/queue.rs:709)")]
 pub struct HeadroomTuning {
     /// Minimum queue age for per-tier protection.
     pub wait: NonZeroDuration,
@@ -115,49 +117,68 @@ impl Default for HeadroomTuning {
 }
 
 /// Policy shared by action scheduling and worker enforcement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
 pub struct ActionsConfig {
     /// Server-owned action-cache environment version. Default: `default/1` (existing warm cache).
     /// Bump only when action-visible software changes, never for security-only image rebuilds.
+    #[worker_reads(worker)]
     pub environment: EnvironmentName,
     /// Percentage added to the selected CPU statistic and memory/disk peaks for learning,
     /// and to measured peaks for resource escalation. Default: 20.
+    #[worker_reads(controller = "read only by the scheduler's learned reservations (gang-scheduler/src/learned.rs:39)")]
     pub reservation_headroom_percent: HeadroomPercent,
     /// Percentile (1–100) of completed attempts' lifetime-average CPU used for reservations.
     /// Default: 50 (median).
+    #[worker_reads(controller = "read only by the scheduler's CPU sketch (gang-scheduler/src/sketch.rs:1171)")]
     pub cpu_reservation_percentile: Percent,
     /// History retention, in whole days, at least one day. Default: `7d`.
+    #[worker_reads(controller = "read only by the scheduler's duration history (gang-scheduler/src/learned.rs:47)")]
     pub history_window: HistoryWindow,
     /// Maximum target/mnemonic duration-cache keys, at least one. Default: 65536.
+    #[worker_reads(controller = "read only by the scheduler's duration history (gang-scheduler/src/learned.rs:47)")]
     pub history_keys: NonZeroUsize,
     /// Total resource sketch memory budget, including the sibling index. Default: `512MiB`.
+    #[worker_reads(controller = "read only by the scheduler's resource sketches (gang-scheduler/src/sketch.rs:952)")]
     pub history_memory_budget: HistoryMemoryBudget,
     /// Memory and sampling limits for sibling CPU estimates.
+    #[worker_reads(nested)]
     pub history_siblings: SiblingHistoryTuning,
     /// History flush interval, nonzero whole milliseconds. Default: `30s`.
+    #[worker_reads(controller = "read only by the server's history flush (gang-server/src/server.rs:631)")]
     pub history_flush_interval: NonZeroDuration,
     /// Completed-operation retention, in whole seconds, subject to the memory budget. Default: `1h`.
+    #[worker_reads(controller = "read only by the engine's operation retention (gang-engine/src/actor.rs:823)")]
     pub retain_completed_for: WholeSeconds,
     /// Byte ceiling for terminal operation results and diagnostics. Default: `384MiB`.
+    #[worker_reads(controller = "read only by the engine's operation retention (gang-engine/src/actor.rs:822)")]
     pub retained_operations_memory_budget: NonZeroBytes,
     /// Retryable worker completion failures allowed to requeue, at least one. Default: 3.
+    #[worker_reads(controller = "read only by the engine's job retry limit (gang-engine/src/actor.rs:1832)")]
     pub max_job_retries: NonZeroU32,
     /// Worker-loss retries, at least one. Default: 10.
+    #[worker_reads(controller = "read only by the scheduler's worker-loss requeue (gang-scheduler/src/scheduler.rs:803)")]
     pub max_worker_loss_retries: NonZeroU32,
     /// Action execution timeout in whole seconds, at least one second. Default: `20m`.
+    #[worker_reads(worker)]
     pub timeout: WholeSeconds,
     /// Grace before forced termination, nonzero whole milliseconds. Default: `5s`.
+    #[worker_reads(worker)]
     pub kill_grace: NonZeroDuration,
     /// CPU reclamation policy.
+    #[worker_reads(nested)]
     pub cpu: CpuTuning,
     /// Memory policy; each setting uses its documented default when omitted.
+    #[worker_reads(nested)]
     pub memory: MemoryTuning,
     /// Disk policy; each setting uses its documented default when omitted.
+    #[worker_reads(nested)]
     pub disk: DiskTuning,
     /// Initial reservation for unmeasured actions; enabled by default.
+    #[worker_reads(nested)]
     pub cold_start: ColdStartTuning,
     /// Bounded headroom holds for starved queue heads.
+    #[worker_reads(nested)]
     pub headroom: HeadroomTuning,
 }
 impl ActionsConfig {
@@ -198,7 +219,48 @@ impl Default for ActionsConfig {
 
 #[cfg(test)]
 mod tests {
+    use gang_types::worker_paths;
     use super::*;
+
+    #[test]
+    fn worker_reads_pin_the_actions_classification() {
+        let mut paths = Vec::new();
+        worker_paths("actions", ActionsConfig::FIELDS, &mut paths);
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "actions.cpu.clear_psi_percent",
+                "actions.cpu.clear_utilization_percent",
+                "actions.cpu.decay_window",
+                "actions.cpu.headroom_percent",
+                "actions.cpu.inflight_report_delta_percent",
+                "actions.cpu.sample_interval",
+                "actions.cpu.saturate_psi_percent",
+                "actions.cpu.saturate_utilization_percent",
+                "actions.disk.enforcement",
+                "actions.disk.headroom_percent",
+                "actions.disk.pressure_free_percent",
+                "actions.disk.pressure_kill_after",
+                "actions.disk.pressure_poll_interval",
+                "actions.disk.sample_interval",
+                "actions.disk.soft_samples",
+                "actions.environment",
+                "actions.kill_grace",
+                "actions.memory.enforcement",
+                "actions.memory.headroom_percent",
+                "actions.memory.min_reservation",
+                "actions.memory.pressure_kill_after",
+                "actions.memory.pressure_poll_interval",
+                "actions.memory.pressure_stall_percent",
+                "actions.memory.reserve",
+                "actions.memory.sample_interval",
+                "actions.memory.soft_samples",
+                "actions.memory.soft_spike_percent",
+                "actions.timeout",
+            ]
+        );
+    }
 
     #[test]
     fn headroom_tuning_requires_a_positive_wait() {

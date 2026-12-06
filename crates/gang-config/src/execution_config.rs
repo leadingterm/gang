@@ -1,16 +1,19 @@
 //! The `[execution]` section: how `gang exec` prepares an action's inputs.
 
+use gang_types::WorkerReads;
 use serde::{Deserialize, Serialize};
 
 /// The `[execution]` section: how `gang exec` prepares an action before it runs.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionConfig {
     /// How read-only input trees are staged into an action directory. Defaults to `bind`.
     #[serde(default)]
+    #[worker_reads(worker)]
     pub input_trees: InputTrees,
     /// Public egress policy, required by fleets that grant network access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[worker_reads(nested)]
     pub egress: Option<gang_types::PublicEgressPolicy>,
 }
 
@@ -29,7 +32,25 @@ pub enum InputTrees {
 
 #[cfg(test)]
 mod tests {
+    use gang_types::{WorkerReads, worker_paths};
     use super::{ExecutionConfig, InputTrees};
+
+    #[test]
+    fn worker_reads_pin_the_execution_classification() {
+        let mut paths = Vec::new();
+        worker_paths("execution", ExecutionConfig::FIELDS, &mut paths);
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "execution.egress.dns_servers",
+                "execution.egress.protected_networks",
+                "execution.egress.setup_timeout",
+                "execution.input_links",
+                "execution.input_trees",
+            ]
+        );
+    }
 
     #[test]
     fn input_trees_defaults_to_bind_and_round_trips() -> Result<(), Box<dyn std::error::Error>> {

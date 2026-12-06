@@ -9,18 +9,23 @@ use thiserror::Error;
 
 /// Bounds and retries for each AWS SDK client. Every key has a default, and an empty table
 /// selects all of them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(try_from = "ClientSettingsDoc")]
 pub struct ClientSettings {
     /// Bound on each AWS operation. Defaults to 10 seconds.
+    #[worker_reads(worker)]
     pub request_timeout: NonZeroDuration,
     /// Attempts per AWS operation, including the first. Defaults to 3.
+    #[worker_reads(worker)]
     pub max_attempts: NonZeroU32,
     /// Bound on establishing each connection. Defaults to 3100 milliseconds.
+    #[worker_reads(worker)]
     pub connect_timeout: NonZeroDuration,
     /// Base delay of the exponential backoff between attempts of one operation. Defaults to one second.
+    #[worker_reads(worker)]
     pub retry_initial_backoff: NonZeroDuration,
     /// Ceiling of that backoff. Never less than `retry_initial_backoff`. Defaults to 20 seconds.
+    #[worker_reads(worker)]
     pub retry_max_backoff: NonZeroDuration,
 }
 

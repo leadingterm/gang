@@ -92,6 +92,10 @@
 //!     fn option_properties(_: &()) -> Vec<(&'static str, String)> {
 //!         Vec::new()
 //!     }
+//!
+//!     fn worker_reads() -> Vec<String> {
+//!         Vec::new()
+//!     }
 //! }
 //!
 //! let rejected = "poll_interval = \"1s\"".parse::<GangConfig<Plugins>>();

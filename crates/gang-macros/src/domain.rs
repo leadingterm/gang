@@ -58,6 +58,9 @@ pub struct Domain {
     /// configuration enum implements by delegating to the selected plugin's settings: the enum
     /// reports what the host reads and sets without knowing the plugin.
     pub config_traits: &'static [&'static str],
+    /// The `gang.toml` path of the domain's section when a worker reads its plugins' keys,
+    /// `None` for domains only the controller reads.
+    pub worker_section: Option<&'static str>,
 }
 
 /// The associated type that carries a provisioner's typed `[fleets.options]`: the domain that has
@@ -110,6 +113,7 @@ pub const DOMAINS: [Domain; 9] = [
             PortSpec::plain("WorkloadCredentialPort"),
         ],
         config_traits: &[],
+        worker_section: Some("provisioner"),
     },
     Domain {
         key: "cache",
@@ -134,6 +138,7 @@ pub const DOMAINS: [Domain; 9] = [
             ],
         }],
         config_traits: &[],
+        worker_section: Some("cache"),
     },
     Domain {
         key: "signer",
@@ -142,6 +147,7 @@ pub const DOMAINS: [Domain; 9] = [
         sandbox_selection: false,
         ports: &[PortSpec::plain("CertificateSignerPort")],
         config_traits: &[],
+        worker_section: Some("signer"),
     },
     Domain {
         key: "database",
@@ -154,6 +160,7 @@ pub const DOMAINS: [Domain; 9] = [
             PortSpec::plain("ExpiringRecordPort"),
         ],
         config_traits: &[],
+        worker_section: None,
     },
     Domain {
         key: "sandbox",
@@ -162,6 +169,7 @@ pub const DOMAINS: [Domain; 9] = [
         sandbox_selection: true,
         ports: &[PortSpec::plain("ActionIsolationPort")],
         config_traits: &[],
+        worker_section: Some("sandbox"),
     },
     Domain {
         key: "identity_provider",
@@ -173,6 +181,7 @@ pub const DOMAINS: [Domain; 9] = [
             PortSpec::plain("LoginPort"),
         ],
         config_traits: &[],
+        worker_section: None,
     },
     Domain {
         key: "client_authentication",
@@ -184,6 +193,7 @@ pub const DOMAINS: [Domain; 9] = [
             PortSpec::plain("CredentialLifecyclePort"),
         ],
         config_traits: &[AUTHENTICATION_SETTINGS],
+        worker_section: None,
     },
     Domain {
         key: "worker_authentication",
@@ -195,6 +205,7 @@ pub const DOMAINS: [Domain; 9] = [
             PortSpec::plain("CredentialLifecyclePort"),
         ],
         config_traits: &[AUTHENTICATION_SETTINGS],
+        worker_section: Some("authentication.workers"),
     },
     Domain {
         key: "limits",
@@ -209,6 +220,7 @@ pub const DOMAINS: [Domain; 9] = [
             }],
         }],
         config_traits: &[],
+        worker_section: Some("limits"),
     },
 ];
 
@@ -278,6 +290,25 @@ mod tests {
                 (CACHE_ACTIONS, &[ACTION_STORE][..]),
                 (CACHE_UPLOADS, &[UPLOAD_SESSION_STORE][..]),
                 (LIMITS_SCOPE, &[ACTION_SCOPE][..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn workers_read_the_plugins_of_exactly_these_sections() {
+        let sections: Vec<&str> = DOMAINS
+            .iter()
+            .filter_map(|domain| domain.worker_section)
+            .collect();
+        assert_eq!(
+            sections,
+            [
+                "provisioner",
+                "cache",
+                "signer",
+                "sandbox",
+                "authentication.workers",
+                "limits",
             ]
         );
     }

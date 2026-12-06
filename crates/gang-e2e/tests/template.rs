@@ -1600,6 +1600,10 @@ impl PluginSet for OpaquePlugins {
     fn option_properties(_options: &Self::FleetOptions) -> Vec<(&'static str, String)> {
         Vec::new()
     }
+
+    fn worker_reads() -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[test]

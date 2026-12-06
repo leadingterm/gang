@@ -3,6 +3,7 @@
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 
+use gang_types::WorkerReads;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -19,8 +20,10 @@ pub struct PluginContext<'a> {
 /// A backend selected in `gang.toml` by its section key and composed into the binary at compile
 /// time by `compose!`. There is no runtime registry.
 pub trait Plugin: Sized + Send + Sync + 'static {
-    /// The plugin's section, deserialized strictly (`deny_unknown_fields`).
-    type Config: DeserializeOwned + Serialize + Debug + Send + Sync;
+    /// The plugin's section, deserialized strictly (`deny_unknown_fields`). Its keys are
+    /// classified by what a worker reads, so a new key does not compile unclassified; a section
+    /// only the controller reads is classified `controller` as a whole.
+    type Config: DeserializeOwned + Serialize + Debug + Send + Sync + WorkerReads;
 
     /// Builds the plugin from its section.
     ///

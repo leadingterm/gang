@@ -67,6 +67,12 @@ pub trait PluginSet {
 
     /// The option keys and values of a fleet, as platform properties its workers register.
     fn option_properties(options: &Self::FleetOptions) -> Vec<(&'static str, String)>;
+
+    /// The `gang.toml` paths of the plugin keys a worker reads: for each worker domain
+    /// (`provisioner`, `cache`, `signer`, `sandbox`, `limits`, `authentication.workers`) and
+    /// each composed plugin, the worker-read leaves of its configuration under
+    /// `<section>.<plugin key>`.
+    fn worker_reads() -> Vec<String>;
 }
 
 /// Which sandboxes a configuration activates.

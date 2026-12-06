@@ -468,6 +468,29 @@ impl Composed {
         }
     }
 
+    /// One `worker_paths` call per plugin of a domain a worker reads: the worker-read leaves of
+    /// the plugin's configuration under `<section>.<plugin key>`.
+    fn worker_read_statements(&self) -> Vec<TokenStream> {
+        let Some(section) = self.domain.worker_section else {
+            return Vec::new();
+        };
+        self.keys()
+            .iter()
+            .zip(self.plugin_types())
+            .map(|(key, plugin)| {
+                let path = format!("{section}.{key}");
+                quote! {
+                    ::gang_spi::__private::gang_types::worker_paths(
+                        #path,
+                        <<#plugin as ::gang_spi::Plugin>::Config
+                            as ::gang_spi::__private::gang_types::WorkerReads>::FIELDS,
+                        &mut paths,
+                    );
+                }
+            })
+            .collect()
+    }
+
     /// The `PluginSet` associated types the domain fills: its key for an `AnyOf` domain, then its configuration.
     fn assignments(&self) -> TokenStream {
         let associated = format_ident!("{}", self.domain.associated_type);
@@ -806,6 +829,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let assignments = composed.iter().map(Composed::assignments);
     let fleet_items = composed.iter().map(Composed::fleet_options_items);
     let listings = composed.iter().map(Composed::options_listing);
+    let worker_reads = composed.iter().flat_map(Composed::worker_read_statements);
     Ok(quote! {
         #(#domains)*
 
@@ -816,6 +840,12 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         impl ::gang_config::PluginSet for Plugins {
             #(#assignments)*
             #(#fleet_items)*
+
+            fn worker_reads() -> ::std::vec::Vec<::std::string::String> {
+                let mut paths = ::std::vec::Vec::new();
+                #(#worker_reads)*
+                paths
+            }
         }
 
         #(#listings)*
@@ -870,6 +900,25 @@ mod tests {
     }
 
     #[test]
+    fn worker_reads_walk_the_worker_domains_only() {
+        let output = expand(invocation(&quote! { a: P }))
+            .expect("the invocation expands")
+            .to_string();
+        for path in [
+            "\"provisioner.a\"",
+            "\"cache.store\"",
+            "\"signer.signer\"",
+            "\"sandbox.sandbox\"",
+            "\"authentication.workers.auth\"",
+        ] {
+            assert!(output.contains(&format!("{path} ,")), "{path}: {output}");
+        }
+        for path in ["\"database.", "\"identity", "\"authentication.clients", "\"limits."] {
+            assert!(!output.contains(path), "{path}: {output}");
+        }
+    }
+
+    #[test]
     fn sandbox_capabilities_dispatch_to_the_selected_section() {
         let output = expand(invocation(&quote! { a: P }))
             .expect("the invocation expands")
@@ -890,6 +939,7 @@ mod tests {
             sandbox_selection: false,
             ports: &[],
             config_traits: &[],
+            worker_section: None,
         };
         let composed = Composed::without_plugins(&DOMAIN);
         let output = composed.expand().to_string();

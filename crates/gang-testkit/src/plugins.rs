@@ -149,6 +149,10 @@ impl<L: DeserializeOwned + Serialize + Debug + Clone> PluginSet for TestPluginSe
     fn option_properties(_options: &Opaque) -> Vec<(&'static str, String)> {
         Vec::new()
     }
+
+    fn worker_reads() -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The test plugin set with typed limits.

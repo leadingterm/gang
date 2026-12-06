@@ -3,7 +3,9 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-use gang_types::{BoundedBytes, HeadroomPercent, NonZeroBytes, NonZeroDuration, Percent};
+use gang_types::{
+    BoundedBytes, HeadroomPercent, NonZeroBytes, NonZeroDuration, Percent, WorkerReads,
+};
 use serde::{Deserialize, Serialize};
 
 /// A positive whole number of KiB.
@@ -86,26 +88,35 @@ impl fmt::Display for EscalationError {
 impl std::error::Error for EscalationError {}
 
 /// Worker CPU reclamation and feedback settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
 pub struct CpuTuning {
     /// Percentage of physical CPU withheld as headroom. Default: 15.
+    #[worker_reads(worker)]
     pub headroom_percent: u8,
     /// Utilization percentage that latches saturation. Default: 85.
+    #[worker_reads(worker)]
     pub saturate_utilization_percent: Percent,
     /// Utilization percentage at which saturation can clear. Default: 75.
+    #[worker_reads(worker)]
     pub clear_utilization_percent: Percent,
     /// PSI percentage that latches saturation. Default: 10.
+    #[worker_reads(worker)]
     pub saturate_psi_percent: Percent,
     /// PSI percentage at which saturation can clear. Default: 5.
+    #[worker_reads(worker)]
     pub clear_psi_percent: Percent,
     /// Time constant for decreasing observed CPU. Default: 25 seconds.
+    #[worker_reads(worker)]
     pub decay_window: NonZeroDuration,
     /// CPU sampling interval. Default: 1 second.
+    #[worker_reads(worker)]
     pub sample_interval: NonZeroDuration,
     /// Minimum proportional increase for reporting live attempt usage. Default: 25.
+    #[worker_reads(worker)]
     pub inflight_report_delta_percent: Percent,
     /// Maximum ratio of reserved to physical CPU when reclaiming. Default: 4.
+    #[worker_reads(controller = "read only by the scheduler's reclamation ceiling (gang-scheduler/src/workers.rs:480)")]
     pub max_reclaimed_cpu_ratio: NonZeroU32,
 }
 
@@ -126,35 +137,47 @@ impl Default for CpuTuning {
 }
 
 /// Memory reservation and enforcement settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
 pub struct MemoryTuning {
     /// `pressure`, `soft`, or `none`. Default: `pressure`.
+    #[worker_reads(worker)]
     pub enforcement: MemoryEnforcement,
     /// Minimum nonzero action reservation, whole KiB and at least 4 MiB; must fit every fleet.
     /// Default: `64MiB`.
+    #[worker_reads(worker)]
     pub min_reservation: MinReservation,
     /// Bytes withheld outside the pool in every mode; nonzero and below every fleet's memory.
     /// Also the pressure shortage watermark: pool available bytes must stay below it
     /// alongside sustained stalls for a pressure kill. Default: `1GiB`.
+    #[worker_reads(worker)]
     pub reserve: NonZeroBytes,
     /// Pressure-mode interval stall percentage, 1 through 100. Default: 10.
+    #[worker_reads(worker)]
     pub pressure_stall_percent: Percent,
     /// Pressure-mode polling interval, nonzero whole milliseconds. Default: `250ms`.
+    #[worker_reads(worker)]
     pub pressure_poll_interval: NonZeroDuration,
     /// Sustained pressure before a pressure-mode kill, nonzero whole milliseconds. Default: `5s`.
+    #[worker_reads(worker)]
     pub pressure_kill_after: NonZeroDuration,
     /// Action memory sampling interval, nonzero whole milliseconds. Default: `250ms`.
+    #[worker_reads(worker)]
     pub sample_interval: NonZeroDuration,
     /// Memory-kill reservation multiplier in percent, greater than 100. Default: 200.
+    #[worker_reads(controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:231)")]
     pub escalation_percent: EscalationPercent,
     /// Maximum memory resource requeues, at least one. Default: 8.
+    #[worker_reads(controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:230)")]
     pub max_steps: NonZeroU32,
     /// Percentage above reservation for the soft-mode ceiling. Default: 20.
+    #[worker_reads(worker)]
     pub headroom_percent: HeadroomPercent,
     /// Consecutive soft-mode ceiling breaches before a kill, at least one. Default: 2.
+    #[worker_reads(worker)]
     pub soft_samples: NonZeroU32,
     /// Soft-mode immediate-kill percentage of the ceiling, greater than 100. Default: 200.
+    #[worker_reads(worker)]
     pub soft_spike_percent: EscalationPercent,
 }
 impl Default for MemoryTuning {
@@ -177,29 +200,39 @@ impl Default for MemoryTuning {
 }
 
 /// Disk reservation and enforcement settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
 pub struct DiskTuning {
     /// `pressure`, `soft`, `guard`, or `none`. Default: `pressure`.
+    #[worker_reads(worker)]
     pub enforcement: DiskEnforcement,
     /// Minimum nonzero reservation, whole KiB and at least 1 MiB; must fit every fleet.
     /// Default: `1GiB`.
+    #[worker_reads(controller = "read only by the scheduler's disk admission (gang-scheduler/src/admission.rs:165)")]
     pub min_reservation: DiskMinReservation,
     /// Pressure-mode free-space percentage threshold, 1 through 100. Default: 5.
+    #[worker_reads(worker)]
     pub pressure_free_percent: Percent,
     /// Pressure-mode polling interval, nonzero whole milliseconds. Default: `2s`.
+    #[worker_reads(worker)]
     pub pressure_poll_interval: NonZeroDuration,
     /// Sustained pressure before a pressure-mode kill, nonzero whole milliseconds. Default: `5s`.
+    #[worker_reads(worker)]
     pub pressure_kill_after: NonZeroDuration,
     /// Action disk sampling interval, nonzero whole milliseconds. Default: `10s`.
+    #[worker_reads(worker)]
     pub sample_interval: NonZeroDuration,
     /// Disk-kill reservation multiplier in percent, greater than 100. Default: 200.
+    #[worker_reads(controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:237)")]
     pub escalation_percent: EscalationPercent,
     /// Maximum disk resource requeues, at least one. Default: 8.
+    #[worker_reads(controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:236)")]
     pub max_steps: NonZeroU32,
     /// Percentage above reservation for the soft-mode ceiling. Default: 20.
+    #[worker_reads(worker)]
     pub headroom_percent: HeadroomPercent,
     /// Consecutive soft-mode ceiling breaches before a kill, at least one. Default: 1.
+    #[worker_reads(worker)]
     pub soft_samples: NonZeroU32,
 }
 impl Default for DiskTuning {
@@ -220,8 +253,9 @@ impl Default for DiskTuning {
 }
 
 /// Initial reservation before an action family has been measured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
+#[worker_reads(controller = "read only by the scheduler's cold-start reservation (gang-scheduler/src/fitting.rs:319)")]
 pub struct ColdStartTuning {
     /// Whether to reserve resources for unmeasured actions. Default: true.
     pub enabled: bool,
@@ -240,5 +274,52 @@ impl Default for ColdStartTuning {
             memory: WholeKib::from_units(4 * 1024 * 1024),
             disk: WholeKib::from_units(4 * 1024 * 1024),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gang_types::{WorkerReads, worker_paths};
+
+    use super::{ColdStartTuning, CpuTuning, DiskTuning, MemoryTuning};
+
+    #[test]
+    fn worker_reads_pin_the_resource_classification() {
+        let mut paths = Vec::new();
+        worker_paths("cpu", CpuTuning::FIELDS, &mut paths);
+        worker_paths("memory", MemoryTuning::FIELDS, &mut paths);
+        worker_paths("disk", DiskTuning::FIELDS, &mut paths);
+        worker_paths("cold_start", ColdStartTuning::FIELDS, &mut paths);
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "cpu.clear_psi_percent",
+                "cpu.clear_utilization_percent",
+                "cpu.decay_window",
+                "cpu.headroom_percent",
+                "cpu.inflight_report_delta_percent",
+                "cpu.sample_interval",
+                "cpu.saturate_psi_percent",
+                "cpu.saturate_utilization_percent",
+                "disk.enforcement",
+                "disk.headroom_percent",
+                "disk.pressure_free_percent",
+                "disk.pressure_kill_after",
+                "disk.pressure_poll_interval",
+                "disk.sample_interval",
+                "disk.soft_samples",
+                "memory.enforcement",
+                "memory.headroom_percent",
+                "memory.min_reservation",
+                "memory.pressure_kill_after",
+                "memory.pressure_poll_interval",
+                "memory.pressure_stall_percent",
+                "memory.reserve",
+                "memory.sample_interval",
+                "memory.soft_samples",
+                "memory.soft_spike_percent",
+            ]
+        );
     }
 }

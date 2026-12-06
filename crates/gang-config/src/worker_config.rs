@@ -3,7 +3,7 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
-use gang_types::{Bytes, NonZeroBytes, NonZeroDuration, Percent};
+use gang_types::{Bytes, NonZeroBytes, NonZeroDuration, Percent, WorkerReads};
 use serde::{Deserialize, Serialize};
 
 use crate::{OpenFileLimit, WholeSeconds};
@@ -100,34 +100,46 @@ impl From<DescriptorsPerLease> for u64 {
 }
 
 /// Resource limits for lazy input trees on a worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
 pub struct WorkerVfsConfig {
     /// Maximum concurrent lazy attempts. Unset uses the worker's whole CPU cores.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[worker_reads(worker)]
     pub max_inflight: Option<NonZeroU32>,
     /// Minimum leases per slot, reducing the slot count if needed. Defaults to 16.
+    #[worker_reads(worker)]
     pub guaranteed_leases: NonZeroUsize,
     /// Maximum number of lease slots in the worker-wide descriptor budget. Defaults to 65,536.
+    #[worker_reads(worker)]
     pub max_leases: NonZeroUsize,
     /// Descriptor allowance per lease, including operating headroom. Defaults to 8; at least 2.
+    #[worker_reads(worker)]
     pub descriptors_per_lease: DescriptorsPerLease,
     /// Descriptors excluded from the lease budget for other worker work. Defaults to 64.
+    #[worker_reads(worker)]
     pub reserved_descriptors: u64,
     /// Memory budget for each supervisor's handle table. Defaults to 32 MiB.
+    #[worker_reads(worker)]
     pub handle_memory: NonZeroBytes,
     /// Maximum number of FUSE requests executing concurrently per attempt. Defaults to 256.
+    #[worker_reads(worker)]
     pub max_requests: NonZeroUsize,
     /// Maximum acquisition attempts for a transient lease failure. Defaults to 3.
+    #[worker_reads(worker)]
     pub lease_attempts: NonZeroU32,
     /// Base of the jittered exponential lease retry delay. Defaults to 25 milliseconds.
+    #[worker_reads(worker)]
     pub lease_retry_base: NonZeroDuration,
     /// End-to-end deadline for one lease acquisition, including download queueing and retries.
     /// Defaults to 30 seconds and never extends the attempt deadline.
+    #[worker_reads(worker)]
     pub lease_timeout: NonZeroDuration,
     /// Deadline for the startup mount and sandbox probe. Defaults to 30 seconds.
+    #[worker_reads(worker)]
     pub probe_timeout: NonZeroDuration,
     /// Time an unreaped helper may occupy an admission before the worker cordons. Defaults to 30 seconds.
+    #[worker_reads(worker)]
     pub helper_reap_timeout: NonZeroDuration,
     /// How long an attempt waits for its wrapper group or mount supervisor to exit before they are
     /// left to deferred retirement. Defaults to 150 milliseconds.
@@ -163,13 +175,15 @@ impl WorkerVfsConfig {
 }
 
 /// Thread limits for the worker's Tokio runtime, excluding child processes and dedicated threads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
 pub struct WorkerRuntimeConfig {
     /// Scheduler threads. Lazy workers default to the host's available parallelism.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[worker_reads(worker)]
     pub worker_threads: Option<NonZeroUsize>,
     /// Maximum blocking threads, excluding scheduler threads. Defaults to 512.
+    #[worker_reads(worker)]
     pub max_blocking_threads: NonZeroUsize,
 }
 
@@ -189,76 +203,102 @@ impl WorkerRuntimeConfig {
 }
 
 /// Settings of `gang worker`. Every field has a default, so the section may be omitted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
 pub struct WorkerConfig {
     /// The share of the scratch volume's capacity given to the worker's fast CAS as its
     /// eviction budget, in percent from 1 to 100. Defaults to 50.
+    #[worker_reads(worker)]
     pub fast_cas_percent: Percent,
     /// Maximum wait for physical CAS scratch space after eviction, before retrying the attempt.
     /// Defaults to 100 milliseconds. Upload admission does not wait.
+    #[worker_reads(worker)]
     pub scratch_wait: NonZeroDuration,
     /// The worker refreshes its certificate once this percent of its lifetime has elapsed,
     /// in percent from 1 to 100. Defaults to 75.
+    #[worker_reads(worker)]
     pub certificate_refresh_percent: Percent,
     /// How long before a preemption deadline the worker stops. The embedded worker ends and
     /// the scheduler requeues its in-flight actions. Defaults to 10 seconds.
     #[serde(with = "gang_types::duration")]
+    #[worker_reads(worker)]
     pub preemption_margin: Duration,
     /// How often `gang worker` polls the node lifecycle port (`NodeLifecyclePort::preemption_notice`
     /// and `NodeLifecyclePort::parked`). Defaults to 5 seconds.
+    #[worker_reads(worker)]
     pub lifecycle_poll_interval: NonZeroDuration,
     /// How long `gang worker` waits between failed attempts to obtain its next certificate.
     /// Defaults to 10 seconds.
+    #[worker_reads(worker)]
     pub enrollment_retry_interval: NonZeroDuration,
     /// How long `gang worker` keeps retrying a rate-limited first enrollment before it gives
     /// up. Defaults to 5 minutes.
+    #[worker_reads(worker)]
     pub enrollment_deadline: NonZeroDuration,
     /// The total time allowed for one enrollment request, including reading the response.
     /// Defaults to 10 seconds.
+    #[worker_reads(worker)]
     pub enrollment_request_timeout: NonZeroDuration,
     /// The largest enrollment response body accepted. Defaults to 1 MiB.
+    #[worker_reads(worker)]
     pub enrollment_max_response_size: NonZeroBytes,
     /// Process open-file limit. Defaults to 24,576.
+    #[worker_reads(worker)]
     pub max_open_files: OpenFileLimit,
     /// Tokio scheduler and blocking pool bounds for the worker daemon.
     #[serde(skip_serializing_if = "WorkerRuntimeConfig::is_default")]
+    #[worker_reads(nested)]
     pub runtime: WorkerRuntimeConfig,
     /// Resource limits for lazy input trees. Eager workers do not use these settings.
     #[serde(skip_serializing_if = "WorkerVfsConfig::is_default")]
+    #[worker_reads(nested)]
     pub vfs: WorkerVfsConfig,
     /// Longest time the outputs of one action may take to upload. Defaults to 10 minutes.
+    #[worker_reads(worker)]
     pub upload_timeout: WholeSeconds,
     /// Longest time the inputs of one action may take to download. Defaults to 10 minutes.
+    #[worker_reads(worker)]
     pub download_timeout: WholeSeconds,
     /// Longest time to connect to the controller and for each request. The worker's scheduler
     /// keepalive interval is half this value; it must be below twice `server.worker_timeout`.
     /// Defaults to 5 seconds.
+    #[worker_reads(worker)]
     pub connect_timeout: WholeSeconds,
     /// Interval of HTTP/2 keepalive pings from the worker. Defaults to 30 seconds.
+    #[worker_reads(worker)]
     pub keepalive_interval: WholeSeconds,
     /// Maximum concurrent blob downloads on the worker. Defaults to 64.
+    #[worker_reads(worker)]
     pub download_concurrency: NonZeroUsize,
     /// Maximum expanded input paths, including the root, in every staging mode. Defaults to 250,000.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[worker_reads(worker)]
     pub max_input_tree_nodes: Option<NonZeroUsize>,
     /// Maximum individual blob size eligible for batched CAS transfers. Defaults to 1 MiB.
+    #[worker_reads(worker)]
     pub batch_blob_max: NonZeroBytes,
     /// Maximum concurrent CPU-bound upload hashing and compression tasks. Defaults to unset,
     /// which resolves to `min(vCPUs, 4)` via [`Self::effective_hash_concurrency`].
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[worker_reads(worker)]
     pub hash_concurrency: Option<NonZeroUsize>,
     /// Minimum blob size eligible for compression on upload. Defaults to 4 KiB.
+    #[worker_reads(controller = "dead: no code reads it, only parsing and the default (gang-config/src/worker_config.rs:248)")]
     pub compress_min_size: Bytes,
     /// In-memory decoded directory cache budget. Defaults to 64 MiB.
+    #[worker_reads(worker)]
     pub directory_cache_budget: NonZeroBytes,
     /// Minimum file count for an input tree to enter the worker tree cache. Defaults to 512.
+    #[worker_reads(worker)]
     pub tree_cache_min_files: NonZeroUsize,
     /// Maximum number of cached input trees on the worker. Defaults to 256.
+    #[worker_reads(worker)]
     pub tree_cache_max_trees: NonZeroUsize,
     /// Percentage (1–100) of cached trees pinned against eviction. Defaults to 50.
+    #[worker_reads(worker)]
     pub tree_pin_percent: Percent,
     /// Number of background graveyard deletion workers. Defaults to 2.
+    #[worker_reads(worker)]
     pub graveyard_workers: NonZeroUsize,
 }
 
@@ -336,7 +376,56 @@ impl Default for WorkerConfig {
 mod tests {
     use std::num::NonZeroUsize;
 
-    use gang_types::{Bytes, NonZeroBytes, Percent};
+    use gang_types::{Bytes, NonZeroBytes, Percent, WorkerReads, worker_paths};
+
+    #[test]
+    fn worker_reads_pin_the_worker_classification() {
+        let mut paths = Vec::new();
+        worker_paths("worker", WorkerConfig::FIELDS, &mut paths);
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "worker.batch_blob_max",
+                "worker.certificate_refresh_percent",
+                "worker.connect_timeout",
+                "worker.directory_cache_budget",
+                "worker.download_concurrency",
+                "worker.download_timeout",
+                "worker.enrollment_deadline",
+                "worker.enrollment_max_response_size",
+                "worker.enrollment_request_timeout",
+                "worker.enrollment_retry_interval",
+                "worker.fast_cas_percent",
+                "worker.graveyard_workers",
+                "worker.hash_concurrency",
+                "worker.keepalive_interval",
+                "worker.lifecycle_poll_interval",
+                "worker.max_input_tree_nodes",
+                "worker.max_open_files",
+                "worker.preemption_margin",
+                "worker.runtime.max_blocking_threads",
+                "worker.runtime.worker_threads",
+                "worker.scratch_wait",
+                "worker.tree_cache_max_trees",
+                "worker.tree_cache_min_files",
+                "worker.tree_pin_percent",
+                "worker.upload_timeout",
+                "worker.vfs.descriptors_per_lease",
+                "worker.vfs.guaranteed_leases",
+                "worker.vfs.handle_memory",
+                "worker.vfs.helper_reap_timeout",
+                "worker.vfs.lease_attempts",
+                "worker.vfs.lease_retry_base",
+                "worker.vfs.lease_timeout",
+                "worker.vfs.max_inflight",
+                "worker.vfs.max_leases",
+                "worker.vfs.max_requests",
+                "worker.vfs.probe_timeout",
+                "worker.vfs.reserved_descriptors",
+            ]
+        );
+    }
 
     use super::WorkerConfig;
     use crate::WholeSeconds;
