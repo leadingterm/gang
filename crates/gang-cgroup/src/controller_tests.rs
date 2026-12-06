@@ -166,6 +166,20 @@ async fn prepare_configures_pool_and_returns_page_rounded_capacity() {
 }
 
 #[tokio::test]
+async fn prepare_bounds_an_attempts_scope_drain_by_the_removal_timeout() {
+    let config = CgroupConfig {
+        removal_timeout: Duration::from_secs(3),
+        ..CgroupConfig::default()
+    };
+    let pool = controller_with(delegated(), config)
+        .prepare(Bytes::new(RESERVE))
+        .await
+        .expect("prepare");
+
+    assert_eq!(pool.removal_timeout, Duration::from_secs(3));
+}
+
+#[tokio::test]
 async fn prepare_uses_smallest_of_physical_memory_and_all_visible_ancestors() {
     for (ram_kib, root, parent, subtree_limit, effective) in [
         (5_000, None, "max", "max", 5_120_000),

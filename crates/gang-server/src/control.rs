@@ -230,12 +230,18 @@ where
     pub(crate) async fn pass(&mut self) -> PassOutcome {
         self.pass_error = None;
         self.observation_error = None;
+        self.rollouts.begin_pass();
         let (wall, outcome) = match self.plan_pass().await {
             Ok(time) => (time.wall, self.apply_plan().await),
-            Err(reason) => (
-                PassTime::read(self.clock).wall,
-                PassOutcome::Skipped(reason),
-            ),
+            Err(reason) => {
+                if self.lifecycle.is_some() {
+                    self.rollouts.record_unobserved(&self.passes);
+                }
+                (
+                    PassTime::read(self.clock).wall,
+                    PassOutcome::Skipped(reason),
+                )
+            }
         };
         self.finish_pass(wall, outcome)
     }
@@ -1461,6 +1467,29 @@ mod tests {
         repository: &'a gang_testkit::FakeRepository,
         clock: &'a Arc<gang_clock::TestClock>,
     ) -> TestControl<'a> {
+        fenced_control(
+            fleets,
+            &crate::control::ControlPorts {
+                provisioner,
+                scheduler,
+                repository,
+                clock,
+            },
+            gang_testkit::fence::valid_fence(),
+        )
+    }
+
+    fn fenced_control<'a>(
+        fleets: &'a Fleets<gang_testkit::TestPlugins>,
+        ports: &crate::control::ControlPorts<
+            'a,
+            gang_testkit::FakeProvisioner,
+            gang_testkit::FakeScheduler,
+            gang_testkit::FakeRepository,
+            Arc<gang_clock::TestClock>,
+        >,
+        fence: gang_spi::Fence,
+    ) -> TestControl<'a> {
         let scaling = Arc::new(ScalingConfig::default());
         let profiles = SourceProfiles::new(
             &scaling,
@@ -1471,14 +1500,129 @@ mod tests {
             ControlSettings::new(NonZeroDuration::from_secs(1), &DashboardConfig::default()),
             scaling,
             profiles,
-            &crate::control::ControlPorts {
-                provisioner,
-                scheduler,
-                repository,
-                clock,
-            },
-            gang_testkit::fence::valid_fence(),
+            ports,
+            fence,
         )
+    }
+
+    #[derive(Default)]
+    struct KnownSamples(parking_lot::Mutex<Vec<(u64, Vec<KeyValue>)>>);
+
+    impl opentelemetry::metrics::SyncInstrument<u64> for KnownSamples {
+        fn measure(&self, value: u64, attributes: &[KeyValue]) {
+            self.0.lock().push((value, attributes.to_vec()));
+        }
+    }
+
+    /// What goes wrong before the rollouts are observed.
+    #[derive(Clone, Copy, Debug)]
+    enum EarlyExit {
+        Snapshot,
+        Supply,
+        LapsedLease,
+        Protection,
+        RetainDrains,
+    }
+
+    /// Runs one managed pass over a fleet with a stale member, with `fault` injected, and returns
+    /// the `rollout_generation_known` samples it recorded with the fleet names it should cover.
+    async fn generation_known_after(
+        fault: Option<EarlyExit>,
+    ) -> gang_testkit::TestResult<(Vec<(u64, Vec<KeyValue>)>, Vec<String>)> {
+        let fleets = crate::test_support::fleets();
+        let clock = crate::test_support::clock_at(1_000_000);
+        let provisioner = gang_testkit::FakeProvisioner::default();
+        let scheduler = gang_testkit::FakeScheduler::with_control_acquire_timeout(
+            clock.clone(),
+            NonZeroDuration::from_secs(1),
+        )?;
+        let repository = gang_testkit::FakeRepository::default();
+        for config in fleets.iter() {
+            provisioner.set_supply(
+                &config.policy.name,
+                FleetSupply {
+                    desired: 1,
+                    target_generation: Some(std::collections::BTreeMap::new()),
+                    instances: vec![FleetInstance {
+                        generation: gang_spi::InstanceGeneration::Stale,
+                        id: InstanceId::try_new("local-1")?,
+                        lifecycle: InstanceLifecycle::InService,
+                        launched_at: clock.wall(),
+                        release_first: false,
+                    }],
+                    ..FleetSupply::default()
+                },
+            );
+        }
+        let (lifecycle, _lease, _keeper) =
+            crate::worker_lifecycle::tests::term(&repository, &clock, "leader").await?;
+        let fence = if matches!(fault, Some(EarlyExit::LapsedLease)) {
+            gang_spi::Fence::lease(clock.clone(), NonZeroDuration::from_secs(1)).0
+        } else {
+            gang_testkit::fence::valid_fence()
+        };
+        match fault {
+            Some(EarlyExit::Snapshot) => scheduler.fail_snapshot(true),
+            Some(EarlyExit::Supply) => provisioner.fail_supply(true),
+            Some(EarlyExit::Protection) => repository.fail_records(true),
+            Some(EarlyExit::RetainDrains) => scheduler.fail_retain_drains(true),
+            Some(EarlyExit::LapsedLease) | None => {}
+        }
+        let (presence, _) = tokio::sync::watch::channel(None);
+        let ports = crate::control::ControlPorts {
+            provisioner: &provisioner,
+            scheduler: &scheduler,
+            repository: &repository,
+            clock: &clock,
+        };
+        let mut control =
+            fenced_control(&fleets, &ports, fence).with_worker_lifecycle(&lifecycle, presence);
+        let samples = Arc::new(KnownSamples::default());
+        control.rollouts.generation_known = opentelemetry::metrics::Gauge::new(samples.clone());
+        let outcome = control.pass().await;
+        assert_eq!(
+            matches!(outcome, PassOutcome::Skipped(_)),
+            fault.is_some(),
+            "{fault:?} produced {outcome:?}: {:?}",
+            control.pass_error
+        );
+        let names = control
+            .passes
+            .iter()
+            .map(|pass| pass.policy.name.to_string())
+            .collect();
+        let samples = samples.0.lock().clone();
+        Ok((samples, names))
+    }
+
+    fn known_series(names: &[String], known: u64) -> Vec<(u64, Vec<KeyValue>)> {
+        names
+            .iter()
+            .map(|name| (known, vec![KeyValue::new("fleet", name.clone())]))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn skipped_pass_records_generation_unknown_for_every_fleet() -> gang_testkit::TestResult {
+        for fault in [
+            EarlyExit::Snapshot,
+            EarlyExit::Supply,
+            EarlyExit::LapsedLease,
+            EarlyExit::Protection,
+            EarlyExit::RetainDrains,
+        ] {
+            let (samples, names) = generation_known_after(Some(fault)).await?;
+            assert!(!names.is_empty(), "{fault:?}: no fleets configured");
+            assert_eq!(samples, known_series(&names, 0), "{fault:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_pass_records_generation_known_for_every_fleet() -> gang_testkit::TestResult {
+        let (samples, names) = generation_known_after(None).await?;
+        assert_eq!(samples, known_series(&names, 1));
+        Ok(())
     }
 
     #[tokio::test]

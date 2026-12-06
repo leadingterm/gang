@@ -35,7 +35,7 @@ fn action_pool(capacity: NonZeroBytes) -> ActionMemoryPool {
         cgroup: PathBuf::from("/test/action-pool"),
         capacity,
         cleanup: gang_spi::CgroupCleanup::default(),
-        completion_drain: Duration::from_millis(150),
+        removal_timeout: Duration::from_millis(150),
         removal_poll: NonZeroDuration::from_millis(10),
         task_scopes: None,
     }

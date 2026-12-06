@@ -887,7 +887,10 @@ where
             .map(|bound| bound.target.clone())
             .collect();
 
-        let mut owned_inputs = materialize_workspace(
+        let Materialized {
+            owned: mut owned_inputs,
+            evicted,
+        } = materialize_workspace(
             &work_dir,
             &working_dir,
             &tmp_dir,
@@ -909,9 +912,10 @@ where
         }
 
         owned_inputs.extend(
-            stream_bypassed_files(
+            stream_direct_files(
                 &unbound_files,
                 &owned,
+                &evicted,
                 &work_dir,
                 tiered,
                 config.download_concurrency,
@@ -1884,6 +1888,14 @@ fn is_under_any(path: &Path, prefixes: &[PathBuf]) -> bool {
     prefixes.iter().any(|prefix| path.starts_with(prefix))
 }
 
+/// The workspace files that the resident cache could serve and those it no longer holds.
+struct Materialized {
+    owned: Vec<OwnedInput>,
+    /// Files whose blob left the local cache after it was fetched. The slow store may still hold
+    /// them, so they are fetched again rather than reported missing.
+    evicted: Vec<InputFile>,
+}
+
 struct FetchedBlobs {
     pins: Vec<CasPin>,
     owned: HashMap<CacheKey, Option<FileLease>>,
@@ -1998,7 +2010,7 @@ async fn materialize_workspace<F, S>(
     tiered: Tiered<F, S>,
     blocking: Option<&BlockingScope>,
     #[cfg(test)] before_materialize: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<Vec<OwnedInput>, StagingError>
+) -> Result<Materialized, StagingError>
 where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
     S: ContentStore,
@@ -2011,7 +2023,7 @@ where
     let output_parents = output_parents.to_vec();
     let files = unbound_files.to_vec();
     let symlinks = unbound_symlinks.to_vec();
-    let run_materialize = move |cancelled: &AtomicBool| -> Result<Vec<OwnedInput>, StagingError> {
+    let run_materialize = move |cancelled: &AtomicBool| -> Result<Materialized, StagingError> {
         #[cfg(test)]
         if let Some(hook) = before_materialize {
             hook();
@@ -2035,6 +2047,7 @@ where
         }
 
         let mut owned = Vec::new();
+        let mut evicted = Vec::new();
         for file in &files {
             check_cancelled(cancelled)?;
             let key = CacheKey::new(file.digest, BlobMode::from_executable(file.executable));
@@ -2042,15 +2055,10 @@ where
                 continue;
             }
             let dest = work_dir.join(&file.rel_path);
-            let Some(input) =
-                tiered.materialize_input(file.digest, &dest, file.executable, cancelled)?
-            else {
-                return Err(StagingError::MissingBlobs {
-                    kind: "input file",
-                    digests: vec![file.digest],
-                });
-            };
-            owned.push(input);
+            match tiered.materialize_input(file.digest, &dest, file.executable, cancelled)? {
+                Some(input) => owned.push(input),
+                None => evicted.push(file.clone()),
+            }
         }
 
         for sym in &symlinks {
@@ -2063,7 +2071,7 @@ where
                 .map_err(|source| StagingError::Io { path: dest, source })?;
         }
 
-        Ok(owned)
+        Ok(Materialized { owned, evicted })
     };
 
     if let Some(scope) = blocking {
@@ -2094,9 +2102,12 @@ fn create_dir(path: &Path) -> Result<(), StagingError> {
     })
 }
 
-async fn stream_bypassed_files<F, S>(
+/// Writes the files that do not come from the resident cache straight from the store: those whose
+/// blob never fit in it (`owned`) and those it lost after fetching them (`evicted`).
+async fn stream_direct_files<F, S>(
     files: &[InputFile],
     owned: &HashMap<CacheKey, Option<FileLease>>,
+    evicted: &[InputFile],
     work_dir: &Path,
     tiered: &Tiered<F, S>,
     concurrency: NonZeroUsize,
@@ -2106,22 +2117,27 @@ where
     F: Borrow<DiskCas> + fmt::Debug + Send + Sync + 'static,
     S: ContentStore,
 {
-    if owned.is_empty() {
+    if owned.is_empty() && evicted.is_empty() {
         return Ok(Vec::new());
     }
     if blocking.is_some_and(BlockingScope::is_cancelled) {
         return Err(StagingError::Cancelled);
     }
 
-    let mut destinations: HashMap<CacheKey, Vec<PathBuf>> = HashMap::with_capacity(owned.len());
-    for file in files {
+    let bypassed = files.iter().filter(|file| {
+        owned.contains_key(&CacheKey::new(
+            file.digest,
+            BlobMode::from_executable(file.executable),
+        ))
+    });
+    let mut destinations: HashMap<CacheKey, Vec<PathBuf>> =
+        HashMap::with_capacity(owned.len() + evicted.len());
+    for file in bypassed.chain(evicted) {
         let key = CacheKey::new(file.digest, BlobMode::from_executable(file.executable));
-        if owned.contains_key(&key) {
-            destinations
-                .entry(key)
-                .or_default()
-                .push(work_dir.join(&file.rel_path));
-        }
+        destinations
+            .entry(key)
+            .or_default()
+            .push(work_dir.join(&file.rel_path));
     }
 
     let results: Vec<_> = futures::stream::iter(destinations)
@@ -3678,7 +3694,7 @@ mod tests {
     async fn forced_bypass_cancellation_drains_direct_write_scope_before_cleanup()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
-        // Tiny DiskCas budget forces `big.bin` onto the `stream_bypassed_files` direct-write path.
+        // Tiny DiskCas budget forces `big.bin` onto the `stream_direct_files` direct-write path.
         let ledger = ScratchLedger::new(tmp.path().to_owned());
         let disk = DiskCas::open(tmp.path().join("cas"), 16, ledger.clone()).await?;
         let slow = MemoryContentStore::new();
@@ -3760,6 +3776,124 @@ mod tests {
         assert!(matches!(err, StagingError::Cancelled));
         cancelled.cancel_and_join().await;
         assert!(!work_root.join(attempt_id2.as_str()).exists());
+        Ok(())
+    }
+
+    /// Removes every object file of the CAS under `root` holding exactly `payload`, as local loss
+    /// of a resident blob would, and returns how many it removed.
+    fn lose_resident_copies(root: &Path, payload: &[u8]) -> usize {
+        let mut removed = 0;
+        let mut pending = vec![root.to_owned()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).expect("CAS directory is readable") {
+                let path = entry.expect("CAS entry is readable").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if fs::read(&path).is_ok_and(|bytes| bytes == payload) {
+                    fs::remove_file(&path).expect("resident copy can be removed");
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
+    /// Stages one input file whose resident copy is lost after it was fetched and before it is
+    /// materialized. `slow_keeps_blob` says whether the slow store still holds it.
+    async fn stage_with_lost_resident_copy(
+        slow_keeps_blob: bool,
+    ) -> TestResult<(Result<(), StagingError>, usize, Vec<u8>)> {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = TempDir::new()?;
+        let ledger = ScratchLedger::new(tmp.path().to_owned());
+        let cas_root = tmp.path().join("cas");
+        let disk = DiskCas::open(cas_root.clone(), 1024 * 1024, ledger.clone()).await?;
+        let slow = MemoryContentStore::new();
+        let tiered = Tiered::new(disk, slow.clone());
+        let reservation = ledger
+            .try_admit(0)
+            .map_err(|_| "scratch admission failed")?;
+        let tiered = tiered.for_attempt(reservation.quota());
+        let dir_cache = DirectoryCache::new(NonZeroBytes::mib(8));
+
+        let payload = b"lost-between-fetch-and-materialize".to_vec();
+        let digest = slow.insert(Bytes::from(payload.clone()));
+        let root = make_dir(&slow, vec![("input.txt", digest, false)], vec![], vec![])?;
+        let cmd = reapi::Command {
+            arguments: vec!["/bin/true".to_owned()],
+            ..Default::default()
+        };
+        let action = reapi::Action {
+            command_digest: Some(to_proto(&store_proto(&slow, &cmd))?),
+            input_root_digest: Some(to_proto(&root)?),
+            ..Default::default()
+        };
+        let assign = make_assign(
+            AttemptId::generate()?.as_str(),
+            store_proto(&slow, &action),
+            Some(&action),
+            Some(&cmd),
+        )?;
+
+        let lost = Arc::new(AtomicUsize::new(0));
+        let hook: Arc<dyn Fn() + Send + Sync> = {
+            let (lost, expected, slow) = (Arc::clone(&lost), payload.clone(), slow.clone());
+            Arc::new(move || {
+                lost.fetch_add(
+                    lose_resident_copies(&cas_root, &expected),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                if !slow_keeps_blob {
+                    let _ = slow.remove(digest);
+                }
+            })
+        };
+        let staged = stage_attempt_with_scope(
+            &assign,
+            &tmp.path().join("work"),
+            &tiered,
+            None,
+            &dir_cache,
+            None,
+            &simple_config(64),
+            None,
+            false,
+            Some(hook),
+        )
+        .await;
+        let content = match &staged {
+            Ok(staged) => fs::read(staged.work_dir().join("input.txt"))?,
+            Err(_) => Vec::new(),
+        };
+        Ok((
+            staged.map(drop),
+            lost.load(std::sync::atomic::Ordering::SeqCst),
+            content,
+        ))
+    }
+
+    #[tokio::test]
+    async fn refetches_an_input_whose_resident_copy_is_lost_before_materialization() -> TestResult {
+        let (staged, lost, content) = stage_with_lost_resident_copy(true).await?;
+
+        assert_eq!(lost, 1, "the scenario must lose exactly one resident copy");
+        staged
+            .map_err(|error| format!("a blob the slow store holds was not refetched: {error}"))?;
+        assert_eq!(content, b"lost-between-fetch-and-materialize");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reports_a_lost_input_missing_only_when_the_slow_store_lacks_it() -> TestResult {
+        let (staged, lost, _) = stage_with_lost_resident_copy(false).await?;
+
+        assert_eq!(lost, 1, "the scenario must lose exactly one resident copy");
+        let Err(StagingError::MissingBlobs { kind, digests }) = staged else {
+            return Err("a blob absent everywhere must be reported missing".into());
+        };
+        assert_eq!(kind, "input file");
+        assert_eq!(digests.len(), 1);
         Ok(())
     }
 

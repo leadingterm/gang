@@ -14,7 +14,7 @@ Status: Accepted
 
 ## Consequences
 - The `Allow` header on wrong methods is lost.
-- `INTERNAL_ERROR_BODY` is built from the same typed envelope as a constant, so serialization cannot fail.
+- `internal_error_body()` is formatted once from the same typed parts as the envelope rather than serialized, so it cannot fail.
 
 ## Rejected alternatives
 - **Keeping the ad-hoc kinds and 405.**

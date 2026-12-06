@@ -8,8 +8,8 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_types::{
-    Audience, BoundedDuration, Bytes, FleetName, MachineClass, NANOS_PER_SECOND, NonZeroBytes,
-    NonZeroDuration, Percent, Url,
+    Audience, BoundedDuration, Bytes, FleetName, MachineClass, NANOS_PER_SECOND, NonZeroDuration,
+    Percent, Url,
 };
 use serde::{Deserialize, Serialize};
 
@@ -469,8 +469,6 @@ pub struct S3Tuning {
     pub retry_jitter_percent: Percent,
     /// Parts of one multipart upload sent in parallel. Defaults to 10. Must be at least 1.
     pub multipart_max_concurrent_uploads: NonZeroU32,
-    /// Bytes buffered per request so that a failed request can be retried. Defaults to 5 MiB.
-    pub retry_buffer_per_request: NonZeroBytes,
     /// Minimum remaining S3 object lifetime before a cached object needs a server-side refresh.
     /// Defaults to `12h`.
     pub min_remaining_lifetime: NonZeroDuration,
@@ -519,7 +517,6 @@ impl Default for S3Tuning {
             retry_delay: NonZeroDuration::from_millis(300),
             retry_jitter_percent: Percent::from_percent(50),
             multipart_max_concurrent_uploads: NonZeroU32::MIN.saturating_add(9),
-            retry_buffer_per_request: NonZeroBytes::mib(5),
             min_remaining_lifetime: NonZeroDuration::from_hours(12),
             head_concurrency: NonZeroUsize::MIN.saturating_add(127),
             refresh_concurrency: NonZeroU16::MIN.saturating_add(31),

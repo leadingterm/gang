@@ -134,6 +134,7 @@ locals {
     public_port                       = local.public_port
     worker_port                       = local.worker_port
     http2_max_connections             = var.http2_max_connections
+    http2_transport_memory_budget     = var.http2_transport_memory_budget
     health_port                       = var.load_balancer == null ? null : module.network.health_port
     proxy_protocol_enabled            = local.group && var.load_balancer != null
     proxy_trusted_cidrs               = local.group && var.load_balancer != null ? module.load_balancer[0].proxy_protocol_trusted_cidrs : []
@@ -299,6 +300,22 @@ resource "aws_cloudwatch_metric_alarm" "worker_rollout" {
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "missing"
   dimensions          = each.value
+  tags                = var.tags
+}
+
+resource "aws_cloudwatch_metric_alarm" "worker_rollout_generation" {
+  for_each            = toset([for fleet in var.fleets : fleet.name])
+  alarm_name          = "${var.name}-${each.key}-worker-rollout-generation_unknown"
+  alarm_description   = "The controller could not determine the fleet's target launch generation for a whole minute, so rollout_deadline and surge_disabled are not evaluated. Check the fleet's launch template versions in /v1/state."
+  namespace           = "Gang/${var.name}"
+  metric_name         = "gang.control.worker.rollout_generation_known"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+  dimensions          = { fleet = each.key }
   tags                = var.tags
 }
 

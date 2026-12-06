@@ -83,8 +83,13 @@ async fn handoff_service<S: UploadSessionStore>(
                 leader: axum::Router::new(),
             },
             &tuning,
-            crate::serve::Listener::Public,
-            tuning.max_connections,
+            crate::transport::ListenerBudget::alone(
+                &tuning,
+                crate::serve::Listener::Public,
+                tuning.max_connections,
+                &opentelemetry::global::meter("gang.test"),
+            )
+            .expect("the default budget funds the default listener"),
             gang_clock::SystemClock::new(),
             shutdown,
         )

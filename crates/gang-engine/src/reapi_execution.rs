@@ -61,14 +61,6 @@ const REQUEST_METADATA_HEADER: &str = "build.bazel.remote.execution.v2.requestme
 /// OpenTelemetry baggage key used to carry base64-encoded Bazel `RequestMetadata`.
 const BAZEL_METADATA_KEY: &str = "bazel.metadata";
 
-/// Protobuf `Any` type URL for `ExecuteOperationMetadata`.
-const EXECUTE_OPERATION_METADATA_TYPE_URL: &str =
-    "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteOperationMetadata";
-
-/// Protobuf `Any` type URL for `ExecuteResponse`.
-const EXECUTE_RESPONSE_TYPE_URL: &str =
-    "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse";
-
 /// Configuration for [`ExecutionService`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionServiceConfig {
@@ -452,31 +444,19 @@ fn worker_failure_status(failure: &WorkerFailure, service_domain: Option<&str>) 
         })
         .collect();
     if let Some(domain) = service_domain
-        && !details
-            .iter()
-            .any(|detail| detail.type_url.ends_with("/google.rpc.ErrorInfo"))
+        && !details.iter().any(crate::any::names::<ErrorInfo>)
     {
         let code = RpcCode::try_from(code).unwrap_or(RpcCode::Unknown);
-        details.push(pack_any(
-            "type.googleapis.com/google.rpc.ErrorInfo",
-            &ErrorInfo {
-                reason: format!("WORKER_{}", code.as_str_name()),
-                domain: domain.to_owned(),
-                ..ErrorInfo::default()
-            },
-        ));
+        details.push(crate::any::pack(&ErrorInfo {
+            reason: format!("WORKER_{}", code.as_str_name()),
+            domain: domain.to_owned(),
+            ..ErrorInfo::default()
+        }));
     }
     RpcStatus {
         code,
         message: failure.message.clone(),
         details,
-    }
-}
-
-fn pack_any<M: prost::Message>(type_url: &str, message: &M) -> prost_types::Any {
-    prost_types::Any {
-        type_url: type_url.to_owned(),
-        value: message.encode_to_vec(),
     }
 }
 
@@ -498,7 +478,7 @@ fn build_operation_metadata(
         digest_function: digest_fn,
         ..Default::default()
     };
-    Ok(pack_any(EXECUTE_OPERATION_METADATA_TYPE_URL, &meta))
+    Ok(crate::any::pack(&meta))
 }
 
 fn build_cache_hit_operation(
@@ -518,10 +498,7 @@ fn build_cache_hit_operation(
         name: op_name.as_str().to_owned(),
         metadata: Some(metadata),
         done: true,
-        result: Some(operation::Result::Response(pack_any(
-            EXECUTE_RESPONSE_TYPE_URL,
-            &response,
-        ))),
+        result: Some(operation::Result::Response(crate::any::pack(&response))),
     })
 }
 
@@ -552,10 +529,7 @@ fn build_operation(
             };
             (
                 true,
-                Some(operation::Result::Response(pack_any(
-                    EXECUTE_RESPONSE_TYPE_URL,
-                    &response,
-                ))),
+                Some(operation::Result::Response(crate::any::pack(&response))),
             )
         }
         OperationUpdate::Failed(failure) => {
@@ -569,10 +543,7 @@ fn build_operation(
             };
             (
                 true,
-                Some(operation::Result::Response(pack_any(
-                    EXECUTE_RESPONSE_TYPE_URL,
-                    &response,
-                ))),
+                Some(operation::Result::Response(crate::any::pack(&response))),
             )
         }
         OperationUpdate::Cancelled => (
@@ -989,8 +960,7 @@ mod tests {
     use tonic::{Code, Request};
 
     use super::{
-        EXECUTE_OPERATION_METADATA_TYPE_URL, EXECUTE_RESPONSE_TYPE_URL, ExecutionService,
-        ExecutionServiceConfig, OperationsService, REQUEST_METADATA_HEADER,
+        ExecutionService, ExecutionServiceConfig, OperationsService, REQUEST_METADATA_HEADER,
     };
     use crate::actor::{
         ActorConfig, CompletionPayload, ControllerRuntime, RegisteredWorker, WorkerOutbound,
@@ -1098,7 +1068,10 @@ mod tests {
         op: &gang_reapi::google::longrunning::Operation,
     ) -> ExecuteOperationMetadata {
         let any = op.metadata.as_ref().expect("operation metadata");
-        assert_eq!(any.type_url, EXECUTE_OPERATION_METADATA_TYPE_URL);
+        assert_eq!(
+            any.type_url,
+            "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteOperationMetadata"
+        );
         ExecuteOperationMetadata::decode(any.value.as_ref())
             .expect("decode ExecuteOperationMetadata")
     }
@@ -1106,7 +1079,10 @@ mod tests {
     fn decode_response(op: &gang_reapi::google::longrunning::Operation) -> ExecuteResponse {
         match op.result.as_ref().expect("operation result") {
             operation::Result::Response(any) => {
-                assert_eq!(any.type_url, EXECUTE_RESPONSE_TYPE_URL);
+                assert_eq!(
+                    any.type_url,
+                    "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse"
+                );
                 ExecuteResponse::decode(any.value.as_ref()).expect("decode ExecuteResponse")
             }
             operation::Result::Error(err) => panic!("expected Response, got Error({err:?})"),
@@ -1418,15 +1394,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn disconnected_execute_retains_unavailable_after_retries() {
         let mut status = worker_error(RpcCode::Unavailable);
-        status.details.push(super::pack_any(
-            "type.googleapis.com/google.rpc.RetryInfo",
-            &RetryInfo {
-                retry_delay: Some(prost_types::Duration {
-                    seconds: 2,
-                    nanos: 0,
-                }),
-            },
-        ));
+        status.details.push(crate::any::pack(&RetryInfo {
+            retry_delay: Some(prost_types::Duration {
+                seconds: 2,
+                nanos: 0,
+            }),
+        }));
         assert_disconnected_terminal(Err(status)).await;
     }
 
@@ -1536,14 +1509,11 @@ mod tests {
         RpcStatus {
             code: code as i32,
             message: "worker could not complete the attempt".to_owned(),
-            details: vec![super::pack_any(
-                "type.googleapis.com/google.rpc.ErrorInfo",
-                &ErrorInfo {
-                    reason: "ATTEMPT_FAILED".to_owned(),
-                    domain: "gang".to_owned(),
-                    ..ErrorInfo::default()
-                },
-            )],
+            details: vec![crate::any::pack(&ErrorInfo {
+                reason: "ATTEMPT_FAILED".to_owned(),
+                domain: "gang".to_owned(),
+                ..ErrorInfo::default()
+            })],
         }
     }
 

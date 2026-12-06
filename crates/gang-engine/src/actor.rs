@@ -2523,7 +2523,7 @@ mod tests {
                 code: gang_scheduler::WorkerFailureCode::Retryable(14),
                 message: "worker retries exhausted".to_owned(),
                 details: vec![gang_scheduler::WorkerFailureDetail {
-                    type_url: "type.googleapis.com/google.rpc.DebugInfo".to_owned(),
+                    type_url: <gang_reapi::google::rpc::DebugInfo as prost::Name>::type_url(),
                     value: vec![0; budget + 1],
                 }],
             },

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde::de::{self, DeserializeOwned};
@@ -15,9 +16,32 @@ use serde_json::{Map, Value};
 /// Domain stamped on every [`ErrorInfo`] Gang emits.
 pub const ERROR_DOMAIN: &str = "gang";
 
-const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
-const BAD_REQUEST_TYPE: &str = "type.googleapis.com/google.rpc.BadRequest";
-const RETRY_INFO_TYPE: &str = "type.googleapis.com/google.rpc.RetryInfo";
+/// The type URL domain and protobuf package of every detail this crate models.
+const DETAIL_DOMAIN: &str = "type.googleapis.com";
+const DETAIL_PACKAGE: &str = "google.rpc";
+
+/// A modelled `google.rpc` detail and its protobuf message name, the one fact its type URL derives
+/// from. `gang-reapi` generates the protobuf side of the same messages (`prost::Name`); this
+/// crate sits in a lower ring and cannot depend on it.
+trait DetailType {
+    /// Message name within [`DETAIL_PACKAGE`].
+    const NAME: &'static str;
+
+    /// The `@type` of the detail: `{domain}/{package}.{name}`.
+    fn type_url() -> String {
+        format!("{DETAIL_DOMAIN}/{DETAIL_PACKAGE}.{}", Self::NAME)
+    }
+
+    /// Whether `type_url` is exactly [`Self::type_url`], without allocating.
+    fn is_type_url(type_url: &str) -> bool {
+        type_url
+            .strip_prefix(DETAIL_DOMAIN)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.strip_prefix(DETAIL_PACKAGE))
+            .and_then(|rest| rest.strip_prefix('.'))
+            == Some(Self::NAME)
+    }
+}
 
 wire_enum! {
     /// `google.rpc.Code` names that Gang answers with.
@@ -218,6 +242,10 @@ pub struct ErrorInfo {
     pub metadata: BTreeMap<String, String>,
 }
 
+impl DetailType for ErrorInfo {
+    const NAME: &'static str = "ErrorInfo";
+}
+
 impl crate::Known for ErrorInfo {
     fn is_known(&self) -> bool {
         self.reason.parse::<ErrorReason>().is_ok() && crate::Known::is_known(&self.metadata)
@@ -243,6 +271,10 @@ pub struct BadRequest {
     pub field_violations: Vec<FieldViolation>,
 }
 
+impl DetailType for BadRequest {
+    const NAME: &'static str = "BadRequest";
+}
+
 /// The `google.rpc.RetryInfo` detail: how long the caller should wait before it retries.
 #[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,6 +282,10 @@ pub struct RetryInfo {
     /// Delay before the retry, as a Google `Duration` string such as `3s`.
     #[serde(with = "crate::duration")]
     pub retry_delay: Duration,
+}
+
+impl DetailType for RetryInfo {
+    const NAME: &'static str = "RetryInfo";
 }
 
 /// One entry of [`Status::details`].
@@ -268,26 +304,30 @@ pub enum Detail {
     Unrecognized(Value),
 }
 
-/// Borrowed, tagged view of the modelled details, so serialization writes `@type` first.
+/// A modelled detail with its `@type` written first.
 #[derive(Serialize)]
-#[serde(tag = "@type")]
-enum DetailRef<'a> {
-    #[serde(rename = "type.googleapis.com/google.rpc.ErrorInfo")]
-    ErrorInfo(&'a ErrorInfo),
-    #[serde(rename = "type.googleapis.com/google.rpc.BadRequest")]
-    BadRequest(&'a BadRequest),
-    #[serde(rename = "type.googleapis.com/google.rpc.RetryInfo")]
-    RetryInfo(&'a RetryInfo),
+struct Tagged<'a, T: Serialize> {
+    #[serde(rename = "@type")]
+    type_url: String,
+    #[serde(flatten)]
+    detail: &'a T,
+}
+
+impl<'a, T: DetailType + Serialize> Tagged<'a, T> {
+    fn new(detail: &'a T) -> Self {
+        Self {
+            type_url: T::type_url(),
+            detail,
+        }
+    }
 }
 
 impl Serialize for Detail {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::ErrorInfo(info) => DetailRef::ErrorInfo(info).serialize(serializer),
-            Self::BadRequest(bad_request) => {
-                DetailRef::BadRequest(bad_request).serialize(serializer)
-            }
-            Self::RetryInfo(retry_info) => DetailRef::RetryInfo(retry_info).serialize(serializer),
+            Self::ErrorInfo(info) => Tagged::new(info).serialize(serializer),
+            Self::BadRequest(bad_request) => Tagged::new(bad_request).serialize(serializer),
+            Self::RetryInfo(retry_info) => Tagged::new(retry_info).serialize(serializer),
             Self::Unrecognized(value) => value.serialize(serializer),
         }
     }
@@ -299,12 +339,19 @@ impl<'de> Deserialize<'de> for Detail {
         let Value::Object(map) = value else {
             return Ok(Self::Unrecognized(value));
         };
-        let detail_type = map.get("@type").and_then(Value::as_str).map(str::to_owned);
-        match detail_type.as_deref() {
-            Some(ERROR_INFO_TYPE) => typed_detail(map, Self::ErrorInfo),
-            Some(BAD_REQUEST_TYPE) => typed_detail(map, Self::BadRequest),
-            Some(RETRY_INFO_TYPE) => typed_detail(map, Self::RetryInfo),
-            _ => Ok(Self::Unrecognized(Value::Object(map))),
+        let detail_type = map
+            .get("@type")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_default();
+        if ErrorInfo::is_type_url(&detail_type) {
+            typed_detail(map, Self::ErrorInfo)
+        } else if BadRequest::is_type_url(&detail_type) {
+            typed_detail(map, Self::BadRequest)
+        } else if RetryInfo::is_type_url(&detail_type) {
+            typed_detail(map, Self::RetryInfo)
+        } else {
+            Ok(Self::Unrecognized(Value::Object(map)))
         }
     }
 }
@@ -441,8 +488,23 @@ impl From<ErrorReason> for Status {
 /// Exact body served when an internal error occurs and no other body can be built.
 ///
 /// It is the serialized form of `ErrorResponse::from(Status::new(InternalError, "internal
-/// error", []))`; a test pins the two together.
-pub const INTERNAL_ERROR_BODY: &str = r#"{"error":{"code":500,"message":"internal error","status":"INTERNAL","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INTERNAL_ERROR","domain":"gang"}]}}"#;
+/// error", []))`, assembled from the same typed parts and formatted rather than serialized, so it
+/// cannot fail; a test pins the two together.
+#[must_use]
+pub fn internal_error_body() -> &'static str {
+    static BODY: LazyLock<String> = LazyLock::new(|| {
+        let reason = ErrorReason::InternalError;
+        format!(
+            r#"{{"error":{{"code":{},"message":"{}","status":"{}","details":[{{"@type":"{}","reason":"{}","domain":"{ERROR_DOMAIN}"}}]}}}}"#,
+            reason.http(),
+            reason.message(),
+            reason.status().as_str(),
+            ErrorInfo::type_url(),
+            reason.as_str(),
+        )
+    });
+    &BODY
+}
 
 #[cfg(test)]
 mod tests {
@@ -697,11 +759,11 @@ mod tests {
             std::iter::empty(),
         ));
         assert_eq!(
-            INTERNAL_ERROR_BODY,
+            internal_error_body(),
             serde_json::to_string(&typed).expect("envelope serializes")
         );
         let parsed: ErrorResponse =
-            serde_json::from_str(INTERNAL_ERROR_BODY).expect("constant parses");
+            serde_json::from_str(internal_error_body()).expect("body parses");
         assert_eq!(parsed, typed);
     }
 
@@ -725,6 +787,30 @@ mod tests {
         };
         let value = serde_json::to_value(&info).expect("info serializes");
         assert_eq!(value, json!({"reason": "INTERNAL_ERROR", "domain": "gang"}));
+    }
+
+    #[test]
+    fn only_the_exact_google_type_url_is_a_modelled_detail() {
+        for foreign in [
+            "example.test/google.rpc.ErrorInfo",
+            "/google.rpc.ErrorInfo",
+            "google.rpc.ErrorInfo",
+            "type.googleapis.com/google.rpc.ErrorInfoX",
+            "type.googleapis.com/google.rpc.",
+            "type.googleapis.com/google.rpc",
+            "",
+        ] {
+            let value = json!({"@type": foreign, "reason": "INTERNAL_ERROR", "domain": "gang"});
+            let detail: Detail = serde_json::from_value(value.clone()).expect("detail parses");
+            assert_eq!(detail, Detail::Unrecognized(value), "{foreign:?}");
+        }
+        let exact = json!({
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "INTERNAL_ERROR",
+            "domain": "gang"
+        });
+        let detail: Detail = serde_json::from_value(exact).expect("detail parses");
+        assert!(matches!(detail, Detail::ErrorInfo(_)));
     }
 
     #[test]

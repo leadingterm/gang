@@ -19,6 +19,9 @@ pub(crate) struct Rollouts {
     checkpoints: Vec<Option<Checkpoint>>,
     surge: u32,
     overdue: Gauge<u64>,
+    pub(crate) generation_known: Gauge<u64>,
+    observed: bool,
+    logged_stalls: Vec<InstanceStalls>,
     retirements: Vec<(FleetIncarnation, Timestamp)>,
 }
 
@@ -42,32 +45,55 @@ struct DrainStart {
 
 pub(crate) const CERTIFICATE_RECONNECT_GRACE: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
-struct DrainStalls {
-    drain: Option<InstanceId>,
-    unbound: Option<InstanceId>,
+/// The instances of one fleet stalled for each per-instance reason, each list sorted.
+#[derive(Default, PartialEq)]
+struct InstanceStalls {
+    drain: Vec<InstanceId>,
+    unbound: Vec<InstanceId>,
+    removal: Vec<InstanceId>,
 }
 
-impl DrainStalls {
-    fn first(self) -> Option<RolloutStall> {
+impl InstanceStalls {
+    /// The stall reported in the fleet's rollout: unbound, then drain, then removal, each
+    /// naming its smallest instance.
+    fn first(&self) -> Option<RolloutStall> {
         self.unbound
+            .first()
+            .cloned()
             .map(RolloutStall::Unbound)
-            .or_else(|| self.drain.map(RolloutStall::Drain))
+            .or_else(|| self.drain.first().cloned().map(RolloutStall::Drain))
+            .or_else(|| self.removal.first().cloned().map(RolloutStall::Removal))
+    }
+
+    fn by_reason(&self) -> [(&'static str, &[InstanceId]); 3] {
+        [
+            ("drain_stalled", self.drain.as_slice()),
+            ("unbound_worker", self.unbound.as_slice()),
+            ("removal_stalled", self.removal.as_slice()),
+        ]
     }
 }
 
 impl Rollouts {
     pub(crate) fn new(fleets: usize, surge: u16) -> Self {
+        let meter = opentelemetry::global::meter("gang.control");
         Self {
             checkpoints: (0..fleets).map(|_| None).collect(),
             surge: u32::from(surge),
-            overdue: opentelemetry::global::meter("gang.control")
+            overdue: meter
                 .u64_gauge("gang.control.worker.rollout_stalled")
                 .build(),
+            generation_known: meter
+                .u64_gauge("gang.control.worker.rollout_generation_known")
+                .build(),
+            observed: false,
+            logged_stalls: (0..fleets).map(|_| InstanceStalls::default()).collect(),
             retirements: Vec::new(),
         }
     }
 
+    /// Evaluates every fleet's rollout and records, for each fleet on every pass, whether its
+    /// target generation was known; fleet-level stall samples are meaningful only while it is.
     pub(crate) async fn observe<R: ExpiringRecordPort>(
         &mut self,
         repository: &R,
@@ -75,6 +101,46 @@ impl Rollouts {
         fleets: &mut [FleetPass],
         hosted: &HostedSnapshot,
         now: Timestamp,
+    ) -> Result<(), PortError> {
+        self.observed = true;
+        let mut known = vec![false; fleets.len()];
+        let result = self
+            .evaluate(repository, lifecycle, fleets, hosted, now, &mut known)
+            .await;
+        self.record_generation_known(fleets, known);
+        result
+    }
+
+    /// Starts a pass, which has observed no rollouts yet.
+    pub(crate) fn begin_pass(&mut self) {
+        self.observed = false;
+    }
+
+    /// Records every fleet's target generation as unknown when the pass ended before it observed
+    /// the rollouts, so a stalled controller cannot keep exporting the last known value.
+    pub(crate) fn record_unobserved(&self, fleets: &[FleetPass]) {
+        if !self.observed {
+            self.record_generation_known(fleets, vec![false; fleets.len()]);
+        }
+    }
+
+    fn record_generation_known(&self, fleets: &[FleetPass], known: impl IntoIterator<Item = bool>) {
+        for (fleet, known) in fleets.iter().zip(known) {
+            self.generation_known.record(
+                u64::from(known),
+                &[KeyValue::new("fleet", fleet.policy.name.to_string())],
+            );
+        }
+    }
+
+    async fn evaluate<R: ExpiringRecordPort>(
+        &mut self,
+        repository: &R,
+        lifecycle: &WorkerLifecycle,
+        fleets: &mut [FleetPass],
+        hosted: &HostedSnapshot,
+        now: Timestamp,
+        known: &mut [bool],
     ) -> Result<(), PortError> {
         self.retirements.clear();
         if fleets.iter().any(|fleet| {
@@ -91,6 +157,7 @@ impl Rollouts {
             tracing::warn!(%error, "cannot read committed retirement times");
             return Err(error);
         }
+        let logged_stalls = &mut self.logged_stalls;
         for (index, (fleet, checkpoint)) in fleets.iter_mut().zip(&mut self.checkpoints).enumerate()
         {
             let stale = stale_count(fleet);
@@ -119,21 +186,28 @@ impl Rollouts {
                         Some(load_or_start(repository, lifecycle, fleet, initial, now).await?);
                 }
             }
-            let drains = if let Some(checkpoint) = checkpoint.as_mut() {
+            let mut stalls = if let Some(checkpoint) = checkpoint.as_mut() {
                 Self::observe_drain_continuity(
                     repository, lifecycle, fleet, hosted, index, checkpoint, now,
                 )
                 .await?;
                 checkpoint.stalled_drains(&self.retirements, fleet, hosted, index, now)
             } else {
-                DrainStalls::default()
+                InstanceStalls::default()
             };
-            let removal = stalled_retirement(&self.retirements, fleet, now);
-            record_instance_stalls(&self.overdue, &fleet.policy.name, &drains, removal.as_ref());
+            stalls.removal = stalled_removals(&self.retirements, fleet, now);
+            let instance_stall = stalls.first();
+            record_instance_stalls(
+                &self.overdue,
+                &fleet.policy.name,
+                &mut logged_stalls[index],
+                stalls,
+            );
             let Some((checkpoint, stale)) = checkpoint.as_ref().zip(stale) else {
                 fleet.rollout = None;
                 continue;
             };
+            known[index] = true;
             let rollout = checkpoint.stall(stale, self.surge, now);
             record_fleet_stalls(&self.overdue, &fleet.policy.name, rollout.as_ref());
             let mut serving = serving_current(fleet, hosted, index);
@@ -145,7 +219,7 @@ impl Rollouts {
                 deadline: checkpoint.deadline,
                 first_replacement_deadline: checkpoint.first_replacement_deadline,
                 current_workers: serving,
-                stalled: drains.first().or(removal).or(rollout),
+                stalled: instance_stall.or(rollout),
             });
         }
         Ok(())
@@ -230,47 +304,52 @@ fn record_fleet_stalls(
     }
 }
 
+/// Records the number of instances stalled per reason, one series per fleet and reason, and
+/// logs a reason's stalled instances whenever they differ from those last logged.
 fn record_instance_stalls(
     gauge: &Gauge<u64>,
     fleet: &gang_types::FleetName,
-    drains: &DrainStalls,
-    removal: Option<&RolloutStall>,
+    logged: &mut InstanceStalls,
+    current: InstanceStalls,
 ) {
-    let removed = match removal {
-        Some(RolloutStall::Removal(instance)) => Some(instance),
-        _ => None,
-    };
-    for (reason, instance) in [
-        ("drain_stalled", drains.drain.as_ref()),
-        ("unbound_worker", drains.unbound.as_ref()),
-        ("removal_stalled", removed),
-    ] {
-        let labels = [
-            KeyValue::new("fleet", fleet.to_string()),
-            KeyValue::new("reason", reason),
-        ];
-        if let Some(instance) = instance {
-            let [fleet, reason] = labels;
-            gauge.record(
-                1,
-                &[
-                    fleet,
-                    reason,
-                    KeyValue::new("instance", instance.to_string()),
-                ],
-            );
+    for (reason, instances) in current.by_reason() {
+        gauge.record(
+            u64::try_from(instances.len()).unwrap_or(u64::MAX),
+            &[
+                KeyValue::new("fleet", fleet.to_string()),
+                KeyValue::new("reason", reason),
+            ],
+        );
+    }
+    if *logged == current {
+        return;
+    }
+    let changes = current.by_reason().into_iter().zip(logged.by_reason());
+    for ((reason, instances), (_, before)) in changes {
+        if instances == before {
+            continue;
+        }
+        if instances.is_empty() {
+            tracing::info!(%fleet, reason, "worker rollout stall cleared");
         } else {
-            gauge.record(0, &labels);
+            tracing::warn!(
+                %fleet,
+                reason,
+                stalled = instances.len(),
+                ?instances,
+                "worker rollout instances stalled"
+            );
         }
     }
+    *logged = current;
 }
 
-fn stalled_retirement(
+fn stalled_removals(
     retirements: &[(FleetIncarnation, Timestamp)],
     fleet: &FleetPass,
     now: Timestamp,
-) -> Option<RolloutStall> {
-    retirements
+) -> Vec<InstanceId> {
+    let mut stalled: Vec<InstanceId> = retirements
         .iter()
         .filter(|(incarnation, committed)| {
             incarnation.fleet == fleet.policy.name
@@ -281,10 +360,11 @@ fn stalled_retirement(
                         && member.launched_at == incarnation.launched_at
                 })
         })
-        .map(|(incarnation, _)| &incarnation.instance)
-        .min()
-        .cloned()
-        .map(RolloutStall::Removal)
+        .map(|(incarnation, _)| incarnation.instance.clone())
+        .collect();
+    stalled.sort_unstable();
+    stalled.dedup();
+    stalled
 }
 
 impl DrainStart {
@@ -447,8 +527,8 @@ impl Checkpoint {
         hosted: &HostedSnapshot,
         index: usize,
         now: Timestamp,
-    ) -> DrainStalls {
-        let mut stalls = DrainStalls::default();
+    ) -> InstanceStalls {
+        let mut stalls = InstanceStalls::default();
         let drains = self.drains.iter().filter(|entry| {
             fleet
                 .supply
@@ -473,7 +553,7 @@ impl Checkpoint {
                     })
                     .flatten()
             });
-            let slot = match role_only_expires {
+            let stalled = match role_only_expires {
                 Some(expires) if now >= expires + CERTIFICATE_RECONNECT_GRACE => {
                     &mut stalls.unbound
                 }
@@ -484,12 +564,11 @@ impl Checkpoint {
                 }
                 _ => continue,
             };
-            if slot
-                .as_ref()
-                .is_none_or(|instance| entry.instance < *instance)
-            {
-                *slot = Some(entry.instance.clone());
-            }
+            stalled.push(entry.instance.clone());
+        }
+        for stalled in [&mut stalls.drain, &mut stalls.unbound] {
+            stalled.sort_unstable();
+            stalled.dedup();
         }
         stalls
     }
@@ -566,29 +645,31 @@ mod tests {
         );
         let mut fleet = FleetPass::new(crate::test_support::fleets().policies()[0].clone());
         fleet.supply.target_generation = Some(BTreeMap::new());
-        fleet.supply.instances.push(FleetInstance {
-            id: InstanceId::try_new("i-unknown")?,
-            lifecycle: InstanceLifecycle::Pending,
-            launched_at: clock.wall(),
-            release_first: false,
-            generation: InstanceGeneration::Unknown,
-        });
         let samples = Arc::new(Measurements::default());
         let mut rollouts = Rollouts::new(1, 1);
         rollouts.overdue = Gauge::new(samples.clone());
         let mut checkpoint =
             Checkpoint::new(&BTreeMap::new(), 1, 1, clock.wall(), Duration::from_mins(1));
-        let member = &fleet.supply.instances[0];
-        checkpoint
-            .drains
-            .push(DrainStart::new(member, clock.wall()));
-        rollouts.checkpoints[0] = Some(checkpoint);
         let mut snapshot = gang_spi::SchedulerSnapshot::default();
-        snapshot.cordons.push(gang_spi::InstanceCordon {
-            fleet: 0,
-            instance: Arc::new(member.id.clone()),
-            replacing: true,
-        });
+        for id in ["i-unknown-a", "i-unknown-b"] {
+            let member = FleetInstance {
+                id: InstanceId::try_new(id)?,
+                lifecycle: InstanceLifecycle::Pending,
+                launched_at: clock.wall(),
+                release_first: false,
+                generation: InstanceGeneration::Unknown,
+            };
+            checkpoint
+                .drains
+                .push(DrainStart::new(&member, clock.wall()));
+            snapshot.cordons.push(gang_spi::InstanceCordon {
+                fleet: 0,
+                instance: Arc::new(member.id.clone()),
+                replacing: true,
+            });
+            fleet.supply.instances.push(member);
+        }
+        rollouts.checkpoints[0] = Some(checkpoint);
         let mut hosted = HostedSnapshot::default();
         hosted.replace(&mut snapshot);
         clock.advance(fleet.policy.max_drain_wait);
@@ -604,11 +685,10 @@ mod tests {
         assert!(fleet.rollout.is_none());
         let samples = samples.0.lock();
         assert!(samples.contains(&(
-            1,
+            2,
             vec![
                 KeyValue::new("fleet", fleet.policy.name.to_string()),
                 KeyValue::new("reason", "drain_stalled"),
-                KeyValue::new("instance", "i-unknown"),
             ]
         )));
         for reason in ["unbound_worker", "removal_stalled"] {
@@ -621,6 +701,168 @@ mod tests {
             )));
         }
         assert_eq!(samples.len(), 3);
+        Ok(())
+    }
+
+    /// Two fleets with a target generation and one member each, of the given generations.
+    fn generation_fleets(
+        generations: [InstanceGeneration; 2],
+    ) -> gang_testkit::TestResult<Vec<FleetPass>> {
+        let policies = crate::test_support::fleets_of(vec![("first", 1), ("second", 1)]);
+        let mut fleets = Vec::new();
+        for ((policy, id), generation) in policies
+            .policies()
+            .iter()
+            .zip(["i-first", "i-second"])
+            .zip(generations)
+        {
+            let mut fleet = FleetPass::new(policy.clone());
+            fleet.supply.target_generation = Some(BTreeMap::new());
+            fleet.supply.instances.push(FleetInstance {
+                id: InstanceId::try_new(id)?,
+                lifecycle: InstanceLifecycle::InService,
+                launched_at: Timestamp::UNIX_EPOCH,
+                release_first: false,
+                generation,
+            });
+            fleets.push(fleet);
+        }
+        Ok(fleets)
+    }
+
+    /// Runs one pass and returns it with the `rollout_generation_known` samples it recorded.
+    async fn observe_generation_known(
+        rollouts: &mut Rollouts,
+        repository: &gang_testkit::FakeRepository,
+        fleets: &mut [FleetPass],
+    ) -> (Result<(), PortError>, Vec<(u64, Vec<KeyValue>)>) {
+        let clock = Arc::new(TestClock::default());
+        let lifecycle = WorkerLifecycle::new(
+            Arc::default(),
+            gang_testkit::fence::valid_fence(),
+            clock.clone(),
+            WorkerLifecycleConfig::default(),
+        );
+        let samples = Arc::new(Measurements::default());
+        rollouts.generation_known = Gauge::new(samples.clone());
+        let result = rollouts
+            .observe(
+                repository,
+                &lifecycle,
+                fleets,
+                &HostedSnapshot::default(),
+                clock.wall(),
+            )
+            .await;
+        let samples = samples.0.lock().clone();
+        (result, samples)
+    }
+
+    fn generation_known_series(fleets: &[FleetPass], known: u64) -> Vec<(u64, Vec<KeyValue>)> {
+        fleets
+            .iter()
+            .map(|fleet| {
+                let labels = vec![KeyValue::new("fleet", fleet.policy.name.to_string())];
+                (known, labels)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn unknown_generation_records_generation_unknown_for_every_fleet()
+    -> gang_testkit::TestResult {
+        let mut fleets = generation_fleets([InstanceGeneration::Unknown; 2])?;
+        fleets[1].supply.target_generation = None;
+        let mut rollouts = Rollouts::new(2, 1);
+        let repository = gang_testkit::FakeRepository::default();
+        let (result, samples) =
+            observe_generation_known(&mut rollouts, &repository, &mut fleets).await;
+        result?;
+        assert_eq!(samples, generation_known_series(&fleets, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retirement_read_failure_records_generation_unknown() -> gang_testkit::TestResult {
+        let mut fleets =
+            generation_fleets([InstanceGeneration::Stale, InstanceGeneration::Current])?;
+        let mut rollouts = Rollouts::new(2, 1);
+        let repository = gang_testkit::FakeRepository::default();
+        repository.fail_records(true);
+        let (result, samples) =
+            observe_generation_known(&mut rollouts, &repository, &mut fleets).await;
+        assert!(result.is_err(), "the retirement read was made to fail");
+        assert_eq!(samples, generation_known_series(&fleets, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn known_generation_records_generation_known() -> gang_testkit::TestResult {
+        let mut fleets = generation_fleets([InstanceGeneration::Current; 2])?;
+        let mut rollouts = Rollouts::new(2, 1);
+        for checkpoint in &mut rollouts.checkpoints {
+            *checkpoint = Some(Checkpoint::new(
+                &BTreeMap::new(),
+                1,
+                1,
+                Timestamp::UNIX_EPOCH,
+                Duration::from_mins(1),
+            ));
+        }
+        let repository = gang_testkit::FakeRepository::default();
+        let (result, samples) =
+            observe_generation_known(&mut rollouts, &repository, &mut fleets).await;
+        result?;
+        assert_eq!(samples, generation_known_series(&fleets, 1));
+        assert!(fleets.iter().all(|fleet| fleet.rollout.is_some()));
+        Ok(())
+    }
+
+    /// The last value recorded for `reason`; every sample must be a `{fleet, reason}` series.
+    fn exported(samples: &Measurements, reason: &str) -> Option<u64> {
+        let mut last = None;
+        for (value, attributes) in samples.0.lock().iter() {
+            assert_eq!(
+                attributes.len(),
+                2,
+                "not a {{fleet, reason}} series: {attributes:?}"
+            );
+            if attributes.contains(&KeyValue::new("reason", reason.to_owned())) {
+                last = Some(*value);
+            }
+        }
+        last
+    }
+
+    fn record_drains(
+        gauge: &Gauge<u64>,
+        logged: &mut InstanceStalls,
+        instances: &[&str],
+    ) -> gang_testkit::TestResult {
+        let fleet = crate::test_support::fleets().policies()[0].name.clone();
+        let mut stalls = InstanceStalls::default();
+        for id in instances {
+            stalls.drain.push(InstanceId::try_new(*id)?);
+        }
+        record_instance_stalls(gauge, &fleet, logged, stalls);
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_count_follows_the_stalled_instances() -> gang_testkit::TestResult {
+        let samples = Arc::new(Measurements::default());
+        let gauge = Gauge::new(samples.clone());
+        let mut logged = InstanceStalls::default();
+        record_drains(&gauge, &mut logged, &[])?;
+        assert_eq!(exported(&samples, "drain_stalled"), Some(0));
+        record_drains(&gauge, &mut logged, &["i-a", "i-b"])?;
+        assert_eq!(exported(&samples, "drain_stalled"), Some(2));
+        record_drains(&gauge, &mut logged, &["i-b"])?;
+        assert_eq!(exported(&samples, "drain_stalled"), Some(1));
+        record_drains(&gauge, &mut logged, &[])?;
+        assert_eq!(exported(&samples, "drain_stalled"), Some(0));
+        assert_eq!(exported(&samples, "unbound_worker"), Some(0));
+        assert_eq!(exported(&samples, "removal_stalled"), Some(0));
         Ok(())
     }
 

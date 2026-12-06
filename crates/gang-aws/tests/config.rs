@@ -8,7 +8,6 @@ use gang_aws::{
     SpotFallback, UsageInterval, WorkloadTokenAlgorithm,
 };
 use gang_aws_sdk::ClientSettings;
-use gang_types::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -389,7 +388,6 @@ fn s3_defaults_apply_when_optional_keys_are_absent() -> TestResult {
     assert_eq!(config.tuning.retry_delay.get(), Duration::from_millis(300));
     assert_eq!(config.tuning.retry_jitter_percent.get(), 50);
     assert_eq!(config.tuning.multipart_max_concurrent_uploads.get(), 10);
-    assert_eq!(config.tuning.retry_buffer_per_request.get(), Bytes::mib(5));
     assert_eq!(config.tuning.refresh_concurrency.get(), 32);
     assert_eq!(
         config.tuning.min_remaining_lifetime.get(),
@@ -609,12 +607,17 @@ fn old_flat_keys_are_rejected() {
             json!({"retry_delay": "300ms"}),
             json!({"retry_jitter_percent": 50}),
             json!({"multipart_max_concurrent_uploads": 10}),
-            json!({"retry_buffer_per_request": "5MiB"}),
             json!({"min_remaining_lifetime": "12h"}),
             json!({"consider_expired_after": "6d"}),
         ],
         s3,
     );
+}
+
+/// A `gang.toml` that still sets the removed `retry_buffer_per_request` key fails to parse.
+#[test]
+fn the_removed_retry_buffer_key_is_rejected() {
+    assert!(s3(json!({"tuning": {"retry_buffer_per_request": "5MiB"}})).is_err());
 }
 
 /// The nested layout that replaces the flat keys parses.
@@ -737,7 +740,6 @@ fn configuration_round_trips() -> TestResult {
             "retry_delay": "1s",
             "retry_jitter_percent": 10,
             "multipart_max_concurrent_uploads": 4,
-            "retry_buffer_per_request": "8MiB",
             "min_remaining_lifetime": "6h",
         },
     }))?)?;

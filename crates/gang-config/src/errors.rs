@@ -11,10 +11,6 @@ use gang_types::{FleetName, Isa, MAX_FLEETS, ProviderName, RoleName, Url};
 /// helps is [`gang_types::Fix::fix`].
 #[derive(Debug, thiserror::Error, gang_types::Fix)]
 pub enum ConfigError {
-    /// The shared input-links setting is unsafe during an upgrade.
-    #[error(transparent)]
-    #[fix(source)]
-    UnsafeInputLinks(#[from] crate::execution_config::InputLinksError),
     /// Controllers require durable state; stateless cache proxies do not.
     #[error("database is required for combined and scheduler server roles")]
     DatabaseRequired,
@@ -392,6 +388,27 @@ pub enum WaterlinePercentError {
     #[error("scaling.scale_in_waterline_percent {0} must be between 1 and 99")]
     #[fix("set scaling.scale_in_waterline_percent between 1 and 99")]
     OutOfRange(#[doc = "The rejected percentage."] u8),
+}
+
+/// An HTTP/2 transport memory budget too small for its connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, gang_types::Fix)]
+pub enum Http2BudgetError {
+    /// The budget cannot fund the minimum window for every connection.
+    #[error(
+        "[server.http2] transport_memory_budget is {budget}B; {connections} connections need at least {required}B, the {}B minimum window of each",
+        crate::MIN_RECEIVE_WINDOW
+    )]
+    #[fix(
+        "raise server.http2.transport_memory_budget to at least {required}B or lower server.http2.max_connections"
+    )]
+    TooSmall {
+        /// Configured budget in bytes.
+        budget: u64,
+        /// Connections the budget must cover.
+        connections: usize,
+        /// Smallest budget that gives every connection its minimum window.
+        required: u64,
+    },
 }
 
 #[cfg(test)]

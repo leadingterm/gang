@@ -124,8 +124,9 @@ pub struct ActionMemoryPool {
     pub capacity: NonZeroBytes,
     /// Policy for reclaiming action scopes that did not drain before completion.
     pub cleanup: CgroupCleanup,
-    /// Maximum time to wait before deferring regular attempt cleanup.
-    pub completion_drain: Duration,
+    /// Maximum time to wait for a killed action scope to empty before the attempt is retried
+    /// and the scope is left to the graveyard.
+    pub removal_timeout: Duration,
     /// Delay between synchronous removal probes.
     pub removal_poll: NonZeroDuration,
     /// Process scopes, when the limits adapter actually installs `pids.max` on action scopes.

@@ -51,9 +51,6 @@ capacity = "spot"
 [actions]
 
 
-[execution]
-input_links = "break"
-
 [provisioner.aws]
 region = "eu-north-1"
 scratch_mount_point = "/mnt/nvme"
@@ -72,6 +69,7 @@ key_id = "alias/gang-ca"
 
 [server.http2]
 max_connections = 4096
+transport_memory_budget = "1GiB"
 
 [database.sqlite]
 # The controller keeps its state under this path.

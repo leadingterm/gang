@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use gang_spi::{ApiResponseBody, full_body};
-use gang_wire::INTERNAL_ERROR_BODY;
+use gang_wire::internal_error_body;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderMap, HeaderValue};
 use http::{Response, StatusCode};
 use serde::Serialize;
@@ -29,7 +29,7 @@ pub(crate) fn json<T: Serialize>(status: StatusCode, body: &T) -> Response<ApiRe
             tracing::error!(%error, "cannot serialize api response");
             json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Bytes::from_static(INTERNAL_ERROR_BODY.as_bytes()),
+                Bytes::from_static(internal_error_body().as_bytes()),
             )
         }
     }

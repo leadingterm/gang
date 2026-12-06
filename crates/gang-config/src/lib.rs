@@ -146,13 +146,14 @@ pub use client_secret::{ClientSecretSource, SecretFileError};
 pub use dashboard_config::{DashboardConfig, DashboardLogin, DeviceConfig};
 pub use endpoint::ListenerUrlError;
 pub use errors::{
-    CaPinSettingError, ConfigError, PaybackPercentError, SourceLimitError, WaterlinePercentError,
+    CaPinSettingError, ConfigError, Http2BudgetError, PaybackPercentError, SourceLimitError,
+    WaterlinePercentError,
 };
-pub use execution_config::{ExecutionConfig, InputLinksError, InputTrees};
+pub use execution_config::{ExecutionConfig, InputTrees};
 pub use fleet_policy::{FleetPolicy, InstanceBounds, InstanceBoundsError, ScheduledMinimumError};
 pub use fleets::{FleetConfig, FleetMember, Fleets, RawFleet};
 pub use gang_config::{Document, GangConfig};
-pub use http2_config::{Http2Config, ReceiveWindow};
+pub use http2_config::{Http2Config, MIN_RECEIVE_WINDOW, ReceiveWindow, STREAM_SEND_BUFFER};
 pub use identity_config::IdentityConfig;
 pub use metrics_config::{MetricsConfig, MetricsInterval, MetricsNamespace};
 pub use open_file_limit::{OpenFileLimit, OpenFileLimitError};
