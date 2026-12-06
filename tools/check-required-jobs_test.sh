@@ -175,7 +175,7 @@ reset_fixtures
 yq -i '.jobs.readiness.needs = ["preflight"]' "$pr_fixture"
 expect failure 'readiness must wait for the Darwin PR check' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
-yq -i '.jobs.readiness.steps[0].run = "test \"$RESULTS\" != \"\""' "$pr_fixture"
+stub="test \"\$RESULTS\" != \"\"" yq -i '.jobs.readiness.steps[0].run = strenv(stub)' "$pr_fixture"
 expect failure 'readiness must require both results to succeed' "$guard" "$fixture" "$pr_fixture"
 for job in nix-vm e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades; do
   reset_fixtures
