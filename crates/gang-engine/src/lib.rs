@@ -13,7 +13,6 @@ mod controller;
 mod engine;
 mod gate;
 mod handoff;
-mod legacy_worker;
 mod memory;
 mod observer;
 #[cfg(test)]

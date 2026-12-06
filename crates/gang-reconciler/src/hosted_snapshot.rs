@@ -45,24 +45,14 @@ impl HostedSnapshot {
             .is_ok()
     }
 
-    /// Whether an incompatible connection or physical cordon marks an instance for replacement.
-    pub(crate) fn is_replacing(&self, fleet: usize, name: &FleetName, instance: &str) -> bool {
-        let cordon = self.snapshot.cordons.binary_search_by(|cordon| {
-            (cordon.fleet, cordon.instance.as_str()).cmp(&(fleet, instance))
-        });
-        if cordon.is_ok_and(|index| self.snapshot.cordons[index].replacing) {
-            return true;
-        }
-        let probe = (Some(instance), name);
-        let workers = &self.snapshot.workers;
-        let start = self
-            .by_instance
-            .partition_point(|&i| key(&workers[i]) < probe);
-        self.by_instance[start..]
-            .iter()
-            .copied()
-            .take_while(|&i| key(&workers[i]) == probe)
-            .any(|i| !workers[i].protocol.is_compatible())
+    /// Whether a replacing cordon marks the physical instance for replacement.
+    pub(crate) fn is_replacing(&self, fleet: usize, instance: &str) -> bool {
+        self.snapshot
+            .cordons
+            .binary_search_by(|cordon| {
+                (cordon.fleet, cordon.instance.as_str()).cmp(&(fleet, instance))
+            })
+            .is_ok_and(|index| self.snapshot.cordons[index].replacing)
     }
 
     /// The indices into `snapshot().workers` of the workers of `fleet` that run on the instance
@@ -123,7 +113,6 @@ mod tests {
             cache: None,
             draining: false,
             current_build: true,
-            protocol: gang_spi::WorkerProtocol::NativeV1,
             paused: false,
             last_seen: Timestamp::default(),
         })

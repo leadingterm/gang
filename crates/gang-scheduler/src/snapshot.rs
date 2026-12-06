@@ -129,7 +129,6 @@ fn fill_workers(
             fleet: worker.fleet_name.clone(),
             environment: worker.environment().cloned(),
             current_build: worker.is_current_build(),
-            protocol: worker.protocol,
             running_actions: worker.inflight_attempts,
             max_inflight_actions: worker.slot_ceiling(),
             capacity: Some(worker.ledger.capacity()),
@@ -295,7 +294,6 @@ mod tests {
                 false,
                 WorkerRegistration {
                     effective_max_inflight: None,
-                    protocol: gang_spi::WorkerProtocol::NativeV1,
                     instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
                     fleet: FleetName::try_new(fleet).expect("fleet"),
                     gang_version: "0.3.9".to_owned(),

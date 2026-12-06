@@ -1997,7 +1997,6 @@ pub(crate) mod tests {
             fleet: fleet.clone(),
             environment: None,
             current_build: true,
-            protocol: gang_spi::WorkerProtocol::NativeV1,
             running_actions: 0,
             max_inflight_actions: None,
             capacity: None,

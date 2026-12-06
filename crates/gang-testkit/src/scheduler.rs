@@ -1566,7 +1566,6 @@ mod tests {
             reserved: None,
             cache: None,
             current_build: true,
-            protocol: gang_spi::WorkerProtocol::NativeV1,
             draining: false,
             paused: false,
             last_seen: Timestamp::UNIX_EPOCH,
