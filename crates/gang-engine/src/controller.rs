@@ -771,20 +771,6 @@ impl ControllerHandle {
         Ok(())
     }
 
-    /// Recomputes local observed fleet physical capacities from connected workers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Unavailable`] if the actor has stopped or enqueueing times out.
-    pub async fn refresh_local_capacity_observations(&self) -> Result<bool, PortError> {
-        let permit = self.reserve_control().await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        permit.send(ControlMsg::RefreshLocalCapacity { reply: reply_tx });
-        reply_rx
-            .await
-            .map_err(|_| PortError::unavailable(ControllerClosed))
-    }
-
     /// Returns the synchronous maximum encoded byte size of one [`LearnedHistory`] record.
     ///
     /// # Errors

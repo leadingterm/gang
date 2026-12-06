@@ -1460,11 +1460,10 @@ impl Scheduler {
     }
 
     /// Recomputes local observed fleet physical capacities from connected workers, refitting the
-    /// live operations admitted to the fleets whose capacity changed, and returns those fleets.
-    pub fn refresh_local_capacity_observations(&mut self, now: Now) -> FleetSet {
+    /// live operations admitted to the fleets whose capacity changed.
+    fn refresh_local_capacity_observations(&mut self, now: Now) {
         let changed = self.capacity.refresh_local(&self.workers);
         self.refit_admitted_to(changed, now);
-        changed
     }
 
     /// Returns a shared reference to the [`Learned`] state bundle.

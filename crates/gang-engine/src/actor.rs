@@ -477,11 +477,6 @@ pub enum ControlMsg {
         /// Reply channel reporting success or [`SketchError`].
         reply: oneshot::Sender<Result<(), SketchError>>,
     },
-    /// Recompute local observed fleet physical capacities from connected workers.
-    RefreshLocalCapacity {
-        /// Reply channel reporting whether effective capacity changed.
-        reply: oneshot::Sender<bool>,
-    },
     /// Cooperatively stop the actor and retain [`gang_scheduler::Learned`] in [`LearnedSlot`].
     Shutdown {
         /// Reply channel signalled after learned state is retained and channels are closed.
@@ -1093,13 +1088,6 @@ impl<C: Clock> ControllerActor<C> {
             } => {
                 let res = self.scheduler.restore_learned_history(wall, &records);
                 let _ = reply.send(res);
-            }
-            ControlMsg::RefreshLocalCapacity { reply } => {
-                let changed = !self
-                    .scheduler
-                    .refresh_local_capacity_observations(self.now())
-                    .is_empty();
-                let _ = reply.send(changed);
             }
             ControlMsg::Shutdown { reply } => {
                 self.shutdown_reply = Some(reply);
