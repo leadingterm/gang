@@ -184,7 +184,7 @@ done
 reset_fixtures
 yq -i 'del(.jobs.e2e-published-upgrades)' "$fixture"
 expect failure 'published upgrades job is required' "$guard" "$fixture" "$pr_fixture"
-for previous in v035 n1; do
+for previous in n1; do
   reset_fixtures
   previous="$previous" yq -i 'del(.jobs.e2e-published-upgrades.strategy.matrix.previous[] | select(. == strenv(previous)))' "$fixture"
   expect failure "published upgrades cannot drop $previous" "$guard" "$fixture" "$pr_fixture"
@@ -203,13 +203,12 @@ yq -i 'del(.jobs.vfs-linux-vm)' "$fixture"
 expect failure 'VFS Linux VM job is required' "$guard" "$fixture" "$pr_fixture"
 for mutation in \
   '--gate 2 --scenario rolling-upgrade' \
-  '--previous-pair v035 --gate 2 --scenario rolling-upgrade' \
   '--previous-pair n1 --gate 2 --scenario rolling-upgrade' \
   "--previous-pair \${{ matrix.previous }} --gate 1 --scenario rolling-upgrade" \
   "--previous-pair \${{ matrix.previous }} --gate 2 --scenario config-refetch-restart"; do
   reset_fixtures
   mutation="$mutation" yq -i '(.jobs.e2e-published-upgrades.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) = strenv(mutation)' "$fixture"
-  expect failure 'published upgrades require the exact scenario and both pairs' "$guard" "$fixture" "$pr_fixture"
+  expect failure 'published upgrades require the exact scenario and the N-1 pair' "$guard" "$fixture" "$pr_fixture"
 done
 reset_fixtures
 yq -i '.jobs.e2e-published-upgrades.runs-on = "ubuntu-24.04-arm"' "$fixture"
@@ -348,8 +347,8 @@ if ! yq -o=json '.jobs' "$local_workflow" | jq -e '
   fail 'actual CI must have sixteen selections'
 fi
 cases=$((cases + 1))
-if [[ $(printf '%s\n' "$actual" | sort -u | wc -l | tr -d ' ') != 18 ]]; then
-  fail 'local gate must list sixteen shards and both additional published predecessors'
+if [[ $(printf '%s\n' "$actual" | sort -u | wc -l | tr -d ' ') != 17 ]]; then
+  fail 'local gate must list sixteen shards and the N-1 published predecessor'
 fi
 for job in e2e-gate-1-shards e2e-gate-2-shards; do
   cp "$workflow" "$local_workflow"

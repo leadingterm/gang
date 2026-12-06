@@ -104,30 +104,6 @@ struct Fixture {
     seed: SeedConfiguration,
 }
 
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum HandoffProtocol {
-    DrainBeforeRelease,
-    ReleaseBeforeDrain,
-}
-
-impl HandoffProtocol {
-    fn parse(value: &str) -> Result<Self> {
-        match value {
-            "drain_before_release" => Ok(Self::DrainBeforeRelease),
-            "release_before_drain" => Ok(Self::ReleaseBeforeDrain),
-            _ => Err("unknown handoff protocol".into()),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct FixtureDocument<'a> {
-    handoff_protocol: HandoffProtocol,
-    #[serde(flatten)]
-    fixture: &'a Fixture,
-}
-
 #[derive(Serialize)]
 struct SeedConfiguration {
     gang_toml: String,
@@ -166,9 +142,7 @@ pub fn upgrade_fixture(
     tofu: &Path,
     mirror: &Path,
     output: &Path,
-    handoff_protocol: &str,
 ) -> Result<()> {
-    let handoff_protocol = HandoffProtocol::parse(handoff_protocol)?;
     let source = fs::canonicalize(source)?;
     let test = fs::canonicalize(test)?;
     let tofu = fs::canonicalize(tofu)?;
@@ -246,11 +220,7 @@ pub fn upgrade_fixture(
             has_migration_phases(&root)?,
         )?;
     }
-    let document = FixtureDocument {
-        handoff_protocol,
-        fixture: &fixture,
-    };
-    fs::write(output, serde_json::to_vec(&document)?)?;
+    fs::write(output, serde_json::to_vec(&fixture)?)?;
     Ok(())
 }
 
@@ -2421,23 +2391,6 @@ mod tests {
         let mut unsafe_plan = plan;
         unsafe_plan["resource_changes"][2]["change"]["actions"] = json!(["delete", "create"]);
         assert!(validate_target_plan_phase(&unsafe_plan, "config", false, true).is_err());
-    }
-
-    #[test]
-    fn fixture_document_requires_explicit_known_handoff_protocol() {
-        let fixture = extract(&stream(GANG), "local".into()).expect("historical fixture");
-        for name in ["drain_before_release", "release_before_drain"] {
-            let document = FixtureDocument {
-                handoff_protocol: HandoffProtocol::parse(name).expect("protocol"),
-                fixture: &fixture,
-            };
-            let json = serde_json::to_value(document).expect("document");
-            assert_eq!(json["handoff_protocol"], name);
-            assert!(json["controller"].is_object());
-        }
-        for invalid in ["", "asg", "DRAIN_BEFORE_RELEASE"] {
-            assert!(HandoffProtocol::parse(invalid).is_err());
-        }
     }
 
     #[test]
