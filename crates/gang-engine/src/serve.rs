@@ -11,7 +11,8 @@
 //! down can hold received data until its tasks see the close. The window is what the peer can
 //! make the controller hold unread, so a client far away uploads a whole window per round trip;
 //! an HTTP/1.1 connection's read buffer is sized from it. What the controller sends is bounded
-//! per stream, not by the ledger: a send buffer plus the body chunks hyper holds. A listener serves
+//! per stream, not by the ledger: a send buffer plus the body chunks hyper holds, and for a peer
+//! that stops reading, in time, by the kernel's `TCP_USER_TIMEOUT` on Linux. A listener serves
 //! a bounded number of connections at once; connections earn their place by an authenticated
 //! request (see [`Http2Config`]).
 
@@ -73,6 +74,7 @@ fn http_server(tuning: &Http2Config, listener: Listener) -> auto::Builder<TokioE
     http.http2()
         .timer(TokioTimer::new())
         .keep_alive_interval(tuning.keepalive_interval.get())
+        .keep_alive_timeout(tuning.keepalive_timeout.get())
         .max_concurrent_streams(tuning.max_concurrent_streams.get());
     http
 }
@@ -1934,7 +1936,9 @@ mod tests {
     /// controller queue more than one send buffer and two body chunks per stream, plus what the
     /// socket buffers hold, though hyper's default is 400 KiB per stream. The bound is in space,
     /// not time: more than a minute after its keepalive ping timed out the connection is still
-    /// open, since hyper's shutdown queues a GOAWAY behind the bytes the peer never reads.
+    /// open, since hyper's shutdown queues a GOAWAY behind the bytes the peer never reads. The
+    /// kernel ends such a connection, through the `TCP_USER_TIMEOUT` that `gang-main`'s listener
+    /// sets.
     #[tokio::test(start_paused = true)]
     async fn a_client_that_stops_reading_holds_at_most_its_streams_send_buffers() -> TestResult {
         const STREAMS: u32 = 8;

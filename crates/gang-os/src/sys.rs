@@ -338,3 +338,39 @@ pub(crate) fn contains_signal(set: &libc::sigset_t, signal: libc::c_int) -> bool
     // SAFETY: set points to a live initialized signal set; signal is passed by value.
     unsafe { libc::sigismember(ptr::from_ref(set), signal) == 1 }
 }
+
+/// Bounds how long `socket` may leave transmitted data unacknowledged, or buffered data
+/// untransmitted behind a zero window, before the kernel aborts the connection
+/// (`TCP_USER_TIMEOUT`). This is what ends a connection whose peer stopped reading.
+///
+/// # Errors
+///
+/// Returns an error if the kernel rejects the option or `timeout` is zero.
+#[cfg(target_os = "linux")]
+pub fn set_tcp_user_timeout(
+    socket: &impl std::os::fd::AsFd,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a zero TCP user timeout means the system default",
+        ));
+    }
+    let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    rustix::net::sockopt::set_tcp_user_timeout(socket, millis).map_err(io::Error::from)
+}
+
+/// Other platforms have no `TCP_USER_TIMEOUT`: a connection whose peer stopped reading stays open
+/// until the peer's TCP connection ends.
+///
+/// # Errors
+///
+/// Never fails.
+#[cfg(not(target_os = "linux"))]
+pub fn set_tcp_user_timeout(
+    _socket: &impl std::os::fd::AsFd,
+    _timeout: std::time::Duration,
+) -> io::Result<()> {
+    Ok(())
+}
