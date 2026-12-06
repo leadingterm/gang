@@ -219,3 +219,49 @@ run "reject_undersized_instance_type" {
   }
   expect_failures = [aws_ecs_task_definition.controller]
 }
+
+run "reject_a_host_smaller_than_the_declared_memory" {
+  command = plan
+  variables { declared_memory_bytes = 8589934592 }
+  override_data {
+    target = data.aws_ec2_instance_type.this
+    values = { supported_architectures = ["arm64"], boot_modes = ["uefi"], burstable_performance_supported = true, default_vcpus = 2, memory_size = 8192 }
+  }
+  expect_failures = [aws_ecs_task_definition.controller]
+}
+
+run "accept_a_host_that_fits_the_declared_memory" {
+  command = plan
+  variables { declared_memory_bytes = 6442450944 }
+  override_data {
+    target = data.aws_ec2_instance_type.this
+    values = { supported_architectures = ["arm64"], boot_modes = ["uefi"], burstable_performance_supported = true, default_vcpus = 2, memory_size = 8192 }
+  }
+  assert {
+    condition     = aws_ecs_task_definition.controller[0].memory == "6848"
+    error_message = "A task of 6848 MiB must fit a declared 6144 MiB."
+  }
+}
+
+run "accept_a_declared_memory_exactly_the_size_of_the_task" {
+  command = plan
+  variables { declared_memory_bytes = 7180648448 }
+  override_data {
+    target = data.aws_ec2_instance_type.this
+    values = { supported_architectures = ["arm64"], boot_modes = ["uefi"], burstable_performance_supported = true, default_vcpus = 2, memory_size = 8192 }
+  }
+  assert {
+    condition     = aws_ecs_task_definition.controller[0].memory == "6848"
+    error_message = "A declared memory equal to the task's 6848 MiB must fit."
+  }
+}
+
+run "reject_a_declared_memory_one_byte_above_the_task" {
+  command = plan
+  variables { declared_memory_bytes = 7180648449 }
+  override_data {
+    target = data.aws_ec2_instance_type.this
+    values = { supported_architectures = ["arm64"], boot_modes = ["uefi"], burstable_performance_supported = true, default_vcpus = 2, memory_size = 8192 }
+  }
+  expect_failures = [aws_ecs_task_definition.controller]
+}

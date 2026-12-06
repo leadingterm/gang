@@ -215,6 +215,47 @@ async fn prepare_rejects_reserve_equal_to_or_above_effective_memory() {
     }
 }
 
+/// A level without `memory.max` imposes no limit, wherever it is: the effective memory falls back
+/// to physical memory, as the shared limit walk of `gang-os` reads it.
+#[tokio::test]
+async fn levels_without_a_memory_limit_leave_physical_memory_effective() {
+    let tree = delegated().with_memtotal_kib(10_000);
+    let controller = controller(tree);
+    let error = controller
+        .prepare(Bytes::new(10_240_000))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CgroupError::ReserveTooLarge {
+                effective: 10_240_000,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn memory_high_below_memory_max_limits_the_effective_memory() {
+    let tree = delegated().with_memtotal_kib(10_000);
+    tree.set_memory_max(Path::new("system"), "9000000");
+    tree.set_memory_high(Path::new("system"), "5000000");
+    let controller = controller(tree);
+    let error = controller.prepare(Bytes::new(5_000_000)).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CgroupError::ReserveTooLarge {
+                effective: 5_000_000,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn prepare_is_repeatable_from_worker_leaf() {
     let controller = controller(delegated());

@@ -6,6 +6,7 @@ use aws_sdk_dynamodb::types::TransactWriteItem;
 use gang_aws_sdk::{CallError, Retryability, call_error};
 use gang_clock::{Clock, SystemClock};
 use gang_spi::{Plugin, PluginContext, PortError};
+use gang_types::{Bytes, MemorySettings};
 use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
@@ -33,6 +34,12 @@ impl std::fmt::Debug for DynamoDb {
 pub(crate) enum Transaction {
     Committed,
     ConditionFailed,
+}
+
+impl MemorySettings for DynamoDbConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
+    }
 }
 
 impl Plugin for DynamoDb {

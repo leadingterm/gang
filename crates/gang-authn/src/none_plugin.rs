@@ -6,7 +6,9 @@ use gang_spi::{
     Authenticated, AuthenticationPort, AuthenticationVerifier, Capabilities, ClientCertificates,
     CredentialLifecyclePort, Evidence, Plugin, PluginContext, PortError, Scheme,
 };
-use gang_types::{AuthenticationSettings, Identity, Principal, ProviderName};
+use gang_types::{
+    AuthenticationSettings, Bytes, Identity, MemorySettings, Principal, ProviderName,
+};
 use serde::{Deserialize, Serialize};
 
 /// The `none` section of the configuration. It has no settings.
@@ -17,6 +19,12 @@ pub struct NoneConfig {}
 impl AuthenticationSettings for NoneConfig {
     fn requires_tls(&self) -> bool {
         false
+    }
+}
+
+impl MemorySettings for NoneConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
     }
 }
 

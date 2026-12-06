@@ -31,7 +31,7 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::config::{S3CacheConfig, S3Chunking, S3Compression};
@@ -50,6 +50,10 @@ const MAX_MULTIPART_PARTS: u64 = 10_000;
 
 /// Maximum size of one S3 multipart part (5 GiB).
 const MAX_MULTIPART_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Bytes one multipart buffer permit stands for. A part reaches 5 GiB, beyond the `u32` permit
+/// count of one semaphore acquisition, so the budget is counted in units.
+const BUFFER_UNIT: u64 = 1024;
 
 const HTTP_NOT_FOUND: u16 = 404;
 const COPY_KEY: &AsciiSet = &NON_ALPHANUMERIC
@@ -122,6 +126,8 @@ pub(crate) struct S3Backend {
     snapshot_etag: AsyncMutex<SnapshotVersion>,
     head_permits: Semaphore,
     refresh_permits: Semaphore,
+    /// Multipart part buffers in flight across all uploads, in [`BUFFER_UNIT`]s.
+    multipart_buffers: Arc<Semaphore>,
     refreshes: SingleFlight<Arc<str>, Option<RefreshedObject>>,
     corrupt_chunks: Mutex<CorruptChunks>,
 }
@@ -146,6 +152,14 @@ impl S3Backend {
         transport: Option<aws_smithy_runtime_api::client::http::SharedHttpClient>,
     ) -> Self {
         let existence = Arc::new(S3ExistenceCache::new(&config.tuning));
+        let buffer_units = config
+            .tuning
+            .multipart_buffer_bytes
+            .as_u64()
+            .div_ceil(BUFFER_UNIT);
+        let multipart_buffers = Arc::new(Semaphore::new(
+            usize::try_from(buffer_units).unwrap_or(Semaphore::MAX_PERMITS),
+        ));
         let head_permits = Semaphore::new(config.tuning.head_concurrency.get());
         let refresh_permits = Semaphore::new(usize::from(config.tuning.refresh_concurrency.get()));
         Self {
@@ -158,6 +172,7 @@ impl S3Backend {
             snapshot_etag: AsyncMutex::new(SnapshotVersion::Unknown),
             head_permits,
             refresh_permits,
+            multipart_buffers,
             refreshes: SingleFlight::new(),
             corrupt_chunks: Mutex::new(CorruptChunks::new(
                 NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN),
@@ -1102,6 +1117,14 @@ impl S3ContentStore {
             .div_ceil(MAX_MULTIPART_PARTS)
             .max(min_part)
             .min(MAX_MULTIPART_PART_BYTES);
+        let budget = self.backend.config.tuning.multipart_buffer_bytes.as_u64();
+        if part_size_u64 > budget {
+            return Err(AwsError::MultipartBudget {
+                part_size: part_size_u64,
+                budget,
+            }
+            .into());
+        }
         let part_size = usize::try_from(part_size_u64).unwrap_or(usize::MAX);
         let key = self.key(digest);
         let client = self.backend.client().await;
@@ -1171,8 +1194,19 @@ impl S3ContentStore {
         )
         .unwrap_or(usize::MAX);
 
+        let part_units = u32::try_from(
+            u64::try_from(part_size)
+                .unwrap_or(u64::MAX)
+                .div_ceil(BUFFER_UNIT),
+        )
+        .unwrap_or(u32::MAX);
+        let buffers = &self.backend.multipart_buffers;
+
         let mut chunks = body.chunks;
-        let mut buffer = BytesMut::with_capacity(part_size);
+        // Holds the part under assembly together with its budget. A permit is acquired only
+        // when a part is about to receive bytes, and only after the previous part became an
+        // in-flight part, so a waiting upload always has parts of its own making progress.
+        let mut assembly: Option<PartBuffer> = None;
         let mut hasher = Sha256::new();
         let mut actual_size: u64 = 0;
         let mut next_part_number: i32 = 1;
@@ -1180,7 +1214,7 @@ impl S3ContentStore {
         let mut completed_parts = Vec::new();
 
         while let Some(chunk) = chunks.next().await {
-            let chunk = chunk?;
+            let mut chunk = chunk?;
             let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
             actual_size = actual_size.saturating_add(chunk_len);
             if !compressed && actual_size > digest.size() {
@@ -1189,27 +1223,40 @@ impl S3ContentStore {
             if !compressed {
                 hasher.update(&chunk);
             }
-            buffer.extend_from_slice(&chunk);
 
-            while buffer.len() >= part_size {
-                let part_bytes = buffer.split_to(part_size).freeze();
+            while !chunk.is_empty() {
+                let part = match &mut assembly {
+                    Some(part) => part,
+                    empty => empty.insert(PartBuffer {
+                        permit: acquire_part_buffer(
+                            buffers,
+                            part_units,
+                            &mut in_flight,
+                            &mut completed_parts,
+                        )
+                        .await?,
+                        bytes: BytesMut::with_capacity(part_size),
+                    }),
+                };
+                let head = chunk.split_to((part_size - part.bytes.len()).min(chunk.len()));
+                part.bytes.extend_from_slice(&head);
+
+                let Some(full) = assembly.take_if(|part| part.bytes.len() >= part_size) else {
+                    continue;
+                };
                 let part_number = next_part_number;
                 next_part_number = next_part_number.checked_add(1).ok_or_else(|| {
                     PortError::backend(std::io::Error::other("multipart part count overflow"))
                 })?;
-
-                while in_flight.len() >= max_concurrent {
-                    if let Some(part_result) = in_flight.next().await {
-                        completed_parts.push(part_result?);
-                    }
-                }
+                drain_to(&mut in_flight, &mut completed_parts, max_concurrent).await?;
                 in_flight.push(upload_one_part(
                     client,
                     bucket,
                     key,
                     upload_id,
                     part_number,
-                    part_bytes,
+                    full.bytes.freeze(),
+                    full.permit,
                 ));
             }
         }
@@ -1219,21 +1266,17 @@ impl S3ContentStore {
             return Err(PortError::refused(Rejection::DigestMismatch));
         }
 
-        if !buffer.is_empty() {
-            let part_bytes = buffer.freeze();
+        if let Some(last) = assembly.take() {
             let part_number = next_part_number;
-            while in_flight.len() >= max_concurrent {
-                if let Some(part_result) = in_flight.next().await {
-                    completed_parts.push(part_result?);
-                }
-            }
+            drain_to(&mut in_flight, &mut completed_parts, max_concurrent).await?;
             in_flight.push(upload_one_part(
                 client,
                 bucket,
                 key,
                 upload_id,
                 part_number,
-                part_bytes,
+                last.bytes.freeze(),
+                last.permit,
             ));
         }
 
@@ -1241,28 +1284,84 @@ impl S3ContentStore {
             completed_parts.push(part_result?);
         }
 
-        completed_parts.sort_unstable_by_key(CompletedPart::part_number);
-
-        let output = client
-            .complete_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(upload_id)
-            .multipart_upload(
-                CompletedMultipartUpload::builder()
-                    .set_parts(Some(completed_parts))
-                    .build(),
-            )
-            .send()
-            .await
-            .map_err(|err| {
-                PortError::from(AwsError::from(call_error("CompleteMultipartUpload", err)))
-            })?;
-
-        Ok(parse_expiration(output.expiration()))
+        complete_multipart(client, bucket, key, upload_id, completed_parts).await
     }
 }
 
+/// A multipart part under assembly and the share of the multipart buffer budget it holds.
+struct PartBuffer {
+    permit: OwnedSemaphorePermit,
+    bytes: BytesMut,
+}
+
+/// Completes the multipart upload with `parts` in part-number order, returning the object's
+/// lifecycle expiration.
+async fn complete_multipart(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    mut parts: Vec<CompletedPart>,
+) -> Result<Option<Timestamp>, PortError> {
+    parts.sort_unstable_by_key(CompletedPart::part_number);
+    let output = client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(parts))
+                .build(),
+        )
+        .send()
+        .await
+        .map_err(|err| {
+            PortError::from(AwsError::from(call_error("CompleteMultipartUpload", err)))
+        })?;
+    Ok(parse_expiration(output.expiration()))
+}
+
+/// Waits until fewer than `limit` parts are in flight, collecting the parts that finish.
+async fn drain_to<F>(
+    in_flight: &mut FuturesUnordered<F>,
+    completed: &mut Vec<CompletedPart>,
+    limit: usize,
+) -> Result<(), PortError>
+where
+    F: Future<Output = Result<CompletedPart, PortError>>,
+{
+    while in_flight.len() >= limit {
+        let Some(part) = in_flight.next().await else {
+            break;
+        };
+        completed.push(part?);
+    }
+    Ok(())
+}
+
+/// Acquires `units` of the multipart buffer budget. The caller's in-flight parts are polled
+/// meanwhile, because they only progress when polled and release the budget the caller awaits.
+async fn acquire_part_buffer<F>(
+    buffers: &Arc<Semaphore>,
+    units: u32,
+    in_flight: &mut FuturesUnordered<F>,
+    completed: &mut Vec<CompletedPart>,
+) -> Result<OwnedSemaphorePermit, PortError>
+where
+    F: Future<Output = Result<CompletedPart, PortError>>,
+{
+    let acquire = Arc::clone(buffers).acquire_many_owned(units);
+    tokio::pin!(acquire);
+    loop {
+        tokio::select! {
+            permit = &mut acquire => return permit.map_err(PortError::backend),
+            Some(part) = in_flight.next(), if !in_flight.is_empty() => completed.push(part?),
+        }
+    }
+}
+
+/// Sends one part; `_buffer_permit` is released when the request finishes or is dropped.
 async fn upload_one_part(
     client: &aws_sdk_s3::Client,
     bucket: &str,
@@ -1270,6 +1369,7 @@ async fn upload_one_part(
     upload_id: &str,
     part_number: i32,
     bytes: Bytes,
+    _buffer_permit: OwnedSemaphorePermit,
 ) -> Result<CompletedPart, PortError> {
     let content_length = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
     let output = client
@@ -2564,6 +2664,9 @@ mod tests {
         after_range: Option<RangeReplacement>,
         create_multipart_requests: usize,
         upload_part_requests: usize,
+        in_flight_parts: usize,
+        max_concurrent_parts: usize,
+        part_delay: Duration,
         complete_multipart_requests: usize,
         abort_multipart_requests: usize,
         abort_received: Arc<tokio::sync::Notify>,
@@ -2607,6 +2710,9 @@ mod tests {
                 after_range: None,
                 create_multipart_requests: 0,
                 upload_part_requests: 0,
+                in_flight_parts: 0,
+                max_concurrent_parts: 0,
+                part_delay: Duration::ZERO,
                 complete_multipart_requests: 0,
                 abort_multipart_requests: 0,
                 abort_received: Arc::new(tokio::sync::Notify::new()),
@@ -3158,7 +3264,25 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
+        let is_part = {
+            let query = parse_query(&uri);
+            query.contains_key("uploadId") && query.contains_key("partNumber")
+        };
+        let part_delay = if is_part {
+            let mut guard = state.lock();
+            guard.in_flight_parts += 1;
+            guard.max_concurrent_parts = guard.max_concurrent_parts.max(guard.in_flight_parts);
+            guard.part_delay
+        } else {
+            Duration::ZERO
+        };
+        if !part_delay.is_zero() {
+            tokio::time::sleep(part_delay).await;
+        }
         let response = store_put(&bucket, &key, &uri, &headers, &state, &body);
+        if is_part {
+            state.lock().in_flight_parts -= 1;
+        }
         let gate = state.lock().put_gate.clone();
         if let Some((started, release)) = gate {
             started.notify_one();
@@ -5288,6 +5412,96 @@ mod tests {
         let mut missing = Vec::new();
         content.find_missing(&[digest], &mut missing).await?;
         assert_eq!(missing, vec![digest]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_large_uploads_never_buffer_more_than_the_multipart_budget() -> TestResult {
+        const PART: usize = 5 * 1024 * 1024;
+        const PARTS: usize = 8;
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        fake.state.lock().part_delay = Duration::from_millis(20);
+        let cache = make_cache(
+            &fake,
+            clock,
+            json!({"tuning": {"multipart_buffer_bytes": "15MiB"}}),
+        )
+        .await?;
+        let content = cache.s3_content_store();
+        let capacity = content.backend.multipart_buffers.available_permits();
+
+        let payloads: Vec<Bytes> = (1_u8..=4)
+            .map(|fill| Bytes::from(vec![fill; PART * PARTS]))
+            .collect();
+        let digests: Vec<Digest> = payloads
+            .iter()
+            .map(|payload| Digest::from_bytes(payload))
+            .collect();
+        let writes = payloads.iter().zip(&digests).map(|(payload, digest)| {
+            content.write(*digest, BlobStream::from_bytes(payload.clone()))
+        });
+        let results =
+            tokio::time::timeout(Duration::from_mins(1), futures::future::join_all(writes)).await?;
+        for result in results {
+            result?;
+        }
+
+        for (payload, digest) in payloads.iter().zip(&digests) {
+            let read_back = content
+                .read(*digest, ByteRange::FULL)
+                .await?
+                .ok_or("uploaded object readable")?
+                .collect()
+                .await?;
+            assert!(
+                read_back == *payload,
+                "uploaded bytes differ from the source"
+            );
+        }
+        let peak = {
+            let guard = fake.state.lock();
+            assert_eq!(guard.upload_part_requests, 4 * PARTS);
+            guard.max_concurrent_parts
+        };
+        assert!(peak <= 3, "the budget funds 3 parts, saw {peak} at once");
+        assert!(peak >= 2, "uploads must overlap, saw {peak} at once");
+        assert_eq!(
+            content.backend.multipart_buffers.available_permits(),
+            capacity,
+            "every part buffer must give its budget back"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_part_larger_than_the_multipart_budget_is_refused_before_any_upload() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(
+            &fake,
+            clock,
+            json!({"tuning": {"multipart_buffer_bytes": "1MiB"}}),
+        )
+        .await?;
+        let content = cache.s3_content_store();
+        let payload = Bytes::from(vec![0x5a_u8; 5 * 1024 * 1024 + 1]);
+        let digest = Digest::from_bytes(&payload);
+
+        let error = content
+            .write(digest, BlobStream::from_bytes(payload))
+            .await
+            .err()
+            .ok_or("an oversized part must be refused")?;
+        let PortError::Config(source) = &error else {
+            return Err(format!("expected a configuration error, got {error:?}").into());
+        };
+        let aws = source
+            .downcast_ref::<AwsError>()
+            .ok_or("the cause is an AwsError")?;
+        let fix = gang_types::Fix::fix(aws).ok_or("the error carries a fix")?;
+        assert!(fix.contains("multipart_buffer_bytes"), "fix was {fix}");
+        assert_eq!(fake.state.lock().create_multipart_requests, 0);
         Ok(())
     }
 

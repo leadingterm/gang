@@ -482,6 +482,12 @@ pub struct S3Tuning {
     /// Maximum blob size uploaded in a single `PutObject` request; larger blobs stream through
     /// multipart upload. Must be at least `5MiB`. Defaults to `5MiB`.
     pub single_put_max: SinglePutMax,
+    /// Ceiling on the bytes of multipart upload parts the controller buffers at once, across all
+    /// uploads: each part under assembly or in flight holds its size. Uploads wait for it, so it
+    /// bounds memory, not throughput per upload. Must be at least the part size an upload needs.
+    /// Defaults to 256 MiB, which funds 51 parts of the 5 MiB minimum: about four uploads at the
+    /// default 10-way parallelism, or 51 uploads of one part each.
+    pub multipart_buffer_bytes: NonZeroBytes,
     /// Maximum number of positive existence entries cached in memory. Defaults to `1_048_576`.
     pub existence_cache_entries: NonZeroUsize,
     /// Maximum duration a positive existence entry remains fresh in memory. Defaults to `1h`.
@@ -524,6 +530,7 @@ impl Default for S3Tuning {
             head_concurrency: NonZeroUsize::MIN.saturating_add(127),
             refresh_concurrency: NonZeroU16::MIN.saturating_add(31),
             single_put_max: SinglePutMax::MIN,
+            multipart_buffer_bytes: NonZeroBytes::mib(256),
             existence_cache_entries: NonZeroUsize::MIN.saturating_add(1_048_575),
             existence_ttl: NonZeroDuration::from_hours(1),
             small_blob_cache_bytes: Bytes::mib(256),
@@ -730,7 +737,7 @@ impl AwsFleetOptions {
 mod tests {
     use std::time::Duration;
 
-    use gang_types::FleetName;
+    use gang_types::{Bytes, FleetName};
     use serde_json::json;
 
     use super::{AwsConfig, AwsFleetOptions, RetrySpotAfter, S3CacheConfig, S3Chunking};
@@ -881,6 +888,7 @@ mod tests {
         let tuning = super::S3Tuning::default();
         assert_eq!(tuning.head_concurrency.get(), 128);
         assert_eq!(tuning.single_put_max.as_u64(), 5 * 1024 * 1024);
+        assert_eq!(tuning.multipart_buffer_bytes.get(), Bytes::mib(256));
         assert_eq!(tuning.existence_cache_entries.get(), 1_048_576);
         assert_eq!(tuning.existence_ttl.get(), Duration::from_hours(1));
         assert_eq!(

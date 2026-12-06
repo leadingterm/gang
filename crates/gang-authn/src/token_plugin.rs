@@ -10,7 +10,9 @@ use gang_spi::{
     CertificateSignerPort, ClientCertificates, CredentialLifecyclePort, Evidence, IssuedToken,
     Plugin, PluginContext, PortError, Scheme, Subject, TokenIssue,
 };
-use gang_types::{AuthenticationSettings, Identity, ProviderName, TokenTtl, parse_bearer};
+use gang_types::{
+    AuthenticationSettings, Bytes, Identity, MemorySettings, ProviderName, TokenTtl, parse_bearer,
+};
 use http::header::AUTHORIZATION;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -106,6 +108,13 @@ impl From<TokenConfig> for RawTokenConfig {
             max_cached_tokens: config.max_cached_tokens,
             providers: config.providers,
         }
+    }
+}
+
+impl MemorySettings for TokenConfig {
+    /// The verified-token memo holds entry counts (`max_cached_tokens`), not bytes.
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
     }
 }
 

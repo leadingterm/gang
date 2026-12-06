@@ -9,13 +9,19 @@
 //!     ConfigError, FleetOptionsError, FleetOptionsTable, GangConfig,
 //!     PluginSet, SandboxSelection,
 //! };
-//! use gang_types::AuthenticationSettings;
+//! use gang_types::{AuthenticationSettings, Bytes, MemorySettings};
 //! use serde::{Deserialize, Serialize};
 //!
 //! #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 //! #[serde(rename_all = "snake_case")]
 //! enum Backend {
 //!     Local {},
+//! }
+//!
+//! impl MemorySettings for Backend {
+//!     fn declared_memory(&self) -> Bytes {
+//!         Bytes::new(0)
+//!     }
 //! }
 //!
 //! #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +117,7 @@ mod builds_config;
 mod ca_pin_setting;
 mod client_secret;
 mod dashboard_config;
+mod declared_memory;
 mod endpoint;
 mod errors;
 mod execution_config;
@@ -144,10 +151,11 @@ pub use builds_config::BuildsConfig;
 pub use ca_pin_setting::CaPinSetting;
 pub use client_secret::{ClientSecretSource, SecretFileError};
 pub use dashboard_config::{DashboardConfig, DashboardLogin, DeviceConfig};
+pub use declared_memory::DeclaredMemory;
 pub use endpoint::ListenerUrlError;
 pub use errors::{
-    CaPinSettingError, ConfigError, Http2BudgetError, PaybackPercentError, SourceLimitError,
-    WaterlinePercentError,
+    CaPinSettingError, ConfigError, Http2BudgetError, MemoryBudgetError, PaybackPercentError,
+    SourceLimitError, WaterlinePercentError,
 };
 pub use execution_config::{ExecutionConfig, InputLinksError, InputTrees};
 pub use fleet_policy::{FleetPolicy, InstanceBounds, InstanceBoundsError, ScheduledMinimumError};

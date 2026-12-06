@@ -6,7 +6,7 @@ use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, T
 use gang_clock::{Clock, SystemClock};
 use gang_spi::{Plugin, PluginContext, PortError};
 use gang_tls::ServerTrust;
-use gang_types::CertificatePem;
+use gang_types::{Bytes, CertificatePem, MemorySettings};
 use tokio::sync::OnceCell;
 use tokio_postgres::NoTls;
 use tokio_postgres::config::SslMode;
@@ -43,6 +43,12 @@ impl fmt::Debug for Postgres {
             .debug_struct("Postgres")
             .field("config", &self.config)
             .finish_non_exhaustive()
+    }
+}
+
+impl MemorySettings for PostgresConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
     }
 }
 

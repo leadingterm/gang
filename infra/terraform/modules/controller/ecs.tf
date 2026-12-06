@@ -438,6 +438,10 @@ resource "aws_ecs_task_definition" "controller" {
       condition     = local.controller_task_cpu >= 1024 && local.controller_task_memory_mib >= 1024
       error_message = "Controller ECS instance type ${var.instance_type} must provide at least 1 vCPU and 1024 MiB of usable task memory after host overhead."
     }
+    precondition {
+      condition     = var.declared_memory_bytes == null ? true : local.controller_task_memory_mib * 1048576 >= var.declared_memory_bytes
+      error_message = "Controller ECS instance type ${var.instance_type} gives the task ${local.controller_task_memory_mib} MiB, less than the ${ceil((var.declared_memory_bytes == null ? 0 : var.declared_memory_bytes) / 1048576)} MiB the controller's declared memory budgets and unbudgeted reserve need: the controller would refuse to start. Choose a larger controller_instance_type or lower http2_transport_memory_budget."
+    }
   }
   tags = merge(var.tags, {
     GangControllerImageDigest = var.controller_image_digest

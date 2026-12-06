@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 
 use gang_config::{FleetOptionsError, FleetOptionsTable, PluginSet, SandboxSelection};
-use gang_types::AuthenticationSettings;
+use gang_types::{AuthenticationSettings, Bytes, MemorySettings};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 pub struct Opaque(pub toml::Table);
 
 impl AuthenticationSettings for Opaque {}
+
+impl MemorySettings for Opaque {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
+    }
+}
 
 gang_types::string_enum! {
     /// Names one sandbox plugin by its section key.
