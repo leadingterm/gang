@@ -8,14 +8,13 @@
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gang_config::{ActionsConfig, SiblingHistoryTuning};
-use gang_types::{Bytes, Percent};
+use gang_types::Percent;
 
 /// Buckets of the log2 histograms: bucket `0` for values under `1000`, bucket `i` for
 /// `1000 * 2^(i - 1) <= v < 1000 * 2^i`.
@@ -448,24 +447,6 @@ impl SketchKey {
     }
 }
 
-/// Names the action family: `<target> (<mnemonic>)`, `mnemonic <mnemonic>` or `command <digest>`.
-impl fmt::Display for SketchKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Target {
-                target,
-                mnemonic: Some(mnemonic),
-            } => write!(formatter, "{target} ({mnemonic})"),
-            Self::Target {
-                target,
-                mnemonic: None,
-            } => formatter.write_str(target),
-            Self::Mnemonic { mnemonic } => write!(formatter, "mnemonic {mnemonic}"),
-            Self::Command { digest } => write!(formatter, "command {digest}"),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SiblingKey {
     package: Option<Arc<str>>,
@@ -855,18 +836,6 @@ impl MemoryDemand {
             self.kb < usable_kb
         } else {
             self.kb <= usable_kb
-        }
-    }
-}
-
-/// `100GiB`, or `more than 100GiB` for a kill peak.
-impl fmt::Display for MemoryDemand {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let size = Bytes::kib(self.kb);
-        if self.killed {
-            write!(formatter, "more than {size}")
-        } else {
-            write!(formatter, "{size}")
         }
     }
 }
@@ -2136,8 +2105,6 @@ mod tests {
         };
         assert!(!killed.fits(60), "killed at the capacity: it needs more");
         assert!(killed.fits(61));
-        assert_eq!(killed.to_string(), "more than 60KiB");
-        assert_eq!(measured.to_string(), "60KiB");
     }
 
     fn policy(headroom_percent: u64, percentile: u8, classes: Vec<SizeClass>) -> Policy {

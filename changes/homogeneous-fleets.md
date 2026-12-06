@@ -5,9 +5,8 @@
 
 ### Changed
 
-- An action whose measured memory exceeds the observed usable memory of every candidate fleet is refused with `FAILED_PRECONDITION`, naming the action, its memory, the largest fleet and the fix, instead of being clamped onto a worker it does not fit and OOM-killed.
-  A kill peak counts as needing more than the memory it was killed at. An action is refused only against observed fleet sizes, never against a configured estimate.
-  Other actions, and queued actions refitted from new history, narrow their candidates to the fleets that hold their measured memory; a queued action that no fleet holds fails with the same error.
+- Admission, and the refit of queued actions from new history, narrow an action's candidate fleets to those whose usable memory holds its learned memory (ADR-70).
+  A kill peak counts as needing more than the memory it was killed at. When no fleet holds the demand, every candidate stays and the reservation is clamped at the largest usable ceiling: learned demand never refuses or fails an action.
 
 ### Upgrade notes
 

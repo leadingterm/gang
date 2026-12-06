@@ -125,8 +125,6 @@ pub enum TerminalFailure {
     },
     /// Resource kill could not escalate further.
     Escalation(EscalationFailure),
-    /// A queued action's refreshed history measured more memory than any candidate fleet holds.
-    MemoryExceedsFleets(crate::fitting::MemoryExceedsFleets),
     /// An unretryable worker failure, or the last one after exhausting `max_job_retries`.
     Worker(Arc<WorkerFailure>),
     /// The rootfs the action is pinned to is served by no fleet any more: the last worker that

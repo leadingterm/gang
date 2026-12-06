@@ -5,8 +5,8 @@
 //! 1. Validate original client properties against the current capacity catalog.
 //! 2. Compute `QoS` CPU weight and optional gate-tier audit marker.
 //! 3. Look up learned resource reservations from [`ResourceSketch`] (or cold-start defaults).
-//! 4. Narrow the admitted fleets to those whose usable memory holds the measured demand, refusing
-//!    the action when none does (ADR-70), and fit reservations to them.
+//! 4. Narrow the admitted fleets to those whose usable memory holds the learned demand, keeping
+//!    them all when none does (ADR-70), and fit reservations to them.
 //! 5. Deduplicate (with priority promotion) or insert into [`Operations`] and [`OperationQueue`].
 
 use std::collections::BTreeMap;
@@ -20,8 +20,8 @@ use thiserror::Error;
 
 use crate::capacity::CapacityCatalog;
 use crate::fitting::{
-    ClientFloors, LearnedBounds, MemoryExceedsFleets, ValidatedProperties, fit_reservation,
-    fleets_holding, lookup_bounded_history, validate_properties,
+    ClientFloors, LearnedBounds, ValidatedProperties, fit_reservation, fleets_holding,
+    lookup_bounded_history, validate_properties,
 };
 use crate::operations::{
     AdmitError, AdmitOutcome, NewOperation, Now, OperationKey, Operations, canonical_platform_key,
@@ -124,17 +124,11 @@ pub struct AdmissionContext<'a> {
 }
 
 /// Errors returned by [`admit_action`].
-#[derive(Debug, Clone, PartialEq, Eq, Error, gang_types::Fix)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AdmissionError {
     /// No declared fleet accepts the client's original platform properties or floors.
     #[error("no fleet accepts this action: {0}")]
     Refused(Refusal),
-    /// The action family's measured memory demand exceeds the observed usable memory per
-    /// instance of every candidate fleet (ADR-70), so no worker can run it without being
-    /// OOM-killed.
-    #[error(transparent)]
-    #[fix(source)]
-    MemoryExceedsFleets(MemoryExceedsFleets),
     /// Registry insertion failed due to duplicate operation name or slab exhaustion.
     #[error(transparent)]
     Registry(#[from] AdmitError),
@@ -146,9 +140,8 @@ pub enum AdmissionError {
 ///
 /// # Errors
 ///
-/// Returns [`AdmissionError::Refused`] when no declared fleet satisfies the request,
-/// [`AdmissionError::MemoryExceedsFleets`] when the action's measured memory fits no candidate
-/// fleet, or [`AdmissionError::Registry`] on duplicate operation name or slab exhaustion.
+/// Returns [`AdmissionError::Refused`] when no declared fleet satisfies the request, or
+/// [`AdmissionError::Registry`] on duplicate operation name or slab exhaustion.
 pub fn admit_action(
     request: AdmissionRequest,
     now: Now,
@@ -182,13 +175,7 @@ pub fn admit_action(
         LearnedBounds::for_candidates(catalog, &validated),
     );
 
-    let candidates = fleets_holding(
-        capacity,
-        validated.candidates,
-        learned.memory_demand,
-        &history_key,
-    )
-    .map_err(AdmissionError::MemoryExceedsFleets)?;
+    let candidates = fleets_holding(catalog, validated.candidates, learned.memory_demand);
 
     let fit = fit_reservation(
         catalog,

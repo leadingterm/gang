@@ -1,16 +1,13 @@
 //! Catalog admission validation, `ADR-14` fleet fitting, configured minima enforcement, and
 //! authoritative physical-memory fitting (`§5.3`).
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use gang_config::{ColdStartTuning, DiskMinReservation, MinReservation};
 use gang_types::{
-    ActionResources, Bytes, Fix, FleetCatalog, FleetSet, NetworkRequest, Refusal, property,
+    ActionResources, Bytes, FleetCatalog, FleetSet, NetworkRequest, Refusal, property,
 };
-use thiserror::Error;
 
-use crate::capacity::CapacityCatalog;
 use crate::sketch::{MemoryDemand, ResourceSketch, SketchKey};
 
 /// Immutable original client resource floors extracted at admission time.
@@ -95,50 +92,19 @@ pub(crate) struct LearnedReservation {
     pub(crate) memory_demand: MemoryDemand,
 }
 
-/// An action family whose measured memory demand no candidate fleet can hold (ADR-70).
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error(
-    "action {family} needs {demand} of memory; fleet {fleet}, its largest candidate, has {usable} usable per instance"
-)]
-pub struct MemoryExceedsFleets {
-    /// The action family whose history measured the demand.
-    pub family: SketchKey,
-    /// Measured memory demand before reservation headroom.
-    pub demand: MemoryDemand,
-    /// Observed usable memory per instance of the largest candidate fleet.
-    pub usable: Bytes,
-    /// Name of that fleet.
-    pub fleet: String,
-}
-
-impl Fix for MemoryExceedsFleets {
-    fn fix(&self) -> Option<Cow<'static, str>> {
-        Some(Cow::Owned(format!(
-            "raise the instance size of fleet {} or reduce the action's memory",
-            self.fleet
-        )))
-    }
-}
-
-/// Narrows `candidates` to the fleets whose usable memory per instance holds a measured memory
-/// `demand` (ADR-70). When none does, the candidates stay as they are while any of them is still
-/// sized by its configured estimate, which may be low: only observed sizes refuse an action.
-///
-/// # Errors
-///
-/// Returns [`MemoryExceedsFleets`] for `family`, naming the largest candidate, when every
-/// candidate is sized from observation and none holds the demand.
+/// Narrows `candidates` to the fleets whose usable memory per instance holds a learned memory
+/// `demand`, keeping every candidate when none does (ADR-70). Learned demand never refuses an
+/// action: fitting then clamps it at the largest candidate's usable ceiling, and only a kill at
+/// that ceiling ends the operation.
+#[must_use]
 pub(crate) fn fleets_holding(
-    capacity: &CapacityCatalog,
+    catalog: &FleetCatalog,
     candidates: FleetSet,
     demand: MemoryDemand,
-    family: &SketchKey,
-) -> Result<FleetSet, MemoryExceedsFleets> {
+) -> FleetSet {
     let mut holding = FleetSet::EMPTY;
-    let mut largest: Option<(usize, u64)> = None;
     for fleet in candidates {
-        let usable_kb = capacity
-            .current()
+        let usable_kb = catalog
             .fleets()
             .get(fleet)
             .and_then(|properties| properties.capacity(property::MEMORY_KB))
@@ -146,28 +112,12 @@ pub(crate) fn fleets_holding(
         if demand.fits(usable_kb) {
             holding.insert(fleet);
         }
-        if largest.is_none_or(|(_, largest_kb)| usable_kb > largest_kb) {
-            largest = Some((fleet, usable_kb));
-        }
     }
-    if !holding.is_empty() {
-        return Ok(holding);
+    if holding.is_empty() {
+        candidates
+    } else {
+        holding
     }
-    let observed = capacity.memory_observed();
-    if candidates.iter().any(|fleet| !observed.contains(fleet)) {
-        return Ok(candidates);
-    }
-    let (fleet, usable_kb) = largest.unwrap_or_default();
-    Err(MemoryExceedsFleets {
-        family: family.clone(),
-        demand,
-        usable: Bytes::kib(usable_kb),
-        fleet: capacity
-            .current()
-            .fleets()
-            .get(fleet)
-            .map_or_else(String::new, |properties| properties.name().to_owned()),
-    })
 }
 
 /// Computes the millicore reservation implied by an explicit `cpu_count` and optional

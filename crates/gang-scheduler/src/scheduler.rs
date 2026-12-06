@@ -277,7 +277,6 @@ impl Scheduler {
         key: &crate::sketch::SketchKey,
         now: Now,
         completed: Option<OperationKey>,
-        out: &mut Effects,
     ) {
         let Some(entry) = self
             .learned
@@ -299,19 +298,11 @@ impl Scheduler {
             if op.stage != OperationStage::Queued || completed == Some(operation) {
                 continue;
             }
-            let candidates = match crate::fitting::fleets_holding(
-                &self.capacity,
+            let candidates = crate::fitting::fleets_holding(
+                self.capacity.current(),
                 op.candidates,
                 shaped.memory_demand,
-                key,
-            ) {
-                Ok(candidates) => candidates,
-                Err(shortfall) => {
-                    let failure = TerminalFailure::MemoryExceedsFleets(shortfall);
-                    self.fail_queued(operation, failure, out);
-                    continue;
-                }
-            };
+            );
             self.operations
                 .narrow_candidates(operation, candidates, &mut self.queue);
             let Some(op) = self.operations.get(operation) else {
@@ -372,21 +363,6 @@ impl Scheduler {
             };
             self.apply_live_fit(operation, fit);
         }
-    }
-
-    /// Fails a queued operation that no candidate fleet can run any more.
-    fn fail_queued(
-        &mut self,
-        operation: OperationKey,
-        failure: TerminalFailure,
-        out: &mut Effects,
-    ) {
-        if !self.operations.complete(operation, &mut self.queue) {
-            return;
-        }
-        let publish = PublishEvent::Failed { operation, failure };
-        self.cleanup_terminal_publish(&publish);
-        self.push_publish(publish, out);
     }
 
     fn apply_live_fit(&mut self, operation: OperationKey, fit: crate::fitting::FittedPlan) {
@@ -803,7 +779,7 @@ impl Scheduler {
                             (update.memory.get() > 0).then_some(update.memory.get().div_ceil(1024)),
                             now.wall.as_unix_millis() / 1000,
                         );
-                    self.refresh_live_siblings(&key, now, None, out);
+                    self.refresh_live_siblings(&key, now, None);
                 }
                 let cleared_hold = self
                     .workers
@@ -1545,7 +1521,7 @@ impl Scheduler {
         if !executed.usage.wall_time.is_zero()
             && let Some(key) = history_key
         {
-            self.refresh_live_siblings(&key, now, Some(op_key), out);
+            self.refresh_live_siblings(&key, now, Some(op_key));
         }
         self.timers.disarm(TimerSubject::Ack(attempt_key));
         if !self
@@ -3070,7 +3046,7 @@ mod tests {
     }
 
     #[test]
-    fn new_memory_history_narrows_or_fails_a_queued_sibling() {
+    fn new_memory_history_narrows_a_queued_sibling_and_never_fails_it() {
         for fleets in [
             vec![fleet_props("small", 64, None)],
             vec![
@@ -3119,26 +3095,16 @@ mod tests {
             );
             let op = sched.operations().get(sibling).expect("sibling");
             if single {
-                let expected = TerminalFailure::MemoryExceedsFleets(crate::MemoryExceedsFleets {
-                    family: crate::SketchKey::for_attempt(Some("//app:bin"), Some("Rustc"), ""),
-                    demand: crate::MemoryDemand {
-                        kb: 100 * 1024 * 1024,
-                        killed: false,
-                    },
-                    usable: Bytes::gib(64),
-                    fleet: "small".to_owned(),
-                });
                 assert!(
-                    out.iter().any(|effect| matches!(
-                        effect,
-                        Effect::NotifyWatchers {
-                            operation,
-                            event: OperationUpdate::Failed(failure),
-                        } if *operation == sibling && *failure == expected
-                    )),
-                    "the queued sibling fails with the admission reason: {out:?}"
+                    !op.stage.is_terminal(),
+                    "learned demand never fails an operation"
                 );
-                assert!(op.stage.is_terminal());
+                assert_eq!(op.candidates.iter().collect::<Vec<_>>(), [0]);
+                assert_eq!(
+                    op.reservation.memory,
+                    Bytes::gib(64),
+                    "clamped at the only fleet's usable ceiling"
+                );
             } else {
                 assert_eq!(op.stage, OperationStage::Queued);
                 assert_eq!(op.candidates.iter().collect::<Vec<_>>(), [1]);
@@ -3148,7 +3114,7 @@ mod tests {
     }
 
     #[test]
-    fn a_demand_no_fleet_holds_keeps_the_candidates_while_one_is_estimated() {
+    fn a_demand_no_fleet_holds_keeps_every_candidate() {
         let cat = FleetCatalog::try_new(vec![
             fleet_props("estimated", 8, None),
             fleet_props("observed", 32, None),
@@ -3194,7 +3160,7 @@ mod tests {
         assert_eq!(
             op.candidates.iter().collect::<Vec<_>>(),
             [0, 1],
-            "with an estimate-sized candidate, a demand no fleet holds narrows nothing"
+            "a demand no fleet holds narrows nothing"
         );
     }
 
@@ -3793,29 +3759,6 @@ mod tests {
         sched.operations().get(key).expect("operation").reservation
     }
 
-    /// Submits a fresh `//app:history` action named `name` and returns why admission refused it.
-    fn refuse_history_action(sched: &mut Scheduler, second: u64, name: &str) -> AdmissionError {
-        let mut request = exec_req(name, name.as_bytes(), 100);
-        request.target = Some(TargetLabel::try_new("//app:history").expect("target"));
-        match sched.execute(now(second), request, &mut Effects::new()) {
-            Err(ExecuteError::Admission(error)) => error,
-            other => panic!("expected an admission refusal, got {other:?}"),
-        }
-    }
-
-    /// The refusal of `//app:history`, killed at `peak_gib`, on fleet `fleet` of `usable`.
-    fn history_refusal(peak_gib: u64, usable: Bytes, fleet: &str) -> AdmissionError {
-        AdmissionError::MemoryExceedsFleets(crate::MemoryExceedsFleets {
-            family: crate::sketch::SketchKey::for_attempt(Some("//app:history"), Some("Rustc"), ""),
-            demand: crate::MemoryDemand {
-                kb: peak_gib * 1024 * 1024,
-                killed: true,
-            },
-            usable,
-            fleet: fleet.to_owned(),
-        })
-    }
-
     /// Registers a worker of `mem_gib` usable memory in `fleet`.
     fn register_memory_worker(sched: &mut Scheduler, fleet: &str, seed: u8, mem_gib: u64) {
         let instance = format!("i-{fleet}-{seed}");
@@ -3875,86 +3818,84 @@ mod tests {
     }
 
     #[test]
-    fn fleet_shrink_below_measured_history_refuses_it_and_keeps_history() {
+    fn fleet_shrink_bounds_the_fit_and_keeps_history() {
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
         let mut sched = make_scheduler(&cat, default_policy());
         let (key, second) = seed_memory_history(&mut sched, 64);
-        sched
-            .register(
-                now(second),
-                worker_reg("small", "i-smaller", 1, 16_000, 4, 100),
-                &mut Effects::new(),
-            )
-            .expect("smaller worker");
+        register_memory_worker(&mut sched, "small", 1, 4);
+        let fitted = fit_history_action(&mut sched, second, "operations/shrunk");
         assert_eq!(
-            refuse_history_action(&mut sched, second, "operations/shrunk"),
-            history_refusal(64, Bytes::gib(4), "small"),
-            "a 64 GiB family must not be clamped onto a 4 GiB worker"
+            fitted.memory,
+            Bytes::gib(4),
+            "admitted at the smaller worker's ceiling, not refused"
         );
         assert_history_keeps_peak(&mut sched, &key, second, 64);
     }
 
     #[test]
-    fn history_above_every_fleet_is_refused_with_a_fix() {
-        use gang_types::Fix as _;
-
-        let cat = FleetCatalog::try_new(vec![fleet_props("small", 64, None)]).expect("catalog");
-        let mut sched = make_scheduler(&cat, default_policy());
-        let (_, second) = seed_memory_history(&mut sched, 100);
-        register_memory_worker(&mut sched, "small", 1, 64);
-        let error = refuse_history_action(&mut sched, second, "operations/too-large");
-        assert_eq!(error, history_refusal(100, Bytes::gib(64), "small"));
+    fn a_mnemonic_kill_floor_above_every_fleet_admits_at_the_ceiling() {
+        // A 127 GiB kill floor on a target-less, mnemonic-level key must not refuse every
+        // TestRunner action for the history window: learned demand never refuses (ADR-70). The
+        // floor's release after a success at the ceiling is asserted where it lands (#217).
+        let mut sched = make_scheduler(&arm_catalog(63), default_policy());
+        sched
+            .register(now(1), large_worker("i-large", 1), &mut Effects::new())
+            .expect("large worker");
+        let key = crate::sketch::SketchKey::for_attempt(None, Some("TestRunner"), "");
+        let second = sched.policy().actions.history_window.get().as_secs() + 10;
+        assert!(sched.learned.histories_mut().resource_mut().observe(
+            key,
+            &crate::sketch::Observation {
+                peak_memory_kb: 127 * 1024 * 1024,
+                killed_peak_memory_kb: Some(127 * 1024 * 1024),
+                killed: true,
+                now_s: second,
+                ..crate::sketch::Observation::default()
+            },
+        ));
+        let mut request = exec_req("operations/test-runner", b"test-runner", 100);
+        request.target = None;
+        request.mnemonic = Some(Mnemonic::try_new("TestRunner").expect("mnemonic"));
+        let operation = sched
+            .execute(now(second), request, &mut Effects::new())
+            .expect("admitted, not refused");
+        let reservation = sched.operations().get(operation).expect("op").reservation;
         assert_eq!(
-            error.to_string(),
-            "action //app:history (Rustc) needs more than 100GiB of memory; fleet small, its \
-             largest candidate, has 64GiB usable per instance"
+            reservation.memory,
+            Bytes::mib(125_460),
+            "fitted at the 122.52 GiB usable ceiling"
         );
         assert_eq!(
-            error.fix().as_deref(),
-            Some("raise the instance size of fleet small or reduce the action's memory")
+            reservation.cpu_millicores, 8_000,
+            "physical capacity reserves the whole worker's CPU"
         );
-        assert!(sched.operations().is_empty(), "nothing was queued");
     }
 
     #[test]
-    fn only_an_observed_fleet_size_refuses_history() {
-        let cat = FleetCatalog::try_new(vec![fleet_props("small", 64, None)]).expect("catalog");
-        let mut sched = make_scheduler(&cat, default_policy());
-        let (_, second) = seed_memory_history(&mut sched, 100);
-        let fitted = fit_history_action(&mut sched, second, "operations/estimated");
-        assert_eq!(
-            fitted.memory,
-            Bytes::gib(64),
-            "a fleet sized by its configured estimate clamps rather than refuses"
-        );
-        register_memory_worker(&mut sched, "small", 1, 64);
-        assert_eq!(
-            refuse_history_action(&mut sched, second, "operations/observed"),
-            history_refusal(100, Bytes::gib(64), "small")
-        );
-    }
-
-    #[test]
-    fn a_kill_at_the_usable_memory_needs_more_and_a_measured_peak_there_fits() {
-        let cat = FleetCatalog::try_new(vec![fleet_props("small", 64, None)]).expect("catalog");
-        let mut killed = make_scheduler(&cat, default_policy());
-        register_memory_worker(&mut killed, "small", 1, 60);
-        let (_, second) = seed_memory_history(&mut killed, 60);
-        assert_eq!(
-            refuse_history_action(&mut killed, second, "operations/killed"),
-            history_refusal(60, Bytes::gib(60), "small"),
-            "a family killed at its usable-clamped reservation must not be readmitted there"
-        );
-
-        let mut measured = make_scheduler(&cat, default_policy());
-        register_memory_worker(&mut measured, "small", 1, 60);
-        let (_, second) = record_memory_history(&mut measured, 60, None);
-        let fitted = fit_history_action(&mut measured, second, "operations/measured");
-        assert_eq!(
-            fitted.memory,
-            Bytes::gib(60),
-            "a measured 60 GiB peak ran on this worker"
-        );
+    fn a_kill_at_a_fleets_usable_memory_narrows_to_a_larger_fleet() {
+        let cat = FleetCatalog::try_new(vec![
+            fleet_props("small", 64, None),
+            fleet_props("large", 128, None),
+        ])
+        .expect("catalog");
+        for (killed, candidates) in [(true, vec![1]), (false, vec![0, 1])] {
+            let mut sched = make_scheduler(&cat, default_policy());
+            register_memory_worker(&mut sched, "small", 1, 60);
+            register_memory_worker(&mut sched, "large", 2, 128);
+            let killed_peak = killed.then_some(60 * 1024 * 1024);
+            let (_, second) = record_memory_history(&mut sched, 60, killed_peak);
+            let mut request = exec_req("operations/narrowed", b"narrowed", 100);
+            request.target = Some(TargetLabel::try_new("//app:history").expect("target"));
+            let operation = sched
+                .execute(now(second), request, &mut Effects::new())
+                .expect("admitted");
+            let op = sched.operations().get(operation).expect("op");
+            assert_eq!(
+                op.candidates.iter().collect::<Vec<_>>(),
+                candidates,
+                "a kill at 60 GiB needs more than the 60 GiB fleet; a measured 60 GiB fits it"
+            );
+        }
     }
 
     #[test]
@@ -4009,7 +3950,7 @@ mod tests {
     }
 
     #[test]
-    fn restored_history_above_every_fleet_is_refused_and_kept_unchanged() {
+    fn restored_history_is_bounded_at_fit_and_kept_unchanged() {
         let large =
             FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("large catalog");
         let mut source = make_scheduler(&large, default_policy());
@@ -4022,11 +3963,8 @@ mod tests {
         restored
             .restore_learned_history(now(second).wall, &records)
             .expect("restore");
-        register_memory_worker(&mut restored, "small", 1, 4);
-        assert_eq!(
-            refuse_history_action(&mut restored, second, "operations/restored-small"),
-            history_refusal(64, Bytes::gib(4), "small")
-        );
+        let fitted = fit_history_action(&mut restored, second, "operations/restored-small");
+        assert_eq!(fitted.memory, Bytes::gib(4), "admitted at the ceiling");
         assert_history_keeps_peak(&mut restored, &key, second, 64);
     }
 
@@ -4077,7 +4015,7 @@ mod tests {
     }
 
     #[test]
-    fn a_family_killed_above_every_fleet_is_refused_and_keeps_its_history() {
+    fn repeated_memory_kills_keep_learning_and_fitting_within_capacity() {
         for cause in [KillCause::Oom, KillCause::MemoryPressure] {
             let cat =
                 FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
@@ -4090,72 +4028,54 @@ mod tests {
                     &mut out,
                 )
                 .expect("worker");
-            let op = sched
-                .execute(
-                    now(2),
-                    exec_req("operations/kill-0", b"kill-0", 100),
-                    &mut out,
-                )
-                .expect("execute");
-            let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
-            assert!(sched.operations().get(op).expect("op").reservation.memory <= Bytes::gib(60));
-            sched.on_worker(
-                now(2),
-                worker,
-                WorkerEvent::Executed(WorkerExecuted {
-                    attempt_id: attempt_id.clone(),
-                    usage: AttemptUsage {
-                        peak_memory: Some(Bytes::gib(122)),
-                        ..AttemptUsage::default()
-                    },
-                    kill: Some(cause),
-                    side_channel_memory_failure: false,
-                    deadline_exceeded: false,
-                }),
-                &mut out,
-            );
-            sched.on_worker(
-                now(2),
-                worker,
-                WorkerEvent::Completed(WorkerCompleted {
-                    attempt_id,
-                    status: CompletionStatus::Ok,
-                    execution_timestamps: None,
-                }),
-                &mut out,
-            );
-            let key = crate::SketchKey::for_attempt(Some("//app:bin"), Some("Rustc"), "");
-            let entry = sched
-                .learned
-                .histories_mut()
-                .resource_mut()
-                .lookup(&key, 3)
-                .expect("learned");
-            assert_eq!(
-                entry.killed_peak_memory_kb,
-                Bytes::gib(122).get() / 1024,
-                "history keeps the measured kill peak"
-            );
-            let refused = sched.execute(
-                now(3),
-                exec_req("operations/kill-1", b"kill-1", 100),
-                &mut out,
-            );
-            assert_eq!(
-                refused,
-                Err(ExecuteError::Admission(
-                    AdmissionError::MemoryExceedsFleets(crate::MemoryExceedsFleets {
-                        family: key,
-                        demand: crate::MemoryDemand {
-                            kb: Bytes::gib(122).get() / 1024,
-                            killed: true,
+            for index in 0..4 {
+                out.clear();
+                let name = format!("operations/kill-{index}");
+                let op = sched
+                    .execute(
+                        now(2 + index),
+                        exec_req(&name, name.as_bytes(), 100),
+                        &mut out,
+                    )
+                    .expect("execute");
+                let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
+                assert!(
+                    sched.operations().get(op).expect("op").reservation.memory <= Bytes::gib(60)
+                );
+                sched.on_worker(
+                    now(2 + index),
+                    worker,
+                    WorkerEvent::Executed(WorkerExecuted {
+                        attempt_id: attempt_id.clone(),
+                        usage: AttemptUsage {
+                            peak_memory: Some(Bytes::gib(122)),
+                            ..AttemptUsage::default()
                         },
-                        usable: Bytes::gib(60),
-                        fleet: "small".to_owned(),
-                    })
-                )),
-                "{cause:?}: a family measured above every worker is never placed to be killed"
-            );
+                        kill: Some(cause),
+                        side_channel_memory_failure: false,
+                        deadline_exceeded: false,
+                    }),
+                    &mut out,
+                );
+                let sketch = sched.learned.histories_mut().resource_mut();
+                let key = crate::SketchKey::for_attempt(Some("//app:bin"), Some("Rustc"), "");
+                let entry = sketch.lookup(&key, 2 + index).expect("learned");
+                assert_eq!(
+                    entry.killed_peak_memory_kb,
+                    Bytes::gib(122).get() / 1024,
+                    "history keeps the measured kill peak; only the fit is bounded"
+                );
+                sched.on_worker(
+                    now(2 + index),
+                    worker,
+                    WorkerEvent::Completed(WorkerCompleted {
+                        attempt_id,
+                        status: CompletionStatus::Ok,
+                        execution_timestamps: None,
+                    }),
+                    &mut out,
+                );
+            }
         }
     }
 

@@ -84,9 +84,6 @@ fn failure_bytes(update: &OperationUpdate) -> usize {
         OperationUpdate::Failed(TerminalFailure::Escalation(failure)) => {
             failure.action.as_str().len()
         }
-        OperationUpdate::Failed(TerminalFailure::MemoryExceedsFleets(failure)) => {
-            failure.fleet.capacity()
-        }
         _ => 0,
     }
 }

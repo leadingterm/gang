@@ -77,8 +77,6 @@ pub struct CapacityCatalog {
     /// Fleets whose observed usable memory spreads below [`Self::memory_mismatch`], rebuilt by
     /// every refresh.
     memory_mismatches: FleetSet,
-    /// Fleets whose sizing memory an observed instance type sets, rebuilt by every refresh.
-    memory_observed: FleetSet,
     revision: u64,
 }
 
@@ -105,7 +103,6 @@ impl CapacityCatalog {
             vcpu_mismatches: FleetSet::EMPTY,
             memory_mismatch,
             memory_mismatches: FleetSet::EMPTY,
-            memory_observed: FleetSet::EMPTY,
             revision: 0,
         }
     }
@@ -135,18 +132,11 @@ impl CapacityCatalog {
         self.vcpu_mismatches
     }
 
-    /// Fleets whose observed instance types differ in usable memory by more than one nominal
-    /// size spreads (ADR-69). Their workers keep serving and the minimum still sizes them.
+    /// Fleets whose smallest observed usable memory is below `[scaling] capacity_mismatch_percent`
+    /// of their largest (ADR-69). Their workers keep serving and the minimum still sizes them.
     #[must_use]
     pub const fn memory_mismatches(&self) -> FleetSet {
         self.memory_mismatches
-    }
-
-    /// Fleets whose sizing memory comes from an observed instance type rather than the configured
-    /// estimate ([`InstanceCapacities::memory_observed`]).
-    #[must_use]
-    pub const fn memory_observed(&self) -> FleetSet {
-        self.memory_observed
     }
 
     /// Returns the current physical capacities and effective ceilings for `fleet`.
@@ -227,7 +217,6 @@ impl CapacityCatalog {
         let mut changed = false;
         self.vcpu_mismatches = FleetSet::EMPTY;
         self.memory_mismatches = FleetSet::EMPTY;
-        self.memory_observed = FleetSet::EMPTY;
         for (fleet, capacities) in self.fleets.iter_mut().enumerate() {
             let connected = self
                 .connected
@@ -243,9 +232,6 @@ impl CapacityCatalog {
             }
             if capacities.memory_mismatch(self.memory_mismatch) {
                 self.memory_mismatches.insert(fleet);
-            }
-            if capacities.memory_observed() {
-                self.memory_observed.insert(fleet);
             }
         }
         if changed {
