@@ -12,7 +12,15 @@ use serde::Deserialize;
 
 use crate::errors::RunError;
 
-/// One `tofu` contract: a root under `sources` and the test file to run in it.
+/// Which test files one `tofu test` invocation runs.
+pub enum TestSelection {
+    /// One test file, relative to the root.
+    File(PathBuf),
+    /// Every test file of the root in a single invocation, so they share one configuration tree.
+    AllFiles,
+}
+
+/// One `tofu` contract: a root under `sources` and the test files to run in it.
 pub struct Contract {
     /// The `tofu` binary. Must be absolute, because the steps run in the staged root.
     pub tofu: PathBuf,
@@ -22,8 +30,8 @@ pub struct Contract {
     pub sources: PathBuf,
     /// Root directory, relative to `sources`.
     pub root: PathBuf,
-    /// Test file, relative to the root.
-    pub test_file: PathBuf,
+    /// The test files that one `tofu test` invocation runs.
+    pub tests: TestSelection,
     /// Optional absolute runfile containing test expectations.
     pub test_expectations: Option<PathBuf>,
     /// New test-only `*_test.tf` and `*_override.tf` files copied into the staged root.
@@ -61,13 +69,16 @@ impl Contract {
     /// Stages `sources` into `work` and runs the contract steps in order.
     ///
     /// `work` must exist and be writable. The staged copy of the root lives at
-    /// `work/<root>`, so the steps never write into `sources`.
+    /// `work/<root>`, so the steps never write into `sources`. [`TestSelection::AllFiles`]
+    /// runs every test file in one `tofu test` invocation; it cannot check expectations.
     ///
     /// # Errors
     ///
     /// Returns [`RunError::Stage`] when the sources cannot be copied, [`RunError::MissingRoot`]
-    /// or [`RunError::MissingTestFile`] when the staged tree lacks them, and the step errors
-    /// when a step cannot start, exits unsuccessfully or writes to stderr where it must not.
+    /// when the staged tree lacks the root, [`RunError::MissingTestFile`] when the selected
+    /// test files are absent, [`RunError::Evidence`] when `AllFiles` is combined with test
+    /// expectations, and the step errors when a step cannot start, exits unsuccessfully or
+    /// writes to stderr where it must not.
     pub fn run(&self, work: &Path) -> Result<(), RunError> {
         stage(&self.sources, work)?;
 
@@ -77,10 +88,10 @@ impl Contract {
                 root: self.root.clone(),
             });
         }
-        if !root.join(&self.test_file).is_file() {
-            return Err(RunError::MissingTestFile {
-                path: self.test_file.clone(),
-            });
+        if let TestSelection::File(file) = &self.tests
+            && !root.join(file).is_file()
+        {
+            return Err(RunError::MissingTestFile { path: file.clone() });
         }
         stage_root_overlays(&root, &self.root_overlays)?;
 
@@ -102,9 +113,16 @@ impl Contract {
         validate.args(["validate", "-no-color"]);
         checked(Step::Validate, validate)?;
 
-        let mut test = self.command(&root);
+        match &self.tests {
+            TestSelection::File(file) => self.run_test_file(&root, file),
+            TestSelection::AllFiles => self.run_all_test_files(&root),
+        }
+    }
+
+    fn run_test_file(&self, root: &Path, file: &Path) -> Result<(), RunError> {
+        let mut test = self.command(root);
         let mut filter = OsString::from("-filter=");
-        filter.push(&self.test_file);
+        filter.push(file);
         test.args(["test", "-no-color"]);
         if let Some(path) = &self.test_expectations {
             let contents = fs::read(path).map_err(|source| RunError::ReadExpectations {
@@ -113,7 +131,7 @@ impl Contract {
             })?;
             let expectations: Expectations = serde_json::from_slice(&contents)
                 .map_err(|source| RunError::ParseExpectations { source })?;
-            self.check_plan_dependencies(&root, &expectations.plan_dependencies)?;
+            self.check_plan_dependencies(root, &expectations.plan_dependencies)?;
             test.args(["-verbose", "-json"]).arg(filter);
             let output = test.output().map_err(|source| RunError::Spawn {
                 step: Step::Test,
@@ -123,7 +141,7 @@ impl Contract {
             let diagnostics = report_events(
                 &output.stdout,
                 &mut io::stdout().lock(),
-                &self.test_file,
+                file,
                 &expectations,
             );
             if !output.status.success() {
@@ -136,8 +154,8 @@ impl Contract {
                 return Err(RunError::Stderr { step: Step::Test });
             }
             diagnostics?;
-            validate_plans(&output.stdout, &self.test_file, &expectations)?;
-            validate_state(&output.stdout, &self.test_file, &expectations)?;
+            validate_plans(&output.stdout, file, &expectations)?;
+            validate_state(&output.stdout, file, &expectations)?;
             if let Some(retention) = &expectations.retention {
                 println!(
                     "Verified expected retention: forced-replacement plans and final managed SSM addresses (not cleanup-forget enumeration):"
@@ -151,6 +169,20 @@ impl Contract {
             test.arg(filter);
             unchecked(Step::Test, test)
         }
+    }
+
+    fn run_all_test_files(&self, root: &Path) -> Result<(), RunError> {
+        if self.test_expectations.is_some() {
+            return Err(evidence("test expectations need a single test file"));
+        }
+        if !has_test_files(&root.join("tests"))? {
+            return Err(RunError::MissingTestFile {
+                path: PathBuf::from("tests"),
+            });
+        }
+        let mut test = self.command(root);
+        test.args(["test", "-no-color"]);
+        unchecked(Step::Test, test)
     }
 
     fn check_plan_dependencies(
@@ -294,6 +326,31 @@ fn evidence(reason: impl Into<String>) -> RunError {
     RunError::Evidence {
         reason: reason.into(),
     }
+}
+
+/// Whether `dir` is a directory holding at least one `*.tftest.hcl` file.
+fn has_test_files(dir: &Path) -> Result<bool, RunError> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    let entries = fs::read_dir(dir).map_err(|source| RunError::Stage {
+        source,
+        path: dir.to_path_buf(),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| RunError::Stage {
+            source,
+            path: dir.to_path_buf(),
+        })?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.ends_with(".tftest.hcl"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Validate JSON lines without ever including resource values in diagnostics.
@@ -977,7 +1034,7 @@ mod tests {
             provider_mirror: cwd.join(mirror),
             sources: cwd.join(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"),
             root: PathBuf::from(root),
-            test_file: PathBuf::from("tests/greeting.tftest.hcl"),
+            tests: TestSelection::File(PathBuf::from("tests/greeting.tftest.hcl")),
             test_expectations: None,
             root_overlays: Vec::new(),
         }
@@ -986,6 +1043,13 @@ mod tests {
     fn run(root: &str) -> Result<(), RunError> {
         let work = tempfile::tempdir().expect("work directory");
         contract(root).run(work.path())
+    }
+
+    fn run_all(root: &str) -> Result<(), RunError> {
+        let work = tempfile::tempdir().expect("work directory");
+        let mut contract = contract(root);
+        contract.tests = TestSelection::AllFiles;
+        contract.run(work.path())
     }
 
     #[test]
@@ -1089,6 +1153,49 @@ mod tests {
                     ..
                 })
             ),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn all_files_run_with_file_level_overrides_isolated() {
+        let result = run_all("infra/leaky");
+        assert!(result.is_ok(), "got {result:?}");
+    }
+
+    #[test]
+    fn all_files_fail_when_a_file_fails() {
+        let result = run_all("infra/failing");
+        assert!(
+            matches!(
+                result,
+                Err(RunError::Failed {
+                    step: Step::Test,
+                    ..
+                })
+            ),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn all_files_require_test_files() {
+        let result = run_all("infra/untested");
+        assert!(
+            matches!(result, Err(RunError::MissingTestFile { .. })),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn all_files_reject_expectations() {
+        let mut contract = contract("infra/passing");
+        contract.tests = TestSelection::AllFiles;
+        contract.test_expectations = Some(PathBuf::from("/nonexistent/expectations.json"));
+        let work = tempfile::tempdir().expect("work directory");
+        let result = contract.run(work.path());
+        assert!(
+            matches!(result, Err(RunError::Evidence { .. })),
             "got {result:?}"
         );
     }

@@ -8,7 +8,7 @@ case "$GUARD_SCRIPT" in
 esac
 
 run_case() {
-  local name=$1 coverage=$2 expected=$3 aliases=$4
+  local name=$1 coverage=$2 expected=$3 aliases=$4 isolation=${5:-present}
   local dir="$TEST_TMPDIR/$name" command_path status
   mkdir -p "$dir/tools" "$dir/infra/example/tests" "$dir/bin"
   cp "$guard" "$dir/tools/check-opentofu-tests.sh"
@@ -33,6 +33,9 @@ case "$2" in
   "kind('_opentofu_contract_test rule', attr(test_file, '^root\\.tftest\\.hcl$', //infra/example:*))")
     printf '%s\n' root >>"$FAKE_CALLS"
     if [[ $FAKE_COVERAGE == both ]]; then printf '%s\n' '//infra/example:root_contract'; fi ;;
+  "kind('_opentofu_contract_test rule', attr(tags, 'opentofu_isolation', //infra/example:*))")
+    printf '%s\n' isolation >>"$FAKE_CALLS"
+    if [[ $FAKE_ISOLATION == present ]]; then printf '%s\n' '//infra/example:example_isolation'; fi ;;
   *) printf 'unexpected Bazel query: %s\n' "$2" >&2; exit 91 ;;
 esac
 BAZEL
@@ -40,7 +43,7 @@ BAZEL
   if [[ $aliases == yes ]]; then
     ln -s chosen-bazel "$dir/bin/bazelisk"
   fi
-  if PATH="$dir/bin" BAZEL="$dir/bin/chosen-bazel" FAKE_CALLS="$dir/calls" FAKE_INVOCATIONS="$dir/invocations" FAKE_COVERAGE="$coverage" \
+  if PATH="$dir/bin" BAZEL="$dir/bin/chosen-bazel" FAKE_CALLS="$dir/calls" FAKE_INVOCATIONS="$dir/invocations" FAKE_COVERAGE="$coverage" FAKE_ISOLATION="$isolation" \
     "$dir/tools/check-opentofu-tests.sh" >"$dir/out" 2>"$dir/err"; then
     status=0
   else
@@ -55,16 +58,17 @@ BAZEL
     printf '%s: uncovered root test was accepted\n' "$name" >&2
     exit 1
   fi
-  local nested=0 root=0 call
+  local nested=0 root=0 isolated=0 call
   while IFS= read -r call; do
     case "$call" in
       nested) nested=$((nested + 1)) ;;
       root) root=$((root + 1)) ;;
+      isolation) isolated=$((isolated + 1)) ;;
       *) printf '%s: unexpected call record\n' "$name" >&2; exit 1 ;;
     esac
   done <"$dir/calls"
-  if [[ $expected == success && ( $nested != 1 || $root != 1 ) ]]; then
-    printf '%s: expected both files queried once, got nested=%s root=%s\n' "$name" "$nested" "$root" >&2
+  if [[ $expected == success && ( $nested != 1 || $root != 1 || $isolated != 1 ) ]]; then
+    printf '%s: expected both files and the isolation test queried once, got nested=%s root=%s isolation=%s\n' "$name" "$nested" "$root" "$isolated" >&2
     exit 1
   fi
   if [[ $expected == failure && $root != 1 ]]; then
@@ -81,6 +85,11 @@ BAZEL
 case "${GUARD_CASE:-all}" in
   override) run_case override both success no ;;
   root) run_case uncovered nested failure yes; run_case covered both success yes ;;
-  all) run_case override both success no; run_case uncovered nested failure yes; run_case covered both success yes ;;
+  isolation) run_case unisolated both failure yes missing ;;
+  all)
+    run_case override both success no
+    run_case uncovered nested failure yes
+    run_case covered both success yes
+    run_case unisolated both failure yes missing ;;
   *) printf 'unknown GUARD_CASE: %s\n' "$GUARD_CASE" >&2; exit 2 ;;
 esac

@@ -2,8 +2,9 @@
 //!
 //! Bazel starts the binary in the runfiles workspace. It reads `OPENTOFU_TOFU` and
 //! `OPENTOFU_PROVIDER_MIRROR` (made absolute against the current directory), and
-//! `OPENTOFU_ROOT` (relative to the sources directory) and `OPENTOFU_TEST_FILE` (relative to the
-//! root). The current directory holds the `infra/` tree. `OPENTOFU_TEST_EXPECTATIONS`, when set,
+//! `OPENTOFU_ROOT` (relative to the sources directory). `OPENTOFU_TEST_FILE`, relative to the root,
+//! selects one test file; when it is unset, every test file of the root runs in one invocation.
+//! The current directory holds the `infra/` tree. `OPENTOFU_TEST_EXPECTATIONS`, when set,
 //! names a JSON runfile resolved against that directory. `OPENTOFU_ROOT_OVERLAYS`, when set,
 //! is a JSON array of test-only configuration runfiles copied into the disposable root.
 //! The work directory is a fresh directory under `TEST_TMPDIR`, removed when the run ends.
@@ -13,7 +14,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use opentofu_runner::{Contract, RunError};
+use opentofu_runner::{Contract, RunError, TestSelection};
 
 fn main() -> ExitCode {
     match run() {
@@ -49,12 +50,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
     }
     let cwd = env::current_dir()?;
+    let tests = match env::var_os("OPENTOFU_TEST_FILE") {
+        Some(file) => TestSelection::File(file.into()),
+        None => TestSelection::AllFiles,
+    };
     let contract = Contract {
         tofu: cwd.join(required("OPENTOFU_TOFU")?),
         provider_mirror: cwd.join(required("OPENTOFU_PROVIDER_MIRROR")?),
         sources: cwd.clone(),
         root: required("OPENTOFU_ROOT")?.into(),
-        test_file: required("OPENTOFU_TEST_FILE")?.into(),
+        tests,
         test_expectations: env::var_os("OPENTOFU_TEST_EXPECTATIONS").map(|path| cwd.join(path)),
         root_overlays: env::var_os("OPENTOFU_ROOT_OVERLAYS")
             .map(|paths| {
