@@ -1,5 +1,3 @@
-load("//bazel/opentofu:defs.bzl", "opentofu_contract_test")
+load("//bazel/opentofu:defs.bzl", "opentofu_module_tests")
 
-opentofu_contract_test(
-    name = "storage_contract",
-)
+opentofu_module_tests()

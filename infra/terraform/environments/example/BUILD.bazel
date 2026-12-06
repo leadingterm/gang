@@ -1,7 +1,6 @@
-load("//bazel/opentofu:defs.bzl", "opentofu_contract_test")
+load("//bazel/opentofu:defs.bzl", "opentofu_module_tests")
 
-opentofu_contract_test(
-    name = "example_contract",
+opentofu_module_tests(
     root_overlays = ["tests/release_override.tf"],
     deps = [
         ".terraform.lock.hcl",
