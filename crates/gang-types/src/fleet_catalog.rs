@@ -64,13 +64,13 @@ impl ColumnRule {
 }
 
 /// Returns a fleet's limit when it lowers the requested minimum.
-fn lowered_limit(limits: &[(u64, FleetSet)], fleet: usize, requested: Option<u64>) -> Option<u64> {
+fn lowered_limit(limits: &[(u64, FleetSet)], fleet: usize, requested: u64) -> Option<u64> {
     let limit = limits
         .iter()
         .rev()
         .find(|(_, mask)| mask.contains(fleet))?
         .0;
-    requested.is_none_or(|value| value > limit).then_some(limit)
+    (requested > limit).then_some(limit)
 }
 
 /// Adds a fleet index to the mask for a value.
@@ -334,22 +334,24 @@ impl FleetCatalog {
         }
     }
 
-    /// Fits minimum requests to an admitted fleet, preserving all exact matches.
+    /// Fits minimum requests to an admitted fleet, preserving all exact matches. `exact` names
+    /// the requested value of each exact key and `minimum` the requested amount of each minimum
+    /// key.
     ///
     /// An accepting fleet wins in preference order. Otherwise the fleet lowering the fewest
     /// minimum keys wins, then the one with the smallest sum of relative shortfalls, then
     /// preference order. Each term is rounded down to units of 2^-64, distinguishing different
-    /// limits on one key; equal rounded sums go to preference order. A non-numeric lowered value
-    /// contributes one.
+    /// limits on one key; equal rounded sums go to preference order.
     pub fn fit<'r>(
         &self,
         admitted: FleetSet,
-        request: impl Fn(&str) -> Option<&'r str>,
+        exact: impl Fn(&str) -> Option<&'r str>,
+        minimum: impl Fn(&str) -> Option<u64>,
     ) -> Option<Fit> {
         let mut considered = admitted & self.all;
         for column in &self.columns {
             if matches!(&column.rule, ColumnRule::Exact(_))
-                && let Some(value) = request(column.key)
+                && let Some(value) = exact(column.key)
             {
                 considered &= column.rule.mask(value);
             }
@@ -359,15 +361,12 @@ impl FleetCatalog {
             let ColumnRule::Minimum(limits) = &column.rule else {
                 continue;
             };
-            let Some(value) = request(column.key) else {
+            let Some(requested) = minimum(column.key) else {
                 continue;
             };
-            let requested = value.parse::<u64>().ok();
             for fleet in considered {
                 if let Some(limit) = lowered_limit(limits, fleet, requested) {
-                    let term = requested.map_or(1_u128 << 64, |value| {
-                        (u128::from(value - limit) << 64) / u128::from(value)
-                    });
+                    let term = (u128::from(requested - limit) << 64) / u128::from(requested);
                     let score = &mut scores[fleet];
                     score.0 = score.0.saturating_add(1);
                     score.1 = score.1.saturating_add(term);
@@ -383,8 +382,7 @@ impl FleetCatalog {
                 let ColumnRule::Minimum(limits) = &column.rule else {
                     return None;
                 };
-                let requested = request(column.key)?.parse::<u64>().ok();
-                lowered_limit(limits, fleet, requested).map(|limit| (column.key, limit))
+                lowered_limit(limits, fleet, minimum(column.key)?).map(|limit| (column.key, limit))
             })
             .collect();
         Some(Fit { fleet, lowered })
@@ -435,6 +433,20 @@ mod tests {
         }
     }
 
+    /// Fits `pairs` to `admitted`, passing each numeric value as a minimum amount.
+    fn fit(
+        catalog: &FleetCatalog,
+        admitted: FleetSet,
+        pairs: &[(&'static str, &'static str)],
+    ) -> Option<Fit> {
+        catalog.fit(admitted, request(pairs), |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value.parse().ok())
+        })
+    }
+
     fn set(indices: &[usize]) -> FleetSet {
         FleetSet::try_from_indices(indices.iter().copied()).expect("indices in range")
     }
@@ -472,7 +484,7 @@ mod tests {
             catalog.accepting(request(&[(property::ACTION_ENVIRONMENT, "host:test")])),
             set(&[0, 1, 2])
         );
-        assert!(catalog.fit(set(&[0, 1, 2]), &wrong).is_some());
+        assert!(catalog.fit(set(&[0, 1, 2]), &wrong, |_| None).is_some());
     }
 
     #[test]
@@ -851,7 +863,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            catalog.fit(admitted, request(&[("cpu_count", "8")])),
+            fit(&catalog, admitted, &[("cpu_count", "8")]),
             Some(Fit {
                 fleet: 1,
                 lowered: vec![("cpu_count", 2)],
@@ -972,14 +984,14 @@ mod tests {
     #[test]
     fn fit_selects_first_accepting_admitted_fleet() {
         assert_eq!(
-            catalog().fit(set(&[1, 2]), request(&[("cpu_count", "4")])),
+            fit(&catalog(), set(&[1, 2]), &[("cpu_count", "4")]),
             Some(Fit {
                 fleet: 1,
                 lowered: vec![]
             })
         );
         assert_eq!(
-            catalog().fit(set(&[0, 1]), request(&[("capacity", "reserved")])),
+            fit(&catalog(), set(&[0, 1]), &[("capacity", "reserved")]),
             None
         );
     }
@@ -988,21 +1000,14 @@ mod tests {
     fn fit_lowers_to_admitted_limit_and_breaks_ties_by_preference() {
         let catalog = catalog();
         assert_eq!(
-            catalog.fit(set(&[0, 1, 2]), request(&[("cpu_count", "20")])),
+            fit(&catalog, set(&[0, 1, 2]), &[("cpu_count", "20")]),
             Some(Fit {
                 fleet: 0,
                 lowered: vec![("cpu_count", 8)]
             })
         );
         assert_eq!(
-            catalog.fit(set(&[2]), request(&[("cpu_count", "20")])),
-            Some(Fit {
-                fleet: 2,
-                lowered: vec![("cpu_count", 4)]
-            })
-        );
-        assert_eq!(
-            catalog.fit(set(&[2]), request(&[("cpu_count", "many")])),
+            fit(&catalog, set(&[2]), &[("cpu_count", "20")]),
             Some(Fit {
                 fleet: 2,
                 lowered: vec![("cpu_count", 4)]
@@ -1018,9 +1023,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            catalog.fit(
+            fit(
+                &catalog,
                 set(&[0, 1]),
-                request(&[("cpu_count", "20"), ("memory_kb", "10000000")])
+                &[("cpu_count", "20"), ("memory_kb", "10000000")]
             ),
             Some(Fit {
                 fleet: 1,
@@ -1037,7 +1043,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            catalog.fit(set(&[0, 1]), request(&[("memory_kb", "35232154")])),
+            fit(&catalog, set(&[0, 1]), &[("memory_kb", "35232154")]),
             Some(Fit {
                 fleet: 1,
                 lowered: vec![("memory_kb", 33_554_432)],
@@ -1053,7 +1059,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            catalog.fit(set(&[0, 1]), request(&[("cpu_millicores", "19200")])),
+            fit(&catalog, set(&[0, 1]), &[("cpu_millicores", "19200")]),
             Some(Fit {
                 fleet: 1,
                 lowered: vec![("cpu_millicores", 16000)],
@@ -1069,7 +1075,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            catalog.fit(set(&[0, 1]), request(&[("cpu_millicores", "8710000")])),
+            fit(&catalog, set(&[0, 1]), &[("cpu_millicores", "8710000")]),
             Some(Fit {
                 fleet: 1,
                 lowered: vec![("cpu_millicores", 8000)],
@@ -1089,9 +1095,10 @@ mod tests {
         // 8_388_608 / 100_000_000_000, exceeding the CPU fleet's advantage
         // of 4 / 8_710_000, so its shortfall sum is smaller at Q64.64 precision.
         assert_eq!(
-            catalog.fit(
+            fit(
+                &catalog,
                 set(&[0, 1]),
-                request(&[("cpu_count", "8710000"), ("memory_kb", "100000000000")]),
+                &[("cpu_count", "8710000"), ("memory_kb", "100000000000")],
             ),
             Some(Fit {
                 fleet: 1,
@@ -1119,12 +1126,13 @@ mod tests {
             },
         ]);
         assert_eq!(
-            catalog.fit(
+            fit(
+                &catalog,
                 set(&[0, 1]),
-                request(&[
+                &[
                     ("first_minimum", "18446744073709551615"),
                     ("second_minimum", "18446744073709551614"),
-                ]),
+                ],
             ),
             Some(Fit {
                 fleet: 0,
@@ -1137,9 +1145,10 @@ mod tests {
     #[test]
     fn fit_lists_all_lowered_keys_in_declaration_order() {
         assert_eq!(
-            catalog().fit(
+            fit(
+                &catalog(),
                 set(&[2]),
-                request(&[("memory_kb", "99999999"), ("cpu_count", "20")]),
+                &[("memory_kb", "99999999"), ("cpu_count", "20")],
             ),
             Some(Fit {
                 fleet: 2,

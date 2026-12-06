@@ -410,18 +410,22 @@ pub fn fit_reservation(
     let fit_disk_kb =
         clamp_disk_to_largest(catalog, eligible, fit_mem_kb, desired.disk.get() / 1024);
 
-    let cpu_str = (desired.cpu_millicores > 0 || floors.cpu_millicores.is_some())
-        .then(|| desired.cpu_millicores.to_string());
-    let mem_str = (fit_mem_kb > 0 || floors.memory_kb.is_some()).then(|| fit_mem_kb.to_string());
-    let disk_str = (fit_disk_kb > 0 || floors.disk_kb.is_some()).then(|| fit_disk_kb.to_string());
+    let cpu = (desired.cpu_millicores > 0 || floors.cpu_millicores.is_some())
+        .then_some(desired.cpu_millicores);
+    let memory_kb = (fit_mem_kb > 0 || floors.memory_kb.is_some()).then_some(fit_mem_kb);
+    let disk_kb = (fit_disk_kb > 0 || floors.disk_kb.is_some()).then_some(fit_disk_kb);
 
     let fit = catalog
-        .fit(eligible, |key| match key {
-            property::CPU_MILLICORES => cpu_str.as_deref(),
-            property::MEMORY_KB => mem_str.as_deref(),
-            property::DISK_KB => disk_str.as_deref(),
-            _ => selectors.get(key).map(String::as_str),
-        })
+        .fit(
+            eligible,
+            |key| selectors.get(key).map(String::as_str),
+            |key| match key {
+                property::CPU_MILLICORES => cpu,
+                property::MEMORY_KB => memory_kb,
+                property::DISK_KB => disk_kb,
+                _ => None,
+            },
+        )
         .ok_or(Refusal::Combination)?;
 
     let (mut fitted_cpu, mut fitted_mem_kb, mut fitted_disk_kb) = apply_lowered(
