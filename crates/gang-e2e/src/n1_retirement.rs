@@ -1,7 +1,9 @@
-//! Real published `NativeV1` workers against the managed retirement controller.
+//! Retirement across mixed releases, qualified in both directions through one scripted provider.
 //!
-//! The published N-1 worker retires through the irreversible acknowledgment its release
-//! negotiates (ADR-67); the controller has no other retirement path.
+//! A worker retires through the irreversible acknowledgment its release negotiates (ADR-67); the
+//! controller has no other retirement path. The candidate controller must retire a published
+//! N-1 worker (upgrade), and the published N-1 controller must retire a candidate worker
+//! (rollback, or a handoff in progress).
 
 use std::fs;
 use std::path::Path;
@@ -10,10 +12,11 @@ use std::time::{Duration, Instant};
 use gang_types::health::CLIENT_REROUTE_BOUND;
 
 use crate::check::Check;
+use crate::cluster::{adapt_fleet, adapt_local_plugins, adapt_server, copy_local_fields};
 use crate::errors::{E2eError, Result};
 use crate::gang_cli::GangCli;
 use crate::issuer::{AUDIENCE, TestIssuer};
-use crate::n1_fleet::{CURRENT, Fleet, Mode, PREVIOUS};
+use crate::n1_fleet::{Fleet, KEPT, Mode, RETIRING};
 use crate::process::Supervised;
 use crate::settings::DeploymentInputs;
 use crate::stack::Stack;
@@ -27,18 +30,61 @@ const RETIREMENTS: &str = "gang.control.worker.retirements";
 /// Counter of worker sessions a managed controller admitted without retirement negotiation.
 const UNSUPPORTED: &str = "gang.control.worker.retirement_unsupported";
 
-/// Requires exactly one acknowledged retirement and no worker that cannot be retired.
+/// One of the two releases of the mixed fleet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Release {
+    /// The published N-1 release.
+    Previous,
+    /// The release under qualification.
+    Candidate,
+}
+
+impl Release {
+    const fn other(self) -> Self {
+        match self {
+            Self::Previous => Self::Candidate,
+            Self::Candidate => Self::Previous,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Previous => "published N-1",
+            Self::Candidate => "candidate",
+        }
+    }
+}
+
+/// The `gang` binaries of the two releases.
+#[derive(Clone, Copy)]
+struct Binaries<'a> {
+    previous: &'a Path,
+    candidate: &'a Path,
+}
+
+impl<'a> Binaries<'a> {
+    const fn of(self, release: Release) -> &'a Path {
+        match release {
+            Release::Previous => self.previous,
+            Release::Candidate => self.candidate,
+        }
+    }
+}
+
+/// Requires exactly one acknowledged retirement and, when `controller` exports it, no worker
+/// that cannot be retired.
 ///
 /// The controller retires only workers that negotiated irreversible retirement, so a session
-/// admitted without negotiation is a qualification failure on its own.
-fn verify_retirement(log: &str) -> Result<()> {
+/// admitted without negotiation is a qualification failure on its own. The published release
+/// predates the unsupported-session counter, so its absence proves nothing.
+fn verify_retirement(log: &str, controller: Release) -> Result<()> {
     let acknowledged = metric(log, RETIREMENTS, "ack");
     if acknowledged != Some(1) {
         return Err(E2eError::system(format!(
             "the ack retirement counter is {acknowledged:?}, expected Some(1)"
         )));
     }
-    if log.contains(UNSUPPORTED) {
+    if controller == Release::Candidate && log.contains(UNSUPPORTED) {
         return Err(E2eError::system(
             "a worker was admitted without retirement negotiation",
         ));
@@ -57,28 +103,30 @@ pub(crate) fn qualify(
         .ok_or_else(|| E2eError::system("N-1 retirement requires the published pair"))?
         .previous;
     let fixture = ReleaseFixture::read(&previous.fixture)?;
-    [Mode::ScaleIn, Mode::Replace]
+    let binaries = Binaries {
+        previous: &previous.binary,
+        candidate: &inputs.gang,
+    };
+    let variant = Variant {
+        sandbox: Sandbox::Bwrap,
+        ..*variant
+    };
+    let cases = [Release::Candidate, Release::Previous]
         .into_iter()
-        .map(|mode| {
-            let variant = Variant {
-                sandbox: Sandbox::Bwrap,
-                ..*variant
-            };
-            let stack = Stack::create(inputs, &variant, Transport::Tls, issuer)?;
-            run(
-                &stack,
-                issuer,
-                &previous.binary,
-                &inputs.gang,
-                &fixture,
-                mode,
-            )
-            .map_err(|error| {
+        .flat_map(|controller| [Mode::ScaleIn, Mode::Replace].map(|mode| (controller, mode)));
+    cases
+        .map(|(controller, mode)| {
+            let mut controller_inputs = inputs.clone();
+            controller_inputs.gang = binaries.of(controller).to_path_buf();
+            let stack = Stack::create(&controller_inputs, &variant, Transport::Tls, issuer)?;
+            run(&stack, issuer, controller, binaries, &fixture, mode).map_err(|error| {
                 E2eError::system(format!(
-                    "N-1 {mode:?}: {}\nserver log: {}\nN-1 worker log: {}\nreplacement log: {}",
+                    "{} controller, {} worker, {mode:?}: {}\nserver log: {}\nretiring worker log: {}\nreplacement log: {}",
+                    controller.name(),
+                    controller.other().name(),
                     gang_types::error_chain(&error),
                     log_tail(&stack.placement().server_log()),
-                    log_tail(&stack.placement().root().join("previous.log")),
+                    log_tail(&stack.placement().root().join("retiring.log")),
                     log_tail(&stack.placement().root().join("replacement.log")),
                 ))
             })
@@ -86,24 +134,37 @@ pub(crate) fn qualify(
         .collect()
 }
 
+/// Runs one retirement scenario: `controller` serves the fleet over the scripted provider and
+/// retires a worker of the other release, beside a replacement of its own release in
+/// [`Mode::Replace`].
 fn run(
     stack: &Stack<'_>,
     issuer: &TestIssuer,
-    previous: &Path,
-    candidate: &Path,
+    controller: Release,
+    binaries: Binaries<'_>,
     fixture: &ReleaseFixture,
     mode: Mode,
 ) -> Result<Check> {
+    let retiring = controller.other();
     let path = stack.placement().config_file();
     let staged = fs::read_to_string(&path).map_err(E2eError::io("reading the staged config"))?;
-    let mut controller: toml::Table = toml::from_str(&staged).map_err(template_error)?;
-    let fleet = first_fleet(&mut controller)?;
+    // The staged configuration is the candidate's; the published release reads its own shape.
+    let worker_config = |release: Release| match release {
+        Release::Previous => fixture.local_config.as_str(),
+        Release::Candidate => staged.as_str(),
+    };
+    let mut config: toml::Table = match controller {
+        Release::Candidate => toml::from_str(&staged).map_err(template_error)?,
+        Release::Previous => previous_controller(&fixture.local_config, &staged)?,
+    };
+    let fleet = first_fleet(&mut config)?;
     let name = required_string(fleet, "name")?.to_owned();
     let isa = required_string(fleet, "isa")?.to_owned();
-    let old = worker_template(&fixture.local_config, fleet)?;
+    let retiring_template = worker_template(worker_config(retiring), fleet)?;
+    let replacement_template = worker_template(worker_config(controller), fleet)?;
     let cloud = Fleet::start(name.clone(), isa, mode, issuer)?;
-    configure_controller(&mut controller, issuer, mode)?;
-    write_config(&path, &controller)?;
+    configure_controller(&mut config, issuer, mode)?;
+    write_config(&path, &config)?;
     let mut server = stack.gang_cli().server();
     crate::cluster::configure_fake_aws(&mut server);
     let endpoint = format!("http://{}", cloud.address());
@@ -113,16 +174,23 @@ fn run(
         .env("GANG_LOG", "info,gang_engine::worker_service=debug");
     stack.start_server_command(server)?;
 
-    let mut previous_worker =
-        spawn_worker(stack, previous, &old, &cloud, &name, PREVIOUS, "previous")?;
+    let mut retiring_worker = spawn_worker(
+        stack,
+        binaries.of(retiring),
+        &retiring_template,
+        &cloud,
+        &name,
+        RETIRING,
+        "retiring",
+    )?;
     let mut replacement = if matches!(mode, Mode::Replace) {
         Some(spawn_worker(
             stack,
-            candidate,
-            &staged,
+            binaries.of(controller),
+            &replacement_template,
             &cloud,
             &name,
-            CURRENT,
+            KEPT,
             "replacement",
         )?)
     } else {
@@ -134,20 +202,65 @@ fn run(
         cloud.converge_safety()?;
     }
     cloud.await_retirement(RETIREMENT_TIMEOUT)?;
-    previous_worker.wait_within(TIMEOUT, "provider-controlled N-1 worker exit")?;
+    retiring_worker.wait_within(TIMEOUT, "provider-controlled retiring worker exit")?;
     if let Some(replacement) = &mut replacement
         && replacement.has_exited()?
     {
-        return Err(E2eError::system("the current-generation worker exited"));
+        return Err(E2eError::system("the replacement worker exited"));
     }
     stack.terminate_server(TIMEOUT)?;
     let log = fs::read_to_string(&server_log)
         .map_err(E2eError::io("reading exported retirement metrics"))?;
-    verify_retirement(&log)?;
+    verify_retirement(&log, controller)?;
     Ok(Check::passed(format!(
-        "published N-1 worker: {mode:?} settled over NativeV1, then provider tagged, detached and terminated exactly the admitted N-1 member; desired={}, ack retirement metric=1",
+        "{} worker retired by the {} controller: {mode:?} settled over NativeV1, then provider tagged, detached and terminated exactly the admitted retiring member; desired={}, ack retirement metric=1",
+        retiring.name(),
+        controller.name(),
         mode.minimum(),
     )))
+}
+
+/// The published release's own local configuration, placed into the deployment `staged` describes.
+///
+/// The harness stages the candidate's configuration, which the published release need not parse;
+/// only the deployment-specific values (addresses, state paths, signer, sandbox, identity) are
+/// carried over, exactly as the rolling upgrade adapts the published controller.
+fn previous_controller(local: &str, staged: &str) -> Result<toml::Table> {
+    let local: toml::Value = toml::from_str(local).map_err(template_error)?;
+    let staged: toml::Value = toml::from_str(staged).map_err(template_error)?;
+    let mut document = local.clone();
+    adapt_local_plugins(&mut document, &local, &staged)?;
+    let root = document
+        .as_table_mut()
+        .ok_or_else(|| template_error("the published local configuration is not a table"))?;
+    adapt_fleet(root, &local, &staged)?;
+    adapt_server(root, &local, &staged)?;
+    let fleet = first_fleet(root)?;
+    let staged_fleet = staged
+        .get("fleets")
+        .and_then(toml::Value::as_array)
+        .and_then(|fleets| fleets.first())
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| template_error("missing fleet in the staged configuration"))?;
+    for key in ["name", "isa", "vcpus_per_instance", "memory_per_instance"] {
+        if let Some(value) = staged_fleet.get(key) {
+            fleet.insert(key.into(), value.clone());
+        }
+    }
+    copy_local_fields(&mut document, &staged, &[], &["listen", "worker_listen"])?;
+    copy_local_fields(&mut document, &staged, &["cache", "filesystem"], &["path"])?;
+    copy_local_fields(&mut document, &staged, &["database", "sqlite"], &["path"])?;
+    copy_local_fields(&mut document, &staged, &["server"], &["ca_pin"])?;
+    let toml::Value::Table(mut table) = document else {
+        return Err(template_error(
+            "the published local configuration is not a table",
+        ));
+    };
+    // Like the staged deployment, derive the endpoints from the placed listeners: the ports of
+    // the published local configuration belong to no deployment of this run.
+    table.remove("endpoint");
+    table.remove("worker_endpoint");
+    Ok(table)
 }
 
 fn wait_for_pause(path: &Path) -> Result<()> {
@@ -342,25 +455,156 @@ mod tests {
         format!("{noise}\nnot json\n{}\n", lines.join("\n"))
     }
 
-    #[test]
-    fn exactly_one_acknowledged_retirement_passes() {
-        assert!(verify_retirement(&log(&[export("ack", 1)])).is_ok());
+    fn unsupported() -> String {
+        format!(r#"{{"_aws":{{}},"aggregation":"counter","{UNSUPPORTED}":1}}"#)
     }
 
     #[test]
-    fn a_missing_repeated_or_other_retirement_fails() {
-        for exported in [
-            log(&[]),
-            log(&[export("ack", 2)]),
-            log(&[export("legacy", 1)]),
-        ] {
-            assert!(verify_retirement(&exported).is_err());
+    fn exactly_one_acknowledged_retirement_passes() {
+        for controller in [Release::Previous, Release::Candidate] {
+            assert!(verify_retirement(&log(&[export("ack", 1)]), controller).is_ok());
         }
     }
 
     #[test]
-    fn a_worker_admitted_without_negotiation_fails() {
-        let unsupported = format!(r#"{{"_aws":{{}},"aggregation":"counter","{UNSUPPORTED}":1}}"#);
-        assert!(verify_retirement(&log(&[export("ack", 1), unsupported])).is_err());
+    fn a_missing_repeated_or_other_retirement_fails() {
+        for controller in [Release::Previous, Release::Candidate] {
+            for exported in [
+                log(&[]),
+                log(&[export("ack", 2)]),
+                log(&[export("legacy", 1)]),
+            ] {
+                assert!(verify_retirement(&exported, controller).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_worker_admitted_without_negotiation_fails_the_candidate_controller() {
+        let exported = log(&[export("ack", 1), unsupported()]);
+        assert!(verify_retirement(&exported, Release::Candidate).is_err());
+    }
+
+    #[test]
+    fn the_published_controller_is_not_judged_by_a_counter_it_never_exports() {
+        let exported = log(&[export("ack", 1), unsupported()]);
+        assert!(verify_retirement(&exported, Release::Previous).is_ok());
+    }
+
+    const LOCAL: &str = r#"
+listen = "127.0.0.1:50051"
+endpoint = "https://127.0.0.1:50051"
+worker_listen = "127.0.0.1:9090"
+worker_endpoint = "grpcs://127.0.0.1:9090"
+[[fleets]]
+name = "local-worker-x86-64"
+isa = "x86-64"
+sandbox = "noop"
+action_environment = "host:local"
+min_instances = 0
+max_instances = 4
+vcpus_per_instance = 4
+memory_per_instance = "8GiB"
+disk_per_instance = "20GiB"
+[provisioner.local]
+state_dir = "/tmp/gang-local"
+mock_imds_listen = "127.0.0.1:16925"
+[cache.filesystem]
+path = "/tmp/gang-local/cache"
+[signer.file]
+key_file = "/tmp/gang-local/ca.key"
+[database.sqlite]
+path = "/tmp/gang-local/gang.db"
+[sandbox.noop]
+environment = "host:local"
+[sandbox.bwrap]
+root = "/etc/gang/action-rootfs"
+[server]
+transport = "tls"
+trust_domain = "gang.local"
+[identity.providers.local-workers.oidc]
+issuer_url = "http://127.0.0.1:16925"
+audience = "gang"
+[authentication.clients.token]
+providers = ["local-workers"]
+[authentication.workers.mtls]
+provider = "local-workers"
+"#;
+
+    const STAGED: &str = r#"
+listen = "127.0.0.1:41001"
+worker_listen = "127.0.0.1:41002"
+[[fleets]]
+name = "staged-fleet"
+isa = "x86-64"
+vcpus_per_instance = 2
+memory_per_instance = "6GiB"
+sandbox = "bwrap"
+action_environment = "sha256:staged"
+disk_per_instance = "2GiB"
+[provisioner.local]
+state_dir = "/placement/state"
+mock_imds_listen = "127.0.0.1:41003"
+[cache.filesystem]
+path = "/placement/cache"
+[signer.file]
+key_file = "/placement/ca.key"
+[database.sqlite]
+path = "/placement/gang.db"
+[sandbox.noop]
+environment = "host:local"
+scratch_dir = "/placement/scratch"
+[sandbox.bwrap]
+program = "/placement/bwrap"
+root = "/staged/rootfs"
+[actions.cold_start]
+memory = "1GiB"
+[server]
+transport = "tls"
+ca_pin = "signer"
+[identity.providers.local-workers.oidc]
+issuer_url = "http://127.0.0.1:41003"
+audience = "gang"
+[identity.providers.e2e.oidc]
+issuer_url = "http://127.0.0.1:41004"
+audience = "e2e"
+[authentication.clients.token]
+providers = ["e2e"]
+"#;
+
+    fn text<'a>(value: &'a toml::Value, path: &[&str]) -> &'a str {
+        let mut value = value;
+        for key in path {
+            value = &value[*key];
+        }
+        value
+            .as_str()
+            .unwrap_or_else(|| panic!("{path:?} is not a string"))
+    }
+
+    #[test]
+    fn the_published_controller_keeps_its_own_shape_inside_the_staged_deployment() {
+        let table = toml::Value::Table(previous_controller(LOCAL, STAGED).expect("adapts"));
+        for (path, expected) in [
+            (&["listen"][..], "127.0.0.1:41001"),
+            (&["worker_listen"], "127.0.0.1:41002"),
+            (&["cache", "filesystem", "path"], "/placement/cache"),
+            (&["database", "sqlite", "path"], "/placement/gang.db"),
+            (&["signer", "file", "key_file"], "/placement/ca.key"),
+            (&["sandbox", "bwrap", "program"], "/placement/bwrap"),
+            (&["sandbox", "bwrap", "root"], "/staged/rootfs"),
+            (&["server", "ca_pin"], "signer"),
+        ] {
+            assert_eq!(text(&table, path), expected);
+        }
+        assert_eq!(text(&table["fleets"][0], &["name"]), "staged-fleet");
+        assert_eq!(text(&table["fleets"][0], &["memory_per_instance"]), "6GiB");
+        assert_eq!(text(&table["fleets"][0], &["disk_per_instance"]), "2GiB");
+        assert_eq!(text(&table, &["server", "trust_domain"]), "gang.local");
+        assert!(table.get("endpoint").is_none() && table.get("worker_endpoint").is_none());
+        assert!(
+            table.get("actions").is_none(),
+            "no candidate-only section leaks"
+        );
     }
 }

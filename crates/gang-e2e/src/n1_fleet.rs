@@ -1,4 +1,4 @@
-//! Scripted provider for the published-worker retirement qualification.
+//! Scripted provider for the mixed-version worker retirement qualification.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -19,8 +19,8 @@ use tokio::sync::Notify;
 use crate::errors::{E2eError, Result};
 use crate::issuer::{TestIssuer, TokenSpec};
 
-pub(crate) const PREVIOUS: &str = "i-00000000000000001";
-pub(crate) const CURRENT: &str = "i-00000000000000002";
+pub(crate) const RETIRING: &str = "i-00000000000000001";
+pub(crate) const KEPT: &str = "i-00000000000000002";
 const ACCOUNT: &str = "000000000000";
 const SECRET: &str = "qualification-instance-secret";
 const CONTROLLER: &str = "i-00000000000000003";
@@ -96,9 +96,9 @@ impl Fleet {
     ) -> Result<Self> {
         let mut members = BTreeMap::new();
         let version = if matches!(mode, Mode::Replace) { 1 } else { 2 };
-        members.insert(PREVIOUS, member(issuer, PREVIOUS, version)?);
+        members.insert(RETIRING, member(issuer, RETIRING, version)?);
         if matches!(mode, Mode::Replace) {
-            members.insert(CURRENT, member(issuer, CURRENT, 2)?);
+            members.insert(KEPT, member(issuer, KEPT, 2)?);
             for member in members.values_mut() {
                 member.protected = false;
             }
@@ -178,7 +178,7 @@ impl Fleet {
         if inventory.desired != expected
             || inventory.unsafe_writes != 0
             || inventory.mutations != ["mark", "detach", "mark", "terminate"]
-            || inventory.members.get(CURRENT).is_some_and(|member| {
+            || inventory.members.get(KEPT).is_some_and(|member| {
                 member.membership != Membership::Attached || !member.protected
             })
         {
@@ -188,7 +188,7 @@ impl Fleet {
             )));
         }
         if matches!(inventory.mode, Mode::Replace)
-            && inventory.protection_batches != [vec![PREVIOUS.to_owned(), CURRENT.to_owned()]]
+            && inventory.protection_batches != [vec![RETIRING.to_owned(), KEPT.to_owned()]]
         {
             return Err(E2eError::system(format!(
                 "expected one batch re-protecting both existing workers, got {:?}",
@@ -332,13 +332,13 @@ impl Inventory {
                 String::new()
             }
             "CreateTags"
-                if value("ResourceId.1") == Some(PREVIOUS)
+                if value("ResourceId.1") == Some(RETIRING)
                     && value("Tag.1.Key") == Some("gang-retirement")
                     && value("Tag.1.Value") == Some("authorized") =>
             {
                 self.members
-                    .get_mut(PREVIOUS)
-                    .ok_or("unknown N-1 worker")?
+                    .get_mut(RETIRING)
+                    .ok_or("unknown retiring worker")?
                     .marked = true;
                 self.mutations.push("mark");
                 return Ok(format!(
@@ -347,15 +347,15 @@ impl Inventory {
             }
             "DetachInstances"
                 if value("AutoScalingGroupName") == Some(group)
-                    && value("InstanceIds.member.1") == Some(PREVIOUS) =>
+                    && value("InstanceIds.member.1") == Some(RETIRING) =>
             {
                 self.detach(value("ShouldDecrementDesiredCapacity"))?;
                 "<Activities/>".into()
             }
-            "TerminateInstances" if value("InstanceId.1") == Some(PREVIOUS) => {
+            "TerminateInstances" if value("InstanceId.1") == Some(RETIRING) => {
                 self.terminate()?;
                 return Ok(format!(
-                    "<TerminateInstancesResponse xmlns=\"{EC2}\"><instancesSet><item><instanceId>{PREVIOUS}</instanceId><currentState><code>48</code><name>terminated</name></currentState></item></instancesSet></TerminateInstancesResponse>"
+                    "<TerminateInstancesResponse xmlns=\"{EC2}\"><instancesSet><item><instanceId>{RETIRING}</instanceId><currentState><code>48</code><name>terminated</name></currentState></item></instancesSet></TerminateInstancesResponse>"
                 ));
             }
             _ => return Err("unexpected provider operation or parameters"),
@@ -386,9 +386,12 @@ impl Inventory {
         if decrement_parameter != Some(if decrement { "true" } else { "false" }) {
             return Err("wrong decrement for retirement mode");
         }
-        let member = self.members.get_mut(PREVIOUS).ok_or("unknown N-1 worker")?;
+        let member = self
+            .members
+            .get_mut(RETIRING)
+            .ok_or("unknown retiring worker")?;
         if member.membership != Membership::Attached || !member.marked || !member.protected {
-            return Err("expected protected, marked, attached N-1 worker");
+            return Err("expected protected, marked, attached retiring worker");
         }
         member.membership = Membership::Detached;
         self.desired -= u32::from(decrement);
@@ -397,15 +400,21 @@ impl Inventory {
     }
 
     fn terminate(&mut self) -> Result<(), &'static str> {
-        let member = self.members.get_mut(PREVIOUS).ok_or("unknown N-1 worker")?;
+        let member = self
+            .members
+            .get_mut(RETIRING)
+            .ok_or("unknown retiring worker")?;
         if member.membership != Membership::Detached || !member.marked {
-            return Err("N-1 worker is not eligible for EC2 termination");
+            return Err("retiring worker is not eligible for EC2 termination");
         }
         pidfd_send_signal(
-            member.process.as_ref().ok_or("N-1 process not recorded")?,
+            member
+                .process
+                .as_ref()
+                .ok_or("retiring process not recorded")?,
             Signal::TERM,
         )
-        .map_err(|_| "cannot terminate the N-1 process")?;
+        .map_err(|_| "cannot terminate the retiring process")?;
         member.membership = Membership::Terminated;
         self.mutations.push("terminate");
         Ok(())

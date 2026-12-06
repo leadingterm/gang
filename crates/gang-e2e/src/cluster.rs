@@ -2297,7 +2297,7 @@ fn copy_key(target: &mut toml::Value, source: &toml::Value, key: &str) -> Result
     Ok(())
 }
 
-fn copy_local_fields(
+pub(crate) fn copy_local_fields(
     target: &mut toml::Value,
     source: &toml::Value,
     path: &[&str],
@@ -2367,7 +2367,7 @@ fn adapt_release_config(
     adapt_backends(root, services)
 }
 
-fn adapt_local_plugins(
+pub(crate) fn adapt_local_plugins(
     doc: &mut toml::Value,
     local: &toml::Value,
     staged: &toml::Value,
@@ -2461,7 +2461,7 @@ fn adapt_addresses(
     }
 }
 
-fn adapt_fleet(
+pub(crate) fn adapt_fleet(
     root: &mut toml::map::Map<String, toml::Value>,
     local: &toml::Value,
     staged: &toml::Value,
@@ -2513,7 +2513,7 @@ fn adapt_fleet(
     Ok(())
 }
 
-fn adapt_server(
+pub(crate) fn adapt_server(
     root: &mut toml::map::Map<String, toml::Value>,
     local: &toml::Value,
     staged: &toml::Value,
