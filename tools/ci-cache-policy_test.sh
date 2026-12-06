@@ -217,11 +217,24 @@ for config_case in 'fastbuild ci 2' 'fastbuild ci 4' 'opt release 2'; do
   grep -qx "default-inputs=bazel-v3-linux-x86_64-Linux-X64-$mode-default-inputs-" "$scratch/outputs"
   local_cpus=$expected_slots
   if [[ $mode == opt ]]; then local_cpus=4; fi
-  HOME="$scratch/bazel-home" BAZEL_CONFIG="$config" LOCAL_CPUS="$local_cpus" \
+  : >"$scratch/env"
+  HOME="$scratch/bazel-home" BAZEL_CONFIG="$config" LOCAL_CPUS="$local_cpus" GITHUB_ENV="$scratch/env" \
     BAZEL_DISK_CACHE="$scratch/disk" BAZEL_REPOSITORY_CACHE="$scratch/repository" \
     bash -eu -c 'mkdir() { [[ $# == 2 && $1 == -p && $2 == /tmp/zig-cache ]]; }; source "$1"' bash "$configure_body"
+  grep -qx 'ZIG_CACHE_DIR=/tmp/zig-cache' "$scratch/env"
   grep -qx "build --local_resources=cpu=$expected_slots" "$scratch/bazel-home/.bazelrc"
+  # Bazel 8's per-action /tmp hides --sandbox_writable_path, so Linux must also mount the Zig cache.
+  grep -qx 'build --sandbox_add_mount_pair=/tmp/zig-cache' "$scratch/bazel-home/.bazelrc"
+  grep -qx 'build --sandbox_writable_path=/tmp/zig-cache' "$scratch/bazel-home/.bazelrc"
 done
+: >"$scratch/bazel-home/.bazelrc"
+: >"$scratch/env"
+HOME="$scratch/bazel-home" OS=macOS BAZEL_CONFIG=ci LOCAL_CPUS=2 GITHUB_ENV="$scratch/env" \
+  BAZEL_DISK_CACHE="$scratch/disk" BAZEL_REPOSITORY_CACHE="$scratch/repository" \
+  bash -eu -c 'mkdir() { [[ $# == 2 && $1 == -p && $2 == /var/tmp/zig-cache ]]; }; source "$1"' bash "$configure_body"
+grep -qx 'ZIG_CACHE_DIR=/var/tmp/zig-cache' "$scratch/env"
+grep -qx 'build --sandbox_writable_path=/var/tmp/zig-cache' "$scratch/bazel-home/.bazelrc"
+if grep -q 'sandbox_add_mount_pair' "$scratch/bazel-home/.bazelrc"; then exit 1; fi
 install_snapshot
 for kind in root checkout-child checkout-parent home-child home-parent target-child target-parent; do
   check_darwin_guard "$kind"

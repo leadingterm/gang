@@ -180,7 +180,7 @@ jobs:
       - name: Select shard targets
         env:
           SHARD: ${{ matrix.shard }}
-        run: tools/ci-targets.sh --query --cache-probe | tools/ci-targets.sh --overrides tools/ci-queue-shards.tsv "$SHARD" 4 > "$RUNNER_TEMP/targets"
+        run: tools/ci-targets.sh --query --cache-probe | tools/ci-targets.sh "$SHARD" 4 > "$RUNNER_TEMP/targets"
       - name: Test
         timeout-minutes: 55
         run: bazel test --skip_incompatible_explicit_targets --target_pattern_file="$RUNNER_TEMP/targets" --build_event_json_file="$RUNNER_TEMP/bazel-test.bep.json" --profile="$RUNNER_TEMP/bazel-test.profile.gz"
