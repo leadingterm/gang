@@ -302,6 +302,22 @@ resource "aws_cloudwatch_metric_alarm" "worker_rollout" {
   tags                = var.tags
 }
 
+resource "aws_cloudwatch_metric_alarm" "worker_rollout_generation" {
+  for_each            = toset([for fleet in var.fleets : fleet.name])
+  alarm_name          = "${var.name}-${each.key}-worker-rollout-generation_unknown"
+  alarm_description   = "The controller could not determine the fleet's target launch generation for a whole minute, so rollout_deadline and surge_disabled are not evaluated. Check the fleet's launch template versions in /v1/state."
+  namespace           = "Gang/${var.name}"
+  metric_name         = "gang.control.worker.rollout_generation_known"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "missing"
+  dimensions          = { fleet = each.key }
+  tags                = var.tags
+}
+
 module "worker_fleet" {
   source = "../worker-fleet"
 

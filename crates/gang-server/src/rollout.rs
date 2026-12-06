@@ -19,6 +19,7 @@ pub(crate) struct Rollouts {
     checkpoints: Vec<Option<Checkpoint>>,
     surge: u32,
     overdue: Gauge<u64>,
+    generation_known: Gauge<u64>,
     stalled_instances: Vec<[Option<InstanceId>; INSTANCE_REASONS]>,
     retirements: Vec<(FleetIncarnation, Timestamp)>,
 }
@@ -61,17 +62,23 @@ impl DrainStalls {
 
 impl Rollouts {
     pub(crate) fn new(fleets: usize, surge: u16) -> Self {
+        let meter = opentelemetry::global::meter("gang.control");
         Self {
             checkpoints: (0..fleets).map(|_| None).collect(),
             surge: u32::from(surge),
-            overdue: opentelemetry::global::meter("gang.control")
+            overdue: meter
                 .u64_gauge("gang.control.worker.rollout_stalled")
+                .build(),
+            generation_known: meter
+                .u64_gauge("gang.control.worker.rollout_generation_known")
                 .build(),
             stalled_instances: vec![[None, None, None]; fleets],
             retirements: Vec::new(),
         }
     }
 
+    /// Evaluates every fleet's rollout and records, for each fleet on every pass, whether its
+    /// target generation was known; fleet-level stall samples are meaningful only while it is.
     pub(crate) async fn observe<R: ExpiringRecordPort>(
         &mut self,
         repository: &R,
@@ -79,6 +86,28 @@ impl Rollouts {
         fleets: &mut [FleetPass],
         hosted: &HostedSnapshot,
         now: Timestamp,
+    ) -> Result<(), PortError> {
+        let mut known = vec![false; fleets.len()];
+        let result = self
+            .evaluate(repository, lifecycle, fleets, hosted, now, &mut known)
+            .await;
+        for (fleet, known) in fleets.iter().zip(known) {
+            self.generation_known.record(
+                u64::from(known),
+                &[KeyValue::new("fleet", fleet.policy.name.to_string())],
+            );
+        }
+        result
+    }
+
+    async fn evaluate<R: ExpiringRecordPort>(
+        &mut self,
+        repository: &R,
+        lifecycle: &WorkerLifecycle,
+        fleets: &mut [FleetPass],
+        hosted: &HostedSnapshot,
+        now: Timestamp,
+        known: &mut [bool],
     ) -> Result<(), PortError> {
         self.retirements.clear();
         if fleets.iter().any(|fleet| {
@@ -145,6 +174,7 @@ impl Rollouts {
                 fleet.rollout = None;
                 continue;
             };
+            known[index] = true;
             let rollout = checkpoint.stall(stale, self.surge, now);
             record_fleet_stalls(&self.overdue, &fleet.policy.name, rollout.as_ref());
             let mut serving = serving_current(fleet, hosted, index);
@@ -635,6 +665,120 @@ mod tests {
             )));
         }
         assert_eq!(samples.len(), 3);
+        Ok(())
+    }
+
+    /// Two fleets with a target generation and one member each, of the given generations.
+    fn generation_fleets(
+        generations: [InstanceGeneration; 2],
+    ) -> gang_testkit::TestResult<Vec<FleetPass>> {
+        let policies = crate::test_support::fleets_of(vec![("first", 1), ("second", 1)]);
+        let mut fleets = Vec::new();
+        for ((policy, id), generation) in policies
+            .policies()
+            .iter()
+            .zip(["i-first", "i-second"])
+            .zip(generations)
+        {
+            let mut fleet = FleetPass::new(policy.clone());
+            fleet.supply.target_generation = Some(BTreeMap::new());
+            fleet.supply.instances.push(FleetInstance {
+                id: InstanceId::try_new(id)?,
+                lifecycle: InstanceLifecycle::InService,
+                launched_at: Timestamp::UNIX_EPOCH,
+                release_first: false,
+                generation,
+            });
+            fleets.push(fleet);
+        }
+        Ok(fleets)
+    }
+
+    /// Runs one pass and returns it with the `rollout_generation_known` samples it recorded.
+    async fn observe_generation_known(
+        rollouts: &mut Rollouts,
+        repository: &gang_testkit::FakeRepository,
+        fleets: &mut [FleetPass],
+    ) -> (Result<(), PortError>, Vec<(u64, Vec<KeyValue>)>) {
+        let clock = Arc::new(TestClock::default());
+        let lifecycle = WorkerLifecycle::new(
+            Arc::default(),
+            gang_testkit::fence::valid_fence(),
+            clock.clone(),
+            WorkerLifecycleConfig::default(),
+        );
+        let samples = Arc::new(Measurements::default());
+        rollouts.generation_known = Gauge::new(samples.clone());
+        let result = rollouts
+            .observe(
+                repository,
+                &lifecycle,
+                fleets,
+                &HostedSnapshot::default(),
+                clock.wall(),
+            )
+            .await;
+        let samples = samples.0.lock().clone();
+        (result, samples)
+    }
+
+    fn generation_known_series(fleets: &[FleetPass], known: u64) -> Vec<(u64, Vec<KeyValue>)> {
+        fleets
+            .iter()
+            .map(|fleet| {
+                let labels = vec![KeyValue::new("fleet", fleet.policy.name.to_string())];
+                (known, labels)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn unknown_generation_records_generation_unknown_for_every_fleet()
+    -> gang_testkit::TestResult {
+        let mut fleets = generation_fleets([InstanceGeneration::Unknown; 2])?;
+        fleets[1].supply.target_generation = None;
+        let mut rollouts = Rollouts::new(2, 1);
+        let repository = gang_testkit::FakeRepository::default();
+        let (result, samples) =
+            observe_generation_known(&mut rollouts, &repository, &mut fleets).await;
+        result?;
+        assert_eq!(samples, generation_known_series(&fleets, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retirement_read_failure_records_generation_unknown() -> gang_testkit::TestResult {
+        let mut fleets =
+            generation_fleets([InstanceGeneration::Stale, InstanceGeneration::Current])?;
+        let mut rollouts = Rollouts::new(2, 1);
+        let repository = gang_testkit::FakeRepository::default();
+        repository.fail_records(true);
+        let (result, samples) =
+            observe_generation_known(&mut rollouts, &repository, &mut fleets).await;
+        assert!(result.is_err(), "the retirement read was made to fail");
+        assert_eq!(samples, generation_known_series(&fleets, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn known_generation_records_generation_known() -> gang_testkit::TestResult {
+        let mut fleets = generation_fleets([InstanceGeneration::Current; 2])?;
+        let mut rollouts = Rollouts::new(2, 1);
+        for checkpoint in &mut rollouts.checkpoints {
+            *checkpoint = Some(Checkpoint::new(
+                &BTreeMap::new(),
+                1,
+                1,
+                Timestamp::UNIX_EPOCH,
+                Duration::from_mins(1),
+            ));
+        }
+        let repository = gang_testkit::FakeRepository::default();
+        let (result, samples) =
+            observe_generation_known(&mut rollouts, &repository, &mut fleets).await;
+        result?;
+        assert_eq!(samples, generation_known_series(&fleets, 1));
+        assert!(fleets.iter().all(|fleet| fleet.rollout.is_some()));
         Ok(())
     }
 
