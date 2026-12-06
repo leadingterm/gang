@@ -193,6 +193,7 @@ pub fn admit_action(
             target: request.target,
             mnemonic: request.mnemonic,
             candidates: validated.candidates,
+            environment: validated.environment,
             priority: request.priority,
             has_explicit_cpu_floor: validated.floors.cpu_millicores.is_some(),
             reservation: fit.reservation,
@@ -315,9 +316,15 @@ mod tests {
             name: OperationName::try_new("operations/op1").expect("name"),
             action_digest: Digest::from_bytes(b"action-1"),
             command_digest: "cmd-1".to_owned(),
-            platform_properties: [(property::ISA.to_owned(), "x86-64".to_owned())]
-                .into_iter()
-                .collect(),
+            platform_properties: [
+                (property::ISA.to_owned(), "x86-64".to_owned()),
+                (
+                    property::ACTION_ENVIRONMENT.to_owned(),
+                    "host:test".to_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
             skip_cache_lookup: false,
             do_not_cache: false,
             source: SourceId::from_identity_str("local:alice"),
@@ -358,7 +365,7 @@ mod tests {
                 (property::ISA.to_owned(), "x86-64".to_owned()),
                 (
                     property::ACTION_ENVIRONMENT.to_owned(),
-                    "host:other".to_owned(),
+                    "host:test".to_owned(),
                 ),
             ]
             .into_iter()
@@ -452,6 +459,90 @@ mod tests {
                 assert_eq!(gate_audit.is_some(), priority == 200);
             }
         }
+    }
+
+    fn request_with(name: &str, pin: Option<&str>) -> AdmissionRequest {
+        let mut platform_properties =
+            BTreeMap::from([(property::ISA.to_owned(), "x86-64".to_owned())]);
+        if let Some(pin) = pin {
+            platform_properties.insert(property::ACTION_ENVIRONMENT.to_owned(), pin.to_owned());
+        }
+        AdmissionRequest {
+            name: OperationName::try_new(name).expect("name"),
+            action_digest: Digest::from_bytes(b"same-action"),
+            command_digest: "same-command".to_owned(),
+            platform_properties,
+            skip_cache_lookup: false,
+            do_not_cache: false,
+            source: None,
+            build: None,
+            target: None,
+            mnemonic: None,
+            priority: 100,
+            initial_watchers: 1,
+        }
+    }
+
+    #[test]
+    fn a_rootfs_pin_is_part_of_the_deduplication_key() {
+        let cap = CapacityCatalog::new(catalog());
+        let actions = ActionsConfig::default();
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        let mut admit = |name: &str, pin: Option<&str>| {
+            admit_action(
+                request_with(name, pin),
+                now(1),
+                &actions,
+                &cap,
+                &mut sketch(),
+                &mut ops,
+                &mut queue,
+            )
+            .expect("admitted")
+        };
+        let AdmissionOutcome::Inserted { key: pinned, .. } =
+            admit("operations/pinned", Some("host:test"))
+        else {
+            panic!("expected insert");
+        };
+        let AdmissionOutcome::Inserted { key: unpinned, .. } = admit("operations/unpinned", None)
+        else {
+            panic!("an unpinned request is a different action key and must not deduplicate");
+        };
+        assert!(matches!(
+            admit("operations/pinned-again", Some("host:test")),
+            AdmissionOutcome::Deduplicated { key, .. } if key == pinned
+        ));
+        assert_ne!(pinned, unpinned);
+    }
+
+    #[test]
+    fn admit_action_refuses_a_rootfs_no_fleet_has() {
+        let cap = CapacityCatalog::new(catalog());
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        let error = admit_action(
+            request_with("operations/stale", Some("host:retired")),
+            now(1),
+            &ActionsConfig::default(),
+            &cap,
+            &mut sketch(),
+            &mut ops,
+            &mut queue,
+        )
+        .expect_err("a pin that no fleet reports is refused");
+        assert!(
+            matches!(
+                error,
+                AdmissionError::Refused(Refusal::Incompatible {
+                    key: property::ACTION_ENVIRONMENT,
+                    ..
+                })
+            ),
+            "{error}"
+        );
+        assert!(ops.is_empty(), "a refused request leaves no operation");
     }
 
     #[test]

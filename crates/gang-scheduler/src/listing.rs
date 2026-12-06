@@ -241,6 +241,7 @@ mod tests {
                 target: Some(TargetLabel::try_new("//pkg:target").expect("target")),
                 mnemonic: Some(Mnemonic::try_new("Link").expect("mnemonic")),
                 candidates: FleetSet::try_from_indices([0]).expect("fleet"),
+                environment: None,
                 priority,
                 has_explicit_cpu_floor: false,
                 reservation: ActionResources {

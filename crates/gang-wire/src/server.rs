@@ -42,6 +42,12 @@ pub struct Server<Login> {
     ///
     /// The client writes it into the Bazel default execution properties as `ISA=<default_isa>`.
     pub default_isa: Isa,
+    /// The action environment clients pin on their remote actions: the worker rootfs content digest
+    /// (or a `host:` assertion). The client writes it into Bazel's default execution properties and
+    /// the `GANG_ACTION_ENVIRONMENT` repository environment so it becomes part of every action key.
+    /// Omitted by servers without executors and by servers that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_environment: Option<gang_types::ActionEnvironment>,
     /// Version of the Gang server, for display; omitted by servers that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -254,11 +260,30 @@ mod tests {
     }
 
     #[test]
-    fn legacy_action_environment_is_ignored() {
+    fn action_environment_round_trips_when_present() {
         let mut value = server_value(&json!({"none": {}}));
-        value["actionEnvironment"] = json!("legacy");
-        let server: Server<Value> = serde_json::from_value(value).expect("server parses");
+        value["actionEnvironment"] = json!("host:test");
+        let server: Server<Value> = serde_json::from_value(value.clone()).expect("server parses");
+        assert_eq!(
+            server
+                .action_environment
+                .as_ref()
+                .map(gang_types::ActionEnvironment::as_str),
+            Some("host:test")
+        );
+        assert_eq!(
+            serde_json::to_value(server).expect("server serializes"),
+            value
+        );
+    }
+
+    #[test]
+    fn absent_action_environment_is_omitted() {
+        let value = server_value(&json!({"none": {}}));
+        let server: Server<Value> = serde_json::from_value(value.clone()).expect("server parses");
+        assert_eq!(server.action_environment, None);
         let serialized = serde_json::to_value(server).expect("server serializes");
         assert!(serialized.get("actionEnvironment").is_none());
+        assert_eq!(serialized, value);
     }
 }

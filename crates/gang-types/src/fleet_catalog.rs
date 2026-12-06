@@ -399,6 +399,23 @@ mod tests {
         )
     }
 
+    /// Builds an x86-64 fleet whose rootfs identity is `environment`.
+    fn fleet_in(name: &str, environment: &str) -> FleetProperties {
+        FleetProperties::new(
+            &FleetName::try_new(name).unwrap(),
+            Isa::X86_64,
+            &"bwrap",
+            &environment.parse().unwrap(),
+            Resources {
+                vcpus: 8,
+                memory: Bytes::new(16 << 30),
+                disk: Bytes::new(100 << 30),
+            },
+            &crate::FleetActionPolicy::default(),
+            [],
+        )
+    }
+
     /// Returns a request closure over `pairs`.
     fn request<'m>(
         pairs: &'m [(&'static str, &'static str)],
@@ -437,18 +454,55 @@ mod tests {
     }
 
     #[test]
-    fn old_client_labels_do_not_constrain_fleet_selection() {
-        let catalog = catalog();
-        let wrong = request(&[
-            (property::ACTION_ENVIRONMENT, "host:other"),
-            (property::ISA, "x86-64"),
-        ]);
-        assert_eq!(catalog.accepting(&wrong), set(&[0, 1]));
+    fn rootfs_pin_selects_only_fleets_with_that_identity() {
+        let catalog = FleetCatalog::try_new(vec![
+            fleet_in("old-x86", "host:old"),
+            fleet_in("new-x86", "host:new"),
+            fleet_in("new-spare", "host:new"),
+        ])
+        .unwrap();
+        for (pin, expected) in [
+            ("host:old", set(&[0])),
+            ("host:new", set(&[1, 2])),
+            ("host:other", set(&[])),
+        ] {
+            let pairs = [(property::ACTION_ENVIRONMENT, pin)];
+            assert_eq!(catalog.accepting(request(&pairs)), expected, "{pin}");
+        }
         assert_eq!(
-            catalog.accepting(request(&[(property::ACTION_ENVIRONMENT, "host:test")])),
-            set(&[0, 1, 2])
+            catalog.accepting(request(&[(property::ISA, "x86-64")])),
+            set(&[0, 1, 2]),
+            "a request without the pin is unconstrained"
         );
-        assert!(catalog.fit(set(&[0, 1, 2]), &wrong).is_some());
+        let pairs = [(property::ACTION_ENVIRONMENT, "host:new")];
+        let fit = catalog
+            .fit(set(&[0, 1, 2]), request(&pairs))
+            .expect("a fleet has the identity");
+        assert_eq!(fit.fleet, 1, "fitting preserves the pin");
+    }
+
+    #[test]
+    fn rootfs_pin_is_refused_when_no_fleet_has_it() {
+        let catalog = catalog();
+        for value in ["host:other", ""] {
+            assert_eq!(
+                catalog.admit([(property::ACTION_ENVIRONMENT, value)]),
+                Err(Refusal::Incompatible {
+                    key: property::ACTION_ENVIRONMENT,
+                    requested: value.to_owned(),
+                    fleets: vec![
+                        "spot-x86".to_owned(),
+                        "on-demand-x86".to_owned(),
+                        "arm".to_owned()
+                    ],
+                }),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            catalog.admit([(property::ACTION_ENVIRONMENT, "host:test")]),
+            Ok(set(&[0, 1, 2]))
+        );
     }
 
     #[test]
@@ -570,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn old_environment_labels_are_harmless_metadata() {
+    fn supports_workers_marker_is_the_only_harmless_metadata() {
         let catalog = catalog();
         assert_eq!(
             catalog.admit([
@@ -580,13 +634,11 @@ mod tests {
             ]),
             Ok(set(&[2]))
         );
-        for value in ["host:other", ""] {
-            assert!(
-                catalog
-                    .admit([(property::ACTION_ENVIRONMENT, value)])
-                    .is_ok()
-            );
-        }
+        assert!(
+            catalog
+                .admit([(property::ACTION_ENVIRONMENT, "host:other")])
+                .is_err()
+        );
     }
 
     #[test]
@@ -629,7 +681,7 @@ mod tests {
                 ("fleet", MatchKind::Exact),
                 ("ISA", MatchKind::Exact),
                 ("sandbox", MatchKind::Exact),
-                ("gang_action_environment", MatchKind::Ignored),
+                ("gang_action_environment", MatchKind::Exact),
                 ("cpu_count", MatchKind::Minimum),
                 ("cpu_millicores", MatchKind::Minimum),
                 ("memory_kb", MatchKind::Minimum),
@@ -769,7 +821,7 @@ mod tests {
                 (property::NETWORK, "requested"),
                 (property::ACTION_ENVIRONMENT, "host:other"),
             ])),
-            set(&[1])
+            set(&[])
         );
         assert_eq!(
             catalog.admit([("ISA", "aarch64"), ("network", "requested")]),

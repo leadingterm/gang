@@ -57,7 +57,7 @@ fn check_worker(worker: &Worker, op: &Operation) -> Result<(), Block> {
         || !worker.is_compatible()
         || worker.is_single_use_exhausted()
         || !matches!(op.stage, OperationStage::Queued)
-        || !op.candidates.contains(worker.fleet)
+        || !serves_operation(worker, op)
     {
         return Err(Block::NoFittingWorker);
     }
@@ -203,9 +203,21 @@ fn select_fleet_worker(
     best.map(|(key, _, _)| key).ok_or(blocked)
 }
 
+/// Whether `worker` may run `op`: its fleet is a candidate and, when the request pins a rootfs
+/// identity, the worker reports exactly that identity. A worker of a candidate fleet that a
+/// release left on an older rootfs keeps serving unpinned work but never receives a pinned
+/// action, so no result is keyed under a rootfs that did not produce it.
+fn serves_operation(worker: &Worker, op: &Operation) -> bool {
+    op.candidates.contains(worker.fleet)
+        && op
+            .environment
+            .as_ref()
+            .is_none_or(|pin| worker.environment.as_ref() == Some(pin))
+}
+
 fn fits_total(worker: &Worker, op: &Operation) -> bool {
     can_drain(worker)
-        && op.candidates.contains(worker.fleet)
+        && serves_operation(worker, op)
         && WorkerLedger::new(worker.ledger.capacity()).fits(op.reservation)
 }
 
@@ -855,6 +867,7 @@ mod tests {
                 candidates: FleetSet::try_from_indices(candidates.iter().copied())
                     .expect("candidates"),
                 priority,
+                environment: None,
                 has_explicit_cpu_floor: false,
                 reservation: ActionResources {
                     cpu_millicores,
@@ -2920,6 +2933,73 @@ mod tests {
         assert_eq!(assigned[0].operation, small);
         assert_eq!(queue.len(), 3);
         assert_eq!(ops.get(small).expect("op").stage, OperationStage::Running);
+    }
+
+    fn pinned_op(
+        ops: &mut Operations,
+        queue: &mut OperationQueue,
+        name: &str,
+        environment: Option<&str>,
+    ) -> OperationKey {
+        let key = admit_op(ops, queue, name, &[0], 100, 1_000, 1);
+        ops.get_mut(key).expect("operation").environment =
+            environment.map(|identity| identity.parse().expect("identity"));
+        key
+    }
+
+    fn worker_on(workers: &mut WorkerRegistry, seed: u8, environment: &str) -> WorkerKey {
+        let key = register_worker(workers, "preferred", &format!("i-{seed}"), seed, 8_000, 16);
+        workers.get_mut(key).expect("worker").environment =
+            Some(environment.parse().expect("identity"));
+        key
+    }
+
+    #[test]
+    fn pinned_actions_run_only_on_workers_with_that_rootfs() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        let old = worker_on(&mut workers, 1, "host:old");
+        let new = worker_on(&mut workers, 2, "host:new");
+
+        let pinned = pinned_op(&mut ops, &mut queue, "operations/pinned", Some("host:new"));
+        let record = ops.get(pinned).expect("operation");
+        assert!(!is_eligible(workers.get(old).expect("old"), record));
+        assert!(is_eligible(workers.get(new).expect("new"), record));
+        let placed = place_operation(pinned, &mut ops, &mut queue, &mut workers).expect("placed");
+        assert_eq!(
+            placed.worker, new,
+            "the older rootfs never takes pinned work"
+        );
+
+        let unpinned = pinned_op(&mut ops, &mut queue, "operations/unpinned", None);
+        let record = ops.get(unpinned).expect("operation");
+        assert!(
+            is_eligible(workers.get(old).expect("old"), record),
+            "an older worker keeps serving unpinned work through the rollout"
+        );
+        assert!(is_eligible(workers.get(new).expect("new"), record));
+    }
+
+    #[test]
+    fn pinned_action_waits_when_only_older_rootfs_workers_have_capacity() {
+        let cat = two_fleet_catalog();
+        let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(cat.len()).expect("queue");
+        worker_on(&mut workers, 1, "host:old");
+
+        let pinned = pinned_op(&mut ops, &mut queue, "operations/pinned", Some("host:new"));
+        assert!(place_operation(pinned, &mut ops, &mut queue, &mut workers).is_none());
+        assert_eq!(
+            ops.get(pinned).expect("operation").stage,
+            OperationStage::Queued
+        );
+
+        let current = worker_on(&mut workers, 2, "host:new");
+        let placed = place_operation(pinned, &mut ops, &mut queue, &mut workers).expect("placed");
+        assert_eq!(placed.worker, current, "only the current rootfs takes it");
     }
 
     #[test]

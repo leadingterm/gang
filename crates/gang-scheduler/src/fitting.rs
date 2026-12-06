@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use gang_config::{ColdStartTuning, DiskMinReservation, MinReservation};
 use gang_types::{
-    ActionResources, Bytes, FleetCatalog, FleetSet, NetworkRequest, Refusal, property,
+    ActionEnvironment, ActionResources, Bytes, FleetCatalog, FleetSet, NetworkRequest, Refusal,
+    property,
 };
 
 use crate::sketch::{ResourceSketch, SketchKey};
@@ -63,6 +64,9 @@ pub struct ValidatedProperties {
     pub selectors: BTreeMap<String, String>,
     /// Original client numeric resource floors.
     pub floors: ClientFloors,
+    /// The worker rootfs identity the request pins, if any; the catalog has already matched it
+    /// exactly against the candidate fleets.
+    pub environment: Option<ActionEnvironment>,
 }
 
 /// Result of fitting learned/cold-start reservations to the admitted fleet set and current
@@ -177,6 +181,9 @@ pub fn validate_properties<'a>(
         return Err(Refusal::Combination);
     }
 
+    let environment = normalized
+        .get(property::ACTION_ENVIRONMENT)
+        .and_then(|identity| identity.parse().ok());
     let selectors = normalized
         .into_iter()
         .filter(|(key, _)| {
@@ -195,6 +202,7 @@ pub fn validate_properties<'a>(
         candidates: valid_candidates,
         selectors,
         floors,
+        environment,
     })
 }
 
@@ -668,7 +676,7 @@ mod tests {
             [
                 (property::ISA, "x86-64"),
                 (property::SUPPORTS_WORKERS, "1"),
-                (property::ACTION_ENVIRONMENT, "host:legacy"),
+                (property::ACTION_ENVIRONMENT, "host:test"),
                 (property::NETWORK, "not-requested"),
                 (property::CPU_COUNT, "2"),
             ],
@@ -681,6 +689,21 @@ mod tests {
             Some("x86-64")
         );
         assert!(!validated.selectors.contains_key(property::SUPPORTS_WORKERS));
+        assert_eq!(
+            validated
+                .selectors
+                .get(property::ACTION_ENVIRONMENT)
+                .map(String::as_str),
+            Some("host:test"),
+            "a pin is an exact selector"
+        );
+        assert!(matches!(
+            validate_properties(&cat, [(property::ACTION_ENVIRONMENT, "host:legacy")]),
+            Err(Refusal::Incompatible {
+                key: property::ACTION_ENVIRONMENT,
+                ..
+            })
+        ));
         assert!(!validated.selectors.contains_key(property::NETWORK));
 
         // Requesting network restricts candidates to `x86-net`.

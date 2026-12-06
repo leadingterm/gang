@@ -94,6 +94,34 @@ fn endpoint_fix(flag: &str, source: &OptionSource) -> String {
     }
 }
 
+/// Checks the effective repository and default execution properties against the server's action
+/// environment. A server that advertises none has nothing to check.
+pub(crate) fn action_environment(gang: &Gang, options: &EffectiveOptions) -> Option<Finding> {
+    let expected = gang.info.action_environment.as_ref()?.as_str();
+    for (flag, key) in [
+        ("repo_env", "GANG_ACTION_ENVIRONMENT"),
+        (
+            "remote_default_exec_properties",
+            gang_types::property::ACTION_ENVIRONMENT,
+        ),
+    ] {
+        let actual = options
+            .values(flag)
+            .filter_map(|setting| setting.value.split_once('='))
+            .filter(|(name, _)| *name == key)
+            .map(|(_, value)| value)
+            .last();
+        if actual != Some(expected) {
+            return Some(Finding::fail(
+                Check::RemoteExecutor,
+                format!("--{flag} has a missing or stale {key}"),
+                "run gang setup and remove any conflicting Bazel overrides",
+            ));
+        }
+    }
+    None
+}
+
 /// The host part of a credential helper scope, without a leading `scheme://` or a trailing `:port`.
 fn scope_host(scope: &str) -> &str {
     let without_scheme = scope.split_once("://").map_or(scope, |(_, rest)| rest);
@@ -702,6 +730,78 @@ mod tests {
 
     fn token() -> Value {
         json!({"token": {"login": {}}})
+    }
+
+    fn info_with_environment(environment: Option<&str>) -> Server<Value> {
+        let mut value = json!({
+            "name": "server",
+            "remoteExecutor": "grpcs://exec.example.com:443",
+            "remoteCache": "grpcs://cache.example.com:443",
+            "defaultIsa": "x86-64",
+            "authentication": token(),
+        });
+        if let Some(environment) = environment {
+            value["actionEnvironment"] = json!(environment);
+        }
+        serde_json::from_value(value).expect("server parses")
+    }
+
+    #[test]
+    fn stale_or_missing_action_environment_is_rejected() {
+        let server = server();
+        let info = info_with_environment(Some("host:test"));
+        let gang = Gang {
+            server: &server,
+            info: &info,
+        };
+        let matching = [
+            (
+                "repo_env",
+                "GANG_ACTION_ENVIRONMENT=host:test",
+                OptionSource::Unknown,
+            ),
+            (
+                "remote_default_exec_properties",
+                "gang_action_environment=host:test",
+                OptionSource::Unknown,
+            ),
+        ];
+        assert!(action_environment(&gang, &options(&matching)).is_none());
+        let stale = [
+            (
+                "repo_env",
+                "GANG_ACTION_ENVIRONMENT=host:old",
+                OptionSource::Unknown,
+            ),
+            (
+                "remote_default_exec_properties",
+                "gang_action_environment=host:test",
+                OptionSource::Unknown,
+            ),
+        ];
+        for entries in [&matching[..1], &matching[1..], &stale[..]] {
+            let finding = action_environment(&gang, &options(entries))
+                .expect("stale or missing setting fails");
+            assert_eq!(finding.status, Status::Fail);
+            assert!(finding.fix.expect("fix").contains("gang setup"));
+        }
+    }
+
+    #[test]
+    fn server_without_action_environment_skips_the_check() {
+        let server = server();
+        let info = info_with_environment(None);
+        let gang = Gang {
+            server: &server,
+            info: &info,
+        };
+        let stale = [(
+            "repo_env",
+            "GANG_ACTION_ENVIRONMENT=host:old",
+            OptionSource::Unknown,
+        )];
+        assert!(action_environment(&gang, &EffectiveOptions::default()).is_none());
+        assert!(action_environment(&gang, &options(&stale)).is_none());
     }
 
     fn token_info() -> Server<Value> {

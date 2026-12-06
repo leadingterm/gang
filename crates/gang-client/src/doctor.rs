@@ -13,10 +13,10 @@ use crate::ClientOptions;
 use crate::bazel_options::{BazelProbe, EffectiveOptions};
 use crate::conflicts::find_conflicts;
 use crate::doctor_checks::{
-    Endpoint, Gang, bazel_failed, bazel_reported, clock, credential_helper, credentials,
-    credentials_not_needed, credentials_unsupported, helper_for, needs_bazel, needs_helper,
-    needs_server, remote_endpoint, remote_headers, server_failed, server_reached, tls_certificate,
-    tls_trusted,
+    Endpoint, Gang, action_environment, bazel_failed, bazel_reported, clock, credential_helper,
+    credentials, credentials_not_needed, credentials_unsupported, helper_for, needs_bazel,
+    needs_helper, needs_server, remote_endpoint, remote_headers, server_failed, server_reached,
+    tls_certificate, tls_trusted,
 };
 use crate::doctor_report::{Check, Finding, Report, Status};
 use crate::server_probe::ServerProbe;
@@ -169,6 +169,11 @@ impl<'a, B: BazelProbe, S: ServerProbe, K: Clock> Doctor<'a, B, S, K> {
                 let executor =
                     remote_endpoint(&gang, &options, Endpoint::Executor, false, &conflicts);
                 let executor_is_gang = executor.status == Status::Ok;
+                let executor = if executor_is_gang {
+                    action_environment(&gang, &options).unwrap_or(executor)
+                } else {
+                    executor
+                };
                 let cache = remote_endpoint(
                     &gang,
                     &options,

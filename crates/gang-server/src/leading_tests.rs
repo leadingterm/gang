@@ -347,6 +347,13 @@ async fn assert_promoted(
         info.remote_cache.as_str(),
         "grpc://controller.example.test:443/"
     );
+    assert_eq!(
+        info.action_environment
+            .as_ref()
+            .map(gang_types::ActionEnvironment::as_str),
+        Some("host:test"),
+        "clients learn the rootfs identity of the default fleet"
+    );
     assert_gates(controller, true).await;
     Ok(())
 }

@@ -82,11 +82,13 @@ probe(
     exec_properties = dict(EXEC_PROPERTIES, ISA = ISA, memory_kb = str(LARGE_MEMORY_KB)),
 )
 
+# The noop fleet asserts its own host environment, so the request pins that identity instead of the rootfs
+# the rc pins for every other probe (crates/gang-e2e/src/template.rs).
 probe(
     name = "sandbox_requested",
     host = True,
     script = NAMESPACES,
-    exec_properties = dict(EXEC_PROPERTIES, ISA = ISA, sandbox = REQUESTED_SANDBOX),
+    exec_properties = dict(EXEC_PROPERTIES, ISA = ISA, sandbox = REQUESTED_SANDBOX, gang_action_environment = "host:e2e"),
 )
 
 # Built together while the harness holds every pass until both are queued (crates/gang-e2e/src/fleets.rs), so
