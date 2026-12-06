@@ -32,6 +32,7 @@
 //!
 //! let mut snapshot = SchedulerSnapshot {
 //!     queued: vec![QueuedDemand {
+//!         environment: None,
 //!         candidates: FleetSet::prefix(1)?,
 //!         source: None,
 //!         resources: ActionResources::default(),

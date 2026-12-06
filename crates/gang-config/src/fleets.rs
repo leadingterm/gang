@@ -272,14 +272,11 @@ impl<P: PluginSet> Fleets<P> {
         &self.policies
     }
 
-    /// The rootfs identity clients pin by default: the one of the most preferred fleet with
-    /// instruction set `isa`, the set clients get when an action names none.
-    #[must_use]
-    pub fn default_environment(&self, isa: gang_types::Isa) -> Option<&ActionEnvironment> {
+    /// The name, instruction set and rootfs identity of every fleet, in preference order.
+    pub fn environments(&self) -> impl Iterator<Item = (&FleetName, Isa, &ActionEnvironment)> + '_ {
         self.policies
             .iter()
-            .find(|policy| policy.isa == isa)
-            .map(|policy| &policy.action_environment)
+            .map(|policy| (&policy.name, policy.isa, &policy.action_environment))
     }
 
     /// The properties of every fleet, in preference order, matched by the scheduler.

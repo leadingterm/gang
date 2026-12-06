@@ -4,15 +4,17 @@ use gang_config::EndpointTrust;
 use gang_spi::{LoginPort, Scheme};
 use gang_types::{CertificatePem, Isa, ProviderName};
 use gang_wire::name::SERVER;
-use gang_wire::{Authentication, DeviceLogin, NoAuthentication, Server, TokenAuthentication};
+use gang_wire::{
+    Authentication, DeviceLogin, FleetEnvironment, NoAuthentication, Server, TokenAuthentication,
+};
 
 use crate::endpoint::PublicEndpoint;
 use crate::errors::ServerError;
 use crate::identity::Providers;
 
 /// Builds the server resource from the endpoint, the certificate authority, the clients
-/// authentication scheme, and the identity providers. The CA is advertised only when clients see
-/// Gang's own certificate.
+/// authentication scheme, the identity providers, and the rootfs identity of every fleet. The CA
+/// is advertised only when clients see Gang's own certificate.
 pub(crate) fn wire_server<V: LoginPort>(
     endpoint: &PublicEndpoint,
     default_isa: Isa,
@@ -20,6 +22,7 @@ pub(crate) fn wire_server<V: LoginPort>(
     ca: Option<CertificatePem>,
     scheme: Scheme,
     providers: &Providers<V>,
+    action_environments: Vec<FleetEnvironment>,
 ) -> Result<Server<serde_json::Value>, ServerError> {
     let authentication = match scheme {
         Scheme::Token => Authentication::Token(TokenAuthentication {
@@ -45,7 +48,7 @@ pub(crate) fn wire_server<V: LoginPort>(
             EndpointTrust::System => None,
         },
         default_isa: default_isa.into(),
-        action_environment: None,
+        action_environments,
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         authentication,
     })
@@ -122,6 +125,7 @@ mod tests {
             None,
             Scheme::Token,
             &providers(),
+            Vec::new(),
         )
         .expect("server info builds");
 
@@ -144,6 +148,7 @@ mod tests {
             None,
             Scheme::None,
             &providers(),
+            Vec::new(),
         )
         .expect("server info builds");
 
@@ -163,6 +168,7 @@ mod tests {
             None,
             Scheme::Mtls,
             &providers(),
+            Vec::new(),
         );
 
         assert!(matches!(result, Err(ServerError::ClientScheme)));
@@ -177,6 +183,7 @@ mod tests {
             None,
             Scheme::None,
             &providers(),
+            Vec::new(),
         )
         .expect("server info builds");
         assert_eq!(
@@ -195,6 +202,7 @@ mod tests {
             Some(ca()),
             Scheme::None,
             &providers(),
+            Vec::new(),
         )
         .expect("server info builds");
         assert_eq!(with_ca.ca_certificate, Some(ca()));
@@ -206,6 +214,7 @@ mod tests {
             None,
             Scheme::None,
             &providers(),
+            Vec::new(),
         )
         .expect("server info builds");
         assert_eq!(without_ca.ca_certificate, None);
@@ -220,6 +229,7 @@ mod tests {
             Some(ca()),
             Scheme::None,
             &providers(),
+            Vec::new(),
         )
         .expect("server info builds");
         assert_eq!(info.ca_certificate, None);

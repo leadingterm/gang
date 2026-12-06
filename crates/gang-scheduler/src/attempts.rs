@@ -16,7 +16,8 @@ use gang_clock::{Tick, Timestamp};
 use gang_config::ActionsConfig;
 use gang_spi::{AttemptAttribution, AttemptOutcome, ExecutionTimes};
 use gang_types::{
-    ActionResources, AttemptId, Bytes, Digest, NonZeroBytes, OperationName, WorkerId,
+    ActionEnvironment, ActionResources, AttemptId, Bytes, Digest, NonZeroBytes, OperationName,
+    WorkerId,
 };
 
 use crate::admission::ActionProfile;
@@ -127,6 +128,14 @@ pub enum TerminalFailure {
     Escalation(EscalationFailure),
     /// An unretryable worker failure, or the last one after exhausting `max_job_retries`.
     Worker(Arc<WorkerFailure>),
+    /// The rootfs the action is pinned to is served by no fleet any more: the last worker that
+    /// reported it left while the fleets run another identity.
+    RootfsRetired {
+        /// Operation name.
+        operation: OperationName,
+        /// The pinned identity.
+        environment: ActionEnvironment,
+    },
     /// Worker disconnect / ack-timeout losses exhausted `max_worker_loss_retries`.
     WorkerLossExhausted {
         /// Operation name.

@@ -1,9 +1,3 @@
-# The rootfs identity lock: the Nix check action-rootfs-identity proves it matches the built rootfs.
-exports_files(
-    ["action-rootfs/identity"],
-    visibility = ["//visibility:public"],
-)
-
 # The PostgreSQL plugin's tests prove every certificate in the bundle loads.
 exports_files(
     ["rds-ca-bundle.pem"],

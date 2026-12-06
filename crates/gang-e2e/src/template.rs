@@ -51,6 +51,10 @@ use crate::system::{
 /// The `max_instances` of [`SMALL_FLEET`] and [`NOOP_FLEET`].
 const SMALL_MAX_INSTANCES: NonZeroU32 = NonZeroU32::MIN;
 
+/// The rootfs identity of the noop sandbox and of [`NOOP_FLEET`]: a host assertion, since the
+/// noop sandbox runs actions on the host, not in a rootfs.
+pub(crate) const NOOP_ENVIRONMENT: &str = "host:e2e";
+
 /// The `max_instances` of [`LARGE_FLEET`] in the placement layout.
 const LARGE_MAX_INSTANCES: u32 = 2;
 
@@ -239,7 +243,7 @@ pub(crate) fn prepare_sandbox(
         Sandbox::Noop => SandboxKey::Noop,
     };
     if let Some(noop) = document.sandbox.noop.as_mut() {
-        noop.environment = "host:e2e".parse().map_err(template_error)?;
+        noop.environment = NOOP_ENVIRONMENT.parse().map_err(template_error)?;
     }
     match sandbox {
         Sandbox::Bwrap => {
@@ -263,7 +267,7 @@ pub(crate) fn prepare_sandbox(
             bwrap.root = absolute(root, "the action rootfs envelope")?;
         }
         Sandbox::Noop => {
-            fleet.action_environment = "host:e2e".parse().map_err(template_error)?;
+            fleet.action_environment = NOOP_ENVIRONMENT.parse().map_err(template_error)?;
             if document.sandbox.noop.is_none() {
                 return Err(template_error("missing [sandbox.noop]"));
             }
@@ -591,7 +595,7 @@ fn placement_fleets(fleets: &mut Vec<RawFleet<SandboxKey>>) -> Result<()> {
     let mut noop = placement_fleet(base, NOOP_FLEET, SMALL_MAX_INSTANCES)?;
     noop.actions.resources.memory = Some(PLACEMENT_SMALL_MEMORY);
     noop.sandbox = SandboxKey::Noop;
-    noop.action_environment = "host:e2e".parse().map_err(template_error)?;
+    noop.action_environment = NOOP_ENVIRONMENT.parse().map_err(template_error)?;
     noop.actions.grants.remove(&Capability::Network);
     *fleets = vec![small, large, noop];
     Ok(())

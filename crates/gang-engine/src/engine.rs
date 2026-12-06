@@ -904,10 +904,20 @@ fn make_store_usage_fn<C: ContentStore, A: ActionStore, U>(
     })
 }
 
+/// Who a cache listener serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheAudience {
+    /// Bazel clients, who may not write results of rootfs-pinned actions.
+    Clients,
+    /// Workers, who produce those results.
+    Workers,
+}
+
 fn shared_cache_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
     stores: &ControllerStores<C, A, U>,
     budget: &InflightBlobBudget,
     config: &EngineConfig,
+    audience: CacheAudience,
 ) -> (Routes, crate::reapi_bytestream::ByteStreamShutdown) {
     let limit = config.http2.max_message_size.get().as_usize();
     let cas_config = CasConfig {
@@ -918,15 +928,19 @@ fn shared_cache_routes<C: ContentStore, A: ActionStore, U: UploadSessionStore>(
         read_chunk: config.read_chunk,
         ..ByteStreamConfig::default()
     };
-    let action_cache = ActionCacheService::new(
+    let mut action_cache = ActionCacheService::new(
         Arc::clone(&stores.actions),
         Arc::clone(&stores.content),
         budget.clone(),
     )
-    .with_message_limit(config.http2.max_message_size.as_u64())
-    .into_server()
-    .max_decoding_message_size(limit)
-    .max_encoding_message_size(limit);
+    .with_message_limit(config.http2.max_message_size.as_u64());
+    if audience == CacheAudience::Clients {
+        action_cache = action_cache.guarding_pins();
+    }
+    let action_cache = action_cache
+        .into_server()
+        .max_decoding_message_size(limit)
+        .max_encoding_message_size(limit);
     let cas = CasService::new(Arc::clone(&stores.content), budget.clone(), cas_config)
         .into_server()
         .max_decoding_message_size(limit)
@@ -986,8 +1000,12 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
     let limit = config.http2.max_message_size.get().as_usize();
     let clock = SystemClock::new();
     let admission = Arc::new(CacheAdmission::new(&config, Arc::new(clock), &budget));
-    let (routes, uploads) =
-        shared_cache_routes(&stores, &budget.with_admission(&admission), &config);
+    let (routes, uploads) = shared_cache_routes(
+        &stores,
+        &budget.with_admission(&admission),
+        &config,
+        CacheAudience::Clients,
+    );
     let capabilities = CapabilitiesService::new(CapabilitiesConfig {
         max_batch_total_size_bytes: config.http2.max_message_size,
         exec_enabled: false,
@@ -1070,8 +1088,12 @@ fn build_controller_routes<
             Arc::clone(&spec.clock),
             &budget,
         ));
-        let (routes, shutdown) =
-            shared_cache_routes(&spec.stores, &budget.with_admission(&admission), config);
+        let (routes, shutdown) = shared_cache_routes(
+            &spec.stores,
+            &budget.with_admission(&admission),
+            config,
+            CacheAudience::Clients,
+        );
         bytestream_shutdowns.push(shutdown);
         limit_cache_routes(routes, admission)
     };
@@ -1111,7 +1133,7 @@ fn build_controller_routes<
         .layer(BuildObserverLayer::new(spec.observations.clone()));
 
     let (worker_cache_routes, worker_bs_shutdown) =
-        shared_cache_routes(&spec.stores, &budget, config);
+        shared_cache_routes(&spec.stores, &budget, config, CacheAudience::Workers);
     bytestream_shutdowns.push(worker_bs_shutdown);
     let worker_shared = worker_cache_routes
         .into_axum_router()

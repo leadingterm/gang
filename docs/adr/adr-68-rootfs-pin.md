@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted for v0.4.11. Supersedes the request-identity part of [ADR-61](adr-61-action-rootfs.md).
+Accepted for v0.4.11. Supersedes the request-identity part of [ADR-61](adr-61-action-rootfs.md) and the legacy-label sentence of [ADR-57](adr-57-requestable-capabilities.md).
 
 ## Context
 
@@ -10,20 +10,24 @@ Actions run `/bin/bash`, tar, gzip and the other tools of the worker rootfs, but
 
 ## Decision
 
-- The rootfs content digest is the exact, optional platform property `gang_action_environment`. Clients pin it; being in the `Command`, it is in the action digest and every cache key.
-- Admission matches the pin against fleet identities; dispatch matches it against each worker's reported identity. A pinned action never runs on another rootfs.
-- Clients get the digest from one owner: the server (`GET /v1/server`, rendered by `gang setup`) or, in this repository, the lock `infra/nixos/action-rootfs/identity`, which the rootfs build and a Nix check prove current.
-- Requests without the pin stay valid and keep their action keys, so the previous release's clients work through the upgrade.
+- The rootfs content digest is the optional platform property `gang_action_environment`. Clients pin it; being in the `Command`, it is in the action digest and every cache key.
+- A fleet *serves* the identity it is configured with plus every identity its connected workers report. Admission accepts a pin a candidate fleet serves and refuses any other with `FAILED_PRECONDITION`, an `ErrorInfo` and a `gang setup` hint. Queued work whose identity is no longer served fails the same way. Dispatch matches the pin against each worker's reported identity.
+- The reconciler counts only matching workers as supply for work pinned to the fleet's identity: it scales out below the cap and swaps idle old workers at the cap, without a surge slot.
+- The server is the only owner of the pin a client uses (`GET /v1/server`, rendered by `gang setup`). The repository stores no copy; Nix proves the digest deterministic.
+- Requests without the pin stay valid, so the previous release's clients keep working. The v0.4.10 monorepo label `identity-roots-v1` is treated as no pin in v0.4.11 only.
+- A client may not write the result of a pinned action, and an action and command that disagree on the pin are refused.
 
 ## Consequences
 
-- A rootfs change gives pinned clients a cold cache by construction, and security rebuilds that do not change the pinned inputs keep it warm. The v0.4.11 digest is unchanged, so only newly pinned clients start cold once.
-- Old workers keep serving unpinned work during a rollout and take no pinned work.
-- Unpinned clients are not protected; `gang doctor` flags them, and a later release makes the pin mandatory.
+- A rootfs change, security patches included, changes the digest and so every pinned action key. Pinned clients pay one cold cache per rootfs change, the cost [ADR-61](adr-61-action-rootfs.md) rejected; nothing else invalidates it, and no manual `[actions] environment` bump is needed for them.
+- Old-generation workers keep serving unpinned work and pins on their own identity through a rollout; pinned work for the new identity waits for new-generation workers.
+- Unpinned clients are not protected; `gang doctor` flags them. The pin becomes mandatory, and the legacy label is removed, in v0.4.12 ([#196](https://github.com/leadingterm/gang/issues/196)), gated on `gang doctor` showing it adopted.
 
 ## Rejected alternatives
 
+- Match the pin against the configured identity only: during a rollout it refuses pins that connected old workers can serve, and it admits pins no worker will ever serve once a fleet is unmanaged.
 - Namespace the action cache by the controller's digest: during a rollout a worker on the old rootfs would store its results under the new namespace.
 - Make the pin mandatory now: the upgrade qualification requires the previous release's clients to keep working.
 - Make workers on another rootfs incompatible: they could no longer serve the unpinned clients of the mixed-version window.
+- A checked-in lock as the client pin: a source change would pin a digest the deployed server does not serve yet.
 - Keep the manual `[actions] environment` bump as the only separation: it is what failed.

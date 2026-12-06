@@ -1,8 +1,4 @@
-{
-  pkgs,
-  rootfs,
-  identity,
-}: let
+{pkgs}: let
   tree = name: tool:
     pkgs.runCommand "action-rootfs-tree-${name}" {allowedReferences = [];} ''
       mkdir -p "$out/usr/bin"
@@ -30,11 +26,5 @@ in
     esac
     [ "''${#base}" = 64 ] || fail "the identity must be 64 characters"
 
-    locked=$(cat ${identity})
-    built=$(cat ${rootfs}/identity)
-    if [ "$locked" != "$built" ]; then
-      echo "infra/nixos/action-rootfs/identity is stale: locked $locked, built $built. Refresh it with: nix build .#action-rootfs --no-link --print-out-paths | xargs -I{} cat {}/identity > infra/nixos/action-rootfs/identity" >&2
-      exit 1
-    fi
     touch $out
   ''

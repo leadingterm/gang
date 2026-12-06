@@ -313,7 +313,15 @@ fn parse_action_timeout(
     Ok((!parsed.is_zero()).then_some(parsed))
 }
 
-fn extract_platform_properties(action: &Action, command: &Command) -> BTreeMap<String, String> {
+/// The platform the action runs under: the action's when it has one, else the command's.
+///
+/// A rootfs pin carried by the command must survive into that platform: the command is part of
+/// the action key, so a pin the scheduler never saw would key results under a rootfs that did not
+/// produce them.
+fn extract_platform_properties(
+    action: &Action,
+    command: &Command,
+) -> Result<BTreeMap<String, String>, Status> {
     let mut properties = BTreeMap::new();
     #[allow(deprecated)]
     let source = action
@@ -326,7 +334,78 @@ fn extract_platform_properties(action: &Action, command: &Command) -> BTreeMap<S
             properties.insert(prop.name.clone(), prop.value.clone());
         }
     }
-    properties
+    let pin = |platform: Option<&gang_reapi::build::bazel::remote::execution::v2::Platform>| {
+        platform.and_then(|platform| {
+            platform
+                .properties
+                .iter()
+                .find(|prop| prop.name == gang_types::property::ACTION_ENVIRONMENT)
+                .map(|prop| prop.value.clone())
+        })
+    };
+    #[allow(deprecated)]
+    let commanded = pin(command.platform.as_ref());
+    if commanded.is_some()
+        && commanded.as_ref() != properties.get(gang_types::property::ACTION_ENVIRONMENT)
+    {
+        return Err(Status::invalid_argument(format!(
+            "action.platform and command.platform disagree on {}",
+            gang_types::property::ACTION_ENVIRONMENT
+        )));
+    }
+    Ok(properties)
+}
+
+/// The rootfs pin of the action stored at `action_digest`, from its platform or, when that is
+/// empty, its command's. A blob that is no action, or an action whose command is absent, names
+/// no pin.
+///
+/// # Errors
+///
+/// Returns the status of a failed read.
+pub(crate) async fn action_pin<C: ContentStore>(
+    content: &C,
+    action_digest: Digest,
+) -> Result<Option<String>, Status> {
+    let Some(action) = read_optional_blob(content, action_digest).await? else {
+        return Ok(None);
+    };
+    let Ok(action) = Action::decode(action.as_ref()) else {
+        return Ok(None);
+    };
+    let Some(command_digest) = action
+        .command_digest
+        .as_ref()
+        .and_then(|digest| parse_proto_digest(Some(digest), "action.command_digest").ok())
+    else {
+        return Ok(None);
+    };
+    let Some(command) = read_optional_blob(content, command_digest).await? else {
+        return Ok(None);
+    };
+    let Ok(command) = Command::decode(command.as_ref()) else {
+        return Ok(None);
+    };
+    Ok(extract_platform_properties(&action, &command)
+        .ok()
+        .and_then(|mut properties| properties.remove(gang_types::property::ACTION_ENVIRONMENT)))
+}
+
+async fn read_optional_blob<C: ContentStore>(
+    content: &C,
+    digest: Digest,
+) -> Result<Option<Bytes>, Status> {
+    if digest.size() > MAX_EXECUTION_PROTO_BYTES as u64 {
+        return Ok(None);
+    }
+    match content
+        .read(digest, ByteRange::FULL)
+        .await
+        .map_err(|err| map_port_error(&err))?
+    {
+        Some(stream) => collect_metadata_blob(stream, "metadata").await.map(Some),
+        None => Ok(None),
+    }
 }
 
 async fn read_cas_blob<C: ContentStore>(
@@ -384,8 +463,51 @@ async fn collect_metadata_blob(mut stream: BlobStream, kind: &str) -> Result<Byt
     Ok(bytes.freeze())
 }
 
-fn map_execute_error(error: &ControllerExecuteError) -> Status {
+/// A `FAILED_PRECONDITION` with an `ErrorInfo` naming the pinned rootfs and those served now.
+fn rootfs_rpc_status(
+    message: String,
+    requested: &str,
+    offered: &[String],
+    service_domain: Option<&str>,
+) -> RpcStatus {
+    RpcStatus {
+        code: RpcCode::FailedPrecondition as i32,
+        message,
+        details: vec![pack_any(
+            "type.googleapis.com/google.rpc.ErrorInfo",
+            &ErrorInfo {
+                reason: "ROOTFS_NOT_SERVED".to_owned(),
+                domain: service_domain.unwrap_or("gang").to_owned(),
+                metadata: [
+                    ("requested".to_owned(), requested.to_owned()),
+                    ("served".to_owned(), offered.join(",")),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        )],
+    }
+}
+
+fn rootfs_status(
+    message: String,
+    requested: &str,
+    offered: &[String],
+    service_domain: Option<&str>,
+) -> Status {
+    let rpc = rootfs_rpc_status(message.clone(), requested, offered, service_domain);
+    Status::with_details(
+        tonic::Code::FailedPrecondition,
+        message,
+        Bytes::from(rpc.encode_to_vec()),
+    )
+}
+
+fn map_execute_error(error: &ControllerExecuteError, service_domain: Option<&str>) -> Status {
     match error {
+        ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Refused(
+            gang_types::Refusal::Environment { requested, offered },
+        ))) => rootfs_status(error.to_string(), requested, offered, service_domain),
         ControllerExecuteError::Closed
         | ControllerExecuteError::Execute(ExecuteError::HandingOff) => {
             Status::unavailable(error.to_string())
@@ -421,6 +543,19 @@ fn terminal_failure_status(failure: &TerminalFailure, service_domain: Option<&st
             format!("action {operation} exceeded execution deadline"),
         ),
         TerminalFailure::Escalation(esc) => (RpcCode::FailedPrecondition, esc.to_string()),
+        TerminalFailure::RootfsRetired {
+            operation,
+            environment,
+        } => {
+            return rootfs_rpc_status(
+                format!(
+                    "action {operation} is pinned to rootfs {environment}, which no worker serves any more; run `gang setup` to pin the current rootfs, or update the checked-in pin"
+                ),
+                environment.as_str(),
+                &[],
+                service_domain,
+            );
+        }
         TerminalFailure::WorkerLossExhausted { operation, losses } => (
             RpcCode::Unavailable,
             format!("action {operation} lost {losses} workers before completion"),
@@ -745,7 +880,7 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
             ))
         })?;
 
-        let platform_properties = extract_platform_properties(&action, &command);
+        let platform_properties = extract_platform_properties(&action, &command)?;
         let priority = req
             .execution_policy
             .as_ref()
@@ -779,7 +914,7 @@ impl<C: ContentStore, A: ActionStore> Execution for ExecutionService<C, A> {
             .controller
             .execute(spec)
             .await
-            .map_err(|err| map_execute_error(&err))?;
+            .map_err(|err| map_execute_error(&err, self.config.service_domain.as_deref()))?;
         let stream = operation_stream(
             watch,
             Arc::clone(&self.clock),

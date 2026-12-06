@@ -10,7 +10,7 @@ use_repo(gang_version, "gang_version")
 
 action_environment_repository = use_repo_rule("//bazel/action_environment:repository.bzl", "action_environment_repository")
 
-action_environment_repository(name = "gang_env", identity = "//infra/nixos:action-rootfs/identity")
+action_environment_repository(name = "gang_env")
 
 RUST_VERSION = "1.97.1"
 

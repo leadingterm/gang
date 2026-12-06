@@ -94,10 +94,16 @@ fn endpoint_fix(flag: &str, source: &OptionSource) -> String {
     }
 }
 
-/// Checks the effective repository and default execution properties against the server's action
-/// environment. A server that advertises none has nothing to check.
-pub(crate) fn action_environment(gang: &Gang, options: &EffectiveOptions) -> Option<Finding> {
-    let expected = gang.info.action_environment.as_ref()?.as_str();
+/// Checks the rootfs pin in the effective repository and default execution properties against the
+/// server's action environment. A matching pin only warns: doctor cannot see explicit execution
+/// platforms, so it cannot confirm that they carry the pin too.
+pub(crate) fn action_environment(gang: &Gang, options: &EffectiveOptions) -> Finding {
+    let Some(expected) = gang.info.default_action_environment() else {
+        return Finding::ok(
+            Check::ActionEnvironment,
+            "the server advertises no rootfs pin",
+        );
+    };
     for (flag, key) in [
         ("repo_env", "GANG_ACTION_ENVIRONMENT"),
         (
@@ -111,15 +117,19 @@ pub(crate) fn action_environment(gang: &Gang, options: &EffectiveOptions) -> Opt
             .filter(|(name, _)| *name == key)
             .map(|(_, value)| value)
             .last();
-        if actual != Some(expected) {
-            return Some(Finding::fail(
-                Check::RemoteExecutor,
+        if actual != Some(expected.as_str()) {
+            return Finding::fail(
+                Check::ActionEnvironment,
                 format!("--{flag} has a missing or stale {key}"),
                 "run gang setup and remove any conflicting Bazel overrides",
-            ));
+            );
         }
     }
-    None
+    Finding::warn(
+        Check::ActionEnvironment,
+        "the rc pins the current rootfs; explicit exec platforms must carry it too",
+        "build explicit exec_properties from the GANG_ACTION_ENVIRONMENT repository environment, or `gang doctor` cannot see them",
+    )
 }
 
 /// The host part of a credential helper scope, without a leading `scheme://` or a trailing `:port`.
@@ -673,6 +683,11 @@ pub(crate) fn needs_bazel(check: Check) -> Finding {
     Finding::skip(check, "needs Bazel")
 }
 
+/// The skipped row for a check that needs Gang to be Bazel's remote executor.
+pub(crate) fn needs_gang_executor(check: Check) -> Finding {
+    Finding::skip(check, "needs Gang's remote executor")
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
@@ -741,13 +756,17 @@ mod tests {
             "authentication": token(),
         });
         if let Some(environment) = environment {
-            value["actionEnvironment"] = json!(environment);
+            value["actionEnvironments"] = json!([{
+                "fleet": "workers-x86-64",
+                "isa": "x86-64",
+                "actionEnvironment": environment,
+            }]);
         }
         serde_json::from_value(value).expect("server parses")
     }
 
     #[test]
-    fn stale_or_missing_action_environment_is_rejected() {
+    fn action_environment_warns_when_both_pins_match_the_server() {
         let server = server();
         let info = info_with_environment(Some("host:test"));
         let gang = Gang {
@@ -766,7 +785,35 @@ mod tests {
                 OptionSource::Unknown,
             ),
         ];
-        assert!(action_environment(&gang, &options(&matching)).is_none());
+        assert_finding(
+            &action_environment(&gang, &options(&matching)),
+            Check::ActionEnvironment,
+            Status::Warn,
+            "the rc pins the current rootfs; explicit exec platforms must carry it too",
+            Some(
+                "build explicit exec_properties from the GANG_ACTION_ENVIRONMENT repository environment, or `gang doctor` cannot see them",
+            ),
+        );
+    }
+
+    #[test]
+    fn action_environment_fails_when_either_pin_is_missing_or_stale() {
+        let server = server();
+        let info = info_with_environment(Some("host:test"));
+        let gang = Gang {
+            server: &server,
+            info: &info,
+        };
+        let repo_env_only = [(
+            "repo_env",
+            "GANG_ACTION_ENVIRONMENT=host:test",
+            OptionSource::Unknown,
+        )];
+        let exec_properties_only = [(
+            "remote_default_exec_properties",
+            "gang_action_environment=host:test",
+            OptionSource::Unknown,
+        )];
         let stale = [
             (
                 "repo_env",
@@ -779,16 +826,18 @@ mod tests {
                 OptionSource::Unknown,
             ),
         ];
-        for entries in [&matching[..1], &matching[1..], &stale[..]] {
-            let finding = action_environment(&gang, &options(entries))
-                .expect("stale or missing setting fails");
+        for entries in [&exec_properties_only[..], &stale[..]] {
+            let finding = action_environment(&gang, &options(entries));
+            assert_eq!(finding.check, Check::ActionEnvironment);
             assert_eq!(finding.status, Status::Fail);
             assert!(finding.fix.expect("fix").contains("gang setup"));
         }
+        let missing_exec_properties = action_environment(&gang, &options(&repo_env_only));
+        assert_eq!(missing_exec_properties.status, Status::Fail);
     }
 
     #[test]
-    fn server_without_action_environment_skips_the_check() {
+    fn server_without_action_environment_passes_without_a_pin() {
         let server = server();
         let info = info_with_environment(None);
         let gang = Gang {
@@ -800,8 +849,17 @@ mod tests {
             "GANG_ACTION_ENVIRONMENT=host:old",
             OptionSource::Unknown,
         )];
-        assert!(action_environment(&gang, &EffectiveOptions::default()).is_none());
-        assert!(action_environment(&gang, &options(&stale)).is_none());
+        assert_finding(
+            &action_environment(&gang, &EffectiveOptions::default()),
+            Check::ActionEnvironment,
+            Status::Ok,
+            "the server advertises no rootfs pin",
+            None,
+        );
+        assert_eq!(
+            action_environment(&gang, &options(&stale)).status,
+            Status::Ok
+        );
     }
 
     fn token_info() -> Server<Value> {

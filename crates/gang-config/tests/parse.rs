@@ -2008,8 +2008,7 @@ fn rejects_a_fleet_sandbox_without_a_section() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn default_environment_is_the_most_preferred_fleet_of_the_default_isa() -> Result<(), Box<dyn Error>>
-{
+fn environments_list_every_fleet_in_preference_order() -> Result<(), Box<dyn Error>> {
     let arm = FLEET
         .replace("x86-64", "aarch64")
         .replace("host:test", "host:arm");
@@ -2021,14 +2020,19 @@ fn default_environment_is_the_most_preferred_fleet_of_the_default_isa() -> Resul
     }
     .parse()?;
 
-    let environment = |isa| {
-        config
-            .fleets
-            .default_environment(isa)
-            .map(gang_types::ActionEnvironment::as_str)
-    };
-    assert_eq!(environment(Isa::X86_64), Some("host:second"));
-    assert_eq!(environment(Isa::Aarch64), Some("host:arm"));
+    let listed: Vec<(&str, Isa, &str)> = config
+        .fleets
+        .environments()
+        .map(|(name, isa, environment)| (name.as_str(), isa, environment.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("local-worker-aarch64", Isa::Aarch64, "host:arm"),
+            ("second-x86-64", Isa::X86_64, "host:second"),
+            ("local-worker-x86-64", Isa::X86_64, "host:test"),
+        ]
+    );
     Ok(())
 }
 
