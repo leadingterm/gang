@@ -28,7 +28,6 @@ use crate::escalation::{
     EscalationDecision, EscalationFailure, EscalationInput, KillCause, KillResource, classify_kill,
     evaluate_escalation,
 };
-use crate::fitting;
 use crate::operations::{Now, OperationKey, OperationStage, Operations, Slab};
 use crate::placement::PlacedAssignment;
 use crate::qos::PriorityTier;
@@ -968,14 +967,7 @@ impl Attempts {
             };
         };
 
-        let classified_kill = observe_execution(
-            sketch,
-            sketch_key,
-            report,
-            reservation,
-            capacity,
-            candidates,
-        );
+        let classified_kill = observe_execution(sketch, sketch_key, report, reservation);
 
         if report.deadline_exceeded {
             self.detach_operation(key, operation);
@@ -1584,25 +1576,13 @@ fn observe_execution(
     sketch_key: SketchKey,
     report: &ExecutedReport<'_>,
     reservation: ActionResources,
-    capacity: &CapacityCatalog,
-    candidates: gang_types::FleetSet,
 ) -> Option<KillCause> {
     let cause = classify_kill(
         report.kill,
         report.usage.oom_kills,
         report.side_channel_memory_failure,
     );
-    let memory_ceiling_kb =
-        fitting::largest_eligible_memory_kb(capacity.current(), candidates, report.profile.floors)
-            .unwrap_or(0);
-    record_executed_observation(
-        sketch,
-        sketch_key,
-        report,
-        reservation,
-        cause,
-        memory_ceiling_kb,
-    );
+    record_executed_observation(sketch, sketch_key, report, reservation, cause);
     cause
 }
 
@@ -1650,16 +1630,10 @@ fn record_executed_observation(
     report: &ExecutedReport<'_>,
     reservation: ActionResources,
     classified_kill: Option<KillCause>,
-    memory_ceiling_kb: u64,
 ) {
-    let peak_memory_kb =
-        usage_kib(report.usage.peak_memory).map(|peak| peak.min(memory_ceiling_kb));
+    let peak_memory_kb = usage_kib(report.usage.peak_memory);
     let peak_disk_kb = usage_kib(report.usage.peak_disk);
-    let reserved_mem_kb = reservation
-        .memory
-        .get()
-        .div_ceil(1024)
-        .min(memory_ceiling_kb);
+    let reserved_mem_kb = reservation.memory.get().div_ceil(1024);
     let reserved_disk_kb = reservation.disk.get().div_ceil(1024);
     let killed_peak_memory_kb = classified_kill
         .filter(|k| k.resource() == KillResource::Memory)
@@ -1668,7 +1642,7 @@ fn record_executed_observation(
         .filter(|k| k.resource() == KillResource::Disk)
         .map(|_| peak_disk_kb.unwrap_or(reserved_disk_kb));
 
-    sketch.observe_with_memory_ceiling(
+    sketch.observe(
         sketch_key,
         &Observation {
             peak_memory_kb: peak_memory_kb.unwrap_or(0),
@@ -1679,7 +1653,6 @@ fn record_executed_observation(
             killed: classified_kill.is_some(),
             now_s: report.now.wall.as_unix_millis() / 1000,
         },
-        memory_ceiling_kb,
     );
 }
 

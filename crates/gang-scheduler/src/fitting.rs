@@ -289,10 +289,9 @@ pub(crate) fn lookup_bounded_history(
     let mut disk_kb = 0;
     let mut has_exact_history = false;
     for key in exact_keys.into_iter().flatten() {
-        let Some(mut entry) = sketch.lookup(&key, now_s) else {
+        let Some(entry) = sketch.lookup(&key, now_s) else {
             continue;
         };
-        entry.clamp_memory_ceiling(bounds.memory_ceiling_kb);
         let shaped = sketch.shape(&entry);
         has_exact_history |= !shaped.is_empty();
         if cpu == 0 {
@@ -477,7 +476,7 @@ fn clamp_memory_to_largest(catalog: &FleetCatalog, eligible: FleetSet, mem_kb: u
 }
 
 /// Largest effective memory ceiling among candidate fleets satisfying the original floors.
-pub(crate) fn largest_eligible_memory_kb(
+fn largest_eligible_memory_kb(
     catalog: &FleetCatalog,
     candidates: FleetSet,
     floors: ClientFloors,
