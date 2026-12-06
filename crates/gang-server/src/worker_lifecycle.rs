@@ -136,8 +136,15 @@ impl<D: Deployment> WorkerAdmission for AdmissionGate<D> {
         retirement: RetirementSupport,
     ) -> BoxFuture<'a, Result<RecordVersion, PortError>> {
         Box::pin(async move {
-            self.lifecycle
-                .require_retirement(retirement, fleet, instance)?;
+            if retirement == RetirementSupport::Unsupported {
+                self.lifecycle.retirement_unsupported.add(1, &[]);
+                tracing::warn!(
+                    %fleet,
+                    %instance,
+                    "worker refused: it does not negotiate irreversible retirement"
+                );
+                return Err(PortError::refused(Rejection::RetirementUnsupported));
+            }
             self.lifecycle.lease()?;
             let incarnation = self
                 .provisioner
@@ -156,26 +163,6 @@ impl<D: Deployment> WorkerAdmission for AdmissionGate<D> {
 }
 
 impl WorkerLifecycle {
-    /// Refuses a session that cannot be retired before any provider or lifecycle write: a managed
-    /// fleet removes only sessions that negotiated irreversible retirement.
-    fn require_retirement(
-        &self,
-        retirement: RetirementSupport,
-        fleet: &FleetName,
-        instance: &InstanceId,
-    ) -> Result<(), PortError> {
-        if retirement == RetirementSupport::Negotiated {
-            return Ok(());
-        }
-        self.retirement_unsupported.add(1, &[]);
-        tracing::warn!(
-            %fleet,
-            %instance,
-            "worker refused: it does not negotiate irreversible retirement"
-        );
-        Err(PortError::refused(Rejection::RetirementUnsupported))
-    }
-
     pub(crate) fn new(
         order: Arc<RecordOrder>,
         fence: Fence,
@@ -822,13 +809,18 @@ mod tests {
     use gang_config::{DashboardConfig, ScalingConfig};
     use gang_reconciler::SourceProfiles;
     use gang_spi::{
-        Acquisition, CandidateGeneration, CandidatePriority, ControllerId, FleetSupply,
-        InstanceGeneration, Keeper, LeaderLeasePort, LeaseCandidate, SchedulerPort,
+        Acquisition, CandidateGeneration, CandidatePriority, ControllerId, FleetInstance,
+        FleetSupply, InstanceGeneration, Keeper, LeaderLeasePort, LeaseCandidate, SchedulerPort,
         SchedulerSnapshot, Takeover, WorkerRetirementApproval,
     };
-    use gang_testkit::{FakeProvisioner, FakeRepository, FakeScheduler, TestResult};
+    use gang_testkit::{FakeProvisioner, FakeRepository, FakeScheduler, TestResult, TestSigner};
+    use gang_types::InstanceLifecycle;
 
     use super::*;
+    use crate::host::Host;
+    use crate::principals::{PrincipalSightings, RevokedPrincipals};
+    use crate::security::Security;
+    use crate::test_support_deployment::PlainDeployment;
 
     struct ProductionDrain {
         fleet: &'static str,
@@ -2125,17 +2117,54 @@ mod tests {
         Ok(())
     }
 
+    /// A managed gate over the real `admit`, with the fakes the test inspects afterwards.
+    async fn managed_gate(
+        repository: &FakeRepository,
+        provisioner: &FakeProvisioner,
+    ) -> TestResult<(AdmissionGate<PlainDeployment>, Keeper)> {
+        let clock = crate::test_support::clock_at(200_000);
+        let (lifecycle, _, keeper) = term(repository, &clock, "leader").await?;
+        let (providers, _) = crate::test_support_deployment::providers();
+        let core = Core::<PlainDeployment>::new(
+            Host {
+                proxy_protocol: None,
+                repository: repository.clone(),
+                signer: Arc::new(TestSigner::authority().expect("the test signer builds")),
+                security: Security::Plaintext,
+                providers,
+                clock: clock.clone(),
+                endpoint: crate::test_support_deployment::endpoint("https://gang.example.test"),
+                revoked_principals: RevokedPrincipals::new(),
+                sightings: PrincipalSightings::new(
+                    Duration::from_mins(1),
+                    NonZeroUsize::new(10).expect("ten is non-zero"),
+                ),
+            },
+            crate::test_support_deployment::anonymous(),
+            crate::test_support_deployment::anonymous(),
+        );
+        let gate = AdmissionGate {
+            core,
+            provisioner: Arc::new(provisioner.clone()),
+            lifecycle: Arc::new(lifecycle),
+        };
+        Ok((gate, keeper))
+    }
+
     #[tokio::test]
     async fn managed_admission_refuses_a_session_without_retirement_negotiation() -> TestResult {
         let repository = FakeRepository::default();
-        let clock = crate::test_support::clock_at(200_000);
-        let (leader, _, _keeper) = term(&repository, &clock, "leader").await?;
+        let provisioner = FakeProvisioner::default();
+        let (gate, _keeper) = managed_gate(&repository, &provisioner).await?;
         let incarnation = member(RecoveryHealth::Healthy)?.incarnation;
-        let refusal = leader.require_retirement(
-            RetirementSupport::Unsupported,
+        let refusal = WorkerAdmission::admit(
+            &gate,
             &incarnation.fleet,
             &incarnation.instance,
-        );
+            None,
+            RetirementSupport::Unsupported,
+        )
+        .await;
         assert!(matches!(
             refusal,
             Err(PortError::Rejected {
@@ -2144,7 +2173,14 @@ mod tests {
             })
         ));
         assert!(
-            leader.status(&repository, &incarnation).await?.is_none(),
+            provisioner.prepare_calls().is_empty(),
+            "a refused session reaches no provider"
+        );
+        assert!(
+            gate.lifecycle
+                .status(&repository, &incarnation)
+                .await?
+                .is_none(),
             "a refused session writes no lifecycle record"
         );
         Ok(())
@@ -2153,14 +2189,42 @@ mod tests {
     #[tokio::test]
     async fn managed_admission_admits_a_negotiating_session() -> TestResult {
         let repository = FakeRepository::default();
-        let clock = crate::test_support::clock_at(200_000);
-        let (leader, _, _keeper) = term(&repository, &clock, "leader").await?;
+        let provisioner = FakeProvisioner::default();
+        let (gate, _keeper) = managed_gate(&repository, &provisioner).await?;
         let incarnation = member(RecoveryHealth::Healthy)?.incarnation;
-        leader.require_retirement(
-            RetirementSupport::Negotiated,
+        provisioner.set_supply(
+            &incarnation.fleet,
+            FleetSupply {
+                instances: vec![FleetInstance {
+                    generation: InstanceGeneration::Current,
+                    id: incarnation.instance.clone(),
+                    lifecycle: InstanceLifecycle::InService,
+                    launched_at: incarnation.launched_at,
+                    release_first: false,
+                }],
+                ..FleetSupply::default()
+            },
+        );
+        let version = WorkerAdmission::admit(
+            &gate,
             &incarnation.fleet,
             &incarnation.instance,
-        )?;
+            None,
+            RetirementSupport::Negotiated,
+        )
+        .await?;
+        assert_eq!(
+            provisioner.prepare_calls(),
+            [(incarnation.fleet.clone(), incarnation.instance.clone())],
+            "the negotiating session reaches the provider exactly once"
+        );
+        let stored = gate
+            .lifecycle
+            .status(&repository, &incarnation)
+            .await?
+            .ok_or("admitted session has no lifecycle record")?;
+        assert_eq!(stored.version, version);
+        assert!(matches!(stored.value.state, State::Serving { .. }));
         Ok(())
     }
 
