@@ -2561,6 +2561,108 @@ mod tests {
         h.task.await.expect("actor joined");
     }
 
+    /// Once the controller forgets a finished operation, a `WaitExecution` for it fails with
+    /// `NOT_FOUND`, which tells the client to submit the action again, instead of staying open.
+    #[tokio::test(start_paused = true)]
+    async fn wait_execution_for_a_forgotten_operation_is_not_found() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
+        let h = setup_service(&clock, None);
+        let mut worker = h
+            .controller
+            .register_worker(worker_reg("i-forget", 13))
+            .await
+            .expect("register");
+        let (digest, _) = store_action_and_command(&h.content, &["forget"], "x86-64", None, false);
+        let mut stream = h
+            .execution
+            .execute(Request::new(ExecuteRequest {
+                action_digest: Some(to_proto(&digest).expect("digest")),
+                ..Default::default()
+            }))
+            .await
+            .expect("execute")
+            .into_inner();
+        let name = stream.next().await.expect("queued").expect("ok").name;
+        let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
+            panic!("expected Assign");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt");
+        h.controller
+            .worker_event(
+                worker.key,
+                WorkerEvent::Accept {
+                    attempt_id: attempt_id.clone(),
+                },
+            )
+            .await
+            .expect("accept");
+        complete_ok(&h, worker.key, &attempt_id).await;
+        let items = drain_to_end(&mut stream).await;
+        assert!(items.last().is_some_and(|op| op.done));
+
+        let wait = |name: &str| {
+            h.execution
+                .wait_execution(Request::new(WaitExecutionRequest {
+                    name: name.to_owned(),
+                }))
+        };
+        let mut retained = wait(&name).await.expect("still retained").into_inner();
+        let replay = drain_to_end(&mut retained).await;
+        assert!(replay.last().is_some_and(|op| op.done));
+
+        clock.advance(test_policy().actions.retain_completed_for.get() + Duration::from_secs(1));
+        let forgotten = wait(&name).await.err().expect("forgotten");
+        assert_eq!(forgotten.code(), Code::NotFound);
+
+        h.controller.shutdown().await.expect("shutdown");
+        h.task.await.expect("actor joined");
+    }
+
+    /// An operation that is still queued when the controller stops ends every open stream with
+    /// the retryable `UNAVAILABLE`, never silence.
+    #[tokio::test(start_paused = true)]
+    async fn controller_shutdown_ends_open_streams_unavailable() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
+        let h = setup_service(&clock, None);
+        let (digest, _) = store_action_and_command(&h.content, &["stop"], "x86-64", None, false);
+        let mut execute = h
+            .execution
+            .execute(Request::new(ExecuteRequest {
+                action_digest: Some(to_proto(&digest).expect("digest")),
+                ..Default::default()
+            }))
+            .await
+            .expect("execute")
+            .into_inner();
+        let name = execute.next().await.expect("queued").expect("ok").name;
+        let mut waiter = h
+            .execution
+            .wait_execution(Request::new(WaitExecutionRequest { name }))
+            .await
+            .expect("wait")
+            .into_inner();
+        waiter.next().await.expect("attached").expect("ok");
+
+        h.controller.shutdown().await.expect("shutdown");
+        h.task.await.expect("actor joined");
+
+        for (label, stream) in [("Execute", &mut execute), ("WaitExecution", &mut waiter)] {
+            let items = tokio::time::timeout(Duration::from_secs(3_600), async {
+                let mut items = Vec::new();
+                while let Some(item) = stream.next().await {
+                    items.push(item);
+                }
+                items
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{label} must end after the controller stops"));
+            let [Err(status)] = items.as_slice() else {
+                panic!("{label} must end with one UNAVAILABLE error, got {items:?}");
+            };
+            assert_eq!(status.code(), Code::Unavailable, "{label}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn dropping_client_stream_triggers_unwatch_and_client_less_expiry() {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
