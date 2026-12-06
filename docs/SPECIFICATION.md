@@ -376,6 +376,7 @@ The [lazy input tree design](VFS.md) specifies the proposed read-only lower view
   | `[actions.headroom] max_backfill_preemptions` | `1` | Maximum speculative preemptions per action before it only runs without a lease. |
   | `[actions.headroom] min_backfill_samples` | `5` | Minimum completed observations for the exact target and mnemonic before its duration p99 can qualify for speculation. |
   | `[actions.headroom] backfill_cleanup_grace` | `15s` | Time to acknowledge speculative cleanup in addition to `[actions] kill_grace`. |
+  | `[actions.headroom] overdue_horizon` | `60s` | Nonzero time a running attempt past its learned mean and every learned tail bound is still expected to run, when ranking which worker a hold pins. It never fixes a backfill shadow. |
   | `[actions.cpu] headroom_percent` | 15 | Physical CPU withheld from reclaimed capacity; less than 100. |
   | `saturate_utilization_percent` | 85 | Smoothed CPU utilization that latches saturation. |
   | `clear_utilization_percent` | 75 | Utilization at or below which saturation may clear; no greater than the saturation watermark. |

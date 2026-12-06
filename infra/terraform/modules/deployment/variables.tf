@@ -544,6 +544,13 @@ variable "gang_settings" {
       inflight_report_delta_percent = optional(number)
       max_reclaimed_cpu_ratio       = optional(number)
     }))
+    headroom = optional(object({
+      wait                     = optional(string)
+      max_backfill_preemptions = optional(number)
+      min_backfill_samples     = optional(number)
+      backfill_cleanup_grace   = optional(string)
+      overdue_horizon          = optional(string)
+    }))
   })
   nullable    = false
   default     = {}
@@ -552,6 +559,8 @@ variable "gang_settings" {
     observation cadence; client_action_timeout bounds client action waits. The deployment supplies
     2s and 2m. metrics_interval controls EMF collection (10s by default).
     input_links must be break to protect v0.4.9 workers during a rolling upgrade; v0.4.10 ignores it.
+    cpu and headroom render only the keys set, as [actions.cpu] and [actions.headroom]; once either
+    renders, extra_config_toml cannot reopen that table.
     Each value must satisfy gang's own rule; the validations repeat it for plan-time feedback.
   EOT
 
@@ -588,6 +597,22 @@ variable "gang_settings" {
       coalesce(var.gang_settings.cpu.clear_psi_percent, 5) <= coalesce(var.gang_settings.cpu.saturate_psi_percent, 10)
     )
     error_message = "gang_settings.cpu clear thresholds must not exceed saturation thresholds."
+  }
+
+  validation {
+    condition = var.gang_settings.headroom == null ? true : alltrue([
+      for key, value in var.gang_settings.headroom :
+      value == null ? true : (
+        contains(["wait", "backfill_cleanup_grace", "overdue_horizon"], key) ?
+        try(
+          tonumber(regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", tostring(value))[0]) *
+          { ms = 1, s = 1000, m = 60000, h = 3600000, d = 86400000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", tostring(value))[1]] <= 18446744073709551615,
+          false
+        ) :
+        try(floor(tonumber(value)) == tonumber(value) && tonumber(value) >= 1 && tonumber(value) <= 4294967295, false)
+      )
+    ])
+    error_message = "gang_settings.headroom durations must be positive, such as 60s, and counts positive u32s."
   }
 
   validation {
