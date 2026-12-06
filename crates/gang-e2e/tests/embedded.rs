@@ -1986,7 +1986,8 @@ async fn a_pin_nothing_serves_is_a_precondition_and_the_legacy_label_is_no_pin()
         detail
             .details
             .iter()
-            .any(|any| any.type_url.ends_with("/google.rpc.ErrorInfo")),
+            .any(|any| any.type_url
+                == <gang_reapi::google::rpc::ErrorInfo as prost::Name>::type_url()),
         "the refusal carries an ErrorInfo"
     );
 
