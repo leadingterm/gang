@@ -94,9 +94,17 @@ fn endpoint_fix(flag: &str, source: &OptionSource) -> String {
     }
 }
 
+/// Whether the effective options name explicit execution platforms, whose own exec properties
+/// doctor cannot see.
+fn has_explicit_exec_platforms(options: &EffectiveOptions) -> bool {
+    ["extra_execution_platforms", "platforms"]
+        .iter()
+        .any(|flag| options.values(flag).next().is_some())
+}
+
 /// Checks the rootfs pin in the effective repository and default execution properties against the
-/// server's action environment. A matching pin only warns: doctor cannot see explicit execution
-/// platforms, so it cannot confirm that they carry the pin too.
+/// server's action environment. With explicit execution platforms the pin only warns, because
+/// doctor cannot confirm that they carry it too.
 pub(crate) fn action_environment(gang: &Gang, options: &EffectiveOptions) -> Finding {
     let Some(expected) = gang.info.default_action_environment() else {
         return Finding::ok(
@@ -125,11 +133,14 @@ pub(crate) fn action_environment(gang: &Gang, options: &EffectiveOptions) -> Fin
             );
         }
     }
-    Finding::warn(
-        Check::ActionEnvironment,
-        "the rc pins the current rootfs; explicit exec platforms must carry it too",
-        "build explicit exec_properties from the GANG_ACTION_ENVIRONMENT repository environment, or `gang doctor` cannot see them",
-    )
+    if has_explicit_exec_platforms(options) {
+        return Finding::warn(
+            Check::ActionEnvironment,
+            "the rc pins the current rootfs; explicit exec platforms must carry it too",
+            "build explicit exec_properties from the GANG_ACTION_ENVIRONMENT repository environment, or `gang doctor` cannot see them",
+        );
+    }
+    Finding::ok(Check::ActionEnvironment, "the rc pins the current rootfs")
 }
 
 /// The host part of a credential helper scope, without a leading `scheme://` or a trailing `:port`.
@@ -765,15 +776,8 @@ mod tests {
         serde_json::from_value(value).expect("server parses")
     }
 
-    #[test]
-    fn action_environment_warns_when_both_pins_match_the_server() {
-        let server = server();
-        let info = info_with_environment(Some("host:test"));
-        let gang = Gang {
-            server: &server,
-            info: &info,
-        };
-        let matching = [
+    fn matching_pins() -> [(&'static str, &'static str, OptionSource); 2] {
+        [
             (
                 "repo_env",
                 "GANG_ACTION_ENVIRONMENT=host:test",
@@ -784,16 +788,47 @@ mod tests {
                 "gang_action_environment=host:test",
                 OptionSource::Unknown,
             ),
-        ];
+        ]
+    }
+
+    #[test]
+    fn action_environment_passes_when_both_pins_match_the_server() {
+        let server = server();
+        let info = info_with_environment(Some("host:test"));
+        let gang = Gang {
+            server: &server,
+            info: &info,
+        };
         assert_finding(
-            &action_environment(&gang, &options(&matching)),
+            &action_environment(&gang, &options(&matching_pins())),
             Check::ActionEnvironment,
-            Status::Warn,
-            "the rc pins the current rootfs; explicit exec platforms must carry it too",
-            Some(
-                "build explicit exec_properties from the GANG_ACTION_ENVIRONMENT repository environment, or `gang doctor` cannot see them",
-            ),
+            Status::Ok,
+            "the rc pins the current rootfs",
+            None,
         );
+    }
+
+    #[test]
+    fn explicit_exec_platforms_keep_the_pin_a_warning() {
+        let server = server();
+        let info = info_with_environment(Some("host:test"));
+        let gang = Gang {
+            server: &server,
+            info: &info,
+        };
+        for flag in ["extra_execution_platforms", "platforms"] {
+            let mut entries = matching_pins().to_vec();
+            entries.push((flag, "//platforms:linux", OptionSource::Client));
+            assert_finding(
+                &action_environment(&gang, &options(&entries)),
+                Check::ActionEnvironment,
+                Status::Warn,
+                "the rc pins the current rootfs; explicit exec platforms must carry it too",
+                Some(
+                    "build explicit exec_properties from the GANG_ACTION_ENVIRONMENT repository environment, or `gang doctor` cannot see them",
+                ),
+            );
+        }
     }
 
     #[test]

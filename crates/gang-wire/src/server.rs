@@ -70,7 +70,7 @@ impl<L> Server<L> {
 #[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetEnvironment {
-    /// The fleet's name.
+    /// Resource name of the fleet, `fleets/{fleet}`.
     pub fleet: String,
     /// The instruction set the fleet's workers run.
     pub isa: Isa,
@@ -287,12 +287,12 @@ mod tests {
         let mut value = server_value(&json!({"none": {}}));
         value["actionEnvironments"] = json!([
             {
-                "fleet": "workers-x86-64",
+                "fleet": "fleets/workers-x86-64",
                 "isa": "x86-64",
                 "actionEnvironment": "host:test"
             },
             {
-                "fleet": "workers-aarch64",
+                "fleet": "fleets/workers-aarch64",
                 "isa": "aarch64",
                 "actionEnvironment": "host:arm"
             }
@@ -304,7 +304,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.fleet.as_str())
                 .collect::<Vec<_>>(),
-            ["workers-x86-64", "workers-aarch64"]
+            ["fleets/workers-x86-64", "fleets/workers-aarch64"]
         );
         assert_eq!(
             serde_json::to_value(server).expect("server serializes"),
@@ -336,9 +336,9 @@ mod tests {
         let mut server: Server<Value> =
             serde_json::from_value(server_value(&json!({"none": {}}))).expect("server parses");
         server.action_environments = vec![
-            entry("arm-first", Isa::Aarch64, "host:arm"),
-            entry("x86-first", Isa::X86_64, "host:first"),
-            entry("x86-second", Isa::X86_64, "host:second"),
+            entry("fleets/arm-first", Isa::Aarch64, "host:arm"),
+            entry("fleets/x86-first", Isa::X86_64, "host:first"),
+            entry("fleets/x86-second", Isa::X86_64, "host:second"),
         ];
         assert_eq!(
             server
@@ -364,7 +364,7 @@ mod tests {
         let mut server: Server<Value> =
             serde_json::from_value(server_value(&json!({"none": {}}))).expect("server parses");
         server.action_environments = vec![FleetEnvironment {
-            fleet: "arm".to_owned(),
+            fleet: "fleets/arm".to_owned(),
             isa: Isa::Aarch64,
             action_environment: "host:arm".parse().expect("valid environment"),
         }];

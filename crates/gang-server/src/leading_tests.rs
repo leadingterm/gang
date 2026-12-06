@@ -353,7 +353,7 @@ async fn assert_promoted(
             info.action_environments
         );
     };
-    assert_eq!(fleet.fleet, "example-fleet");
+    assert_eq!(fleet.fleet, "fleets/example-fleet");
     assert_eq!(fleet.isa, gang_wire::Isa::X86_64);
     assert_eq!(
         fleet.action_environment.as_str(),

@@ -181,7 +181,7 @@ pub fn validate_properties<'a>(
     let selectors = normalized
         .into_iter()
         .filter(|(key, _)| {
-            !property::HARMLESS_PROPERTIES.contains(&key.as_str())
+            !property::is_unmatched(key)
                 && !matches!(
                     key.as_str(),
                     property::CPU_COUNT

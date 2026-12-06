@@ -25,9 +25,9 @@ Actions run `/bin/bash`, tar, gzip and the other tools of the worker rootfs, but
 
 ## Rejected alternatives
 
-- Match the pin against the configured identity only: during a rollout it refuses pins that connected old workers can serve, and it admits pins no worker will ever serve once a fleet is unmanaged.
+- Match the pin against the configured identity only: during a rollout it refuses pins that connected old workers can serve.
 - Namespace the action cache by the controller's digest: during a rollout a worker on the old rootfs would store its results under the new namespace.
 - Make the pin mandatory now: the upgrade qualification requires the previous release's clients to keep working.
 - Make workers on another rootfs incompatible: they could no longer serve the unpinned clients of the mixed-version window.
-- A checked-in lock as the client pin: a source change would pin a digest the deployed server does not serve yet.
+- A repository-stored lock as the client pin: a source change would pin a digest the deployed server does not serve yet.
 - Keep the manual `[actions] environment` bump as the only separation: it is what failed.

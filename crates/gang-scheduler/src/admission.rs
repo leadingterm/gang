@@ -155,9 +155,8 @@ pub fn admit_action(
         workers,
     } = *context;
     let catalog = capacity.current();
-    let (validated, environment) =
-        validated_request(&request, catalog, &Servable::new(catalog, workers))
-            .map_err(AdmissionError::Refused)?;
+    let (validated, environment) = validated_request(&request, catalog, Servable::new(workers))
+        .map_err(AdmissionError::Refused)?;
 
     let gate_audit = qos::gate_audit(request.source, request.priority);
     let learned = lookup_bounded_history(
@@ -247,35 +246,45 @@ pub fn admit_action(
     }
 }
 
-/// The request's validated properties, restricted to the fleets that serve its rootfs pin, and
-/// the pin.
+/// The request's validated properties, restricted to the candidate fleets that serve its rootfs
+/// pin, and the pin.
+///
+/// A pin none of the request's candidate fleets serves is refused here, naming what is served,
+/// instead of waiting for a worker that cannot come; a malformed pin is invalid.
 fn validated_request(
     request: &AdmissionRequest,
     catalog: &FleetCatalog,
-    servable: &Servable<'_>,
+    servable: Servable<'_>,
 ) -> Result<(ValidatedProperties, Option<ActionEnvironment>), Refusal> {
-    let environment = requested_environment(&request.platform_properties, servable)?;
-    let serving = environment
-        .as_ref()
-        .map_or_else(|| catalog.all_fleets(), |pin| servable.fleets_serving(pin));
-    let validated = validate_properties(
-        catalog,
-        request
-            .platform_properties
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str())),
-        serving,
-    )?;
-    Ok((validated, environment))
+    let validate = |serving| {
+        validate_properties(
+            catalog,
+            request
+                .platform_properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+            serving,
+        )
+    };
+    let Some(pin) = requested_environment(&request.platform_properties)? else {
+        return Ok((validate(catalog.all_fleets())?, None));
+    };
+    let unrestricted = validate(catalog.all_fleets())?;
+    let serving = servable.fleets_serving(&pin, unrestricted.candidates);
+    if serving.is_empty() {
+        return Err(Refusal::Environment {
+            requested: pin.to_string(),
+            offered: servable.offered(),
+        });
+    }
+    Ok((validate(serving)?, Some(pin)))
 }
 
 /// The rootfs identity `properties` pins, if any.
 ///
-/// The legacy label of the previous release's clients is no pin. A pin no fleet serves is refused
-/// here, naming what is served, instead of waiting for a worker that cannot come.
+/// The legacy label of the previous release's clients is no pin.
 fn requested_environment(
     properties: &BTreeMap<String, String>,
-    servable: &Servable<'_>,
 ) -> Result<Option<ActionEnvironment>, Refusal> {
     let Some(value) = properties.get(property::ACTION_ENVIRONMENT) else {
         return Ok(None);
@@ -283,15 +292,12 @@ fn requested_environment(
     if value == property::LEGACY_ACTION_ENVIRONMENT {
         return Ok(None);
     }
-    let refusal = || Refusal::Environment {
-        requested: value.clone(),
-        offered: servable.offered(),
-    };
-    let pin: ActionEnvironment = value.parse().map_err(|_| refusal())?;
-    if servable.fleets_serving(&pin).is_empty() {
-        return Err(refusal());
-    }
-    Ok(Some(pin))
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| Refusal::InvalidEnvironment {
+            requested: value.clone(),
+        })
 }
 
 fn operation_platform_key(properties: &BTreeMap<String, String>) -> String {
@@ -299,7 +305,7 @@ fn operation_platform_key(properties: &BTreeMap<String, String>) -> String {
         properties
             .iter()
             .filter(|(key, value)| {
-                !gang_types::property::HARMLESS_PROPERTIES.contains(&key.as_str())
+                !gang_types::property::is_unmatched(key)
                     && !(key.as_str() == gang_types::property::NETWORK
                         && (value.is_empty()
                             || value.as_str() == gang_types::NetworkRequest::NotRequested.as_str()))
@@ -435,7 +441,7 @@ mod tests {
                 (property::ISA.to_owned(), "x86-64".to_owned()),
                 (
                     property::ACTION_ENVIRONMENT.to_owned(),
-                    "host:test".to_owned(),
+                    property::LEGACY_ACTION_ENVIRONMENT.to_owned(),
                 ),
             ]
             .into_iter()
@@ -529,6 +535,68 @@ mod tests {
                 assert_eq!(gate_audit.is_some(), priority == 200);
             }
         }
+    }
+
+    fn pinned(name: &str, pin: &str) -> AdmissionRequest {
+        AdmissionRequest {
+            name: OperationName::try_new(name).expect("name"),
+            action_digest: Digest::from_bytes(name.as_bytes()),
+            command_digest: format!("cmd-{name}"),
+            platform_properties: [
+                (property::ISA.to_owned(), "x86-64".to_owned()),
+                (property::ACTION_ENVIRONMENT.to_owned(), pin.to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            skip_cache_lookup: false,
+            do_not_cache: false,
+            source: None,
+            build: None,
+            target: None,
+            mnemonic: None,
+            priority: 100,
+            initial_watchers: 1,
+        }
+    }
+
+    fn admit_pin(pin: &str) -> Result<AdmissionOutcome, AdmissionError> {
+        let cap = CapacityCatalog::new(catalog());
+        let workers = WorkerRegistry::from_catalog(cap.current()).expect("workers");
+        let actions = ActionsConfig::default();
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(1).expect("queue");
+        admit_action(
+            pinned("operations/pinned", pin),
+            now(1),
+            &context(&actions, &cap, &workers),
+            &mut sketch(),
+            &mut ops,
+            &mut queue,
+        )
+    }
+
+    #[test]
+    fn a_pin_is_admitted_when_a_candidate_fleet_launches_it_and_refused_otherwise() {
+        assert!(matches!(
+            admit_pin("host:test"),
+            Ok(AdmissionOutcome::Inserted { .. })
+        ));
+        assert!(matches!(
+            admit_pin("host:retired"),
+            Err(AdmissionError::Refused(Refusal::Environment { .. }))
+        ));
+        assert!(matches!(
+            admit_pin("nonsense"),
+            Err(AdmissionError::Refused(Refusal::InvalidEnvironment { .. }))
+        ));
+    }
+
+    #[test]
+    fn the_legacy_label_is_no_pin() {
+        assert!(matches!(
+            admit_pin(property::LEGACY_ACTION_ENVIRONMENT),
+            Ok(AdmissionOutcome::Inserted { .. })
+        ));
     }
 
     #[test]

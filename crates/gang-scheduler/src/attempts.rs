@@ -135,6 +135,8 @@ pub enum TerminalFailure {
         operation: OperationName,
         /// The pinned identity.
         environment: ActionEnvironment,
+        /// The identities served now, sorted.
+        offered: Vec<String>,
     },
     /// Worker disconnect / ack-timeout losses exhausted `max_worker_loss_retries`.
     WorkerLossExhausted {

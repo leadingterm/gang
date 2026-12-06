@@ -6,6 +6,7 @@
 //! [`ActionStore`]. `ListOperations`, `DeleteOperation`, and `WaitOperation` return
 //! `UNIMPLEMENTED` (`§8.1`, Q3).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -357,38 +358,37 @@ fn extract_platform_properties(
 }
 
 /// The rootfs pin of the action stored at `action_digest`, from its platform or, when that is
-/// empty, its command's. A blob that is no action, or an action whose command is absent, names
-/// no pin.
+/// empty, its command's.
 ///
 /// # Errors
 ///
-/// Returns the status of a failed read.
+/// `FAILED_PRECONDITION` when the action or its command is absent or undecodable, so the caller
+/// cannot tell whether it is pinned; `INVALID_ARGUMENT` when the action and command disagree on
+/// the pin; the status of a failed read otherwise.
 pub(crate) async fn action_pin<C: ContentStore>(
     content: &C,
     action_digest: Digest,
 ) -> Result<Option<String>, Status> {
-    let Some(action) = read_optional_blob(content, action_digest).await? else {
-        return Ok(None);
+    let unreadable = |what: &str| {
+        Status::failed_precondition(format!(
+            "the {what} of action {action_digest} is missing or malformed, so whether it is pinned to a rootfs cannot be told"
+        ))
     };
-    let Ok(action) = Action::decode(action.as_ref()) else {
-        return Ok(None);
-    };
-    let Some(command_digest) = action
+    let action = read_optional_blob(content, action_digest)
+        .await?
+        .and_then(|bytes| Action::decode(bytes.as_ref()).ok())
+        .ok_or_else(|| unreadable("action"))?;
+    let command_digest = action
         .command_digest
         .as_ref()
         .and_then(|digest| parse_proto_digest(Some(digest), "action.command_digest").ok())
-    else {
-        return Ok(None);
-    };
-    let Some(command) = read_optional_blob(content, command_digest).await? else {
-        return Ok(None);
-    };
-    let Ok(command) = Command::decode(command.as_ref()) else {
-        return Ok(None);
-    };
-    Ok(extract_platform_properties(&action, &command)
-        .ok()
-        .and_then(|mut properties| properties.remove(gang_types::property::ACTION_ENVIRONMENT)))
+        .ok_or_else(|| unreadable("command digest"))?;
+    let command = read_optional_blob(content, command_digest)
+        .await?
+        .and_then(|bytes| Command::decode(bytes.as_ref()).ok())
+        .ok_or_else(|| unreadable("command"))?;
+    Ok(extract_platform_properties(&action, &command)?
+        .remove(gang_types::property::ACTION_ENVIRONMENT))
 }
 
 async fn read_optional_blob<C: ContentStore>(
@@ -463,16 +463,26 @@ async fn collect_metadata_blob(mut stream: BlobStream, kind: &str) -> Result<Byt
     Ok(bytes.freeze())
 }
 
+/// The structured fix of a pin that no fleet serves.
+fn rootfs_fix(requested: &str, offered: &[String]) -> String {
+    gang_types::Fix::fix(&gang_types::Refusal::Environment {
+        requested: requested.to_owned(),
+        offered: offered.to_vec(),
+    })
+    .map(Cow::into_owned)
+    .unwrap_or_default()
+}
+
 /// A `FAILED_PRECONDITION` with an `ErrorInfo` naming the pinned rootfs and those served now.
 fn rootfs_rpc_status(
-    message: String,
-    requested: &str,
-    offered: &[String],
+    message: &str,
+    fix: &str,
+    (requested, offered): (&str, &[String]),
     service_domain: Option<&str>,
 ) -> RpcStatus {
     RpcStatus {
         code: RpcCode::FailedPrecondition as i32,
-        message,
+        message: format!("{message}; {fix}"),
         details: vec![pack_any(
             "type.googleapis.com/google.rpc.ErrorInfo",
             &ErrorInfo {
@@ -481,6 +491,7 @@ fn rootfs_rpc_status(
                 metadata: [
                     ("requested".to_owned(), requested.to_owned()),
                     ("served".to_owned(), offered.join(",")),
+                    ("fix".to_owned(), fix.to_owned()),
                 ]
                 .into_iter()
                 .collect(),
@@ -490,15 +501,15 @@ fn rootfs_rpc_status(
 }
 
 fn rootfs_status(
-    message: String,
-    requested: &str,
-    offered: &[String],
+    message: &str,
+    fix: &str,
+    pin: (&str, &[String]),
     service_domain: Option<&str>,
 ) -> Status {
-    let rpc = rootfs_rpc_status(message.clone(), requested, offered, service_domain);
+    let rpc = rootfs_rpc_status(message, fix, pin, service_domain);
     Status::with_details(
         tonic::Code::FailedPrecondition,
-        message,
+        rpc.message.clone(),
         Bytes::from(rpc.encode_to_vec()),
     )
 }
@@ -507,7 +518,12 @@ fn map_execute_error(error: &ControllerExecuteError, service_domain: Option<&str
     match error {
         ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Refused(
             gang_types::Refusal::Environment { requested, offered },
-        ))) => rootfs_status(error.to_string(), requested, offered, service_domain),
+        ))) => rootfs_status(
+            &error.to_string(),
+            &rootfs_fix(requested, offered),
+            (requested, offered),
+            service_domain,
+        ),
         ControllerExecuteError::Closed
         | ControllerExecuteError::Execute(ExecuteError::HandingOff) => {
             Status::unavailable(error.to_string())
@@ -546,13 +562,14 @@ fn terminal_failure_status(failure: &TerminalFailure, service_domain: Option<&st
         TerminalFailure::RootfsRetired {
             operation,
             environment,
+            offered,
         } => {
             return rootfs_rpc_status(
-                format!(
-                    "action {operation} is pinned to rootfs {environment}, which no worker serves any more; run `gang setup` to pin the current rootfs, or update the checked-in pin"
+                &format!(
+                    "action {operation} is pinned to rootfs {environment}, which no worker serves any more"
                 ),
-                environment.as_str(),
-                &[],
+                &rootfs_fix(environment.as_str(), offered),
+                (environment.as_str(), offered),
                 service_domain,
             );
         }
