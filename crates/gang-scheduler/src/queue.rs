@@ -339,6 +339,14 @@ impl OperationQueue {
             .map_or(0, |index| index.tiers.iter().map(BTreeSet::len).sum())
     }
 
+    /// Returns the number of queued operations eligible for `fleet` in `tier`.
+    #[must_use]
+    pub fn tier_len(&self, fleet: usize, tier: PriorityTier) -> usize {
+        self.by_fleet
+            .get(fleet)
+            .map_or(0, |index| index.tiers[tier.dispatch_index()].len())
+    }
+
     /// Inserts an operation into the global index and every candidate fleet index.
     pub fn enqueue(&mut self, key: OperationKey, candidates: FleetSet, priority: i32, seq: u64) {
         let entry = QueueKey::new(priority, seq, key);
@@ -843,6 +851,22 @@ mod tests {
         assert_eq!(f0, expected);
         assert!(f1.is_empty());
         assert_eq!(f2, expected);
+    }
+
+    #[test]
+    fn tier_len_counts_each_fleet_and_tier_separately() {
+        let mut slab = Slab::new();
+        let mut queue = OperationQueue::new(2).expect("queue");
+        let both = FleetSet::try_from_indices([0, 1]).expect("fleets");
+        let first = FleetSet::try_from_indices([0]).expect("fleet");
+        queue.enqueue(test_key(&mut slab, 1), both, 200, 1);
+        queue.enqueue(test_key(&mut slab, 2), first, 200, 2);
+        queue.enqueue(test_key(&mut slab, 3), first, 0, 3);
+
+        let counts = |fleet| PriorityTier::DISPATCH_ORDER.map(|tier| queue.tier_len(fleet, tier));
+        assert_eq!(counts(0), [2, 0, 1]);
+        assert_eq!(counts(1), [1, 0, 0]);
+        assert_eq!(counts(9), [0, 0, 0], "an unknown fleet is empty");
     }
 
     #[test]
