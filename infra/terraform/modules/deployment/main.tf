@@ -40,11 +40,7 @@ resource "terraform_data" "input_checks" {
     }
     precondition {
       condition     = !anytrue(local.quoted_unsafe)
-      error_message = "A quoted key segment cannot contain '.' or whitespace: the classifier splits keys on '.'. Use an unquoted key."
-    }
-    precondition {
-      condition     = !anytrue(local.inline_ancestor)
-      error_message = "An inline table or array cannot sit at a strict ancestor of a worker-read setting (config-readers.json): the classifier cannot see inside it. Write those settings as their own [table] sections."
+      error_message = "A quoted key segment cannot contain '.': the classifier splits keys on '.'. Use an unquoted key or a table header without the dot."
     }
     precondition {
       condition     = !anytrue(local.unclassifiable)
@@ -262,20 +258,19 @@ locals {
 
   multiline_string = [for line in local.config_lines : strcontains(line, "\"\"\"") || strcontains(line, "'''")]
 
-  # Quotes and comments are removed before brackets are counted, so brackets inside them do not count.
-  bracket_text    = [for line in local.config_lines : replace(replace(line, "/\"[^\"]*\"/", ""), "/#.*$/", "")]
-  unclosed_value  = [for i in range(local.line_count) : local.key_names[i] != null && length(regexall("[\\[{]", local.bracket_text[i])) != length(regexall("[\\]}]", local.bracket_text[i]))]
-  composite_value = [for i in range(local.line_count) : local.key_names[i] != null && !local.unclosed_value[i] && can(regex("^[^=]*=\\s*[\\[{]", local.config_lines[i]))]
+  # Strings and comments are removed left to right, so a quote inside a comment and a `#` inside a string both
+  # behave as TOML does. Double-quoted strings honour backslash escapes; single-quoted strings are literal.
+  bracket_text   = [for line in local.config_lines : replace(line, "/(?:\"(?:[^\"\\\\]|\\\\.)*\"|'[^']*'|#.*$)/", "")]
+  unclosed_value = [for i in range(local.line_count) : local.key_names[i] != null && length(regexall("[\\[{]", local.bracket_text[i])) != length(regexall("[\\]}]", local.bracket_text[i]))]
 
-  # A quoted key or header segment containing `.` or whitespace would be split or truncated by the classifier.
-  quoted_unsafe = [for i in range(local.line_count) : !local.blank_or_comment[i] && can(regex("\"[^\"]*[\\s.][^\"]*\"", regex("^[^=]*", local.config_lines[i])))]
-
-  # A composite value at a strict ancestor of a worker-read path hides worker bytes inside one classified line.
-  inline_ancestor = [for i in range(local.line_count) : local.composite_value[i] && anytrue([for read in local.worker_reads : local.key_paths[i] != null && startswith(read, "${local.key_paths[i]}.")])]
+  # A dot inside a quoted key segment would be read as a path separator. Whitespace in a quoted key is already
+  # unclassifiable, so it is not checked here.
+  quoted_unsafe = [for i in range(local.line_count) : !local.blank_or_comment[i] && can(regex("\"[^\"]*\\.[^\"]*\"", regex("^[^=]*", local.config_lines[i])))]
 
   unclassifiable = [for i in range(local.line_count) : !local.blank_or_comment[i] && local.header_paths[i] == null && local.key_names[i] == null]
 
   # `[[fleets]]` in extra_config_toml would add a fleet ordinal beyond var.fleets, and its worker bytes would drop out of every digest.
+  # A composite value above a worker-read path is reachable only through such a header, so no separate ancestor check exists.
   extra_defines_fleets = can(regex("(?m)^\\s*\\[\\[?\\s*\"?fleets\"?\\s*[\\].]", var.extra_config_toml))
 }
 

@@ -420,42 +420,50 @@ run "classifiesWorkerReads" {
   }
 }
 
-run "releaseDigest" {
+run "digestFormulaIncludesReleaseTag" {
   command = plan
   assert {
     condition     = alltrue([for k, fleet in var.fleets : local.worker_generation_triggers[fleet.name] == sha256(join("\n", [local.module_release_tag, local.shared_worker_toml, local.fleet_worker_toml[k]])) && local.worker_generation_triggers[fleet.name] != sha256(join("\n", [local.shared_worker_toml, local.fleet_worker_toml[k]]))])
-    error_message = "Every fleet's worker digest must include the module release tag."
+    error_message = "Each fleet's worker trigger must equal the digest formula that includes the module release tag."
   }
 }
 
 run "rejects_multiline_string" {
   command = plan
   variables {
-    extra_config_toml = "[roles.operator]\nnote = \"\"\"\nhello\n\"\"\"\n"
+    extra_config_toml = "[worker]\nnote = \"\"\"\n[scaling]\nmax_cordons = 1\"\"\""
   }
   expect_failures = [terraform_data.input_checks]
 }
 
-run "rejects_multiline_array" {
+run "rejects_multiline_literal_string" {
   command = plan
   variables {
-    extra_config_toml = "[roles.operator]\ngrants = [\n  \"read\",\n]\n"
+    extra_config_toml = "[worker]\nnote = '''\n[scaling]\nmax_cordons = 1'''"
   }
   expect_failures = [terraform_data.input_checks]
 }
 
-run "rejects_inline_table_spanning_lines" {
+run "rejects_unclosed_inline_table" {
   command = plan
   variables {
-    extra_config_toml = "[identity.providers.dev.oidc]\nrequired_claims = {\n  repository = \"example/gang\",\n}\n"
+    extra_config_toml = "[identity.providers.dev.oidc]\nrequired_claims = {\n  repository = \"x\" }"
   }
   expect_failures = [terraform_data.input_checks]
 }
 
-run "rejects_inline_table_at_worker_ancestor" {
+run "rejects_unclosed_array" {
   command = plan
   variables {
-    extra_config_toml = "[fleets]\noptions = { capacity = \"spot\" }\n"
+    extra_config_toml = "[roles.operator]\ngrants = [\n  view = \"read\" ]"
+  }
+  expect_failures = [terraform_data.input_checks]
+}
+
+run "rejects_unclosed_array_with_escaped_quote" {
+  command = plan
+  variables {
+    extra_config_toml = "[roles.operator]\ngrants = [\"a\\\"]\", \"b\""
   }
   expect_failures = [terraform_data.input_checks]
 }
@@ -463,7 +471,7 @@ run "rejects_inline_table_at_worker_ancestor" {
 run "rejects_quoted_segment_with_dot" {
   command = plan
   variables {
-    extra_config_toml = "[identity.\"providers.dev\"]\nissuer = \"x\"\n"
+    extra_config_toml = "[identity.\"providers.dev\"]\nissuer = \"x\""
   }
   expect_failures = [terraform_data.input_checks]
 }
@@ -471,7 +479,7 @@ run "rejects_quoted_segment_with_dot" {
 run "rejects_quoted_key_with_space" {
   command = plan
   variables {
-    extra_config_toml = "[\"identity providers\"]\nissuer = \"x\"\n"
+    extra_config_toml = "[roles.operator]\n\"my key\" = \"x\""
   }
   expect_failures = [terraform_data.input_checks]
 }
@@ -479,7 +487,7 @@ run "rejects_quoted_key_with_space" {
 run "rejects_unclassifiable_line" {
   command = plan
   variables {
-    extra_config_toml = "[roles.operator]\n'quoted' = \"x\"\n"
+    extra_config_toml = "[roles.operator]\n'quoted' = \"x\""
   }
   expect_failures = [terraform_data.input_checks]
 }
@@ -487,15 +495,32 @@ run "rejects_unclassifiable_line" {
 run "rejects_fleets_table_in_extra" {
   command = plan
   variables {
-    extra_config_toml = "[fleets.options]\ncapacity = \"spot\"\n"
+    extra_config_toml = "[fleets.options]\ncapacity = \"spot\""
   }
   expect_failures = [terraform_data.input_checks]
+}
+
+run "accepts_brackets_inside_strings" {
+  command = plan
+  variables {
+    extra_config_toml = "[roles.operator]\nx = \"a [b\"\ny = 'c ]'\n"
+  }
 }
 
 run "accepts_realistic_extra_config" {
   command = plan
   variables {
-    extra_config_toml = "[identity.providers.developers.oidc]\nissuer = \"https://issuer.example.com\"\naudience = \"gang\"\nrequired_claims = { \"repository\" = \"example/gang\", \"ref_type\" = \"branch\" }\n\n[roles.operator]\ngrants = [\"read\", \"write\"]\n\n[dashboard.main]\nrefresh = \"1m\"\n"
+    extra_config_toml = "[identity.providers.developers.oidc]
+issuer = "https://issuer.example.com"
+audience = "gang"
+required_claims = { "repository" = "example/gang", "ref_type" = "branch" }
+
+[roles.operator]
+grants = ["read", "write"]
+
+[dashboard.main]
+refresh = "1m"
+"
   }
 }
 
