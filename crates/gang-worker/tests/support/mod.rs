@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use gang_clock::{Clock, TestClock, Tick, Timestamp};
 use gang_config::{
     ActionsConfig, ExecutionConfig, FleetMember, FleetPolicy, Fleets, InstanceBounds, WorkerConfig,
+    WorkerFleets,
 };
 use gang_spi::{InstanceIdentity, PluginContext, PortError};
 use gang_types::{
@@ -57,8 +58,30 @@ pub fn fleets() -> Fleets<TestPlugins> {
     .expect("the test fleets are within the fleet count limit")
 }
 
+/// The worker view of the test fleet `name` alone, with its member edited by `edit`.
+#[must_use]
+pub fn only_fleet(
+    name: &str,
+    edit: impl FnOnce(&mut FleetMember<TestPlugins>),
+) -> WorkerFleets<TestPlugins> {
+    let mut member = fleet_member_named(name);
+    edit(&mut member);
+    Fleets::try_new(vec![member])
+        .expect("the test fleet is valid")
+        .worker_fleets()
+}
+
+/// The test fleet member named `name`.
+fn fleet_member_named(name: &str) -> FleetMember<TestPlugins> {
+    match name {
+        "example-fleet" => fleet_member("example-fleet", SandboxKey::Noop, 4, 8),
+        "example-boxed" => fleet_member("example-boxed", SandboxKey::Boxed, 2, 4),
+        other => panic!("no test fleet named {other}"),
+    }
+}
+
 /// One x86-64 fleet member of `vcpus` vCPUs and `memory_gib` GiB per instance.
-fn fleet_member(
+pub fn fleet_member(
     name: &str,
     sandbox: SandboxKey,
     vcpus: u32,
@@ -520,7 +543,7 @@ impl Harness {
         let mut actions = ActionsConfig::default();
         actions.memory.reserve = NonZeroBytes::gib(2);
         WorkerSettings {
-            fleets: fleets(),
+            fleets: fleets().worker_fleets(),
             actions: Arc::new(actions),
             worker: WorkerConfig::default(),
             sandbox: SandboxConfig {

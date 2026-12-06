@@ -83,6 +83,8 @@ mod terminal_console;
 #[cfg(target_os = "linux")]
 mod vfs_command;
 mod worker_command;
+#[cfg(test)]
+mod worker_reads;
 mod worker_server;
 mod workspace;
 mod wrap;

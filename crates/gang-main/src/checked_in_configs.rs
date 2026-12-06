@@ -170,17 +170,27 @@ fn aws_mutation_deadline_must_fit_between_renewal_and_lapse() -> Result<(), Box<
     Ok(())
 }
 
-/// Whether `key` (dot separated) is a path in `document`.
-fn has_path(document: &serde_json::Value, key: &str) -> bool {
-    key.split('.')
-        .try_fold(document, |node, segment| node.get(segment))
-        .is_some()
+/// Whether the dot-separated `path` names a key in `node`. An array (the `[[fleets]]` entries)
+/// matches when one of its elements has the rest of the path.
+fn has_path(node: &serde_json::Value, path: &str) -> bool {
+    if let serde_json::Value::Array(items) = node {
+        return items.iter().any(|item| has_path(item, path));
+    }
+    let (head, rest) = match path.split_once('.') {
+        Some((head, rest)) => (head, Some(rest)),
+        None => (path, None),
+    };
+    match (node.get(head), rest) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(child), Some(rest)) => has_path(child, rest),
+    }
 }
 
 #[test]
 fn worker_reads_are_unique_paths() {
-    let reads = WorkerView::<Plugins>::READS;
-    let mut sorted = reads.to_vec();
+    let reads = WorkerView::<Plugins>::reads();
+    let mut sorted = reads.clone();
     sorted.sort_unstable();
     sorted.dedup();
     assert_eq!(
@@ -197,9 +207,9 @@ fn worker_reads_name_keys_of_the_checked_in_configs() -> Result<(), Box<dyn Erro
         let document = Document::<Plugins>::parse(&std::fs::read_to_string(&path)?)?;
         documents.push(serde_json::to_value(&document)?);
     }
-    let unmatched: Vec<&str> = WorkerView::<Plugins>::READS
+    let reads = WorkerView::<Plugins>::reads();
+    let unmatched: Vec<&String> = reads
         .iter()
-        .copied()
         .filter(|read| !documents.iter().any(|document| has_path(document, read)))
         .collect();
     assert!(
@@ -209,25 +219,8 @@ fn worker_reads_name_keys_of_the_checked_in_configs() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-#[test]
-fn terraform_config_readers_json_renders_the_view() -> Result<(), Box<dyn Error>> {
-    let actual: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../infra/terraform/modules/deployment/config-readers.json"
-    ))?;
-    let mut worker_reads = WorkerView::<Plugins>::READS.to_vec();
-    worker_reads.sort_unstable();
-    let expected = serde_json::json!({ "worker_reads": worker_reads });
-    assert_eq!(
-        actual,
-        expected,
-        "config-readers.json must render the worker view:\n{}",
-        serde_json::to_string_pretty(&expected)?
-    );
-    Ok(())
-}
-
 /// The text of `configs/gang.aws.toml`.
-fn aws_text() -> Result<String, Box<dyn Error>> {
+pub(crate) fn aws_text() -> Result<String, Box<dyn Error>> {
     let path = checked_in_configs()?
         .into_iter()
         .find(|path| file_name(path) == "gang.aws.toml")
@@ -279,11 +272,11 @@ fn aws_controller_only_sections_are_an_explicit_set() -> Result<(), Box<dyn Erro
         .ok_or("missing AWS config")?;
     let document = Document::<Plugins>::parse(&std::fs::read_to_string(path)?)?;
     let rendered = serde_json::to_value(&document)?;
-    let reads = WorkerView::<Plugins>::READS;
+    let reads = WorkerView::<Plugins>::reads();
     let covers = |section: &str| {
         reads
             .iter()
-            .any(|read| *read == section || read.starts_with(&format!("{section}.")))
+            .any(|read| read == section || read.starts_with(&format!("{section}.")))
     };
     let uncovered: std::collections::BTreeSet<&str> = rendered
         .as_object()
@@ -313,7 +306,8 @@ fn aws_controller_only_sections_are_an_explicit_set() -> Result<(), Box<dyn Erro
     );
     for controller_only in ["authentication.clients", "server.http2"] {
         assert!(
-            has_path(&rendered, controller_only) && !reads.contains(&controller_only),
+            has_path(&rendered, controller_only)
+                && !reads.iter().any(|read| read == controller_only),
             "{controller_only} must stay controller-only"
         );
     }

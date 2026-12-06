@@ -180,4 +180,4 @@ pub use worker_config::{
     DescriptorsPerLease, DescriptorsPerLeaseError, WorkerConfig, WorkerRuntimeConfig,
     WorkerVfsConfig,
 };
-pub use worker_view::WorkerView;
+pub use worker_view::{WorkerFleet, WorkerFleets, WorkerView};

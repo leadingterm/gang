@@ -235,7 +235,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
     let fleet = fleets
         .by_name(&identity.fleet)
         .ok_or_else(|| WorkerError::NoFleet(identity.fleet.clone()))?;
-    check_isa(&identity, fleet.policy.isa)?;
+    check_isa(&identity, fleet.isa)?;
     let lifetime = provisioner.worker_lifetime();
     let volume = provisioner.mount(&identity.instance).await?;
     let layout = Layout::new(&volume.path);
@@ -244,12 +244,11 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         fleet.sandbox,
         &search_path,
         &identity.fleet,
-        &fleet.policy.action_environment,
+        &fleet.action_environment,
         build_sandbox,
     )?;
     let bind_trees = bind_trees(execution.input_trees, &sandbox_info)?;
     let network_granted = fleet
-        .policy
         .actions
         .grants
         .contains(&gang_types::Capability::Network);
@@ -262,7 +261,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         selected: fleet.sandbox,
         sandbox,
         execution,
-        actions: fleet.policy.actions.clone(),
+        actions: fleet.actions.clone(),
         controller_endpoints: if network_granted {
             controller_endpoints
         } else {
@@ -280,7 +279,7 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         &worker,
         volume.capacity,
         &identity.fleet,
-        fleet.policy.disk_per_instance.get(),
+        fleet.disk_per_instance.get(),
     )?;
     let limits = build_installed_limits(&layout, file.limits, build_limits)?;
     let reserve = actions.memory.reserve.get();
@@ -736,7 +735,8 @@ mod tests {
             sandbox: SandboxKey::Noop,
             options: gang_testkit::Opaque::default(),
         }])
-        .expect("valid fleets");
+        .expect("valid fleets")
+        .worker_fleets();
         let executable = root.join("gang");
         std::fs::write(&executable, b"").expect("executable");
         WorkerSettings {
