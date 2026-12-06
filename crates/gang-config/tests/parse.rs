@@ -2008,6 +2008,31 @@ fn rejects_a_fleet_sandbox_without_a_section() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn default_environment_is_the_most_preferred_fleet_of_the_default_isa() -> Result<(), Box<dyn Error>>
+{
+    let arm = FLEET
+        .replace("x86-64", "aarch64")
+        .replace("host:test", "host:arm");
+    let second = fleet_block("second-x86-64").replace("host:test", "host:second");
+    let fleets = format!("{arm}\n{second}\n{FLEET}").leak();
+    let config = Sections {
+        fleet: fleets,
+        ..Sections::VALID
+    }
+    .parse()?;
+
+    let environment = |isa| {
+        config
+            .fleets
+            .default_environment(isa)
+            .map(gang_types::ActionEnvironment::as_str)
+    };
+    assert_eq!(environment(Isa::X86_64), Some("host:second"));
+    assert_eq!(environment(Isa::Aarch64), Some("host:arm"));
+    Ok(())
+}
+
+#[test]
 fn rejects_a_default_isa_without_a_fleet() -> Result<(), Box<dyn Error>> {
     let error = Sections {
         top: TOP.replace("\"x86-64\"", "\"aarch64\"").leak(),

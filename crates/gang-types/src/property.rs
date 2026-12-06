@@ -20,7 +20,11 @@ pub const DISK_KB: &str = "disk_kb";
 pub const NETWORK: &str = "network";
 /// Persistent-worker marker; actions still execute one-shot.
 pub const SUPPORTS_WORKERS: &str = "supports-workers";
-/// An old client's cache label, ignored by the scheduler.
+/// The worker rootfs identity an action is pinned to: a content digest or a `host:` assertion.
+///
+/// As a platform property it is part of the action's `Command` and so of its action key. A
+/// request that carries it runs only on workers that report exactly that identity; a request
+/// that omits it (an earlier client) runs on any worker.
 pub const ACTION_ENVIRONMENT: &str = "gang_action_environment";
 /// The worker's Gang package version, used only by the scheduler.
 pub const GANG_VERSION: &str = "gang_version";
@@ -41,7 +45,7 @@ pub const RESERVED: [&str; 11] = [
 ];
 
 /// Explicitly harmless properties that impose nothing on matching.
-pub const HARMLESS_PROPERTIES: [&str; 2] = [SUPPORTS_WORKERS, ACTION_ENVIRONMENT];
+pub const HARMLESS_PROPERTIES: [&str; 1] = [SUPPORTS_WORKERS];
 
 /// Returns whether `key` is one of the [`RESERVED`] keys.
 ///

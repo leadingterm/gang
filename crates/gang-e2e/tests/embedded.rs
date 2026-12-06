@@ -1591,10 +1591,12 @@ fn build_action_platforms(
         properties: properties
             .iter()
             .copied()
-            .chain(std::iter::once((
-                gang_types::property::ACTION_ENVIRONMENT,
-                "host:test",
-            )))
+            .chain(
+                (!properties
+                    .iter()
+                    .any(|(name, _)| *name == gang_types::property::ACTION_ENVIRONMENT))
+                .then_some((gang_types::property::ACTION_ENVIRONMENT, "host:test")),
+            )
             .map(|(name, value)| platform::Property {
                 name: name.into(),
                 value: value.into(),
@@ -1892,6 +1894,61 @@ async fn an_action_runs_and_its_result_is_cached() -> TestResult {
         .await?
         .into_inner();
     assert_eq!(missing.missing_blob_digests.len(), 0);
+    Ok(())
+}
+
+/// The rootfs pin is part of the action key: a result produced under one rootfs is never found for
+/// the same action pinned to another, and the other rootfs' action is refused rather than run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn results_are_cached_per_rootfs() -> TestResult {
+    let scratch = tempfile::tempdir()?;
+    let mut harness = Harness::start().await?;
+    harness.add_worker(WorkerPaths::new(scratch.path(), "worker"), default_fleet()?)?;
+    let channel = public_channel(harness.public_port).await?;
+    let current = build_action(&[("ISA", "x86-64")])?;
+    let retired = build_action(&[
+        ("ISA", "x86-64"),
+        (gang_types::property::ACTION_ENVIRONMENT, "host:retired"),
+    ])?;
+    assert_ne!(
+        current.digest, retired.digest,
+        "the pin must change the action key"
+    );
+    let current_digest = current.digest.clone();
+    let retired_digest = retired.digest.clone();
+    upload_blobs(&channel, current.blobs).await?;
+    upload_blobs(&channel, retired.blobs).await?;
+
+    assert_eq!(
+        run_action(&channel, &current_digest)
+            .await?
+            .result
+            .ok_or("no result")?
+            .exit_code,
+        0
+    );
+    assert_eq!(cached_result(&channel, &current_digest).await?.exit_code, 0);
+    let miss = cached_result(&channel, &retired_digest).await;
+    assert!(
+        matches!(&miss, Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(|status| status.code() == Code::NotFound)),
+        "the result of another rootfs must not be served: {miss:?}"
+    );
+
+    let status = ExecutionClient::new(channel)
+        .execute(ExecuteRequest {
+            instance_name: String::new(),
+            skip_cache_lookup: true,
+            action_digest: Some(retired_digest),
+            ..Default::default()
+        })
+        .await
+        .expect_err("an action pinned to a rootfs no fleet runs is refused");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert!(
+        status.message().contains("gang_action_environment"),
+        "{}",
+        status.message()
+    );
     Ok(())
 }
 
@@ -2461,7 +2518,13 @@ async fn an_action_no_fleet_accepts_is_refused_when_submitted() -> TestResult {
 async fn network_grant_is_required_and_unknown_properties_are_refused() -> TestResult {
     let harness = Harness::start().await?;
     let channel = public_channel(harness.public_port).await?;
-    for (key, value) in [("network", "requested"), ("unknown-property", "value")] {
+    for (key, value) in [
+        ("network", "requested"),
+        ("unknown-property", "value"),
+        // A pin naming a rootfs no fleet runs is refused, so a client on a retired rootfs fails
+        // loudly instead of sharing results with the current one.
+        ("gang_action_environment", "host:retired"),
+    ] {
         let action = build_action(&[(key, value)])?;
         upload_blobs(&channel, action.blobs).await?;
         let status = ExecutionClient::new(channel.clone())
@@ -2545,7 +2608,7 @@ fn spoofed_platform_cases() -> [PlatformCase<'static>; 4] {
                 ("cpu_count", "2"),
                 ("memory_kb", "16384"),
                 ("network", "requested"),
-                ("gang_action_environment", "identity-roots-v1"),
+                ("gang_action_environment", "host:test"),
             ]),
             &[],
             "2",

@@ -580,6 +580,7 @@ mod tests {
                 target: None,
                 mnemonic: None,
                 candidates: FleetSet::try_from_indices([0]).expect("candidates"),
+                environment: None,
                 priority: 100,
                 has_explicit_cpu_floor: false,
                 reservation: ActionResources {

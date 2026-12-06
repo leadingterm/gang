@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
 use gang_types::{
-    ActionResources, BuildId, CpuWeight, Digest, FleetSet, Mnemonic, OperationName, SourceId,
-    TargetLabel,
+    ActionEnvironment, ActionResources, BuildId, CpuWeight, Digest, FleetSet, Mnemonic,
+    OperationName, SourceId, TargetLabel,
 };
 
 use crate::qos;
@@ -291,6 +291,8 @@ pub struct NewOperation {
     pub mnemonic: Option<Mnemonic>,
     /// Candidate fleet indices in preference order.
     pub candidates: FleetSet,
+    /// The worker rootfs identity the request pins, if it carried one.
+    pub environment: Option<ActionEnvironment>,
     /// Initial `ExecutionPolicy.priority`.
     pub priority: i32,
     /// Whether the client supplied an explicit CPU floor.
@@ -326,6 +328,9 @@ pub struct Operation {
     pub mnemonic: Option<Mnemonic>,
     /// Candidate fleets in preference order.
     pub candidates: FleetSet,
+    /// The worker rootfs identity the request pins; only workers reporting exactly it may run
+    /// the action. `None` runs anywhere the candidate fleets allow.
+    pub environment: Option<ActionEnvironment>,
     /// Current effective priority (never lowered by deduplication).
     pub priority: i32,
     /// Whether the client supplied an explicit CPU floor.
@@ -530,6 +535,7 @@ impl Operations {
             target: spec.target,
             mnemonic: spec.mnemonic,
             candidates: spec.candidates,
+            environment: spec.environment,
             priority: spec.priority,
             has_explicit_cpu_floor: spec.has_explicit_cpu_floor,
             cpu_weight,
@@ -928,6 +934,7 @@ mod tests {
             target: None,
             mnemonic: None,
             candidates: FleetSet::try_from_indices([0]).expect("valid fleet"),
+            environment: None,
             priority,
             has_explicit_cpu_floor: false,
             reservation: ActionResources::default(),

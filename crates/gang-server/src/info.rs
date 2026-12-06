@@ -45,6 +45,7 @@ pub(crate) fn wire_server<V: LoginPort>(
             EndpointTrust::System => None,
         },
         default_isa: default_isa.into(),
+        action_environment: None,
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         authentication,
     })
