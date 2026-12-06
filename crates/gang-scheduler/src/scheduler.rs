@@ -45,7 +45,7 @@ use crate::operations::{Now, OperationKey, OperationStage, Operations};
 use crate::placement::{PlacedAssignment, ScanTarget, place_with_backfill, scan_queue};
 use crate::queue::OperationQueue;
 use crate::servable::Servable;
-use crate::sketch::{MemoryDemand, SketchError};
+use crate::sketch::{Inflight, MemoryDemand, SketchError};
 use crate::snapshot::fill_snapshot;
 use crate::timers::{TimerQueue, TimerSubject, on_timer as sweep_timers};
 use crate::workers::{RegistrationError, WorkerKey, WorkerRegistration, WorkerRegistry};
@@ -222,6 +222,8 @@ pub struct Scheduler {
     profiles: HashMap<OperationKey, ActionProfile>,
     promoted: Vec<WorkerKey>,
     history_operations: HashMap<crate::sketch::SketchKey, BTreeSet<OperationKey>>,
+    /// Reused buffer of the siblings a history change refits.
+    sibling_scratch: Vec<OperationKey>,
     /// The names of the armed per-identity grace timers.
     graces: RootfsGraces,
     /// Live operations by each fleet matching their declared properties, so a capacity change
@@ -313,18 +315,20 @@ impl Scheduler {
         now: Now,
         completed: Option<OperationKey>,
     ) -> FleetSet {
-        let siblings: Vec<_> = self
-            .history_operations
-            .get(key)
-            .map_or_else(Vec::new, |operations| operations.iter().copied().collect());
+        let mut siblings = std::mem::take(&mut self.sibling_scratch);
+        siblings.clear();
+        if let Some(operations) = self.history_operations.get(key) {
+            siblings.extend(operations.iter().copied());
+        }
         let mut opened = FleetSet::EMPTY;
-        for operation in siblings {
+        for &operation in &siblings {
             if completed != Some(operation) {
                 opened |= self
                     .refit_from(operation, now, Refit::IfRequestChanged)
                     .unwrap_or_default();
             }
         }
+        self.sibling_scratch = siblings;
         opened
     }
 
@@ -599,6 +603,7 @@ impl Scheduler {
             profiles: HashMap::new(),
             promoted: Vec::new(),
             history_operations: HashMap::new(),
+            sibling_scratch: Vec::new(),
             graces: RootfsGraces::default(),
             matching_operations: vec![BTreeSet::new(); catalog.fleets().len()],
             placement_scratch: Vec::new(),
@@ -918,7 +923,8 @@ impl Scheduler {
                     else {
                         continue;
                     };
-                    self.learned
+                    let recorded = self
+                        .learned
                         .histories_mut()
                         .resource_mut()
                         .observe_inflight(
@@ -927,7 +933,9 @@ impl Scheduler {
                             (update.memory.get() > 0).then_some(update.memory.get().div_ceil(1024)),
                             now.wall.as_unix_millis() / 1000,
                         );
-                    opened |= self.refit_siblings_of(&key, now, None);
+                    if recorded == Inflight::Raised {
+                        opened |= self.refit_siblings_of(&key, now, None);
+                    }
                 }
                 let cleared_hold = self
                     .workers
@@ -2713,6 +2721,56 @@ mod tests {
         assert!(op.candidates.contains(1), "{:?}", op.candidates);
         assert_eq!(op.stage, OperationStage::Running);
         assert_eq!(extract_assign(&out).map(|(worker, ..)| worker), Some(large));
+    }
+
+    #[test]
+    fn an_inflight_update_that_raises_nothing_refits_nothing() {
+        let catalog = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
+        let mut sched = make_scheduler(&catalog, default_policy());
+        let mut out = Effects::new();
+        let mut reg = worker_reg("small", "i-live", 1, 8_000, 16, 100);
+        reg.max_inflight = NonZeroU32::new(1);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        sched
+            .execute(
+                now(2),
+                exec_req("operations/first", b"first", 100),
+                &mut out,
+            )
+            .expect("first");
+        let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
+        let sibling = sched
+            .execute(
+                now(3),
+                exec_req("operations/sibling", b"sibling", 100),
+                &mut out,
+            )
+            .expect("sibling");
+        let keepalive = |memory| WorkerEvent::KeepAlive {
+            cache: None,
+            memory_capacity: None,
+            load: None,
+            inflight: vec![crate::attempts::AttemptUsageUpdate {
+                attempt_id: attempt_id.clone(),
+                cpu_millicores: 0,
+                memory,
+            }],
+        };
+        sched.on_worker(now(4), worker, keepalive(Bytes::gib(6)), &mut out);
+        let marker = ActionResources::default();
+        sched.profiles.get_mut(&sibling).expect("profile").requested = marker;
+        sched.on_worker(now(5), worker, keepalive(Bytes::gib(5)), &mut out);
+        assert_eq!(
+            sched.profile(sibling).expect("profile").requested,
+            marker,
+            "a peak below the live one leaves the shape, so no sibling is refitted"
+        );
+        sched.on_worker(now(6), worker, keepalive(Bytes::gib(7)), &mut out);
+        assert_ne!(
+            sched.profile(sibling).expect("profile").requested,
+            marker,
+            "a higher peak refits the siblings"
+        );
     }
 
     #[test]

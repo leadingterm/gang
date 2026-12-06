@@ -795,6 +795,17 @@ pub struct Observation {
     pub now_s: u64,
 }
 
+/// What an in-flight observation did to its history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inflight {
+    /// The history could not keep the key.
+    Dropped,
+    /// Recorded without raising the live peaks the shape is built from.
+    Unchanged,
+    /// Recorded and raised a live peak, so the shape may have changed.
+    Raised,
+}
+
 /// A reservation shaped from an [`Entry`]. Zero indicates an unstated dimension.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shaped {
@@ -1171,14 +1182,15 @@ impl ResourceSketch {
         recorded
     }
 
-    /// Records a transient lower bound without counting a completed sample.
+    /// Records a transient lower bound without counting a completed sample, reporting whether it
+    /// raised the live peaks the history's shape is built from.
     pub fn observe_inflight(
         &mut self,
         key: SketchKey,
         cpu_millicores: Option<u64>,
         memory_kb: Option<u64>,
         now_s: u64,
-    ) -> bool {
+    ) -> Inflight {
         let cpu_millicores = cpu_millicores.unwrap_or(0);
         let memory_kb = memory_kb.unwrap_or(0);
         let window_s = self.window_s();
@@ -1187,13 +1199,18 @@ impl ResourceSketch {
         let map = &mut inner.families[family.index()];
         if let Some(entry) = map.get_mut(&key) {
             entry.settle(now_s, window_s);
+            let before = (entry.live_cpu_millicores, entry.live_memory_kb);
             if entry.current.cpu.total() == 0 && entry.previous.cpu.total() == 0 {
                 entry.live_cpu_millicores = entry.live_cpu_millicores.max(cpu_millicores);
             }
             entry.live_memory_kb = entry.live_memory_kb.max(memory_kb);
             entry.live_seen_s = entry.live_seen_s.max(now_s);
             entry.last_seen_s = entry.last_seen_s.max(now_s);
-            return true;
+            return if before == (entry.live_cpu_millicores, entry.live_memory_kb) {
+                Inflight::Unchanged
+            } else {
+                Inflight::Raised
+            };
         }
         let entry = Entry {
             live_cpu_millicores: cpu_millicores,
@@ -1202,7 +1219,11 @@ impl ResourceSketch {
             last_seen_s: now_s,
             ..Entry::default()
         };
-        inner.insert(key, entry)
+        if inner.insert(key, entry) {
+            Inflight::Raised
+        } else {
+            Inflight::Dropped
+        }
     }
 
     fn index_sibling(&mut self, key: &SketchKey) {
@@ -2136,7 +2157,10 @@ mod tests {
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:heavy"), Some("Rustc"), "");
-        assert!(sketch.observe_inflight(key.clone(), Some(4_000), Some(2_000), 10));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(4_000), Some(2_000), 10),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 10).expect("live entry");
         assert_eq!(entry.samples, 0);
         assert_eq!(entry.memory_samples(), 0);
@@ -2160,7 +2184,10 @@ mod tests {
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:burst"), Some("Rustc"), "");
-        assert!(sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 10));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 10),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 10).expect("cold entry");
         let cold = sketch.shape(&entry);
         assert_eq!(cold.cpu_count, 18_000);
@@ -2178,7 +2205,10 @@ mod tests {
         let completed = sketch.shape(&entry);
         assert_eq!(completed.cpu_count, 3_000);
         assert_eq!(completed.memory_kb, 6_000);
-        assert!(sketch.observe_inflight(key.clone(), Some(15_000), Some(7_000), 12));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(15_000), Some(7_000), 12),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 12).expect("running entry");
         let running = sketch.shape(&entry);
         assert_eq!(running.cpu_count, 3_000);
@@ -2212,7 +2242,10 @@ mod tests {
                 ..Observation::default()
             }
         ));
-        assert!(sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 55));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 55),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 55).expect("rotated");
         assert_eq!(sketch.shape(&entry).cpu_count, 3_000);
         let bytes = sketch.encode_snapshot(55);
@@ -2224,7 +2257,10 @@ mod tests {
             1,
         );
         assert_eq!(restored.load(decoded, 55), Ok(1));
-        assert!(restored.observe_inflight(key.clone(), Some(15_000), Some(4_000), 56));
+        assert_ne!(
+            restored.observe_inflight(key.clone(), Some(15_000), Some(4_000), 56),
+            Inflight::Dropped
+        );
         let entry = restored.lookup(&key, 56).expect("restored");
         assert_eq!(restored.shape(&entry).cpu_count, 3_000);
         assert_eq!(restored.shape(&entry).memory_kb, 4_800);
@@ -2246,8 +2282,14 @@ mod tests {
                 ..Entry::default()
             }
         ));
-        assert!(sketch.observe_inflight(key.clone(), Some(4_000), None, 10));
-        assert!(sketch.observe_inflight(key.clone(), Some(1_000), None, 111));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(4_000), None, 10),
+            Inflight::Dropped
+        );
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(1_000), None, 111),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 111).expect("seeded entry");
         assert_eq!(entry.live_cpu_millicores, 1_000);
     }
@@ -2267,7 +2309,10 @@ mod tests {
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:heavy"), Some("Rustc"), "");
-        assert!(sketch.observe_inflight(key.clone(), Some(4_000), Some(2_000), 10));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(4_000), Some(2_000), 10),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 10).expect("entry");
         let shaped = sketch.shape(&entry);
         assert!(shaped.cpu_count >= 4_000);
@@ -2704,12 +2749,15 @@ mod tests {
                 .is_some()
         );
 
-        assert!(sketch.observe_inflight(
-            SketchKey::for_attempt(Some("a"), Some("cc"), ""),
-            Some(4_000),
-            Some(2_000),
-            105,
-        ));
+        assert_ne!(
+            sketch.observe_inflight(
+                SketchKey::for_attempt(Some("a"), Some("cc"), ""),
+                Some(4_000),
+                Some(2_000),
+                105,
+            ),
+            Inflight::Dropped
+        );
         let snapshot = sketch.snapshot(105);
         let bytes = sketch.encode_snapshot(105);
         assert_eq!(Snapshot::decode(&bytes, usize::MAX), Ok(snapshot));
