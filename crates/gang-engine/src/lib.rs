@@ -15,6 +15,8 @@ mod gate;
 mod handoff;
 mod legacy_worker;
 mod observer;
+#[cfg(test)]
+mod probe;
 mod reapi_ac;
 mod reapi_bytestream;
 mod reapi_capabilities;
@@ -26,6 +28,7 @@ mod serve;
 #[cfg(all(test, target_os = "linux"))]
 mod staging_space;
 mod standing;
+mod transport;
 #[cfg(test)]
 mod upload_handoff;
 #[cfg(target_os = "linux")]

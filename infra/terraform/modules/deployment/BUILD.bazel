@@ -1,5 +1,10 @@
 load("//bazel/opentofu:defs.bzl", "opentofu_contract_test")
 
+exports_files(
+    ["transport.json"],
+    visibility = ["//crates/gang-engine:__pkg__"],
+)
+
 opentofu_contract_test(
     name = "deployment_contract",
     deps = [

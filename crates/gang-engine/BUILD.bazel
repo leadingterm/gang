@@ -10,6 +10,14 @@ filegroup(
 workspace_rust_library(
     name = "gang_engine",
     dev_deps = ["//crates/gang-testkit:gang_testkit"],
+    test_data = glob(
+        [
+            "Cargo.toml",
+            "src/**/*.rs",
+            "tests/fixtures/**",
+        ],
+        allow_empty = True,
+    ) + ["//infra/terraform/modules/deployment:transport.json"],  # keep
     deps = [
         "//crates/gang-cas:gang_cas",
         "//crates/gang-clock:gang_clock",
