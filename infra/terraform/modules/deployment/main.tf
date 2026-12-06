@@ -313,7 +313,7 @@ resource "aws_cloudwatch_metric_alarm" "worker_rollout_generation" {
   evaluation_periods  = 1
   threshold           = 1
   comparison_operator = "LessThanThreshold"
-  treat_missing_data  = "missing"
+  treat_missing_data  = "breaching"
   dimensions          = { fleet = each.key }
   tags                = var.tags
 }

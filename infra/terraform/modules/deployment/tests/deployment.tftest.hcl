@@ -1214,7 +1214,8 @@ run "fallback_fleet_gets_an_on_demand_twin" {
       jsonencode(aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].dimensions) == jsonencode({ fleet = fleet }) &&
       aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].statistic == "Maximum" &&
       aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].comparison_operator == "LessThanThreshold" &&
-      aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].threshold == 1
+      aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].threshold == 1 &&
+      aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].treat_missing_data == "breaching"
     ])
     error_message = "Each fleet needs a routable alarm for a rollout generation that stays unknown."
   }
