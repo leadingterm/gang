@@ -100,6 +100,10 @@ bucket = ${jsonencode(cache_bucket_name)}
 compression = ${jsonencode(cache_compression)}
 %{ endif ~}
 
+[cache.s3.tuning]
+small_blob_cache_bytes = ${jsonencode(s3_cache_memory.small_blob_cache_bytes)}
+upload_buffer_bytes = ${jsonencode(s3_cache_memory.upload_buffer_bytes)}
+
 [signer.kms]
 region = ${jsonencode(region)}
 key_id = ${jsonencode(ca_key_alias)}

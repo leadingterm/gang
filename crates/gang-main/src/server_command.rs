@@ -639,6 +639,9 @@ mod tests {
 
     use super::*;
 
+    /// A refusal returns at once; this bounds a regression that starts serving instead.
+    const TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
     #[test]
     fn saturated_data_runtime_does_not_block_control_tasks() -> TestResult {
         use std::time::Duration;
@@ -852,10 +855,13 @@ mod tests {
         let required = declared.total().saturating_add(reserve.get());
         let (out, _, _) = Output::captured();
         let too_small = Bytes::new(required.get() - 1);
-        let refused = serve_within(loaded, &out, tokio::runtime::Handle::current(), || {
-            Ok(Some(too_small))
-        })
-        .await;
+        let refused = tokio::time::timeout(
+            TEST_DEADLINE,
+            serve_within(loaded, &out, tokio::runtime::Handle::current(), || {
+                Ok(Some(too_small))
+            }),
+        )
+        .await?;
         assert!(
             matches!(
                 refused,
@@ -871,12 +877,15 @@ mod tests {
         let path = crate::checked_in_configs::checked_in_config("gang.local.plaintext.toml")?;
         let loaded = LoadedConfig::load(&path)?;
         let (out, _, _) = Output::captured();
-        let refused = serve_within(loaded, &out, tokio::runtime::Handle::current(), || {
-            Err(MemoryLimitError::Unavailable {
-                reason: "no cgroup v2 line in /proc/self/cgroup",
-            })
-        })
-        .await;
+        let refused = tokio::time::timeout(
+            TEST_DEADLINE,
+            serve_within(loaded, &out, tokio::runtime::Handle::current(), || {
+                Err(MemoryLimitError::Unavailable {
+                    reason: "no cgroup v2 line in /proc/self/cgroup",
+                })
+            }),
+        )
+        .await?;
         assert!(
             matches!(
                 refused,

@@ -75,8 +75,7 @@ pub use pressure::{
     DISK_EMERGENCY_FLOOR_PERCENT, DiskPressureMonitor, DiskSample, GRAVEYARD_CREDIT_CAP_PERCENT,
     MemoryPressureMonitor, PressureCandidate, QuiescenceGate, SoftCeilingMonitor, SoftVerdict,
     disk_free_percent, disk_under_pressure, effective_free_bytes, graveyard_credit,
-    parse_cgroup_limit, parse_psi_total_us, pick_pressure_victim, pool_available_bytes,
-    pool_shortage, reclaimable_bytes, soft_ceiling,
+    parse_psi_total_us, pick_pressure_victim, reclaimable_bytes, soft_ceiling,
 };
 pub use qos::{
     GATE_PRIORITY_THRESHOLD, GateAudit, INTERACTIVE_PRIORITY_THRESHOLD, PriorityTier, classify,

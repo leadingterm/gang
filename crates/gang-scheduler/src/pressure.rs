@@ -34,52 +34,6 @@ pub fn parse_psi_total_us(text: &str) -> Option<u64> {
     total("some").or_else(|| total("full"))
 }
 
-/// Parses a cgroup memory limit file (`memory.max` or `memory.high`).
-///
-/// Returns `Some(None)` for `"max"`, `Some(Some(bytes))` for a numeric byte limit, or `None` for
-/// malformed content.
-#[must_use]
-pub fn parse_cgroup_limit(text: &str) -> Option<Option<u64>> {
-    let trimmed = text.trim();
-    if trimmed == "max" {
-        Some(None)
-    } else {
-        Some(Some(trimmed.parse::<u64>().ok()?))
-    }
-}
-
-/// Computes available bytes in the action memory pool: `min(memory.max, memory.high) - current`,
-/// saturating at zero. Returns `None` when both limits are `"max"` (unbounded).
-#[must_use]
-pub fn pool_available_bytes(
-    current: u64,
-    memory_max: Option<u64>,
-    memory_high: Option<u64>,
-) -> Option<u64> {
-    let limit = match (memory_max, memory_high) {
-        (Some(max), Some(high)) => max.min(high),
-        (Some(limit), None) | (None, Some(limit)) => limit,
-        (None, None) => return None,
-    };
-    Some(limit.saturating_sub(current))
-}
-
-/// Returns whether an action memory pool has less than `reserve_bytes` available.
-///
-/// Missing or malformed samples and an entirely unbounded pool fail closed (`false`).
-#[must_use]
-pub fn pool_shortage(
-    current: Option<u64>,
-    memory_max: Option<Option<u64>>,
-    memory_high: Option<Option<u64>>,
-    reserve_bytes: u64,
-) -> bool {
-    let (Some(current), Some(max), Some(high)) = (current, memory_max, memory_high) else {
-        return false;
-    };
-    pool_available_bytes(current, max, high).is_some_and(|avail| avail < reserve_bytes)
-}
-
 /// Continuous `PSI` shortage window for worker memory pressure kills.
 ///
 /// Counts an interval as pressured when `delta_stall_us * 100 >= stall_percent * elapsed_us` and
@@ -456,24 +410,6 @@ mod tests {
         );
         assert_eq!(parse_psi_total_us("full total=53\n"), Some(53));
         assert_eq!(parse_psi_total_us("malformed\n"), None);
-    }
-
-    #[test]
-    fn pool_shortage_requires_finite_limit_and_strict_reserve() {
-        let ok = parse_cgroup_limit;
-        assert!(!pool_shortage(Some(90), ok("100"), ok("max"), 10));
-        assert!(pool_shortage(Some(91), ok("100"), ok("max"), 10));
-        assert!(pool_shortage(Some(91), ok("200"), ok("100"), 10));
-        assert!(pool_shortage(Some(91), ok("max"), ok("100"), 10));
-        assert!(!pool_shortage(Some(91), ok("max"), ok("max"), 10));
-        assert!(!pool_shortage(None, ok("100"), ok("max"), 10));
-        assert!(!pool_shortage(Some(91), ok("bad"), ok("100"), 10));
-        assert!(!pool_shortage(
-            Some(0),
-            ok("18446744073709551615"),
-            ok("max"),
-            u64::MAX
-        ));
     }
 
     #[test]

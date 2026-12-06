@@ -24,7 +24,7 @@ use crate::cloudwatch::BucketMetrics;
 use crate::config::S3CacheConfig;
 #[cfg(test)]
 use crate::s3_existence::S3ExistenceCache;
-use crate::s3_existence::existence_entry_bytes;
+use crate::s3_existence::existence_cache_bytes;
 use crate::s3_store::{S3ActionStore, S3Backend, S3ContentStore};
 
 /// The cache stores on S3, opened by the workers directly.
@@ -35,14 +35,13 @@ pub struct S3Cache {
 }
 
 impl MemorySettings for S3CacheConfig {
-    /// What the controller holds in this process: the small-blob payload cache, the multipart
-    /// part buffers and the existence cache.
+    /// What the controller holds in this process: the small-blob payload cache, the upload
+    /// buffers and the existence cache.
     fn declared_memory(&self) -> Bytes {
-        let entries = u64::try_from(self.tuning.existence_cache_entries.get()).unwrap_or(u64::MAX);
-        let existence = Bytes::new(entries.saturating_mul(existence_entry_bytes()));
+        let existence = Bytes::new(existence_cache_bytes(self.tuning.existence_cache_entries));
         self.tuning
             .small_blob_cache_bytes
-            .saturating_add(self.tuning.multipart_buffer_bytes.get())
+            .saturating_add(self.tuning.upload_buffer_bytes.get())
             .saturating_add(existence)
     }
 }
@@ -255,21 +254,26 @@ mod tests {
 
     #[test]
     fn controller_memory_budget_sums_its_three_holders() -> TestResult {
-        let entry = existence_entry_bytes();
         let config: S3CacheConfig = serde_json::from_value(base_config())?;
+        // 256 MiB of small blobs, 256 MiB of upload buffers, and the 98 MiB existence cache
+        // worked out in `s3_existence`.
         assert_eq!(
             config.declared_memory().get(),
-            Bytes::mib(256).get() + Bytes::mib(256).get() + 1_048_576 * entry
+            2 * Bytes::mib(256).get() + 102_760_448
         );
         let config: S3CacheConfig = serde_json::from_value(json!({
             "region": "us-east-1", "bucket": "example-bucket",
             "tuning": {
                 "small_blob_cache_bytes": "0B",
-                "multipart_buffer_bytes": "1MiB",
+                "small_blob_max_bytes": "0B",
+                "upload_buffer_bytes": "128MiB",
                 "existence_cache_entries": 1
             }
         }))?;
-        assert_eq!(config.declared_memory().get(), Bytes::mib(1).get() + entry);
+        assert_eq!(
+            config.declared_memory().get(),
+            Bytes::mib(128).get() + 64 + 4 * 17
+        );
         Ok(())
     }
 

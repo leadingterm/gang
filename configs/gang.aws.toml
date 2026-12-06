@@ -63,6 +63,10 @@ audience = "gang"
 region = "eu-north-1"
 bucket = "example-gang-cache"
 
+[cache.s3.tuning]
+small_blob_cache_bytes = "256MiB"
+upload_buffer_bytes = "256MiB"
+
 [signer.kms]
 region = "eu-north-1"
 key_id = "alias/gang-ca"
