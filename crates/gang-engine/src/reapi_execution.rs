@@ -519,7 +519,8 @@ fn rootfs_status(
     )
 }
 
-/// `INVALID_ARGUMENT` for a request the admission refused, with the refusal's fix when it has one.
+/// `INVALID_ARGUMENT` for a request admission refused, with the refusal's fix when it has one:
+/// the Execute path and the `ActionCache` write guard answer a refusal the same way.
 pub(crate) fn refusal_status(message: &str, refusal: &gang_types::Refusal) -> Status {
     Status::invalid_argument(match gang_types::Fix::fix(refusal) {
         Some(fix) => format!("{message}; {fix}"),

@@ -1180,6 +1180,27 @@ fn expected_wait_never_places_pinned_work_on_a_worker_of_another_rootfs() -> Tes
 }
 
 #[test]
+fn expected_wait_puts_pinned_work_on_a_booting_instance_of_the_fleets_rootfs() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::new(2).unwrap())?;
+    let boot_grace = policy.boot_grace;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "old", secs(60))?;
+    h.snapshot.workers[0].environment = Some("host:old".parse()?);
+    h.launch(X86, "booting", InstanceLifecycle::Pending, Duration::ZERO)?;
+    h.set_desired_capacity(X86, 2);
+    h.queue_pinned(X86, 1, "host:test")?;
+    h.run();
+    let wait = h.outlook(X86)?.expected_wait;
+    assert!(
+        wait.is_some_and(|wait| wait > Duration::ZERO && wait <= boot_grace),
+        "the free old worker cannot take it, so it waits for the booting instance: {wait:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn busy_workers_on_another_rootfs_are_not_retired_for_pinned_work() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(0, NonZeroU32::new(1).unwrap())?;

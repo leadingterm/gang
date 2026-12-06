@@ -50,7 +50,7 @@ pub enum TimerSubject {
     /// Client-less expiry for a zero-watcher operation.
     ClientLess(OperationKey),
     /// Grace end for the queued actions pinned to one rootfs identity, by interned identity id.
-    Rootfs(u32),
+    Rootfs(usize),
 }
 
 impl TimerSubject {
@@ -208,7 +208,7 @@ pub struct TimerEffects {
     /// actions fail at once instead of after a grace.
     pub(crate) retired_environments: Vec<ActionEnvironment>,
     /// Interned ids of the rootfs identities whose grace ended.
-    pub(crate) rootfs_due: Vec<u32>,
+    pub(crate) rootfs_due: Vec<usize>,
     pub(crate) backfill_fences: Vec<WorkerKey>,
     pub(crate) backfill_preemptions: [u64; BackfillStop::ALL.len()],
     pub(crate) backfill_requeued: Vec<OperationKey>,

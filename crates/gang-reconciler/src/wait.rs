@@ -51,8 +51,8 @@ pub(crate) struct InstanceView {
 
 /// Which rootfs identity an instance offers pinned actions, without copying the identity.
 ///
-/// The variants rank from the least to the most useful, so an instance with several workers
-/// offers the best of them.
+/// The variants rank from the least to the most useful, so an instance with several workers that
+/// are not draining offers the best of them. Draining workers take no new work and offer nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Offered {
     /// Its worker reports no identity.
@@ -654,6 +654,9 @@ impl WorkPlanner {
                     let worker = &snapshot.workers[worker_index];
                     connected = true;
                     active |= !worker.draining;
+                    if worker.draining {
+                        continue;
+                    }
                     offered = offered.max(match &worker.environment {
                         Some(identity) if *identity == fleet.policy.action_environment => {
                             Offered::Fleet

@@ -57,7 +57,7 @@ impl DrainSources {
     const CORDON: u8 = 1 << 2;
     const CONTROLLER: u8 = 1 << 3;
     const PAUSED: u8 = 1 << 4;
-    const STANDBY: u8 = 1 << 5;
+    pub(crate) const STANDBY: u8 = 1 << 5;
     const PROVIDER_ABSENT: u8 = 1 << 6;
 
     /// Returns `true` when any drain source (`going_away`, `instance`, or `controller`) is active.
@@ -112,7 +112,7 @@ impl DrainSources {
         self.0 != 0
     }
 
-    const fn set(&mut self, bit: u8, active: bool) {
+    pub(crate) const fn set(&mut self, bit: u8, active: bool) {
         if active {
             self.0 |= bit;
         } else {
@@ -635,7 +635,7 @@ pub struct WorkerRegistry {
     fleet_lookup: HashMap<String, usize>,
     /// Each fleet's configured rootfs identity, by catalog index; absent when it declares none.
     targets: Vec<Option<ActionEnvironment>>,
-    /// How many workers that can take new work report each rootfs identity, by fleet.
+    /// How many workers that are not being retired report each rootfs identity, by fleet.
     serving: Vec<BTreeMap<ActionEnvironment, u32>>,
     /// Identities whose serving count in some fleet fell to zero since [`Self::take_crossed`].
     lost: BTreeSet<ActionEnvironment>,
@@ -786,7 +786,7 @@ impl WorkerRegistry {
     }
 
     /// Whether `fleet` serves the rootfs identity `pin`: it launches it, or a worker of the fleet
-    /// that can take new work reports it.
+    /// that is not being retired reports it.
     #[must_use]
     pub fn serves(&self, fleet: usize, pin: &ActionEnvironment) -> bool {
         self.targets.get(fleet).and_then(Option::as_ref) == Some(pin)
