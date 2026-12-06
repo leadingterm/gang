@@ -30,7 +30,7 @@ use crate::attempts::{
     AcceptOutcome, AttemptKey, AttemptUsage, Attempts, CompletedOutcome, CompletedReport,
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport, PublishEvent,
 };
-use crate::backfill::{Backfill, BackfillKind, BackfillLease, BackfillStop, Release};
+use crate::backfill::{Backfill, BackfillKind, BackfillLease, BackfillStop, ProjectedFit, Release};
 use crate::capacity::{CapacityCatalog, CapacityError};
 use crate::cordons::{Census, CordonError, CordonRegistry};
 use crate::escalation::KillCause;
@@ -1586,6 +1586,7 @@ impl Scheduler {
         let mut backfill = Backfill {
             now,
             budget: self.policy.attempt_budget,
+            overdue_horizon: self.policy.actions.headroom.overdue_horizon.get(),
             attempts: &self.attempts,
             durations: self.learned.histories_mut().durations_mut(),
             releases: &mut self.backfill_scratch,
@@ -1652,12 +1653,14 @@ impl Scheduler {
                     let mut backfill = Backfill {
                         now,
                         budget: self.policy.attempt_budget,
+                        overdue_horizon: self.policy.actions.headroom.overdue_horizon.get(),
                         attempts: &self.attempts,
                         durations: self.learned.histories_mut().durations_mut(),
                         releases: &mut self.backfill_scratch,
                     };
-                    if let Some(shadow) =
-                        backfill.projected_start(&self.operations, head, worker, record)
+                    if let Some(shadow) = backfill
+                        .projected_start(&self.operations, head, worker, record)
+                        .and_then(ProjectedFit::shadow)
                     {
                         self.queue.record_backfill_shadow(fleet, head, shadow);
                         shadow
@@ -1710,6 +1713,7 @@ impl Scheduler {
         let mut backfill = Backfill {
             now,
             budget: self.policy.attempt_budget,
+            overdue_horizon: self.policy.actions.headroom.overdue_horizon.get(),
             attempts: &self.attempts,
             durations: self.learned.histories_mut().durations_mut(),
             releases: &mut self.backfill_scratch,
@@ -4280,7 +4284,7 @@ mod tests {
             .unwrap();
         let head = sched.operations().get(operation).expect("head queued");
         let queue_entry = crate::queue::QueueKey::new(head.priority, head.seq, operation);
-        sched.queue.hold_headroom(0, queue_entry, worker);
+        sched.queue.hold_headroom(0, queue_entry, worker, None);
         sched.attempts.set_backfill_lease(
             attempt,
             Some(BackfillLease {

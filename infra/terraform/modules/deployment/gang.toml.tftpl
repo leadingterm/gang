@@ -74,6 +74,14 @@ ${key} = ${jsonencode(value)}
 %{ endif ~}
 %{ endfor ~}
 %{ endif ~}
+%{ if gang_settings.headroom == null ? false : length([for value in values(gang_settings.headroom) : value if value != null]) > 0 ~}
+[actions.headroom]
+%{ for key, value in gang_settings.headroom ~}
+%{ if value != null ~}
+${key} = ${jsonencode(value)}
+%{ endif ~}
+%{ endfor ~}
+%{ endif ~}
 
 [execution]
 input_links = ${jsonencode(gang_settings.input_links)}

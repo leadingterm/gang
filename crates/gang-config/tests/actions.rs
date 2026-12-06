@@ -48,9 +48,13 @@ fn backfill_headroom_settings_are_positive_and_defaulted() {
         defaults.headroom.backfill_cleanup_grace.get(),
         Duration::from_secs(15)
     );
+    assert_eq!(
+        defaults.headroom.overdue_horizon.get(),
+        Duration::from_mins(1)
+    );
 
     let configured: ActionsConfig =
-        toml::from_str("[headroom]\nmax_backfill_preemptions = 3\nmin_backfill_samples = 10\nbackfill_cleanup_grace = '7s'")
+        toml::from_str("[headroom]\nmax_backfill_preemptions = 3\nmin_backfill_samples = 10\nbackfill_cleanup_grace = '7s'\noverdue_horizon = '90s'")
             .expect("configured headroom");
     assert_eq!(configured.headroom.max_backfill_preemptions.get(), 3);
     assert_eq!(configured.headroom.min_backfill_samples.get(), 10);
@@ -58,10 +62,15 @@ fn backfill_headroom_settings_are_positive_and_defaulted() {
         configured.headroom.backfill_cleanup_grace.get(),
         Duration::from_secs(7)
     );
+    assert_eq!(
+        configured.headroom.overdue_horizon.get(),
+        Duration::from_secs(90)
+    );
     for text in [
         "[headroom]\nmax_backfill_preemptions = 0",
         "[headroom]\nmin_backfill_samples = 0",
         "[headroom]\nbackfill_cleanup_grace = '0s'",
+        "[headroom]\noverdue_horizon = '0s'",
         "[headroom]\nunknown = 1",
     ] {
         assert!(toml::from_str::<ActionsConfig>(text).is_err(), "{text}");
