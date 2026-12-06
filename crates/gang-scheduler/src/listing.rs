@@ -4,7 +4,7 @@
 //! sorting, and running operations from [`Attempts`] ordered by operation name.
 
 use gang_spi::{ActionInfo, ActionsView, ListingLimits, QueuedActionView, RunningActionView};
-use gang_types::Refusal;
+use gang_types::{ActionResources, Refusal};
 
 use crate::attempts::{AttemptPhase, Attempts};
 use crate::operations::{Operation, OperationStage, Operations};
@@ -46,16 +46,16 @@ pub fn fill_actions(
             continue;
         };
         let started = attempt.accepted_at.unwrap_or(attempt.dispatched_at).wall;
-        running_rows.push((op, worker.id.clone(), started));
+        running_rows.push((op, attempt.reservation, worker.id.clone(), started));
     }
     running_rows.sort_unstable_by(|left, right| left.0.name.cmp(&right.0.name));
 
     let total_running = running_rows.len();
     into.truncated_running =
         u64::try_from(total_running.saturating_sub(limits.running)).unwrap_or(u64::MAX);
-    for (op, worker, started) in running_rows.into_iter().take(limits.running) {
+    for (op, reservation, worker, started) in running_rows.into_iter().take(limits.running) {
         into.running.push(RunningActionView {
-            info: action_info(op),
+            info: action_info(op, reservation),
             worker,
             started,
         });
@@ -87,7 +87,7 @@ fn fill_queued_actions(
         }
         let refusal = op.candidates.is_empty().then_some(Refusal::Combination);
         into.queued.push(QueuedActionView {
-            info: action_info(op),
+            info: action_info(op, op.reservation),
             queued_since: op.queued_since.wall,
             candidates: op.candidates,
             refusal,
@@ -129,7 +129,9 @@ pub fn project_actions(
     view
 }
 
-fn action_info(op: &Operation) -> ActionInfo {
+/// Describes `op` holding `reservation`: a running operation's attempt holds the reservation it
+/// was placed with, while the operation's own is the plan its next placement uses.
+fn action_info(op: &Operation, reservation: ActionResources) -> ActionInfo {
     ActionInfo {
         op: op.name.as_str().to_owned(),
         digest: op.action_digest.to_string(),
@@ -143,7 +145,7 @@ fn action_info(op: &Operation) -> ActionInfo {
             .map_or_else(String::new, |m| m.as_str().to_owned()),
         priority: op.priority,
         build: op.build,
-        reservation: op.reservation,
+        reservation,
         learned_reservation: op.learned_reservation,
     }
 }
@@ -296,6 +298,13 @@ mod tests {
             }
         }
 
+        // A refit changes only the plan of the next placement, not the running attempt's.
+        let placed_reservation = ops.get(r_a).expect("running").reservation;
+        ops.get_mut(r_a).expect("running").reservation = ActionResources {
+            memory: Bytes::gib(2),
+            ..placed_reservation
+        };
+
         // Admit three queued ops with varying priorities and timestamps.
         let _q_low = admit_op(&mut ops, &mut queue, "operations/q-low", 0, now(6));
         let _q_gate_old = admit_op(&mut ops, &mut queue, "operations/q-gate-old", 250, now(7));
@@ -321,6 +330,10 @@ mod tests {
         assert_eq!(view.running[0].info.target, "//pkg:target");
         assert_eq!(view.running[0].info.mnemonic, "Link");
         assert!(view.running[0].info.learned_reservation.is_some());
+        assert_eq!(
+            view.running[0].info.reservation, placed_reservation,
+            "a running action shows its attempt's reservation"
+        );
 
         assert_eq!(view.queued.len(), 2);
         assert_eq!(view.queued[0].info.op, "operations/q-gate-old");
