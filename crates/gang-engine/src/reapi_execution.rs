@@ -444,7 +444,7 @@ fn worker_failure_status(failure: &WorkerFailure, service_domain: Option<&str>) 
         })
         .collect();
     if let Some(domain) = service_domain
-        && !details.iter().any(crate::any::is::<ErrorInfo>)
+        && !details.iter().any(crate::any::names::<ErrorInfo>)
     {
         let code = RpcCode::try_from(code).unwrap_or(RpcCode::Unknown);
         details.push(crate::any::pack(&ErrorInfo {

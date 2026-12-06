@@ -14,19 +14,25 @@ pub(crate) fn pack<M: Message + Name>(message: &M) -> Any {
     }
 }
 
-/// Whether `any` carries an `M`, whatever domain prefixes its type URL.
+/// Whether `any` carries an `M`: its type URL is exactly `M`'s, domain included.
 pub(crate) fn is<M: Name>(any: &Any) -> bool {
+    any.type_url == M::type_url()
+}
+
+/// Whether `any` names `M` under any domain: its type URL ends in `/` and `M`'s full name.
+pub(crate) fn names<M: Name>(any: &Any) -> bool {
     any.type_url
-        .rsplit_once('/')
-        .is_some_and(|(_, full_name)| full_name == M::full_name())
+        .strip_suffix(M::full_name().as_str())
+        .is_some_and(|domain| domain.ends_with('/'))
 }
 
 #[cfg(test)]
 mod tests {
     use gang_reapi::google::rpc::{DebugInfo, ErrorInfo, RetryInfo};
     use prost::Message as _;
+    use prost_types::Any;
 
-    use super::{is, pack};
+    use super::{is, names, pack};
 
     #[test]
     fn pack_carries_the_message_type_url_and_encoding() {
@@ -42,15 +48,47 @@ mod tests {
     }
 
     #[test]
-    fn is_distinguishes_message_types_and_ignores_the_domain() {
+    fn is_requires_the_exact_type_url_domain_included() {
         let info = pack(&ErrorInfo::default());
         assert!(is::<ErrorInfo>(&info));
         assert!(!is::<RetryInfo>(&info));
-        let mut elsewhere = info;
-        elsewhere.type_url = "example.test/google.rpc.ErrorInfo".to_owned();
-        assert!(is::<ErrorInfo>(&elsewhere));
-        elsewhere.type_url = "ErrorInfo".to_owned();
-        assert!(!is::<ErrorInfo>(&elsewhere), "a bare name has no package");
-        assert!(!is::<DebugInfo>(&pack(&ErrorInfo::default())));
+        assert!(!is::<DebugInfo>(&info));
+        for foreign in [
+            "example.test/google.rpc.ErrorInfo",
+            "/google.rpc.ErrorInfo",
+            "google.rpc.ErrorInfo",
+            "ErrorInfo",
+            "type.googleapis.com/google.rpc.ErrorInfoX",
+            "type.googleapis.com/google.rpc.ErrorInf",
+        ] {
+            let any = Any {
+                type_url: foreign.to_owned(),
+                value: Vec::new(),
+            };
+            assert!(!is::<ErrorInfo>(&any), "{foreign}");
+        }
+    }
+
+    #[test]
+    fn names_ignores_the_domain_but_not_the_message() {
+        for domain in ["type.googleapis.com", "example.test", "a/b", ""] {
+            let any = Any {
+                type_url: format!("{domain}/google.rpc.ErrorInfo"),
+                value: Vec::new(),
+            };
+            assert!(names::<ErrorInfo>(&any), "{domain}");
+            assert!(!names::<RetryInfo>(&any), "{domain}");
+        }
+        for bare in [
+            "google.rpc.ErrorInfo",
+            "ErrorInfo",
+            "type.googleapis.com/google.rpc.ErrorInfoX",
+        ] {
+            let any = Any {
+                type_url: bare.to_owned(),
+                value: Vec::new(),
+            };
+            assert!(!names::<ErrorInfo>(&any), "{bare}");
+        }
     }
 }
