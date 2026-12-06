@@ -67,6 +67,7 @@ pub use operations::{
     AdmitError, AdmitOutcome, ClientLessExpiry, DedupKey, NewOperation, Now, Operation,
     OperationKey, OperationStage, Operations, RetryCounts, UnwatchResult, canonical_platform_key,
 };
+pub use pending::PendingAges;
 pub use placement::{
     PlacedAssignment, compare_workers, is_eligible, place_operation, scan_queue_for_worker,
     select_worker_for_operation,

@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use gang_clock::Tick;
 use gang_spi::PendingReason;
 
 use crate::operations::{Operation, Operations};
@@ -55,6 +58,24 @@ impl Block {
             },
             Self::BeyondScanLimit => PendingReason::BeyondScanLimit,
         })
+    }
+}
+
+/// The longest wait of any queued operation, by priority tier and pending reason.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingAges([[Duration; Block::LABELS.len()]; PriorityTier::DISPATCH_ORDER.len()]);
+
+impl PendingAges {
+    /// Every tier and reason with the longest wait of a queued operation in it, zero if none.
+    pub fn iter(&self) -> impl Iterator<Item = (PriorityTier, &'static str, Duration)> + '_ {
+        PriorityTier::DISPATCH_ORDER
+            .into_iter()
+            .flat_map(move |tier| {
+                Block::LABELS
+                    .into_iter()
+                    .zip(self.0[tier.dispatch_index()])
+                    .map(move |(reason, age)| (tier, reason, age))
+            })
     }
 }
 
@@ -160,6 +181,26 @@ impl Pending {
         if previous_reason.map(Block::index) != block.map(Block::index) {
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    /// The longest any queued operation has waited, by tier and reason from its last placement
+    /// pass. Combinations with no queued operation are zero.
+    pub(crate) fn oldest<'a>(
+        &self,
+        queued: impl Iterator<Item = &'a Operation>,
+        now: Tick,
+    ) -> PendingAges {
+        let mut ages = PendingAges::default();
+        for op in queued {
+            let Some(block) = self.get(op) else {
+                continue;
+            };
+            let tier = PriorityTier::from_priority(op.priority).dispatch_index();
+            let waited = now.saturating_duration_since(op.queued_since.tick);
+            let slot = &mut ages.0[tier][block.index()];
+            *slot = (*slot).max(waited);
+        }
+        ages
     }
 
     pub(crate) fn counts(&self) -> impl Iterator<Item = (PriorityTier, &'static str, u64)> + '_ {

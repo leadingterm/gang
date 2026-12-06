@@ -2099,10 +2099,16 @@ mod tests {
         observations: &mut Observations,
         worker_id: WorkerId,
     ) -> TestResult {
-        let obs = tokio::time::timeout(Duration::from_secs(5), observations.next())
-            .await?
-            .and_then(gang_spi::Delivery::into_observation)
-            .ok_or("expected Observation::Executed")?;
+        let mut next = async || {
+            tokio::time::timeout(Duration::from_secs(5), observations.next())
+                .await
+                .map(|delivery| delivery.and_then(gang_spi::Delivery::into_observation))
+        };
+        let Some(Observation::Queued(wait)) = next().await? else {
+            return Err("expected the queue wait before the execution".into());
+        };
+        assert_eq!(wait.end, gang_spi::QueueEnd::Dispatched);
+        let obs = next().await?.ok_or("expected Observation::Executed")?;
         let Observation::Executed(executed_obs) = obs else {
             return Err("expected Observation::Executed variant".into());
         };

@@ -1955,6 +1955,18 @@ mod tests {
         h.task.await.expect("actor joined");
     }
 
+    async fn assert_dispatch_wait_observed(observations: &mut gang_spi::Observations) {
+        let Some(Observation::Queued(wait)) = observations
+            .next()
+            .await
+            .expect("queue wait")
+            .into_observation()
+        else {
+            panic!("expected the queue wait before the execution");
+        };
+        assert_eq!(wait.end, gang_spi::QueueEnd::Dispatched);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn execute_extracts_metadata_gate_priority_and_negative_priority() {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
@@ -2047,6 +2059,7 @@ mod tests {
         .await;
         assert!(gate_stream.next().await.expect("done").expect("ok").done);
 
+        assert_dispatch_wait_observed(&mut observations).await;
         let delivery = observations.next().await.expect("observation");
         let Some(Observation::Executed(obs)) = delivery.into_observation() else {
             panic!("expected Executed observation");

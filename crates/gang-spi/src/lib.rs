@@ -108,7 +108,8 @@ pub use limits_port::{
 };
 pub use observation_port::{
     Call, CallOutcome, ConnectionCounts, Delivery, Executed, ExecutionTimes, Observation,
-    ObservationSink, Observations, Origin, Phase, PublicConnectionCount, Rpc, Traffic, Transferred,
+    ObservationSink, Observations, Origin, Phase, PublicConnectionCount, QueueEnd, Queued, Rpc,
+    Traffic, Transferred,
 };
 pub use operation::{
     AttemptAttribution, AttemptOutcome, InputHydration, InputSource, OperationAttribution,

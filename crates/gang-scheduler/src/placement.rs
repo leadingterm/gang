@@ -705,9 +705,14 @@ pub(crate) fn scan_queue(
             out.push(assignment);
         }
     }
+    // A scan inspects at most `scan_limit` blocked entries. When that budget runs out, every
+    // other scan resumes after the last entry inspected, so placeable work behind a long run of
+    // blocked entries is reached in bounded time instead of never, while the head is still
+    // inspected at least every second scan.
     let mut skipped = 0_usize;
     let mut saw_feasible = [false; 2];
-    let mut previous = [None; qos::PriorityTier::DISPATCH_ORDER.len()];
+    let (mut previous, resumed) = queue.start_scan(fleet);
+    let mut exhausted_budget = false;
     while let Some(entry) = queue.fleet_next_for_dispatch(fleet, &previous) {
         previous[qos::PriorityTier::from_priority(entry.priority.0).dispatch_index()] = Some(entry);
         let Some(op) = operations.get(entry.key) else {
@@ -732,6 +737,7 @@ pub(crate) fn scan_queue(
                 skipped = skipped.saturating_add(1);
                 if skipped >= scan_limit {
                     queue.yield_scan(fleet, entry.priority.0);
+                    exhausted_budget = true;
                     break;
                 }
                 continue;
@@ -747,6 +753,7 @@ pub(crate) fn scan_queue(
             break;
         }
     }
+    queue.finish_scan(fleet, resumed, exhausted_budget.then_some(previous));
 }
 
 #[cfg(test)]
@@ -985,6 +992,18 @@ mod tests {
             );
             assert!(out.is_empty(), "fleet must start saturated");
             stream
+        }
+
+        fn enqueue_sized(&mut self, name: &str, priority: i32, millicores: u64) -> OperationKey {
+            admit_op(
+                &mut self.operations,
+                &mut self.queue,
+                &format!("operations/{name}"),
+                &[0],
+                priority,
+                millicores,
+                1,
+            )
         }
 
         fn enqueue(&mut self, priority: i32) -> OperationKey {
@@ -1920,6 +1939,138 @@ mod tests {
             queue.headroom(0).expect("hold preserved").0.key,
             interactive,
             "direct admission behind oversized prefix must stay O(1) and not steal the hold"
+        );
+    }
+
+    /// Two workers with 1,500 m free each, six 3,000 m interactive actions that fit neither, and
+    /// a small action queued behind them.
+    fn blocked_prefix(blocked: usize) -> (TierStream, OperationKey) {
+        let catalog = two_fleet_catalog();
+        let mut stream = TierStream {
+            operations: Operations::new(),
+            queue: OperationQueue::new(catalog.len()).expect("queue"),
+            workers: WorkerRegistry::from_catalog(&catalog).expect("workers"),
+            running: Vec::new(),
+            serial: 0,
+        };
+        for seed in 1..=2 {
+            register_worker(
+                &mut stream.workers,
+                "preferred",
+                &format!("open-{seed}"),
+                seed,
+                4_000,
+                32,
+            );
+            let occupier = stream.enqueue_sized(&format!("occupier-{seed}"), 100, 2_500);
+            assert!(
+                place_operation(
+                    occupier,
+                    &mut stream.operations,
+                    &mut stream.queue,
+                    &mut stream.workers
+                )
+                .is_some()
+            );
+        }
+        for index in 0..blocked {
+            stream.enqueue_sized(&format!("blocked-{index}"), 100, 3_000);
+        }
+        let small = stream.enqueue_sized("small", 100, 1_000);
+        (stream, small)
+    }
+
+    #[test]
+    fn placeable_work_behind_a_blocked_prefix_is_reached_within_bounded_scans() {
+        let (mut stream, small) = blocked_prefix(6);
+        let mut out = Vec::new();
+        let mut scans = 0;
+        while out.is_empty() && scans < 8 {
+            scans += 1;
+            scan_queue_for_fleet(
+                0,
+                2,
+                &mut stream.operations,
+                &mut stream.queue,
+                &mut stream.workers,
+                &mut out,
+            );
+        }
+        assert_eq!(
+            out.first().map(|assignment| assignment.operation),
+            Some(small),
+            "six blocked heads and a scan budget of two must not hide placeable work for ever"
+        );
+        assert!(scans <= 6, "placeable work was reached after {scans} scans");
+    }
+
+    #[test]
+    fn oldest_pending_reports_the_longest_wait_by_tier_and_reason() {
+        let (mut stream, small) = blocked_prefix(3);
+        let mut out = Vec::new();
+        scan_queue_for_fleet(
+            0,
+            8,
+            &mut stream.operations,
+            &mut stream.queue,
+            &mut stream.workers,
+            &mut out,
+        );
+        assert_eq!(
+            out.first().map(|assignment| assignment.operation),
+            Some(small)
+        );
+
+        let ages = stream
+            .queue
+            .oldest_pending(&stream.operations, now(61).tick);
+
+        let waiting: Vec<_> = ages
+            .iter()
+            .filter(|(_, _, age)| !age.is_zero())
+            .map(|(tier, reason, age)| (tier.as_str(), reason, age))
+            .collect();
+        assert!(
+            !waiting.is_empty(),
+            "three blocked actions are still queued"
+        );
+        assert!(
+            waiting.iter().all(|(tier, _, _)| *tier == "interactive"),
+            "only the interactive tier has queued actions: {waiting:?}"
+        );
+        assert_eq!(
+            waiting.iter().map(|(_, _, age)| *age).max(),
+            Some(Duration::from_mins(1)),
+            "admitted at 1s, observed at 61s: {waiting:?}"
+        );
+    }
+
+    #[test]
+    fn more_urgent_arrival_is_inspected_by_the_next_scan() {
+        let (mut stream, _) = blocked_prefix(6);
+        let mut out = Vec::new();
+        scan_queue_for_fleet(
+            0,
+            2,
+            &mut stream.operations,
+            &mut stream.queue,
+            &mut stream.workers,
+            &mut out,
+        );
+        assert!(out.is_empty());
+        let urgent = stream.enqueue_sized("urgent", 150, 1_000);
+        scan_queue_for_fleet(
+            0,
+            2,
+            &mut stream.operations,
+            &mut stream.queue,
+            &mut stream.workers,
+            &mut out,
+        );
+        assert_eq!(
+            out.first().map(|assignment| assignment.operation),
+            Some(urgent),
+            "an entry ahead of the resume point restarts the scan from the head"
         );
     }
 

@@ -9,7 +9,8 @@ use gang_clock::Timestamp;
 use gang_config::BuildsConfig;
 use gang_insight::{BuildFilter, Builds};
 use gang_spi::{
-    Call, CallOutcome, Executed, ExecutionTimes, Observation, Origin, Phase, Rpc, Transferred,
+    Call, CallOutcome, Executed, ExecutionTimes, Observation, Origin, Phase, QueueEnd, Queued, Rpc,
+    Transferred,
 };
 use gang_types::BuildKey;
 use gang_wire::BuildState;
@@ -35,6 +36,17 @@ fn call(origin: &Origin, rpc: Rpc, outcome: CallOutcome) -> Observation {
         rpc,
         outcome,
         transferred: Transferred::default(),
+    })
+}
+fn queued(origin: &Origin, start: u64, end: u64, how: QueueEnd) -> Observation {
+    Observation::Queued(Queued {
+        origin: origin.clone(),
+        digest: format!("{start}/{end}"),
+        wait: Phase {
+            start: time(start),
+            end: time(end),
+        },
+        end: how,
     })
 }
 fn executed(origin: &Origin, start: u64, span: u64, exit_code: i32) -> Observation {
@@ -161,6 +173,39 @@ fn queued_and_executing_from_an_execution() {
         (1, 1)
     );
     assert_eq!(row.usage.action_time.executing, Duration::from_secs(20));
+    assert_eq!(
+        row.usage.action_time.queued,
+        Duration::ZERO,
+        "queue time comes from queue waits, so completing an action must not add it again"
+    );
+}
+
+#[test]
+fn an_action_cancelled_while_queued_still_reports_its_queue_time() {
+    let mut builds = Builds::new(&BuildsConfig::default());
+    let o = origin("alice", "cancelled").unwrap();
+    let forty_minutes = 40 * 60 * 1_000;
+    builds.observe(time(0), &call(&o, Rpc::Execute, CallOutcome::Ok));
+    builds.observe(
+        time(forty_minutes),
+        &queued(&o, 0, forty_minutes, QueueEnd::Cancelled),
+    );
+    let row = builds.get(o.build.id(), time(forty_minutes)).unwrap();
+    assert_eq!(
+        row.usage.action_time.queued,
+        Duration::from_mins(40),
+        "a build whose actions sat in the queue and were cancelled must not report queued: 0s"
+    );
+    assert_eq!(
+        (row.usage.executions.completed, row.usage.executions.failed),
+        (0, 0),
+        "an action that never ran is neither completed nor failed"
+    );
+    let timeline = row.timeline.unwrap();
+    assert_eq!(
+        timeline.buckets.iter().map(|b| b.queued).sum::<Duration>(),
+        Duration::from_mins(40)
+    );
 }
 
 #[test]
@@ -236,6 +281,7 @@ fn timeline_doubling_conserves_totals() {
     let mut builds = Builds::new(&config);
     let o = origin("alice", "timeline").unwrap();
     builds.observe(time(0), &call(&o, Rpc::GetActionResult, CallOutcome::Ok));
+    builds.observe(time(4_000), &queued(&o, 0, 4_000, QueueEnd::Dispatched));
     builds.observe(time(18_000), &executed(&o, 0, 18_000, 0));
     builds.observe(
         time(1_000_000),

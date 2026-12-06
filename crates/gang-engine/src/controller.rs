@@ -1653,6 +1653,15 @@ mod tests {
         assert_eq!(completed.result, Some(action_result));
         assert!(completed.is_terminal());
 
+        let Some(Observation::Queued(wait)) = observations
+            .next()
+            .await
+            .expect("queue wait")
+            .into_observation()
+        else {
+            panic!("expected the queue wait first");
+        };
+        assert_eq!(wait.end, gang_spi::QueueEnd::Dispatched);
         let delivery = observations.next().await.expect("recorded observation");
         let Some(Observation::Executed(obs)) = delivery.into_observation() else {
             panic!("expected Executed observation");
@@ -1664,6 +1673,56 @@ mod tests {
             obs.times.executing.map(|p| p.duration()),
             Some(Duration::from_secs(3))
         );
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_while_queued_reports_how_long_it_waited() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let (sink, mut observations) =
+            ObservationSink::channel(NonZeroUsize::new(8).expect("8"), NonZeroUsize::MIN);
+        let runtime = ControllerRuntime {
+            observations: Some(sink),
+            handoff: None,
+            control_acquire_timeout: None,
+            retirement_fence: None,
+            invalidate_existence: None,
+        };
+        let (handle, task) = spawn_controller(
+            make_scheduler(test_policy()),
+            Arc::clone(&clock),
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            runtime,
+        );
+        let caller = test_identity();
+        let watch = handle
+            .execute(ExecuteSpec {
+                request: exec_req("operations/never-ran", b"never-ran", 100),
+                caller: Some(Arc::clone(&caller)),
+                origin: Some(test_origin(caller)),
+                inline: None,
+                timeout: None,
+            })
+            .await
+            .expect("execute");
+        assert_eq!(watch.current().update, OperationUpdate::Queued);
+
+        clock.advance(Duration::from_mins(40));
+        handle.cancel(watch.key()).await.expect("cancel");
+
+        let delivery = tokio::time::timeout(Duration::from_secs(5), observations.next())
+            .await
+            .expect("an action cancelled in the queue must still be observed")
+            .expect("observation");
+        let Some(Observation::Queued(wait)) = delivery.into_observation() else {
+            panic!("expected a queue wait");
+        };
+        assert_eq!(wait.end, gang_spi::QueueEnd::Cancelled);
+        assert_eq!(wait.wait.duration(), Duration::from_mins(40));
+        assert_eq!(wait.origin.build.invocation.as_str(), "inv-1");
 
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
