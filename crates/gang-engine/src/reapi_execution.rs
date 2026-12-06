@@ -2330,7 +2330,7 @@ mod tests {
     async fn drain_to_end(
         stream: &mut OperationStream,
     ) -> Vec<gang_reapi::google::longrunning::Operation> {
-        let drained = tokio::time::timeout(Duration::from_secs(3_600), async {
+        let drained = tokio::time::timeout(Duration::from_hours(1), async {
             let mut items = Vec::new();
             while let Some(item) = stream.next().await {
                 items.push(item.expect("an ok operation"));
@@ -2647,7 +2647,7 @@ mod tests {
         h.task.await.expect("actor joined");
 
         for (label, stream) in [("Execute", &mut execute), ("WaitExecution", &mut waiter)] {
-            let items = tokio::time::timeout(Duration::from_secs(3_600), async {
+            let items = tokio::time::timeout(Duration::from_hours(1), async {
                 let mut items = Vec::new();
                 while let Some(item) = stream.next().await {
                     items.push(item);
