@@ -909,15 +909,11 @@ fn directory_flags() -> OFlags {
 }
 
 fn pack_action_usage(usage: ActionUsage) -> Any {
-    Any {
-        type_url: "type.googleapis.com/leadingterm.gang.reapi.v1.ActionUsage".to_owned(),
-        value: PublicActionUsage {
-            cpu_time: Some(duration_to_proto(usage.cpu_time)),
-            peak_memory_bytes: usage.peak_memory.map(gang_types::Bytes::get),
-            oom_kills: usage.oom_kills,
-        }
-        .encode_to_vec(),
-    }
+    crate::any::pack(&PublicActionUsage {
+        cpu_time: Some(duration_to_proto(usage.cpu_time)),
+        peak_memory_bytes: usage.peak_memory.map(gang_types::Bytes::get),
+        oom_kills: usage.oom_kills,
+    })
 }
 
 fn output_io(path: &Path, source: impl Into<io::Error>) -> UploadError {

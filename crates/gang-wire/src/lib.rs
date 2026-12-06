@@ -57,7 +57,7 @@ pub use device::{
 };
 pub use error::{
     BadRequest, Code, Detail, ERROR_DOMAIN, ErrorInfo, ErrorReason, ErrorResponse, FieldViolation,
-    INTERNAL_ERROR_BODY, RetryInfo, Status, UnknownErrorReason,
+    RetryInfo, Status, UnknownErrorReason, internal_error_body,
 };
 pub use errors::{FrameError, PageError, ResourceNameError, WireDurationError};
 pub use event::{

@@ -59,7 +59,7 @@ use crate::worker_sampling::{
     GraveyardPending, KillTrigger, KillWaiter, SamplingConfig, SamplingRegistry, SystemProbe,
     WorkerSampler, kill_channel,
 };
-use crate::worker_service::{ATTEMPT_SCRATCH_QUOTA_TYPE, CapacityFailure};
+use crate::worker_service::CapacityFailure;
 use crate::worker_session::{
     ConnectError, ConnectedChannel, SessionConfig, SessionConnector, SessionError, SessionEvent,
     SessionOutbound, TelemetrySource, run_session,
@@ -2259,13 +2259,11 @@ fn store_error_status(error: &PortError) -> rpc_proto::Status {
             ..
         } => {
             let mut status = port_error_to_rpc_status(error);
-            status.details.push(prost_types::Any {
-                type_url: ATTEMPT_SCRATCH_QUOTA_TYPE.to_owned(),
-                value: proto::AttemptScratchQuota {
+            status
+                .details
+                .push(crate::any::pack(&proto::AttemptScratchQuota {
                     required_bytes: *required_bytes,
-                }
-                .encode_to_vec(),
-            });
+                }));
             status
         }
         _ => port_error_to_rpc_status(error),
