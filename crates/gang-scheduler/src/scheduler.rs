@@ -2230,10 +2230,10 @@ mod tests {
 
     fn ok_usage() -> AttemptUsage {
         AttemptUsage {
-            peak_window_cpu_millicores: None,
+            sustained_cpu_millicores: None,
             peak_memory: Some(Bytes::gib(1)),
             peak_disk: Some(Bytes::gib(1)),
-            cpu_time: Duration::from_secs(2),
+            cpu_time: Some(Duration::from_secs(2)),
             wall_time: Duration::from_secs(2),
             oom_kills: 0,
         }
@@ -2354,7 +2354,7 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id,
                 usage: AttemptUsage {
-                    cpu_time: Duration::from_secs(40),
+                    cpu_time: Some(Duration::from_secs(40)),
                     wall_time: Duration::from_secs(3),
                     ..AttemptUsage::default()
                 },
@@ -2459,9 +2459,9 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id,
                 usage: AttemptUsage {
-                    cpu_time: Duration::from_secs(25),
+                    cpu_time: Some(Duration::from_secs(25)),
                     wall_time: Duration::from_secs(10),
-                    peak_window_cpu_millicores: Some(2_000),
+                    sustained_cpu_millicores: Some(2_000),
                     peak_memory: Some(Bytes::gib(6)),
                     ..AttemptUsage::default()
                 },
@@ -4760,6 +4760,10 @@ mod tests {
         (sched, worker)
     }
 
+    /// 3000m sustained with 20% headroom, within the 9.5% error of the geometric bucket midpoint.
+    const COLD_LEARNED_MILLICORES: std::ops::RangeInclusive<u64> =
+        (3_600 * 905 / 1_000)..=(3_600 * 1_095 / 1_000);
+
     /// Runs one attempt of `request` to completion with a 500m lifetime average and a 3000m
     /// sustained window, returning the CPU reserved for it.
     fn run_cold_attempt(
@@ -4791,9 +4795,9 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: attempt_id.clone(),
                 usage: AttemptUsage {
-                    cpu_time: Duration::from_secs(5),
+                    cpu_time: Some(Duration::from_secs(5)),
                     wall_time: Duration::from_secs(10),
-                    peak_window_cpu_millicores: Some(3_000),
+                    sustained_cpu_millicores: Some(3_000),
                     peak_memory: Some(Bytes::gib(1)),
                     peak_disk: Some(Bytes::gib(1)),
                     oom_kills: 0,
@@ -4835,10 +4839,9 @@ mod tests {
             reserved[0], 250,
             "no history and no floor reserves cold_start"
         );
-        // 3000m sustained, 20% headroom, and at most one 2^(1/4) bucket above the sample.
         for later in &reserved[1..] {
             assert!(
-                (3_600..=4_284).contains(later),
+                COLD_LEARNED_MILLICORES.contains(later),
                 "learned from one completed attempt, got {later}: {reserved:?}"
             );
         }
@@ -4874,7 +4877,7 @@ mod tests {
         );
         for later in &reserved[2..] {
             assert!(
-                (3_600..=4_284).contains(later),
+                COLD_LEARNED_MILLICORES.contains(later),
                 "learned after the second completed attempt, got {later}: {reserved:?}"
             );
         }

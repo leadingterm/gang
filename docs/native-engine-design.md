@@ -409,13 +409,13 @@ non-`Completed` attempts.
 ### 5.6 Learning and the v1 codec
 
 `ResourceSketch` (two half-window histograms per key; CPU statistic and buckets per SPEC §3.2;
-p95 of memory/disk peaks; killed floors; seeded entries; `SAMPLER_GENERATION`) is ported from the fork as pure code. The record
+p95 of memory/disk peaks; killed floors; seeded entries; `RESOURCE_GENERATION`) is ported from the fork as pure code. The record
 layout is kept: `[VERSION=1][window_secs u64 BE][Snapshot::encode()]`, key ids from
 `history_id(tag, parts)` with the `gang-learned-history-key-v1\0` domain. Golden fixtures
 (`history_golden.rs`) pin decode → encode → identical bytes, and identical reservations for a
-fixed query set. Snapshot version 4 and sampler generation 3 carry the finer CPU histogram;
-earlier generations are discarded, not migrated. Duration records
-move unchanged. `Learned::byte_limit` keeps today's formula (sketch bound + 9 vs. the
+fixed query set. Snapshot version 4 and resource generation 3 carry the finer CPU histogram;
+earlier resource generations are discarded, not migrated. Duration records carry their own
+generation (`DURATION_GENERATION`, unchanged) and move unchanged. `Learned::byte_limit` keeps today's formula (sketch bound + 9 vs. the
 header-derived duration bound).
 
 ### 5.7 Escalation (port of the fork's escalation commits)

@@ -174,12 +174,13 @@ pub struct AttemptUsage {
     pub peak_memory: Option<Bytes>,
     /// Peak private disk usage in bytes, if measured.
     pub peak_disk: Option<Bytes>,
-    /// Cumulative CPU time consumed by the action's processes.
-    pub cpu_time: Duration,
-    /// Maximum mean CPU burn in millicores over any trailing sustained window of the attempt
-    /// (the whole run while it is shorter than the window), if sampled. Learned alongside the
-    /// lifetime average, whichever is larger.
-    pub peak_window_cpu_millicores: Option<u64>,
+    /// Cumulative CPU time consumed by the action's processes, or `None` when the worker did not
+    /// measure it. An unmeasured attempt teaches nothing about CPU.
+    pub cpu_time: Option<Duration>,
+    /// Maximum mean CPU burn in millicores over any full trailing sustained window of the
+    /// attempt; `None` for attempts shorter than the window. Learned alongside the lifetime
+    /// average, whichever is larger.
+    pub sustained_cpu_millicores: Option<u64>,
     /// Wall-clock execution duration on the worker.
     pub wall_time: Duration,
     /// Kernel `cgroup` `oom_kill` counter observed on the action's scope.
@@ -985,7 +986,7 @@ impl Attempts {
     fn mark_phase_executed(
         &mut self,
         key: AttemptKey,
-        cpu_time: Duration,
+        cpu_time: Option<Duration>,
     ) -> Option<(
         WorkerKey,
         OperationKey,
@@ -1000,7 +1001,7 @@ impl Attempts {
             return None;
         }
         attempt.phase = AttemptPhase::Executed;
-        attempt.cpu_time = Some(cpu_time);
+        attempt.cpu_time = cpu_time;
         Some((
             attempt.worker,
             attempt.operation,
@@ -1620,7 +1621,7 @@ fn record_executed_observation(
         sketch_key,
         &Observation {
             peak_memory_kb: peak_memory_kb.unwrap_or(0),
-            cpu_millicores: sustained_cpu_millicores(&report.usage),
+            cpu_millicores: attempt_cpu_millicores(&report.usage),
             peak_disk_kb: peak_disk_kb.unwrap_or(0),
             killed_peak_memory_kb,
             killed_peak_disk_kb,
@@ -1811,14 +1812,11 @@ fn finish_completion_failure(
     }
 }
 
-/// The CPU statistic an attempt contributes to learned history: its worker-measured sustained
-/// peak window, or its lifetime average when that is larger or no window was measured.
-fn sustained_cpu_millicores(usage: &AttemptUsage) -> Option<u64> {
-    let average = average_cpu_millicores(usage.cpu_time, usage.wall_time);
-    match (average, usage.peak_window_cpu_millicores) {
-        (Some(average), Some(peak)) => Some(average.max(peak)),
-        (average, peak) => average.or(peak),
-    }
+/// The CPU statistic an attempt contributes to learned history: the larger of its lifetime
+/// average and its worker-measured sustained peak window. `None` when CPU was not measured.
+fn attempt_cpu_millicores(usage: &AttemptUsage) -> Option<u64> {
+    let average = average_cpu_millicores(usage.cpu_time?, usage.wall_time)?;
+    Some(average.max(usage.sustained_cpu_millicores.unwrap_or(0)))
 }
 
 fn average_cpu_millicores(cpu_time: Duration, wall_time: Duration) -> Option<u64> {
@@ -2038,10 +2036,10 @@ mod tests {
 
     fn normal_usage() -> AttemptUsage {
         AttemptUsage {
-            peak_window_cpu_millicores: None,
+            sustained_cpu_millicores: None,
             peak_memory: Some(Bytes::gib(2)),
             peak_disk: Some(Bytes::gib(1)),
-            cpu_time: Duration::from_secs(12),
+            cpu_time: Some(Duration::from_secs(12)),
             wall_time: Duration::from_secs(6),
             oom_kills: 0,
         }
@@ -2573,7 +2571,7 @@ mod tests {
             &mut env.rates,
         );
         assert!(
-            matches!(result, CompletedOutcome::BackfillPreempted { wasted_cpu: Some(cpu), requeued: true, .. } if cpu == normal_usage().cpu_time)
+            matches!(result, CompletedOutcome::BackfillPreempted { wasted_cpu: Some(cpu), requeued: true, .. } if Some(cpu) == normal_usage().cpu_time)
         );
         assert_eq!(env.ops.get(op).expect("op").stage, OperationStage::Queued);
         assert_eq!(
@@ -2746,22 +2744,18 @@ mod tests {
         assert_eq!(rate_rows.len(), 1);
     }
 
-    /// Learned CPU reservation after one executed attempt with the given CPU readings.
-    fn learned_cpu_millicores(
-        cpu_time: Duration,
-        wall_time: Duration,
-        peak_window_cpu_millicores: Option<u64>,
-    ) -> u64 {
-        let mut env = setup_env();
+    /// Dispatches and executes one more attempt of a fresh operation with `usage`.
+    fn execute_with_usage(env: &mut TestEnv, seed: u8, usage: AttemptUsage) {
         let res = ActionResources {
             cpu_millicores: 2_000,
             memory: Bytes::gib(4),
             disk: Bytes::gib(8),
         };
-        let (op, profile) = admit_test_op(&mut env.ops, &mut env.queue, "operations/op1", 100, res);
+        let name = format!("operations/op{seed}");
+        let (op, profile) = admit_test_op(&mut env.ops, &mut env.queue, &name, 100, res);
         let assigned =
             place_operation(op, &mut env.ops, &mut env.queue, &mut env.workers).expect("place");
-        let aid = AttemptId::from_random_bytes([2; 16]);
+        let aid = AttemptId::from_random_bytes([seed; 16]);
         env.attempts
             .dispatch(
                 assigned,
@@ -2776,12 +2770,7 @@ mod tests {
             &ExecutedReport {
                 attempt_id: &aid,
                 now: now(10),
-                usage: AttemptUsage {
-                    cpu_time,
-                    peak_window_cpu_millicores,
-                    wall_time,
-                    ..normal_usage()
-                },
+                usage,
                 kill: None,
                 side_channel_memory_failure: false,
                 deadline_exceeded: false,
@@ -2794,9 +2783,30 @@ mod tests {
             &mut env.queue,
             &mut env.workers,
         );
+    }
+
+    /// The learned CPU reservation for the test target, in millicores.
+    fn learned_cpu(env: &mut TestEnv) -> u64 {
         let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
         let entry = env.sk.lookup(&key, 11).expect("learned entry");
         env.sk.shape(&entry).cpu_count
+    }
+
+    /// Learned CPU reservation after one executed attempt with the given CPU readings.
+    fn learned_cpu_millicores(
+        cpu_time: Duration,
+        wall_time: Duration,
+        sustained_cpu_millicores: Option<u64>,
+    ) -> u64 {
+        let mut env = setup_env();
+        let usage = AttemptUsage {
+            cpu_time: Some(cpu_time),
+            sustained_cpu_millicores,
+            wall_time,
+            ..normal_usage()
+        };
+        execute_with_usage(&mut env, 2, usage);
+        learned_cpu(&mut env)
     }
 
     #[test]
@@ -2809,6 +2819,27 @@ mod tests {
         // A sustained reading below the lifetime average never lowers it.
         let (cpu, wall) = (Duration::from_secs(4), Duration::from_secs(4));
         assert_eq!(learned_cpu_millicores(cpu, wall, Some(500)), 1_200);
+    }
+
+    #[test]
+    fn unmeasured_cpu_teaches_nothing() {
+        let mut env = setup_env();
+        let measured = AttemptUsage {
+            cpu_time: Some(Duration::from_secs(6)),
+            wall_time: Duration::from_secs(6),
+            ..normal_usage()
+        };
+        execute_with_usage(&mut env, 2, measured);
+        let learned = learned_cpu(&mut env);
+        assert_eq!(learned, 1_200, "1000m average plus headroom");
+
+        let unmeasured = AttemptUsage {
+            cpu_time: None,
+            sustained_cpu_millicores: None,
+            ..measured
+        };
+        execute_with_usage(&mut env, 3, unmeasured);
+        assert_eq!(learned_cpu(&mut env), learned);
     }
 
     #[test]
@@ -2852,10 +2883,10 @@ mod tests {
                 attempt_id: &aid1,
                 now: now(5),
                 usage: AttemptUsage {
-                    peak_window_cpu_millicores: None,
+                    sustained_cpu_millicores: None,
                     peak_memory: Some(Bytes::gib(4)),
                     peak_disk: None,
-                    cpu_time: Duration::from_secs(2),
+                    cpu_time: Some(Duration::from_secs(2)),
                     wall_time: Duration::from_secs(2),
                     oom_kills: 1,
                 },

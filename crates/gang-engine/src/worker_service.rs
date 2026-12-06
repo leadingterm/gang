@@ -875,20 +875,16 @@ fn parse_executed_frame(
     let timestamps = parse_timestamp_pair(started_proto, finished_proto);
     let wall_time = wall_duration_between(started_proto, finished_proto).unwrap_or(Duration::ZERO);
 
-    let (peak_memory, peak_disk, cpu_time, peak_window_cpu_millicores, oom_kills) =
+    let (peak_memory, peak_disk, cpu_time, sustained_cpu_millicores, oom_kills) =
         match executed.usage {
             Some(usage) => (
                 usage.peak_memory_bytes.map(Bytes::new),
                 usage.peak_disk_bytes.map(Bytes::new),
-                usage
-                    .cpu_time
-                    .as_ref()
-                    .and_then(proto_to_duration)
-                    .unwrap_or(Duration::ZERO),
-                usage.peak_window_cpu_millicores,
+                usage.cpu_time.as_ref().and_then(proto_to_duration),
+                usage.sustained_cpu_millicores,
                 usage.oom_kills,
             ),
-            None => (None, None, Duration::ZERO, None, 0),
+            None => (None, None, None, None, 0),
         };
 
     let kill = parse_executed_kill(executed.kill.as_ref(), &attempt_id, oom_kills)?;
@@ -904,7 +900,7 @@ fn parse_executed_frame(
             peak_memory,
             peak_disk,
             cpu_time,
-            peak_window_cpu_millicores,
+            sustained_cpu_millicores,
             wall_time,
             oom_kills,
         },
@@ -1745,7 +1741,7 @@ mod tests {
     #[test]
     fn sampled_peak_cpu_reaches_scheduler_executed_report() {
         let mut usage = crate::worker_sampling::AttemptUsage::default();
-        usage.peak_window_cpu_millicores = Some(1_500);
+        usage.sustained_cpu_millicores = Some(1_500);
         let id = AttemptId::from_random_bytes([24; 16]);
         let (executed, _) = parse_executed_frame(proto::Executed {
             attempt: id.as_str().to_owned(),
@@ -1753,7 +1749,28 @@ mod tests {
             ..Default::default()
         })
         .expect("executed");
-        assert_eq!(executed.usage.peak_window_cpu_millicores, Some(1_500));
+        assert_eq!(executed.usage.sustained_cpu_millicores, Some(1_500));
+    }
+
+    #[test]
+    fn deprecated_peak_field_is_not_read_for_learning() {
+        #[allow(deprecated)]
+        let usage = proto::ResourceUsage {
+            peak_window_cpu_millicores: Some(15_000),
+            ..Default::default()
+        };
+        let id = AttemptId::from_random_bytes([25; 16]);
+        let (executed, _) = parse_executed_frame(proto::Executed {
+            attempt: id.as_str().to_owned(),
+            usage: Some(usage),
+            ..Default::default()
+        })
+        .expect("executed");
+        assert_eq!(executed.usage.sustained_cpu_millicores, None);
+        assert_eq!(
+            executed.usage.cpu_time, None,
+            "unmeasured CPU stays unmeasured"
+        );
     }
 
     #[test]
@@ -2039,7 +2056,8 @@ mod tests {
                 peak_disk_bytes: Some(128 << 20),
                 oom_kills: 0,
                 sampled: true,
-                peak_window_cpu_millicores: Some(1_500),
+                sustained_cpu_millicores: Some(1_500),
+                ..Default::default()
             }),
             kill: None,
             status: None,
