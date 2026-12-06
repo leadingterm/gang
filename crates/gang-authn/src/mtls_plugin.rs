@@ -39,19 +39,23 @@ fn default_max_cached_certificates() -> NonZeroUsize {
 }
 
 /// Configuration of the `mtls` plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct MtlsConfig {
     /// The identity provider whose proofs workers present to obtain a certificate. Required.
+    #[worker_reads(worker)]
     pub provider: ProviderName,
     /// Optional policy applied to the verified principal during certificate issuance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[worker_reads(controller = "controller certificate issuance (mtls_plugin.rs:183)")]
     pub instance_identity: Option<InstanceIdentity>,
     /// How long an issued certificate is valid. Default: `1d`.
     #[serde(default = "default_certificate_ttl")]
+    #[worker_reads(controller = "controller certificate issuance (mtls_plugin.rs:206)")]
     pub certificate_ttl: NonZeroDuration,
     /// How many certificate lookups are kept in memory. Default: `4096`.
     #[serde(default = "default_max_cached_certificates")]
+    #[worker_reads(controller = "controller certificate cache (mtls_plugin.rs:100)")]
     pub max_cached_certificates: NonZeroUsize,
 }
 
@@ -673,6 +677,28 @@ mod tests {
                 })
             ),
             "a certificate revoked during a lookup must be refused, got {next:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod worker_reads_tests {
+    use gang_types::{WorkerField, WorkerReads, worker_paths};
+
+    use super::MtlsConfig;
+
+    fn worker_leaves(prefix: &str, fields: &[WorkerField]) -> Vec<String> {
+        let mut paths = Vec::new();
+        worker_paths(prefix, fields, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn mtls_worker_authentication_rolls_workers_only_for_its_provider() {
+        assert_eq!(
+            worker_leaves("authentication.workers.mtls", MtlsConfig::FIELDS),
+            ["authentication.workers.mtls.provider"],
         );
     }
 }

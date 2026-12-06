@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 
 use gang_config::{FleetOptionsError, FleetOptionsTable, PluginSet, SandboxSelection};
-use gang_types::{AuthenticationSettings, Bytes, MemorySettings};
+use gang_types::{AuthenticationSettings, Bytes, MemorySettings, WorkerField, WorkerReads};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,11 @@ impl MemorySettings for Opaque {
     fn declared_memory(&self) -> Bytes {
         Bytes::new(0)
     }
+}
+
+/// The test plugin sets classify no key: the tests never read a section's contents.
+impl WorkerReads for Opaque {
+    const FIELDS: &'static [WorkerField] = &[];
 }
 
 gang_types::string_enum! {
@@ -65,6 +70,10 @@ pub struct SandboxConfig {
     /// The `[sandbox.boxed]` section, when configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boxed: Option<BoxedSection>,
+}
+
+impl WorkerReads for SandboxConfig {
+    const FIELDS: &'static [WorkerField] = &[];
 }
 
 impl SandboxSelection for SandboxConfig {
@@ -121,7 +130,8 @@ impl SandboxSelection for SandboxConfig {
 }
 
 /// The `[limits.<plugin>]` section of the test composition.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WorkerReads)]
+#[worker_reads(controller = "a test plugin: no worker runs it")]
 #[serde(deny_unknown_fields)]
 pub struct TestLimits {
     /// The most processes an action may start.
@@ -132,7 +142,7 @@ pub struct TestLimits {
 #[derive(Debug)]
 pub struct TestPluginSet<L = TestLimits>(PhantomData<L>);
 
-impl<L: DeserializeOwned + Serialize + Debug + Clone> PluginSet for TestPluginSet<L> {
+impl<L: DeserializeOwned + Serialize + Debug + Clone + WorkerReads> PluginSet for TestPluginSet<L> {
     type Provisioner = Opaque;
     type Cache = Opaque;
     type Signer = Opaque;

@@ -12,7 +12,7 @@ use gang_types::{
 use serde::{Deserialize, Serialize};
 
 /// The `none` section of the configuration. It has no settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct NoneConfig {}
 

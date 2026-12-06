@@ -15,7 +15,7 @@ use gang_config::{
 use gang_types::{
     AbsolutePathBuf, AuthenticationSettings, Bytes, CaPin, ClientSecret, FleetActionPolicy,
     FleetCountError, FleetName, Isa, MAX_FLEETS, MemorySettings, NonZeroBytes, NonZeroDuration,
-    Percent, Permission, PermissionSet, ProviderName, TrustDomain, Url,
+    Percent, Permission, PermissionSet, ProviderName, TrustDomain, Url, WorkerField, WorkerReads,
 };
 use serde::{Deserialize, Serialize};
 
@@ -243,6 +243,31 @@ enum ClientAuthenticationConfig {
 enum WorkerAuthenticationConfig {
     Mtls(MtlsSection),
     None(NoneSection),
+}
+
+// The sections of this composition classify no key.
+impl WorkerReads for ProvisionerConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
+impl WorkerReads for CacheConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
+impl WorkerReads for SignerConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
+impl WorkerReads for LimitsConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
+impl WorkerReads for SandboxConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
+impl WorkerReads for WorkerAuthenticationConfig {
+    const FIELDS: &'static [WorkerField] = &[];
 }
 
 #[derive(Debug)]

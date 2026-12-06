@@ -4,6 +4,7 @@
 
 use gang_types::{
     ActionEnvironment, FleetActionPolicy, FleetName, FleetProperties, Isa, NonZeroBytes, Url,
+    WorkerReads, worker_paths, worker_present_paths,
 };
 
 use crate::actions::ActionsConfig;
@@ -117,15 +118,41 @@ impl<P: PluginSet> Fleets<P> {
     }
 }
 
-/// Declares the worker's view of the configuration. Each row is a field, the `gang.toml` paths it
-/// derives from and the expression that reads it from the validated configuration, which is bound
-/// to `$config`. Expands to the view, `reads()` and the move out of a validated configuration.
+/// Declares the worker's view of the configuration. Each row is a field, where a worker reads it
+/// from, and the expression that reads it from the validated configuration, which is bound to
+/// `$config`. A row names its source in one of three forms, so a row that reads nothing does not
+/// compile:
+///
+/// - `reads("a", "b")`: the whole keys `a` and `b`, at least one.
+/// - `walks("section")`: the field's type implements `WorkerReads`, so only its worker-read keys
+///   under `section` count, and its presence-significant tables.
+/// - `fleets()`: the `[[fleets]]` entry keys of [`WorkerFleet::READS`].
+///
+/// Expands to the view, `reads()`, `present()` and the move out of a validated configuration.
 macro_rules! worker_view {
+    (@reads $keys:ident; $ty:ty; reads($($path:literal),+ $(,)?)) => {
+        $keys.extend([$($path),+].map(str::to_owned));
+    };
+    (@reads $keys:ident; $ty:ty; walks($section:literal)) => {
+        worker_paths($section, <$ty as WorkerReads>::FIELDS, &mut $keys);
+    };
+    (@reads $keys:ident; $ty:ty; fleets()) => {
+        $keys.extend(
+            WorkerFleet::<P>::READS
+                .iter()
+                .map(|key| format!("fleets.{key}")),
+        );
+    };
+    (@present $tables:ident; $ty:ty; reads($($path:literal),+ $(,)?)) => {};
+    (@present $tables:ident; $ty:ty; walks($section:literal)) => {
+        worker_present_paths($section, <$ty as WorkerReads>::FIELDS, &mut $tables);
+    };
+    (@present $tables:ident; $ty:ty; fleets()) => {};
     (
         $config:ident;
         $(
             $(#[$meta:meta])*
-            $field:ident: $ty:ty = [$($path:literal),* $(,)?] => $expr:expr
+            $field:ident: $ty:ty = $source:ident($($argument:tt)*) => $expr:expr
         ),* $(,)?
     ) => {
         /// What a `gang worker` reads from its configuration. Every other key is read only by the
@@ -139,21 +166,29 @@ macro_rules! worker_view {
         }
 
         impl<P: PluginSet> WorkerView<P> {
-            const TOP_LEVEL_READS: &'static [&'static str] = &[$($($path,)*)*];
-
-            /// The `gang.toml` keys a worker reads: the top-level paths, then every fleet entry key
-            /// under `fleets.`.
+            /// The `gang.toml` keys a worker reads, sorted and without duplicates: the whole
+            /// keys, every fleet entry key under `fleets.` and the worker-read leaves of every
+            /// classified section. A classified section rolls workers only through its
+            /// worker-read keys.
             #[must_use]
             pub fn reads() -> Vec<String> {
-                Self::TOP_LEVEL_READS
-                    .iter()
-                    .map(|path| (*path).to_owned())
-                    .chain(
-                        WorkerFleet::<P>::READS
-                            .iter()
-                            .map(|key| format!("fleets.{key}")),
-                    )
-                    .collect()
+                let mut keys: Vec<String> = Vec::new();
+                $(worker_view!(@reads keys; $ty; $source($($argument)*));)*
+                keys.sort_unstable();
+                keys.dedup();
+                keys
+            }
+
+            /// The `gang.toml` tables whose presence alone changes a worker, sorted and without
+            /// duplicates: every plugin section of the worker domains, and the optional tables
+            /// that `WorkerReads` marks presence-significant.
+            #[must_use]
+            pub fn present() -> Vec<String> {
+                let mut tables: Vec<String> = Vec::new();
+                $(worker_view!(@present tables; $ty; $source($($argument)*));)*
+                tables.sort_unstable();
+                tables.dedup();
+                tables
             }
         }
 
@@ -173,32 +208,32 @@ macro_rules! worker_view {
 worker_view! {
     config;
     /// The URL clients and workers dial to reach the server.
-    endpoint: Option<Url> = ["endpoint"] => config.endpoint,
+    endpoint: Option<Url> = reads("endpoint") => config.endpoint,
     /// The URL workers dial to reach the worker listener.
-    worker_endpoint: Option<Url> = ["worker_endpoint"] => config.worker_endpoint,
+    worker_endpoint: Option<Url> = reads("worker_endpoint") => config.worker_endpoint,
     /// The worker fleets; their keys are listed per fleet by [`WorkerFleet::READS`].
-    fleets: WorkerFleets<P> = [] => config.fleets.worker_fleets(),
+    fleets: WorkerFleets<P> = fleets() => config.fleets.worker_fleets(),
     /// The shared action resource and scheduling configuration.
-    actions: ActionsConfig = ["actions"] => config.actions,
+    actions: ActionsConfig = walks("actions") => config.actions,
     /// The `[execution]` section.
-    execution: ExecutionConfig = ["execution"] => config.execution,
+    execution: ExecutionConfig = walks("execution") => config.execution,
     /// The `[worker]` section.
-    worker: WorkerConfig = ["worker"] => config.worker,
+    worker: WorkerConfig = walks("worker") => config.worker,
     /// The `[metrics]` section.
-    metrics: MetricsConfig = ["metrics"] => config.metrics,
+    metrics: MetricsConfig = walks("metrics") => config.metrics,
     /// The sandbox plugin sections.
-    sandbox: P::Sandbox = ["sandbox"] => config.sandbox,
+    sandbox: P::Sandbox = walks("sandbox") => config.sandbox,
     /// The limits plugin, when one is configured.
-    limits: Option<P::Limits> = ["limits"] => config.limits,
+    limits: Option<P::Limits> = walks("limits") => config.limits,
     /// The provisioner plugin.
-    provisioner: P::Provisioner = ["provisioner"] => config.provisioner,
+    provisioner: P::Provisioner = walks("provisioner") => config.provisioner,
     /// The cache plugin.
-    cache: P::Cache = ["cache"] => config.cache,
+    cache: P::Cache = walks("cache") => config.cache,
     /// The signer plugin.
-    signer: P::Signer = ["signer"] => config.signer,
+    signer: P::Signer = walks("signer") => config.signer,
     /// The worker authentication plugin.
-    workers_authentication: P::WorkerAuthentication = ["authentication.workers"]
+    workers_authentication: P::WorkerAuthentication = walks("authentication.workers")
         => config.authentication.workers,
     /// The CA pin of the server.
-    ca_pin: Option<CaPinSetting> = ["server.ca_pin"] => config.server.ca_pin,
+    ca_pin: Option<CaPinSetting> = reads("server.ca_pin") => config.server.ca_pin,
 }

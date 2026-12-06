@@ -37,7 +37,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 /// Every in-test plugin is built from `number = N`; the number is what its ports report.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, gang_types::WorkerReads)]
+#[worker_reads(controller = "a test plugin: no worker runs it")]
 #[serde(deny_unknown_fields)]
 pub struct NumberConfig {
     /// The number that the plugin's ports report.
@@ -1334,7 +1335,8 @@ macro_rules! sandbox_port {
 }
 
 /// Configuration for the direct sandbox.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, gang_types::WorkerReads)]
+#[worker_reads(controller = "a test plugin: no worker runs it")]
 #[serde(deny_unknown_fields)]
 pub struct DirectConfig {
     /// The number its actions exit with.
@@ -1383,7 +1385,8 @@ impl Plugin for Direct {
 sandbox_port!(Direct, false);
 
 /// The `[sandbox.boxed]` section: the number its actions exit with, and the program that runs it.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, gang_types::WorkerReads)]
+#[worker_reads(controller = "a test plugin: no worker runs it")]
 #[serde(deny_unknown_fields)]
 pub struct BoxedConfig {
     /// The number the boxed plugin's actions exit with.
@@ -1544,7 +1547,8 @@ macro_rules! no_credentials {
 
 /// The `[authentication.clients.tls]`-style section of [`AuthTls`]: a number, and the identity
 /// provider it names.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, gang_types::WorkerReads)]
+#[worker_reads(controller = "a test plugin: no worker runs it")]
 #[serde(deny_unknown_fields)]
 pub struct AuthTlsConfig {
     /// The number that the `AuthTls` plugin's ports report.
@@ -1608,7 +1612,8 @@ impl AuthenticationPort for AuthTls {
 no_credentials!(AuthTls);
 
 /// The `[authentication.clients.none]`-style section of [`AuthOpen`]: a number.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, gang_types::WorkerReads)]
+#[worker_reads(controller = "a test plugin: no worker runs it")]
 #[serde(deny_unknown_fields)]
 pub struct AuthOpenConfig {
     /// The number that the `AuthOpen` plugin's ports report.

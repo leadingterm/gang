@@ -7,24 +7,28 @@ use gang_types::{AbsolutePathBuf, Capability};
 use serde::{Deserialize, Serialize};
 
 /// Configuration of the bubblewrap sandbox.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct BwrapConfig {
     /// Absolute path to the rootfs envelope containing `root` and `identity`.
+    #[worker_reads(worker)]
     pub root: AbsolutePathBuf,
     /// Programs needed for isolated public egress, or none when egress is unavailable.
     #[serde(default)]
+    #[worker_reads(nested, presence)]
     pub egress: Option<EgressPrograms>,
     /// The bubblewrap program, resolved through the worker's PATH. Default: `bwrap`.
     #[serde(default = "default_program")]
+    #[worker_reads(worker)]
     pub program: PathBuf,
 }
 
 /// Host program used to create a public-egress network namespace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(default, deny_unknown_fields)]
 pub struct EgressPrograms {
     /// User-mode network stack, resolved through the worker's PATH.
+    #[worker_reads(worker)]
     pub program: PathBuf,
 }
 
@@ -174,5 +178,38 @@ mod tests {
             config.egress.unwrap().program,
             PathBuf::from("/resolved/pasta")
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_reads_tests {
+    use gang_types::{WorkerField, WorkerReads, worker_paths, worker_present_paths};
+
+    use super::BwrapConfig;
+
+    fn worker_leaves(prefix: &str, fields: &[WorkerField]) -> Vec<String> {
+        let mut paths = Vec::new();
+        worker_paths(prefix, fields, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn bwrap_sandbox_roll_workers_for_its_program_root_and_egress_program() {
+        assert_eq!(
+            worker_leaves("sandbox.bwrap", BwrapConfig::FIELDS),
+            [
+                "sandbox.bwrap.egress.program",
+                "sandbox.bwrap.program",
+                "sandbox.bwrap.root",
+            ],
+        );
+    }
+
+    #[test]
+    fn an_egress_table_is_read_by_its_presence() {
+        let mut present = Vec::new();
+        worker_present_paths("sandbox.bwrap", BwrapConfig::FIELDS, &mut present);
+        assert_eq!(present, ["sandbox.bwrap.egress"]);
     }
 }

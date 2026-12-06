@@ -28,71 +28,105 @@ pub(crate) const DEFAULT_MUTATION_DEADLINE: NonZeroDuration = NonZeroDuration::f
 pub(crate) const DEFAULT_MUTATION_GRACE: NonZeroDuration = NonZeroDuration::from_secs(2);
 
 /// Settings for the `Aws` provisioner plugin, read from the `[provisioner.aws]` table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct AwsConfig {
     /// AWS region of the Auto Scaling groups, EC2 instances, STS and IMDS calls. Required:
     /// non-empty, only `a-z`, `0-9` and `-`.
+    #[worker_reads(worker)]
     pub region: Region,
     /// Absolute path where the root service has mounted the scratch volume. Required. Must not
     /// be `/`. The plugin adopts the volume and never formats or mounts it.
+    #[worker_reads(worker)]
     pub scratch_mount_point: MountPoint,
     /// Audience and lifetime requested for workload tokens. Defaults to audience `gang` and
     /// 15 minutes. The audience must be 1 to 1000 characters. The lifetime must be a whole
     /// number of seconds within `1m` to `1h`.
     #[serde(default)]
+    #[worker_reads(nested)]
     pub workload_token: WorkloadTokenConfig,
     /// Signing algorithm requested for workload tokens. Default `rs256`; `es384` is the other
     /// choice.
     #[serde(default)]
+    #[worker_reads(worker)]
     pub workload_token_algorithm: WorkloadTokenAlgorithm,
     /// Timeouts, attempts and retry backoff of each AWS operation, shared by the provisioner and
     /// the KMS signer. Defaults to 10 seconds per operation, 3 attempts, 3100 milliseconds to
     /// connect, and backoff from one to 20 seconds. See [`ClientSettings`] for each field.
     #[serde(default)]
+    #[worker_reads(nested)]
     pub client: ClientSettings,
     /// Budget for one fleet mutation dispatch, excluding preliminary observations. Default `5s`.
     #[serde(default = "default_mutation_deadline")]
+    #[worker_reads(
+        controller = "read only by the fleet controller's mutation timing (gang-aws/src/plugin.rs:103)"
+    )]
     pub mutation_deadline: NonZeroDuration,
     /// Best-effort grace before observing an unknown fleet mutation outcome. Default `2s`.
     #[serde(default = "default_mutation_grace")]
+    #[worker_reads(
+        controller = "read only by the fleet controller's mutation timing (gang-aws/src/plugin.rs:103)"
+    )]
     pub mutation_grace: NonZeroDuration,
     /// How long a healthy worker can bootstrap and a successor waits for a first registration.
     /// Default `90s`.
     #[serde(default = "default_registration_grace")]
+    #[worker_reads(
+        controller = "read only by the server's worker registration check (gang-server/src/worker_lifecycle.rs:418)"
+    )]
     pub registration_grace: NonZeroDuration,
     /// Minimum interval between Auto Scaling HTTP attempts, including SDK retries. Default
     /// `500ms`.
     #[serde(default = "default_autoscaling_request_interval")]
+    #[worker_reads(
+        controller = "read only to pace the controller's autoscaling client (gang-aws/src/plugin.rs:85)"
+    )]
     pub autoscaling_request_interval: NonZeroDuration,
     /// Interval between shared batched supply group snapshots. Mutations read fresh state.
     /// Default `1s`.
     #[serde(default = "default_supply_poll_interval")]
+    #[worker_reads(
+        controller = "read only by the controller's supply observation (gang-aws/src/plugin.rs:102)"
+    )]
     pub supply_poll_interval: NonZeroDuration,
     /// Minimum interval between eligible queue-less history polls, including failures. Default
     /// `60s`. Settled, unchanged groups with acknowledged history need no periodic poll.
     #[serde(default = "default_activity_poll_interval")]
+    #[worker_reads(
+        controller = "read only by the controller's scaling-activity events loop (gang-aws/src/events.rs:179)"
+    )]
     pub activity_poll_interval: NonZeroDuration,
     /// Bound on each instance metadata (IMDS) request. Default `1s`. Must be greater than zero.
     #[serde(default = "default_imds_request_timeout")]
+    #[worker_reads(worker)]
     pub imds_request_timeout: NonZeroDuration,
     /// Key of the EC2 instance tag, readable through the instance metadata service, that names
     /// the node's fleet. Defaults to `gang-fleet`. Must be 1 to 128 characters of `a-z`, `A-Z`, `0-9` and
     /// `_ . : = + - @ ,`, and must not be `.`, `..` or `_index`, which the instance metadata
     /// service reserves.
     #[serde(default)]
+    #[worker_reads(worker)]
     pub fleet_tag_key: FleetTagKey,
     /// Whether `SetDesiredCapacity` waits for the Auto Scaling group's cooldown. Default
     /// `ignore`, which applies the capacity change at once; `honor` waits for the cooldown.
     #[serde(default)]
+    #[worker_reads(
+        controller = "read only by the controller's fleet capacity cooldown (gang-aws/src/plugin.rs:98)"
+    )]
     pub set_capacity_cooldown: CooldownPolicy,
     /// Optional SQS queue carrying `EventBridge` infrastructure observations.
     #[serde(default)]
+    #[worker_reads(
+        controller = "read only by the controller's events consumer (gang-aws/src/events.rs:175)"
+    )]
     pub events_queue_url: Option<Url>,
     /// Maximum number of messages received at once, from 1 to 10.
     #[serde(
         default = "default_event_batch_limit",
         deserialize_with = "deserialize_event_batch_limit"
+    )]
+    #[worker_reads(
+        controller = "read only by the controller's events consumer (gang-aws/src/events.rs:176)"
     )]
     pub event_batch_limit: u8,
     /// How long received messages remain invisible, in whole seconds up to 12 hours.
@@ -100,14 +134,23 @@ pub struct AwsConfig {
         default = "default_event_visibility_timeout",
         deserialize_with = "deserialize_event_visibility_timeout"
     )]
+    #[worker_reads(
+        controller = "read only by the controller's events consumer (gang-aws/src/events.rs:177)"
+    )]
     pub event_visibility_timeout: NonZeroDuration,
     /// Age of scaling activities considered for infrastructure observations.
     #[serde(default = "default_activity_history_window")]
+    #[worker_reads(
+        controller = "read only by the controller's scaling-activity events loop (gang-aws/src/events.rs:178)"
+    )]
     pub activity_history_window: NonZeroDuration,
     /// Maximum scaling activities inspected per group, from 1 to 1000.
     #[serde(
         default = "default_activity_limit",
         deserialize_with = "deserialize_activity_limit"
+    )]
+    #[worker_reads(
+        controller = "read only by the controller's scaling-activity events loop (gang-aws/src/events.rs:180)"
     )]
     pub activity_limit: u32,
 }
@@ -189,12 +232,14 @@ fn deserialize_event_visibility_timeout<'de, D: serde::Deserializer<'de>>(
 pub type WorkloadTokenTtl = BoundedDuration<NANOS_PER_SECOND, 60, 3600>;
 
 /// Audience and lifetime requested from STS for a worker's workload token.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkloadTokenConfig {
     /// The audience the token is issued for.
+    #[worker_reads(worker)]
     pub audience: Audience,
     /// The lifetime accepted by STS: whole seconds from one minute to one hour inclusive.
+    #[worker_reads(worker)]
     pub ttl: WorkloadTokenTtl,
 }
 
@@ -401,42 +446,54 @@ fn is_default_chunking(value: &S3Chunking) -> bool {
 }
 
 /// Settings for the `S3Cache` plugin, read from the `[cache.s3]` table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct S3CacheConfig {
     /// AWS region of the bucket. Required: non-empty, only `a-z`, `0-9` and `-`.
+    #[worker_reads(worker)]
     pub region: Region,
     /// Name of the bucket that holds cache objects. Required. Must be 3 to 63 characters of
     /// `a-z`, `0-9`, `.` and `-`.
+    #[worker_reads(worker)]
     pub bucket: BucketName,
     /// HTTP(S) S3-compatible service endpoint. Unset by default, using the AWS regional endpoint.
     #[serde(default, deserialize_with = "deserialize_s3_endpoint")]
+    #[worker_reads(worker)]
     pub endpoint: Option<Url>,
     /// Use path-style addressing, needed by many S3-compatible services. Defaults to false.
     #[serde(default)]
+    #[worker_reads(worker)]
     pub force_path_style: bool,
     /// Prefix prepended to every object key. Defaults to an empty string. Must not start with `/`.
     #[serde(default)]
+    #[worker_reads(worker)]
     pub key_prefix: KeyPrefix,
     /// Encoding for new CAS objects. Defaults to `none`; both encodings remain readable.
     #[serde(default)]
+    #[worker_reads(worker)]
     pub compression: S3Compression,
     /// Chunking for new large CAS objects. Defaults to `none`.
     #[serde(default, skip_serializing_if = "is_default_chunking")]
+    #[worker_reads(worker)]
     pub chunking: S3Chunking,
     /// Retry, multipart upload and expiry tuning. Defaults to 6 retries, a 300 millisecond
     /// retry delay, 50% jitter, 10 concurrent uploads, a 5 MiB retry buffer and no expiry.
     /// See [`S3Tuning`] for each field.
     #[serde(default, deserialize_with = "deserialize_tuning")]
+    #[worker_reads(nested)]
     pub tuning: S3Tuning,
     /// How often the leader asks `CloudWatch` for the bucket's daily storage metrics. Defaults to
     /// `1h`. Must be at least `1h`. See [`UsageInterval`].
     #[serde(default)]
+    #[worker_reads(
+        controller = "read only by the server's cache usage reporter (gang-aws/src/cloudwatch.rs:78)"
+    )]
     pub usage_interval: UsageInterval,
     /// Timeouts, attempts and retry backoff of each `CloudWatch` request. Defaults to 10 seconds
     /// per operation, 3 attempts, 3100 milliseconds to connect, and backoff from one to 20
     /// seconds. See [`ClientSettings`] for each field.
     #[serde(default)]
+    #[worker_reads(nested)]
     pub client: ClientSettings,
 }
 
@@ -467,28 +524,36 @@ fn deserialize_s3_endpoint<'de, D: serde::Deserializer<'de>>(
 
 /// Tuning of the `S3Cache` plugin's retries, multipart uploads and expiry, read from
 /// `[cache.s3.tuning]`. Every key has a default. Rejects unknown keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(default, deny_unknown_fields)]
 pub struct S3Tuning {
     /// Retries after a failed request. Defaults to 6.
+    #[worker_reads(controller = "dead: no reader outside gang-aws/src/config.rs")]
     pub max_retries: u32,
     /// Base delay between retries. Defaults to 300 milliseconds.
+    #[worker_reads(controller = "dead: no reader outside gang-aws/src/config.rs")]
     pub retry_delay: NonZeroDuration,
     /// Random jitter applied to each retry delay, as a percentage of the delay. Defaults to 50%.
     /// Must be 1 to `100`.
+    #[worker_reads(controller = "dead: no reader outside gang-aws/src/config.rs")]
     pub retry_jitter_percent: Percent,
     /// Parts of one multipart upload sent in parallel. Defaults to 10. Must be at least 1.
+    #[worker_reads(worker)]
     pub multipart_max_concurrent_uploads: NonZeroU32,
     /// Minimum remaining S3 object lifetime before a cached object needs a server-side refresh.
     /// Defaults to `12h`.
+    #[worker_reads(worker)]
     pub min_remaining_lifetime: NonZeroDuration,
     /// Maximum concurrent `HeadObject` requests issued by `ContentStore::find_missing`.
     /// Defaults to `128`.
+    #[worker_reads(worker)]
     pub head_concurrency: NonZeroUsize,
     /// Maximum concurrent S3 self-copies per cache backend. Defaults to `32`.
+    #[worker_reads(worker)]
     pub refresh_concurrency: NonZeroU16,
     /// Maximum blob size uploaded in a single `PutObject` request; larger blobs stream through
     /// multipart upload. Must be at least `5MiB`. Defaults to `5MiB`.
+    #[worker_reads(worker)]
     pub single_put_max: SinglePutMax,
     /// Ceiling on the bytes the controller holds for S3 uploads at once, across all uploads and
     /// every path: the buffers of a blob and its compressed copy, the chunker and the chunks
@@ -497,19 +562,31 @@ pub struct S3Tuning {
     /// needs from it when it starts, waiting while others hold it, and never waits for it again, so
     /// it bounds memory, not throughput per upload. Must fund the largest share one upload asks
     /// for (about 129 MiB with the defaults). Defaults to 256 MiB.
+    #[worker_reads(worker)]
     pub upload_buffer_bytes: NonZeroBytes,
     /// Maximum number of positive existence entries cached in memory. Defaults to `1_048_576`.
+    #[worker_reads(worker)]
     pub existence_cache_entries: NonZeroUsize,
     /// Maximum duration a positive existence entry remains fresh in memory. Defaults to `1h`.
+    #[worker_reads(worker)]
     pub existence_ttl: NonZeroDuration,
     /// Controller small-blob payload capacity; zero disables it.
     #[serde(skip_serializing_if = "is_default_small_blob_cache_bytes")]
+    #[worker_reads(
+        controller = "read only by the controller's content store constructor (gang-aws/src/s3_store.rs:615)"
+    )]
     pub small_blob_cache_bytes: Bytes,
     /// Largest blob admitted to the controller cache.
     #[serde(skip_serializing_if = "is_default_small_blob_max_bytes")]
+    #[worker_reads(
+        controller = "read only by the controller's content store constructor (gang-aws/src/s3_store.rs:616)"
+    )]
     pub small_blob_max_bytes: Bytes,
     /// Persist the controller existence cache across restarts.
     #[serde(skip_serializing_if = "is_default_existence_snapshot")]
+    #[worker_reads(
+        controller = "read only by the controller's warm_cache (gang-aws/src/s3_store.rs:187)"
+    )]
     pub existence_snapshot: bool,
 }
 
@@ -744,17 +821,20 @@ pub enum UsageIntervalError {
 }
 
 /// Settings for the `KmsSigner` plugin, read from the `[signer.kms]` table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct KmsSignerConfig {
     /// AWS region of the KMS key. Required: non-empty, only `a-z`, `0-9` and `-`.
+    #[worker_reads(worker)]
     pub region: Region,
     /// KMS key, as a key id, key ARN or alias. Required and non-empty.
+    #[worker_reads(worker)]
     pub key_id: KeyId,
     /// Timeouts, attempts and retry backoff of each KMS operation, shared with the provisioner.
     /// Defaults to 10 seconds per operation, 3 attempts, 3100 milliseconds to connect, and
     /// backoff from one to 20 seconds. See [`ClientSettings`] for each field.
     #[serde(default)]
+    #[worker_reads(nested)]
     pub client: ClientSettings,
 }
 
@@ -1004,5 +1084,77 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod worker_reads_tests {
+    use gang_types::{WorkerField, WorkerReads, worker_paths};
+
+    use super::{AwsConfig, KmsSignerConfig, S3CacheConfig};
+
+    fn worker_leaves(prefix: &str, fields: &[WorkerField]) -> Vec<String> {
+        let mut paths = Vec::new();
+        worker_paths(prefix, fields, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn aws_plugin_sections_roll_workers_only_for_their_worker_keys() {
+        assert_eq!(
+            worker_leaves("provisioner.aws", AwsConfig::FIELDS),
+            [
+                "provisioner.aws.client.connect_timeout",
+                "provisioner.aws.client.max_attempts",
+                "provisioner.aws.client.request_timeout",
+                "provisioner.aws.client.retry_initial_backoff",
+                "provisioner.aws.client.retry_max_backoff",
+                "provisioner.aws.fleet_tag_key",
+                "provisioner.aws.imds_request_timeout",
+                "provisioner.aws.region",
+                "provisioner.aws.scratch_mount_point",
+                "provisioner.aws.workload_token.audience",
+                "provisioner.aws.workload_token.ttl",
+                "provisioner.aws.workload_token_algorithm",
+            ],
+        );
+        assert_eq!(
+            worker_leaves("cache.s3", S3CacheConfig::FIELDS),
+            [
+                "cache.s3.bucket",
+                "cache.s3.chunking",
+                "cache.s3.client.connect_timeout",
+                "cache.s3.client.max_attempts",
+                "cache.s3.client.request_timeout",
+                "cache.s3.client.retry_initial_backoff",
+                "cache.s3.client.retry_max_backoff",
+                "cache.s3.compression",
+                "cache.s3.endpoint",
+                "cache.s3.force_path_style",
+                "cache.s3.key_prefix",
+                "cache.s3.region",
+                "cache.s3.tuning.existence_cache_entries",
+                "cache.s3.tuning.existence_ttl",
+                "cache.s3.tuning.head_concurrency",
+                "cache.s3.tuning.min_remaining_lifetime",
+                "cache.s3.tuning.multipart_max_concurrent_uploads",
+                "cache.s3.tuning.refresh_concurrency",
+                "cache.s3.tuning.single_put_max",
+                "cache.s3.tuning.upload_buffer_bytes",
+            ],
+        );
+        assert_eq!(
+            worker_leaves("signer.kms", KmsSignerConfig::FIELDS),
+            [
+                "signer.kms.client.connect_timeout",
+                "signer.kms.client.max_attempts",
+                "signer.kms.client.request_timeout",
+                "signer.kms.client.retry_initial_backoff",
+                "signer.kms.client.retry_max_backoff",
+                "signer.kms.key_id",
+                "signer.kms.region",
+            ],
+        );
     }
 }

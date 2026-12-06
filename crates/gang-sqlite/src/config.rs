@@ -52,8 +52,9 @@ impl JournalMode {
 }
 
 /// Settings of the `SQLite` state store, from `[database.sqlite]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
+#[worker_reads(controller = "database, opened only by the server (server_command.rs:194)")]
 pub struct SqliteConfig {
     /// The database file, relative to the configuration file if not absolute.
     /// Created on first use when missing.
@@ -85,4 +86,23 @@ impl SqliteConfig {
 
 fn default_busy_timeout() -> NonZeroDuration {
     DEFAULT_BUSY_TIMEOUT
+}
+
+#[cfg(test)]
+mod worker_reads_tests {
+    use gang_types::{WorkerField, WorkerReads, worker_paths};
+
+    use super::SqliteConfig;
+
+    fn worker_leaves(prefix: &str, fields: &[WorkerField]) -> Vec<String> {
+        let mut paths = Vec::new();
+        worker_paths(prefix, fields, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn database_config_rolls_no_workers() {
+        assert!(worker_leaves("database.sqlite", SqliteConfig::FIELDS).is_empty());
+    }
 }
