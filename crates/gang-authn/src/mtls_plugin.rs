@@ -15,7 +15,10 @@ use gang_spi::{
     ClientCertificates, CredentialLifecyclePort, Evidence, IssuedCertRecord, IssuedCertificate,
     Plugin, PluginContext, PortError, Rejection, Scheme, StateRepositoryPort, Subject,
 };
-use gang_types::{AuthenticationSettings, CertSerial, Identity, NonZeroDuration, ProviderName};
+use gang_types::{
+    AuthenticationSettings, Bytes, CertSerial, Identity, MemorySettings, NonZeroDuration,
+    ProviderName,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::Memo;
@@ -71,6 +74,13 @@ impl AuthenticationSettings for MtlsConfig {
 
     fn enrollment_provider(&self) -> Option<&ProviderName> {
         Some(&self.provider)
+    }
+}
+
+impl MemorySettings for MtlsConfig {
+    /// The certificate memo holds entry counts, not bytes, so it budgets no byte-sized memory.
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
     }
 }
 

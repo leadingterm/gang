@@ -7,8 +7,9 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
+use gang_aws::{S3CacheConfig, S3Tuning};
 use gang_config::{ClientSecretSource, Document, Transport, WorkerView};
-use gang_types::ClientSecret;
+use gang_types::{Bytes, ClientSecret, MemorySettings as _};
 
 use crate::config_file::LoadedConfig;
 use crate::errors::MainError;
@@ -34,6 +35,14 @@ fn checked_in_configs() -> Result<Vec<PathBuf>, Box<dyn Error>> {
         .collect();
     paths.sort();
     Ok(paths)
+}
+
+/// The checked-in config file called `name`.
+pub(crate) fn checked_in_config(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    checked_in_configs()?
+        .into_iter()
+        .find(|path| file_name(path) == name)
+        .ok_or_else(|| format!("no checked-in config is called {name}").into())
 }
 
 /// The file name of `path`, lossily converted; empty when it has none.
@@ -357,5 +366,159 @@ fn a_dropped_or_corrupted_secret_fails_the_round_trip() -> Result<(), Box<dyn Er
     let dropped = rendered.replace(line, "");
     let reparsed = Document::<Plugins>::parse(&dropped)?;
     assert!(secret_mismatches(&document, &reparsed).contains(secret_path));
+    Ok(())
+}
+
+/// The deployment module refuses at plan time an `upload_buffer_bytes` the controller would refuse
+/// at start, computing the largest upload from the constants in `memory.json`. That computation,
+/// ported here from the module, must agree with the controller's for tunings across the range.
+#[test]
+fn terraform_computes_the_largest_upload_as_the_controller_does() -> Result<(), Box<dyn Error>> {
+    let memory: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../infra/terraform/modules/deployment/memory.json"
+    ))?;
+    let limit = |key: &str| memory["upload"][key].as_u64().ok_or(format!("no {key}"));
+    let module = |single_put_max: u64,
+                  concurrency: u64,
+                  small_blob_max: u64|
+     -> Result<u64, Box<dyn Error>> {
+        let chunk = limit("max_chunk_bytes")?;
+        let entries = limit("max_manifest_bytes")? / limit("manifest_entry_bytes")?;
+        let buckets = (entries * 8 / 7).next_power_of_two();
+        let queued = concurrency + 1;
+        let chunked = 2 * chunk
+            + 2 * queued * chunk
+            + queued * (chunk + chunk / 256 + limit("one_shot_zstd_context_bytes")?)
+            + entries * limit("manifest_vec_entry_bytes")?
+            + buckets * (limit("set_bucket_bytes")? + limit("map_bucket_bytes")?)
+            + entries * limit("manifest_entry_bytes")?
+            + 20;
+        let unit = limit("unit_bytes")?;
+        let whole = |bytes: u64| bytes.div_ceil(unit) * unit;
+        let max_parts = limit("max_parts")?;
+        let capped = single_put_max * max_parts;
+        let compressed_part = whole(
+            (capped + capped / 256)
+                .div_ceil(max_parts)
+                .max(single_put_max)
+                .min(limit("max_part_bytes")?),
+        );
+        let plain_part = whole(single_put_max.min(limit("max_part_bytes")?));
+        let list = whole(max_parts * limit("completed_part_bytes")?);
+        let sampled = whole(single_put_max)
+            + limit("stream_zstd_context_bytes")?
+            + 2 * compressed_part
+            + list;
+        let multipart = 2 * plain_part + list;
+        let bound = |len: u64| {
+            len + len / 256
+                + if len < 131_072 {
+                    (131_072 - len) / 2048
+                } else {
+                    0
+                }
+        };
+        let small = small_blob_max.min(single_put_max);
+        let small_path = 2 * small + bound(small) + limit("one_shot_zstd_context_bytes")?;
+        Ok(chunked.max(sampled).max(multipart).max(small_path))
+    };
+    let defaults = S3Tuning::default();
+    assert_eq!(
+        (
+            memory["single_put_max"].as_u64(),
+            memory["multipart_max_concurrent_uploads"].as_u64(),
+            memory["small_blob_max_bytes"].as_u64(),
+        ),
+        (
+            Some(defaults.single_put_max.as_u64()),
+            Some(u64::from(defaults.multipart_max_concurrent_uploads.get())),
+            Some(defaults.small_blob_max_bytes.get()),
+        ),
+        "memory.json must state the controller's defaults"
+    );
+    for (single_put_max, concurrency, small_blob_max) in [
+        (5 << 20, 10, 256 << 10),
+        ((5 << 20) + 1, 10, 256 << 10),
+        (64 << 20, 1, 256 << 10),
+        (5 << 20, 1, 0),
+        (5 << 20, 64, 5 << 20),
+        (16 << 20, 10, 100),
+        (512 << 20, 4, 512 << 20),
+        (1 << 30, 100, 1 << 30),
+    ] {
+        let tuning: S3Tuning = serde_json::from_value(serde_json::json!({
+            "single_put_max": format!("{single_put_max}B"),
+            "multipart_max_concurrent_uploads": concurrency,
+            "upload_buffer_bytes": "1TiB",
+            "small_blob_max_bytes": format!("{small_blob_max}B"),
+        }))?;
+        assert_eq!(
+            tuning.minimum_upload_buffer_bytes(),
+            module(single_put_max, concurrency, small_blob_max)?,
+            "single_put_max {single_put_max}, concurrency {concurrency}, small {small_blob_max}"
+        );
+    }
+    Ok(())
+}
+
+/// The deployment module's plan-time check of the controller task's memory reads `memory.json`.
+/// It must state the Rust owner's defaults: the budgets the production example (`gang.aws.toml`)
+/// declares at startup (the module renders none of them but the transport budget and, when it sets
+/// them, the S3 cache's), the unbudgeted reserve, and the layout of the existence cache that turns
+/// its entry count into bytes.
+#[test]
+fn terraform_memory_json_renders_the_declared_defaults() -> Result<(), Box<dyn Error>> {
+    let loaded = LoadedConfig::load(&checked_in_config("gang.aws.toml")?)?;
+    let declared = loaded.config.declared_memory();
+    let s3 = |tuning: serde_json::Value| -> Result<S3CacheConfig, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "region": "eu-north-1", "bucket": "example-gang-cache", "tuning": tuning,
+        }))
+    };
+    let defaults = s3(serde_json::json!({}))?.tuning;
+    assert_eq!(
+        declared.plugins,
+        s3(serde_json::json!({}))?.declared_memory(),
+        "gang.aws.toml declares no controller-side memory besides the S3 cache"
+    );
+    // The existence cache costs `entries x node + buckets x bucket`: two entry counts with a known
+    // bucket count give the layout.
+    let bytes_with = |entries: u32| -> Result<u64, Box<dyn Error>> {
+        let config = s3(serde_json::json!({
+            "small_blob_cache_bytes": "0B", "small_blob_max_bytes": "0B",
+            "upload_buffer_bytes": "160MiB", "existence_cache_entries": entries,
+        }))?;
+        Ok(config.declared_memory().get() - Bytes::mib(160).get())
+    };
+    let (one, four) = (bytes_with(1)?, bytes_with(4)?);
+    // one = node + 4 buckets; four = 4 nodes + 8 buckets.
+    let bucket = (4 * one - four) / 8;
+    let node = one - 4 * bucket;
+    let expected = serde_json::json!({
+        "max_inflight_blob_bytes": declared.inflight_blobs.get(),
+        "history_memory_budget": declared.history.get(),
+        "retained_operations_memory_budget": declared.retained_operations.get(),
+        "small_blob_cache_bytes": defaults.small_blob_cache_bytes.get(),
+        "upload_buffer_bytes": defaults.upload_buffer_bytes.get().get(),
+        "existence_cache_entries": defaults.existence_cache_entries.get(),
+        "single_put_max": defaults.single_put_max.as_u64(),
+        "multipart_max_concurrent_uploads": defaults.multipart_max_concurrent_uploads.get(),
+        "small_blob_max_bytes": defaults.small_blob_max_bytes.get(),
+        "existence_node_bytes": node,
+        "existence_bucket_bytes": bucket,
+        "unbudgeted_memory_reserve": loaded.config.server.unbudgeted_memory_reserve.as_u64(),
+    });
+    let mut rendered: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../infra/terraform/modules/deployment/memory.json"
+    ))?;
+    // The constants of the largest-upload computation are pinned by their own test.
+    rendered
+        .as_object_mut()
+        .ok_or("memory.json is an object")?
+        .remove("upload");
+    assert_eq!(
+        rendered, expected,
+        "memory.json must render these constants"
+    );
     Ok(())
 }

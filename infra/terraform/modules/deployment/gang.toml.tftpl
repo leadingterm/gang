@@ -99,6 +99,15 @@ bucket = ${jsonencode(cache_bucket_name)}
 %{ if cache_compression != null ~}
 compression = ${jsonencode(cache_compression)}
 %{ endif ~}
+%{ if length([for value in values(s3_cache_tuning) : value if value != null]) > 0 ~}
+
+[cache.s3.tuning]
+%{ for key, value in s3_cache_tuning ~}
+%{ if value != null ~}
+${key} = ${jsonencode(value)}
+%{ endif ~}
+%{ endfor ~}
+%{ endif ~}
 
 [signer.kms]
 region = ${jsonencode(region)}

@@ -212,6 +212,122 @@ pub fn compress_zstd(input: &[u8], level: i32) -> Result<Bytes, PortError> {
     Ok(Bytes::from(encoded))
 }
 
+/// The most bytes [`compress_zstd`] can return for `len` input bytes.
+#[must_use]
+pub fn zstd_bound(len: u64) -> u64 {
+    // ZSTD rejects inputs beyond about 2^63; no buffer in memory is anywhere near that.
+    let len = usize::try_from(len.min(1 << 60)).unwrap_or(usize::MAX);
+    u64::try_from(zstd::zstd_safe::compress_bound(len)).unwrap_or(u64::MAX)
+}
+
+/// The memory budget a [`ZstdDecoder`] needs to decode every frame of `data`, a complete
+/// compressed upload: the largest requirement of any frame, which is what the decoder asks for as
+/// it meets them. `None` when `data` is empty. A frame that is cut short counts as far as its
+/// header is complete; decoding reports the rest.
+///
+/// # Errors
+///
+/// Returns [`PortError::Rejected`] with [`Rejection::DigestMismatch`] on a malformed header or a
+/// window above the streaming limit, as [`ZstdDecoder::prepare_frame`] does.
+pub fn max_frame_budget(
+    limit: u64,
+    chunk_size: std::num::NonZeroUsize,
+    data: &[u8],
+) -> Result<Option<u64>, PortError> {
+    let mut largest = None;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let mut probe = ZstdDecoder::new(limit, chunk_size)?;
+        match probe.prepare_frame(rest)? {
+            FrameBudget::Ready { required_bytes, .. } => {
+                largest = largest.max(Some(required_bytes));
+            }
+            FrameBudget::NeedMore { .. } => break,
+        }
+        let Ok(frame) = zstd::zstd_safe::find_frame_compressed_size(rest) else {
+            break;
+        };
+        rest = rest.get(frame..).unwrap_or_default();
+    }
+    Ok(largest)
+}
+
+/// A streaming ZSTD compressor that writes into buffers its caller owns, so that the caller
+/// accounts for every byte of output: the compressor holds its context and nothing else.
+pub struct ZstdCompressor {
+    context: zstd::zstd_safe::CCtx<'static>,
+}
+
+impl ZstdCompressor {
+    /// A compressor of one frame at `level`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Backend`] if ZSTD rejects the level.
+    pub fn new(level: i32) -> Result<Self, PortError> {
+        let mut context = zstd::zstd_safe::CCtx::create();
+        context
+            .set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(level))
+            .map_err(zstd_failure)?;
+        Ok(Self { context })
+    }
+
+    /// What the compressor's context holds now, which grows to a ceiling as it compresses.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.context.sizeof()
+    }
+
+    /// Compresses from the front of `input` into the front of `output` until one is exhausted,
+    /// advances `input` past what it consumed, and returns how much of `output` it wrote. Some
+    /// input may stay inside the compressor until [`Self::finish`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Backend`] if the encoder fails.
+    pub fn compress(&mut self, input: &mut &[u8], output: &mut [u8]) -> Result<usize, PortError> {
+        let mut in_buf = InBuffer::around(input);
+        let mut out_buf = OutBuffer::around(output);
+        while in_buf.pos() < input.len() && out_buf.pos() < out_buf.capacity() {
+            self.context
+                .compress_stream2(
+                    &mut out_buf,
+                    &mut in_buf,
+                    zstd::zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_continue,
+                )
+                .map_err(zstd_failure)?;
+        }
+        let (consumed, written) = (in_buf.pos(), out_buf.pos());
+        *input = &input[consumed..];
+        Ok(written)
+    }
+
+    /// Writes the rest of the frame into the front of `output`, and returns how much it wrote and
+    /// whether the frame is complete. When it is not, `output` was too small: call again with
+    /// more room.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Backend`] if the encoder fails.
+    pub fn finish(&mut self, output: &mut [u8]) -> Result<(usize, bool), PortError> {
+        let mut out_buf = OutBuffer::around(output);
+        let mut nothing = InBuffer::around(&[]);
+        let remaining = self
+            .context
+            .compress_stream2(
+                &mut out_buf,
+                &mut nothing,
+                zstd::zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_end,
+            )
+            .map_err(zstd_failure)?;
+        Ok((out_buf.pos(), remaining == 0))
+    }
+}
+
+fn zstd_failure(code: usize) -> PortError {
+    PortError::backend(io::Error::other(zstd::zstd_safe::get_error_name(code)))
+}
+
 /// Compresses a stream of byte chunks into a ZSTD frame without buffering the full payload.
 #[must_use]
 pub fn compress_zstd_stream(
@@ -848,6 +964,95 @@ mod tests {
         DEFAULT_ZSTD_LEVEL, compress_zstd, compress_zstd_stream, decompress_zstd_bounded,
         decompress_zstd_stream, verify_identity_stream,
     };
+
+    #[tokio::test]
+    async fn compressor_writes_only_into_the_buffers_it_is_given() {
+        let plain: Vec<u8> = (0..300_000_u32)
+            .flat_map(|index| (index % 251).to_le_bytes())
+            .collect();
+        let mut compressor = super::ZstdCompressor::new(DEFAULT_ZSTD_LEVEL).expect("compressor");
+        // Output buffers of 1 KiB, handed over one at a time: the only memory it can write to.
+        let mut frame = Vec::new();
+        let mut input: &[u8] = &plain;
+        while !input.is_empty() {
+            let mut buffer = [0_u8; 1024];
+            let written = compressor
+                .compress(&mut input, &mut buffer)
+                .expect("compress");
+            frame.extend_from_slice(&buffer[..written]);
+        }
+        loop {
+            let mut buffer = [0_u8; 1024];
+            let (written, done) = compressor.finish(&mut buffer).expect("finish");
+            frame.extend_from_slice(&buffer[..written]);
+            if done {
+                break;
+            }
+        }
+        let digest = Digest::from_bytes(&plain);
+        assert_eq!(
+            decompress_zstd_bounded(digest, &frame).expect("a valid frame"),
+            plain
+        );
+        assert!(frame.len() < plain.len() / 2, "the input compresses");
+    }
+
+    #[test]
+    fn max_frame_budget_is_the_largest_requirement_of_any_frame() {
+        let chunk = std::num::NonZeroUsize::MIN.saturating_add(64 * 1024 - 1);
+        let small = compress_zstd(&[1_u8; 100], DEFAULT_ZSTD_LEVEL).expect("small frame");
+        let big = Bytes::from(vec![2_u8; 4 * 1024 * 1024]);
+        let big_frame = compress_zstd(&big, DEFAULT_ZSTD_LEVEL).expect("big frame");
+        let requirement = |data: &[u8]| {
+            super::max_frame_budget(8 * 1024 * 1024, chunk, data).expect("frames parse")
+        };
+        let only_small = requirement(&small).expect("a frame");
+        let only_big = requirement(&big_frame).expect("a frame");
+        assert!(only_big > only_small, "{only_big} <= {only_small}");
+
+        let mut mixed = small.to_vec();
+        mixed.extend_from_slice(&big_frame);
+        mixed.extend_from_slice(&small);
+        assert_eq!(requirement(&mixed), Some(only_big));
+        assert_eq!(requirement(&[]), None);
+
+        let truncated = &mixed[..small.len() + 8];
+        assert!(
+            requirement(truncated).is_some(),
+            "a cut-short frame still counts"
+        );
+        assert_digest_mismatch(&super::max_frame_budget(
+            1,
+            chunk,
+            &[0x28, 0xb5, 0x2f, 0xfd, 0, 0x70, 9, 0, 0, b'x'],
+        ));
+    }
+
+    #[test]
+    fn zstd_bound_covers_the_frame_zstd_returns_for_incompressible_input() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut noise = |len: usize| {
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state.to_le_bytes()[0]
+                })
+                .collect::<Vec<u8>>()
+        };
+        for len in [1_usize, 255, 4096, 128 * 1024 - 1, 1 << 20] {
+            let frame = compress_zstd(&noise(len), DEFAULT_ZSTD_LEVEL).expect("compress");
+            let bound = super::zstd_bound(len as u64);
+            assert!(
+                frame.len() as u64 <= bound,
+                "{len} B compressed to {} B, above the bound {bound} B",
+                frame.len()
+            );
+            assert!(bound > len as u64, "an incompressible input grows: {len}");
+        }
+        assert_eq!(super::zstd_bound(u64::MAX), super::zstd_bound(1 << 60));
+    }
 
     fn assert_digest_mismatch<T: std::fmt::Debug>(result: &Result<T, PortError>) {
         assert!(

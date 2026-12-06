@@ -8,7 +8,7 @@ use gang_spi::PortFailure;
 use gang_types::FleetName;
 
 /// Every failure the AWS adapters can report. Converted into `PortError` at the port boundary.
-#[derive(Debug, thiserror::Error, PortFailure)]
+#[derive(Debug, thiserror::Error, PortFailure, gang_types::Fix)]
 pub enum AwsError {
     /// An AWS SDK call failed.
     #[error(transparent)]
@@ -59,6 +59,18 @@ pub enum AwsError {
         /// The response content that is missing or unexpected.
         what: &'static str,
     },
+    /// A part's entity tag is longer than any endpoint documents, so the list of completed parts
+    /// could outgrow what it is charged.
+    #[error("{operation} returned an entity tag of {length} bytes, above the {maximum} accepted")]
+    #[failure(unavailable)]
+    OversizedEntityTag {
+        /// The AWS operation whose response carried it.
+        operation: &'static str,
+        /// The length of the entity tag.
+        length: usize,
+        /// The longest entity tag accepted.
+        maximum: usize,
+    },
     /// Publication requires a successful load or reconciliation of the snapshot version.
     #[error("existence snapshot version is unknown")]
     SnapshotVersionUnknown,
@@ -92,6 +104,16 @@ pub enum AwsError {
         remaining: Duration,
         /// Configured `min_remaining_lifetime` margin.
         min_remaining_lifetime: Duration,
+    },
+    /// An upload needs more buffer than the whole upload budget, so no wait could satisfy it.
+    #[error("an upload needs {required}B of buffer, more than the {budget}B upload buffer budget")]
+    #[fix("raise cache.s3.tuning.upload_buffer_bytes to at least {required}B")]
+    #[failure(config)]
+    UploadBuffer {
+        /// What the upload holds at once.
+        required: u64,
+        /// Configured `upload_buffer_bytes`.
+        budget: u64,
     },
     /// The scratch volume is not usable.
     #[error(transparent)]

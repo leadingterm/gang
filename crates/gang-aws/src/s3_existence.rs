@@ -20,6 +20,28 @@ const SNAPSHOT_MAGIC: &[u8; 5] = b"GESC\x03";
 const SNAPSHOT_HEADER_BYTES: usize = 5 + 16 + 16 + 4;
 const SNAPSHOT_ROW_BYTES: usize = 48;
 
+/// Resident bytes of an existence cache of `capacity` entries once full, derived from `lru` 0.18:
+/// each entry is one heap node of key, value and two list links, and the hash table, allocated
+/// for `capacity` at construction, holds a key reference, a node pointer and a control byte per
+/// bucket, with `hashbrown`'s buckets the next power of two of eight sevenths of the capacity
+/// (at least four, and eight from four entries up).
+#[must_use]
+pub(crate) fn existence_cache_bytes(capacity: NonZeroUsize) -> u64 {
+    let capacity = u64::try_from(capacity.get()).unwrap_or(u64::MAX);
+    let node = size_of::<Digest>() + size_of::<Timestamp>() + 2 * size_of::<usize>();
+    let bucket = 2 * size_of::<usize>() + 1;
+    let buckets = match capacity {
+        0..=3 => 4,
+        4..=7 => 8,
+        _ => (capacity.saturating_mul(8) / 7)
+            .checked_next_power_of_two()
+            .unwrap_or(u64::MAX),
+    };
+    capacity
+        .saturating_mul(u64::try_from(node).unwrap_or(u64::MAX))
+        .saturating_add(buckets.saturating_mul(u64::try_from(bucket).unwrap_or(u64::MAX)))
+}
+
 /// Bounded LRU positive-existence cache keyed by content [`Digest`].
 #[derive(Debug)]
 pub(crate) struct S3ExistenceCache {
@@ -358,6 +380,24 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Worked by hand for the default of 1 048 576 entries: 64 B per node, and a table of
+    /// `next_pow2(1 048 576 x 8 / 7)` = 2 097 152 buckets of 17 B.
+    #[test]
+    fn a_full_existence_cache_holds_its_nodes_and_its_table() {
+        let bytes =
+            |capacity: usize| existence_cache_bytes(NonZeroUsize::new(capacity).expect("nonzero"));
+        assert_eq!(bytes(1_048_576), 1_048_576 * 64 + 2_097_152 * 17);
+        assert_eq!(bytes(1_048_576), 102_760_448);
+        assert_eq!(
+            bytes(1),
+            64 + 4 * 17,
+            "a single entry still gets a 4-bucket table"
+        );
+        assert_eq!(bytes(4), 4 * 64 + 8 * 17);
+        assert_eq!(bytes(8), 8 * 64 + 16 * 17);
+        assert_eq!(bytes(15), 15 * 64 + 32 * 17);
+    }
 
     #[test]
     fn snapshot_round_trip_filters_expired_and_skips_clean() -> TestResult {

@@ -19,8 +19,8 @@ use gang_main::plugins::{
     Plugins, ProvisionerConfig, SandboxKey, SignerConfig, WorkerAuthenticationConfig,
 };
 use gang_types::{
-    AbsolutePathBuf, AuthenticationSettings, Bytes, CaPin, Capability, PermissionSet, ProviderName,
-    Url,
+    AbsolutePathBuf, AuthenticationSettings, Bytes, CaPin, Capability, MemorySettings,
+    PermissionSet, ProviderName, Url,
 };
 use toml::Table;
 
@@ -1566,6 +1566,17 @@ impl SandboxSelection for OpaqueSandboxes {
     }
 }
 
+/// An opaque controller-side section: any TOML table, which budgets no controller memory.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+struct OpaqueSection(Table);
+
+impl MemorySettings for OpaqueSection {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct OpaqueAuthentication {
     none: Option<Table>,
@@ -1577,14 +1588,20 @@ impl AuthenticationSettings for OpaqueAuthentication {
     }
 }
 
+impl MemorySettings for OpaqueAuthentication {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
+    }
+}
+
 impl PluginSet for OpaquePlugins {
-    type Provisioner = Table;
-    type Cache = Table;
-    type Signer = Table;
-    type Database = Table;
+    type Provisioner = OpaqueSection;
+    type Cache = OpaqueSection;
+    type Signer = OpaqueSection;
+    type Database = OpaqueSection;
     type SandboxKey = OpaqueSandboxKey;
     type Sandbox = OpaqueSandboxes;
-    type IdentityProvider = Table;
+    type IdentityProvider = OpaqueSection;
     type ClientAuthentication = OpaqueAuthentication;
     type WorkerAuthentication = OpaqueAuthentication;
     type Limits = Table;

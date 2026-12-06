@@ -17,12 +17,14 @@ use gang_clock::{Clock, SystemClock};
 use gang_spi::{
     CacheFlush, CacheStorePort, MeasuredUsage, Plugin, PluginContext, PortError, StoreAccess,
 };
+use gang_types::{Bytes, MemorySettings};
 use tokio::sync::OnceCell;
 
 use crate::cloudwatch::BucketMetrics;
 use crate::config::S3CacheConfig;
 #[cfg(test)]
 use crate::s3_existence::S3ExistenceCache;
+use crate::s3_existence::existence_cache_bytes;
 use crate::s3_store::{S3ActionStore, S3Backend, S3ContentStore};
 
 /// The cache stores on S3, opened by the workers directly.
@@ -30,6 +32,18 @@ pub struct S3Cache {
     /// The bucket's storage metrics; `None` for an S3-compatible endpoint.
     metrics: Option<BucketMetrics>,
     backend: Arc<S3Backend>,
+}
+
+impl MemorySettings for S3CacheConfig {
+    /// What the controller holds in this process: the small-blob payload cache, the upload
+    /// buffers and the existence cache.
+    fn declared_memory(&self) -> Bytes {
+        let existence = Bytes::new(existence_cache_bytes(self.tuning.existence_cache_entries));
+        self.tuning
+            .small_blob_cache_bytes
+            .saturating_add(self.tuning.upload_buffer_bytes.get())
+            .saturating_add(existence)
+    }
 }
 
 impl Plugin for S3Cache {
@@ -235,6 +249,31 @@ mod tests {
         }))?;
         assert_eq!(config.tuning.small_blob_cache_bytes.get(), 0);
         assert!(!config.tuning.existence_snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn controller_memory_budget_sums_its_three_holders() -> TestResult {
+        let config: S3CacheConfig = serde_json::from_value(base_config())?;
+        // 256 MiB of small blobs, 256 MiB of upload buffers, and the 98 MiB existence cache
+        // worked out in `s3_existence`.
+        assert_eq!(
+            config.declared_memory().get(),
+            2 * Bytes::mib(256).get() + 102_760_448
+        );
+        let config: S3CacheConfig = serde_json::from_value(json!({
+            "region": "us-east-1", "bucket": "example-bucket",
+            "tuning": {
+                "small_blob_cache_bytes": "0B",
+                "small_blob_max_bytes": "0B",
+                "upload_buffer_bytes": "160MiB",
+                "existence_cache_entries": 1
+            }
+        }))?;
+        assert_eq!(
+            config.declared_memory().get(),
+            Bytes::mib(160).get() + 64 + 4 * 17
+        );
         Ok(())
     }
 

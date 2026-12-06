@@ -14,6 +14,7 @@ mod engine;
 mod gate;
 mod handoff;
 mod legacy_worker;
+mod memory;
 mod observer;
 #[cfg(test)]
 mod probe;
@@ -78,6 +79,7 @@ pub use controller::{
 };
 pub use engine::{Engine, EngineControllerSpec, EngineError, TlsSessionConnector, serve_cache};
 pub use gang_spi::{ControllerStores, WorkerStores};
+pub use memory::{MemoryProofError, prove_memory};
 pub use reapi_ac::ActionCacheService;
 pub use reapi_bytestream::{ByteStreamConfig, ByteStreamService};
 pub use reapi_capabilities::{CapabilitiesConfig, CapabilitiesService};

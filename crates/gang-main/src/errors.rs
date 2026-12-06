@@ -78,6 +78,12 @@ pub(crate) enum MainError {
         path: PathBuf,
     },
 
+    /// The declared memory budgets do not fit the controller's memory limit, or the limit cannot
+    /// be read.
+    #[error(transparent)]
+    #[fix(source)]
+    MemoryBudget(#[from] gang_engine::MemoryProofError),
+
     /// The database section could not be parsed.
     #[error("invalid database configuration `{}`", path.display())]
     DatabaseConfig {

@@ -23,6 +23,7 @@ use gang_config::DiskEnforcement;
 use gang_config::DiskTuning;
 use gang_config::MemoryEnforcement;
 use gang_config::MemoryTuning;
+use gang_os::cgroup::smallest_memory_limit;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_scheduler::DiskPressureMonitor;
 use gang_scheduler::DiskSample;
@@ -32,10 +33,8 @@ use gang_scheduler::PriorityTier;
 use gang_scheduler::QuiescenceGate;
 use gang_scheduler::SoftCeilingMonitor;
 use gang_scheduler::SoftVerdict;
-use gang_scheduler::parse_cgroup_limit;
 use gang_scheduler::parse_psi_total_us;
 use gang_scheduler::pick_pressure_victim;
-use gang_scheduler::pool_available_bytes;
 use gang_scheduler::reclaimable_bytes;
 use gang_scheduler::soft_ceiling;
 use gang_types::AttemptId;
@@ -53,10 +52,6 @@ const MEMORY_PEAK_FILE: &str = "memory.peak";
 const MEMORY_STAT_FILE: &str = "memory.stat";
 /// `cgroup` v2 file reporting memory `PSI` stall counters.
 const MEMORY_PRESSURE_FILE: &str = "memory.pressure";
-/// `cgroup` v2 file reporting hard memory limit (`"max"` or bytes).
-const MEMORY_MAX_FILE: &str = "memory.max";
-/// `cgroup` v2 file reporting soft/throttling memory limit (`"max"` or bytes).
-const MEMORY_HIGH_FILE: &str = "memory.high";
 /// `cgroup` v2 file reporting hierarchical memory events (`oom_kill`).
 const MEMORY_EVENTS_FILE: &str = "memory.events";
 /// `cgroup` v2 file reporting `CPU` time counters (`usage_usec`).
@@ -702,18 +697,11 @@ pub fn read_memory_pool_sample(pool_cgroup: &Path) -> MemoryPoolSample {
         .ok()
         .flatten()
         .and_then(|text| parse_cgroup_u64(&text));
-    let memory_max = gang_os::fs::read_to_string_optional(&pool_cgroup.join(MEMORY_MAX_FILE))
-        .ok()
-        .flatten()
-        .and_then(|text| parse_cgroup_limit(&text));
-    let memory_high =
-        match gang_os::fs::read_to_string_optional(&pool_cgroup.join(MEMORY_HIGH_FILE)) {
-            Ok(Some(text)) => parse_cgroup_limit(&text),
-            Ok(None) => Some(None),
-            Err(_) => None,
-        };
-    let available_bytes = match (current, memory_max, memory_high) {
-        (Some(cur), Some(max), Some(high)) => pool_available_bytes(cur, max, high),
+    let limit = smallest_memory_limit([pool_cgroup], |level, file| {
+        gang_os::fs::read_to_string_optional(&level.join(file)).map_err(|error| error.source)
+    });
+    let available_bytes = match (current, limit) {
+        (Some(current), Ok(Some(limit))) => Some(limit.saturating_sub(current)),
         _ => None,
     };
     MemoryPoolSample {
@@ -2836,6 +2824,26 @@ mod tests {
 
         graveyard.complete(reclaimable);
         assert_eq!(graveyard.pending_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pool_availability_counts_a_finite_memory_high_when_memory_max_is_absent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("memory.current"), "4096\n")?;
+        std::fs::write(dir.path().join("memory.high"), "9000\n")?;
+        assert_eq!(
+            read_memory_pool_sample(dir.path()).available_bytes,
+            Some(9_000 - 4_096)
+        );
+
+        std::fs::write(dir.path().join("memory.max"), "6000\n")?;
+        assert_eq!(
+            read_memory_pool_sample(dir.path()).available_bytes,
+            Some(6_000 - 4_096),
+            "the smaller of memory.max and memory.high wins"
+        );
         Ok(())
     }
 

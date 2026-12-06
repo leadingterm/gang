@@ -30,8 +30,8 @@ use gang_spi::{
 };
 use gang_types::{
     ActionResources, AuthenticationSettings, Bytes, CertSerial, Digest, Fleet, FleetName, FleetSet,
-    Identity, InstanceId, InstanceLifecycle, Isa, LoginSession, Principal, Proof, ProviderName,
-    RefreshToken, Url, WorkerLifetime,
+    Identity, InstanceId, InstanceLifecycle, Isa, LoginSession, MemorySettings, Principal, Proof,
+    ProviderName, RefreshToken, Url, WorkerLifetime,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,15 @@ use serde::{Deserialize, Serialize};
 pub struct NumberConfig {
     /// The number that the plugin's ports report.
     pub number: u32,
+    /// The controller memory the plugin's configuration budgets; zero unless a test sets it.
+    #[serde(default)]
+    pub memory: Bytes,
+}
+
+impl MemorySettings for NumberConfig {
+    fn declared_memory(&self) -> Bytes {
+        self.memory
+    }
 }
 
 impl SandboxPrograms for NumberConfig {
@@ -1557,6 +1566,12 @@ impl AuthenticationSettings for AuthTlsConfig {
     }
 }
 
+impl MemorySettings for AuthTlsConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
+    }
+}
+
 /// An authentication plugin that needs TLS and identifies callers by mTLS certificate.
 pub struct AuthTls;
 
@@ -1603,6 +1618,12 @@ pub struct AuthOpenConfig {
 impl AuthenticationSettings for AuthOpenConfig {
     fn requires_tls(&self) -> bool {
         false
+    }
+}
+
+impl MemorySettings for AuthOpenConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
     }
 }
 

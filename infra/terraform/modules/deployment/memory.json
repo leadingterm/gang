@@ -1,0 +1,28 @@
+{
+  "max_inflight_blob_bytes": 1073741824,
+  "history_memory_budget": 536870912,
+  "retained_operations_memory_budget": 402653184,
+  "small_blob_cache_bytes": 268435456,
+  "upload_buffer_bytes": 268435456,
+  "existence_cache_entries": 1048576,
+  "existence_node_bytes": 64,
+  "existence_bucket_bytes": 17,
+  "unbudgeted_memory_reserve": 1610612736,
+  "single_put_max": 5242880,
+  "multipart_max_concurrent_uploads": 10,
+  "upload": {
+    "one_shot_zstd_context_bytes": 2097152,
+    "stream_zstd_context_bytes": 4194304,
+    "max_chunk_bytes": 2097152,
+    "max_manifest_bytes": 4194304,
+    "manifest_entry_bytes": 36,
+    "manifest_vec_entry_bytes": 40,
+    "set_bucket_bytes": 41,
+    "map_bucket_bytes": 73,
+    "completed_part_bytes": 418,
+    "max_parts": 10000,
+    "max_part_bytes": 5368709120,
+    "unit_bytes": 1024
+  },
+  "small_blob_max_bytes": 262144
+}

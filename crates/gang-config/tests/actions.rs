@@ -286,6 +286,11 @@ fn invalid_values_and_removed_fields_are_rejected() {
 #[serde(transparent)]
 struct Backend(toml::Table);
 impl gang_types::AuthenticationSettings for Backend {}
+impl gang_types::MemorySettings for Backend {
+    fn declared_memory(&self) -> gang_types::Bytes {
+        gang_types::Bytes::new(0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

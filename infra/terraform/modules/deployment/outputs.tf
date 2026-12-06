@@ -169,3 +169,8 @@ output "images" {
   description = "AMI id of each worker fleet and, for SQLite only, the controller."
   value       = local.node_ami_ids
 }
+
+output "controller_declared_memory_bytes" {
+  description = "Bytes of memory the controller's configuration declares it may use (its budgets plus the unbudgeted reserve). The controller refuses to start in a task with less memory, and the plan rejects a controller host that has less."
+  value       = local.declared_memory_bytes
+}

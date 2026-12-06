@@ -3,7 +3,7 @@
 use std::fmt::{Debug, Display};
 use std::path::PathBuf;
 
-use gang_types::{AbsolutePathBuf, AuthenticationSettings, FleetName};
+use gang_types::{AbsolutePathBuf, AuthenticationSettings, FleetName, MemorySettings};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -17,13 +17,13 @@ pub type FleetOptionsError = toml::de::Error;
 /// Every section type is serializable and cloneable.
 pub trait PluginSet {
     /// The `[provisioner.<plugin>]` section: exactly one plugin.
-    type Provisioner: DeserializeOwned + Serialize + Debug + Clone;
+    type Provisioner: DeserializeOwned + Serialize + Debug + Clone + MemorySettings;
     /// The `[cache.<plugin>]` section: exactly one plugin.
-    type Cache: DeserializeOwned + Serialize + Debug + Clone;
+    type Cache: DeserializeOwned + Serialize + Debug + Clone + MemorySettings;
     /// The `[signer.<plugin>]` section: exactly one plugin.
-    type Signer: DeserializeOwned + Serialize + Debug + Clone;
+    type Signer: DeserializeOwned + Serialize + Debug + Clone + MemorySettings;
     /// The `[database.<plugin>]` section: exactly one plugin.
-    type Database: DeserializeOwned + Serialize + Debug + Clone;
+    type Database: DeserializeOwned + Serialize + Debug + Clone + MemorySettings;
     /// Names one sandbox plugin by its section key; `Display` prints the key.
     type SandboxKey: DeserializeOwned + Serialize + Debug + Display + Copy;
     /// The `[sandbox.<plugin>]` sections: any selection of the composed sandboxes.
@@ -33,11 +33,21 @@ pub trait PluginSet {
         + Clone
         + SandboxSelection<Key = Self::SandboxKey>;
     /// The plugin of one `[identity.providers.<name>.<plugin>]` section.
-    type IdentityProvider: DeserializeOwned + Serialize + Debug + Clone;
+    type IdentityProvider: DeserializeOwned + Serialize + Debug + Clone + MemorySettings;
     /// The `[authentication.clients.<plugin>]` section: exactly one plugin that authenticates clients.
-    type ClientAuthentication: DeserializeOwned + Serialize + Debug + Clone + AuthenticationSettings;
+    type ClientAuthentication: DeserializeOwned
+        + Serialize
+        + Debug
+        + Clone
+        + AuthenticationSettings
+        + MemorySettings;
     /// The `[authentication.workers.<plugin>]` section: exactly one plugin that authenticates workers.
-    type WorkerAuthentication: DeserializeOwned + Serialize + Debug + Clone + AuthenticationSettings;
+    type WorkerAuthentication: DeserializeOwned
+        + Serialize
+        + Debug
+        + Clone
+        + AuthenticationSettings
+        + MemorySettings;
     /// The `[limits.<plugin>]` section: at most one plugin.
     type Limits: DeserializeOwned + Serialize + Debug + Clone;
     /// The typed `[fleets.options]` table of one fleet.

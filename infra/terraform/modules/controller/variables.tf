@@ -27,6 +27,17 @@ variable "logs" {
   }
 }
 
+variable "declared_memory_bytes" {
+  description = "Bytes of memory the controller's configuration declares it may use, including its unbudgeted reserve (the sum its startup proof checks against the container's memory limit). The service shape rejects a host whose task memory is smaller; null skips the check."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.declared_memory_bytes == null ? true : var.declared_memory_bytes > 0 && floor(var.declared_memory_bytes) == var.declared_memory_bytes
+    error_message = "declared_memory_bytes must be a positive whole number of bytes or null."
+  }
+}
+
 variable "shape" {
   description = "Controller resource shape: instance for SQLite or service for shared state."
   type        = string

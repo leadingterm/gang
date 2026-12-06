@@ -8,12 +8,13 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_types::{
-    Audience, BoundedDuration, Bytes, FleetName, MachineClass, NANOS_PER_SECOND, NonZeroDuration,
-    Percent, Url,
+    Audience, BoundedDuration, Bytes, FleetName, MachineClass, NANOS_PER_SECOND, NonZeroBytes,
+    NonZeroDuration, Percent, Url,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::names::{BucketName, FleetTagKey, KeyId, KeyPrefix, MountPoint};
+use crate::upload_budget::UploadSizes;
 use gang_aws_sdk::{ClientSettings, Region};
 
 /// Suffix that names the on-demand twin of an opted-in fleet's spot group.
@@ -426,7 +427,7 @@ pub struct S3CacheConfig {
     /// Retry, multipart upload and expiry tuning. Defaults to 6 retries, a 300 millisecond
     /// retry delay, 50% jitter, 10 concurrent uploads, a 5 MiB retry buffer and no expiry.
     /// See [`S3Tuning`] for each field.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_tuning")]
     pub tuning: S3Tuning,
     /// How often the leader asks `CloudWatch` for the bucket's daily storage metrics. Defaults to
     /// `1h`. Must be at least `1h`. See [`UsageInterval`].
@@ -437,6 +438,15 @@ pub struct S3CacheConfig {
     /// seconds. See [`ClientSettings`] for each field.
     #[serde(default)]
     pub client: ClientSettings,
+}
+
+/// Parses the tuning and rejects values its fields cannot be checked for one by one.
+fn deserialize_tuning<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<S3Tuning, D::Error> {
+    let tuning = S3Tuning::deserialize(deserializer)?;
+    tuning.validate().map_err(serde::de::Error::custom)?;
+    Ok(tuning)
 }
 
 /// Parses the optional endpoint and rejects schemes the S3 HTTP client cannot use.
@@ -480,6 +490,14 @@ pub struct S3Tuning {
     /// Maximum blob size uploaded in a single `PutObject` request; larger blobs stream through
     /// multipart upload. Must be at least `5MiB`. Defaults to `5MiB`.
     pub single_put_max: SinglePutMax,
+    /// Ceiling on the bytes the controller holds for S3 uploads at once, across all uploads and
+    /// every path: the buffers of a blob and its compressed copy, the chunker and the chunks
+    /// awaiting upload with the bookkeeping of their manifest, and the parts of a multipart
+    /// upload with the compressor and the list of completed parts. An upload takes everything it
+    /// needs from it when it starts, waiting while others hold it, and never waits for it again, so
+    /// it bounds memory, not throughput per upload. Must fund the largest share one upload asks
+    /// for (about 129 MiB with the defaults). Defaults to 256 MiB.
+    pub upload_buffer_bytes: NonZeroBytes,
     /// Maximum number of positive existence entries cached in memory. Defaults to `1_048_576`.
     pub existence_cache_entries: NonZeroUsize,
     /// Maximum duration a positive existence entry remains fresh in memory. Defaults to `1h`.
@@ -521,6 +539,7 @@ impl Default for S3Tuning {
             head_concurrency: NonZeroUsize::MIN.saturating_add(127),
             refresh_concurrency: NonZeroU16::MIN.saturating_add(31),
             single_put_max: SinglePutMax::MIN,
+            upload_buffer_bytes: NonZeroBytes::mib(256),
             existence_cache_entries: NonZeroUsize::MIN.saturating_add(1_048_575),
             existence_ttl: NonZeroDuration::from_hours(1),
             small_blob_cache_bytes: Bytes::mib(256),
@@ -528,6 +547,64 @@ impl Default for S3Tuning {
             existence_snapshot: true,
         }
     }
+}
+
+impl S3Tuning {
+    /// Checks the relations between fields that no field's type can.
+    ///
+    /// # Errors
+    ///
+    /// [`S3TuningError`] when `upload_buffer_bytes` cannot fund the largest share one upload asks
+    /// for, or a blob the small-blob cache admits is larger than a single request carries.
+    pub fn validate(&self) -> Result<(), S3TuningError> {
+        let small = self.small_blob_max_bytes.get();
+        let single = self.single_put_max.as_u64();
+        if small > single {
+            return Err(S3TuningError::SmallBlobAboveSinglePut { small, single });
+        }
+        let budget = self.upload_buffer_bytes.as_u64();
+        let required = self.minimum_upload_buffer_bytes();
+        if budget < required {
+            return Err(S3TuningError::UploadBufferTooSmall { budget, required });
+        }
+        Ok(())
+    }
+}
+
+impl S3Tuning {
+    /// What `upload_buffer_bytes` must at least fund: the largest share any upload path asks for
+    /// at once with these settings, assuming zstd compression and chunking, which the tuning
+    /// alone does not say.
+    #[must_use]
+    pub fn minimum_upload_buffer_bytes(&self) -> u64 {
+        UploadSizes::new(self, true).largest(self.small_blob_max_bytes.get())
+    }
+}
+
+/// Why [`S3Tuning`] is not consistent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum S3TuningError {
+    /// The upload buffer budget is below what one upload path holds, so that upload could never
+    /// start.
+    #[error(
+        "upload_buffer_bytes is {budget}B, below the {required}B the largest S3 upload holds; raise it to at least {required}B or lower single_put_max or multipart_max_concurrent_uploads"
+    )]
+    UploadBufferTooSmall {
+        /// The configured `upload_buffer_bytes`.
+        budget: u64,
+        /// What the largest upload path holds with this tuning.
+        required: u64,
+    },
+    /// The small-blob cache admits blobs that a single request cannot carry.
+    #[error(
+        "small_blob_max_bytes ({small}B) must not exceed single_put_max ({single}B): small blobs are written in one request"
+    )]
+    SmallBlobAboveSinglePut {
+        /// The configured `small_blob_max_bytes`.
+        small: u64,
+        /// The configured `single_put_max`.
+        single: u64,
+    },
 }
 
 /// Maximum blob size uploaded in a single `PutObject` request, read from `single_put_max`.
@@ -727,7 +804,7 @@ impl AwsFleetOptions {
 mod tests {
     use std::time::Duration;
 
-    use gang_types::FleetName;
+    use gang_types::{Bytes, FleetName};
     use serde_json::json;
 
     use super::{AwsConfig, AwsFleetOptions, RetrySpotAfter, S3CacheConfig, S3Chunking};
@@ -878,6 +955,7 @@ mod tests {
         let tuning = super::S3Tuning::default();
         assert_eq!(tuning.head_concurrency.get(), 128);
         assert_eq!(tuning.single_put_max.as_u64(), 5 * 1024 * 1024);
+        assert_eq!(tuning.upload_buffer_bytes.get(), Bytes::mib(256));
         assert_eq!(tuning.existence_cache_entries.get(), 1_048_576);
         assert_eq!(tuning.existence_ttl.get(), Duration::from_hours(1));
         assert_eq!(

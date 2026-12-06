@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use gang_aws::{
     AwsConfig, AwsFleetOptions, CooldownPolicy, KmsSignerConfig, RetrySpotAfter, S3CacheConfig,
-    SpotFallback, UsageInterval, WorkloadTokenAlgorithm,
+    S3Tuning, S3TuningError, SpotFallback, UsageInterval, WorkloadTokenAlgorithm,
 };
 use gang_aws_sdk::ClientSettings;
+use gang_types::{Bytes, NonZeroBytes};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -389,6 +390,7 @@ fn s3_defaults_apply_when_optional_keys_are_absent() -> TestResult {
     assert_eq!(config.tuning.retry_jitter_percent.get(), 50);
     assert_eq!(config.tuning.multipart_max_concurrent_uploads.get(), 10);
     assert_eq!(config.tuning.refresh_concurrency.get(), 32);
+    assert_eq!(config.tuning.upload_buffer_bytes.get(), Bytes::mib(256));
     assert_eq!(
         config.tuning.min_remaining_lifetime.get(),
         Duration::from_hours(12)
@@ -516,9 +518,107 @@ fn multipart_and_retry_delay_must_be_non_zero() {
             json!({"tuning": {"refresh_concurrency": 0}}),
             json!({"tuning": {"refresh_concurrency": 65536}}),
             json!({"tuning": {"retry_delay": "0s"}}),
+            json!({"tuning": {"upload_buffer_bytes": "0B"}}),
         ],
         s3,
     );
+}
+
+/// A custom `upload_buffer_bytes` is kept and survives a serialize and parse round trip.
+#[test]
+fn upload_buffer_bytes_round_trips_a_custom_value() -> TestResult {
+    let config = s3(json!({"tuning": {"upload_buffer_bytes": "160MiB"}}))?;
+    assert_eq!(config.tuning.upload_buffer_bytes.get(), Bytes::mib(160));
+    let back: S3CacheConfig = serde_json::from_value(serde_json::to_value(&config)?)?;
+    assert_eq!(back.tuning.upload_buffer_bytes.get(), Bytes::mib(160));
+    assert_eq!(back, config);
+    Ok(())
+}
+
+/// The upload budget must fund the largest share one upload asks for, to the byte, and the
+/// small-blob cache must not admit blobs a single request cannot carry.
+#[test]
+fn the_upload_buffer_budget_must_fund_the_largest_upload() -> TestResult {
+    let small = S3Tuning {
+        upload_buffer_bytes: NonZeroBytes::mib(1),
+        ..S3Tuning::default()
+    };
+    let Err(S3TuningError::UploadBufferTooSmall { required, .. }) = small.validate() else {
+        return Err("1 MiB cannot fund an upload".into());
+    };
+    let tuning = |bytes: u64| json!({"tuning": {"upload_buffer_bytes": format!("{bytes}B")}});
+    assert!(
+        s3(tuning(required)).is_ok(),
+        "{required}B is exactly enough"
+    );
+    assert!(s3(tuning(required - 1)).is_err(), "one byte less is not");
+    assert_all_rejected(
+        [json!({"tuning": {"single_put_max": "5MiB", "small_blob_max_bytes": "6MiB"}})],
+        s3,
+    );
+    Ok(())
+}
+
+/// The deployment module's `s3_cache_tuning` variable writes these keys and refuses these values
+/// at plan time (its tftests render and reject exactly them); the controller must parse what it
+/// renders and refuse what it rejects, so a plan that passes is a configuration that loads.
+#[test]
+fn the_deployment_modules_s3_tuning_matches_the_parser() -> TestResult {
+    // Every key of `[cache.s3.tuning]`: the deployment module's `s3_cache_tuning` has exactly these.
+    let every_key = json!({
+        "max_retries": 3, "retry_delay": "500ms", "retry_jitter_percent": 20,
+        "multipart_max_concurrent_uploads": 10, "min_remaining_lifetime": "12h",
+        "head_concurrency": 64, "refresh_concurrency": 65535, "single_put_max": "5MiB",
+        "upload_buffer_bytes": "512MiB", "existence_cache_entries": 1000,
+        "existence_ttl": "1h", "small_blob_cache_bytes": "0B",
+        "small_blob_max_bytes": "5MiB", "existence_snapshot": false,
+    });
+    let config = s3(json!({"tuning": every_key}))?;
+    assert_eq!(config.tuning.max_retries, 3);
+    assert_eq!(config.tuning.existence_cache_entries.get(), 1000);
+    // A key the parser has and the module lacks would appear here, unlisted. The three keys the
+    // serializer omits at their defaults are named.
+    let mut parsed_keys: Vec<String> = serde_json::to_value(S3Tuning::default())?
+        .as_object()
+        .ok_or("the tuning serializes as an object")?
+        .keys()
+        .cloned()
+        .chain(
+            [
+                "small_blob_cache_bytes",
+                "small_blob_max_bytes",
+                "existence_snapshot",
+            ]
+            .map(str::to_owned),
+        )
+        .collect();
+    parsed_keys.sort();
+    parsed_keys.dedup();
+    let mut module_keys: Vec<String> = every_key
+        .as_object()
+        .ok_or("an object")?
+        .keys()
+        .cloned()
+        .collect();
+    module_keys.sort();
+    assert_eq!(parsed_keys, module_keys);
+    assert_all_rejected(
+        [json!({"tuning": {"retry_buffer_per_request": "5MiB"}})],
+        s3,
+    );
+    assert_all_rejected(
+        [
+            json!({"tuning": {"single_put_max": "4MiB"}}),
+            json!({"tuning": {"retry_jitter_percent": 101}}),
+            json!({"tuning": {"refresh_concurrency": 65536}}),
+            json!({"tuning": {"upload_buffer_bytes": "0B"}}),
+            json!({"tuning": {"small_blob_max_bytes": "6MiB"}}),
+            json!({"tuning": {"retry_delay": "0s"}}),
+            json!({"tuning": {"existence_cache_entries": 0}}),
+        ],
+        s3,
+    );
+    Ok(())
 }
 
 /// `min_remaining_lifetime` is a positive whole-millisecond duration, and the legacy

@@ -148,6 +148,12 @@ const ASSIGN_FRAME_OVERHEAD: Bytes = Bytes::kib(4);
 /// Default total bytes of CAS blobs allowed in flight simultaneously: 1 GiB.
 const DEFAULT_MAX_INFLIGHT_BLOB_BYTES: NonZeroBytes = NonZeroBytes::gib(1);
 
+/// Default controller memory that no declared budget covers: 1.5 GiB. Measured on the production
+/// controller (ECS `build-controller`, task memory 6848 MiB): 389-414 MiB in the first ten
+/// minutes after start, 1.05-1.19 GiB in steady state and 1358 MiB at the peak of that task's
+/// life. The default takes that whole peak, which includes partly filled budgets, plus margin.
+const DEFAULT_UNBUDGETED_MEMORY_RESERVE: NonZeroBytes = NonZeroBytes::mib(1536);
+
 /// Default `ByteStream.Read` response chunk size: 64 KiB.
 const DEFAULT_READ_CHUNK: NonZeroBytes = NonZeroBytes::kib(64);
 
@@ -335,6 +341,9 @@ pub struct ServerConfig {
     pub assign_inline_max: Bytes,
     /// Total bytes of CAS blobs allowed in flight simultaneously. Defaults to 1 GiB.
     pub max_inflight_blob_bytes: NonZeroBytes,
+    /// Controller memory no declared budget covers (heap, stacks, buffers, fragmentation). The
+    /// declared budgets plus this must fit the process's cgroup memory limit. Defaults to 1.5 GiB.
+    pub unbudgeted_memory_reserve: NonZeroBytes,
     /// `ByteStream.Read` response chunk size. Defaults to 64 KiB.
     pub read_chunk: NonZeroBytes,
 }
@@ -384,6 +393,7 @@ struct RawServer {
     dispatch_scan_limit: NonZeroUsize,
     assign_inline_max: Bytes,
     max_inflight_blob_bytes: NonZeroBytes,
+    unbudgeted_memory_reserve: NonZeroBytes,
     read_chunk: NonZeroBytes,
 }
 
@@ -427,6 +437,7 @@ impl Default for RawServer {
             dispatch_scan_limit: DEFAULT_DISPATCH_SCAN_LIMIT,
             assign_inline_max: DEFAULT_ASSIGN_INLINE_MAX,
             max_inflight_blob_bytes: DEFAULT_MAX_INFLIGHT_BLOB_BYTES,
+            unbudgeted_memory_reserve: DEFAULT_UNBUDGETED_MEMORY_RESERVE,
             read_chunk: DEFAULT_READ_CHUNK,
         }
     }
@@ -517,6 +528,7 @@ impl TryFrom<RawServer> for ServerConfig {
             dispatch_scan_limit: raw.dispatch_scan_limit,
             assign_inline_max: raw.assign_inline_max,
             max_inflight_blob_bytes: raw.max_inflight_blob_bytes,
+            unbudgeted_memory_reserve: raw.unbudgeted_memory_reserve,
             read_chunk: raw.read_chunk,
         })
     }
@@ -566,6 +578,7 @@ impl From<ServerConfig> for RawServer {
             dispatch_scan_limit: config.dispatch_scan_limit,
             assign_inline_max: config.assign_inline_max,
             max_inflight_blob_bytes: config.max_inflight_blob_bytes,
+            unbudgeted_memory_reserve: config.unbudgeted_memory_reserve,
             read_chunk: config.read_chunk,
         }
     }
@@ -803,6 +816,7 @@ mod tests {
         assert_eq!(default.dispatch_scan_limit.get(), 256);
         assert_eq!(default.assign_inline_max, Bytes::kib(64));
         assert_eq!(default.max_inflight_blob_bytes, NonZeroBytes::gib(1));
+        assert_eq!(default.unbudgeted_memory_reserve, NonZeroBytes::mib(1536));
         assert_eq!(default.read_chunk, NonZeroBytes::kib(64));
 
         let custom: ServerConfig = toml::from_str(
@@ -815,6 +829,7 @@ dispatch_ack_timeout = '25s'
 dispatch_scan_limit = 1024
 assign_inline_max = '0B'
 max_inflight_blob_bytes = '2GiB'
+unbudgeted_memory_reserve = '2GiB'
 read_chunk = '128KiB'
 ",
         )?;
@@ -828,6 +843,7 @@ read_chunk = '128KiB'
         assert_eq!(custom.dispatch_scan_limit.get(), 1024);
         assert_eq!(custom.assign_inline_max, Bytes::new(0));
         assert_eq!(custom.max_inflight_blob_bytes, NonZeroBytes::gib(2));
+        assert_eq!(custom.unbudgeted_memory_reserve, NonZeroBytes::gib(2));
         assert_eq!(custom.read_chunk, NonZeroBytes::kib(128));
         assert_eq!(
             toml::from_str::<ServerConfig>(&toml::to_string(&custom)?)?,

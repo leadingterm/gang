@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gang_clock::Poll;
 use gang_spi::{Plugin, PluginContext, PortError};
-use gang_types::NonZeroDuration;
+use gang_types::{Bytes, MemorySettings, NonZeroDuration};
 
 use crate::schema::initialize;
 use crate::{SqliteConfig, SqliteError};
@@ -16,6 +16,12 @@ pub struct Sqlite {
     config: SqliteConfig,
     connection: tokio::sync::OnceCell<tokio_rusqlite::Connection>,
     lock: Arc<gang_os::FileLock>,
+}
+
+impl MemorySettings for SqliteConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
+    }
 }
 
 impl Plugin for Sqlite {
