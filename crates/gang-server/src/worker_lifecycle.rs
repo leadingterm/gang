@@ -10,8 +10,8 @@ use gang_config::{Fleets, PluginSet, WorkerLifecycleConfig};
 use gang_spi::{
     ApplyRecords, ExpiringRecordPort, Fence, FleetIncarnation, Lease, LeaseLapsed, PortError,
     ProvisionerPort, Record, RecordChange, RecordId, RecordKey, RecordKind, RecordVersion,
-    RecoveryHealth, RecoveryMember, RemovalCause, RemovalIntent, RemovalProgress, TerminationMode,
-    WorkerAdmission,
+    RecoveryHealth, RecoveryMember, Rejection, RemovalCause, RemovalIntent, RemovalProgress,
+    RetirementSupport, TerminationMode, WorkerAdmission,
 };
 use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration};
 use opentelemetry::KeyValue;
@@ -116,6 +116,7 @@ pub(crate) struct WorkerLifecycle {
     retirements: Counter<u64>,
     losses: Counter<u64>,
     unbound_sessions: Counter<u64>,
+    retirement_unsupported: Counter<u64>,
     stranded_capacity: Counter<f64>,
     decode_failures: Counter<u64>,
 }
@@ -132,8 +133,18 @@ impl<D: Deployment> WorkerAdmission for AdmissionGate<D> {
         fleet: &'a FleetName,
         instance: &'a InstanceId,
         identity: Option<&'a Ec2InstanceArn>,
+        retirement: RetirementSupport,
     ) -> BoxFuture<'a, Result<RecordVersion, PortError>> {
         Box::pin(async move {
+            if retirement == RetirementSupport::Unsupported {
+                self.lifecycle.retirement_unsupported.add(1, &[]);
+                tracing::warn!(
+                    %fleet,
+                    %instance,
+                    "worker refused: it does not negotiate irreversible retirement"
+                );
+                return Err(PortError::refused(Rejection::RetirementUnsupported));
+            }
             self.lifecycle.lease()?;
             let incarnation = self
                 .provisioner
@@ -169,6 +180,13 @@ impl WorkerLifecycle {
             losses: meter.u64_counter("gang.control.worker.losses").build(),
             unbound_sessions: meter
                 .u64_counter("gang.control.worker.unbound_sessions")
+                .build(),
+            retirement_unsupported: meter
+                .u64_counter("gang.control.worker.retirement_unsupported")
+                .with_unit("{session}")
+                .with_description(
+                    "Worker sessions refused at admission because they did not negotiate irreversible retirement",
+                )
                 .build(),
             stranded_capacity: meter
                 .f64_counter("gang.control.worker.stranded_capacity")
@@ -369,7 +387,6 @@ impl WorkerLifecycle {
         if committed {
             let (instrument, reason) = match intent.cause {
                 RemovalCause::Acknowledged => (&self.retirements, "ack"),
-                RemovalCause::Legacy => (&self.retirements, "legacy"),
                 RemovalCause::ProviderDead => (&self.losses, "provider_dead"),
                 RemovalCause::NeverRegistered => (&self.losses, "never_registered"),
                 RemovalCause::SpotInterruption => (&self.losses, "spot_interruption"),
@@ -792,13 +809,18 @@ mod tests {
     use gang_config::{DashboardConfig, ScalingConfig};
     use gang_reconciler::SourceProfiles;
     use gang_spi::{
-        Acquisition, CandidateGeneration, CandidatePriority, ControllerId, FleetSupply,
-        InstanceGeneration, Keeper, LeaderLeasePort, LeaseCandidate, SchedulerPort,
-        SchedulerSnapshot, Takeover, WorkerRetirementApproval, WorkerRetirementPath,
+        Acquisition, CandidateGeneration, CandidatePriority, ControllerId, FleetInstance,
+        FleetSupply, InstanceGeneration, Keeper, LeaderLeasePort, LeaseCandidate, SchedulerPort,
+        SchedulerSnapshot, Takeover, WorkerRetirementApproval,
     };
-    use gang_testkit::{FakeProvisioner, FakeRepository, FakeScheduler, TestResult};
+    use gang_testkit::{FakeProvisioner, FakeRepository, FakeScheduler, TestResult, TestSigner};
+    use gang_types::InstanceLifecycle;
 
     use super::*;
+    use crate::host::Host;
+    use crate::principals::{PrincipalSightings, RevokedPrincipals};
+    use crate::security::Security;
+    use crate::test_support_deployment::PlainDeployment;
 
     struct ProductionDrain {
         fleet: &'static str,
@@ -920,7 +942,6 @@ mod tests {
                 )?,
                 incarnation: victim.launched_at,
                 epoch: lease.epoch,
-                path: WorkerRetirementPath::Acknowledged,
                 session_version,
                 evacuation: None,
             };
@@ -1059,7 +1080,6 @@ mod tests {
             )?,
             incarnation: victim.launched_at,
             epoch: lease.epoch,
-            path: WorkerRetirementPath::Legacy,
             session_version,
             evacuation: None,
         };
@@ -1689,7 +1709,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retirement_scan_skips_bad_records_and_stamps_legacy_intent_once() -> TestResult {
+    async fn retirement_scan_skips_bad_records_and_stamps_intent_once() -> TestResult {
         let repository = FakeRepository::default();
         let clock = crate::test_support::clock_at(200_000);
         let (leader, lease, keeper) = term(&repository, &clock, "leader").await?;
@@ -1745,8 +1765,67 @@ mod tests {
         let record = successor
             .status(&repository, &incarnation)
             .await?
-            .ok_or("missing legacy retirement")?;
+            .ok_or("missing committed retirement")?;
         assert!(matches!(record.value.state, State::Retiring(original) if original == intent));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cause_written_by_v0_4_10_legacy_path_resumes_as_acknowledged() -> TestResult {
+        let repository = FakeRepository::default();
+        let clock = crate::test_support::clock_at(200_000);
+        let (leader, lease, _keeper) = term(&repository, &clock, "leader").await?;
+        let incarnation = member(RecoveryHealth::Healthy)?.incarnation;
+        let key = record_key(&incarnation)?;
+        let intent = RemovalIntent {
+            epoch: lease.epoch,
+            mode: TerminationMode::ScaleIn,
+            cause: RemovalCause::Acknowledged,
+        };
+        let record = WorkerRecord {
+            incarnation: incarnation.clone(),
+            state: State::Retiring(intent),
+            retiring_at: None,
+        };
+        let body = serde_json::to_string(&record)?;
+        let legacy = body.replace("\"cause\":\"acknowledged\"", "\"cause\":\"legacy\"");
+        assert_ne!(
+            body, legacy,
+            "the stored intent must carry the v0.4.10 cause"
+        );
+        assert_eq!(
+            ExpiringRecordPort::insert(
+                &repository,
+                &[
+                    (key, legacy.as_bytes()),
+                    (
+                        RecordKey {
+                            kind: RecordKind::WorkerRetirement,
+                            id: key.id,
+                        },
+                        b"{}",
+                    ),
+                ],
+                RecordVersion::fresh()?,
+                clock.wall(),
+                Timestamp::END_OF_TIME,
+            )
+            .await?,
+            gang_spi::Insert::Inserted
+        );
+        let stored = leader
+            .status(&repository, &incarnation)
+            .await?
+            .ok_or("missing legacy retirement")?;
+        assert!(matches!(stored.value.state, State::Retiring(found) if found == intent));
+        leader.removed(&repository, stored).await?;
+        assert!(matches!(
+            leader
+                .status(&repository, &incarnation)
+                .await?
+                .map(|record| record.value.state),
+            Some(State::Removed)
+        ));
         Ok(())
     }
 
@@ -2038,8 +2117,119 @@ mod tests {
         Ok(())
     }
 
+    /// A managed gate over the real `admit`, with the fakes the test inspects afterwards.
+    async fn managed_gate(
+        repository: &FakeRepository,
+        provisioner: &FakeProvisioner,
+    ) -> TestResult<(AdmissionGate<PlainDeployment>, Keeper)> {
+        let clock = crate::test_support::clock_at(200_000);
+        let (lifecycle, _, keeper) = term(repository, &clock, "leader").await?;
+        let (providers, _) = crate::test_support_deployment::providers();
+        let core = Core::<PlainDeployment>::new(
+            Host {
+                proxy_protocol: None,
+                repository: repository.clone(),
+                signer: Arc::new(TestSigner::authority().expect("the test signer builds")),
+                security: Security::Plaintext,
+                providers,
+                clock: clock.clone(),
+                endpoint: crate::test_support_deployment::endpoint("https://gang.example.test"),
+                revoked_principals: RevokedPrincipals::new(),
+                sightings: PrincipalSightings::new(
+                    Duration::from_mins(1),
+                    NonZeroUsize::new(10).expect("ten is non-zero"),
+                ),
+            },
+            crate::test_support_deployment::anonymous(),
+            crate::test_support_deployment::anonymous(),
+        );
+        let gate = AdmissionGate {
+            core,
+            provisioner: Arc::new(provisioner.clone()),
+            lifecycle: Arc::new(lifecycle),
+        };
+        Ok((gate, keeper))
+    }
+
     #[tokio::test]
-    async fn reconnect_invalidates_an_old_legacy_approval() -> TestResult {
+    async fn managed_admission_refuses_a_session_without_retirement_negotiation() -> TestResult {
+        let repository = FakeRepository::default();
+        let provisioner = FakeProvisioner::default();
+        let (gate, _keeper) = managed_gate(&repository, &provisioner).await?;
+        let incarnation = member(RecoveryHealth::Healthy)?.incarnation;
+        let refusal = WorkerAdmission::admit(
+            &gate,
+            &incarnation.fleet,
+            &incarnation.instance,
+            None,
+            RetirementSupport::Unsupported,
+        )
+        .await;
+        assert!(matches!(
+            refusal,
+            Err(PortError::Rejected {
+                reason: Rejection::RetirementUnsupported,
+                ..
+            })
+        ));
+        assert!(
+            provisioner.prepare_calls().is_empty(),
+            "a refused session reaches no provider"
+        );
+        assert!(
+            gate.lifecycle
+                .status(&repository, &incarnation)
+                .await?
+                .is_none(),
+            "a refused session writes no lifecycle record"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_admission_admits_a_negotiating_session() -> TestResult {
+        let repository = FakeRepository::default();
+        let provisioner = FakeProvisioner::default();
+        let (gate, _keeper) = managed_gate(&repository, &provisioner).await?;
+        let incarnation = member(RecoveryHealth::Healthy)?.incarnation;
+        provisioner.set_supply(
+            &incarnation.fleet,
+            FleetSupply {
+                instances: vec![FleetInstance {
+                    generation: InstanceGeneration::Current,
+                    id: incarnation.instance.clone(),
+                    lifecycle: InstanceLifecycle::InService,
+                    launched_at: incarnation.launched_at,
+                    release_first: false,
+                }],
+                ..FleetSupply::default()
+            },
+        );
+        let version = WorkerAdmission::admit(
+            &gate,
+            &incarnation.fleet,
+            &incarnation.instance,
+            None,
+            RetirementSupport::Negotiated,
+        )
+        .await?;
+        assert_eq!(
+            provisioner.prepare_calls(),
+            [(incarnation.fleet.clone(), incarnation.instance.clone())],
+            "the negotiating session reaches the provider exactly once"
+        );
+        let stored = gate
+            .lifecycle
+            .status(&repository, &incarnation)
+            .await?
+            .ok_or("admitted session has no lifecycle record")?;
+        assert_eq!(stored.version, version);
+        assert!(matches!(stored.value.state, State::Serving { .. }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_invalidates_an_old_approval() -> TestResult {
         let repository = FakeRepository::default();
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(200_000)));
         let (lifecycle, lease, _) = term(&repository, &clock, "first").await?;
@@ -2049,7 +2239,7 @@ mod tests {
         let intent = RemovalIntent {
             epoch: lease.epoch,
             mode: TerminationMode::ScaleIn,
-            cause: RemovalCause::Legacy,
+            cause: RemovalCause::Acknowledged,
         };
         assert!(
             !lifecycle

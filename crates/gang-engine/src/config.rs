@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gang_config::{
     CacheAdmissionConfig, DEFAULT_WORKER_TIMEOUT, Http2Config, OpenFileLimit, ServerConfig,
-    WholeSeconds, WorkerConfig, WorkerLifecycleConfig,
+    WholeSeconds, WorkerConfig,
 };
 use gang_types::{Bytes, NonZeroBytes, NonZeroDuration, Url};
 
@@ -111,8 +111,6 @@ pub struct EngineConfig {
     pub dispatch_scan_limit: NonZeroUsize,
     /// Maximum combined `Action` + `Command` bytes inlined in `worker.v1::Assign`.
     pub assign_inline_max: Bytes,
-    /// Continuous idle time required for legacy worker retirement.
-    pub legacy_settle: NonZeroDuration,
     /// Total bytes of CAS blobs allowed in flight simultaneously across listeners.
     pub max_inflight_blob_bytes: NonZeroBytes,
     /// Target chunk size emitted per `ByteStream.Read` response frame.
@@ -142,7 +140,6 @@ impl Default for EngineConfig {
             dispatch_ack_timeout: DEFAULT_DISPATCH_ACK_TIMEOUT,
             dispatch_scan_limit: DEFAULT_DISPATCH_SCAN_LIMIT,
             assign_inline_max: DEFAULT_ASSIGN_INLINE_MAX,
-            legacy_settle: WorkerLifecycleConfig::default().legacy_settle,
             max_inflight_blob_bytes: DEFAULT_MAX_INFLIGHT_BLOB_BYTES,
             read_chunk: DEFAULT_READ_CHUNK,
             http2: Http2Config::default(),
@@ -186,7 +183,6 @@ impl EngineConfig {
             dispatch_ack_timeout: server.dispatch_ack_timeout,
             dispatch_scan_limit: server.dispatch_scan_limit,
             assign_inline_max: server.assign_inline_max,
-            legacy_settle: server.worker_lifecycle.legacy_settle,
             max_inflight_blob_bytes: server.max_inflight_blob_bytes,
             read_chunk: server.read_chunk,
             http2: server.http2.clone(),

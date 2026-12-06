@@ -131,6 +131,10 @@ pub enum Rejection {
     /// The worker has entered retirement and cannot resume assignments.
     #[error("the worker is retiring")]
     WorkerRetiring,
+    /// The worker session does not negotiate irreversible retirement, which a managed fleet
+    /// requires to remove it.
+    #[error("the worker does not negotiate irreversible retirement")]
+    RetirementUnsupported,
     /// The local worker cannot allocate space on its disk volume.
     #[error("the local worker disk has insufficient space")]
     DiskShortage,
