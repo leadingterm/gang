@@ -1888,21 +1888,19 @@ mod tests {
     }
 
     #[test]
-    fn a_mixed_fleet_buys_by_its_smallest_launchable_type() -> TestResult {
+    fn an_unseen_declared_type_buys_like_the_observed_ones() -> TestResult {
         use gang_types::Bytes;
 
-        let types = ["r8id.4xlarge", "m8id.4xlarge"];
-        let large = ("r8id.4xlarge", Bytes::mib(125_460));
-        // Only the 128 GiB type is observed: the unseen 64 GiB type keeps its estimate.
+        let types = ["r7gd.4xlarge", "r8gd.4xlarge"];
         let instances = |advertised: &[(&str, Bytes)], demand| {
-            instances_for_queued_memory(Bytes::gib(64), &types, advertised, demand)
+            instances_for_queued_memory(Bytes::gib(63), &types, advertised, demand)
         };
-        assert_eq!(instances(&[large], DEMAND_68_29)?, 2);
-        assert_eq!(instances(&[large], DEMAND_127_20)?, 2);
-        // Once the 64 GiB type advertises 62.5 GiB, that minimum sizes the fleet.
-        let small = ("m8id.4xlarge", Bytes::mib(64_000));
-        assert_eq!(instances(&[large, small], DEMAND_68_29)?, 2);
-        assert_eq!(instances(&[large, small], DEMAND_127_20)?, 3);
+        // Before any declared type is observed, the 63 GiB estimate sizes the fleet.
+        assert_eq!(instances(&[], DEMAND_68_29)?, 2);
+        // Once r7gd advertises 122.52 GiB, the unseen r8gd is sized like it.
+        let observed = ("r7gd.4xlarge", Bytes::mib(125_460));
+        assert_eq!(instances(&[observed], DEMAND_68_29)?, 1);
+        assert_eq!(instances(&[observed], DEMAND_127_20)?, 2);
         Ok(())
     }
 

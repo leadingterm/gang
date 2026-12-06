@@ -305,8 +305,9 @@ pub struct LearnedHistory {
 
 /// The usable physical capacity one instance type of one fleet last advertised.
 ///
-/// Only observations are reported: a configured type without a row is unobserved, so its
-/// configured estimate applies (`gang_types::InstanceCapacities`).
+/// Only observations are reported: a configured type without a row is unobserved and is sized
+/// like the observed declared types, or by the configured estimate when none is observed
+/// (`gang_types::InstanceCapacities`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedCapacity {
     /// Index in the configured fleet catalog, matching queued demand candidates.
