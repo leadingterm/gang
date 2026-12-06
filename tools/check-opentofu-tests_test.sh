@@ -8,7 +8,7 @@ case "$GUARD_SCRIPT" in
 esac
 
 run_case() {
-  local name=$1 coverage=$2 expected=$3 aliases=$4 isolation=${5:-present}
+  local name=$1 coverage=$2 expected=$3 aliases=$4 isolation=${5:-present} reason=${6:-}
   local dir="$TEST_TMPDIR/$name" command_path status
   mkdir -p "$dir/tools" "$dir/infra/example/tests" "$dir/bin"
   cp "$guard" "$dir/tools/check-opentofu-tests.sh"
@@ -33,7 +33,7 @@ case "$2" in
   "kind('_opentofu_contract_test rule', attr(test_file, '^root\\.tftest\\.hcl$', //infra/example:*))")
     printf '%s\n' root >>"$FAKE_CALLS"
     if [[ $FAKE_COVERAGE == both ]]; then printf '%s\n' '//infra/example:root_contract'; fi ;;
-  "kind('_opentofu_contract_test rule', attr(tags, 'opentofu_isolation', //infra/example:*))")
+  "kind('_opentofu_contract_test rule', attr(all_files, 1, //infra/example:*))")
     printf '%s\n' isolation >>"$FAKE_CALLS"
     if [[ $FAKE_ISOLATION == present ]]; then printf '%s\n' '//infra/example:example_isolation'; fi ;;
   *) printf 'unexpected Bazel query: %s\n' "$2" >&2; exit 91 ;;
@@ -55,7 +55,12 @@ BAZEL
     exit 1
   fi
   if [[ $expected == failure && $status == 0 ]]; then
-    printf '%s: uncovered root test was accepted\n' "$name" >&2
+    printf '%s: an uncovered or unisolated module was accepted\n' "$name" >&2
+    exit 1
+  fi
+  if [[ $expected == failure ]] && ! grep -qF -- "$reason" "$dir/err"; then
+    printf '%s: guard failed without its reason %q:\n' "$name" "$reason" >&2
+    cat "$dir/err" >&2
     exit 1
   fi
   local nested=0 root=0 isolated=0 call
@@ -71,7 +76,7 @@ BAZEL
     printf '%s: expected both files and the isolation test queried once, got nested=%s root=%s isolation=%s\n' "$name" "$nested" "$root" "$isolated" >&2
     exit 1
   fi
-  if [[ $expected == failure && $root != 1 ]]; then
+  if [[ $name == uncovered && $root != 1 ]]; then
     printf '%s: failure did not query the uncovered root file\n' "$name" >&2
     exit 1
   fi
@@ -82,14 +87,17 @@ BAZEL
   fi
 }
 
+uncovered_reason='No opentofu_module_tests target runs infra/example/root.tftest.hcl'
+unisolated_reason='No opentofu_module_tests target runs all infra/example test files in one invocation'
+
 case "${GUARD_CASE:-all}" in
   override) run_case override both success no ;;
-  root) run_case uncovered nested failure yes; run_case covered both success yes ;;
-  isolation) run_case unisolated both failure yes missing ;;
+  root) run_case uncovered nested failure yes present "$uncovered_reason"; run_case covered both success yes ;;
+  isolation) run_case unisolated both failure yes missing "$unisolated_reason" ;;
   all)
     run_case override both success no
-    run_case uncovered nested failure yes
+    run_case uncovered nested failure yes present "$uncovered_reason"
     run_case covered both success yes
-    run_case unisolated both failure yes missing ;;
+    run_case unisolated both failure yes missing "$unisolated_reason" ;;
   *) printf 'unknown GUARD_CASE: %s\n' "$GUARD_CASE" >&2; exit 2 ;;
 esac

@@ -2,8 +2,9 @@
 //!
 //! Bazel starts the binary in the runfiles workspace. It reads `OPENTOFU_TOFU` and
 //! `OPENTOFU_PROVIDER_MIRROR` (made absolute against the current directory), and
-//! `OPENTOFU_ROOT` (relative to the sources directory). `OPENTOFU_TEST_FILE`, relative to the root,
-//! selects one test file; when it is unset, every test file of the root runs in one invocation.
+//! `OPENTOFU_ROOT` (relative to the sources directory). Exactly one of `OPENTOFU_TEST_FILE`
+//! (relative to the root) and `OPENTOFU_ALL_TEST_FILES` selects one test file or every test file of
+//! the root in a single invocation.
 //! The current directory holds the `infra/` tree. `OPENTOFU_TEST_EXPECTATIONS`, when set,
 //! names a JSON runfile resolved against that directory. `OPENTOFU_ROOT_OVERLAYS`, when set,
 //! is a JSON array of test-only configuration runfiles copied into the disposable root.
@@ -48,9 +49,18 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
     }
     let cwd = env::current_dir()?;
-    let tests = match env::var_os("OPENTOFU_TEST_FILE") {
-        Some(file) => TestSelection::File(file.into()),
-        None => TestSelection::AllFiles,
+    let tests = match (
+        env::var_os("OPENTOFU_TEST_FILE"),
+        env::var_os("OPENTOFU_ALL_TEST_FILES"),
+    ) {
+        (Some(file), None) => TestSelection::File(file.into()),
+        (None, Some(_)) => TestSelection::AllFiles,
+        _ => {
+            return Err(RunError::Environment {
+                name: "exactly one of OPENTOFU_TEST_FILE and OPENTOFU_ALL_TEST_FILES",
+            }
+            .into());
+        }
     };
     let contract = Contract {
         tofu: cwd.join(required("OPENTOFU_TOFU")?),

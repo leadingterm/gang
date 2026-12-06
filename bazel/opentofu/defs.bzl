@@ -96,7 +96,11 @@ def _opentofu_contract_test_impl(ctx):
         "OPENTOFU_PROVIDER_MIRROR": runtime.mirror.short_path,
         "OPENTOFU_ROOT": ctx.attr.root,
     }
-    if ctx.attr.test_file:
+    if bool(ctx.attr.test_file) == ctx.attr.all_files:
+        fail("exactly one of test_file and all_files must be set")
+    if ctx.attr.all_files:
+        environment["OPENTOFU_ALL_TEST_FILES"] = "1"
+    else:
         environment["OPENTOFU_TEST_FILE"] = ctx.attr.test_file
     if ctx.file.test_expectations:
         files.append(ctx.file.test_expectations)
@@ -120,7 +124,10 @@ _opentofu_contract_test = rule(
             doc = "Module or root directory, relative to the sources directory.",
         ),
         "test_file": attr.string(
-            doc = "Test file, relative to root. Empty runs every test file of the root in one invocation.",
+            doc = "The one test file to run, relative to root; unset when all_files is set.",
+        ),
+        "all_files": attr.bool(
+            doc = "Run every test file of the root in a single `tofu test` invocation.",
         ),
         "test_expectations": attr.label(
             allow_single_file = [".json"],
@@ -143,57 +150,55 @@ _opentofu_contract_test = rule(
     toolchains = [_TOOLCHAIN],
 )
 
-def _declare_sources():
+def _target_prefix():
+    return native.package_name().split("/")[-1].replace("-", "_")
+
+def _contract_name(file):
+    prefix = _target_prefix()
+    stem = file.split("/")[-1].removesuffix(".tftest.hcl").replace("-", "_")
+    return (stem if stem == prefix or stem.startswith(prefix + "_") else prefix + "_" + stem) + "_contract"
+
+def opentofu_module_tests(deps = [], expectations = {}, root_overlays = []):
+    """Runs `tofu fmt`, `init`, `validate` and `tofu test` for every test file of the OpenTofu root in this package.
+
+    The package must live under infra/. Each `*.tftest.hcl` file in the package or its `tests/`
+    directory gets its own contract test, so a failure names the file. A package with several test
+    files also gets `<package>_isolation_contract`, which runs all of them in one invocation: test
+    files share one configuration tree there, and per-file runs cannot show state leaking between
+    them. The macro declares the public `sources` filegroup that other roots list in their `deps`.
+
+    Args:
+        deps: Further files the root needs, such as module `sources`, files in configs/, or //:Cargo.toml.
+        expectations: Optional JSON label of test expectations per test file, keyed by its package-relative path.
+        root_overlays: New test-only configuration runfiles installed only in the staged root.
+    """
     if not native.existing_rule("sources"):
         native.filegroup(
             name = "sources",
             srcs = native.glob(["*.tf"]) + native.glob(["*.tftpl", "*.json"], allow_empty = True),
             visibility = ["//visibility:public"],
         )
-
-def opentofu_contract_test(name, test_file = None, deps = [], test_expectations = None, root_overlays = []):
-    """Runs `tofu fmt`, `init`, `validate` and `test` for the OpenTofu root in the current package.
-
-    The package must live under infra/. The macro declares the public `sources` filegroup of the
-    package once, so a package may hold several contract tests; other roots list it in their `deps`.
-
-    Args:
-        name: Test target name.
-        test_file: Test file relative to the package; defaults to tests/<package name>.tftest.hcl.
-        deps: Further files the root needs, such as module `sources`, files in configs/, or //:Cargo.toml.
-        test_expectations: Optional JSON label containing test expectations.
-        root_overlays: New test-only configuration runfiles installed only in the staged root.
-    """
-    _declare_sources()
-    _opentofu_contract_test(
-        name = name,
+    files = sorted(native.glob(["*.tftest.hcl", "tests/*.tftest.hcl"], allow_empty = True))
+    if not files:
+        fail("no *.tftest.hcl file in " + native.package_name())
+    for file in expectations:
+        if file not in files:
+            fail("expectations name a test file that does not exist: " + file)
+    common = dict(
         root = native.package_name(),
-        test_file = test_file if test_file != None else "tests/{}.tftest.hcl".format(native.package_name().split("/")[-1]),
-        test_expectations = test_expectations,
         root_overlays = root_overlays,
-        srcs = [":sources"] + deps + native.glob(["tests/*.tftest.hcl"]),
+        srcs = [":sources"] + deps + files,
         # The watchdog only, never a verdict: long, so load does not kill the run.
         timeout = "long",
         size = "small",
         tags = ["opentofu"],
     )
-
-def opentofu_isolation_test(name, deps = []):
-    """Runs every test file of the OpenTofu root in the current package in one `tofu test` invocation.
-
-    Each file also has its own `opentofu_contract_test`. This target proves that no mock or
-    override from one file changes the plans of another, which per-file invocations cannot show.
-
-    Args:
-        name: Test target name.
-        deps: Further files the root needs, as for `opentofu_contract_test`.
-    """
-    _declare_sources()
-    _opentofu_contract_test(
-        name = name,
-        root = native.package_name(),
-        srcs = [":sources"] + deps + native.glob(["tests/*.tftest.hcl"]),
-        timeout = "long",
-        size = "small",
-        tags = ["opentofu", "opentofu_isolation"],
-    )
+    for file in files:
+        _opentofu_contract_test(
+            name = _contract_name(file),
+            test_file = file,
+            test_expectations = expectations.get(file),
+            **common
+        )
+    if len(files) > 1:
+        _opentofu_contract_test(name = _target_prefix() + "_isolation_contract", all_files = True, **common)

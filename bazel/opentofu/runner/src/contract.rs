@@ -175,7 +175,8 @@ impl Contract {
         if self.test_expectations.is_some() {
             return Err(evidence("test expectations need a single test file"));
         }
-        if !has_test_files(&root.join("tests"))? {
+        // `tofu test` discovers `*.tftest.hcl` in the root and in its `tests` directory.
+        if !has_test_files(root)? && !has_test_files(&root.join("tests"))? {
             return Err(RunError::MissingTestFile {
                 path: PathBuf::from("tests"),
             });
@@ -330,7 +331,7 @@ fn evidence(reason: impl Into<String>) -> RunError {
     }
 }
 
-/// Whether `dir` is a directory holding at least one `*.tftest.hcl` file.
+/// Whether `dir` is a directory holding at least one `*.tftest.hcl` file directly in it.
 fn has_test_files(dir: &Path) -> Result<bool, RunError> {
     if !dir.is_dir() {
         return Ok(false);
@@ -1168,6 +1169,12 @@ mod tests {
     #[test]
     fn all_files_run_with_file_level_overrides_isolated() {
         let result = run_all("infra/leaky");
+        assert!(result.is_ok(), "got {result:?}");
+    }
+
+    #[test]
+    fn all_files_include_test_files_in_the_root() {
+        let result = run_all("infra/rootlevel");
         assert!(result.is_ok(), "got {result:?}");
     }
 

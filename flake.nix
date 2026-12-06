@@ -199,9 +199,9 @@
         doCheck = true;
         checkPhase = ''
           runHook preCheck
+          # A -run pattern that matches nothing passes, so each regression must be seen passing.
           go test ./internal/tofu -run '^(TestNodeForgetResourceInstanceReferences|TestSkipDestroy_|TestContext2Plan_closesProvidersOfAFailedWalk|TestTransformForTestResetsFileOverrides)' -count=1 -v | tee "$TMPDIR/regressions"
-          # A -run pattern that matches nothing passes, so the new regressions must be seen passing.
-          for name in TestContext2Plan_closesProvidersOfAFailedWalk TestTransformForTestResetsFileOverrides; do
+          for name in TestNodeForgetResourceInstanceReferences TestSkipDestroy_DestroyMode TestContext2Plan_closesProvidersOfAFailedWalk TestTransformForTestResetsFileOverrides; do
             grep -q "^--- PASS: $name " "$TMPDIR/regressions" || { echo "regression did not pass: $name" >&2; exit 1; }
           done
           runHook postCheck
