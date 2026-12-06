@@ -2827,6 +2827,26 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn pool_availability_counts_a_finite_memory_high_when_memory_max_is_absent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("memory.current"), "4096\n")?;
+        std::fs::write(dir.path().join("memory.high"), "9000\n")?;
+        assert_eq!(
+            read_memory_pool_sample(dir.path()).available_bytes,
+            Some(9_000 - 4_096)
+        );
+
+        std::fs::write(dir.path().join("memory.max"), "6000\n")?;
+        assert_eq!(
+            read_memory_pool_sample(dir.path()).available_bytes,
+            Some(6_000 - 4_096),
+            "the smaller of memory.max and memory.high wins"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn sampler_run_loop_drives_periodic_sampling_and_stops_cleanly()
     -> Result<(), Box<dyn std::error::Error>> {
