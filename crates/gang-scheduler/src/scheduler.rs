@@ -4760,7 +4760,7 @@ mod tests {
         (sched, worker)
     }
 
-    /// 3000m sustained with 20% headroom. The 3000m bucket midpoint (3084m) exceeds the exact
+    /// 3000m sustained with 20% headroom. The 3000m bucket midpoint (3083m) exceeds the exact
     /// maximum, so the exact-max cap makes the result exact.
     const COLD_LEARNED_MILLICORES: u64 = 3_600;
 
@@ -4864,10 +4864,12 @@ mod tests {
     /// 15-core start burst and carried a learned reservation of 13,984m on a 15-core worker.
     #[test]
     fn short_attempt_with_a_start_burst_learns_its_whole_run_average() {
-        // 13 s of CPU over 8 s of wall time is a 1625m whole-run average; with 20% headroom the
-        // learned reservation is 1950m, within the 9.5% geometric bucket midpoint error.
-        let expected = 1_625 * 120 / 100;
-        let tolerance = expected * 95 / 1_000;
+        // 13 s of CPU over 8 s of wall time is a 1625m whole-run average. It falls in the
+        // [1414, 1681) bucket, whose geometric midpoint is 1541m (below the 1625m exact maximum,
+        // so uncapped); with 20% headroom (rounded up) the learned reservation is exactly 1850m.
+        // Main learned the bucket upper edge (1681m) capped by the 1625m maximum, so 1950m with
+        // headroom; this scenario's value differs from that and so discriminates the midpoint.
+        const EXPECTED_MILLICORES: u64 = 1_850;
         // The worker reports no sustained peak for an attempt shorter than the window, and a
         // legacy v0.4.10 report (field 6 only) parses to the same absent value (see
         // `legacy_report_carries_only_the_lifetime_average_into_learning`).
@@ -4895,11 +4897,10 @@ mod tests {
             })
             .collect();
         for later in &reserved[1..] {
-            assert!(
-                later.abs_diff(expected) <= tolerance,
-                "expected about {expected}m, got {later}m: {reserved:?}"
+            assert_eq!(
+                *later, EXPECTED_MILLICORES,
+                "learned reservation: {reserved:?}"
             );
-            assert!(*later < 5_000, "far below 5000m, got {later}m");
         }
     }
 
