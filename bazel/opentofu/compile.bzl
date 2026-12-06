@@ -45,19 +45,21 @@ work="$TEST_TMPDIR/opentofu"
 mkdir -p "$work"
 tar -xf "$root/opentofu-regression-source.tar" -C "$work"
 cd "$work/internal/tofu"
-"$root/opentofu-regression.bin" -test.v -test.run '^(TestNodeForgetResourceInstanceReferences|TestSkipDestroy_.*|TestContext2Plan_closesProvidersOfAFailedWalk|TestTransformForTestResetsFileOverrides)$' > "$TEST_TMPDIR/results" 2>&1 || { cat "$TEST_TMPDIR/results"; exit 1; }
+names="$root/opentofu-regressions"
+"$root/opentofu-regression.bin" -test.v -test.run "^($(paste -sd'|' "$names"))" > "$TEST_TMPDIR/results" 2>&1 || { cat "$TEST_TMPDIR/results"; exit 1; }
 cat "$TEST_TMPDIR/results"
-grep -q '^--- PASS: TestNodeForgetResourceInstanceReferences ' "$TEST_TMPDIR/results" || { echo 'forget regression did not pass' >&2; exit 1; }
-grep -q '^--- PASS: TestSkipDestroy_' "$TEST_TMPDIR/results" || { echo 'skip-destroy regressions did not pass' >&2; exit 1; }
-grep -q '^--- PASS: TestTransformForTestResetsFileOverrides ' "$TEST_TMPDIR/results" || { echo 'override reset regression did not pass' >&2; exit 1; }
-if grep -q '^--- SKIP: TestSkipDestroy_' "$TEST_TMPDIR/results"; then echo 'skip-destroy regression skipped' >&2; exit 1; fi
-grep -q '^--- PASS: TestContext2Plan_closesProvidersOfAFailedWalk ' "$TEST_TMPDIR/results" || { echo 'provider-close regression did not pass' >&2; exit 1; }
+# A -test.run pattern that matches nothing passes, so every named regression must be seen passing.
+while IFS= read -r name; do
+  grep -q "^--- PASS: $name" "$TEST_TMPDIR/results" || { echo "regression did not pass: $name" >&2; exit 1; }
+  if grep -q "^--- \\(SKIP\\|FAIL\\): $name" "$TEST_TMPDIR/results"; then echo "regression skipped or failed: $name" >&2; exit 1; fi
+done < "$names"
 """,
     )
     return [DefaultInfo(
         executable = executable,
         runfiles = ctx.runfiles(symlinks = {
             "opentofu-regression-source.tar": ctx.file.source,
+            "opentofu-regressions": ctx.file.regressions,
             "opentofu-regression.bin": binary,
         }),
     )]
@@ -74,6 +76,10 @@ opentofu_compile = rule(
 
 opentofu_regression_test = rule(
     implementation = _regression_impl,
-    attrs = _attrs,
+    attrs = dict(_attrs, regressions = attr.label(
+        allow_single_file = True,
+        mandatory = True,
+        doc = "Names or name prefixes of the Go tests that must pass, one per line (patches/opentofu/regressions).",
+    )),
     test = True,
 )

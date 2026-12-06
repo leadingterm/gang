@@ -31,6 +31,7 @@ exports_files([
     "MODULE.bazel",
     "clippy.toml",
     "flake.lock",
+    "patches/opentofu/regressions",
     "tools/e2e-gate.sh",
 ])
 
@@ -41,6 +42,22 @@ sh_test(
     srcs = ["tools/check-opentofu-tests_test.sh"],
     data = ["tools/check-opentofu-tests.sh"],
     env = {"GUARD_SCRIPT": "$(rootpath tools/check-opentofu-tests.sh)"},
+)
+
+sh_test(
+    name = "opentofu_patch_series_test",
+    size = "small",
+    timeout = "short",
+    srcs = ["tools/opentofu-patches_test.sh"],
+    data = glob(["patches/opentofu/*"]) + [
+        "MODULE.bazel",
+        "flake.nix",
+    ],
+    env = {
+        "FLAKE_NIX": "$(rootpath flake.nix)",
+        "MODULE_BAZEL": "$(rootpath MODULE.bazel)",
+        "PATCH_DIR": "patches/opentofu",
+    },
 )
 
 sh_test(

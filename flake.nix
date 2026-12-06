@@ -38,6 +38,40 @@
       lib.head (lib.findFirst (match: match != null) (throw "MODULE.bazel sets no OPENTOFU_VERSION")
         (map (builtins.match "OPENTOFU_VERSION = \"(.+)\"") (lib.splitString "\n" (builtins.readFile ./MODULE.bazel))));
 
+    lines = file: lib.filter (line: line != "") (lib.splitString "\n" (builtins.readFile file));
+    # The patches, in order, and the Go tests that must pass, of the OpenTofu that both Bazel and the deploy shell build.
+    opentofuPatches = map (name: ./patches/opentofu + "/${name}") (lines ./patches/opentofu/series);
+    opentofuRegressions = lines ./patches/opentofu/regressions;
+    # nixpkgs adds provider-path-*.patch, which makes `tofu init` also search $NIX_TERRAFORM_PLUGIN_DIR. Bazel's OpenTofu does not
+    # apply it: nothing there sets that variable, and its runner passes -plugin-dir, so both builds behave the same.
+    opentofuFor = pkgs:
+      pkgs.opentofu.overrideAttrs (previous: {
+        version = opentofuVersion;
+        src = pkgs.fetchFromGitHub {
+          owner = "opentofu";
+          repo = "opentofu";
+          tag = "v${opentofuVersion}";
+          hash = "sha256-FC2CQO7WnHRy02CHypa2a5grZ32ulobNUyg5VG3rWQI=";
+        };
+        patches = (previous.patches or []) ++ opentofuPatches;
+        env = (previous.env or {}) // {CGO_ENABLED = "0";};
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          # A -run pattern that matches nothing passes, so each regression must be seen passing.
+          go test ./internal/tofu -run '^(${lib.concatStringsSep "|" opentofuRegressions})' -count=1 -v | tee "$TMPDIR/regressions"
+          for name in ${toString opentofuRegressions}; do
+            grep -q "^--- PASS: $name" "$TMPDIR/regressions" || { echo "regression did not pass: $name" >&2; exit 1; }
+          done
+          runHook postCheck
+        '';
+        meta =
+          previous.meta
+          // {
+            changelog = "https://github.com/opentofu/opentofu/blob/v${opentofuVersion}/CHANGELOG.md";
+          };
+      });
+
     # Lints every Cargo target of the workspace for macOS (tools/darwin-check.sh), which no Linux build compiles.
     darwinCheck = pkgs: let
       rust = (rust-overlay.lib.mkRustBin {} pkgs).stable.${rustVersion}.minimal.override {
@@ -149,6 +183,8 @@
           })))
       tests
       // {
+        # The patched OpenTofu both Bazel and the deploy shell build: a patch that stops applying or a regression that fails breaks the queue.
+        opentofu = opentofuFor pkgs;
         controller-oci =
           (import ./infra/container/image.nix {
             inherit pkgs;
@@ -186,32 +222,7 @@
 
     devShells = forAllSystems (system: let
       pkgs = pkgsFor system;
-      opentofu = pkgs.opentofu.overrideAttrs (previous: {
-        version = opentofuVersion;
-        src = pkgs.fetchFromGitHub {
-          owner = "opentofu";
-          repo = "opentofu";
-          tag = "v${opentofuVersion}";
-          hash = "sha256-FC2CQO7WnHRy02CHypa2a5grZ32ulobNUyg5VG3rWQI=";
-        };
-        patches = (previous.patches or []) ++ [./patches/opentofu-forget-references.patch ./patches/opentofu-close-providers.patch ./patches/opentofu-test-override-reset.patch];
-        env = (previous.env or {}) // {CGO_ENABLED = "0";};
-        doCheck = true;
-        checkPhase = ''
-          runHook preCheck
-          # A -run pattern that matches nothing passes, so each regression must be seen passing.
-          go test ./internal/tofu -run '^(TestNodeForgetResourceInstanceReferences|TestSkipDestroy_|TestContext2Plan_closesProvidersOfAFailedWalk|TestTransformForTestResetsFileOverrides)' -count=1 -v | tee "$TMPDIR/regressions"
-          for name in TestNodeForgetResourceInstanceReferences TestSkipDestroy_DestroyMode TestContext2Plan_closesProvidersOfAFailedWalk TestTransformForTestResetsFileOverrides; do
-            grep -q "^--- PASS: $name " "$TMPDIR/regressions" || { echo "regression did not pass: $name" >&2; exit 1; }
-          done
-          runHook postCheck
-        '';
-        meta =
-          previous.meta
-          // {
-            changelog = "https://github.com/opentofu/opentofu/blob/v${opentofuVersion}/CHANGELOG.md";
-          };
-      });
+      opentofu = opentofuFor pkgs;
       actionTools = [pkgs.bash pkgs.coreutils pkgs.diffutils pkgs.gawk pkgs.gnugrep pkgs.gnused pkgs.findutils pkgs.gnutar pkgs.gzip] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.util-linux];
       # macOS builds use Apple's toolchain through /usr/bin; Nix tools come first to keep bash and coreutils pinned.
       actionPath = lib.concatStringsSep ":" ([(lib.makeBinPath actionTools)] ++ lib.optional pkgs.stdenv.hostPlatform.isDarwin "/usr/bin");
