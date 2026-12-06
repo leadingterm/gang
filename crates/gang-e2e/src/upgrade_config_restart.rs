@@ -134,6 +134,8 @@ impl Parameters {
             .ok_or_else(|| E2eError::system("parameter version does not exist"))
     }
 
+    /// Publishes the candidate's controller generation. Worker selectors name either that generation
+    /// or a retained one, which must already exist; they are never written here.
     fn publish(&mut self, plan: &ConfigurationPlan, bytes: &Arc<str>) -> Result<()> {
         if !plan.generations_retained {
             self.values.clear();
@@ -146,20 +148,19 @@ impl Parameters {
                     "new generation must select immutable version one",
                 ));
             }
-            let versions = self.values.entry(selector.name.into()).or_default();
-            match versions.get(&1) {
-                Some(existing) if existing.as_ref() != bytes.as_ref() => {
-                    return Err(E2eError::system(
-                        "publication attempted to overwrite a generation",
-                    ));
-                }
-                Some(_) => {}
-                None => {
-                    versions.insert(1, Arc::clone(bytes));
-                }
+        }
+        let selector = Selector::parse(&plan.controller.reference)?;
+        let versions = self.values.entry(selector.name.into()).or_default();
+        match versions.get(&1) {
+            Some(existing) if existing.as_ref() != bytes.as_ref() => Err(E2eError::system(
+                "publication attempted to overwrite a generation",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                versions.insert(1, Arc::clone(bytes));
+                Ok(())
             }
         }
-        Ok(())
     }
 }
 
@@ -173,6 +174,8 @@ fn generation_namespace(name: &str) -> Result<&str> {
     Ok(namespace)
 }
 
+/// Controller and worker selectors are independent: a controller-only change leaves workers on the
+/// retained generation they were pinned to, so each must be an immutable selector in the namespace.
 fn require_modern(plan: &ConfigurationPlan) -> Result<()> {
     if !plan.generations_retained || plan.workers.is_empty() {
         return Err(E2eError::system(
@@ -181,14 +184,27 @@ fn require_modern(plan: &ConfigurationPlan) -> Result<()> {
     }
     for access in std::iter::once(&plan.controller).chain(&plan.workers) {
         let selector = Selector::parse(&access.reference)?;
-        if selector.version != 1
-            || generation_namespace(selector.name).is_err()
-            || access.reference != plan.controller.reference
-        {
+        if selector.version != 1 || generation_namespace(selector.name).is_err() {
             return Err(E2eError::system(
-                "candidate instances do not select one immutable active generation",
+                "candidate instances do not select immutable generations",
             ));
         }
+    }
+    Ok(())
+}
+
+/// The configuration-restart scenario changes worker-read configuration, so every worker must
+/// select the controller's single active generation.
+fn require_one_active_generation(plan: &ConfigurationPlan) -> Result<()> {
+    require_modern(plan)?;
+    if plan
+        .workers
+        .iter()
+        .any(|access| access.reference != plan.controller.reference)
+    {
+        return Err(E2eError::system(
+            "candidate instances do not select one immutable active generation",
+        ));
     }
     Ok(())
 }
@@ -209,13 +225,26 @@ fn verify_selections(
     old_bytes: &str,
     candidate_bytes: &str,
 ) -> Result<()> {
-    for role in std::iter::once(&candidate.controller).chain(&candidate.workers) {
-        require_bytes(&store.fetch(&role.reference, role)?, candidate_bytes)?;
-    }
+    require_bytes(
+        &store.fetch(&candidate.controller.reference, &candidate.controller)?,
+        candidate_bytes,
+    )?;
     require_bytes(
         &store.fetch(&old.controller.reference, &candidate.controller)?,
         old_bytes,
     )?;
+    for role in &candidate.workers {
+        let expected = if role.reference == candidate.controller.reference {
+            candidate_bytes
+        } else if role.reference == old.controller.reference {
+            old_bytes
+        } else {
+            return Err(E2eError::system(
+                "candidate worker selects a generation that is neither published nor retained",
+            ));
+        };
+        require_bytes(&store.fetch(&role.reference, role)?, expected)?;
+    }
     if old.workers.is_empty() {
         return Err(E2eError::system(
             "previous fixture has no worker configuration selectors",
@@ -346,8 +375,8 @@ pub(crate) fn config_refetch_restart(
     let inputs = published_previous(invocation)?;
     let old = ReleaseFixture::read(&inputs.previous.fixture)?.seeded()?;
     let candidate = ReleaseFixture::read(&inputs.candidate_fixture)?.seeded()?;
-    require_modern(&old.configuration)?;
-    require_modern(&candidate.configuration)?;
+    require_one_active_generation(&old.configuration)?;
+    require_one_active_generation(&candidate.configuration)?;
     if old.configuration.controller.reference == candidate.configuration.controller.reference {
         return Err(E2eError::system(
             "candidate must publish a separate generation",
@@ -551,15 +580,38 @@ mod tests {
     }
 
     #[test]
-    fn modern_instance_selectors_must_match_one_immutable_generation() {
+    fn modern_instance_selectors_must_be_immutable_generations() {
         let mut candidate = plan("new");
         require_modern(&candidate).expect("immutable selection");
         candidate.workers[0].reference = "/example/config/generations/new".into();
         assert!(require_modern(&candidate).is_err());
-        candidate.workers[0].reference = "/example/config/generations/other:1".into();
-        assert!(require_modern(&candidate).is_err());
         candidate.workers[0].reference = "/example/config/generations/new:2".into();
         assert!(require_modern(&candidate).is_err());
+        candidate.workers[0].reference = "/example/config/generations/other:1".into();
+        require_modern(&candidate).expect("a retained generation is an immutable selector");
+    }
+
+    #[test]
+    fn controller_only_change_keeps_workers_on_their_retained_generation() {
+        let previous = plan("old");
+        let mut candidate = plan("new");
+        candidate.workers[0].reference = previous.controller.reference.clone();
+        require_modern(&candidate).expect("distinct immutable selectors");
+        assert!(
+            require_one_active_generation(&candidate).is_err(),
+            "the worker-read restart scenario still requires one active generation"
+        );
+        let mut store = Parameters::seeded(&previous, &Arc::from("old")).expect("seed");
+        store
+            .publish(&candidate, &Arc::from("candidate"))
+            .expect("publish");
+        verify_selections(&store, &previous, &candidate, "old", "candidate")
+            .expect("workers read their retained old bytes");
+        candidate.workers[0].reference = "/example/config/generations/other:1".into();
+        assert!(
+            verify_selections(&store, &previous, &candidate, "old", "candidate").is_err(),
+            "a worker selector naming neither the new nor the retained generation is rejected"
+        );
     }
 
     #[test]
