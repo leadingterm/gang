@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use gang_clock::Tick;
+use gang_types::ActionEnvironment;
 
 use crate::attempts::{
     AckTimeoutOutcome, AttemptDeadlineOutcome, Attempts, BackfillRevocation, KillDirective,
@@ -31,6 +32,8 @@ pub enum TimerKind {
     WorkerTimeout,
     /// Non-terminal operation had zero watchers for `client_action_timeout`.
     ClientLessTimeout,
+    /// The grace for queued actions pinned to a rootfs that no candidate fleet serves ended.
+    RootfsGrace,
 }
 
 /// Typed key identifying the entity armed in [`TimerQueue`].
@@ -46,6 +49,8 @@ pub enum TimerSubject {
     Worker(WorkerKey),
     /// Client-less expiry for a zero-watcher operation.
     ClientLess(OperationKey),
+    /// Grace end for the queued actions pinned to one rootfs identity, by interned identity id.
+    Rootfs(u32),
 }
 
 impl TimerSubject {
@@ -56,6 +61,7 @@ impl TimerSubject {
             Self::Backfill(_) => TimerKind::Backfill,
             Self::Worker(_) => TimerKind::WorkerTimeout,
             Self::ClientLess(_) => TimerKind::ClientLessTimeout,
+            Self::Rootfs(_) => TimerKind::RootfsGrace,
         }
     }
 }
@@ -128,6 +134,12 @@ impl TimerQueue {
         });
     }
 
+    /// Returns whether a timer is armed for `subject`.
+    #[must_use]
+    pub fn is_armed(&self, subject: TimerSubject) -> bool {
+        self.active.contains_key(&subject)
+    }
+
     /// Disarms any active timer for `subject`, returning `true` if one was armed.
     pub fn disarm(&mut self, subject: TimerSubject) -> bool {
         let Some((deadline, seq)) = self.active.remove(&subject) else {
@@ -198,6 +210,11 @@ pub struct TimerEffects {
     pub kills: Vec<KillDirective>,
     /// Workers disconnected due to `worker_timeout`.
     pub timed_out_workers: Vec<WorkerKey>,
+    /// The rootfs identities of timed-out workers that were already retiring, whose pinned
+    /// actions fail at once instead of after a grace.
+    pub(crate) retired_environments: Vec<ActionEnvironment>,
+    /// Interned ids of the rootfs identities whose grace ended.
+    pub(crate) rootfs_due: Vec<u32>,
     pub(crate) backfill_fences: Vec<WorkerKey>,
     pub(crate) backfill_preemptions: [u64; BackfillStop::ALL.len()],
     pub(crate) backfill_requeued: Vec<OperationKey>,
@@ -374,8 +391,14 @@ pub fn on_timer(
                 let loss =
                     attempts.on_worker_lost(worker_key, max_worker_loss_retries, operations, queue);
                 effects.timed_out_workers.push(worker_key);
+                if worker.drain().is_retiring() {
+                    effects
+                        .retired_environments
+                        .extend(worker.environment().cloned());
+                }
                 effects.record_worker_loss(loss, timers);
             }
+            TimerSubject::Rootfs(id) => effects.rootfs_due.push(id),
             TimerSubject::ClientLess(op_key) => {
                 if let Some(expired) = operations.try_expire_client_less(
                     op_key,

@@ -33,9 +33,9 @@ impl<'a> Servable<'a> {
         serving
     }
 
-    /// The distinct identities served now, sorted.
+    /// The distinct identities `candidates` serve now, sorted.
     #[must_use]
-    pub fn offered(&self) -> Vec<String> {
-        self.workers.served()
+    pub fn offered(&self, candidates: FleetSet) -> Vec<String> {
+        self.workers.served(candidates)
     }
 }

@@ -159,6 +159,43 @@ impl fmt::Display for ActionEnvironment {
     }
 }
 
+/// What an action's [`property::ACTION_ENVIRONMENT`](crate::property::ACTION_ENVIRONMENT) value
+/// means, decided once for admission, dispatch and the action-cache write guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionPin {
+    /// The action does not set the property.
+    Absent,
+    /// The previous release's cache label: no pin, exactly as if the property were absent.
+    Legacy,
+    /// The action is pinned to this rootfs.
+    Pinned(ActionEnvironment),
+    /// The value is neither the legacy label nor a valid identity.
+    Malformed(String),
+}
+
+impl ActionPin {
+    /// Classifies the value of the property, if the action set it.
+    #[must_use]
+    pub fn classify(value: Option<&str>) -> Self {
+        match value {
+            None => Self::Absent,
+            Some(crate::property::LEGACY_ACTION_ENVIRONMENT) => Self::Legacy,
+            Some(text) => text
+                .parse()
+                .map_or_else(|_| Self::Malformed(text.to_owned()), Self::Pinned),
+        }
+    }
+
+    /// The rootfs the action is pinned to, if it is.
+    #[must_use]
+    pub fn environment(&self) -> Option<&ActionEnvironment> {
+        match self {
+            Self::Pinned(environment) => Some(environment),
+            Self::Absent | Self::Legacy | Self::Malformed(_) => None,
+        }
+    }
+}
+
 fn validate(text: &str) -> Result<(), ActionEnvironmentError> {
     let valid = if let Some(host) = text.strip_prefix("host:") {
         !host.is_empty()
@@ -228,6 +265,35 @@ impl<'de> serde::Deserialize<'de> for ActionEnvironment {
 
 #[cfg(test)]
 mod tests {
+    use super::ActionPin;
+    use crate::property;
+
+    #[test]
+    fn a_pin_is_classified_once_as_absent_legacy_pinned_or_malformed() {
+        let digest = "9".repeat(64);
+        assert_eq!(ActionPin::classify(None), ActionPin::Absent);
+        assert_eq!(
+            ActionPin::classify(Some(property::LEGACY_ACTION_ENVIRONMENT)),
+            ActionPin::Legacy
+        );
+        assert_eq!(
+            ActionPin::classify(Some("host:test")).environment().map(ToString::to_string),
+            Some("host:test".to_owned())
+        );
+        assert_eq!(
+            ActionPin::classify(Some(&digest)).environment().map(ToString::to_string),
+            Some(digest)
+        );
+        for malformed in ["", "HOST:x", "host:", "abc", "identity-roots-v2"] {
+            assert_eq!(
+                ActionPin::classify(Some(malformed)),
+                ActionPin::Malformed(malformed.to_owned()),
+                "{malformed:?}"
+            );
+        }
+        assert!(ActionPin::Absent.environment().is_none());
+        assert!(ActionPin::Legacy.environment().is_none());
+    }
     use super::*;
 
     #[test]

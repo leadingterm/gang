@@ -36,7 +36,8 @@ use gang_scheduler::{
 };
 use gang_spi::{ActionStore, Authenticated, BlobStream, ByteRange, ContentStore, Origin};
 use gang_types::{
-    Digest, Identity, Mnemonic, NonZeroDuration, OperationId, OperationName, SourceId, TargetLabel,
+    ActionPin, Digest, Identity, Mnemonic, NonZeroDuration, OperationId, OperationName, SourceId,
+    TargetLabel,
 };
 use opentelemetry::Context as OtelContext;
 use opentelemetry::baggage::BaggageExt as _;
@@ -357,7 +358,7 @@ fn extract_platform_properties(
     Ok(properties)
 }
 
-/// The rootfs pin of the action stored at `action_digest`, from its platform or, when that is
+/// The [`ActionPin`] of the action stored at `action_digest`, from its platform or, when that is
 /// empty, its command's.
 ///
 /// # Errors
@@ -368,7 +369,7 @@ fn extract_platform_properties(
 pub(crate) async fn action_pin<C: ContentStore>(
     content: &C,
     action_digest: Digest,
-) -> Result<Option<String>, Status> {
+) -> Result<ActionPin, Status> {
     let unreadable = |what: &str| {
         Status::failed_precondition(format!(
             "the {what} of action {action_digest} is missing or malformed, so whether it is pinned to a rootfs cannot be told"
@@ -387,8 +388,12 @@ pub(crate) async fn action_pin<C: ContentStore>(
         .await?
         .and_then(|bytes| Command::decode(bytes.as_ref()).ok())
         .ok_or_else(|| unreadable("command"))?;
-    Ok(extract_platform_properties(&action, &command)?
-        .remove(gang_types::property::ACTION_ENVIRONMENT))
+    let properties = extract_platform_properties(&action, &command)?;
+    Ok(ActionPin::classify(
+        properties
+            .get(gang_types::property::ACTION_ENVIRONMENT)
+            .map(String::as_str),
+    ))
 }
 
 async fn read_optional_blob<C: ContentStore>(
@@ -528,10 +533,15 @@ fn map_execute_error(error: &ControllerExecuteError, service_domain: Option<&str
         | ControllerExecuteError::Execute(ExecuteError::HandingOff) => {
             Status::unavailable(error.to_string())
         }
-        ControllerExecuteError::Execute(
-            ExecuteError::Admission(AdmissionError::Refused(_))
-            | ExecuteError::InvalidOperationName,
-        ) => Status::invalid_argument(error.to_string()),
+        ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Refused(
+            refusal,
+        ))) => Status::invalid_argument(match gang_types::Fix::fix(refusal) {
+            Some(fix) => format!("{error}; {fix}"),
+            None => error.to_string(),
+        }),
+        ControllerExecuteError::Execute(ExecuteError::InvalidOperationName) => {
+            Status::invalid_argument(error.to_string())
+        }
         ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Registry(
             reg_err,
         ))) => match reg_err {

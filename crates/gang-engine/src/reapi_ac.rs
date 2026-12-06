@@ -13,6 +13,7 @@ use gang_reapi::build::bazel::remote::execution::v2::{
     ActionResult, GetActionResultRequest, UpdateActionResultRequest,
 };
 use gang_spi::{ActionStore, ContentStore, PortError};
+use gang_types::ActionPin;
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
@@ -173,15 +174,22 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
         let action_result = req
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action_result"))?;
-        if self.guard_pins
-            && crate::reapi_execution::action_pin(self.content.as_ref(), digest)
-                .await?
-                .is_some()
-        {
-            return Err(Status::permission_denied(
-                "results of actions pinned to a worker rootfs are written by workers only; \
-                 build with --noremote_upload_local_results",
-            ));
+        if self.guard_pins {
+            match crate::reapi_execution::action_pin(self.content.as_ref(), digest).await? {
+                ActionPin::Absent | ActionPin::Legacy => {}
+                ActionPin::Pinned(_) => {
+                    return Err(Status::permission_denied(
+                        "results of actions pinned to a worker rootfs are written by workers \
+                         only; build with --noremote_upload_local_results",
+                    ));
+                }
+                ActionPin::Malformed(value) => {
+                    return Err(Status::invalid_argument(format!(
+                        "{} {value:?} is neither a rootfs identity nor a host assertion",
+                        gang_types::property::ACTION_ENVIRONMENT
+                    )));
+                }
+            }
         }
 
         let size = action_result.encoded_len() as u64;

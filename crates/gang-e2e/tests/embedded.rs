@@ -2008,6 +2008,32 @@ async fn a_pin_nothing_serves_is_a_precondition_and_the_legacy_label_is_no_pin()
         0,
         "the previous release's clients keep working"
     );
+    assert_eq!(
+        cached_result(&channel, &legacy_digest).await?.exit_code,
+        0,
+        "the legacy label keys an ordinary cacheable action"
+    );
+    ActionCacheClient::new(channel.clone())
+        .update_action_result(UpdateActionResultRequest {
+            action_digest: Some(legacy_digest.clone()),
+            action_result: Some(ActionResult::default()),
+            ..Default::default()
+        })
+        .await
+        .expect("the legacy label is unpinned, so a client may upload its result as in v0.4.10");
+    let replay = ExecutionClient::new(channel)
+        .execute(ExecuteRequest {
+            instance_name: String::new(),
+            skip_cache_lookup: false,
+            action_digest: Some(legacy_digest),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert!(
+        await_response(replay).await?.cached_result,
+        "an unpinned action is answered from the cache without running"
+    );
     Ok(())
 }
 

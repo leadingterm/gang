@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 
 use gang_config::ActionsConfig;
 use gang_types::{
-    ActionEnvironment, ActionResources, BuildId, CpuWeight, Digest, FleetCatalog, Mnemonic,
-    OperationName, Refusal, SourceId, TargetLabel, property,
+    ActionEnvironment, ActionPin, ActionResources, BuildId, CpuWeight, Digest, FleetCatalog,
+    Mnemonic, OperationName, Refusal, SourceId, TargetLabel, property,
 };
 use thiserror::Error;
 
@@ -274,7 +274,7 @@ fn validated_request(
     if serving.is_empty() {
         return Err(Refusal::Environment {
             requested: pin.to_string(),
-            offered: servable.offered(),
+            offered: servable.offered(unrestricted.candidates),
         });
     }
     Ok((validate(serving)?, Some(pin)))
@@ -286,18 +286,11 @@ fn validated_request(
 fn requested_environment(
     properties: &BTreeMap<String, String>,
 ) -> Result<Option<ActionEnvironment>, Refusal> {
-    let Some(value) = properties.get(property::ACTION_ENVIRONMENT) else {
-        return Ok(None);
-    };
-    if value == property::LEGACY_ACTION_ENVIRONMENT {
-        return Ok(None);
+    match ActionPin::classify(properties.get(property::ACTION_ENVIRONMENT).map(String::as_str)) {
+        ActionPin::Absent | ActionPin::Legacy => Ok(None),
+        ActionPin::Pinned(environment) => Ok(Some(environment)),
+        ActionPin::Malformed(requested) => Err(Refusal::InvalidEnvironment { requested }),
     }
-    value
-        .parse()
-        .map(Some)
-        .map_err(|_| Refusal::InvalidEnvironment {
-            requested: value.clone(),
-        })
 }
 
 fn operation_platform_key(properties: &BTreeMap<String, String>) -> String {
