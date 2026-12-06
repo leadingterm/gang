@@ -1,7 +1,8 @@
 ### Removed
 
-- Remove the v0.4.10 legacy worker retirement path. A managed controller now refuses at admission any worker that did not negotiate irreversible retirement (a v0.4.9 worker or a `NativeLink` bridge connection), with `FAILED_PRECONDITION` and a count in `gang.control.worker.retirement_unsupported`. `gang.control.worker.retirements` now only carries `reason=ack`.
+- Remove the v0.4.10 legacy worker retirement path. A managed controller now refuses at admission any worker that did not negotiate irreversible retirement (a v0.4.9 worker), with `FAILED_PRECONDITION` and a count in `gang.control.worker.retirement_unsupported`. `gang.control.worker.retirements` now only carries `reason=ack`.
 - Remove `[server.worker_lifecycle] legacy_settle`; it is now rejected as an unknown key.
+- The controller no longer serves the NativeLink `WorkerApi` bridge, so v0.3.x workers cannot connect.
 
 ### Upgrade notes
 
