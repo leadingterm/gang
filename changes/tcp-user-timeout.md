@@ -4,4 +4,4 @@
 
 ### Upgrade notes
 
-- `[server.http2] keepalive_timeout` is new. Its default is hyper's former built-in value, so existing configurations keep their keepalive behaviour.
+- `[server.http2] keepalive_timeout` is new. Its default is hyper's former built-in value, so existing configurations keep their keepalive behaviour. It must be a whole number of milliseconds from `1ms` to `1h`: the kernel reads 0 as its default and rejects anything beyond an `int` of milliseconds, so a longer value is refused at config load instead of failing every accept.

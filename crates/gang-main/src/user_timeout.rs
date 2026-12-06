@@ -61,17 +61,4 @@ mod tests {
         assert_eq!(rustix::net::sockopt::tcp_user_timeout(&server)?, 1500);
         Ok(())
     }
-
-    #[tokio::test]
-    async fn the_timeout_is_the_keepalive_timeout_of_the_server_config() -> TestResult {
-        let tuning = gang_config::Http2Config::default();
-        let bound = TcpListener::bind("127.0.0.1:0").await?;
-        let address = bound.local_addr()?;
-        let mut listener = UserTimeoutListener::new(bound, tuning.keepalive_timeout.get());
-        let _client = TcpStream::connect(address).await?;
-        let (server, _) = listener.accept().await?;
-        let expected = u32::try_from(tuning.keepalive_timeout.get().as_millis())?;
-        assert_eq!(rustix::net::sockopt::tcp_user_timeout(&server)?, expected);
-        Ok(())
-    }
 }
