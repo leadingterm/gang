@@ -54,6 +54,7 @@ mod s3_chunks;
 mod s3_existence;
 mod s3_store;
 mod s3_uploads;
+mod upload_budget;
 
 mod scratch;
 mod signer;
@@ -82,9 +83,9 @@ mod warm_scenarios;
 pub use cache::S3Cache;
 pub use config::{
     AwsConfig, AwsFleetOptions, Capacity, CooldownPolicy, KmsSignerConfig, RetrySpotAfter,
-    S3CacheConfig, S3Chunking, S3Compression, S3Tuning, SinglePutMax, SinglePutMaxError,
-    SpotFallback, UsageInterval, UsageIntervalError, WorkloadTokenAlgorithm, WorkloadTokenConfig,
-    WorkloadTokenTtl,
+    S3CacheConfig, S3Chunking, S3Compression, S3Tuning, S3TuningError, SinglePutMax,
+    SinglePutMaxError, SpotFallback, UsageInterval, UsageIntervalError, WorkloadTokenAlgorithm,
+    WorkloadTokenConfig, WorkloadTokenTtl,
 };
 pub use emf::EmfExporter;
 pub use errors::{AwsError, ScratchError};

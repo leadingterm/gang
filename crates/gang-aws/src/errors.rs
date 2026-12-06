@@ -93,15 +93,14 @@ pub enum AwsError {
         /// Configured `min_remaining_lifetime` margin.
         min_remaining_lifetime: Duration,
     },
-    /// A multipart part is larger than the whole multipart buffer budget, so no upload of the
-    /// blob could ever acquire it.
-    #[error("a {part_size}B multipart part exceeds the {budget}B multipart buffer budget")]
-    #[fix("raise cache.s3.tuning.multipart_buffer_bytes to at least {part_size}B")]
+    /// An upload needs more buffer than the whole upload budget, so no wait could satisfy it.
+    #[error("an upload needs {required}B of buffer, more than the {budget}B upload buffer budget")]
+    #[fix("raise cache.s3.tuning.upload_buffer_bytes to at least {required}B")]
     #[failure(config)]
-    MultipartBudget {
-        /// Size of the part the upload needs.
-        part_size: u64,
-        /// Configured `multipart_buffer_bytes`.
+    UploadBuffer {
+        /// What the upload holds at once.
+        required: u64,
+        /// Configured `upload_buffer_bytes`.
         budget: u64,
     },
     /// The scratch volume is not usable.

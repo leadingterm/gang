@@ -7,8 +7,9 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
+use gang_aws::S3CacheConfig;
 use gang_config::{ClientSecretSource, Document, Transport};
-use gang_types::ClientSecret;
+use gang_types::{Bytes, ClientSecret, MemorySettings as _};
 
 use crate::config_file::LoadedConfig;
 use crate::errors::MainError;
@@ -108,6 +109,7 @@ fn checked_in_configs_are_present() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
 #[test]
 fn checked_in_configs_load_through_the_composed_plugins() -> Result<(), Box<dyn Error>> {
     let mut failures = Vec::new();
@@ -138,6 +140,7 @@ fn checked_in_configs_load_through_the_composed_plugins() -> Result<(), Box<dyn 
     );
     Ok(())
 }
+
 #[test]
 fn aws_mutation_deadline_must_fit_between_renewal_and_lapse() -> Result<(), Box<dyn Error>> {
     let original = checked_in_configs()?
@@ -224,15 +227,25 @@ fn a_dropped_or_corrupted_secret_fails_the_round_trip() -> Result<(), Box<dyn Er
 
 /// The deployment module's plan-time check of the controller task's memory reads `memory.json`;
 /// it must state the defaults the production example (`gang.aws.toml`) declares at startup: every
-/// declared budget but the transport budget, which the module renders from its own variable, and
-/// the unbudgeted reserve.
+/// declared budget the module does not render from a variable of its own, and the unbudgeted
+/// reserve. Those it renders (the transport budget, and the S3 cache's small-blob and upload
+/// budgets) must default to what the controller defaults to, so a module that sets none of them
+/// declares what the controller does.
 #[test]
 fn terraform_memory_json_renders_the_declared_defaults() -> Result<(), Box<dyn Error>> {
     let loaded = LoadedConfig::load(&checked_in_config("gang.aws.toml")?)?;
     let declared = loaded.config.declared_memory();
-    let other = declared.total().get() - declared.transport.get();
+    let s3: S3CacheConfig = serde_json::from_value(serde_json::json!({
+        "region": "eu-north-1", "bucket": "example-gang-cache"
+    }))?;
+    let small = s3.tuning.small_blob_cache_bytes;
+    let upload = s3.tuning.upload_buffer_bytes.get();
+    let existence = s3.declared_memory().get() - small.get() - upload.get();
     let expected = format!(
-        "{{\n  \"other_declared_defaults_bytes\": {other},\n  \"unbudgeted_memory_reserve_bytes\": {}\n}}\n",
+        "{{\n  \"max_inflight_blob_bytes\": {},\n  \"history_memory_budget\": {},\n  \"retained_operations_memory_budget\": {},\n  \"existence_cache_bytes\": {existence},\n  \"unbudgeted_memory_reserve\": {}\n}}\n",
+        declared.inflight_blobs.get(),
+        declared.history.get(),
+        declared.retained_operations.get(),
         loaded.config.server.unbudgeted_memory_reserve.as_u64(),
     );
     assert_eq!(
@@ -240,6 +253,16 @@ fn terraform_memory_json_renders_the_declared_defaults() -> Result<(), Box<dyn E
         expected,
         "memory.json must render these constants"
     );
+    // The module's `s3_cache_memory` defaults, 256 MiB each, are pinned by its own contract test.
+    assert_eq!(
+        (small, upload),
+        (Bytes::mib(256), Bytes::mib(256)),
+        "the controller's S3 cache defaults moved: update the module's s3_cache_memory defaults"
+    );
+    assert_eq!(
+        declared.plugins,
+        s3.declared_memory(),
+        "gang.aws.toml declares no controller-side memory besides the S3 cache"
+    );
     Ok(())
 }
-

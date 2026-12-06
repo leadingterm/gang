@@ -7,8 +7,8 @@ use crate::MemoryBudgetError;
 /// Every memory budget a controller configuration declares, by owner. The only list of them:
 /// a new budget joins [`DeclaredMemory::total`] or it is unproven.
 ///
-/// Structures bounded by a count rather than by bytes (build observations, existence entries,
-/// connection state) are not listed; `[server] unbudgeted_memory_reserve` covers them.
+/// Structures bounded by a count that no plugin turns into bytes (build observations, connection
+/// state) are not listed; `[server] unbudgeted_memory_reserve` covers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeclaredMemory {
     /// `[server.http2] transport_memory_budget`: receive windows of both listeners.
