@@ -72,7 +72,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require(deps == [] and scope == "github.event_name == '\''merge_group'\''" and ."timeout-minutes" == 55; "queue workspace producers must be bounded and queue-only")
   | require([.strategy.matrix.include[] | [.arch, ."cache-job", ."public-runner"]] == [["x86","linux-x86_64","ubuntu-24.04"],["arm","linux-arm64","ubuntu-24.04-arm"]]; "queue must seed both native architectures")
   | require([.steps[] | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "queue seeds must check out the same SHA")
-  | require([.steps[] | select(.uses == "./.github/actions/setup-bazel" and .if == null) | .with] == [{"cache-job":"${{ matrix.cache-job }}","restore-only":"true","lookup-only":"true"}]; "queue seeds must look up the fastbuild baseline without publishing")
+  | require([.steps[] | select(.uses == "./.github/actions/setup-bazel" and .if == null) | .with] == [{"cache-job":"${{ matrix.cache-job }}","restore-only":"true","lookup-only":"true","local-cpus":"4"}]; "queue seeds must use the native fastbuild slots and look up the baseline without publishing")
   | require([.steps[] | select(cold and .run == "bazel build //:gang" and ."timeout-minutes" == 45)] | length == 1; "build the fastbuild workspace only on a baseline miss")
   | require([.steps[] | select(cold and .run == "tools/ci-seeds.sh pack-workspace \"$ARCH\"" and .env.ARCH == "${{ matrix.arch }}" and ."timeout-minutes" == 4)] | length == 1; "queue must pack the architecture workspace seed")
   | workspace_seed("queue-workspace-${{ matrix.arch }}-${{ github.run_attempt }}")
@@ -95,7 +95,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | $jobs["nix-vm"] | require([.steps[]? | select(.run == "tools/lint.sh --nix-vm")] | length == 1; "Nix VM checks must run")
   | $jobs["cross-build"] | require([.steps[]? | select(.run? | strings | contains("bazel build") and contains("--platforms=@zig_sdk//libc_aware/platform:linux_amd64_musl") and contains("//:gang"))] | length == 1; "ARM-to-x86 cross-build must run")
   | $jobs["linux-arm64-checks"] | require([.steps[]? | select(.name == "Test" and (.run | contains("bazel test") and contains("static_binary_test") and contains("hold_signal_test") and contains("postgres_test")))] | length == 1; "native ARM boundary checks must run")
-  | $jobs["linux-x86_64-shards"] | require([.steps[]? | select(.name == "Select shard targets" and .run == "tools/ci-targets.sh --query --cache-probe | tools/ci-targets.sh \"$SHARD\" 4 > \"$RUNNER_TEMP/targets\"" and .env.SHARD == "${{ matrix.shard }}")] | length == 1; "x86 shard selection must use the full selector")
+  | $jobs["linux-x86_64-shards"] | require([.steps[]? | select(.name == "Select shard targets" and .run == "tools/ci-targets.sh --query --cache-probe | tools/ci-targets.sh --overrides tools/ci-queue-shards.tsv \"$SHARD\" 4 > \"$RUNNER_TEMP/targets\"" and .env.SHARD == "${{ matrix.shard }}")] | length == 1; "x86 shard selection must use the full selector and measured cost overrides")
   | $jobs["linux-x86_64-shards"] | require([.steps[]? | select(.name == "Test" and (.run | contains("bazel test") and contains("--target_pattern_file=\"$RUNNER_TEMP/targets\"")))] | length == 1; "x86 shard tests must execute selected targets")
   | $jobs["release-validation"]
   | require(.steps[0].env.NEEDS_RESULTS == "${{ join(needs.*.result, '\'' '\'') }}"; "release validation must receive every dependency result")
