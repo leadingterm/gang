@@ -740,7 +740,7 @@ run "renders_gang_toml_for_every_fleet" {
   }
 
   assert {
-    condition     = can(regex("(?s)name = \"gang-worker-x86-64\"[^\\[]*\\[fleets\\.options\\][^\\[]*capacity = \"spot\"", output.gang_toml)) && can(regex("(?s)name = \"gang-worker-aarch64\"[^\\[]*\\[fleets\\.options\\][^\\[]*capacity = \"on-demand\"", output.gang_toml))
+    condition     = can(regex("(?s)name = \"gang-worker-x86-64\".*?\\[fleets\\.options\\]\ncapacity = \"spot\"", output.gang_toml)) && can(regex("(?s)name = \"gang-worker-aarch64\".*?\\[fleets\\.options\\]\ncapacity = \"on-demand\"", output.gang_toml))
     error_message = "Each fleet's [fleets.options] must carry its capacity."
   }
 
