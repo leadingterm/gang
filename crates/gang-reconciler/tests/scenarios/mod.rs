@@ -1259,6 +1259,61 @@ fn disconnected_replacement_terminates_after_connection_grace_without_rebuying()
     Ok(())
 }
 
+#[test]
+fn replacing_cordon_covers_every_connection_of_the_physical_instance() -> TestResult {
+    for (old_running, current_running) in [(1, 0), (0, 1), (1, 1)] {
+        let mut policy = policy()?;
+        policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+        let mut h = Harness::with_policy(policy);
+        h.settle_term()?;
+        serve(&mut h, "local-old", secs(60))?;
+        h.set_running("local-old", old_running)?;
+        let mut current = renewed(&h.snapshot.workers[0], 1)?;
+        current.running_actions = current_running;
+        h.snapshot.workers.push(current);
+        h.set_draining("local-old", true)?;
+        h.snapshot.cordons[0].replacing = true;
+
+        let plan = h.run();
+        let steps = changes(&plan);
+        assert!(
+            steps.contains(&Change::Scale(X86, 1, 2, NeedCause::Demand)),
+            "expected one replacement for the physical instance: {plan:?}"
+        );
+        assert!(h.snapshot.workers.iter().all(|worker| worker.draining));
+        assert!(h.snapshot.cordons[0].replacing);
+        let outlook = h.outlook(X86)?;
+        assert_eq!(outlook.workers.running, old_running + current_running);
+        assert_eq!(
+            outlook.demand.actions(),
+            u64::from(old_running + current_running)
+        );
+        assert_eq!(outlook.needed, 1);
+        assert!(
+            !steps
+                .iter()
+                .any(|change| matches!(change, Change::Cancel(..) | Change::Terminate(..))),
+            "busy replacement must keep draining: {plan:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn idle_replacing_instance_is_destroyed() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "local-old", secs(60))?;
+    h.set_draining("local-old", true)?;
+    h.snapshot.cordons[0].replacing = true;
+
+    let retirement = h.run();
+    assert_termination_mode(&retirement, "local-old", TerminationMode::Replace);
+    Ok(())
+}
+
 fn serve(h: &mut Harness, name: &str, launched_ago: Duration) -> TestResult {
     let desired = h.supply(X86)?.desired;
     h.launch(X86, name, InstanceLifecycle::InService, launched_ago)?;
