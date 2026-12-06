@@ -1175,26 +1175,37 @@ mod harness {
             self.verify_hold_releases(context);
         }
 
-        /// A hold present before this step may only vanish through a release counted under a
-        /// reason that frees its worker.
+        /// Whether the hold `head` had on `worker` before this step still stands.
+        fn holds(&self, fleet: usize, head: QueueKey, worker: WorkerKey) -> bool {
+            self.scheduler
+                .queue()
+                .headrooms(fleet)
+                .any(|hold| hold == (head, worker))
+        }
+
+        /// Every hold present before this step that is gone after it needs its own release,
+        /// counted under a reason that frees its worker: per tier, the step counts at least as
+        /// many such releases as holds of that tier vanished across all fleets.
         fn verify_hold_releases(&self, context: &str) {
+            let mut vanished = [0_u64; PriorityTier::DISPATCH_ORDER.len()];
             for (&worker, before) in &self.pre_workers {
                 let Some(head) = before.held_head else {
                     continue;
                 };
-                let kept = self
-                    .scheduler
-                    .queue()
-                    .headrooms(before.fleet)
-                    .any(|hold| hold == (head, worker));
-                let tier = PriorityTier::from_priority(head.priority.0);
-                assert!(
-                    kept || self.step_releases[tier.dispatch_index()] > 0,
-                    "seed={} step={} ({context}): the hold of {head:?} on {worker:?} vanished without a release",
-                    self.seed,
-                    self.step
-                );
+                if !self.holds(before.fleet, head, worker) {
+                    vanished[PriorityTier::from_priority(head.priority.0).dispatch_index()] += 1;
+                }
             }
+            assert!(
+                vanished
+                    .iter()
+                    .zip(self.step_releases)
+                    .all(|(&vanished, released)| vanished <= released),
+                "seed={} step={} ({context}): holds vanished {vanished:?} beyond releases {:?}",
+                self.seed,
+                self.step,
+                self.step_releases
+            );
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1284,8 +1295,8 @@ mod harness {
         /// Judges an assignment to a worker held before this step, so a hold released and retaken
         /// inside one scan cannot hide a refill. The holder and higher tiers pass, a speculative
         /// fill must end inside its shadow, and a singleton hold yields to lower tiers. Any other
-        /// refill needs this step to have released a hold of the holder's tier for a reason that
-        /// frees its worker.
+        /// refill needs that very hold to be gone after the step; `verify_hold_releases` then
+        /// requires a counted release for it.
         fn verify_held_assignment(
             &self,
             worker: WorkerKey,
@@ -1311,13 +1322,17 @@ mod harness {
             if operation == head.key || tier > held_tier || speculative {
                 return;
             }
-            // Tier credit is not observable here. A step only lowers a fleet's drainable count
-            // after its placement decisions, so every singleton yield sees at most one.
+            // Tier credit is not observable here, and the yield depends on the fleet at placement
+            // time, which the step's own event (a loss, a cordon) may already have shrunk: the
+            // pre-step count rejects such yields. After placement a step only lowers the count (a
+            // single-use worker that takes an attempt stops draining), so the post-step count
+            // never rejects a yield; it can excuse one only when such a worker in the same fleet
+            // was assigned later in the step.
             if tier < held_tier && self.scheduler.workers().drainable_workers(before.fleet) <= 1 {
                 return;
             }
             assert!(
-                self.step_releases[held_tier.dispatch_index()] > 0,
+                !self.holds(before.fleet, head, worker),
                 "seed={} step={} ({context}): {operation:?} refilled {worker:?} held by {head:?} before the step",
                 self.seed,
                 self.step
