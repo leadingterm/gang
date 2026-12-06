@@ -172,12 +172,11 @@ def opentofu_module_tests(deps = [], expectations = {}, root_overlays = []):
         expectations: Optional JSON label of test expectations per test file, keyed by its package-relative path.
         root_overlays: New test-only configuration runfiles installed only in the staged root.
     """
-    if not native.existing_rule("sources"):
-        native.filegroup(
-            name = "sources",
-            srcs = native.glob(["*.tf"]) + native.glob(["*.tftpl", "*.json"], allow_empty = True),
-            visibility = ["//visibility:public"],
-        )
+    native.filegroup(
+        name = "sources",
+        srcs = native.glob(["*.tf"]) + native.glob(["*.tftpl", "*.json"], allow_empty = True),
+        visibility = ["//visibility:public"],
+    )
     files = sorted(native.glob(["*.tftest.hcl", "tests/*.tftest.hcl"], allow_empty = True))
     if not files:
         fail("no *.tftest.hcl file in " + native.package_name())
