@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
 use gang_config::ActionsConfig;
-use gang_spi::{AttemptAttribution, AttemptOutcome, ExecutionTimes};
+use gang_spi::{AttemptAttribution, AttemptOutcome, ExecutionTimes, Phase};
 use gang_types::{
     ActionResources, AttemptId, Bytes, Digest, NonZeroBytes, OperationName, WorkerId,
 };
@@ -289,6 +289,9 @@ pub struct Attempt {
     pub phase: AttemptPhase,
     /// Monotonic and wall-clock time when the attempt was dispatched.
     pub dispatched_at: Now,
+    /// Queue entry this attempt was dispatched from, captured at dispatch so a later requeue of
+    /// the operation does not move it.
+    pub queued_at: Now,
     /// Monotonic deadline for receiving `Accept`/`Decline`.
     pub ack_deadline: Tick,
     /// Monotonic deadline for execution, replaced by the completion deadline at `Executed`.
@@ -324,6 +327,21 @@ pub struct AttemptUsageUpdate {
 }
 
 impl Attempt {
+    /// Fills the queue and whole-attempt phases of `times` from this attempt's own queue entry.
+    #[must_use]
+    pub fn with_queue_phases(
+        &self,
+        mut times: ExecutionTimes,
+        finished_at: Timestamp,
+    ) -> ExecutionTimes {
+        let queued_at = self.queued_at.wall;
+        if queued_at <= self.dispatched_at.wall {
+            times.queued = Phase::reported(queued_at, self.dispatched_at.wall);
+            times.whole = Phase::reported(queued_at, finished_at);
+        }
+        times
+    }
+
     /// Returns `true` while this attempt still owns the operation's lifecycle outcome.
     #[must_use]
     pub const fn owns_operation(&self) -> bool {
@@ -621,7 +639,7 @@ impl Attempts {
                 dispatched_at: attempt.dispatched_at.wall,
                 accepted_at: attempt.accepted_at.map(|accepted| accepted.wall),
                 finished_at,
-                times: ExecutionTimes::default(),
+                times: attempt.with_queue_phases(ExecutionTimes::default(), finished_at),
                 outcome,
                 input_fetch: None,
             },
@@ -763,6 +781,7 @@ impl Attempts {
             },
             phase: AttemptPhase::Offered,
             dispatched_at: now,
+            queued_at: assignment.queued_at,
             ack_deadline: now.tick + ack_timeout,
             attempt_deadline: now.tick + attempt_budget,
             deadline_wall: now.wall + attempt_budget,
@@ -2519,6 +2538,33 @@ mod tests {
         );
         assert_eq!(operation.stage, OperationStage::Queued);
         assert_eq!(operation.retry_counts.worker_loss, 0);
+        let retry =
+            place_operation(op, &mut env.ops, &mut env.queue, &mut env.workers).expect("re-place");
+        let retry_key = env
+            .attempts
+            .dispatch(
+                retry,
+                AttemptId::from_random_bytes([44; 16]),
+                now(20),
+                Duration::from_secs(10),
+                Duration::from_mins(10),
+            )
+            .expect("redispatch");
+        let retry = env.attempts.get(retry_key).expect("retry attempt");
+        assert_eq!(
+            retry.queued_at,
+            now(13),
+            "the retry's monotonic and wall queue entry are the requeue pair"
+        );
+        assert_eq!(
+            retry.with_queue_phases(ExecutionTimes::default(), now(30).wall),
+            ExecutionTimes {
+                queued: Phase::reported(now(13).wall, now(20).wall),
+                whole: Phase::reported(now(13).wall, now(30).wall),
+                ..ExecutionTimes::default()
+            },
+            "the retry's queue phase starts at the requeue"
+        );
     }
 
     fn dispatch_test_backfill(
