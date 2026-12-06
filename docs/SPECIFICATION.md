@@ -1239,6 +1239,7 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.scheduler.cpu.reserved` | Gauge | Count | `fleet` | CPU millicores reserved in the fleet's worker ledgers (the dashboard's worker `reserved.cpuMillicores`, summed). |
 | `gang.scheduler.cpu.observed` | Gauge | Count | `fleet` | CPU millicores measured in use across the fleet's workers: the all-tier pool reading of each worker's latest load sample (the dashboard's background `cpuAdmission` reading), not a sum over tiers. Workers without a fresh sample contribute nothing, so this is a lower bound while any worker is unsampled. |
 | `gang.scheduler.cpu.capacity` | Gauge | Count | `fleet` | Physical CPU millicores of the fleet's connected workers; a worker that times out or disconnects leaves the sum. |
+| `gang.scheduler.backfill.assignments` | Counter | Count | `kind` | Backfill placements, `extra` or `speculative`. |
 | `gang.scheduler.backfill.preemptions` | Counter | Count | `reason` | Speculative leases revoked, `shadow` or `ack_timeout`. |
 | `gang.scheduler.backfill.wasted_cpu` | Counter | Seconds | — | Measured CPU time of discarded speculative attempts. |
 | `gang.scheduler.backfill.head_wait` | Histogram | Seconds | — | Queue residence of a held head before dispatch. |
