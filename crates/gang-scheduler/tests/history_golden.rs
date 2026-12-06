@@ -49,7 +49,7 @@ const TARGET_DURATION_ID: [u8; 32] = [
     232, 90, 224, 3, 223, 92, 156, 195, 139, 31, 147, 217,
 ];
 
-const TARGET_DURATION_BODY: &[u8] = br#"{"version":1,"sampler_generation":3,"window_ms":172800000,"key":{"Target":{"mnemonic":"CppCompile","target":"//app:bin"}},"entry":{"period":2,"current":{"sum_ms":1200,"count":1},"previous":{"sum_ms":0,"count":0},"last_seen_ms":172800000}}"#;
+const TARGET_DURATION_BODY: &[u8] = br#"{"version":1,"sampler_generation":2,"window_ms":172800000,"key":{"Target":{"mnemonic":"CppCompile","target":"//app:bin"}},"entry":{"period":2,"current":{"sum_ms":1200,"count":1},"previous":{"sum_ms":0,"count":0},"last_seen_ms":172800000}}"#;
 
 fn make_histories(percentile: u8) -> Histories {
     let window = HistoryWindow::from_units(2);

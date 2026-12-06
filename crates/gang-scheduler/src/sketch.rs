@@ -28,8 +28,9 @@ const CPU_BASE_MILLICORES: u64 = 250;
 /// one saturating bucket.
 pub const CPU_HIST_BUCKETS: usize = 43;
 
-/// Sampler generation carried in snapshots and v1 persisted records.
-pub const SAMPLER_GENERATION: u32 = 3;
+/// Generation of the resource-history sampler carried in resource snapshots and records; a
+/// mismatch discards the stored resource history. Duration history has its own generation.
+pub const RESOURCE_GENERATION: u32 = 3;
 
 /// Fixed byte charge for an entry and its map/`Arc` bookkeeping.
 pub const ENTRY_BYTES: u64 = (size_of::<Entry>() + size_of::<SketchKey>() + 160 + 256) as u64;
@@ -344,7 +345,7 @@ pub enum SketchError {
         /// Version byte found in the header.
         version: u8,
     },
-    /// The sampler generation does not match [`SAMPLER_GENERATION`].
+    /// The sampler generation does not match [`RESOURCE_GENERATION`].
     #[error(
         "resource sketch snapshot: incompatible sampler generation {found} (expected {expected})"
     )]
@@ -1430,7 +1431,7 @@ impl ResourceSketch {
             }
         }
         Snapshot {
-            sampler_generation: SAMPLER_GENERATION,
+            sampler_generation: RESOURCE_GENERATION,
             written_at_s: now_s,
             entries,
         }
@@ -1448,7 +1449,7 @@ impl ResourceSketch {
         let limit = self.snapshot_byte_limit();
         let mut bytes = Vec::with_capacity(usize::try_from(limit).unwrap_or(usize::MAX));
         let header = Snapshot {
-            sampler_generation: SAMPLER_GENERATION,
+            sampler_generation: RESOURCE_GENERATION,
             written_at_s: now_s,
             entries: Vec::new(),
         }
@@ -1490,12 +1491,12 @@ impl ResourceSketch {
     /// # Errors
     ///
     /// Returns [`SketchError::IncompatibleSampler`] if `snapshot.sampler_generation` does not
-    /// match [`SAMPLER_GENERATION`].
+    /// match [`RESOURCE_GENERATION`].
     pub fn load(&mut self, snapshot: Snapshot, now_s: u64) -> Result<usize, SketchError> {
-        if snapshot.sampler_generation != SAMPLER_GENERATION {
+        if snapshot.sampler_generation != RESOURCE_GENERATION {
             return Err(SketchError::IncompatibleSampler {
                 found: snapshot.sampler_generation,
-                expected: SAMPLER_GENERATION,
+                expected: RESOURCE_GENERATION,
             });
         }
         let cutoff = now_s.saturating_sub(self.window_s());
@@ -1903,10 +1904,10 @@ impl Snapshot {
     /// Returns [`SketchError`] if the header is invalid or the sampler generation mismatches.
     pub fn compatible_written_at(bytes: &[u8]) -> Result<u64, SketchError> {
         let (generation, written_at) = Self::read_header(&mut Reader { bytes, at: 0 })?;
-        if generation != SAMPLER_GENERATION {
+        if generation != RESOURCE_GENERATION {
             return Err(SketchError::IncompatibleSampler {
                 found: generation,
-                expected: SAMPLER_GENERATION,
+                expected: RESOURCE_GENERATION,
             });
         }
         Ok(written_at)
@@ -2439,7 +2440,7 @@ mod tests {
             Snapshot::compatible_written_at(&old_generation),
             Err(SketchError::IncompatibleSampler {
                 found: 2,
-                expected: SAMPLER_GENERATION
+                expected: RESOURCE_GENERATION
             })
         );
     }

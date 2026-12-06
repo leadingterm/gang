@@ -11,7 +11,7 @@ use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind};
 use gang_types::Digest;
 
 use crate::durations::ActionDurations;
-use crate::sketch::{ResourceSketch, SAMPLER_GENERATION, SketchError, SketchKey, Snapshot};
+use crate::sketch::{RESOURCE_GENERATION, ResourceSketch, SketchError, SketchKey, Snapshot};
 
 const VERSION: u8 = 1;
 const HISTORY_KEY_DOMAIN: &[u8] = b"gang-learned-history-key-v1\0";
@@ -122,7 +122,7 @@ impl Histories {
             let record_key = resource_key(&key);
             let written_at_s = entry.last_seen_s;
             let snapshot = Snapshot {
-                sampler_generation: SAMPLER_GENERATION,
+                sampler_generation: RESOURCE_GENERATION,
                 written_at_s,
                 entries: vec![(key, entry)],
             };
@@ -166,7 +166,7 @@ impl Histories {
             let Ok(mut snapshot) = Snapshot::decode(&record.body[9..], 1) else {
                 continue;
             };
-            if snapshot.sampler_generation != SAMPLER_GENERATION || snapshot.entries.len() != 1 {
+            if snapshot.sampler_generation != RESOURCE_GENERATION || snapshot.entries.len() != 1 {
                 continue;
             }
             let (key, entry) = snapshot.entries.remove(0);
@@ -186,7 +186,7 @@ impl Histories {
         self.resource.clear();
         entries.sort_by_key(|(_, entry)| entry.last_seen_s);
         let snapshot = Snapshot {
-            sampler_generation: SAMPLER_GENERATION,
+            sampler_generation: RESOURCE_GENERATION,
             written_at_s: 0,
             entries,
         };

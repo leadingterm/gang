@@ -91,8 +91,8 @@ pub use scheduler::{
 pub use sketch::{
     Budget, CPU_HIST_BUCKETS, CpuHist, DEFAULT_HEADROOM_PERCENT, DEFAULT_MEMORY_BUDGET_BYTES,
     DEFAULT_WINDOW_DAYS, ENTRY_BYTES, Entry, Family, HIST_BUCKETS, Half, HintRow, Hist,
-    Observation, PROBATION_ENTRY_BYTES, Policy, ResourceSketch, SAMPLER_GENERATION, SHARDS, Shaped,
-    SizeClass, SketchError, SketchKey, Snapshot, Stats,
+    Observation, PROBATION_ENTRY_BYTES, Policy, RESOURCE_GENERATION, ResourceSketch, SHARDS,
+    Shaped, SizeClass, SketchError, SketchKey, Snapshot, Stats,
 };
 pub use snapshot::{fill_snapshot, project_snapshot};
 pub use timers::{DueTimer, TimerEffects, TimerKind, TimerQueue, TimerSubject, on_timer};
