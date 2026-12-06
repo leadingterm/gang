@@ -121,17 +121,12 @@ jobs:
       - name: Pack the cold workspace seed
         if: env.BAZEL_BASELINE_KEY == ''
         timeout-minutes: 4
-        run: |
-          bazel shutdown
-          staging="$RUNNER_TEMP/preflight-working-set"
-          tools/ci-cache.sh export "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" 0 "$staging"
-          limit=$(yq -er '.jobs.promote.strategy.matrix.include[] | select(."cache-set" == "x86") | ."snapshot-budget"' .github/workflows/cache-promotion.yml)
-          tools/ci-cache.sh limit "$staging" "$limit" "$RUNNER_TEMP/preflight-working-set.tar.zst"
+        run: tools/ci-seeds.sh pack-workspace x86
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.BAZEL_BASELINE_KEY == ''
         with:
           name: preflight-workspace-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/preflight-working-set.tar.zst
+          path: ${{ runner.temp }}/workspace-working-set.tar.zst
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -164,20 +159,9 @@ jobs:
         env:
           PHASE: ${{ matrix.phase }}
         run: |
-          snapshot="$RUNNER_TEMP/seeds/workspace/files"
-          mkdir "$snapshot"
-          tar --zstd --extract --no-same-owner --no-same-permissions -C "$snapshot" -f "$RUNNER_TEMP/seeds/workspace/preflight-working-set.tar.zst"
-          if [[ $PHASE == checks-fixtures ]]; then
-            tofu="$RUNNER_TEMP/seeds/tofu/files"
-            mkdir "$tofu"
-            tar --zstd --extract --no-same-owner --no-same-permissions -C "$tofu" -f "$RUNNER_TEMP/seeds/tofu/preflight-dependencies.tar.zst"
-            tools/ci-cache.sh merge "$BAZEL_CACHE_SNAPSHOT" "$snapshot" "$tofu"
-            snapshot=$BAZEL_CACHE_SNAPSHOT
-          fi
-          tools/ci-cache.sh manifest "$snapshot/disk" "$snapshot/repository" > "$RUNNER_TEMP/seed-manifest"
-          tools/ci-cache.sh counts "$RUNNER_TEMP/seed-manifest"
-          mv -T "$snapshot/disk" "$BAZEL_DISK_CACHE"
-          if [[ -d $snapshot/repository ]]; then mv -T "$snapshot/repository" "$BAZEL_REPOSITORY_CACHE"; fi
+          extra=()
+          if [[ $PHASE == checks-fixtures ]]; then extra=(tofu); fi
+          tools/ci-seeds.sh install-workspace "${extra[@]}"
       - name: Run PR preflight
         timeout-minutes: 24
         env:

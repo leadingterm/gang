@@ -70,5 +70,33 @@ case ${1-} in
       tools/CacheDigests.java "$2" "${targets[@]}" | tee "$seed_root/binary-digests"
     awk -F '\t' '$4 != "true" { print "::error::Seeded Rust action missed: " $1; failed=1 } END { exit failed }' "$seed_root/binary-digests"
     ;;
-  *) echo 'usage: ci-seeds.sh {build SEED|restore SEED...|verify EXECUTION_LOG}' >&2; exit 2 ;;
+  pack-workspace)
+    (( $# == 2 )) || exit 2
+    case $2 in x86|arm) ;; *) exit 2 ;; esac
+    bazel shutdown
+    staging="$RUNNER_TEMP/workspace-working-set"
+    "$cache" export "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE" 0 "$staging"
+    limit=$(yq -er '.jobs.promote.strategy.matrix.include[] | select(."cache-set" == "'"$2"'") | ."snapshot-budget"' .github/workflows/cache-promotion.yml)
+    "$cache" limit "$staging" "$limit" "$RUNNER_TEMP/workspace-working-set.tar.zst"
+    ;;
+  install-workspace)
+    (( $# <= 2 )) || exit 2
+    snapshot="$RUNNER_TEMP/seeds/workspace/files"
+    mkdir "$snapshot"
+    tar --zstd --extract --no-same-owner --no-same-permissions -C "$snapshot" -f "$RUNNER_TEMP/seeds/workspace/workspace-working-set.tar.zst"
+    if (( $# == 2 )); then
+      [[ $2 == tofu ]] || exit 2
+      tofu="$RUNNER_TEMP/seeds/tofu/files"
+      mkdir "$tofu"
+      tar --zstd --extract --no-same-owner --no-same-permissions -C "$tofu" -f "$RUNNER_TEMP/seeds/tofu/preflight-dependencies.tar.zst"
+      "$cache" merge "$BAZEL_CACHE_SNAPSHOT" "$snapshot" "$tofu"
+      snapshot=$BAZEL_CACHE_SNAPSHOT
+    fi
+    "$cache" manifest "$snapshot/disk" "$snapshot/repository" > "$RUNNER_TEMP/seed-manifest"
+    printf 'Workspace seed entries: '
+    "$cache" counts "$RUNNER_TEMP/seed-manifest"
+    mv -T "$snapshot/disk" "$BAZEL_DISK_CACHE"
+    if [[ -d $snapshot/repository ]]; then mv -T "$snapshot/repository" "$BAZEL_REPOSITORY_CACHE"; fi
+    ;;
+  *) echo 'usage: ci-seeds.sh {build SEED|restore SEED...|verify EXECUTION_LOG|pack-workspace x86|arm|install-workspace [tofu]}' >&2; exit 2 ;;
 esac

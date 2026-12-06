@@ -48,3 +48,10 @@ if grep -qxF "./disk/ac/00/$COMMON_KEY" "$scratch/delta"; then
   echo 'SDK seed republished a shared action' >&2
   exit 1
 fi
+"$script_dir/ci-seeds.sh" pack-workspace x86
+mkdir -p "$RUNNER_TEMP/seeds/workspace"
+mv "$RUNNER_TEMP/workspace-working-set.tar.zst" "$RUNNER_TEMP/seeds/workspace/"
+rm -r "$BAZEL_DISK_CACHE" "$BAZEL_REPOSITORY_CACHE"
+"$script_dir/ci-seeds.sh" install-workspace
+grep -qxF 'shared action' "$BAZEL_DISK_CACHE/ac/00/$COMMON_KEY"
+grep -qxF 'sdk action' "$BAZEL_DISK_CACHE/ac/00/$SDK_KEY"
