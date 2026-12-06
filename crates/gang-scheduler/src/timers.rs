@@ -134,12 +134,6 @@ impl TimerQueue {
         });
     }
 
-    /// Returns whether a timer is armed for `subject`.
-    #[must_use]
-    pub fn is_armed(&self, subject: TimerSubject) -> bool {
-        self.active.contains_key(&subject)
-    }
-
     /// Disarms any active timer for `subject`, returning `true` if one was armed.
     pub fn disarm(&mut self, subject: TimerSubject) -> bool {
         let Some((deadline, seq)) = self.active.remove(&subject) else {

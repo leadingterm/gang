@@ -519,6 +519,14 @@ fn rootfs_status(
     )
 }
 
+/// `INVALID_ARGUMENT` for a request the admission refused, with the refusal's fix when it has one.
+pub(crate) fn refusal_status(message: &str, refusal: &gang_types::Refusal) -> Status {
+    Status::invalid_argument(match gang_types::Fix::fix(refusal) {
+        Some(fix) => format!("{message}; {fix}"),
+        None => message.to_owned(),
+    })
+}
+
 fn map_execute_error(error: &ControllerExecuteError, service_domain: Option<&str>) -> Status {
     match error {
         ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Refused(
@@ -535,10 +543,7 @@ fn map_execute_error(error: &ControllerExecuteError, service_domain: Option<&str
         }
         ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Refused(
             refusal,
-        ))) => Status::invalid_argument(match gang_types::Fix::fix(refusal) {
-            Some(fix) => format!("{error}; {fix}"),
-            None => error.to_string(),
-        }),
+        ))) => refusal_status(&error.to_string(), refusal),
         ControllerExecuteError::Execute(ExecuteError::InvalidOperationName) => {
             Status::invalid_argument(error.to_string())
         }

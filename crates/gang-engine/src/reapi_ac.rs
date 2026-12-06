@@ -183,11 +183,12 @@ impl<C: ContentStore, A: ActionStore> ActionCache for ActionCacheService<C, A> {
                          only; build with --noremote_upload_local_results",
                     ));
                 }
-                ActionPin::Malformed(value) => {
-                    return Err(Status::invalid_argument(format!(
-                        "{} {value:?} is neither a rootfs identity nor a host assertion",
-                        gang_types::property::ACTION_ENVIRONMENT
-                    )));
+                ActionPin::Malformed(requested) => {
+                    let refusal = gang_types::Refusal::InvalidEnvironment { requested };
+                    return Err(crate::reapi_execution::refusal_status(
+                        &refusal.to_string(),
+                        &refusal,
+                    ));
                 }
             }
         }

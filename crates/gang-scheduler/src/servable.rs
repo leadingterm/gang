@@ -5,7 +5,7 @@ use gang_types::{ActionEnvironment, FleetSet};
 use crate::workers::WorkerRegistry;
 
 /// What each fleet can serve: the identity it is configured with, which it launches, and every
-/// identity its connected workers report.
+/// identity reported by a connected worker that is not being retired for good.
 ///
 /// During a rollout a fleet serves both its old and its new identity. An action pinned to an
 /// identity none of its candidate fleets serves can never run.

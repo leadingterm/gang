@@ -286,7 +286,11 @@ fn validated_request(
 fn requested_environment(
     properties: &BTreeMap<String, String>,
 ) -> Result<Option<ActionEnvironment>, Refusal> {
-    match ActionPin::classify(properties.get(property::ACTION_ENVIRONMENT).map(String::as_str)) {
+    match ActionPin::classify(
+        properties
+            .get(property::ACTION_ENVIRONMENT)
+            .map(String::as_str),
+    ) {
         ActionPin::Absent | ActionPin::Legacy => Ok(None),
         ActionPin::Pinned(environment) => Ok(Some(environment)),
         ActionPin::Malformed(requested) => Err(Refusal::InvalidEnvironment { requested }),

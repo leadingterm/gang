@@ -898,8 +898,7 @@ mod tests {
             build: None,
             target: None,
             mnemonic: None,
-            candidates: FleetSet::try_from_indices(candidates.iter().copied())
-                .expect("candidates"),
+            candidates: FleetSet::try_from_indices(candidates.iter().copied()).expect("candidates"),
             priority,
             environment: None,
             has_explicit_cpu_floor: false,

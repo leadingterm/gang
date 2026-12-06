@@ -628,14 +628,14 @@ mod tests {
             !workers
                 .get(peer_other_instance)
                 .expect("other")
-                .drain
+                .drain()
                 .blocks_assignment()
         );
         assert!(
             !workers
                 .get(peer_other_fleet)
                 .expect("beta")
-                .drain
+                .drain()
                 .blocks_assignment()
         );
         assert_eq!(snapshot(&cordons).len(), 1);
@@ -720,7 +720,13 @@ mod tests {
         workers.disconnect(worker);
         let next = register_worker(&mut workers, "alpha", "i-host", 2, WorkerProtocol::NativeV1);
         cordons.on_worker_registered(next, &mut workers);
-        assert!(workers.get(next).expect("reconnected").drain().is_cordoned());
+        assert!(
+            workers
+                .get(next)
+                .expect("reconnected")
+                .drain()
+                .is_cordoned()
+        );
         assert!(cordons.is_replacing(0, &host));
     }
 
@@ -759,7 +765,13 @@ mod tests {
             assert!(w.drain().is_draining());
             assert!(!w.is_available_for_dispatch());
         }
-        assert!(!workers.get(other).expect("other").drain().blocks_assignment());
+        assert!(
+            !workers
+                .get(other)
+                .expect("other")
+                .drain()
+                .blocks_assignment()
+        );
         assert!(cordons.is_replacing(0, &host));
         assert!(snapshot(&cordons)[0].replacing);
 
@@ -782,14 +794,14 @@ mod tests {
             workers
                 .get(reconnect)
                 .expect("reconnect")
-                .drain
+                .drain()
                 .is_cordoned()
         );
         assert!(
             workers
                 .get(reconnect)
                 .expect("reconnect")
-                .drain
+                .drain()
                 .is_draining()
         );
         assert!(cordons.is_replacing(0, &host));
