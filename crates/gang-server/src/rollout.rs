@@ -802,7 +802,11 @@ mod tests {
     fn exported(samples: &Measurements, reason: &str) -> Option<u64> {
         let mut last = None;
         for (value, attributes) in samples.0.lock().iter() {
-            assert_eq!(attributes.len(), 2, "not a {{fleet, reason}} series: {attributes:?}");
+            assert_eq!(
+                attributes.len(),
+                2,
+                "not a {{fleet, reason}} series: {attributes:?}"
+            );
             if attributes.contains(&KeyValue::new("reason", reason.to_owned())) {
                 last = Some(*value);
             }
