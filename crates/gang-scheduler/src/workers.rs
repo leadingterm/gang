@@ -513,6 +513,15 @@ impl Worker {
         self.flags.get(WorkerFlags::DISK_HOLD)
     }
 
+    /// Returns whether this worker can drain to an empty ledger for a headroom hold: it accepts
+    /// assignments, and a single-use worker has neither started nor retired its action.
+    pub(crate) fn can_drain(&self) -> bool {
+        !self.drain.blocks_assignment()
+            && self.is_compatible()
+            && (!self.is_single_use()
+                || (!self.is_single_use_exhausted() && self.inflight_attempts == 0))
+    }
+
     /// Returns `true` when the worker has an available concurrent attempt slot.
     #[must_use]
     pub fn has_inflight_slot(&self) -> bool {
@@ -761,6 +770,16 @@ impl WorkerRegistry {
     #[must_use]
     pub fn fleet_workers(&self, fleet: usize) -> &[WorkerKey] {
         self.by_fleet.get(fleet).map_or(&[], Vec::as_slice)
+    }
+
+    /// Counts the workers in `fleet` that can drain for a headroom hold.
+    #[must_use]
+    pub fn drainable_workers(&self, fleet: usize) -> usize {
+        self.fleet_workers(fleet)
+            .iter()
+            .filter_map(|&key| self.get(key))
+            .filter(|worker| worker.can_drain())
+            .count()
     }
 
     /// Borrows the [`InstanceState`] for `(fleet, instance)`, if present.
