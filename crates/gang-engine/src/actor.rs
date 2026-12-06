@@ -26,10 +26,10 @@ use gang_reapi::google::rpc::Code as RpcCode;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
 use gang_scheduler::{
-    AdmissionError, AdmissionRequest, AdmitError, CapacityError, Census, CompletedObservation,
-    CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError,
-    KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason, Scheduler,
-    SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
+    AdmissionError, AdmissionRequest, AdmitError, AttemptKey, CapacityError, Census,
+    CompletedObservation, CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit,
+    HandOffError, KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason,
+    Scheduler, SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
@@ -618,11 +618,6 @@ struct OperationShellMeta {
     inline: Option<InlineActionPayload>,
     timeout: Option<Duration>,
     attribution: Option<OperationAttribution>,
-    /// Wall-clock start of the queue phase of the attempt being recorded. Effects are applied
-    /// after the scheduler has already requeued the operation, so the scheduler's `queued_at`
-    /// can be newer than the attempt's queue entry; this advances only when the matching
-    /// queue-entry notification is applied.
-    last_queued_at: Timestamp,
 }
 
 /// Context queued alongside `Effect::AuditGateTier` during an `Execute` admission step.
@@ -1658,7 +1653,6 @@ impl<C: Clock> ControllerActor<C> {
                                     origin,
                                     inline,
                                     timeout,
-                                    last_queued_at: op.queued_since.wall,
                                     attribution: Some(OperationAttribution {
                                         name: op_name.clone(),
                                         action_digest,
@@ -1815,11 +1809,14 @@ impl<C: Clock> ControllerActor<C> {
             .pending_completion
             .as_ref()
             .and_then(|payload| payload.input_fetch);
-        let times = completion_phases(
-            started_at,
+        let times = attempt.with_queue_phases(
+            completion_phases(
+                started_at,
+                now.wall,
+                completed.execution_timestamps,
+                input_fetch,
+            ),
             now.wall,
-            completed.execution_timestamps,
-            input_fetch,
         );
         let outcome = completion_outcome(&completed.status, self.pending_completion.as_ref());
         self.record_attempt(
@@ -1837,11 +1834,11 @@ impl<C: Clock> ControllerActor<C> {
         );
     }
 
-    fn record_attempt(&mut self, operation: OperationKey, mut attempt: AttemptAttribution) {
-        let Some((attribution, queued_at)) = self
+    fn record_attempt(&mut self, operation: OperationKey, attempt: AttemptAttribution) {
+        let Some(attribution) = self
             .op_meta
             .get_mut(&operation)
-            .and_then(|meta| Some((meta.attribution.as_mut()?, meta.last_queued_at)))
+            .and_then(|meta| meta.attribution.as_mut())
         else {
             if let Some(attribution) = self.terminal_operations.attribution_mut(operation) {
                 merge_attempt_telemetry(attribution, &attempt);
@@ -1850,10 +1847,6 @@ impl<C: Clock> ControllerActor<C> {
         };
         if merge_attempt_telemetry(attribution, &attempt) {
             return;
-        }
-        if queued_at <= attempt.dispatched_at {
-            attempt.times.queued = Phase::reported(queued_at, attempt.dispatched_at);
-            attempt.times.whole = Phase::reported(queued_at, attempt.finished_at);
         }
         let limit = usize::try_from(self.scheduler.policy().actions.max_job_retries.get())
             .unwrap_or(usize::MAX)
@@ -1946,24 +1939,19 @@ impl<C: Clock> ControllerActor<C> {
         self.next_queue_sample = Some(now + SAMPLE_INTERVAL);
     }
 
-    /// Records the wait that ends with this assignment, measured from the latest queue entry.
-    fn record_queue_wait(
-        &self,
-        now: Now,
-        worker: WorkerKey,
-        operation: OperationKey,
-        priority: i32,
-    ) {
-        let (Some(worker), Some(operation)) = (
+    /// Records the wait that ends with this assignment, measured from the queue entry the
+    /// attempt was dispatched from.
+    fn record_queue_wait(&self, now: Now, worker: WorkerKey, attempt: AttemptKey, priority: i32) {
+        let (Some(worker), Some(attempt)) = (
             self.scheduler.workers().get(worker),
-            self.scheduler.operations().get(operation),
+            self.scheduler.attempts().get(attempt),
         ) else {
             return;
         };
         self.queue_metrics.record_wait(
             worker.fleet,
             gang_scheduler::PriorityTier::from_priority(priority),
-            now.tick.saturating_duration_since(operation.queued_at.tick),
+            now.tick.saturating_duration_since(attempt.queued_at.tick),
         );
     }
 
@@ -1971,6 +1959,7 @@ impl<C: Clock> ControllerActor<C> {
         match effect {
             Effect::AssignWorker {
                 worker,
+                attempt,
                 attempt_id,
                 operation,
                 cpu_weight,
@@ -1985,7 +1974,7 @@ impl<C: Clock> ControllerActor<C> {
                 if let Some(fill) = backfill {
                     self.record_backfill_assignment(fill);
                 }
-                self.record_queue_wait(now, worker, operation, priority);
+                self.record_queue_wait(now, worker, attempt, priority);
                 if let Some(assign) = self.build_assign(
                     &attempt_id,
                     operation,
@@ -2216,11 +2205,6 @@ impl<C: Clock> ControllerActor<C> {
                 }
             }
         } else if let Some(tx) = self.op_watches.get(&operation) {
-            if event.enters_queue()
-                && let Some(meta) = self.op_meta.get_mut(&operation)
-            {
-                meta.last_queued_at = now.wall;
-            }
             let current = tx.borrow();
             if current.update == event {
                 return;
