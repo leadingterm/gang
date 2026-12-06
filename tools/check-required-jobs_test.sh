@@ -184,14 +184,9 @@ done
 reset_fixtures
 yq -i 'del(.jobs.e2e-published-upgrades)' "$fixture"
 expect failure 'published upgrades job is required' "$guard" "$fixture" "$pr_fixture"
-for previous in v035 n1; do
-  reset_fixtures
-  previous="$previous" yq -i 'del(.jobs.e2e-published-upgrades.strategy.matrix.include[] | select(.previous == strenv(previous)))' "$fixture"
-  expect failure "published upgrades cannot drop $previous" "$guard" "$fixture" "$pr_fixture"
-done
 reset_fixtures
-yq -i '(.jobs.e2e-published-upgrades.strategy.matrix.include[] | select(.previous == "n1") | .scenario) = "rolling-upgrade"' "$fixture"
-expect failure 'the N-1 job runs the retirement qualification, not the rolling upgrade' "$guard" "$fixture" "$pr_fixture"
+yq -i 'del(.jobs.e2e-published-upgrades.strategy.matrix.previous[] | select(. == "n1"))' "$fixture"
+expect failure 'published upgrades cannot drop n1' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '(.jobs.vfs-linux-vm.steps[] | select(.name == "Test VFS in Linux VM") | .run) = "true"' "$fixture"
 expect failure 'VFS VM runs the test' "$guard" "$fixture" "$pr_fixture"
@@ -205,15 +200,14 @@ reset_fixtures
 yq -i 'del(.jobs.vfs-linux-vm)' "$fixture"
 expect failure 'VFS Linux VM job is required' "$guard" "$fixture" "$pr_fixture"
 for mutation in \
-  '--gate 2 --scenario rolling-upgrade' \
-  '--previous-pair v035 --gate 2 --scenario rolling-upgrade' \
+  '--gate 2 --scenario n1-retirement' \
   '--previous-pair n1 --gate 2 --scenario n1-retirement' \
-  "--previous-pair \${{ matrix.previous }} --gate 1 --scenario \${{ matrix.scenario }}" \
-  "--previous-pair \${{ matrix.previous }} --gate 2 --scenario rolling-upgrade" \
-  "--previous-pair \${{ matrix.previous }} --gate 2 --scenario config-refetch-restart"; do
+  "--previous-pair \${{ matrix.previous }} --gate 1 --scenario n1-retirement" \
+  "--previous-pair \${{ matrix.previous }} --gate 2 --scenario config-refetch-restart" \
+  "--previous-pair \${{ matrix.previous }} --gate 2 --scenario rolling-upgrade"; do
   reset_fixtures
   mutation="$mutation" yq -i '(.jobs.e2e-published-upgrades.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) = strenv(mutation)' "$fixture"
-  expect failure 'published upgrades require the exact scenario and both pairs' "$guard" "$fixture" "$pr_fixture"
+  expect failure 'published upgrades require the exact scenario and the N-1 pair' "$guard" "$fixture" "$pr_fixture"
 done
 reset_fixtures
 yq -i '.jobs.e2e-published-upgrades.runs-on = "ubuntu-24.04-arm"' "$fixture"
@@ -319,7 +313,7 @@ local_workflow="$local_gate/.github/workflows/ci.yml"
 
 expect_local_selections() {
   local description=$1
-  expected=$(yq -o=json '.jobs' "$local_workflow" | jq -r --arg shard_expr "\${{ matrix.shard }}" --arg total_expr "\${{ strategy.job-total }}" --arg previous_expr "\${{ matrix.previous }}" --arg scenario_expr "\${{ matrix.scenario }}" '
+  expected=$(yq -o=json '.jobs' "$local_workflow" | jq -r --arg shard_expr "\${{ matrix.shard }}" --arg total_expr "\${{ strategy.job-total }}" --arg previous_expr "\${{ matrix.previous }}" '
     . as $jobs
     | (["e2e-gate-1-shards", "e2e-gate-2-shards"][]
        | $jobs[.] as $job
@@ -330,9 +324,8 @@ expect_local_selections() {
        | split($total_expr) | join($total)),
       ($jobs["e2e-published-upgrades"] as $job
        | ($job.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) as $args
-       | $job.strategy.matrix.include[] as $pair
-       | $args | split($previous_expr) | join($pair.previous)
-       | split($scenario_expr) | join($pair.scenario))
+       | $job.strategy.matrix.previous[] as $previous
+       | $args | split($previous_expr) | join($previous))
   ')
   cases=$((cases + 1))
   if actual=$(env -u GANG_CONTROLLER_BINARY bash "$local_gate/tools/gate.sh" --list-e2e 2>"$scratch/local-error"); then
@@ -353,8 +346,8 @@ if ! yq -o=json '.jobs' "$local_workflow" | jq -e '
   fail 'actual CI must have sixteen selections'
 fi
 cases=$((cases + 1))
-if [[ $(printf '%s\n' "$actual" | sort -u | wc -l | tr -d ' ') != 18 ]]; then
-  fail 'local gate must list sixteen shards and both additional published predecessors'
+if [[ $(printf '%s\n' "$actual" | sort -u | wc -l | tr -d ' ') != 17 ]]; then
+  fail 'local gate must list sixteen shards and the N-1 published predecessor'
 fi
 for job in e2e-gate-1-shards e2e-gate-2-shards; do
   cp "$workflow" "$local_workflow"

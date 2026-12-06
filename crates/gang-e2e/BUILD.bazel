@@ -30,23 +30,6 @@ alias(
 )
 
 alias(
-    name = "v035_gang",
-    actual = select({
-        "//bazel/platforms:linux_x86_64": "@gang_v035_linux_x86_64//file:gang",
-        "//bazel/platforms:linux_arm64": "@gang_v035_linux_arm64//file:gang",
-    }),
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
-upgrade_fixture(
-    name = "v035_fixture",
-    srcs = ["@gang_v035_source//:sources"],
-    handoff_protocol = "drain_before_release",
-    source_root = "@gang_v035_source//:Cargo.toml",
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
-alias(
     name = "n1_gang",
     actual = select({
         "//bazel/platforms:linux_x86_64": "@gang_n1_linux_x86_64//:gang",
@@ -87,7 +70,6 @@ upgrade_fixture(
         "//infra/terraform/modules/storage:sources",
         "//infra/terraform/modules/worker-fleet:sources",
     ],
-    handoff_protocol = "release_before_drain",
     source_root = "//:Cargo.toml",
     target_compatible_with = ["@platforms//os:linux"],
 )
@@ -217,8 +199,6 @@ e2e_bundle(
     previous_fixture = ":previous_fixture",
     previous_gang = ":previous_gang",
     target_compatible_with = ["@platforms//os:linux"],
-    v035_fixture = ":v035_fixture",
-    v035_gang = ":v035_gang",
 )
 
 workspace_rust_binary(

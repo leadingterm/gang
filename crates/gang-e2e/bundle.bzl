@@ -21,8 +21,6 @@ def _e2e_bundle_impl(ctx):
         (ctx.file.previous_fixture, ctx.outputs.out_previous_fixture),
         (ctx.file.n1_gang, ctx.outputs.out_n1_gang),
         (ctx.file.n1_fixture, ctx.outputs.out_n1_fixture),
-        (ctx.file.v035_gang, ctx.outputs.out_v035_gang),
-        (ctx.file.v035_fixture, ctx.outputs.out_v035_fixture),
         (ctx.file.candidate_fixture, ctx.outputs.out_candidate_fixture),
     ]
     for source, output in copies:
@@ -30,7 +28,6 @@ def _e2e_bundle_impl(ctx):
     ctx.actions.write(ctx.outputs.manifest, json.encode({
         "previous": {"binary": ctx.outputs.out_previous_gang.basename, "fixture": ctx.outputs.out_previous_fixture.basename},
         "n1": {"binary": ctx.outputs.out_n1_gang.basename, "fixture": ctx.outputs.out_n1_fixture.basename},
-        "v035": {"binary": ctx.outputs.out_v035_gang.basename, "fixture": ctx.outputs.out_v035_fixture.basename},
         "candidate_fixture": ctx.outputs.out_candidate_fixture.basename,
     }))
     return [DefaultInfo(files = depset([output for _, output in copies] + [ctx.outputs.manifest]))]
@@ -49,8 +46,6 @@ e2e_bundle = rule(
             "previous_fixture",
             "n1_gang",
             "n1_fixture",
-            "v035_gang",
-            "v035_fixture",
             "candidate_fixture",
         ]
     },
@@ -64,8 +59,6 @@ e2e_bundle = rule(
         "out_previous_fixture": "%{name}/deployment-previous.json",
         "out_n1_gang": "%{name}/gang-n1",
         "out_n1_fixture": "%{name}/deployment-n1.json",
-        "out_v035_gang": "%{name}/gang-v035",
-        "out_v035_fixture": "%{name}/deployment-v035.json",
         "out_candidate_fixture": "%{name}/deployment-candidate.json",
         "manifest": "%{name}/upgrade-inputs.json",
     },

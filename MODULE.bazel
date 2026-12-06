@@ -180,37 +180,7 @@ http_archive(
     urls = ["https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"],
 )
 
-# Released Linux binaries and source trees used by the mixed-version upgrade gate.
-http_file(
-    name = "gang_v035_linux_x86_64",
-    dev_dependency = True,
-    downloaded_file_path = "gang",
-    executable = True,
-    sha256 = "b98066c3975154e6596601f3e3a042d3ebc29d35995e11ddf9fc3774bc3bb2e1",
-    urls = ["https://github.com/leadingterm/gang/releases/download/v0.3.5/gang-x86_64-unknown-linux-musl"],
-)
-
-http_file(
-    name = "gang_v035_linux_arm64",
-    dev_dependency = True,
-    downloaded_file_path = "gang",
-    executable = True,
-    sha256 = "f80bd035e46d1a8d7922b80f717b7f8f42a71dbaf29f1a068a7b09bd505c60d6",
-    urls = ["https://github.com/leadingterm/gang/releases/download/v0.3.5/gang-aarch64-unknown-linux-musl"],
-)
-
-# Remove archive package boundaries so the generated root filegroup sees every source.
-UPGRADE_SOURCE_BUILD = """
-exports_files(["Cargo.toml"])
-filegroup(
-    name = "sources",
-    srcs = glob(["infra/**", "configs/**"]) + ["Cargo.toml"],
-    visibility = ["//visibility:public"],
-)
-"""
-
-UPGRADE_SOURCE_PATCH = "find infra configs -type f \\( -name BUILD -o -name BUILD.bazel \\) -delete"
-
+# Released N-1 predecessor binaries and fixture used by the mixed-version upgrade gate.
 predecessor = use_repo_rule("//bazel/releases:predecessor.bzl", "predecessor")
 
 predecessor(
@@ -228,17 +198,6 @@ predecessor(
 predecessor(
     name = "gang_n1_fixture",
     dev_dependency = True,
-)
-
-http_archive(
-    name = "gang_v035_source",
-    build_file_content = UPGRADE_SOURCE_BUILD,
-    dev_dependency = True,
-    patch_cmds = [UPGRADE_SOURCE_PATCH],
-    sha256 = "ca92feffbca1ba24adcf6867afa29e7f90a05b7e0cce0d0f7fdde6bf0579fe70",
-    strip_prefix = "gang-0.3.5",
-    type = "tar.gz",
-    urls = ["https://codeload.github.com/leadingterm/gang/tar.gz/refs/tags/v0.3.5"],
 )
 
 # The Bazel the e2e harness drives in its sample workspace (crates/gang-e2e); each download below is pinned by checksum.
