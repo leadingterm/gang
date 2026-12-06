@@ -19,6 +19,7 @@ pub(crate) struct Rollouts {
     checkpoints: Vec<Option<Checkpoint>>,
     surge: u32,
     overdue: Gauge<u64>,
+    stalled_instances: Vec<[Option<InstanceId>; INSTANCE_REASONS]>,
     retirements: Vec<(FleetIncarnation, Timestamp)>,
 }
 
@@ -39,6 +40,8 @@ struct DrainStart {
     launched_at: Timestamp,
     started_at: Timestamp,
 }
+
+const INSTANCE_REASONS: usize = 3;
 
 pub(crate) const CERTIFICATE_RECONNECT_GRACE: Duration = Duration::from_secs(30);
 
@@ -64,6 +67,7 @@ impl Rollouts {
             overdue: opentelemetry::global::meter("gang.control")
                 .u64_gauge("gang.control.worker.rollout_stalled")
                 .build(),
+            stalled_instances: vec![[None, None, None]; fleets],
             retirements: Vec::new(),
         }
     }
@@ -91,6 +95,7 @@ impl Rollouts {
             tracing::warn!(%error, "cannot read committed retirement times");
             return Err(error);
         }
+        let stalled_instances = &mut self.stalled_instances;
         for (index, (fleet, checkpoint)) in fleets.iter_mut().zip(&mut self.checkpoints).enumerate()
         {
             let stale = stale_count(fleet);
@@ -129,7 +134,13 @@ impl Rollouts {
                 DrainStalls::default()
             };
             let removal = stalled_retirement(&self.retirements, fleet, now);
-            record_instance_stalls(&self.overdue, &fleet.policy.name, &drains, removal.as_ref());
+            record_instance_stalls(
+                &self.overdue,
+                &fleet.policy.name,
+                &mut stalled_instances[index],
+                &drains,
+                removal.as_ref(),
+            );
             let Some((checkpoint, stale)) = checkpoint.as_ref().zip(stale) else {
                 fleet.rollout = None;
                 continue;
@@ -230,9 +241,15 @@ fn record_fleet_stalls(
     }
 }
 
+/// Gauges are exported cumulatively, so a series keeps its last value until
+/// it is overwritten: a cleared or replaced stall must record 0 for the exact
+/// instance series that last recorded 1. `live` holds that instance per reason.
+/// Series cardinality per fleet and reason is the number of distinct instances
+/// that have stalled in this process, plus the instance-free clear series.
 fn record_instance_stalls(
     gauge: &Gauge<u64>,
     fleet: &gang_types::FleetName,
+    live: &mut [Option<InstanceId>; INSTANCE_REASONS],
     drains: &DrainStalls,
     removal: Option<&RolloutStall>,
 ) {
@@ -240,28 +257,25 @@ fn record_instance_stalls(
         Some(RolloutStall::Removal(instance)) => Some(instance),
         _ => None,
     };
-    for (reason, instance) in [
-        ("drain_stalled", drains.drain.as_ref()),
-        ("unbound_worker", drains.unbound.as_ref()),
-        ("removal_stalled", removed),
-    ] {
-        let labels = [
-            KeyValue::new("fleet", fleet.to_string()),
-            KeyValue::new("reason", reason),
-        ];
-        if let Some(instance) = instance {
-            let [fleet, reason] = labels;
-            gauge.record(
-                1,
-                &[
-                    fleet,
-                    reason,
-                    KeyValue::new("instance", instance.to_string()),
-                ],
-            );
-        } else {
-            gauge.record(0, &labels);
+    let current = [drains.drain.as_ref(), drains.unbound.as_ref(), removed];
+    let reasons = ["drain_stalled", "unbound_worker", "removal_stalled"];
+    for ((reason, instance), live) in reasons.into_iter().zip(current).zip(live) {
+        let series = |instance: Option<&InstanceId>| {
+            let mut labels = vec![
+                KeyValue::new("fleet", fleet.to_string()),
+                KeyValue::new("reason", reason),
+            ];
+            labels.extend(instance.map(|id| KeyValue::new("instance", id.to_string())));
+            labels
+        };
+        if let Some(previous) = live.as_ref().filter(|previous| Some(*previous) != instance) {
+            gauge.record(0, &series(Some(previous)));
         }
+        match instance {
+            Some(instance) => gauge.record(1, &series(Some(instance))),
+            None => gauge.record(0, &series(None)),
+        }
+        *live = instance.cloned();
     }
 }
 
@@ -621,6 +635,68 @@ mod tests {
             )));
         }
         assert_eq!(samples.len(), 3);
+        Ok(())
+    }
+
+    /// Cumulative export: each attribute set keeps its latest recorded value.
+    /// Returns the maximum across the `{fleet, reason}` dimension set.
+    fn exported_maximum(samples: &Measurements, reason: &str) -> Option<u64> {
+        let mut latest: Vec<(Vec<KeyValue>, u64)> = Vec::new();
+        for (value, attributes) in samples.0.lock().iter() {
+            if !attributes.contains(&KeyValue::new("reason", reason.to_owned())) {
+                continue;
+            }
+            match latest.iter_mut().find(|(seen, _)| seen == attributes) {
+                Some(entry) => entry.1 = *value,
+                None => latest.push((attributes.clone(), *value)),
+            }
+        }
+        latest.into_iter().map(|(_, value)| value).max()
+    }
+
+    fn record_drain(
+        gauge: &Gauge<u64>,
+        live: &mut [Option<InstanceId>; INSTANCE_REASONS],
+        instance: Option<&str>,
+    ) -> gang_testkit::TestResult {
+        let fleet = crate::test_support::fleets().policies()[0].name.clone();
+        let stalls = DrainStalls {
+            drain: instance.map(InstanceId::try_new).transpose()?,
+            unbound: None,
+        };
+        record_instance_stalls(gauge, &fleet, live, &stalls, None);
+        Ok(())
+    }
+
+    #[test]
+    fn cleared_instance_stall_exports_zero_for_its_own_series() -> gang_testkit::TestResult {
+        let samples = Arc::new(Measurements::default());
+        let gauge = Gauge::new(samples.clone());
+        let mut live = [None, None, None];
+        record_drain(&gauge, &mut live, Some("i-a"))?;
+        assert_eq!(exported_maximum(&samples, "drain_stalled"), Some(1));
+        record_drain(&gauge, &mut live, None)?;
+        assert_eq!(exported_maximum(&samples, "drain_stalled"), Some(0));
+        let last_a = samples
+            .0
+            .lock()
+            .iter()
+            .rfind(|(_, attributes)| attributes.contains(&KeyValue::new("instance", "i-a")))
+            .map(|(value, _)| *value);
+        assert_eq!(last_a, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn second_instance_stalling_clears_the_first_series() -> gang_testkit::TestResult {
+        let samples = Arc::new(Measurements::default());
+        let gauge = Gauge::new(samples.clone());
+        let mut live = [None, None, None];
+        record_drain(&gauge, &mut live, Some("i-a"))?;
+        record_drain(&gauge, &mut live, Some("i-b"))?;
+        assert_eq!(exported_maximum(&samples, "drain_stalled"), Some(1));
+        record_drain(&gauge, &mut live, None)?;
+        assert_eq!(exported_maximum(&samples, "drain_stalled"), Some(0));
         Ok(())
     }
 
