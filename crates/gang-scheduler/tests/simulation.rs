@@ -28,11 +28,11 @@ mod harness {
     use gang_config::{ActionsConfig, ScalingConfig, WholeKib};
     use gang_scheduler::{
         AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, Census, CompletionStatus,
-        DeclineReason, Effect, Effects, ExecuteError, KillCause, Learned, Now, OperationKey,
-        OperationStage, OperationUpdate, PriorityTier, QueueKey, RegisterError, RehomeReason,
-        RetryCounts, Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted, WorkerEvent,
-        WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey, WorkerRegistration,
-        cmp_reserved_cpu_fraction, weight_for_reservation,
+        DeclineReason, Effect, Effects, ExecuteError, HeadroomEvents, KillCause, Learned, Now,
+        OperationKey, OperationStage, OperationUpdate, PriorityTier, QueueKey, RegisterError,
+        RehomeReason, RetryCounts, Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted,
+        WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey,
+        WorkerRegistration, cmp_reserved_cpu_fraction, weight_for_reservation,
     };
     use gang_spi::{
         ActionsView, ControllerDrain, LearnedHistory, ListingLimits, SchedulerSnapshot,
@@ -256,6 +256,10 @@ mod harness {
         dedup_pool: Vec<DedupTemplate>,
         instances: Vec<(usize, Arc<InstanceId>)>,
         metrics: SimMetrics,
+        /// Headroom transitions since the simulation started, by tier dispatch index.
+        headroom_events: [HeadroomEvents; 3],
+        /// Holds released during the current step, by tier dispatch index.
+        step_releases: [u64; 3],
     }
 
     impl Sim {
@@ -304,7 +308,39 @@ mod harness {
                 dedup_pool: Vec::new(),
                 instances,
                 metrics: SimMetrics::default(),
+                headroom_events: [HeadroomEvents::default(); 3],
+                step_releases: [0; 3],
             }
+        }
+
+        /// Accumulates the scheduler's headroom transitions and returns the holds released since
+        /// the last call, by tier dispatch index.
+        fn absorb_headroom_events(&mut self) -> [u64; 3] {
+            let mut released = [0; 3];
+            for (tier, events) in self.scheduler.take_headroom_events() {
+                let index = tier.dispatch_index();
+                let total = &mut self.headroom_events[index];
+                total.started += events.started;
+                total.dispatched += events.dispatched;
+                total.removed += events.removed;
+                total.ineligible += events.ineligible;
+                total.capacity += events.capacity;
+                total.displaced += events.displaced;
+                total.yielded += events.yielded;
+                released[index] = events.dispatched
+                    + events.removed
+                    + events.ineligible
+                    + events.capacity
+                    + events.displaced
+                    + events.yielded;
+            }
+            released
+        }
+
+        /// Headroom transitions of `tier` since the simulation started.
+        fn headroom_events(&mut self, tier: PriorityTier) -> HeadroomEvents {
+            self.absorb_headroom_events();
+            self.headroom_events[tier.dispatch_index()]
         }
 
         fn now(&self) -> Now {
@@ -330,6 +366,7 @@ mod harness {
         }
 
         fn capture_pre_workers(&mut self) {
+            self.absorb_headroom_events();
             self.pre_workers.clear();
             for (key, worker) in self.scheduler.workers().workers_sorted() {
                 self.pre_workers.insert(
@@ -1037,6 +1074,7 @@ mod harness {
         }
 
         fn verify_effects(&mut self, context: &str, allow_pre_capacity_change: bool) {
+            self.step_releases = self.absorb_headroom_events();
             let effects_snapshot: Vec<Effect> = self.effects.as_slice().to_vec();
             for effect in effects_snapshot {
                 match effect {
@@ -1204,11 +1242,17 @@ mod harness {
             let Some(before) = self.pre_workers.get(&worker) else {
                 return;
             };
+            // A hold released during the step, such as a singleton hold yielding its tier's turn,
+            // can restart on the same worker after other work filled it, so the hold is known to
+            // have been continuous only when no hold of its tier was released.
             let Some(head) = before.held_head.filter(|&head| {
-                self.scheduler
-                    .queue()
-                    .headrooms(before.fleet)
-                    .any(|hold| hold == (head, worker))
+                let tier = PriorityTier::from_priority(head.priority.0).dispatch_index();
+                self.step_releases[tier] == 0
+                    && self
+                        .scheduler
+                        .queue()
+                        .headrooms(before.fleet)
+                        .any(|hold| hold == (head, worker))
             }) else {
                 return;
             };
@@ -2092,11 +2136,7 @@ mod harness {
             OperationStage::Running,
             "equal-tier refill starved the interactive head while a gate held the other worker"
         );
-        let (_, events) = sim
-            .scheduler
-            .take_headroom_events()
-            .find(|(tier, _)| *tier == gang_scheduler::PriorityTier::Interactive)
-            .expect("interactive events");
+        let events = sim.headroom_events(PriorityTier::Interactive);
         assert_eq!((events.started, events.dispatched), (1, 1));
         sim.run_to_quiescence();
     }
