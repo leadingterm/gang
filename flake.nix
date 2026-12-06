@@ -194,12 +194,12 @@
           tag = "v${opentofuVersion}";
           hash = "sha256-FC2CQO7WnHRy02CHypa2a5grZ32ulobNUyg5VG3rWQI=";
         };
-        patches = (previous.patches or []) ++ [./patches/opentofu-forget-references.patch];
+        patches = (previous.patches or []) ++ [./patches/opentofu-forget-references.patch ./patches/opentofu-test-override-reset.patch];
         env = (previous.env or {}) // {CGO_ENABLED = "0";};
         doCheck = true;
         checkPhase = ''
           runHook preCheck
-          go test ./internal/tofu -run '^(TestNodeForgetResourceInstanceReferences|TestSkipDestroy_)' -count=1
+          go test ./internal/tofu -run '^(TestNodeForgetResourceInstanceReferences|TestSkipDestroy_|TestTransformForTestResetsFileOverrides)' -count=1
           runHook postCheck
         '';
         meta =
