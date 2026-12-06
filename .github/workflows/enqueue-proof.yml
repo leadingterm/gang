@@ -26,16 +26,16 @@ jobs:
           head=$(gh api "repos/$GH_REPO/pulls/$number" --jq .head.sha)
           echo "PR $number head $head"
           for _ in $(seq 1 200); do
-            state=$(gh api graphql -f query='query($pr: ID!) { node(id: $pr) { ... on PullRequest { mergeStateStatus } } }' -f pr="$node" --jq .data.node.mergeStateStatus)
+            state=$(gh api graphql -f query="query(\$pr: ID!) { node(id: \$pr) { ... on PullRequest { mergeStateStatus } } }" -f pr="$node" --jq .data.node.mergeStateStatus)
             echo "mergeStateStatus $state"
             [[ $state == CLEAN ]] && break
             sleep 20
           done
           dequeue() {
-            gh api graphql -f query='mutation($pr: ID!) { dequeuePullRequest(input: {id: $pr}) { mergeQueueEntry { id } } }' -f pr="$node" 2>&1 | head -3 || true
+            gh api graphql -f query="mutation(\$pr: ID!) { dequeuePullRequest(input: {id: \$pr}) { mergeQueueEntry { id } } }" -f pr="$node" 2>&1 | head -3 || true
           }
           trap dequeue EXIT
-          gh api graphql -f query='mutation($pr: ID!, $head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $pr, expectedHeadOid: $head}) { mergeQueueEntry { id state } } }' -f pr="$node" -f head="$head" 2>&1 | head -5
+          gh api graphql -f query="mutation(\$pr: ID!, \$head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: \$pr, expectedHeadOid: \$head}) { mergeQueueEntry { id state } } }" -f pr="$node" -f head="$head" 2>&1 | head -5
           for _ in $(seq 1 24); do
             run=$(gh api "repos/$GH_REPO/actions/runs?event=merge_group&per_page=20" --jq '[.workflow_runs[]|select(.head_branch|test("pr-'"$number"'-"))]|.[0]|[.id,.status,.created_at]|@tsv' 2>/dev/null)
             if [[ -n $run && $run != null* ]]; then echo "MERGE_GROUP_RUN $run"; break; fi
