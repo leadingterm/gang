@@ -310,6 +310,12 @@ mod emf {
             .lines()
             .map(|line| serde_json::from_str(line).expect("one JSON EMF record per line"))
             .collect();
+        assert!(
+            records
+                .iter()
+                .all(|record| record.get("gang.metrics.export.dropped").is_none()),
+            "the exporter dropped a queue or CPU series: {records:?}"
+        );
         let find = |name: &str| {
             records
                 .iter()
