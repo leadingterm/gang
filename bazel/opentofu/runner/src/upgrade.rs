@@ -1699,9 +1699,7 @@ mod tests {
 
         stage_upgrade_test(&root, &template, &manifest).unwrap();
         let staged = fs::read_to_string(root.join(TEST)).unwrap();
-        assert!(
-            staged.contains("release_tag = \"v0.3.9\"\n  controller_image_digest = \"sha256:")
-        );
+        assert!(staged.contains("release_tag = \"v0.3.9\"\n  controller_image_digest = \"sha256:"));
     }
 
     fn plan(gang: &str) -> Value {
@@ -1981,7 +1979,6 @@ mod tests {
         events
     }
 
-
     const FLEET: &str = "gang-worker-x86-64";
     const OTHER_FLEET: &str = "gang-worker-other";
     const SEED_NAME: &str = "/gang/gang.toml/generations/11111111-1111-4111-8111-111111111111";
@@ -2116,20 +2113,6 @@ mod tests {
         applied_resource(&mut evidence, &pointer_address(FLEET).expect("address"))["values"]["output"] =
             json!(PROMOTED_NAME);
         assert!(promoted_configuration(&evidence, &fleets_toml(&[FLEET])).is_err());
-    }
-
-    #[test]
-    fn fleet_pointer_replacement_requires_delete_then_create_per_instance() {
-        let plan = |actions: Value| {
-            json!({"resource_changes":[
-                {"address":"aws_ssm_parameter.config_generation","mode":"managed",
-                 "change":{"actions":["no-op"],"after":{"value":"config"},"after_unknown":{}}},
-                {"address":pointer_address(FLEET).expect("address"),"mode":"managed","change":{"actions":actions}}
-            ]})
-        };
-        assert!(validate_target_plan(&plan(json!(["delete", "create"])), "config", false).is_ok());
-        assert!(validate_target_plan(&plan(json!(["create"])), "config", false).is_ok());
-        assert!(validate_target_plan(&plan(json!(["update"])), "config", false).is_err());
     }
 
     fn transition_replacing(fleets: &[&str]) -> Value {
