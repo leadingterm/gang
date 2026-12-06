@@ -4999,7 +4999,6 @@ fn native_engine_defaults_apply_and_round_trip_through_gang_config() -> Result<(
     assert_eq!(default.worker.download_concurrency.get(), 64);
     assert_eq!(default.worker.batch_blob_max, NonZeroBytes::mib(1));
     assert_eq!(default.worker.hash_concurrency, None);
-    assert_eq!(default.worker.compress_min_size, Bytes::kib(4));
     assert_eq!(default.worker.directory_cache_budget, NonZeroBytes::mib(64));
     assert_eq!(default.worker.tree_cache_min_files.get(), 512);
     assert_eq!(default.worker.tree_cache_max_trees.get(), 256);
@@ -5026,7 +5025,6 @@ read_chunk = "128KiB"
 download_concurrency = 32
 batch_blob_max = "2MiB"
 hash_concurrency = 3
-compress_min_size = "8KiB"
 directory_cache_budget = "128MiB"
 tree_cache_min_files = 256
 tree_cache_max_trees = 128
@@ -5064,7 +5062,6 @@ input_trees = "link"
             .map(std::num::NonZeroUsize::get),
         Some(3)
     );
-    assert_eq!(parsed.worker.compress_min_size, Bytes::kib(8));
     assert_eq!(parsed.worker.directory_cache_budget, NonZeroBytes::mib(128));
     assert_eq!(parsed.worker.tree_cache_min_files.get(), 256);
     assert_eq!(parsed.worker.tree_cache_max_trees.get(), 128);
