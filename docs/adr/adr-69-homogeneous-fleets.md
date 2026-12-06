@@ -17,7 +17,7 @@ Production fleets mixed 64 GiB and 128 GiB instance types of 16 vCPUs. An action
 
 - A fleet is sized by the per-dimension minimum over the capacity its observed types last advertised, including connected workers of undeclared types or of no reported type (`gang_types::InstanceCapacities`). Usable memory still differs by about 1% between types of one nominal size, so the minimum is the honest size, and an unseen declared type is sized like the observed ones.
 - A larger shape is a separate fleet, preferred or pinned by the existing fleet rules. Capacity diversity for Spot comes from several types of one size.
-- An action whose measured memory no fleet holds is a separate decision (ADR-70).
+- How learned memory that no fleet holds is fitted is a separate decision (ADR-70).
 
 ## Rejected alternatives
 
