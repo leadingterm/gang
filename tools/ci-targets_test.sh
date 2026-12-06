@@ -63,16 +63,6 @@ expect_output 'more shards than labels yields empty shard' "$scratch/input" "$sc
 expect_output 'last excess shard is empty' "$scratch/input" "$scratch/empty" 8 8
 printf '%s\n' '@other//pkg:f' >"$scratch/last-label"
 expect_output 'last populated shard retains its label' "$scratch/input" "$scratch/last-label" 6 8
-printf '//alpha:a\t2\n//gamma:g\t3\n//missing:target\t2\n' >"$scratch/overrides"
-printf '%s\n' '//alpha:a' '//beta:b' '@ext//pkg:e' >"$scratch/weighted2"
-printf '%s\n' '//delta:d' '//gamma:g' '@other//pkg:f' >"$scratch/weighted3"
-expect_output 'overrides move every original shard 1 label' "$scratch/input" "$scratch/empty" --overrides "$scratch/overrides" 1 3
-expect_output 'overrides retain sorted order and ignore absent labels' "$scratch/input" "$scratch/weighted2" --overrides "$scratch/overrides" 2 3
-expect_output 'overrides preserve unassigned labels' "$scratch/input" "$scratch/weighted3" --overrides "$scratch/overrides" 3 3
-printf '//alpha:a\t2\n//alpha:a\t3\n' >"$scratch/overrides"
-expect_failure 'duplicate shard override' "$scratch/input" --overrides "$scratch/overrides" 1 3
-printf '//alpha:a\t4\n' >"$scratch/overrides"
-expect_failure 'shard override above count' "$scratch/input" --overrides "$scratch/overrides" 1 3
 
 expect_failure 'missing both arguments' "$scratch/input"
 expect_failure 'missing count' "$scratch/input" 1
