@@ -1,5 +1,6 @@
 //! Shadow-time planning for a pinned headroom reservation.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use gang_clock::Tick;
@@ -58,21 +59,94 @@ impl BackfillStop {
 }
 
 #[derive(Debug)]
-pub(crate) struct Release {
+struct Release {
     at: Tick,
     late: bool,
     resources: ActionResources,
     compute: bool,
 }
 
+/// Each worker's projected releases, computed at most once per [`Backfill`] and shared by every
+/// head ranked against that worker, since a worker's releases do not depend on the head. The
+/// scheduler owns it and every [`Backfill`] reuses it, so the steady state allocates nothing.
+#[derive(Debug, Default)]
+pub(crate) struct ReleaseSchedules {
+    /// Every scheduled worker's releases, each worker's run sorted by time.
+    releases: Vec<Release>,
+    /// Indexed by worker slot: the run computed for that worker in the current pass.
+    spans: Vec<Option<Span>>,
+    /// Advances with every [`Backfill`], so runs of earlier passes never match.
+    pass: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Span {
+    worker: WorkerKey,
+    pass: u64,
+    releases: Range<usize>,
+}
+
+impl ReleaseSchedules {
+    fn begin(&mut self) {
+        self.pass = self.pass.wrapping_add(1);
+        self.releases.clear();
+    }
+
+    fn span(&self, worker: WorkerKey) -> Option<Range<usize>> {
+        let span = self.spans.get(slot(worker))?.as_ref()?;
+        (span.worker == worker && span.pass == self.pass).then(|| span.releases.clone())
+    }
+
+    fn record(&mut self, worker: WorkerKey, releases: Range<usize>) {
+        let slot = slot(worker);
+        if self.spans.len() <= slot {
+            self.spans.resize(slot + 1, None);
+        }
+        if let Some(span) = self.spans.get_mut(slot) {
+            *span = Some(Span {
+                worker,
+                pass: self.pass,
+                releases,
+            });
+        }
+    }
+}
+
+fn slot(worker: WorkerKey) -> usize {
+    usize::try_from(worker.index()).unwrap_or(usize::MAX)
+}
+
 pub(crate) struct Backfill<'a> {
-    pub now: Now,
-    pub budget: Duration,
+    now: Now,
+    budget: Duration,
     /// `[actions.headroom] overdue_horizon`.
-    pub overdue_horizon: Duration,
-    pub attempts: &'a Attempts,
-    pub durations: &'a mut ActionDurations,
-    pub releases: &'a mut Vec<Release>,
+    overdue_horizon: Duration,
+    attempts: &'a Attempts,
+    durations: &'a mut ActionDurations,
+    schedules: &'a mut ReleaseSchedules,
+}
+
+impl<'a> Backfill<'a> {
+    /// A projection at `now` over `attempts`, which stay fixed while it lives: it reuses each
+    /// worker's releases across heads.
+    pub(crate) fn new(
+        now: Now,
+        budget: Duration,
+        overdue_horizon: Duration,
+        attempts: &'a Attempts,
+        durations: &'a mut ActionDurations,
+        schedules: &'a mut ReleaseSchedules,
+    ) -> Self {
+        schedules.begin();
+        Self {
+            now,
+            budget,
+            overdue_horizon,
+            attempts,
+            durations,
+            schedules,
+        }
+    }
 }
 
 impl Backfill<'_> {
@@ -136,10 +210,9 @@ impl Backfill<'_> {
         ))
     }
 
-    /// Projects when `head` fits `worker`: attempts release at their learned runtime
-    /// ([`ActionDurations::runtime`]), never after their attempt deadline, attempts without
-    /// duration history at that deadline, and leases at their deadlines, against the head's CPU,
-    /// memory, disk and slot needs. `None` only when releasing everything still leaves no room.
+    /// Projects when `head` fits `worker`, releasing the worker's attempts and leases in the
+    /// order [`Self::schedule`] projects against the head's CPU, memory, disk and slot needs.
+    /// `None` only when releasing everything still leaves no room.
     ///
     /// Its time ranks a hold's pin; its firm time is the shadow of the hold's speculative leases.
     pub(crate) fn projected_start(
@@ -168,7 +241,41 @@ impl Backfill<'_> {
                 firm: Some(self.now.tick),
             });
         }
-        self.releases.clear();
+        let schedule = self.schedule(operations, worker_key);
+        let releases = self.schedules.releases.get(schedule).unwrap_or_default();
+        // Every release projects the fit; late attempts never release in the firm projection.
+        let mut every = (reserved, inflight);
+        let mut firm = (reserved, inflight);
+        let mut at = None;
+        for release in releases {
+            if at.is_none() {
+                release.free(&mut every.0, &mut every.1);
+                if fits(every.0, every.1) {
+                    at = Some(release.at);
+                }
+            }
+            if release.late {
+                continue;
+            }
+            release.free(&mut firm.0, &mut firm.1);
+            if fits(firm.0, firm.1) {
+                return Some(ProjectedFit {
+                    at: at.unwrap_or(release.at),
+                    firm: Some(release.at),
+                });
+            }
+        }
+        at.map(|at| ProjectedFit { at, firm: None })
+    }
+
+    /// `worker_key`'s releases in time order: attempts at their learned runtime, never after
+    /// their attempt deadline (attempts without duration history at that deadline), and leases
+    /// at their deadlines. Computed on first use in this pass.
+    fn schedule(&mut self, operations: &Operations, worker_key: WorkerKey) -> Range<usize> {
+        if let Some(schedule) = self.schedules.span(worker_key) {
+            return schedule;
+        }
+        let start = self.schedules.releases.len();
         for &key in self.attempts.worker_attempts(worker_key) {
             let Some(attempt) = self.attempts.get(key) else {
                 continue;
@@ -205,37 +312,19 @@ impl Backfill<'_> {
                     ..ActionResources::default()
                 }
             };
-            self.releases.push(Release {
+            self.schedules.releases.push(Release {
                 at,
                 late,
                 resources,
                 compute,
             });
         }
-        self.releases.sort_unstable_by_key(|release| release.at);
-        // Every release projects the fit; late attempts never release in the firm projection.
-        let mut every = (reserved, inflight);
-        let mut firm = (reserved, inflight);
-        let mut at = None;
-        for release in &*self.releases {
-            if at.is_none() {
-                release.free(&mut every.0, &mut every.1);
-                if fits(every.0, every.1) {
-                    at = Some(release.at);
-                }
-            }
-            if release.late {
-                continue;
-            }
-            release.free(&mut firm.0, &mut firm.1);
-            if fits(firm.0, firm.1) {
-                return Some(ProjectedFit {
-                    at: at.unwrap_or(release.at),
-                    firm: Some(release.at),
-                });
-            }
+        let schedule = start..self.schedules.releases.len();
+        if let Some(run) = self.schedules.releases.get_mut(schedule.clone()) {
+            run.sort_unstable_by_key(|release| release.at);
         }
-        at.map(|at| ProjectedFit { at, firm: None })
+        self.schedules.record(worker_key, schedule.clone());
+        schedule
     }
 }
 

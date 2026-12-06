@@ -1051,6 +1051,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::backfill::ReleaseSchedules;
     use crate::operations::{AdmitOutcome, NewOperation, canonical_platform_key};
     use crate::workers::WorkerRegistration;
 
@@ -1287,14 +1288,16 @@ mod tests {
         for _ in 0..actions.headroom.min_backfill_samples.get() {
             durations.record("//easy:cell", "ShortBackfill", 100, now.wall);
         }
-        let mut backfill = Backfill {
+        let attempts = crate::Attempts::new();
+        let mut schedules = ReleaseSchedules::default();
+        let mut backfill = Backfill::new(
             now,
-            budget: Duration::from_secs(30),
-            overdue_horizon: Duration::from_mins(1),
-            attempts: &crate::Attempts::new(),
-            durations: &mut durations,
-            releases: &mut Vec::new(),
-        };
+            Duration::from_secs(30),
+            Duration::from_mins(1),
+            &attempts,
+            &mut durations,
+            &mut schedules,
+        );
         let blocked = Block::HeldBy {
             head: entry,
             worker,
@@ -1361,14 +1364,15 @@ mod tests {
             "without a projection the pin follows placement rank"
         );
 
-        let mut backfill = Backfill {
+        let mut schedules = ReleaseSchedules::default();
+        let mut backfill = Backfill::new(
             now,
-            budget: Duration::from_mins(10),
-            overdue_horizon: Duration::from_mins(1),
-            attempts: &attempts,
-            durations: &mut durations,
-            releases: &mut Vec::new(),
-        };
+            Duration::from_mins(10),
+            Duration::from_mins(1),
+            &attempts,
+            &mut durations,
+            &mut schedules,
+        );
         assert!(
             place_with_backfill(
                 head,
@@ -1503,14 +1507,15 @@ mod tests {
         /// Runs placement for `entry` at `self.at`, with backfill.
         fn place(&mut self, entry: QueueKey) -> Option<PlacedAssignment> {
             self.queue.advance_headroom(self.at.tick);
-            let mut backfill = Backfill {
-                now: self.at,
-                budget: Duration::from_mins(10),
-                overdue_horizon: Duration::from_mins(1),
-                attempts: &self.attempts,
-                durations: &mut self.durations,
-                releases: &mut Vec::new(),
-            };
+            let mut schedules = ReleaseSchedules::default();
+            let mut backfill = Backfill::new(
+                self.at,
+                Duration::from_mins(10),
+                Duration::from_mins(1),
+                &self.attempts,
+                &mut self.durations,
+                &mut schedules,
+            );
             place_with_backfill(
                 entry.key,
                 &mut self.ops,
@@ -1624,14 +1629,15 @@ mod tests {
         fleet.run(keys[0], resources(6_000, 1, 1), 60);
         let head = fleet.admit(200, resources(6_000, 1, 1));
         let record = fleet.workers.get(keys[0]).unwrap();
-        let projected = Backfill {
-            now: now(550),
-            budget: Duration::from_mins(10),
-            overdue_horizon: Duration::from_mins(1),
-            attempts: &fleet.attempts,
-            durations: &mut fleet.durations,
-            releases: &mut Vec::new(),
-        }
+        let mut schedules = ReleaseSchedules::default();
+        let projected = Backfill::new(
+            now(550),
+            Duration::from_mins(10),
+            Duration::from_mins(1),
+            &fleet.attempts,
+            &mut fleet.durations,
+            &mut schedules,
+        )
         .projected_start(&fleet.ops, head, keys[0], record);
         assert_eq!(
             projected,
@@ -1752,14 +1758,15 @@ mod tests {
         let worker = keys[0];
         let record = fleet.workers.get(worker).unwrap();
         let mut project = |at| {
-            Backfill {
-                now: now(at),
-                budget: Duration::from_mins(10),
-                overdue_horizon: Duration::from_mins(1),
-                attempts: &fleet.attempts,
-                durations: &mut fleet.durations,
-                releases: &mut Vec::new(),
-            }
+            let mut schedules = ReleaseSchedules::default();
+            Backfill::new(
+                now(at),
+                Duration::from_mins(10),
+                Duration::from_mins(1),
+                &fleet.attempts,
+                &mut fleet.durations,
+                &mut schedules,
+            )
             .projected_start(&fleet.ops, entry, worker, record)
         };
         assert_eq!(

@@ -13,7 +13,8 @@
   drains, and a hung attempt no longer keeps looking a minute from done. Within
   `[actions.headroom] overdue_horizon` past its mean it counts as due now, and a hold whose worker
   overruns its projected drain moves to a worker that will drain sooner. An attempt without
-  duration history counts as running until its deadline.
+  duration history counts as running until its deadline. Each scheduling pass projects a worker's
+  releases once, whatever the number of held actions.
 - Revocable backfill considers every held worker whose drain leaves room, not only the first.
 
 ### Changed

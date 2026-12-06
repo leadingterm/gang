@@ -32,7 +32,9 @@ use crate::attempts::{
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport, PublishEvent,
     TerminalFailure,
 };
-use crate::backfill::{Backfill, BackfillKind, BackfillLease, BackfillStop, ProjectedFit, Release};
+use crate::backfill::{
+    Backfill, BackfillKind, BackfillLease, BackfillStop, ProjectedFit, ReleaseSchedules,
+};
 use crate::capacity::CapacityCatalog;
 use crate::cordons::{Census, CordonError, CordonRegistry};
 use crate::escalation::KillCause;
@@ -230,7 +232,7 @@ pub struct Scheduler {
     /// refits only the operations it can affect.
     matching_operations: Vec<BTreeSet<OperationKey>>,
     placement_scratch: Vec<PlacedAssignment>,
-    backfill_scratch: Vec<Release>,
+    release_schedules: ReleaseSchedules,
     handoff_scratch: HandOffEffects,
     next_attempt_seq: u64,
 }
@@ -623,7 +625,7 @@ impl Scheduler {
             graces: RootfsGraces::default(),
             matching_operations: vec![BTreeSet::new(); catalog.fleets().len()],
             placement_scratch: Vec::new(),
-            backfill_scratch: Vec::new(),
+            release_schedules: ReleaseSchedules::default(),
             handoff_scratch: HandOffEffects::default(),
             next_attempt_seq: 1,
         })
@@ -1970,14 +1972,14 @@ impl Scheduler {
             return false;
         }
         self.queue.advance_headroom(now.tick);
-        let mut backfill = Backfill {
+        let mut backfill = Backfill::new(
             now,
-            budget: self.policy.attempt_budget,
-            overdue_horizon: self.policy.actions.headroom.overdue_horizon.get(),
-            attempts: &self.attempts,
-            durations: self.learned.histories_mut().durations_mut(),
-            releases: &mut self.backfill_scratch,
-        };
+            self.policy.attempt_budget,
+            self.policy.actions.headroom.overdue_horizon.get(),
+            &self.attempts,
+            self.learned.histories_mut().durations_mut(),
+            &mut self.release_schedules,
+        );
         let assignment = place_with_backfill(
             op_key,
             &mut self.operations,
@@ -2034,14 +2036,14 @@ impl Scheduler {
                 .queue
                 .backfill_lease_bound(fleet, head)
                 .unwrap_or_else(|| {
-                    let mut backfill = Backfill {
+                    let mut backfill = Backfill::new(
                         now,
-                        budget: self.policy.attempt_budget,
-                        overdue_horizon: self.policy.actions.headroom.overdue_horizon.get(),
-                        attempts: &self.attempts,
-                        durations: self.learned.histories_mut().durations_mut(),
-                        releases: &mut self.backfill_scratch,
-                    };
+                        self.policy.attempt_budget,
+                        self.policy.actions.headroom.overdue_horizon.get(),
+                        &self.attempts,
+                        self.learned.histories_mut().durations_mut(),
+                        &mut self.release_schedules,
+                    );
                     if let Some(shadow) = backfill
                         .projected_start(&self.operations, head, worker, record)
                         .and_then(ProjectedFit::shadow)
@@ -2094,14 +2096,14 @@ impl Scheduler {
     }
 
     fn scan_placement(&mut self, now: Now, target: ScanTarget, batch: &mut Vec<PlacedAssignment>) {
-        let mut backfill = Backfill {
+        let mut backfill = Backfill::new(
             now,
-            budget: self.policy.attempt_budget,
-            overdue_horizon: self.policy.actions.headroom.overdue_horizon.get(),
-            attempts: &self.attempts,
-            durations: self.learned.histories_mut().durations_mut(),
-            releases: &mut self.backfill_scratch,
-        };
+            self.policy.attempt_budget,
+            self.policy.actions.headroom.overdue_horizon.get(),
+            &self.attempts,
+            self.learned.histories_mut().durations_mut(),
+            &mut self.release_schedules,
+        );
         scan_queue(
             target,
             self.policy.dispatch_scan_limit,
