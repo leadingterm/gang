@@ -82,7 +82,7 @@ impl LeaseTransfers {
                 config.helper_reap_timeout.get(),
                 capacity,
             )),
-            reap_grace: reaping.grace,
+            reap_grace: config.helper_reap_grace.get(),
             reap_poll: reaping.poll,
         }
     }
@@ -113,7 +113,6 @@ impl LeaseTransfers {
 
 pub(crate) struct ReapPolicy {
     pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) grace: Duration,
     pub(crate) poll: Duration,
 }
 
@@ -122,7 +121,6 @@ impl Default for ReapPolicy {
     fn default() -> Self {
         Self {
             clock: Arc::new(gang_clock::SystemClock::new()),
-            grace: Duration::from_millis(150),
             poll: Duration::from_millis(10),
         }
     }

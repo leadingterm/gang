@@ -25,7 +25,7 @@ mod test_tree;
 mod worker_tasks;
 
 pub use cgroup::Cgroup;
-pub use config::{CgroupConfig, CompletionDrain, CpuPeriod, CpuPeriodError, Delegation};
+pub use config::{CgroupConfig, CpuPeriod, CpuPeriodError, Delegation};
 pub use controller::CgroupScope;
 pub use errors::CgroupError;
 pub use join::join;

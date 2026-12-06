@@ -259,7 +259,7 @@ mod tests {
             cgroup: "/test/actions".into(),
             capacity: NonZeroBytes::new(Bytes::new(7_654_321)).expect("nonzero capacity"),
             cleanup: gang_spi::CgroupCleanup::default(),
-            completion_drain: Duration::from_secs(1),
+            removal_timeout: Duration::from_secs(1),
             removal_poll: gang_types::NonZeroDuration::from_millis(10),
             task_scopes: None,
         };
