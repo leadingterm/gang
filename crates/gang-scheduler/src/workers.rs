@@ -563,7 +563,6 @@ impl Worker {
     /// assignments, and a single-use worker has neither started nor retired its action.
     pub(crate) fn can_drain(&self) -> bool {
         !self.drain.blocks_assignment()
-            && self.is_compatible()
             && (!self.is_single_use()
                 || (!self.is_single_use_exhausted() && self.inflight_attempts == 0))
     }
