@@ -2,25 +2,27 @@
 
 ## Status
 
-Accepted for v0.4.10. Its legacy drain path was removed in v0.4.11 ([#136](https://github.com/leadingterm/gang/issues/136)) once the N−1 pin advanced to v0.4.10, whose workers all negotiate retirement. The negotiation and the acknowledgment requirement stand.
+Accepted for v0.4.10. Its legacy drain path was removed in v0.4.11 ([#136](https://github.com/leadingterm/gang/issues/136)) once the N−1 pin advanced to v0.4.10, whose workers all negotiate retirement. The negotiation and the acknowledgment requirement stand; v0.4.11 adds refusal at admission.
 
 ## Context
 
-v0.4.9 workers support reversible drain but cannot acknowledge irreversible retirement. A controller had to retire those workers during a rolling upgrade without requiring independently staged controller and worker image changes.
+v0.4.9 workers support reversible drain but cannot acknowledge irreversible retirement. A v0.4.10 controller had to retire them during a rolling upgrade without requiring independently staged controller and worker image changes. v0.4.11 raises the supported upgrade floor to N−1 = v0.4.10, so no supported worker lacks the capability.
 
 ## Decision
 
 - Negotiate retirement additively at registration. Require an irreversible acknowledgment from capable workers as in [ADR-65](adr-65-fleet-retirement.md).
-- v0.4.10 only: by release-coordinator decision, a bound worker that did not negotiate could retire after `SetDraining(true)` and a full settle interval with no assigned or running work. The controller authorized only its exact session version, and the lifecycle record and the retirement metric carried the path (`legacy`).
-- v0.4.11 removes that path. A session that did not negotiate retirement may still serve (`worker.v1` stays additive), but the controller never approves its retirement, counts it in `gang.control.worker.retirement_unsupported`, and a drain of it stalls visibly. `[server.worker_lifecycle] legacy_settle` no longer exists.
-- Records v0.4.10 committed with `cause = "legacy"` resume as acknowledged retirements, so no journal entry is stranded.
+- v0.4.10 only: a bound worker that did not negotiate could retire after `SetDraining(true)` and a full settle interval with no assigned or running work. The lifecycle record and the retirement metric carried the path (`legacy`). v0.4.11 removes that path and `[server.worker_lifecycle] legacy_settle`.
+- **A managed controller refuses, at `WorkerAdmission::admit`, a session that did not negotiate retirement** (`FAILED_PRECONDITION`, counted in `gang.control.worker.retirement_unsupported` beside `unbound_sessions`). Unmanaged deployments (local provisioner) are unchanged. Production workers always negotiate, so only releases below the floor are refused.
+- Records v0.4.10 committed with `cause = "legacy"` still decode as `Acknowledged` (a serde alias) and run to `Removed`, so no journal entry is stranded. The alias is removed in v0.4.12 ([#201](https://github.com/leadingterm/gang/issues/201)).
+- Supported upgrades are N−1 → N: a deployment on an older release upgrades through v0.4.10.
 
 ## Consequences
 
-Skipping v0.4.10 when upgrading from v0.4.9 is unsupported: v0.4.9 workers keep serving but the new controller cannot remove them; replace them out of band. The mixed-version window no longer has an unacknowledged-retirement exception, so a lost attempt can no longer come from a legacy retirement.
+An unretirable session cannot exist in a managed fleet: it never holds a replacement cordon, a `max_cordons` slot or a protected instance, so no drain stalls on it. The cost is a refuse-and-replace loop if a launch template ever starts non-negotiating workers: the refused instance reports never-registered after the registration grace and is replaced, repeatedly. That is acceptable because it is loud (a counter and a warning per refusal), bounded by the ordinary launch limits, and the alternative is a protected instance that can never be removed.
 
 ## Rejected Alternatives
 
 - Stage controller and AMI changes separately: requires two deployment inputs and manual ordering to achieve what protocol negotiation handles directly.
 - Require acknowledgments from every worker in v0.4.10: indefinitely strands existing workers that cannot send them.
-- Keep the legacy path for a further release: its only consumer was v0.4.9, which is outside the N−1 window.
+- Keep the legacy path for a further release: its only consumer was the v0.4.9 worker, which is outside the supported window.
+- Admit non-negotiating sessions and never retire them: leaves a drained, protected instance forever and holds a cordon slot; the stall is detectable but not resolvable by the controller.
