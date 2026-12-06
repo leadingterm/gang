@@ -345,6 +345,8 @@ struct SchedulerState {
     failing: Failing,
     /// Whether `run_controller` returns at once without serving the connections it was handed.
     finish_controller: bool,
+    /// Whether `retain_drains` fails.
+    retain_drains_fails: bool,
     /// Where `run_controller` forwards every connection it receives.
     connections: Option<mpsc::UnboundedSender<Received>>,
     /// How the next worker behaves.
@@ -596,6 +598,7 @@ impl FakeScheduler {
                 history: Vec::new(),
                 failing: Failing::default(),
                 finish_controller: false,
+                retain_drains_fails: false,
                 connections: None,
                 behaviour: Behaviour::Pending,
                 specs: Vec::new(),
@@ -710,6 +713,11 @@ impl FakeScheduler {
     /// Sets the actions `actions` reports.
     pub fn set_actions(&self, actions: ActionsView) {
         self.state.lock().actions = actions;
+    }
+
+    /// Makes `retain_drains` fail while `fail` is true.
+    pub fn fail_retain_drains(&self, fail: bool) {
+        self.state.lock().retain_drains_fails = fail;
     }
 
     /// Makes actions queries fail while `fail` is true.
@@ -1046,6 +1054,9 @@ impl SchedulerPort for FakeScheduler {
         live: &[(&FleetName, &FleetSupply)],
     ) -> Result<(), PortError> {
         let _acquisition = self.acquire_control().await?;
+        if self.state.lock().retain_drains_fails {
+            return Err(PortError::unavailable("scheduler is unavailable"));
+        }
         let census: Vec<_> = live
             .iter()
             .flat_map(|(fleet, supply)| {

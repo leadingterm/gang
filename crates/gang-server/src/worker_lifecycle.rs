@@ -786,7 +786,7 @@ fn record_key(incarnation: &FleetIncarnation) -> Result<RecordKey, PortError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::control::{ControlLoop, ControlPorts, ControlSettings, PassOutcome};
     use gang_clock::TestClock;
     use gang_config::{DashboardConfig, ScalingConfig};
@@ -1338,7 +1338,7 @@ mod tests {
         );
     }
 
-    async fn term(
+    pub(crate) async fn term(
         repository: &FakeRepository,
         clock: &Arc<TestClock>,
         name: &str,

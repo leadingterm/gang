@@ -19,7 +19,8 @@ pub(crate) struct Rollouts {
     checkpoints: Vec<Option<Checkpoint>>,
     surge: u32,
     overdue: Gauge<u64>,
-    generation_known: Gauge<u64>,
+    pub(crate) generation_known: Gauge<u64>,
+    observed: bool,
     logged_stalls: Vec<InstanceStalls>,
     retirements: Vec<(FleetIncarnation, Timestamp)>,
 }
@@ -85,6 +86,7 @@ impl Rollouts {
             generation_known: meter
                 .u64_gauge("gang.control.worker.rollout_generation_known")
                 .build(),
+            observed: false,
             logged_stalls: (0..fleets).map(|_| InstanceStalls::default()).collect(),
             retirements: Vec::new(),
         }
@@ -100,17 +102,35 @@ impl Rollouts {
         hosted: &HostedSnapshot,
         now: Timestamp,
     ) -> Result<(), PortError> {
+        self.observed = true;
         let mut known = vec![false; fleets.len()];
         let result = self
             .evaluate(repository, lifecycle, fleets, hosted, now, &mut known)
             .await;
+        self.record_generation_known(fleets, known);
+        result
+    }
+
+    /// Starts a pass, which has observed no rollouts yet.
+    pub(crate) fn begin_pass(&mut self) {
+        self.observed = false;
+    }
+
+    /// Records every fleet's target generation as unknown when the pass ended before it observed
+    /// the rollouts, so a stalled controller cannot keep exporting the last known value.
+    pub(crate) fn record_unobserved(&self, fleets: &[FleetPass]) {
+        if !self.observed {
+            self.record_generation_known(fleets, vec![false; fleets.len()]);
+        }
+    }
+
+    fn record_generation_known(&self, fleets: &[FleetPass], known: impl IntoIterator<Item = bool>) {
         for (fleet, known) in fleets.iter().zip(known) {
             self.generation_known.record(
                 u64::from(known),
                 &[KeyValue::new("fleet", fleet.policy.name.to_string())],
             );
         }
-        result
     }
 
     async fn evaluate<R: ExpiringRecordPort>(
