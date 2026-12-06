@@ -22,14 +22,16 @@ use serde_json::Number;
 /// about its value set. Every other attribute is written as an EMF property: searchable in Logs
 /// Insights, neither a dimension nor billed, and never a reason to drop its series.
 const DIMENSIONS: &[&str] = &[
-    "action", "class", "fleet", "helper", "kind", "outcome", "reason", "resource", "result", "role",
-    "tier",
+    "action", "class", "fleet", "helper", "kind", "outcome", "reason", "resource", "result",
+    "role", "tier",
 ];
 /// Top-level record keys the exporter writes itself. An attribute with one of these keys, or
 /// with the metric's own name, is skipped so it cannot overwrite them; its series is kept.
 const RESERVED: &[&str] = &["_aws", "aggregation", "overflow", "Timestamp"];
 /// The EMF limit on dimensions in one metric directive.
 const MAX_DIMENSIONS: usize = 30;
+// Every declared key plus the SDK's `overflow` dimension fits one directive.
+const _: () = assert!(DIMENSIONS.len() < MAX_DIMENSIONS);
 const MAX_BUCKETS: usize = 100;
 
 /// Exports Gang metrics as raw EMF log records without making AWS API calls.
@@ -524,10 +526,12 @@ mod tests {
     }
 
     #[test]
-    fn declared_dimensions_are_not_reserved_and_fit_one_directive() {
-        assert!(DIMENSIONS.len() < MAX_DIMENSIONS);
+    fn declared_dimensions_are_not_reserved() {
         for key in DIMENSIONS {
-            assert!(!RESERVED.contains(key), "dimension {key} is a reserved record key");
+            assert!(
+                !RESERVED.contains(key),
+                "dimension {key} is a reserved record key"
+            );
         }
     }
 
@@ -942,6 +946,9 @@ mod tests {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["_aws", "aggregation", "gang.test.reserved", "reason"]);
+        assert_eq!(
+            keys,
+            ["_aws", "aggregation", "gang.test.reserved", "reason"]
+        );
     }
 }
