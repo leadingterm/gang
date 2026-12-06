@@ -510,8 +510,9 @@ impl OperationQueue {
         fleet: usize,
         after: Option<QueueKey>,
     ) -> Option<(QueueKey, WorkerKey)> {
-        self.headrooms(fleet)
-            .find(|(head, _)| after.is_none_or(|after| *head > after))
+        let holds = &self.by_fleet.get(fleet)?.holds;
+        let start = after.map_or(0, |after| holds.partition_point(|hold| hold.head <= after));
+        holds.get(start).map(|hold| (hold.head, hold.worker))
     }
 
     /// Worker pinned by `head`'s hold in `fleet`, if it holds one.
@@ -519,20 +520,23 @@ impl OperationQueue {
         self.hold(fleet, head).map(|hold| hold.worker)
     }
 
+    /// Holds of `tier` in `fleet`.
+    pub(crate) fn tier_hold_count(&self, fleet: usize, tier: PriorityTier) -> usize {
+        self.headrooms(fleet)
+            .filter(|(head, _)| head.tier() == tier)
+            .count()
+    }
+
     fn hold(&self, fleet: usize, head: QueueKey) -> Option<&HeadroomHold> {
-        self.by_fleet
-            .get(fleet)?
-            .holds
-            .iter()
-            .find(|hold| hold.head == head)
+        let holds = &self.by_fleet.get(fleet)?.holds;
+        let position = holds.binary_search_by_key(&head, |hold| hold.head).ok()?;
+        holds.get(position)
     }
 
     fn hold_mut(&mut self, fleet: usize, head: QueueKey) -> Option<&mut HeadroomHold> {
-        self.by_fleet
-            .get_mut(fleet)?
-            .holds
-            .iter_mut()
-            .find(|hold| hold.head == head)
+        let holds = &mut self.by_fleet.get_mut(fleet)?.holds;
+        let position = holds.binary_search_by_key(&head, |hold| hold.head).ok()?;
+        holds.get_mut(position)
     }
 
     /// Monotonic age of `head`'s hold in `fleet`, if it holds one.
@@ -561,7 +565,7 @@ impl OperationQueue {
         let Some(index) = self.by_fleet.get_mut(fleet) else {
             return;
         };
-        let Some(position) = index.holds.iter().position(|hold| hold.head == head) else {
+        let Ok(position) = index.holds.binary_search_by_key(&head, |hold| hold.head) else {
             return;
         };
         let hold = index.holds.remove(position);
@@ -600,6 +604,16 @@ impl OperationQueue {
 
     pub(crate) fn min_backfill_samples(&self) -> std::num::NonZeroU32 {
         self.headroom_tuning.min_backfill_samples
+    }
+
+    /// Share of a worker above which a head may hold beyond its tier's first hold.
+    pub(crate) fn large_fraction(&self) -> gang_types::Percent {
+        self.headroom_tuning.large_fraction
+    }
+
+    /// Holds one tier may keep in a fleet.
+    pub(crate) fn max_holds_per_tier(&self) -> usize {
+        usize::try_from(self.headroom_tuning.max_holds_per_tier.get()).unwrap_or(usize::MAX)
     }
 
     pub(crate) fn allows_backfill_credit(
@@ -693,12 +707,14 @@ impl OperationQueue {
             .by_fleet
             .iter()
             .flat_map(|fleet| fleet.age_check_at.iter().flatten().copied());
+        let grace = self.headroom_tuning.overdue_horizon.get();
         let drains = self
             .by_fleet
             .iter()
             .flat_map(|fleet| &fleet.holds)
             .filter(|hold| !hold.repinned)
-            .filter_map(|hold| hold.drain);
+            .filter_map(|hold| hold.drain)
+            .map(|drain| drain + grace);
         aging.chain(drains).min()
     }
 
@@ -820,11 +836,13 @@ impl OperationQueue {
         worker: WorkerKey,
         drain: Option<Tick>,
     ) {
-        let Some(hold) = self
-            .by_fleet
-            .get_mut(fleet)
-            .and_then(|index| index.holds.iter_mut().find(|hold| hold.head == head))
-        else {
+        let Some(hold) = self.by_fleet.get_mut(fleet).and_then(|index| {
+            let position = index
+                .holds
+                .binary_search_by_key(&head, |hold| hold.head)
+                .ok()?;
+            index.holds.get_mut(position)
+        }) else {
             return;
         };
         let previous = mem::replace(&mut hold.worker, worker);
@@ -844,14 +862,18 @@ impl OperationQueue {
         }
     }
 
-    /// A hold that has not re-pinned and whose projected drain has passed.
+    /// A hold that has not re-pinned and whose projected drain passed `overdue_horizon` ago.
+    ///
+    /// Drains are projected from mean runtimes, so attempts routinely finish a little after them;
+    /// only an overrun of a full horizon says the pinned worker is late.
     pub(crate) fn overrun_headroom(&self, fleet: usize) -> Option<(QueueKey, WorkerKey)> {
         let now = self.headroom_now;
+        let grace = self.headroom_tuning.overdue_horizon.get();
         self.by_fleet
             .get(fleet)?
             .holds
             .iter()
-            .find(|hold| !hold.repinned && hold.drain.is_some_and(|drain| drain <= now))
+            .find(|hold| !hold.repinned && hold.drain.is_some_and(|drain| drain + grace <= now))
             .map(|hold| (hold.head, hold.worker))
     }
 

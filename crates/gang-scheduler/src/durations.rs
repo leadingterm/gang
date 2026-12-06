@@ -191,12 +191,25 @@ impl Entry {
                 late: false,
             });
         }
-        let tail = LATE_PERCENTILES
+        let mut last = mean;
+        for bound in LATE_PERCENTILES
             .into_iter()
             .filter_map(|percent| self.quantile(percent, NonZeroU32::MIN))
-            .find(|&bound| bound > elapsed && bound != Duration::MAX);
+            .filter(|&bound| bound != Duration::MAX)
+        {
+            if bound > elapsed {
+                return Some(Runtime {
+                    total: bound,
+                    late: true,
+                });
+            }
+            last = last.max(bound);
+        }
+        // Past every learned bound, the expected overrun grows with the overrun so far, so a hung
+        // attempt drifts later instead of always looking one horizon away.
+        let overrun = elapsed.saturating_sub(last).max(overdue_horizon);
         Some(Runtime {
-            total: tail.unwrap_or_else(|| elapsed.saturating_add(overdue_horizon)),
+            total: elapsed.saturating_add(overrun),
             late: true,
         })
     }
@@ -307,8 +320,9 @@ impl ActionDurations {
     /// history as [`Self::expected`].
     ///
     /// Before the learned mean it is the mean. Past it, it is the smallest p50, p90 or p99 bucket
-    /// bound beyond `elapsed`, or `elapsed + overdue_horizon` once all are behind it. `None` only
-    /// without duration history. Performs no allocations.
+    /// bound beyond `elapsed`. Once all are behind it, it is `elapsed` plus the larger of
+    /// `overdue_horizon` and the overrun past the last bound. `None` only without duration
+    /// history. Performs no allocations.
     pub(crate) fn runtime(
         &mut self,
         target: &str,
@@ -951,7 +965,12 @@ mod tests {
         assert_eq!(
             runtime(&mut h, 16_383),
             Some((76_383, true)),
-            "past every tail bound, the overdue horizon"
+            "just past every tail bound, the overdue horizon"
+        );
+        assert_eq!(
+            runtime(&mut h, 200_000),
+            Some((383_617, true)),
+            "far past them, the overrun so far, 183,617 ms beyond the 16,383 ms p99 bound"
         );
         assert_eq!(
             h.runtime("b", "other", Duration::ZERO, horizon, at(0)),
@@ -969,7 +988,7 @@ mod tests {
             )
             .map(|runtime| runtime.total),
             Some(Duration::from_millis(1_u64 << 31) + horizon),
-            "an unbounded top bucket is no bound"
+            "an unbounded top bucket is no bound; the mean is the last bound"
         );
     }
 

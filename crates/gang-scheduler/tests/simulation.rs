@@ -25,7 +25,7 @@ mod harness {
     use std::time::Duration;
 
     use gang_clock::{Tick, Timestamp};
-    use gang_config::{ActionsConfig, ScalingConfig, WholeKib};
+    use gang_config::{ActionsConfig, HeadroomTuning, ScalingConfig, WholeKib};
     use gang_scheduler::{
         AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, Census, CompletionStatus,
         DeclineReason, Effect, Effects, ExecuteError, HeadroomEvents, KillCause, Learned, Now,
@@ -2640,6 +2640,24 @@ mod harness {
     const LONG_BACKLOG_MS: u64 = 1_800_000;
     const HEAD_MILLICORES: u64 = 13_984;
 
+    const MIXED_HEADS: usize = 3;
+    const MIXED_ROUNDS: usize = 40;
+    const COMPILES_PER_TEST: usize = 6;
+    const COMPILE_MS: u64 = 60_000;
+    const LINK_MS: u64 = 120_000;
+    const TEST_MS: u64 = 300_000;
+
+    /// Every filler's learned runtime.
+    fn filler_history() -> Vec<(String, &'static str, u64)> {
+        let mut history = Vec::new();
+        for worker in 0..DRAIN_MINUTES.len() {
+            for slot in 1..=DRAIN_FILLERS {
+                history.push((filler_target(worker, slot), "Fill", filler_ms(worker, slot)));
+            }
+        }
+        history
+    }
+
     /// Filler `slot` (1-based) on `worker` ends at that share of the worker's drain time.
     fn filler_ms(worker: usize, slot: u64) -> u64 {
         DRAIN_MINUTES[worker] * 60_000 * slot / DRAIN_FILLERS
@@ -2715,6 +2733,8 @@ mod harness {
         /// Free millicore-ms on workers neither pinned for nor running one of `heads`, while
         /// other work waits.
         other_idle: u128,
+        /// Free millicore-ms on every worker while anything is queued.
+        fleet_idle: u128,
         started_ms: u64,
     }
 
@@ -2722,8 +2742,14 @@ mod harness {
         /// An empty fleet that learned each `(target, mnemonic, runtime_ms)` from enough
         /// identical samples to grant speculation.
         fn with_history(history: &[(String, &str, u64)]) -> Self {
+            Self::with_tuning(history, HeadroomTuning::default())
+        }
+
+        /// [`Self::with_history`] with `headroom` as its `[actions.headroom]` settings.
+        fn with_tuning(history: &[(String, &str, u64)], headroom: HeadroomTuning) -> Self {
             let catalog = headroom_catalog();
             let mut policy = sim_policy(97);
+            policy.actions.headroom = headroom;
             policy.worker_timeout = Duration::from_hours(2);
             policy.attempt_budget = Duration::from_hours(1);
             policy.dispatch_ack_timeout = Duration::from_mins(5);
@@ -2749,6 +2775,7 @@ mod harness {
                 finishes: Vec::new(),
                 held_idle: Vec::new(),
                 other_idle: 0,
+                fleet_idle: 0,
                 started_ms,
             }
         }
@@ -2757,27 +2784,10 @@ mod harness {
         /// staggered times, `heads` Gate heads reserving 13,984m, then a Background backlog of
         /// `backlog_ms` actions that refills every freed slot.
         fn saturated(heads: usize, backlog_ms: u64) -> Self {
-            let mut history = vec![("//drain:backlog".to_owned(), "Backlog", backlog_ms)];
-            for worker in 0..DRAIN_MINUTES.len() {
-                for slot in 1..=DRAIN_FILLERS {
-                    history.push((filler_target(worker, slot), "Fill", filler_ms(worker, slot)));
-                }
-            }
+            let mut history = filler_history();
+            history.push(("//drain:backlog".to_owned(), "Backlog", backlog_ms));
             let mut fleet = Self::with_history(&history);
-            for worker in 0..DRAIN_MINUTES.len() {
-                let key = fleet.add_worker();
-                for slot in 1..=DRAIN_FILLERS {
-                    let request = drain_request(
-                        &format!("operations/fill-{worker}-{slot}"),
-                        &filler_target(worker, slot),
-                        "Fill",
-                        10,
-                        (property::CPU_COUNT, DRAIN_FILLER_CORES),
-                    );
-                    let filler = fleet.submit(request, filler_ms(worker, slot));
-                    assert_eq!(running_attempt(&fleet.sim, filler).0, key);
-                }
-            }
+            fleet.fill_workers();
             for index in 0..heads {
                 fleet.submit_head(&format!("operations/head-{index}"));
             }
@@ -2792,6 +2802,68 @@ mod harness {
                 fleet.submit(request, backlog_ms);
             }
             fleet
+        }
+
+        /// Mixed sizes on the saturated fleet: three Gate heads reserving 13,984m, then an
+        /// Interactive backlog of rounds of six 1-core compiles, one 4-core link and one 8-core
+        /// test.
+        fn mixed(headroom: HeadroomTuning) -> Self {
+            let mut history = filler_history();
+            history.push(("//mixed:compile".to_owned(), "Compile", COMPILE_MS));
+            history.push(("//mixed:link".to_owned(), "Link", LINK_MS));
+            history.push(("//mixed:test".to_owned(), "Test", TEST_MS));
+            let mut fleet = Self::with_tuning(&history, headroom);
+            fleet.fill_workers();
+            for index in 0..MIXED_HEADS {
+                fleet.submit_head(&format!("operations/head-{index}"));
+            }
+            for round in 0..MIXED_ROUNDS {
+                for index in 0..COMPILES_PER_TEST {
+                    let request = drain_request(
+                        &format!("operations/compile-{round}-{index}"),
+                        "//mixed:compile",
+                        "Compile",
+                        100,
+                        (property::CPU_COUNT, 1),
+                    );
+                    fleet.submit(request, COMPILE_MS);
+                }
+                let request = drain_request(
+                    &format!("operations/link-{round}"),
+                    "//mixed:link",
+                    "Link",
+                    100,
+                    (property::CPU_COUNT, 4),
+                );
+                fleet.submit(request, LINK_MS);
+                let request = drain_request(
+                    &format!("operations/test-{round}"),
+                    "//mixed:test",
+                    "Test",
+                    100,
+                    (property::CPU_COUNT, 8),
+                );
+                fleet.submit(request, TEST_MS);
+            }
+            fleet
+        }
+
+        /// Registers the 13 workers and saturates each with fillers that drain at `DRAIN_MINUTES`.
+        fn fill_workers(&mut self) {
+            for worker in 0..DRAIN_MINUTES.len() {
+                let key = self.add_worker();
+                for slot in 1..=DRAIN_FILLERS {
+                    let request = drain_request(
+                        &format!("operations/fill-{worker}-{slot}"),
+                        &filler_target(worker, slot),
+                        "Fill",
+                        10,
+                        (property::CPU_COUNT, DRAIN_FILLER_CORES),
+                    );
+                    let filler = self.submit(request, filler_ms(worker, slot));
+                    assert_eq!(running_attempt(&self.sim, filler).0, key);
+                }
+            }
         }
 
         fn add_worker(&mut self) -> WorkerKey {
@@ -2916,6 +2988,19 @@ mod harness {
         /// Charges each worker's free CPU up to `to_ms` while work other than the heads waits.
         fn integrate_idle(&mut self, to_ms: u64) {
             let elapsed = to_ms - self.sim.tick_ms;
+            if !self.sim.scheduler.queue().is_empty() {
+                for &key in &self.workers {
+                    let ledger = &self
+                        .sim
+                        .scheduler
+                        .workers()
+                        .get(key)
+                        .expect("worker")
+                        .ledger;
+                    let free = ledger.capacity().cpu_millicores - ledger.reserved().cpu_millicores;
+                    self.fleet_idle += u128::from(free) * u128::from(elapsed);
+                }
+            }
             if self.backlog_waits() {
                 for index in 0..self.workers.len() {
                     let key = self.workers[index];
@@ -3069,6 +3154,41 @@ mod harness {
         }
     }
 
+    /// Mixed sizes on 13 saturated 15-core workers: three 13,984m Gate heads, then rounds of six
+    /// 1-core compiles, one 4-core link and one 8-core test. Beside each tier's first hold, only
+    /// heads over `large_fraction` of a worker hold, at most `max_holds_per_tier`. Against one
+    /// hold per tier, that costs at most 5% more idle CPU while work waits (measured 4.5%) and
+    /// starts no Gate head later.
+    #[test]
+    fn mixed_sizes_cost_little_idle_and_no_head_delay() {
+        let run = |headroom| {
+            let mut fleet = DrainFleet::mixed(headroom);
+            fleet.run_until(fleet.started_ms + 3 * 3_600_000);
+            assert!(fleet.sim.scheduler.queue().is_empty(), "all work started");
+            let starts: Vec<u64> = fleet
+                .heads
+                .iter()
+                .map(|&head| fleet.head_start(head).expect("head started").1)
+                .collect();
+            (fleet.fleet_idle, starts)
+        };
+        let (single_idle, single_starts) = run(HeadroomTuning {
+            max_holds_per_tier: NonZeroU32::MIN,
+            ..HeadroomTuning::default()
+        });
+        let (idle, starts) = run(HeadroomTuning::default());
+        assert!(
+            idle * 100 <= single_idle * 105,
+            "idle {idle} millicore-ms exceeds one hold per tier's {single_idle} by over 5%"
+        );
+        for (rank, (start, single)) in starts.iter().zip(&single_starts).enumerate() {
+            assert!(
+                start <= single,
+                "Gate head {rank} started at {start} ms, after {single} ms with one hold per tier"
+            );
+        }
+    }
+
     /// A worker whose attempt outlived its learned mean still projects a drain, within the
     /// overdue horizon, so it ranks ahead of a worker learned to drain later.
     #[test]
@@ -3124,11 +3244,12 @@ mod harness {
         let head = fleet.submit_head("operations/head");
         assert_eq!(fleet.pinned(head), Some(a), "`a` is learned to drain first");
 
-        // At 60 s `a` is late: its p50 bound, 65.535 s, still beats `b`'s 120 s. Past every bound,
-        // `a` is expected 60 s later, at 125.535 s, so the hold moves to `b`.
-        fleet.run_until(fleet.started_ms + 65_534);
+        // The hold waits the 60 s overdue horizon past `a`'s 60 s drain. At 120 s `a` is past
+        // every learned bound and expected to run another 60 s; `b`, just past its 120 s mean, is
+        // expected by its 131.071 s p50 bound, so the hold moves to `b`.
+        fleet.run_until(fleet.started_ms + 119_999);
         assert_eq!(fleet.pinned(head), Some(a));
-        fleet.run_until(fleet.started_ms + 65_535);
+        fleet.run_until(fleet.started_ms + 120_000);
         assert_eq!(
             fleet.pinned(head),
             Some(b),

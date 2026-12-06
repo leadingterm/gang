@@ -137,7 +137,8 @@ impl Backfill<'_> {
     }
 
     /// Projects when `head` fits `worker`: attempts release at their learned runtime
-    /// ([`ActionDurations::runtime`]) and leases at their deadlines, against the head's CPU,
+    /// ([`ActionDurations::runtime`]), never after their attempt deadline, and leases at their
+    /// deadlines, against the head's CPU,
     /// memory, disk and slot needs. `None` only when the head waits for an attempt with no
     /// duration history.
     ///
@@ -191,7 +192,11 @@ impl Backfill<'_> {
                 ) else {
                     continue;
                 };
-                (started + runtime.total, runtime.late)
+                // No attempt outlives its deadline: it is killed there.
+                let end = (started + runtime.total)
+                    .min(attempt.attempt_deadline)
+                    .max(self.now.tick);
+                (end, runtime.late)
             };
             let compute = attempt.phase != AttemptPhase::Executed;
             let resources = if compute {
