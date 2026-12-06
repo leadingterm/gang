@@ -10,13 +10,14 @@ Production fleets mixed 64 GiB and 128 GiB instance types of 16 vCPUs. An action
 
 ## Decision
 
-- Fleets are homogeneous: every instance type a fleet declares has the same vCPU count and the same nominal memory. The deployment module's plan fails otherwise, naming the fleet and each type's size. Gang has no instance-type catalog, so the controller flags, but does not refuse, workers whose observed vCPU count differs within a fleet (`gang.scheduler.fleet.capacity_mismatch`).
-- A fleet is sized by the per-dimension minimum over the capacity its declared types last advertised (`gang_types::InstanceCapacities`): usable memory still differs slightly between types of one nominal size, and the minimum is the honest size. An unseen declared type is sized like the observed ones.
-- An action whose measured memory demand exceeds the usable memory of every candidate fleet is refused at admission with `FAILED_PRECONDITION`, naming the action family, its demand, the largest usable capacity and the fix. It is never clamped onto a worker it is known not to fit.
+- Fleets are homogeneous: every instance type a fleet declares has the same vCPU count and the same nominal memory.
+- The deployment module's plan fails otherwise, naming the fleet and each type's size. Gang has no instance-type catalog, so the controller flags, but does not refuse, a fleet whose observed types differ in vCPU count or spread in usable memory beyond `[scaling] capacity_mismatch_percent` (`gang.scheduler.fleet.capacity_mismatch`).
 
 ## Consequences
 
-Production declares, per ISA, at least three 16-vCPU 128 GiB `.4xlarge` types with local NVMe, for Spot capacity diversity at one size. A larger shape is a separate fleet, preferred or pinned by the existing fleet rules. Headroom overshoot of a demand that fits is still clamped to the fleet's capacity with its whole CPU, and memory kills still escalate and terminate as before (SPECIFICATION §3.2).
+- A fleet is sized by the per-dimension minimum over the capacity its observed types last advertised, including connected workers of undeclared types or of no reported type (`gang_types::InstanceCapacities`). Usable memory still differs by about 1% between types of one nominal size, so the minimum is the honest size, and an unseen declared type is sized like the observed ones.
+- A larger shape is a separate fleet, preferred or pinned by the existing fleet rules. Capacity diversity for Spot comes from several types of one size.
+- An action whose measured memory no fleet holds is a separate decision (ADR-70).
 
 ## Rejected alternatives
 
