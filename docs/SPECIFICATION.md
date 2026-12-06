@@ -1261,14 +1261,19 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.leadership.renewal_misses` | Counter | Count | `reason` | Renewal intervals exhausted without renewing the lease, after bounded retries. |
 | `gang.leadership.renewal_miss_streak` | Gauge | Count | — | Consecutive missed renewal intervals; resets on renewal or when a new term starts. |
 
-An instrument's label keys define its dimensions. A string label whose key is lowercase
-snake_case and whose value is non-empty and at most 1024 bytes is a dimension, up to 30 per
-series; `instance` is an EMF property. The exporter refuses the identity keys `attempt`,
-`build`, `instance`, `operation`, `principal`, `worker`, and `worker_id` as dimensions, so no
-series carries a per-worker or per-operation ID. A series with a refused key, a non-string
-value, or more than 30 dimensions is dropped. If the SDK combines series at its cardinality
-limit, the combined series has only `overflow=true`. The exporter counts rejected series
-(`gang.metrics.export.dropped`) and warns once per instrument per process.
+Dimensions are an allowlist of bounded label keys declared once in the exporter: `action`,
+`class`, `fleet`, `helper`, `kind`, `outcome`, `reason`, `resource`, `result`, `role`, and
+`tier`. Each is a fixed enumeration or a configured fleet name, so no series carries a
+per-worker, per-instance or per-operation dimension; adding a key is a reviewed change. Every
+other label, including `instance` and identity keys such as `worker` or `operation`, is written
+as an EMF property: it is searchable in Logs Insights, is not a dimension, and never causes its
+series to be dropped. A dimension value must be a non-empty string of at most 1024 bytes, and a
+property value must render as such text; otherwise the series is dropped. A label named like a
+key the record writes itself (`_aws`, `aggregation`, `overflow`, `Timestamp`, or the metric's
+name) is skipped, with a warning once per instrument per process, and the series is kept. If
+the SDK combines series at its cardinality limit, the combined series has only `overflow=true`.
+The exporter counts rejected series (`gang.metrics.export.dropped`) and warns once per
+instrument per process.
 A histogram exports one metric, with an ADOT-compatible `Values`/`Counts` value set and
 `Min`, `Max`, `Sum`, and `Count`. The values are occupied bucket upper bounds clamped to
 the observed range (the observed maximum for the overflow bucket). Cache hold bounds are 1, 5, 10, 25, 50,

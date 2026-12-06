@@ -1,5 +1,6 @@
 //! `CloudWatch` Embedded Metric Format over a newline-delimited log sink.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,18 +16,18 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Number;
 
-const PROPERTIES: &[&str] = &["instance"];
-/// Identity keys that are never dimensions: each is unbounded per worker or operation, so a
-/// dimension on it would create one `CloudWatch` series per entity. `instance` is a property.
-const DENIED_DIMENSIONS: &[&str] = &[
-    "attempt",
-    "build",
-    "instance",
-    "operation",
-    "principal",
-    "worker",
-    "worker_id",
+/// The only attribute keys exported as `CloudWatch` dimensions. Each names a bounded enumeration
+/// or a configured fleet, so no dimension set grows per worker, instance or operation, and each
+/// distinct value combination is one billed custom metric. Adding a key is a review decision
+/// about its value set. Every other attribute is written as an EMF property: searchable in Logs
+/// Insights, neither a dimension nor billed, and never a reason to drop its series.
+const DIMENSIONS: &[&str] = &[
+    "action", "class", "fleet", "helper", "kind", "outcome", "reason", "resource", "result", "role",
+    "tier",
 ];
+/// Top-level record keys the exporter writes itself. An attribute with one of these keys, or
+/// with the metric's own name, is skipped so it cannot overwrite them; its series is kept.
+const RESERVED: &[&str] = &["_aws", "aggregation", "overflow", "Timestamp"];
 /// The EMF limit on dimensions in one metric directive.
 const MAX_DIMENSIONS: usize = 30;
 const MAX_BUCKETS: usize = 100;
@@ -40,6 +41,7 @@ pub struct EmfExporter<W> {
 struct Output<W> {
     writer: Option<W>,
     warned: HashSet<String>,
+    skipped: HashSet<String>,
 }
 
 impl<W: Write + Send + 'static> EmfExporter<W> {
@@ -50,6 +52,7 @@ impl<W: Write + Send + 'static> EmfExporter<W> {
             output: Mutex::new(Output {
                 writer: Some(writer),
                 warned: HashSet::new(),
+                skipped: HashSet::new(),
             }),
         }
     }
@@ -58,11 +61,16 @@ impl<W: Write + Send + 'static> EmfExporter<W> {
 impl<W: Write + Send + 'static> PushMetricExporter for EmfExporter<W> {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
         let mut output = self.output.lock();
-        let Output { writer, warned } = &mut *output;
+        let Output {
+            writer,
+            warned,
+            skipped,
+        } = &mut *output;
         let mut batch = Batch {
             namespace: &self.namespace,
             writer: writer.as_mut().ok_or(OTelSdkError::AlreadyShutdown)?,
             warned,
+            skipped,
             line: Vec::new(),
             dropped: BTreeMap::new(),
         };
@@ -121,7 +129,7 @@ struct Record<'a> {
     #[serde(flatten)]
     dimensions: BTreeMap<&'a str, &'a str>,
     #[serde(flatten)]
-    properties: BTreeMap<&'a str, &'a str>,
+    properties: BTreeMap<&'a str, Cow<'a, str>>,
     #[serde(flatten)]
     value: BTreeMap<&'a str, Sample>,
 }
@@ -233,6 +241,7 @@ struct Batch<'a, W> {
     namespace: &'a str,
     writer: &'a mut W,
     warned: &'a mut HashSet<String>,
+    skipped: &'a mut HashSet<String>,
     line: Vec<u8>,
     dropped: BTreeMap<DropReason, u64>,
 }
@@ -312,10 +321,17 @@ impl<W: Write> Batch<'_, W> {
         aggregation: Aggregation,
         value: Option<Sample>,
     ) -> io::Result<()> {
-        let Some(identity) = series_identity(attributes) else {
+        let Some(identity) = series_identity(metric.name(), attributes) else {
             self.drop_series(metric.name(), DropReason::InvalidDimensions);
             return Ok(());
         };
+        if identity.skipped_reserved && !self.skipped.contains(metric.name()) {
+            self.skipped.insert(metric.name().into());
+            tracing::warn!(
+                metric = metric.name(),
+                "EMF skipped attributes named like reserved record keys"
+            );
+        }
         let Some(value) = value else {
             self.drop_series(metric.name(), DropReason::InvalidValue);
             return Ok(());
@@ -375,7 +391,7 @@ impl<W: Write> Batch<'_, W> {
                 "Count",
                 SeriesIdentity {
                     dimensions: BTreeMap::from([("reason", reason.label())]),
-                    properties: BTreeMap::new(),
+                    ..SeriesIdentity::default()
                 },
                 Aggregation::Counter,
                 Sample::Number(count.into()),
@@ -405,33 +421,40 @@ fn cloudwatch_unit(unit: &str) -> &'static str {
     }
 }
 
+#[derive(Default)]
 struct SeriesIdentity<'a> {
     dimensions: BTreeMap<&'a str, &'a str>,
-    properties: BTreeMap<&'a str, &'a str>,
+    properties: BTreeMap<&'a str, Cow<'a, str>>,
+    skipped_reserved: bool,
 }
 
+/// Splits a series' attributes into declared dimensions and properties. Returns `None` when a
+/// dimension value is not bounded text, or a property value does not render as bounded text.
 fn series_identity<'a>(
+    metric: &str,
     attributes: impl Iterator<Item = &'a KeyValue>,
 ) -> Option<SeriesIdentity<'a>> {
-    let mut identity = SeriesIdentity {
-        dimensions: BTreeMap::new(),
-        properties: BTreeMap::new(),
-    };
+    let mut identity = SeriesIdentity::default();
     for attr in attributes {
         let key = attr.key.as_str();
-        match &attr.value {
-            Value::Bool(true) if key == "otel.metric.overflow" => {
-                identity.dimensions.insert("overflow", "true");
+        if key == "otel.metric.overflow" && matches!(attr.value, Value::Bool(true)) {
+            identity.dimensions.insert("overflow", "true");
+        } else if RESERVED.contains(&key) || key == metric {
+            identity.skipped_reserved = true;
+        } else if DIMENSIONS.contains(&key) {
+            let Value::String(value) = &attr.value else {
+                return None;
+            };
+            if !is_bounded_text(value.as_str()) {
+                return None;
             }
-            Value::String(value)
-                if PROPERTIES.contains(&key) && is_bounded_text(value.as_str()) =>
-            {
-                identity.properties.insert(key, value.as_str());
+            identity.dimensions.insert(key, value.as_str());
+        } else {
+            let value = attr.value.as_str();
+            if !is_bounded_text(&value) {
+                return None;
             }
-            Value::String(value) if is_dimension_key(key) && is_bounded_text(value.as_str()) => {
-                identity.dimensions.insert(key, value.as_str());
-            }
-            _ => return None,
+            identity.properties.insert(key, value);
         }
     }
     (identity.dimensions.len() <= MAX_DIMENSIONS).then_some(identity)
@@ -439,16 +462,6 @@ fn series_identity<'a>(
 
 fn is_bounded_text(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 1024
-}
-
-/// Lowercase `snake_case` `CloudWatch` dimension names, excluding identity keys.
-fn is_dimension_key(key: &str) -> bool {
-    key.len() <= 255
-        && key.starts_with(|c: char| c.is_ascii_lowercase())
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-        && !DENIED_DIMENSIONS.contains(&key)
 }
 
 #[cfg(test)]
@@ -497,13 +510,6 @@ mod tests {
             .expect("one JSON EMF record per line")
     }
 
-    /// Every label key the workspace records on production instruments (see the audit in the
-    /// commit that introduced the dimension rule). A key missing from the rule drops its series.
-    const AUDITED_DIMENSION_KEYS: &[&str] = &[
-        "action", "class", "fleet", "helper", "kind", "outcome", "reason", "resource", "result",
-        "role", "tier",
-    ];
-
     /// Fails loudly when the exporter rejected a series, so positive tests cannot pass by losing data.
     fn assert_no_drops(records: &[serde_json::Value]) {
         let dropped: Vec<_> = records
@@ -513,8 +519,20 @@ mod tests {
         assert!(dropped.is_empty(), "EMF dropped series: {dropped:?}");
     }
 
+    fn dimensions(record: &serde_json::Value) -> &serde_json::Value {
+        &record["_aws"]["CloudWatchMetrics"][0]["Dimensions"]
+    }
+
     #[test]
-    fn allowlisted_instance_is_a_log_property_independent_of_metric_name() {
+    fn declared_dimensions_are_not_reserved_and_fit_one_directive() {
+        assert!(DIMENSIONS.len() < MAX_DIMENSIONS);
+        for key in DIMENSIONS {
+            assert!(!RESERVED.contains(key), "dimension {key} is a reserved record key");
+        }
+    }
+
+    #[test]
+    fn instance_is_a_log_property_independent_of_metric_name() {
         let lines = Lines::default();
         let provider = provider(&lines);
         provider
@@ -547,7 +565,7 @@ mod tests {
         let meter = provider.meter("gang.test");
         let counter = meter.u64_counter("gang.test.counter").build();
         counter.add(7, &[KeyValue::new("reason", "budget")]);
-        counter.add(12, &[KeyValue::new("worker_id", "not-a-dimension")]);
+        counter.add(12, &[KeyValue::new("reason", " ")]);
         meter
             .f64_gauge("gang.test.gauge")
             .with_unit("s")
@@ -806,73 +824,124 @@ mod tests {
     }
 
     #[test]
-    fn every_audited_label_key_is_a_dimension_and_nothing_is_dropped() {
+    fn every_declared_key_is_a_dimension_and_nothing_is_dropped() {
         let lines = Lines::default();
         let provider = provider(&lines);
-        let attributes: Vec<KeyValue> = AUDITED_DIMENSION_KEYS
+        let attributes: Vec<KeyValue> = DIMENSIONS
             .iter()
             .map(|key| KeyValue::new(*key, format!("{key}-value")))
             .collect();
         provider
             .meter("gang.test")
-            .u64_counter("gang.test.audited")
+            .u64_counter("gang.test.declared")
             .build()
             .add(1, &attributes);
         provider.shutdown().unwrap();
         let records = read_records(&lines);
         assert_no_drops(&records);
         assert_eq!(records.len(), 1);
-        assert_eq!(
-            records[0]["_aws"]["CloudWatchMetrics"][0]["Dimensions"],
-            json!([AUDITED_DIMENSION_KEYS])
-        );
-        for key in AUDITED_DIMENSION_KEYS {
+        assert_eq!(dimensions(&records[0]), &json!([DIMENSIONS]));
+        for key in DIMENSIONS {
             assert_eq!(records[0][*key], format!("{key}-value"));
         }
     }
 
     #[test]
-    fn identity_key_is_refused_and_counted() {
+    fn undeclared_key_is_a_property_and_keeps_its_series() {
         let lines = Lines::default();
         let provider = provider(&lines);
         provider
             .meter("gang.test")
-            .u64_counter("gang.test.by_worker")
+            .u64_counter("gang.test.custom")
             .build()
-            .add(1, &[KeyValue::new("worker", "w-1")]);
+            .add(
+                1,
+                &[
+                    KeyValue::new("reason", "budget"),
+                    KeyValue::new("custom_key", "anything"),
+                    KeyValue::new("attempt", 3_i64),
+                ],
+            );
         provider.shutdown().unwrap();
         let records = read_records(&lines);
+        assert_no_drops(&records);
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["gang.metrics.export.dropped"], 1);
-        assert_eq!(records[0]["reason"], "invalid_dimensions");
-        assert!(
-            records
-                .iter()
-                .all(|record| record.get("gang.test.by_worker").is_none())
-        );
+        assert_eq!(dimensions(&records[0]), &json!([["reason"]]));
+        assert_eq!(records[0]["custom_key"], "anything");
+        assert_eq!(records[0]["attempt"], "3");
+        assert_eq!(records[0]["gang.test.custom"], 1);
     }
 
     #[test]
-    fn more_than_thirty_dimensions_are_refused_and_counted() {
+    fn identity_keys_are_properties_never_dimensions() {
+        let identities = [
+            "attempt",
+            "build",
+            "instance",
+            "operation",
+            "principal",
+            "worker",
+            "worker_id",
+        ];
         let lines = Lines::default();
         let provider = provider(&lines);
-        let attributes: Vec<KeyValue> = (0..31)
-            .map(|index| KeyValue::new(format!("dim_{index}"), "x"))
-            .collect();
+        let mut attributes = vec![KeyValue::new("fleet", "workers")];
+        attributes.extend(identities.map(|key| KeyValue::new(key, format!("{key}-1"))));
         provider
             .meter("gang.test")
-            .u64_counter("gang.test.wide")
+            .u64_counter("gang.test.by_identity")
             .build()
             .add(1, &attributes);
         provider.shutdown().unwrap();
         let records = read_records(&lines);
+        assert_no_drops(&records);
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["gang.metrics.export.dropped"], 1);
-        assert_eq!(records[0]["reason"], "invalid_dimensions");
+        assert_eq!(dimensions(&records[0]), &json!([["fleet"]]));
+        for key in identities {
+            assert_eq!(records[0][key], format!("{key}-1"));
+        }
+        assert_eq!(records[0]["gang.test.by_identity"], 1);
+    }
+
+    #[test]
+    fn reserved_keys_are_skipped_without_overwriting_the_record() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        provider
+            .meter("gang.test")
+            .u64_counter("gang.test.reserved")
+            .build()
+            .add(
+                5,
+                &[
+                    KeyValue::new("reason", "budget"),
+                    KeyValue::new("_aws", "forged"),
+                    KeyValue::new("aggregation", "gauge"),
+                    KeyValue::new("overflow", "true"),
+                    KeyValue::new("Timestamp", "0"),
+                    KeyValue::new("gang.test.reserved", "forged"),
+                ],
+            );
+        provider.shutdown().unwrap();
+        let records = read_records(&lines);
+        assert_no_drops(&records);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(dimensions(record), &json!([["reason"]]));
+        assert_eq!(record["aggregation"], "counter");
+        assert_eq!(record["gang.test.reserved"], 5);
         assert!(
-            records
-                .iter()
-                .all(|record| record.get("gang.test.wide").is_none())
+            record["_aws"]["Timestamp"]
+                .as_u64()
+                .is_some_and(|time| time > 0)
         );
+        let mut keys: Vec<&str> = record
+            .as_object()
+            .expect("EMF record is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["_aws", "aggregation", "gang.test.reserved", "reason"]);
     }
 }
