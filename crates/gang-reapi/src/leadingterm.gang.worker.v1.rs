@@ -88,7 +88,7 @@ pub struct Register {
     #[prost(message, optional, tag = "11")]
     pub admission: ::core::option::Option<AdmissionState>,
     /// Provider machine type of `instance`, such as `r8id.4xlarge`; empty from workers that
-    /// predate it. The controller keeps the last capacity each type advertised.
+    /// predate it. It keys the controller's capacity observations and is ignored by action matching.
     #[prost(string, tag = "12")]
     pub instance_type: ::prost::alloc::string::String,
 }

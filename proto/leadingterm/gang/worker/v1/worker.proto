@@ -65,7 +65,7 @@ message Register {
   // Current worker-owned admission state.
   AdmissionState admission = 11;
   // Provider machine type of `instance`, such as `r8id.4xlarge`; empty from workers that
-  // predate it. The controller keeps the last capacity each type advertised.
+  // predate it. It keys the controller's capacity observations and is ignored by action matching.
   string instance_type = 12;
 }
 
