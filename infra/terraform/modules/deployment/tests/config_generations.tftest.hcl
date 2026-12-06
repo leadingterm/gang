@@ -510,17 +510,7 @@ run "accepts_brackets_inside_strings" {
 run "accepts_realistic_extra_config" {
   command = plan
   variables {
-    extra_config_toml = "[identity.providers.developers.oidc]
-issuer = "https://issuer.example.com"
-audience = "gang"
-required_claims = { "repository" = "example/gang", "ref_type" = "branch" }
-
-[roles.operator]
-grants = ["read", "write"]
-
-[dashboard.main]
-refresh = "1m"
-"
+    extra_config_toml = "[identity.providers.developers.oidc]\nissuer = \"https://issuer.example.com\"\naudience = \"gang\"\nrequired_claims = { \"repository\" = \"example/gang\", \"ref_type\" = \"branch\" }\n\n[roles.operator]\ngrants = [\"read\", \"write\"]\n\n[dashboard.main]\nrefresh = \"1m\"\n"
   }
 }
 
