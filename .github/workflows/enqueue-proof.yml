@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   prove:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 75
     permissions:
       actions: write
       contents: write
@@ -25,6 +25,12 @@ jobs:
           node=$(gh api "repos/$GH_REPO/pulls/$number" --jq .node_id)
           head=$(gh api "repos/$GH_REPO/pulls/$number" --jq .head.sha)
           echo "PR $number head $head"
+          for _ in $(seq 1 200); do
+            state=$(gh api graphql -f query='query($pr: ID!) { node(id: $pr) { ... on PullRequest { mergeStateStatus } } }' -f pr="$node" --jq .data.node.mergeStateStatus)
+            echo "mergeStateStatus $state"
+            [[ $state == CLEAN ]] && break
+            sleep 20
+          done
           dequeue() {
             gh api graphql -f query='mutation($pr: ID!) { dequeuePullRequest(input: {id: $pr}) { mergeQueueEntry { id } } }' -f pr="$node" 2>&1 | head -3 || true
           }
