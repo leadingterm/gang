@@ -74,9 +74,6 @@ ${key} = ${jsonencode(value)}
 %{ endif ~}
 %{ endfor ~}
 %{ endif ~}
-
-[execution]
-input_links = ${jsonencode(gang_settings.input_links)}
 %{ if network_granted ~}
 
 [execution.egress]

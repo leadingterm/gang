@@ -406,21 +406,9 @@ run "direct_endpoint_without_load_balancer" {
     error_message = "Default fleets must deny network and omit action policy and egress tables."
   }
   assert {
-    condition     = strcontains(output.gang_toml, "[execution]\ninput_links = \"break\"\n")
-    error_message = "The shared configuration must keep N-1 workers from using unsafe input links."
+    condition     = !strcontains(output.gang_toml, "input_links")
+    error_message = "The shared configuration must not render the retired input_links key."
   }
-}
-
-run "rejects_unsafe_input_links" {
-  command = plan
-
-  variables {
-    gang_settings = {
-      input_links = "keep"
-    }
-  }
-
-  expect_failures = [var.gang_settings]
 }
 
 run "deployment_exposes_separate_controller_and_worker_log_groups" {

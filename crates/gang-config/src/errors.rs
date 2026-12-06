@@ -11,10 +11,6 @@ use gang_types::{FleetName, Isa, MAX_FLEETS, ProviderName, RoleName, Url};
 /// helps is [`gang_types::Fix::fix`].
 #[derive(Debug, thiserror::Error, gang_types::Fix)]
 pub enum ConfigError {
-    /// The shared input-links setting is unsafe during an upgrade.
-    #[error(transparent)]
-    #[fix(source)]
-    UnsafeInputLinks(#[from] crate::execution_config::InputLinksError),
     /// Controllers require durable state; stateless cache proxies do not.
     #[error("database is required for combined and scheduler server roles")]
     DatabaseRequired,

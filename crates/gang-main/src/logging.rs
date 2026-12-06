@@ -231,30 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn deprecated_input_links_warn_once_at_startup() -> crate::errors::Result<()> {
-        use crate::config_file::{LoadedConfig, tests::VALID_LOCAL_CONFIG};
-
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let path = directory.path().join("gang.toml");
-        let buffer = SharedBuffer::default();
-        let sub = subscriber(false, filter(Some(OsStr::new("warn"))), buffer.clone());
-        gang_testkit::with_subscriber(sub, || {
-            std::fs::write(&path, VALID_LOCAL_CONFIG).expect("configuration without input_links");
-            LoadedConfig::load_for_startup(&path)?;
-            assert!(buffer.contents().is_empty());
-            let config = format!("{VALID_LOCAL_CONFIG}\n[execution]\ninput_links = \"break\"\n");
-            std::fs::write(&path, config).expect("configuration with input_links");
-            LoadedConfig::load(&path)?;
-            assert!(buffer.contents().is_empty());
-            LoadedConfig::load_for_startup(&path)?;
-            let output = buffer.contents();
-            assert_eq!(output.lines().count(), 1, "{output}");
-            assert!(output.contains("execution.input_links"), "{output}");
-            Ok(())
-        })
-    }
-
-    #[test]
     fn invalid_directive_falls_back_to_info() {
         let buffer = SharedBuffer::default();
         let sub = subscriber(
