@@ -116,7 +116,7 @@ impl CapacityCatalog {
     }
 
     /// Fleets whose observed instance types advertise different vCPU counts, which a homogeneous
-    /// fleet never does (ADR-68). Their workers keep serving and the minimum still sizes them.
+    /// fleet never does (ADR-69). Their workers keep serving and the minimum still sizes them.
     #[must_use]
     pub const fn vcpu_mismatches(&self) -> FleetSet {
         self.vcpu_mismatches

@@ -92,7 +92,7 @@ pub(crate) struct LearnedReservation {
     pub(crate) memory_peak_kb: u64,
 }
 
-/// A measured memory demand that no candidate fleet can hold (ADR-68).
+/// A measured memory demand that no candidate fleet can hold (ADR-69).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MemoryShortfall {
     /// Catalog index of the candidate fleet with the most usable memory per instance.
@@ -102,7 +102,7 @@ pub(crate) struct MemoryShortfall {
 }
 
 /// Narrows `candidates` to the fleets whose usable memory per instance holds a measured
-/// `memory_peak_kb` (ADR-68). A reservation is never clamped onto a worker its measured demand is
+/// `memory_peak_kb` (ADR-69). A reservation is never clamped onto a worker its measured demand is
 /// known not to fit.
 ///
 /// # Errors

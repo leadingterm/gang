@@ -32,7 +32,7 @@ resource "terraform_data" "input_checks" {
     }
     precondition {
       condition     = length(local.heterogeneous_fleets) == 0
-      error_message = "Every instance type of a fleet must have the same vCPU count and memory (ADR-68); ${join("; ", [for name, types in local.heterogeneous_fleets : "fleet ${name} mixes ${join(", ", types)}"])}."
+      error_message = "Every instance type of a fleet must have the same vCPU count and memory (ADR-69); ${join("; ", [for name, types in local.heterogeneous_fleets : "fleet ${name} mixes ${join(", ", types)}"])}."
     }
   }
 }
