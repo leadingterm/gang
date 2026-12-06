@@ -766,8 +766,9 @@ impl Operations {
         true
     }
 
-    /// Narrows a [`OperationStage::Queued`] operation's candidate fleets to `candidates`,
-    /// reindexing it in `queue`. Narrowing never adds a fleet.
+    /// Narrows a live operation's candidate fleets to `candidates`, reindexing it in `queue`
+    /// while it is [`OperationStage::Queued`]; a running one requeues into the narrowed fleets.
+    /// Narrowing never adds a fleet.
     pub(crate) fn narrow_candidates(
         &mut self,
         key: OperationKey,
@@ -778,11 +779,13 @@ impl Operations {
             return;
         };
         let narrowed = op.candidates & candidates;
-        if op.stage != OperationStage::Queued || narrowed == op.candidates {
+        if op.stage.is_terminal() || narrowed == op.candidates {
             return;
         }
-        queue.update_candidates(key, op.candidates, narrowed, op.priority, op.seq);
-        queue.clear_block(op);
+        if op.stage == OperationStage::Queued {
+            queue.update_candidates(key, op.candidates, narrowed, op.priority, op.seq);
+            queue.clear_block(op);
+        }
         op.candidates = narrowed;
     }
 

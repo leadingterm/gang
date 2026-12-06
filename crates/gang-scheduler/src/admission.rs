@@ -29,7 +29,7 @@ use crate::operations::{
 use crate::qos::{self, GateAudit};
 use crate::queue::OperationQueue;
 use crate::servable::Servable;
-use crate::sketch::{ResourceSketch, SketchKey};
+use crate::sketch::{MemoryDemand, ResourceSketch, SketchKey};
 use crate::workers::WorkerRegistry;
 
 /// Input parameters for admitting one `Execute` request into the scheduler.
@@ -75,7 +75,10 @@ pub struct ActionProfile {
     pub cpu_before_memory_fit: u64,
     /// Fleet chosen during initial fitting.
     pub fitted_fleet: usize,
-    /// [`CapacityCatalog::revision`] observed during admission.
+    /// Learned memory demand the candidates were last narrowed by.
+    pub memory_demand: MemoryDemand,
+    /// [`CapacityCatalog::revision`] the operation was last fitted at; a later revision refits a
+    /// queued operation.
     pub capacity_revision: u64,
 }
 
@@ -201,6 +204,7 @@ pub fn admit_action(
         desired_reservation: fit.desired,
         cpu_before_memory_fit: fit.cpu_before_memory_fit,
         fitted_fleet: fit.fleet,
+        memory_demand: learned.memory_demand,
         capacity_revision: capacity.revision(),
     };
 

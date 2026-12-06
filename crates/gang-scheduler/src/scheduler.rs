@@ -45,7 +45,7 @@ use crate::operations::{Now, OperationKey, OperationStage, Operations};
 use crate::placement::{PlacedAssignment, ScanTarget, place_with_backfill, scan_queue};
 use crate::queue::OperationQueue;
 use crate::servable::Servable;
-use crate::sketch::SketchError;
+use crate::sketch::{MemoryDemand, SketchError};
 use crate::snapshot::fill_snapshot;
 use crate::timers::{TimerQueue, TimerSubject, on_timer as sweep_timers};
 use crate::workers::{RegistrationError, WorkerKey, WorkerRegistration, WorkerRegistry};
@@ -298,17 +298,6 @@ impl Scheduler {
             if op.stage != OperationStage::Queued || completed == Some(operation) {
                 continue;
             }
-            let candidates = crate::fitting::fleets_holding(
-                self.capacity.current(),
-                op.candidates,
-                shaped.memory_demand,
-                self.capacity.memory_observed(),
-            );
-            self.operations
-                .narrow_candidates(operation, candidates, &mut self.queue);
-            let Some(op) = self.operations.get(operation) else {
-                continue;
-            };
             let desired = ActionResources {
                 cpu_millicores: if completed.is_some() {
                     shaped.cpu_count
@@ -318,9 +307,6 @@ impl Scheduler {
                 memory: op.reservation.memory.max(Bytes::kib(shaped.memory_kb)),
                 disk: op.reservation.disk,
             };
-            if desired == op.reservation {
-                continue;
-            }
             let Some(profile) = self.profiles.get(&operation) else {
                 continue;
             };
@@ -351,19 +337,88 @@ impl Scheduler {
                         .max(op.reservation.disk.get().div_ceil(1024)),
                 ),
             };
-            let Ok(fit) = crate::fitting::fit_reservation(
-                self.capacity.current(),
-                op.candidates,
+            self.refit(operation, desired, floors, shaped.memory_demand);
+        }
+    }
+
+    /// Refits every live operation last fitted at an older capacity revision, so actions fitted
+    /// to estimates or to workers that left fit the capacity now observed. A running operation's
+    /// reservation is only the plan its next placement uses (each attempt holds its own copy on
+    /// the worker's ledger), so it is refitted too and requeues already fitted.
+    fn refit_at_new_capacity(&mut self) {
+        let revision = self.capacity.revision();
+        let stale: Vec<_> = self
+            .operations
+            .iter()
+            .filter(|(_, op)| !op.stage.is_terminal())
+            .filter_map(|(key, op)| {
+                let profile = self.profiles.get(&key)?;
+                let desired = ActionResources {
+                    cpu_millicores: profile.desired_reservation.cpu_millicores,
+                    memory: profile
+                        .desired_reservation
+                        .memory
+                        .max(op.reservation.memory),
+                    disk: profile.desired_reservation.disk.max(op.reservation.disk),
+                };
+                (profile.capacity_revision != revision).then_some((
+                    key,
+                    desired,
+                    profile.floors,
+                    profile.memory_demand,
+                ))
+            })
+            .collect();
+        for (operation, desired, floors, demand) in stale {
+            self.refit(operation, desired, floors, demand);
+        }
+    }
+
+    /// Narrows a live operation to the fleets that may hold its learned memory `demand` and
+    /// refits `desired` there (ADR-70). Narrowing never strands it: when the narrowed fleets
+    /// cannot fit it, its candidates stay. Learned demand never fails an operation.
+    fn refit(
+        &mut self,
+        operation: OperationKey,
+        desired: ActionResources,
+        floors: ClientFloors,
+        demand: MemoryDemand,
+    ) {
+        let Some(op) = self.operations.get(operation) else {
+            return;
+        };
+        let candidates = op.candidates;
+        let catalog = self.capacity.current();
+        let narrowed = crate::fitting::fleets_holding(
+            catalog,
+            candidates,
+            demand,
+            self.capacity.memory_observed(),
+        );
+        let fit_in = |fleets| {
+            crate::fitting::fit_reservation(
+                catalog,
+                fleets,
                 &BTreeMap::new(),
                 floors,
                 desired,
                 self.policy.actions.memory.min_reservation,
                 self.policy.actions.disk.min_reservation,
-            ) else {
-                continue;
-            };
-            self.apply_live_fit(operation, fit);
+            )
+        };
+        let (fleets, fit) = match fit_in(narrowed) {
+            Ok(fit) => (narrowed, fit),
+            Err(_) => match fit_in(candidates) {
+                Ok(fit) => (candidates, fit),
+                Err(_) => return,
+            },
+        };
+        self.operations
+            .narrow_candidates(operation, fleets, &mut self.queue);
+        if let Some(profile) = self.profiles.get_mut(&operation) {
+            profile.memory_demand = demand;
         }
+        self.apply_live_fit(operation, fit);
     }
 
     fn apply_live_fit(&mut self, operation: OperationKey, fit: crate::fitting::FittedPlan) {
@@ -1352,9 +1407,13 @@ impl Scheduler {
     }
 
     /// Recomputes local observed fleet physical capacities from connected workers, returning `true`
-    /// if effective catalog capacity changed.
+    /// if effective catalog capacity changed; a change refits the live operations.
     pub fn refresh_local_capacity_observations(&mut self) -> bool {
-        self.capacity.refresh_local(&self.workers)
+        let changed = self.capacity.refresh_local(&self.workers);
+        if changed {
+            self.refit_at_new_capacity();
+        }
+        changed
     }
 
     /// Returns a shared reference to the [`Learned`] state bundle.
@@ -2032,6 +2091,10 @@ const fn fallback_profile() -> ActionProfile {
         },
         cpu_before_memory_fit: 0,
         fitted_fleet: 0,
+        memory_demand: MemoryDemand {
+            kb: 0,
+            killed: false,
+        },
         capacity_revision: 0,
     }
 }
@@ -3112,6 +3175,84 @@ mod tests {
                 assert_eq!(op.reservation.memory, Bytes::gib(120));
             }
         }
+    }
+
+    #[test]
+    fn a_capacity_change_refits_queued_actions_and_places_them() {
+        // After a restart the catalog starts from estimates: an action fitted to the 128 GiB
+        // estimate is refit when a smaller worker registers, instead of waiting for no worker.
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let (_, second) = seed_memory_history(&mut sched, 100);
+        let mut request = exec_req("operations/estimated", b"estimated", 100);
+        request.target = Some(TargetLabel::try_new("//app:history").expect("target"));
+        let operation = sched
+            .execute(now(second), request, &mut Effects::new())
+            .expect("admitted");
+        let fitted = sched.operations().get(operation).expect("op").reservation;
+        assert_eq!(fitted.memory, Bytes::gib(120), "fitted to the estimate");
+        sched
+            .register(
+                now(second),
+                worker_reg("small", "i-small", 1, 16_000, 64, 100),
+                &mut Effects::new(),
+            )
+            .expect("smaller worker");
+        let op = sched.operations().get(operation).expect("op");
+        assert_eq!(
+            op.reservation.memory,
+            Bytes::gib(64),
+            "refit at the observed ceiling"
+        );
+        assert_eq!(op.stage, OperationStage::Running, "and placed");
+    }
+
+    #[test]
+    fn an_action_running_through_a_capacity_change_requeues_refit() {
+        // Capacity shrinks while the action runs on a worker that then leaves: its requeue must
+        // carry a reservation fitted to the capacity now observed, or no worker can place it.
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let first = sched
+            .register(
+                now(1),
+                worker_reg("small", "i-first", 1, 16_000, 128, 100),
+                &mut out,
+            )
+            .expect("first worker");
+        let (_, second) = seed_memory_history(&mut sched, 100);
+        let mut request = exec_req("operations/running", b"running", 100);
+        request.target = Some(TargetLabel::try_new("//app:history").expect("target"));
+        let operation = sched
+            .execute(now(second), request, &mut out)
+            .expect("admitted");
+        let op = sched.operations().get(operation).expect("op");
+        assert_eq!(
+            op.stage,
+            OperationStage::Running,
+            "placed on the first worker"
+        );
+        assert_eq!(op.reservation.memory, Bytes::gib(120));
+        sched
+            .register(
+                now(second),
+                worker_reg("small", "i-smaller", 2, 16_000, 64, 100),
+                &mut out,
+            )
+            .expect("smaller worker");
+        sched.on_worker_lost(now(second), first, &mut out);
+        let op = sched.operations().get(operation).expect("op");
+        assert_eq!(
+            op.reservation.memory,
+            Bytes::gib(64),
+            "requeued at the observed ceiling"
+        );
+        assert_eq!(
+            op.stage,
+            OperationStage::Running,
+            "and placed on the smaller worker"
+        );
     }
 
     #[test]

@@ -1977,6 +1977,7 @@ mod tests {
             desired_reservation: reservation,
             cpu_before_memory_fit: reservation.cpu_millicores,
             fitted_fleet: 0,
+            memory_demand: crate::sketch::MemoryDemand::default(),
             capacity_revision: 0,
         };
         (key, profile)
