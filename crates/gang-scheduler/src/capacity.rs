@@ -1,8 +1,8 @@
 //! Observed physical fleet capacity facts and effective per-action resource ceilings (`§5.3`).
 //!
 //! Connected workers advertise their usable physical capacity and their instance type. The
-//! catalog keeps the last capacity each instance type advertised, also after its workers leave,
-//! and sizes each fleet by [`InstanceCapacities`]: the minimum over its observed instance types,
+//! catalog keeps the last capacity each declared instance type advertised, also after its workers
+//! leave, and sizes each fleet by [`InstanceCapacities`]: the minimum over its observed instance types,
 //! with the configured estimate applying until a declared type is observed. Configured
 //! per-action ceilings stay independent of observed capacity.
 
@@ -144,7 +144,9 @@ impl CapacityCatalog {
 
     /// Records the capacity of each instance type with connected workers as its last
     /// observation, returning whether the catalog changed. Workers of one type combine by
-    /// dimension minimum; types without connected workers keep their last observation.
+    /// dimension minimum. Declared types without connected workers keep their last observation;
+    /// undeclared ones, and workers that report no type, are forgotten
+    /// ([`InstanceCapacities::refresh`]).
     pub fn refresh_local(&mut self, workers: &WorkerRegistry) -> bool {
         self.connected.clear();
         for (_, worker) in workers.workers_sorted() {
@@ -184,12 +186,14 @@ impl CapacityCatalog {
             }
         }
         let mut changed = false;
-        for (fleet, instance_type, capacity) in &self.connected {
-            let Some(capacities) = self.fleets.get_mut(*fleet) else {
-                continue;
-            };
-            if capacities.observe(instance_type.as_ref(), *capacity) {
-                self.current.set_capacity(*fleet, capacities.sizing());
+        for (fleet, capacities) in self.fleets.iter_mut().enumerate() {
+            let connected = self
+                .connected
+                .iter()
+                .filter(|(of, _, _)| *of == fleet)
+                .map(|(_, instance_type, capacity)| (instance_type.as_ref(), *capacity));
+            if capacities.refresh(connected) {
+                self.current.set_capacity(fleet, capacities.sizing());
                 changed = true;
             }
         }
@@ -430,6 +434,37 @@ mod tests {
                 (1, Some(R8ID), Bytes::mib(125_460))
             ]
         );
+    }
+
+    #[test]
+    fn a_stray_worker_bounds_its_fleet_only_while_connected() {
+        let mut cap = CapacityCatalog::new(catalog());
+        let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
+        let advertised = Bytes::mib(125_460);
+        register(
+            &mut workers,
+            registration("arm", "i-r7gd", 1, Some(R7GD), resources(16, advertised)),
+            1,
+        );
+        assert!(cap.refresh_local(&workers));
+        for (seed, stray) in [(2, Some(R8ID)), (3, None)] {
+            let instance = format!("i-stray-{seed}");
+            let worker = register(
+                &mut workers,
+                registration("arm", &instance, seed, stray, resources(16, Bytes::gib(40))),
+                2,
+            );
+            assert!(cap.refresh_local(&workers));
+            assert_eq!(sizing_memory(&cap, 2), Bytes::gib(40), "{stray:?}");
+
+            workers.disconnect(worker);
+            assert!(cap.refresh_local(&workers));
+            assert_eq!(
+                sizing_memory(&cap, 2),
+                advertised,
+                "{stray:?} must not size the fleet after its worker left"
+            );
+        }
     }
 
     #[test]

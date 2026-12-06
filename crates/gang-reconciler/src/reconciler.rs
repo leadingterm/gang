@@ -1420,21 +1420,19 @@ fn victim_order(
         .then_with(|| worker.cmp(other_worker))
 }
 
-/// Records each observed instance type and resizes a fleet's instances whenever its
-/// [`InstanceCapacities::sizing`] changes.
+/// Refreshes each fleet's instance capacities from the snapshot's observations and resizes its
+/// instances whenever its [`InstanceCapacities::sizing`] changes.
 fn observe_capacities(
     capacities: &mut [InstanceCapacities],
     fleets: &mut [FleetPass],
     observations: &[ObservedCapacity],
 ) {
-    for observation in observations {
-        let (Some(capacities), Some(fleet)) = (
-            capacities.get_mut(observation.fleet),
-            fleets.get_mut(observation.fleet),
-        ) else {
-            continue;
-        };
-        if !capacities.observe(observation.instance_type.as_ref(), observation.capacity) {
+    for (index, (capacities, fleet)) in capacities.iter_mut().zip(fleets.iter_mut()).enumerate() {
+        let observed = observations
+            .iter()
+            .filter(|observation| observation.fleet == index)
+            .map(|observation| (observation.instance_type.as_ref(), observation.capacity));
+        if !capacities.refresh(observed) {
             continue;
         }
         let sizing = capacities.sizing();
@@ -1604,9 +1602,11 @@ mod tests {
     }
 
     #[test]
-    fn observed_fleet_capacity_tracks_all_dimensions_and_retains_when_missing() -> TestResult {
-        use gang_types::{ActionResources, FleetName, FleetSet, Resources};
+    fn observed_fleet_capacity_tracks_all_dimensions_and_retains_declared_types() -> TestResult {
+        use gang_types::{ActionResources, FleetName, FleetSet, InstanceType, Resources};
         use gang_types::{Bytes, NonZeroBytes};
+
+        const R7GD: &str = "r7gd.4xlarge";
 
         for dimension in 0..3 {
             let (_, mut fleets, mut hosted) = fixture(0, false, false)?;
@@ -1615,6 +1615,7 @@ mod tests {
             fleets[0].policy.disk_per_instance = NonZeroBytes::gib(63);
             let mut other = fleets[0].policy.clone();
             other.name = FleetName::try_new("other")?;
+            other.instance_types = Arc::from([InstanceType::try_new(R7GD)?]);
             fleets.push(FleetPass::new(other));
             let policies: Vec<_> = fleets.iter().map(|fleet| fleet.policy.clone()).collect();
             let scaling = Arc::new(ScalingConfig::default());
@@ -1670,8 +1671,11 @@ mod tests {
 
             // A newer observation of the same type replaces the last one.
             let mut snapshot = observed_snapshot(
-                vec![observed(0, None, configured)?, observed(1, None, lowered)?],
-                queued,
+                vec![
+                    observed(0, None, configured)?,
+                    observed(1, Some(R7GD), lowered)?,
+                ],
+                queued.clone(),
             );
             hosted.replace(&mut snapshot);
             reconciler.reconcile(&mut fleets, &hosted, time(1), &mut plan);
@@ -1683,10 +1687,18 @@ mod tests {
             assert_eq!(fleets[1].policy, other_expected);
             assert_eq!(fleets[0].outlook.demand.instances(&fleets[0].policy), 1);
 
-            // A snapshot without observations, as after a controller restart, keeps them.
-            let mut snapshot = gang_spi::SchedulerSnapshot::default();
+            // A declared type outlives the snapshot rows; workers that report no type do not.
+            let mut snapshot = observed_snapshot(vec![observed(0, None, lowered)?], queued);
             hosted.replace(&mut snapshot);
             reconciler.reconcile(&mut fleets, &hosted, time(2), &mut plan);
+            assert_eq!(fleets[0].policy, expected);
+            assert_eq!(fleets[1].policy, other_expected);
+
+            // A snapshot without observations, as after a controller restart, keeps the declared
+            // type and forgets the untyped workers.
+            let mut snapshot = gang_spi::SchedulerSnapshot::default();
+            hosted.replace(&mut snapshot);
+            reconciler.reconcile(&mut fleets, &hosted, time(3), &mut plan);
             assert_eq!(fleets[0].policy, policies[0]);
             assert_eq!(fleets[1].policy, other_expected);
         }
