@@ -1038,6 +1038,58 @@ run "rejects_malformed_cpu_sustained_window" {
   expect_failures = [var.gang_settings]
 }
 
+run "headroom_settings_render_only_overrides" {
+  command = plan
+
+  variables {
+    gang_settings = { headroom = { overdue_horizon = "90s" } }
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "[actions.headroom]\noverdue_horizon = \"90s\"") && !strcontains(output.gang_toml, "\nwait =")
+    error_message = "A configured overdue horizon must render alone in [actions.headroom]."
+  }
+}
+
+run "headroom_defaults_open_no_table" {
+  command = plan
+
+  assert {
+    condition     = !strcontains(output.gang_toml, "[actions.headroom]")
+    error_message = "Unset headroom settings must leave [actions.headroom] to extra_config_toml."
+  }
+}
+
+run "rejects_zero_headroom_overdue_horizon" {
+  command = plan
+
+  variables {
+    gang_settings = { headroom = { overdue_horizon = "0s" } }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
+run "rejects_malformed_headroom_overdue_horizon" {
+  command = plan
+
+  variables {
+    gang_settings = { headroom = { overdue_horizon = "a minute" } }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
+run "rejects_zero_headroom_backfill_samples" {
+  command = plan
+
+  variables {
+    gang_settings = { headroom = { min_backfill_samples = 0 } }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
 run "renders_gang_settings_override" {
   command = plan
 
