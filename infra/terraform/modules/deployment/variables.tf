@@ -648,6 +648,18 @@ variable "http2_max_connections" {
   }
 }
 
+variable "http2_transport_memory_budget" {
+  type        = string
+  nullable    = false
+  default     = "1GiB"
+  description = "Ceiling on unread request bytes the controller's HTTP/2 listeners hold across all connections, as a byte size such as \"1GiB\". The per-connection receive window is this budget divided by the connection caps (public plus worker), so raise it together with http2_max_connections. Keep it well below the controller task memory: it adds to the cache's 1GiB in-flight blob budget."
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*(B|KiB|MiB|GiB|TiB)$", var.http2_transport_memory_budget))
+    error_message = "http2_transport_memory_budget must be a nonzero byte size such as \"1GiB\": digits followed by B, KiB, MiB, GiB or TiB, with no spaces or fractions."
+  }
+}
+
 variable "extra_config_toml" {
   type        = string
   description = <<-EOT
@@ -659,7 +671,8 @@ variable "extra_config_toml" {
     [database.sqlite].busy_timeout and [authentication.workers.mtls].certificate_ttl. The module owns
     [metrics]: use gang_settings.metrics_interval to change the interval; the deployment name sets the namespace.
     The module always opens
-    [server.http2] and owns max_connections. Unexposed settings such as receive_window retain their runtime defaults.
+    [server.http2] and owns max_connections and transport_memory_budget. Other unexposed settings such as receive_window
+    retain their runtime defaults.
     For load-balanced shared databases, the
     module also opens [server.proxy_protocol], so it cannot be reopened here; header_timeout, max_pending_headers, and
     max_header_size are not exposed and retain their runtime defaults. Its first non-blank, non-comment line must start

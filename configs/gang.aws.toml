@@ -72,6 +72,7 @@ key_id = "alias/gang-ca"
 
 [server.http2]
 max_connections = 4096
+transport_memory_budget = "1GiB"
 
 [database.sqlite]
 # The controller keeps its state under this path.

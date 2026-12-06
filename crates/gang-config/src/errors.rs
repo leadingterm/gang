@@ -394,6 +394,26 @@ pub enum WaterlinePercentError {
     OutOfRange(#[doc = "The rejected percentage."] u8),
 }
 
+/// An HTTP/2 transport memory budget too small for its connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, gang_types::Fix)]
+pub enum Http2BudgetError {
+    /// Some connection would get less than the minimum receive window.
+    #[error(
+        "[server.http2] transport_memory_budget is {budget}B; {connections} connections need at least {required}B at the minimum 65535B window"
+    )]
+    #[fix(
+        "raise server.http2.transport_memory_budget to at least {required}B or lower server.http2.max_connections"
+    )]
+    TooSmall {
+        /// Configured budget in bytes.
+        budget: u64,
+        /// Connections the budget must cover.
+        connections: usize,
+        /// Smallest budget that gives every connection the minimum window.
+        required: u64,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;

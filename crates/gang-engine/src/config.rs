@@ -4,8 +4,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use gang_config::{
-    CacheAdmissionConfig, DEFAULT_WORKER_TIMEOUT, Http2Config, OpenFileLimit, ServerConfig,
-    WholeSeconds, WorkerConfig, WorkerLifecycleConfig,
+    CacheAdmissionConfig, DEFAULT_WORKER_TIMEOUT, Http2BudgetError, Http2Config, OpenFileLimit,
+    ServerConfig, WholeSeconds, WorkerConfig, WorkerLifecycleConfig,
 };
 use gang_types::{Bytes, NonZeroBytes, NonZeroDuration, Url};
 
@@ -55,6 +55,12 @@ pub enum EngineConfigError {
         /// Minimum byte budget at the configured gRPC message limit.
         required: u64,
     },
+
+    /// The HTTP/2 transport budget cannot give every listener connection the minimum window.
+    #[error(transparent)]
+    #[fix(source)]
+    #[failure(config)]
+    TransportBudget(#[from] Http2BudgetError),
 
     /// Only `grpc` and `grpcs` schemes can be dialed by workers.
     #[error("{endpoint} must use grpc or grpcs, not `{scheme}`")]
@@ -207,12 +213,14 @@ impl EngineConfig {
         }
     }
 
-    /// Validates configured endpoints (`grpc` or `grpcs` scheme and non-empty host when present).
+    /// Validates the cache limits, the transport budget for the public listener, and configured
+    /// endpoints (`grpc` or `grpcs` scheme and non-empty host when present). The worker
+    /// listener's connections are budgeted when the controller starts.
     ///
     /// # Errors
     ///
-    /// Returns an error if the public cache limits exceed runtime capacity or the worker
-    /// endpoint is set to an invalid dial target.
+    /// Returns an error if the public cache limits exceed runtime capacity, the transport budget
+    /// cannot cover `max_connections`, or the worker endpoint is set to an invalid dial target.
     pub fn validate(&self) -> Result<(), EngineConfigError> {
         let max_cache_rpcs = self
             .cache_admission
@@ -233,6 +241,7 @@ impl EngineConfig {
                 required,
             });
         }
+        self.http2.fitted(self.http2.max_connections)?;
         if let Some(url) = &self.worker_endpoint {
             if !matches!(url.scheme(), "grpc" | "grpcs") {
                 return Err(EngineConfigError::EndpointScheme {
@@ -320,6 +329,29 @@ mod tests {
         ));
         config.max_inflight_blob_bytes = NonZeroBytes::new(Bytes::new(required)).expect("budget");
         assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_a_transport_budget_too_small_for_max_connections() -> TestResult {
+        use gang_types::Fix as _;
+
+        let max_connections = Http2Config::default().max_connections.get();
+        let required = u64::try_from(max_connections)? * 65_535;
+        let mut config = EngineConfig::default();
+        config.http2.transport_memory_budget =
+            NonZeroBytes::new(Bytes::new(required - 1)).ok_or("nonzero budget")?;
+        let error = config
+            .validate()
+            .expect_err("budget cannot give every public connection the minimum window");
+        assert!(matches!(error, EngineConfigError::TransportBudget(_)));
+        assert!(
+            error
+                .fix()
+                .expect("operator hint")
+                .contains("transport_memory_budget")
+        );
+        assert_eq!(EngineConfig::default().validate(), Ok(()));
+        Ok(())
     }
 
     #[test]

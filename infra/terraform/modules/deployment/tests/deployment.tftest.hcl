@@ -1005,6 +1005,58 @@ run "rejects_fractional_http2_max_connections" {
   expect_failures = [var.http2_max_connections]
 }
 
+run "default_http2_transport_memory_budget" {
+  command = plan
+
+  assert {
+    condition     = can(regex("(?s)\\[server\\.http2\\][^\\[]*transport_memory_budget = \"1GiB\"\n", output.gang_toml))
+    error_message = "The default HTTP/2 transport memory budget must render as 1GiB under [server.http2]."
+  }
+}
+
+run "custom_http2_transport_memory_budget" {
+  command = plan
+
+  variables {
+    http2_transport_memory_budget = "2GiB"
+  }
+
+  assert {
+    condition     = can(regex("(?s)\\[server\\.http2\\][^\\[]*transport_memory_budget = \"2GiB\"\n", output.gang_toml))
+    error_message = "A custom HTTP/2 transport memory budget must render under [server.http2]."
+  }
+}
+
+run "rejects_zero_http2_transport_memory_budget" {
+  command = plan
+
+  variables {
+    http2_transport_memory_budget = "0B"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
+}
+
+run "rejects_spaced_http2_transport_memory_budget" {
+  command = plan
+
+  variables {
+    http2_transport_memory_budget = "1 GiB"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
+}
+
+run "rejects_unitless_http2_transport_memory_budget" {
+  command = plan
+
+  variables {
+    http2_transport_memory_budget = "abc"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
+}
+
 run "rejects_bare_top_level_extra_config" {
   command = plan
 

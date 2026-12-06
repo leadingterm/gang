@@ -146,7 +146,8 @@ pub use client_secret::{ClientSecretSource, SecretFileError};
 pub use dashboard_config::{DashboardConfig, DashboardLogin, DeviceConfig};
 pub use endpoint::ListenerUrlError;
 pub use errors::{
-    CaPinSettingError, ConfigError, PaybackPercentError, SourceLimitError, WaterlinePercentError,
+    CaPinSettingError, ConfigError, Http2BudgetError, PaybackPercentError, SourceLimitError,
+    WaterlinePercentError,
 };
 pub use execution_config::{ExecutionConfig, InputLinksError, InputTrees};
 pub use fleet_policy::{FleetPolicy, InstanceBounds, InstanceBoundsError, ScheduledMinimumError};
