@@ -62,8 +62,10 @@ not need the ARM binary.
 `gh pr checks <number> --required --watch` follows the PR's latest commit, not
 its prepared merge-group commit. A successful PR check watch is therefore not
 evidence that queue validation has finished. Follow the PR's queue entry and
-its linked `merge_group` run for combined-tree results. Advisory macOS results
-are not required for merging.
+its linked `merge_group` run for combined-tree results. On the public
+repository the queue's `macos` and `darwin-check` jobs gate merging, so a
+Darwin-only failure ejects the PR; the PR's own `darwin` check reports it
+earlier.
 
 On every push to `main`, a trusted-main conflict diagnostic uses `git
 merge-tree` against every open PR, including drafts and PRs with other base

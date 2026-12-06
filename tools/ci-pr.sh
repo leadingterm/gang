@@ -13,7 +13,7 @@ case $phase in
     exec bash tools/check-ci-cache.sh
     ;;
   darwin)
-    # Compiles the macOS-only cfg code that no Linux build reaches, as the queue's macos job does.
+    # Compiles the macOS-only cfg code that no Linux build reaches, as the queue's darwin-check job does.
     exec nix run .#darwin-check
     ;;
   binary | checks-[1-5] | checks-fixtures) ;;

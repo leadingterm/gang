@@ -43,7 +43,7 @@ for job in linux-x86_64-shards linux-arm64-checks; do
   JOB="$job" yq -i '(.jobs[strenv(JOB)].steps[] | select(.name == "Restore the same-attempt workspace seed") | .run) = "true"' "$fixture"
   expect failure "$job must use the shared seed installer" "$guard" "$fixture" "$pr_fixture"
 done
-critical=(nix-vm vfs-linux-vm lint-checks linux-x86_64-shards linux-x86_64-bundle linux-arm64-bundle linux-arm64-checks cross-build macos e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades)
+critical=(nix-vm vfs-linux-vm lint-checks linux-x86_64-shards linux-x86_64-bundle linux-arm64-bundle linux-arm64-checks cross-build darwin-check macos e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades)
 for job in "${critical[@]}"; do
   reset_fixtures
   job="$job" yq -i 'del(.jobs.release-validation.needs[] | select(. == strenv(job)))' "$fixture"
@@ -69,7 +69,13 @@ for job in "${critical[@]}"; do
 done
 
 for file in ci pr; do
-  if [[ $file == ci ]]; then target=$fixture; source=$workflow; else target=$pr_fixture; source=$pr_workflow; fi
+  if [[ $file == ci ]]; then
+    target=$fixture source=$workflow variable=RESULT good=success
+    bad_values=(failure cancelled skipped '')
+  else
+    target=$pr_fixture source=$pr_workflow variable=RESULTS good='success success'
+    bad_values=('failure success' 'success cancelled' 'skipped success' 'success skipped' success '' 'success success success')
+  fi
   reset_fixtures
   yq -i '.jobs.readiness.needs = []' "$target"
   expect failure "$file readiness requires producer" "$guard" "$fixture" "$pr_fixture"
@@ -86,7 +92,7 @@ for file in ci pr; do
   yq -i '.jobs.readiness.strategy.matrix.exclude = [{"check": "lint"}]' "$target"
   expect failure "$file readiness cannot exclude checks" "$guard" "$fixture" "$pr_fixture"
   reset_fixtures
-  yq -i '.jobs.readiness.steps[0].env.RESULT = "success"' "$target"
+  VARIABLE=$variable yq -i '.jobs.readiness.steps[0].env[strenv(VARIABLE)] = "success"' "$target"
   expect failure "$file readiness uses real result" "$guard" "$fixture" "$pr_fixture"
   reset_fixtures
   yq -i '.jobs.readiness.steps[0].run = "true"' "$target"
@@ -95,11 +101,11 @@ for file in ci pr; do
   yq -i '.permissions.contents = "write"' "$target"
   expect failure "$file permissions are read-only" "$guard" "$fixture" "$pr_fixture"
   yq -o=json '.jobs.readiness.steps[0].run' "$source" | jq -r . >"$scratch/readiness.sh"
-  expect success "$file readiness accepts success" env RESULT=success bash --noprofile --norc -e -u -o pipefail "$scratch/readiness.sh"
-  for value in failure cancelled skipped ''; do
-    expect failure "$file readiness rejects '$value'" env RESULT="$value" bash --noprofile --norc -e -u -o pipefail "$scratch/readiness.sh"
+  expect success "$file readiness accepts success" env "$variable=$good" bash --noprofile --norc -e -u -o pipefail "$scratch/readiness.sh"
+  for value in "${bad_values[@]}"; do
+    expect failure "$file readiness rejects '$value'" env "$variable=$value" bash --noprofile --norc -e -u -o pipefail "$scratch/readiness.sh"
   done
-  expect failure "$file readiness rejects missing RESULT" env -u RESULT bash --noprofile --norc -e -u -o pipefail "$scratch/readiness.sh"
+  expect failure "$file readiness rejects a missing result" env -u "$variable" bash --noprofile --norc -e -u -o pipefail "$scratch/readiness.sh"
 done
 
 reset_fixtures
@@ -121,20 +127,56 @@ reset_fixtures
 yq -i '.jobs.release-validation.steps[0].run = "true"' "$fixture"
 expect failure 'release gate cannot be a green stub' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
-yq -i '(.jobs.macos.steps[] | select(.run == "nix run .#darwin-check") | .run) = "true"' "$fixture"
-expect failure 'macOS must still lint Darwin code' "$guard" "$fixture" "$pr_fixture"
+yq -i '(.jobs.darwin-check.steps[] | select(.run == "nix run .#darwin-check") | .run) = "true"' "$fixture"
+expect failure 'the queue must still lint Darwin code' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.darwin-check.runs-on = "macos-15"' "$fixture"
+expect failure 'the Darwin lint cross-checks on Linux' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '.jobs.macos.runs-on = "ubuntu-24.04"' "$fixture"
 expect failure 'macOS must run on a macOS runner' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
-yq -i 'del(.jobs.macos.steps[] | select(.uses == "./.github/actions/upload-gang"))' "$fixture"
-expect failure 'macOS must upload the Darwin binary' "$guard" "$fixture" "$pr_fixture"
+yq -i '.jobs.macos.steps += [{"uses":"./.github/actions/upload-gang","with":{"target":"aarch64-apple-darwin"}}]' "$fixture"
+expect failure 'macOS leaves the release binary to macos-release' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '.jobs.macos.if = "github.event_name == \"merge_group\""' "$fixture"
 expect failure 'macOS may be skipped only on private mirrors' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
-yq -i '.jobs.preflight.strategy.matrix.phase -= ["darwin"]' "$pr_fixture"
-expect failure 'PR preflight must compile Darwin code' "$guard" "$fixture" "$pr_fixture"
+yq -i 'del(.jobs.macos-release.steps[] | select(.uses == "./.github/actions/upload-gang"))' "$fixture"
+expect failure 'macos-release must upload the Darwin binary' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '(.jobs.macos-release.steps[] | select(.name == "Build the release binary") | .run) = "true"' "$fixture"
+expect failure 'macos-release must build the release binary' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.macos-release.runs-on = "ubuntu-24.04"' "$fixture"
+expect failure 'macos-release must run on a macOS runner' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.macos-release.if = "github.event_name == \"merge_group\""' "$fixture"
+expect failure 'macos-release is public-only' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.release-validation.needs += ["macos-release"]' "$fixture"
+expect failure 'macos-release must not gate the queue' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.macos-release.needs = ["linux-x86_64-bundle"]' "$fixture"
+expect failure 'macos-release must not wait for another job' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.darwin)' "$pr_fixture"
+expect failure 'PR checks must compile Darwin code' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.darwin.needs = ["binary"]' "$pr_fixture"
+expect failure 'the Darwin PR check must not wait for the binary job' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.darwin.steps += [{"uses":"./.github/actions/setup-bazel"}]' "$pr_fixture"
+expect failure 'the Darwin PR check needs no Bazel' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.darwin.steps += [{"uses":"actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333","with":{"name":"x"}}]' "$pr_fixture"
+expect failure 'the Darwin PR check restores no seed' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.readiness.needs = ["preflight"]' "$pr_fixture"
+expect failure 'readiness must wait for the Darwin PR check' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.readiness.steps[0].run = "test \"$RESULTS\" != \"\""' "$pr_fixture"
+expect failure 'readiness must require both results to succeed' "$guard" "$fixture" "$pr_fixture"
 for job in nix-vm e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades; do
   reset_fixtures
   job="$job" yq -i '.jobs[strenv(job)].needs = []' "$fixture"
@@ -302,9 +344,9 @@ expect failure 'preflight cannot override permissions' "$guard" "$fixture" "$pr_
 yq -o=json '.jobs.release-validation.steps[0].run' "$workflow" | jq -r . >"$scratch/release.sh"
 # shellcheck disable=SC2329 # called through expect
 release() { env MACOS_RESULT="$1" PRIVATE="$2" NEEDS_RESULTS="$3" bash --noprofile --norc -e -u -o pipefail "$scratch/release.sh"; }
-good="success success success success success success success success success success success success"
+good="success success success success success success success success success success success success success"
 expect success 'release gate accepts all success' release success false "$good"
-for ((i = 0; i < 12; i++)); do
+for ((i = 0; i < 13; i++)); do
   for value in failure cancelled skipped missing; do
     read -r -a results <<<"$good"
     if [[ $value == missing ]]; then unset 'results[i]'; else results[i]=$value; fi
@@ -314,10 +356,10 @@ done
 for value in failure cancelled skipped; do
   expect failure "release gate rejects a $value macOS job on a public repository" release "$value" false "$good"
 done
-mirror="skipped success success success success success success success success success success success"
+mirror="skipped success success success success success success success success success success success success"
 expect success 'a private mirror may skip exactly the macOS job' release skipped true "$mirror"
 expect failure 'a private mirror cannot run and pass macOS silently' release success true "$good"
-expect failure 'a private mirror cannot skip anything else' release skipped true "skipped skipped success success success success success success success success success success"
+expect failure 'a private mirror cannot skip anything else' release skipped true "skipped skipped success success success success success success success success success success success"
 expect failure 'a failed macOS job fails a private mirror too' release failure true "$mirror"
 
 # Run the real local gate against a copied workflow; lint must never run in list mode.
