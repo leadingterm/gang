@@ -687,7 +687,7 @@ variable "s3_cache_memory" {
     controller refuses to start in a task smaller than its declared budgets plus the reserve). That is
     why they are settings of this module and cannot be set in extra_config_toml.
     small_blob_cache_bytes: payloads of small blobs kept in memory, a byte size such as "256MiB"; "0B" disables the cache.
-    upload_buffer_bytes: ceiling on the buffers S3 uploads hold at once, across all uploads, a nonzero byte size. Uploads wait for it. It must fund the largest upload the controller makes, about 71 MiB at the default concurrency.
+    upload_buffer_bytes: ceiling on the buffers S3 uploads hold at once, across all uploads, a nonzero byte size. Uploads wait for it. It must fund the largest upload the controller makes, about 70 MiB at the default concurrency.
   EOT
 
   validation {
