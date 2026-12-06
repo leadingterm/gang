@@ -46,7 +46,7 @@ pub enum ControllerExecuteError {
     Execute(#[from] ExecuteError),
 }
 
-/// Errors returned by [`ControllerHandle::register_worker`].
+/// Errors returned when a worker session is registered with the controller.
 #[derive(Debug, Error)]
 pub enum ControllerRegisterError {
     /// Controller actor has exited.
@@ -399,6 +399,7 @@ impl ControllerHandle {
     ///
     /// Returns [`ControllerRegisterError::Closed`] if the actor has stopped, or
     /// [`ControllerRegisterError::Register`] on unknown fleet, invalid ID, or active handoff.
+    #[cfg(test)]
     pub async fn register_worker(
         &self,
         registration: WorkerRegistration,

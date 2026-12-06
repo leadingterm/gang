@@ -15,7 +15,8 @@ use gang_spi::{
     WorkloadCredentialPort,
 };
 use gang_types::{
-    Bytes, Fleet, FleetName, InstanceId, InstanceLifecycle, Isa, NameError, Proof, WorkerLifetime,
+    Bytes, Ec2InstanceArn, Fleet, FleetName, InstanceId, InstanceLifecycle, Isa, NameError, Proof,
+    WorkerLifetime,
 };
 use parking_lot::Mutex;
 
@@ -64,6 +65,7 @@ pub enum FleetCall {
 
 struct State {
     supplies: BTreeMap<FleetName, FleetSupply>,
+    prepared: Vec<(FleetName, InstanceId)>,
     launch_failures: BTreeMap<FleetName, String>,
     supply_calls: Vec<(FleetName, Isa)>,
     fleet_calls: Vec<FleetCall>,
@@ -135,6 +137,7 @@ impl FakeProvisioner {
         Self {
             state: Arc::new(Mutex::new(State {
                 supplies: BTreeMap::new(),
+                prepared: Vec::new(),
                 launch_failures: BTreeMap::new(),
                 supply_calls: Vec::new(),
                 fleet_calls: Vec::new(),
@@ -206,6 +209,11 @@ impl FakeProvisioner {
     #[must_use]
     pub fn fleet_calls(&self) -> Vec<FleetCall> {
         self.state.lock().fleet_calls.clone()
+    }
+    /// Returns every `prepare_worker` call, in order, as the fleet and instance it named.
+    #[must_use]
+    pub fn prepare_calls(&self) -> Vec<(FleetName, InstanceId)> {
+        self.state.lock().prepared.clone()
     }
     /// Returns all supply queries, including failed ones, in order.
     #[must_use]
@@ -469,6 +477,33 @@ impl ProvisionerPort for FakeProvisioner {
 
     fn requires_retirement_approval(&self) -> bool {
         self.state.lock().managed_retirement
+    }
+
+    async fn prepare_worker(
+        &self,
+        _fence: &gang_spi::Fence,
+        fleet: &FleetName,
+        instance: &InstanceId,
+        _identity: Option<&Ec2InstanceArn>,
+    ) -> Result<gang_spi::FleetIncarnation, PortError> {
+        let mut state = self.state.lock();
+        state.prepared.push((fleet.clone(), instance.clone()));
+        let launched_at = state
+            .supplies
+            .get(fleet)
+            .and_then(|supply| {
+                supply
+                    .instances
+                    .iter()
+                    .find(|member| member.id == *instance)
+                    .map(|member| member.launched_at)
+            })
+            .ok_or_else(|| PortError::NotFound(gang_spi::Subject::Instance(instance.clone())))?;
+        Ok(gang_spi::FleetIncarnation {
+            fleet: fleet.clone(),
+            instance: instance.clone(),
+            launched_at,
+        })
     }
 
     async fn verify_retirement(

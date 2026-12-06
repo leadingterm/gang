@@ -1227,6 +1227,29 @@ mod tests {
         assert_eq!(status.message(), super::RETIREMENT_UNSUPPORTED_MESSAGE);
     }
 
+    #[tokio::test]
+    async fn unmanaged_controller_registers_unnegotiated_session() -> TestResult {
+        let (controller, task) = spawn_controller(
+            make_scheduler(test_policy()),
+            SystemClock::new(),
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            ControllerRuntime::new(),
+        );
+        controller
+            .register_session(
+                parse_register_frame(sample_register("unmanaged"), None)?,
+                RetirementSupport::Unsupported,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        controller.shutdown().await?;
+        task.await?;
+        Ok(())
+    }
+
     #[test]
     fn worker_load_keeps_zero_tier_pressure_and_drops_invalid_percentages() {
         let sample = super::worker_load(proto::WorkerLoad {

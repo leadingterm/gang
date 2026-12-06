@@ -25,5 +25,5 @@ An unretirable session cannot exist in a managed fleet: it never holds a replace
 
 - Stage controller and AMI changes separately: requires two deployment inputs and manual ordering to achieve what protocol negotiation handles directly.
 - Require acknowledgments from every worker in v0.4.10: indefinitely strands existing workers that cannot send them.
-- Keep the legacy path for a further release: its only consumer was the v0.4.9 worker, which is outside the supported window.
+- Keep the legacy path for a further release: its only consumers were sessions below the supported floor.
 - Admit non-negotiating sessions and never retire them: leaves a drained, protected instance forever and holds a cordon slot; the stall is detectable but not resolvable by the controller.

@@ -27,7 +27,7 @@ use crate::upgrade_fixture::ReleaseFixture;
 const TIMEOUT: Duration = Duration::from_secs(45);
 const RETIREMENT_TIMEOUT: Duration = CLIENT_REROUTE_BOUND.saturating_add(TIMEOUT);
 const RETIREMENTS: &str = "gang.control.worker.retirements";
-/// Counter of worker sessions a managed controller admitted without retirement negotiation.
+/// Counter of worker sessions a managed controller refused for not negotiating retirement.
 const UNSUPPORTED: &str = "gang.control.worker.retirement_unsupported";
 
 /// One of the two releases of the mixed fleet.
@@ -74,8 +74,8 @@ impl<'a> Binaries<'a> {
 /// Requires exactly one acknowledged retirement and, when `controller` exports it, no worker
 /// that cannot be retired.
 ///
-/// The controller retires only workers that negotiated irreversible retirement, so a session
-/// admitted without negotiation is a qualification failure on its own. The published release
+/// The controller admits only workers that negotiated irreversible retirement, so a refused
+/// session is a qualification failure on its own. The published release
 /// predates the unsupported-session counter, so its absence proves nothing.
 fn verify_retirement(log: &str, controller: Release) -> Result<()> {
     let acknowledged = metric(log, RETIREMENTS, "ack");
@@ -86,7 +86,7 @@ fn verify_retirement(log: &str, controller: Release) -> Result<()> {
     }
     if controller == Release::Candidate && log.contains(UNSUPPORTED) {
         return Err(E2eError::system(
-            "a worker was admitted without retirement negotiation",
+            "the controller refused a worker that did not negotiate retirement",
         ));
     }
     Ok(())
@@ -480,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_admitted_without_negotiation_fails_the_candidate_controller() {
+    fn a_refused_worker_fails_the_candidate_controller() {
         let exported = log(&[export("ack", 1), unsupported()]);
         assert!(verify_retirement(&exported, Release::Candidate).is_err());
     }
