@@ -707,7 +707,7 @@ variable "s3_cache_tuning" {
     head_concurrency: concurrent HeadObject requests, a whole number of at least 1 (default 128).
     refresh_concurrency: concurrent S3 self-copies, from 1 to 65535 (default 32).
     single_put_max: largest blob written in one request, a byte size of at least 5MiB (default 5MiB).
-    upload_buffer_bytes: ceiling on the buffers S3 uploads hold at once, a nonzero byte size that must fund the largest upload the controller makes, about 134 MiB at the default concurrency (default 256MiB).
+    upload_buffer_bytes: ceiling on the buffers S3 uploads hold at once, a nonzero byte size that must fund the largest upload the controller makes, about 129 MiB at the default concurrency (default 256MiB).
     existence_cache_entries: positive existence entries kept in memory, a whole number of at least 1, each 64 bytes plus 17 bytes of table per bucket (default 1048576).
     existence_ttl: how long a positive existence entry stays fresh, a nonzero duration (default 1h).
     small_blob_cache_bytes: payloads of small blobs kept in memory, a byte size; 0B disables the cache (default 256MiB).
@@ -774,7 +774,7 @@ variable "extra_config_toml" {
   }
 
   validation {
-    condition     = !can(regex("(?m)^\\s*(\\[\\s*\\x22?cache\\x22?\\s*\\.\\s*\\x22?s3\\x22?\\s*\\.\\s*\\x22?tuning\\x22?\\s*\\]|(small_blob_cache_bytes|upload_buffer_bytes|existence_cache_entries)\\s*=)", var.extra_config_toml))
+    condition     = !can(regex("(?m)^\\s*(\\[\\s*[\\x22\\x27]?cache[\\x22\\x27]?\\s*\\.\\s*[\\x22\\x27]?s3[\\x22\\x27]?\\s*\\.\\s*[\\x22\\x27]?tuning[\\x22\\x27]?\\s*\\]|[\\x22\\x27]?(small_blob_cache_bytes|upload_buffer_bytes|existence_cache_entries)[\\x22\\x27]?\\s*=)", var.extra_config_toml))
     error_message = "extra_config_toml cannot open [cache.s3.tuning] or set small_blob_cache_bytes, upload_buffer_bytes or existence_cache_entries: this module renders the table from s3_cache_tuning, and those keys are the controller's declared memory, which it proves against the task memory."
   }
 }

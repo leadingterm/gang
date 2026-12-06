@@ -378,7 +378,10 @@ fn terraform_computes_the_largest_upload_as_the_controller_does() -> Result<(), 
         "../../../infra/terraform/modules/deployment/memory.json"
     ))?;
     let limit = |key: &str| memory["upload"][key].as_u64().ok_or(format!("no {key}"));
-    let module = |single_put_max: u64, concurrency: u64| -> Result<u64, Box<dyn Error>> {
+    let module = |single_put_max: u64,
+                  concurrency: u64,
+                  small_blob_max: u64|
+     -> Result<u64, Box<dyn Error>> {
         let chunk = limit("max_chunk_bytes")?;
         let entries = limit("max_manifest_bytes")? / limit("manifest_entry_bytes")?;
         let buckets = (entries * 8 / 7).next_power_of_two();
@@ -390,40 +393,53 @@ fn terraform_computes_the_largest_upload_as_the_controller_does() -> Result<(), 
             + buckets * (limit("set_bucket_bytes")? + limit("map_bucket_bytes")?)
             + entries * limit("manifest_entry_bytes")?
             + 20;
-        let sampled =
-            3 * single_put_max + single_put_max / 256 + limit("stream_zstd_context_bytes")?;
-        Ok(chunked.max(sampled))
+        let sampled = single_put_max
+            + (limit("stream_zstd_context_bytes")? + 2 * single_put_max)
+                .max(single_put_max + single_put_max / 256 + limit("one_shot_zstd_context_bytes")?);
+        let bound = |len: u64| {
+            len + len / 256
+                + if len < 131_072 {
+                    (131_072 - len) / 2048
+                } else {
+                    0
+                }
+        };
+        let small = small_blob_max.min(single_put_max);
+        let small_path = 2 * small + bound(small) + limit("one_shot_zstd_context_bytes")?;
+        Ok(chunked.max(sampled).max(small_path))
     };
     let defaults = S3Tuning::default();
     assert_eq!(
         (
             memory["single_put_max"].as_u64(),
-            memory["multipart_max_concurrent_uploads"].as_u64()
+            memory["multipart_max_concurrent_uploads"].as_u64(),
+            memory["small_blob_max_bytes"].as_u64(),
         ),
         (
             Some(defaults.single_put_max.as_u64()),
-            Some(u64::from(defaults.multipart_max_concurrent_uploads.get()))
+            Some(u64::from(defaults.multipart_max_concurrent_uploads.get())),
+            Some(defaults.small_blob_max_bytes.get()),
         ),
         "memory.json must state the controller's defaults"
     );
-    for (single_put_max, concurrency) in [
-        (5 << 20, 10),
-        (5 << 20, 1),
-        (5 << 20, 64),
-        (16 << 20, 10),
-        (512 << 20, 4),
-        (1 << 30, 100),
+    for (single_put_max, concurrency, small_blob_max) in [
+        (5 << 20, 10, 256 << 10),
+        (5 << 20, 1, 0),
+        (5 << 20, 64, 5 << 20),
+        (16 << 20, 10, 100),
+        (512 << 20, 4, 512 << 20),
+        (1 << 30, 100, 1 << 30),
     ] {
         let tuning: S3Tuning = serde_json::from_value(serde_json::json!({
             "single_put_max": format!("{single_put_max}B"),
             "multipart_max_concurrent_uploads": concurrency,
             "upload_buffer_bytes": "1TiB",
-            "small_blob_max_bytes": "0B",
+            "small_blob_max_bytes": format!("{small_blob_max}B"),
         }))?;
         assert_eq!(
             tuning.minimum_upload_buffer_bytes(),
-            module(single_put_max, concurrency)?,
-            "single_put_max {single_put_max}, concurrency {concurrency}"
+            module(single_put_max, concurrency, small_blob_max)?,
+            "single_put_max {single_put_max}, concurrency {concurrency}, small {small_blob_max}"
         );
     }
     Ok(())
@@ -471,6 +487,7 @@ fn terraform_memory_json_renders_the_declared_defaults() -> Result<(), Box<dyn E
         "existence_cache_entries": defaults.existence_cache_entries.get(),
         "single_put_max": defaults.single_put_max.as_u64(),
         "multipart_max_concurrent_uploads": defaults.multipart_max_concurrent_uploads.get(),
+        "small_blob_max_bytes": defaults.small_blob_max_bytes.get(),
         "existence_node_bytes": node,
         "existence_bucket_bytes": bucket,
         "unbudgeted_memory_reserve": loaded.config.server.unbudgeted_memory_reserve.as_u64(),

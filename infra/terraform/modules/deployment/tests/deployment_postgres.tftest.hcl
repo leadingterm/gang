@@ -468,7 +468,7 @@ run "rejects_an_upload_buffer_below_the_largest_upload" {
     hostname         = "gang.example.com"
     load_balancer    = {}
     nat_mode         = "per_az"
-    s3_cache_tuning  = { upload_buffer_bytes = "139958467B" }
+    s3_cache_tuning  = { upload_buffer_bytes = "135298147B" }
   }
   expect_failures = [terraform_data.input_checks]
 }
@@ -507,7 +507,7 @@ run "accepts_an_upload_buffer_that_exactly_funds_the_largest_upload" {
     hostname         = "gang.example.com"
     load_balancer    = {}
     nat_mode         = "per_az"
-    s3_cache_tuning  = { upload_buffer_bytes = "139958468B" }
+    s3_cache_tuning  = { upload_buffer_bytes = "135298148B" }
   }
 }
 
@@ -535,6 +535,57 @@ run "extra_config_toml_cannot_set_a_declared_s3_budget" {
     extra_config_toml = "[cache.s3.tuning]\nupload_buffer_bytes = \"1GiB\"\n"
   }
   expect_failures = [var.extra_config_toml]
+}
+
+run "extra_config_toml_cannot_open_a_quoted_cache_s3_tuning_table" {
+  command = plan
+  variables {
+    database          = { engine = "postgres", postgres = { rds = {} } }
+    controller_count  = 1
+    hostname          = "gang.example.com"
+    load_balancer     = {}
+    nat_mode          = "per_az"
+    extra_config_toml = "[cache.\"s3\".tuning]\nmax_retries = 2\n"
+  }
+  expect_failures = [var.extra_config_toml]
+}
+
+run "extra_config_toml_cannot_set_a_declared_s3_budget_by_a_literal_key" {
+  command = plan
+  variables {
+    database          = { engine = "postgres", postgres = { rds = {} } }
+    controller_count  = 1
+    hostname          = "gang.example.com"
+    load_balancer     = {}
+    nat_mode          = "per_az"
+    extra_config_toml = "[server.roles]\n'upload_buffer_bytes' = \"1GiB\"\n"
+  }
+  expect_failures = [var.extra_config_toml]
+}
+
+run "rejects_an_upload_buffer_one_byte_below_the_largest_sampled_upload" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { single_put_max = "64MiB", upload_buffer_bytes = "205520895B" }
+  }
+  expect_failures = [terraform_data.input_checks]
+}
+
+run "accepts_an_upload_buffer_that_exactly_funds_the_largest_sampled_upload" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { single_put_max = "64MiB", upload_buffer_bytes = "205520896B" }
+  }
 }
 
 run "rds_group_shape" {

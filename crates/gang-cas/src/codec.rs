@@ -252,6 +252,61 @@ pub fn max_frame_budget(
     Ok(largest)
 }
 
+/// A streaming ZSTD compressor that writes into buffers its caller owns, so that the caller
+/// accounts for every byte of output: the compressor holds its context and nothing else.
+pub struct ZstdCompressor {
+    encoder: Encoder<'static>,
+}
+
+impl ZstdCompressor {
+    /// A compressor of one frame at `level`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Backend`] if the ZSTD encoder rejects the configuration.
+    pub fn new(level: i32) -> Result<Self, PortError> {
+        Ok(Self {
+            encoder: Encoder::new(level).map_err(PortError::backend)?,
+        })
+    }
+
+    /// Compresses from the front of `input` into the front of `output` until one is exhausted,
+    /// advances `input` past what it consumed, and returns how much of `output` it wrote. Some
+    /// input may stay inside the compressor until [`Self::finish`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Backend`] if the encoder fails.
+    pub fn compress(&mut self, input: &mut &[u8], output: &mut [u8]) -> Result<usize, PortError> {
+        let mut in_buf = InBuffer::around(input);
+        let mut out_buf = OutBuffer::around(output);
+        while in_buf.pos() < input.len() && out_buf.pos() < out_buf.capacity() {
+            self.encoder
+                .run(&mut in_buf, &mut out_buf)
+                .map_err(PortError::backend)?;
+        }
+        let (consumed, written) = (in_buf.pos(), out_buf.pos());
+        *input = &input[consumed..];
+        Ok(written)
+    }
+
+    /// Writes the rest of the frame into the front of `output`, and returns how much it wrote and
+    /// whether the frame is complete. When it is not, `output` was too small: call again with
+    /// more room.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PortError::Backend`] if the encoder fails.
+    pub fn finish(&mut self, output: &mut [u8]) -> Result<(usize, bool), PortError> {
+        let mut out_buf = OutBuffer::around(output);
+        let remaining = self
+            .encoder
+            .finish(&mut out_buf, true)
+            .map_err(PortError::backend)?;
+        Ok((out_buf.pos(), remaining == 0))
+    }
+}
+
 /// Compresses a stream of byte chunks into a ZSTD frame without buffering the full payload.
 #[must_use]
 pub fn compress_zstd_stream(
@@ -888,6 +943,38 @@ mod tests {
         DEFAULT_ZSTD_LEVEL, compress_zstd, compress_zstd_stream, decompress_zstd_bounded,
         decompress_zstd_stream, verify_identity_stream,
     };
+
+    #[tokio::test]
+    async fn compressor_writes_only_into_the_buffers_it_is_given() {
+        let plain: Vec<u8> = (0..300_000_u32)
+            .flat_map(|index| (index % 251).to_le_bytes())
+            .collect();
+        let mut compressor = super::ZstdCompressor::new(DEFAULT_ZSTD_LEVEL).expect("compressor");
+        // Output buffers of 1 KiB, handed over one at a time: the only memory it can write to.
+        let mut frame = Vec::new();
+        let mut input: &[u8] = &plain;
+        while !input.is_empty() {
+            let mut buffer = [0_u8; 1024];
+            let written = compressor
+                .compress(&mut input, &mut buffer)
+                .expect("compress");
+            frame.extend_from_slice(&buffer[..written]);
+        }
+        loop {
+            let mut buffer = [0_u8; 1024];
+            let (written, done) = compressor.finish(&mut buffer).expect("finish");
+            frame.extend_from_slice(&buffer[..written]);
+            if done {
+                break;
+            }
+        }
+        let digest = Digest::from_bytes(&plain);
+        assert_eq!(
+            decompress_zstd_bounded(digest, &frame).expect("a valid frame"),
+            plain
+        );
+        assert!(frame.len() < plain.len() / 2, "the input compresses");
+    }
 
     #[test]
     fn max_frame_budget_is_the_largest_requirement_of_any_frame() {

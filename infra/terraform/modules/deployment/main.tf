@@ -108,6 +108,7 @@ locals {
     var.s3_cache_tuning.small_blob_cache_bytes,
     var.s3_cache_tuning.upload_buffer_bytes,
     var.s3_cache_tuning.single_put_max,
+    var.s3_cache_tuning.small_blob_max_bytes,
   ])) : text => tonumber(regex("^[0-9]+", text)) * local.byte_units[regex("[A-Za-z]+$", text)] }
   transport_budget = local.size_bytes[var.http2_transport_memory_budget]
   small_blob_bytes = var.s3_cache_tuning.small_blob_cache_bytes == null ? local.memory_defaults.small_blob_cache_bytes : local.size_bytes[var.s3_cache_tuning.small_blob_cache_bytes]
@@ -136,8 +137,12 @@ locals {
     local.manifest_buckets * (local.upload_limits.set_bucket_bytes + local.upload_limits.map_bucket_bytes) +
     local.manifest_entries * local.upload_limits.manifest_entry_bytes + 20
   )
-  sampled_upload_bytes  = 2 * local.single_put_max + local.upload_limits.stream_zstd_context_bytes + local.single_put_max + floor(local.single_put_max / 256)
-  required_upload_bytes = max(local.chunked_upload_bytes, local.sampled_upload_bytes)
+  sampled_upload_bytes = local.single_put_max + max(local.upload_limits.stream_zstd_context_bytes + 2 * local.single_put_max, local.single_put_max + floor(local.single_put_max / 256) + local.upload_limits.one_shot_zstd_context_bytes)
+  small_blob_max       = min(var.s3_cache_tuning.small_blob_max_bytes == null ? local.memory_defaults.small_blob_max_bytes : local.size_bytes[var.s3_cache_tuning.small_blob_max_bytes], local.single_put_max)
+  # ZSTD_COMPRESSBOUND, which adds a term below 128 KiB.
+  small_blob_bound        = local.small_blob_max + floor(local.small_blob_max / 256) + (local.small_blob_max < 131072 ? floor((131072 - local.small_blob_max) / 2048) : 0)
+  small_blob_upload_bytes = 2 * local.small_blob_max + local.small_blob_bound + local.upload_limits.one_shot_zstd_context_bytes
+  required_upload_bytes   = max(local.chunked_upload_bytes, local.sampled_upload_bytes, local.small_blob_upload_bytes)
   declared_memory_bytes = sum([
     local.transport_budget,
     local.memory_defaults.max_inflight_blob_bytes,

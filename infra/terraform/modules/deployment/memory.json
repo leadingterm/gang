@@ -16,8 +16,9 @@
     "max_chunk_bytes": 2097152,
     "max_manifest_bytes": 4194304,
     "manifest_entry_bytes": 36,
-    "manifest_vec_entry_bytes": 80,
+    "manifest_vec_entry_bytes": 40,
     "set_bucket_bytes": 41,
     "map_bucket_bytes": 73
-  }
+  },
+  "small_blob_max_bytes": 262144
 }

@@ -52,6 +52,7 @@ mod plugin;
 mod retirement;
 mod s3_chunks;
 mod s3_existence;
+mod s3_parts;
 mod s3_store;
 mod s3_uploads;
 mod upload_budget;

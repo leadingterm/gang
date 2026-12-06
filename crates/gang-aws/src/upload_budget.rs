@@ -33,8 +33,8 @@ pub(crate) const STREAM_ZSTD_CONTEXT: u64 = 4 * 1024 * 1024;
 /// Bytes of one manifest entry on the wire (`s3_chunks`): a digest and its size.
 const MANIFEST_ENTRY_WIRE_BYTES: u64 = 36;
 
-/// Bytes of a `Digest` in the manifest vector, which doubles as it grows.
-const MANIFEST_VEC_ENTRY_BYTES: u64 = 2 * 40;
+/// Bytes of a `Digest` in the manifest vector, which is allocated for the most entries up front.
+const MANIFEST_VEC_ENTRY_BYTES: u64 = 40;
 
 /// Bytes of one `HashSet<Digest>` bucket: a digest and a control byte.
 const UNIQUE_SET_BUCKET_BYTES: u64 = 40 + 1;
@@ -47,9 +47,11 @@ const FRESHNESS_MAP_BUCKET_BYTES: u64 = 40 + 2 * 16 + 1;
 /// what it holds from here before it allocates, and waits when the budget is spent, so the budget
 /// bounds memory, not the throughput of one upload.
 ///
-/// Deadlock freedom: an upload takes one reservation before it allocates and waits for nothing
-/// else while holding it, except for the next part of a multipart upload, which it takes only
-/// while parts of its own are in flight and will release their share.
+/// Deadlock freedom, by construction: an upload takes one reservation before it allocates, and
+/// after that never waits for budget again. A multipart upload waits only for its own parts in
+/// flight, whose slots it reuses for the parts that follow, and takes more parallelism only
+/// from what [`UploadBudget::try_reserve`] finds free. Uploads that wait for their reservation
+/// hold nothing, so whoever holds budget runs to the end and gives it back.
 #[derive(Debug)]
 pub(crate) struct UploadBudget {
     permits: Arc<Semaphore>,
@@ -98,34 +100,13 @@ impl UploadBudget {
         Ok(Reservation { permit })
     }
 
-    /// Takes `bytes` of the budget while driving `in_flight`, the caller's own work, whose
-    /// completion releases the budget the caller waits for. Results that finish meanwhile are
-    /// appended to `completed`.
-    ///
-    /// # Errors
-    ///
-    /// As [`UploadBudget::reserve`], and the error of any `in_flight` item that fails.
-    pub(crate) async fn reserve_driving<F, T>(
-        &self,
-        bytes: u64,
-        in_flight: &mut FuturesUnordered<F>,
-        completed: &mut Vec<T>,
-    ) -> Result<Reservation, PortError>
-    where
-        F: Future<Output = Result<T, PortError>>,
-    {
-        let units = self.fit(bytes)?;
-        let acquire = Arc::clone(&self.permits).acquire_many_owned(units);
-        tokio::pin!(acquire);
-        loop {
-            tokio::select! {
-                biased;
-                Some(done) = in_flight.next(), if !in_flight.is_empty() => completed.push(done?),
-                permit = &mut acquire => {
-                    return permit.map(|permit| Reservation { permit }).map_err(PortError::backend);
-                }
-            }
-        }
+    /// Takes `bytes` of the budget if they are free now, without waiting.
+    pub(crate) fn try_reserve(&self, bytes: u64) -> Option<Reservation> {
+        let units = self.fit(bytes).ok()?;
+        Arc::clone(&self.permits)
+            .try_acquire_many_owned(units)
+            .ok()
+            .map(|permit| Reservation { permit })
     }
 
     /// Checks that `bytes` can ever be reserved, and returns them in budget units.
@@ -221,10 +202,7 @@ impl UploadSizes {
     /// set of chunks seen, the map of their freshness and the encoded manifest. A blob has at most
     /// one chunk per `MIN_CHUNK_SIZE`, and a manifest at most `MAX_MANIFEST` bytes of entries.
     fn chunk_bookkeeping(len: u64) -> u64 {
-        let entries = len
-            .div_ceil(MIN_CHUNK_SIZE as u64)
-            .saturating_add(1)
-            .min(MAX_MANIFEST as u64 / MANIFEST_ENTRY_WIRE_BYTES);
+        let entries = Self::chunk_entries(len);
         // hashbrown allocates the next power of two of eight sevenths of the entries.
         let buckets = (entries.saturating_mul(8) / 7)
             .checked_next_power_of_two()
@@ -237,6 +215,15 @@ impl UploadSizes {
             .saturating_add(buckets.saturating_mul(UNIQUE_SET_BUCKET_BYTES))
             .saturating_add(buckets.saturating_mul(FRESHNESS_MAP_BUCKET_BYTES))
             .saturating_add(manifest)
+    }
+
+    /// The most chunks, and so manifest entries, a blob of `len` bytes has: one per
+    /// `MIN_CHUNK_SIZE` and one more, and at most what a manifest holds. The manifest, the set of
+    /// chunks seen and the map of their freshness are allocated for exactly this many.
+    pub(crate) fn chunk_entries(len: u64) -> u64 {
+        len.div_ceil(MIN_CHUNK_SIZE as u64)
+            .saturating_add(1)
+            .min(MAX_MANIFEST as u64 / MANIFEST_ENTRY_WIRE_BYTES)
     }
 
     /// A blob of `len` bytes written through content-defined chunks: the chunker's buffer, the
@@ -256,26 +243,38 @@ impl UploadSizes {
             .saturating_add(Self::chunk_bookkeeping(len))
     }
 
-    /// A blob that is sampled, then compressed into multipart parts, while the first of its
-    /// compressed bytes are made: the first part's buffer of `encoded_part` bytes, the streaming
-    /// compressor, which lives as long as the upload, and the sample, a buffer of `plain_part`
-    /// bytes that the compressor reads and whose compressed output, at most its bound, is the
-    /// first chunk the upload copies into parts. The reservation becomes the first part's share
-    /// of the budget, the compressor's share, which is kept, and the rest, which is released
-    /// once the first chunk is copied.
-    pub(crate) fn sampled(plain_part: u64, encoded_part: u64) -> u64 {
-        encoded_part
-            .saturating_add(STREAM_ZSTD_CONTEXT)
-            .saturating_add(plain_part)
-            .saturating_add(zstd_bound(plain_part))
+    /// A blob that is sampled, then compressed into multipart parts of `encoded_part` bytes. The
+    /// upload holds, together and from the start, the sample's buffer, `plain_part` bytes so that
+    /// it can become the first part if the sample does not compress, the streaming compressor,
+    /// which lives as long as the upload, and two parts: the one being filled, and the one that
+    /// follows it, which the compressed sample may overflow into before any part is in flight.
+    /// The compressor writes straight into the parts, so nothing else is held; while the sample
+    /// is judged, a one-shot context and a frame of its bound fit in what the parts and the
+    /// compressor will hold. The sample's share is released once it is compressed, and the rest
+    /// is the upload's for good: the upload never waits for budget again.
+    pub(crate) fn sampled(self, plain_part: u64, encoded_part: u64) -> u64 {
+        plain_part.saturating_add(
+            STREAM_ZSTD_CONTEXT
+                .saturating_add(GROWTH_FACTOR.saturating_mul(encoded_part))
+                .max(self.encoded_sample()),
+        )
     }
 
-    /// The largest share any upload path asks for at once, whatever the blob: what
-    /// `upload_buffer_bytes` must at least fund. A blob of the small-blob cache's size is a
-    /// single request, which sampled uploads exceed, and a single request never exceeds them.
-    pub(crate) fn largest(self) -> u64 {
+    /// The frame and context of judging whether the sample compresses.
+    fn encoded_sample(self) -> u64 {
+        zstd_bound(self.single_put_max).saturating_add(ONE_SHOT_ZSTD_CONTEXT)
+    }
+
+    /// The largest share any upload path asks for at once for a blob of up to
+    /// `10 000 x single_put_max` bytes, whose parts are `single_put_max`: what
+    /// `upload_buffer_bytes` must at least fund. Bigger blobs get bigger parts and are refused
+    /// with the size to provide if the budget cannot hold them. A single request never exceeds a
+    /// sampled upload, but a blob the small-blob cache admits holds its collection buffer too.
+    pub(crate) fn largest(self, small_blob_max: u64) -> u64 {
+        let small = small_blob_max.min(self.single_put_max);
         self.chunked(u64::MAX)
-            .max(Self::sampled(self.single_put_max, self.single_put_max))
+            .max(self.sampled(self.single_put_max, self.single_put_max))
+            .max(self.single(small).saturating_add(small))
     }
 }
 
@@ -283,7 +282,6 @@ impl UploadSizes {
 mod tests {
     use std::time::Duration;
 
-    use futures::stream::FuturesUnordered;
     use gang_testkit::TestResult;
     use gang_types::NonZeroBytes;
 
@@ -329,24 +327,31 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn driving_in_flight_work_releases_the_budget_it_waits_for() -> TestResult {
+    #[test]
+    fn try_reserve_takes_only_what_is_free_and_never_waits() {
         let budget = budget(8);
-        let part = budget.reserve(8 * MIB).await?;
-        let mut in_flight = FuturesUnordered::new();
-        in_flight.push(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            drop(part);
-            Ok::<_, PortError>(7_u32)
-        });
-        let mut completed = Vec::new();
-        let next = budget
-            .reserve_driving(MIB, &mut in_flight, &mut completed)
-            .await?;
-        assert_eq!(budget.available(), 7 * MIB);
-        assert_eq!(completed, [7], "the finished part is collected, not lost");
-        drop(next);
-        Ok(())
+        let held = budget.try_reserve(5 * MIB).expect("free");
+        assert!(budget.try_reserve(4 * MIB).is_none(), "only 3 MiB are free");
+        assert!(
+            budget.try_reserve(9 * MIB).is_none(),
+            "more than the budget"
+        );
+        let rest = budget.try_reserve(3 * MIB).expect("exactly what is free");
+        assert_eq!(budget.available(), 0);
+        drop((held, rest));
+        assert_eq!(budget.available(), 8 * MIB);
+    }
+
+    #[test]
+    fn a_reservation_gives_up_a_share_without_giving_up_the_rest() {
+        let budget = budget(8);
+        let mut held = budget.try_reserve(8 * MIB).expect("free");
+        let share = held.take(3 * MIB).expect("covered");
+        assert!(held.take(6 * MIB).is_none(), "only 5 MiB are left in it");
+        drop(share);
+        assert_eq!(budget.available(), 3 * MIB);
+        drop(held);
+        assert_eq!(budget.available(), 8 * MIB);
     }
 
     /// Values worked out by hand from the sizes of the structures, independent of the code.
@@ -360,18 +365,18 @@ mod tests {
         assert_eq!(sizes.single(MIB), MIB);
         // 2 MiB chunker buffer grown by doubling, and 2 x 11 maximal chunks pending, and the
         // bookkeeping of a manifest of the most entries 4 MiB holds, worked out by hand: 116 508
-        // entries of 80 B in the vector, 262 144 buckets of 41 B in the set and 73 B in the map,
+        // entries of 40 B in the vector, 262 144 buckets of 41 B in the set and 73 B in the map,
         // and 116 508 x 36 + 20 B of encoded manifest.
-        let manifest = 9_320_640 + 10_747_904 + 19_136_512 + 4_194_308;
+        let manifest = 4_660_320 + 10_747_904 + 19_136_512 + 4_194_308;
         assert_eq!(
             sizes.chunked(u64::MAX),
             2 * 2 * MIB + 2 * 11 * 2 * MIB + manifest
         );
-        // A 1 MiB blob holds its chunker, one chunk twice, and 9 entries in 16 buckets: 720 B,
+        // A 1 MiB blob holds its chunker, one chunk twice, and 9 entries in 16 buckets: 360 B,
         // 656 B, 1 168 B and 344 B.
         assert_eq!(
             sizes.chunked(MIB),
-            2 * MIB + 2 * MIB + 720 + 656 + 1_168 + 344
+            2 * MIB + 2 * MIB + 360 + 656 + 1_168 + 344
         );
         let compressed = UploadSizes {
             compressed: true,
@@ -395,15 +400,15 @@ mod tests {
                 concurrency,
                 compressed: true,
             };
-            let largest = sizes.largest();
             // A small blob is at most one request of `single_put_max`, held with its copy.
             for small in [1, 4096, 256 * 1024, single_put_max] {
                 let small = small.min(single_put_max);
+                let largest = sizes.largest(small);
                 for path in [
                     sizes.single(single_put_max),
                     sizes.single(small).saturating_add(small),
                     sizes.chunked(u64::MAX),
-                    UploadSizes::sampled(single_put_max, single_put_max),
+                    sizes.sampled(single_put_max, single_put_max),
                 ] {
                     assert!(largest >= path, "{largest} < {path} for {sizes:?}");
                 }
