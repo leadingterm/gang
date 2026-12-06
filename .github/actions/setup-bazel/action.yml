@@ -46,8 +46,10 @@ runs:
           echo "BAZEL_CONFIG=$config"
         } >> "$GITHUB_ENV"
         echo "default-inputs=$prefix$INPUTS-" >> "$GITHUB_OUTPUT"
-    # The generated Zig wrapper uses /tmp/zig-cache on Linux and /var/tmp/zig-cache on Darwin.
-    # Keep that runner-owned directory writable and shared across local action sandboxes.
+    # The generated Zig wrapper uses /tmp/zig-cache on Linux and /var/tmp/zig-cache on Darwin, and
+    # every link rebuilds Zig's runtime unless the sandboxes share that directory. Bazel 8's Linux
+    # sandbox gives each action a private /tmp that hides --sandbox_writable_path, so mount the
+    # runner-owned directory into the sandbox instead; Darwin has no private /tmp.
     # The opt EC2 compile alone used 10.1 GiB on the 16 GB runner; limit opt to two slots.
     - name: Configure Bazel for this runner
       shell: bash
@@ -71,6 +73,9 @@ runs:
         build --repository_cache=$BAZEL_REPOSITORY_CACHE
         build --sandbox_writable_path=$zig_cache
         EOF
+        if [[ $OS == Linux ]]; then
+          echo "build --sandbox_add_mount_pair=$zig_cache" >> "$HOME/.bazelrc"
+        fi
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: restore
       if: runner.os == 'Linux' && ((runner.arch == 'X64' && env.BAZEL_CACHE_JOB == 'linux-x86_64') || (runner.arch == 'ARM64' && env.BAZEL_CACHE_JOB == 'linux-arm64'))
