@@ -132,36 +132,15 @@ impl ScopeRetirement<'_> {
         let Some(job) = self.job.as_mut() else {
             return Ok(());
         };
-        match drain_scope(
+        drain_scope(
             self.pool.completion_drain,
             self.pool.removal_poll,
             clock,
             || job.reclaim(),
         )
         .await
-        {
-            Ok(()) => self.job = None,
-            Err(ScopeDrainError::Reclaim(error)) => return Err(error),
-            Err(ScopeDrainError::Busy) => {
-                tracing::warn!(
-                    cgroup = %job.path.display(),
-                    timeout = ?self.pool.completion_drain,
-                    snapshot = ?scope_tasks(&job.path),
-                    "action cgroup still populated at completion deadline"
-                );
-                return Err(gang_os::PathIo::new(
-                    "drain action cgroup",
-                    &job.path,
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "scope still populated after {:?}",
-                            self.pool.completion_drain
-                        ),
-                    ),
-                ));
-            }
-        }
+        .map_err(|error| error.for_scope(&job.path, self.pool.completion_drain))?;
+        self.job = None;
         Ok(())
     }
 }
@@ -177,6 +156,30 @@ impl Drop for ScopeRetirement<'_> {
 enum ScopeDrainError {
     Reclaim(gang_os::PathIo),
     Busy,
+}
+
+impl ScopeDrainError {
+    fn for_scope(self, scope: &Path, timeout: Duration) -> gang_os::PathIo {
+        match self {
+            Self::Reclaim(error) => error,
+            Self::Busy => {
+                tracing::warn!(
+                    cgroup = %scope.display(),
+                    timeout = ?timeout,
+                    snapshot = ?scope_tasks(scope),
+                    "action cgroup still populated at completion deadline"
+                );
+                gang_os::PathIo::new(
+                    "drain action cgroup",
+                    scope,
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("scope still populated after {timeout:?}"),
+                    ),
+                )
+            }
+        }
+    }
 }
 
 async fn drain_scope(
@@ -741,6 +744,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
+    use futures::FutureExt as _;
     use gang_cas::{DiskCas, ScratchLedger, TreeCache, TreeCacheConfig};
     use gang_config::{DiskEnforcement, DiskTuning, MemoryTuning};
     use gang_reapi::build::bazel::remote::execution::v2::{Directory, FileNode};
@@ -793,6 +797,92 @@ mod tests {
             ),
             "an attempt must not proceed to output capture while its scope remains busy"
         );
+        Ok(())
+    }
+
+    #[derive(Clone, Default)]
+    struct DrainWarnings(Arc<Mutex<Vec<DrainFields>>>);
+
+    #[derive(Default)]
+    struct DrainFields(HashMap<&'static str, String>);
+
+    impl tracing::field::Visit for DrainFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for DrainWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = DrainFields::default();
+            event.record(&mut fields);
+            self.0.lock().push(fields);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn logs_task_snapshot_only_at_busy_completion_deadline() -> TestResult {
+        let scope = TempDir::new()?;
+        let pid = std::process::id();
+        fs::write(scope.path().join("cgroup.threads"), format!("{pid}\n"))?;
+        let clock = gang_clock::TestClock::default();
+        let timeout = Duration::ZERO;
+        let poll = NonZeroDuration::from_millis(10);
+        let warnings = DrainWarnings::default();
+
+        gang_testkit::with_subscriber(warnings.clone(), || -> TestResult {
+            let finish = |removal| {
+                drain_scope(timeout, poll, &clock, || Ok(removal))
+                    .now_or_never()
+                    .expect("zero-budget drain completes immediately")
+                    .map_err(|error| error.for_scope(scope.path(), timeout))
+            };
+            finish(Removal::Removed)?;
+            assert_eq!(
+                finish(Removal::Busy).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            Ok(())
+        })?;
+
+        let events = warnings.0.lock();
+        assert_eq!(events.len(), 1);
+        let fields = &events[0].0;
+        assert_eq!(
+            fields.get("cgroup"),
+            Some(&scope.path().display().to_string())
+        );
+        assert_eq!(fields.get("timeout"), Some(&format!("{timeout:?}")));
+        let snapshot = fields
+            .get("snapshot")
+            .ok_or("busy warning has no task snapshot")?;
+        assert!(snapshot.contains("partial:"), "{snapshot}");
+        #[cfg(target_os = "linux")]
+        for field in [
+            format!("pid: {pid}"),
+            format!("tid: {pid}"),
+            "comm:".into(),
+            "state:".into(),
+            "wchan:".into(),
+        ] {
+            assert!(snapshot.contains(&field), "missing {field} in {snapshot}");
+        }
         Ok(())
     }
 
