@@ -294,6 +294,26 @@ impl WorkerLoadSnapshot {
     pub(crate) fn tier_cpu(&self, tier: PriorityTier) -> Option<TierCpuLoad> {
         self.higher_tier_cpu.as_ref()?.for_tier(tier)
     }
+
+    /// CPU measured in use as seen by `tier`; tiers without their own reading see the whole pool.
+    pub(crate) fn observed_millicores(&self, tier: PriorityTier) -> u64 {
+        self.tier_cpu(tier)
+            .map_or(self.observed_cpu_millicores, |facts| {
+                facts.observed_millicores
+            })
+    }
+}
+
+/// CPU millicores summed over one fleet's connected workers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FleetCpu {
+    /// Physical capacity.
+    pub capacity: u64,
+    /// Reserved by the workers' ledgers.
+    pub reserved: u64,
+    /// Measured in use by the latest load samples. Workers without a sample add nothing, so
+    /// this is a lower bound while any worker is unsampled.
+    pub observed: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -432,6 +452,13 @@ impl Worker {
             .protected
     }
 
+    /// CPU measured in use across all tiers by the latest load sample, if the worker has one.
+    #[must_use]
+    pub fn observed_cpu_millicores(&self) -> Option<u64> {
+        self.live_load
+            .map(|load| load.observed_millicores(PriorityTier::Background))
+    }
+
     /// Returns CPU available to a new assignment, including measured slack in elastic reservations.
     #[must_use]
     pub fn effective_cpu_free(&self, tier: PriorityTier) -> u64 {
@@ -449,9 +476,7 @@ impl Worker {
         let facts = load.tier_cpu(tier);
         let reserved =
             self.cpu_reserved_at_or_above(facts.map_or(PriorityTier::Background, |_| tier));
-        let observed = facts.map_or(load.observed_cpu_millicores, |facts| {
-            facts.observed_millicores
-        });
+        let observed = load.observed_millicores(tier);
         let elastic = facts.map_or(load.non_guaranteed_observed_cpu_millicores, |facts| {
             facts.elastic_millicores
         });
@@ -770,6 +795,28 @@ impl WorkerRegistry {
             .iter()
             .find(|((idx, id), _)| *idx == fleet && id.as_ref() == instance)
             .map(|(_, state)| state)
+    }
+
+    /// Sums the CPU facts of the connected workers in `fleet`.
+    #[must_use]
+    pub fn fleet_cpu(&self, fleet: usize) -> FleetCpu {
+        let mut total = FleetCpu::default();
+        for worker in self
+            .fleet_workers(fleet)
+            .iter()
+            .filter_map(|&key| self.get(key))
+        {
+            total.capacity = total
+                .capacity
+                .saturating_add(worker.ledger.capacity().cpu_millicores);
+            total.reserved = total
+                .reserved
+                .saturating_add(worker.ledger.reserved().cpu_millicores);
+            total.observed = total
+                .observed
+                .saturating_add(worker.observed_cpu_millicores().unwrap_or(0));
+        }
+        total
     }
 
     /// Iterates over all connected workers in ascending [`WorkerId`] order.
@@ -1293,6 +1340,72 @@ mod tests {
             .register(now(5), "0.3.9", false, registration("i-host1", 3, 15))
             .expect("gen3");
         assert!(reg.get(gen3).expect("gen3").drain.is_draining());
+    }
+
+    #[test]
+    fn fleet_cpu_sums_reserved_observed_and_physical_capacity() {
+        let cat = catalog();
+        let mut reg = WorkerRegistry::from_catalog(&cat).expect("registry");
+        let sampled = reg
+            .register(now(1), "0.3.9", false, registration("i-sampled", 1, 16))
+            .expect("sampled");
+        let unsampled = reg
+            .register(now(1), "0.3.9", false, registration("i-unsampled", 2, 16))
+            .expect("unsampled");
+        let req = ActionResources {
+            cpu_millicores: 2_000,
+            memory: Bytes::gib(1),
+            disk: Bytes::gib(1),
+        };
+        reg.commit_assignment(sampled, req, PriorityTier::Background, false)
+            .expect("assign");
+        reg.commit_assignment(unsampled, req, PriorityTier::Gate, true)
+            .expect("assign");
+        reg.get_mut(sampled)
+            .expect("sampled")
+            .accept_load(WorkerLoadSnapshot {
+                observed_cpu_millicores: 1_250,
+                non_guaranteed_observed_cpu_millicores: 1_250,
+                cpu_psi_percent: 0,
+                cpu_saturated: false,
+                reclaimable_cpu_millicores: 0,
+                sample_seq: 1,
+                observed_assign_seq: 0,
+                higher_tier_cpu: Some(HigherTierCpuLoad::new(
+                    TierCpuLoad {
+                        observed_millicores: 900,
+                        saturated: false,
+                        elastic_millicores: 0,
+                        cpu_psi_percent: None,
+                    },
+                    TierCpuLoad {
+                        observed_millicores: 1_000,
+                        saturated: false,
+                        elastic_millicores: 0,
+                        cpu_psi_percent: None,
+                    },
+                )),
+            });
+
+        assert_eq!(
+            reg.fleet_cpu(0),
+            FleetCpu {
+                reserved: 4_000,
+                observed: 1_250,
+                capacity: 32_000,
+            },
+            "observed is the all-tier pool reading, not a sum of tier readings"
+        );
+        assert_eq!(reg.fleet_cpu(7), FleetCpu::default());
+        reg.disconnect(sampled);
+        assert_eq!(
+            reg.fleet_cpu(0),
+            FleetCpu {
+                reserved: 2_000,
+                observed: 0,
+                capacity: 16_000,
+            }
+        );
     }
 
     #[test]

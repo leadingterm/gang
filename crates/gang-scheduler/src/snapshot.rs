@@ -201,9 +201,7 @@ fn worker_placement(
         let signal = |tier| {
             let facts = load.tier_cpu(tier);
             CpuAdmissionSignal {
-                observed_millicores: facts.map_or(load.observed_cpu_millicores, |facts| {
-                    facts.observed_millicores
-                }),
+                observed_millicores: load.observed_millicores(tier),
                 cpu_psi_percent: facts.map_or(Some(load.cpu_psi_percent), |facts| {
                     facts.cpu_psi_percent.map(u32::from)
                 }),
