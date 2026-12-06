@@ -330,7 +330,8 @@ pub struct SchedulerSnapshot {
     /// Controller-owned physical intents only, unique and sorted by `(fleet, instance)`.
     pub cordons: Vec<InstanceCordon>,
     /// The last capacity each observed instance type advertised, sorted by `(fleet,
-    /// instance_type)`. Observations outlive their workers. This buffer is reused across
+    /// instance_type)`. Observations of declared types outlive their workers; other rows are
+    /// reported only while a connected worker reports them. This buffer is reused across
     /// snapshots.
     pub observed_capacity: Vec<ObservedCapacity>,
     /// The connected workers, with unique ids sorted by `WorkerId` ascending.

@@ -10,9 +10,9 @@ use crate::{InstanceType, Resources};
 /// The sizing capacity is the per-dimension minimum over the observed types. The declared types of
 /// a fleet share one nominal size (ADR-68), so an unseen declared type is sized like the observed
 /// ones, and the configured estimate applies only until a worker of some declared type is observed.
-/// A fleet that declares no types always contributes the estimate, because any type may launch, and
-/// an observed type that is not declared contributes its observation. Observations outlive the
-/// workers that made them.
+/// A fleet that declares no types always contributes the estimate, because any type may launch.
+/// Observations of declared types outlive the workers that made them; an undeclared type, or
+/// workers that report no type, contribute only while a connected worker reports them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceCapacities {
     estimate: Resources,
@@ -48,18 +48,23 @@ impl InstanceCapacities {
             .map(|(instance_type, capacity)| (instance_type.as_ref(), *capacity))
     }
 
-    /// Records `capacity` as the last observation of `instance_type`, returning whether the
-    /// sizing capacity changed.
-    pub fn observe(
+    /// Records the capacity of each instance type that connected workers report as its last
+    /// observation and forgets the undeclared ones they no longer report, returning whether the
+    /// sizing capacity changed. `connected` names each instance type at most once.
+    pub fn refresh<'a>(
         &mut self,
-        instance_type: Option<&Arc<InstanceType>>,
-        capacity: Resources,
+        connected: impl IntoIterator<Item = (Option<&'a Arc<InstanceType>>, Resources)>,
     ) -> bool {
-        match self.position(instance_type.map(Arc::as_ref)) {
-            Ok(index) => self.observed[index].1 = capacity,
-            Err(index) => self
-                .observed
-                .insert(index, (instance_type.cloned(), capacity)),
+        let declared = &self.declared;
+        self.observed
+            .retain(|(instance_type, _)| declares(declared, instance_type.as_deref()));
+        for (instance_type, capacity) in connected {
+            match self.position(instance_type.map(Arc::as_ref)) {
+                Ok(index) => self.observed[index].1 = capacity,
+                Err(index) => self
+                    .observed
+                    .insert(index, (instance_type.cloned(), capacity)),
+            }
         }
         let sizing = self.compute_sizing();
         let changed = sizing != self.sizing;
@@ -76,17 +81,17 @@ impl InstanceCapacities {
         let declared_observed = self
             .observed
             .iter()
-            .any(|(instance_type, _)| self.is_declared(instance_type.as_deref()));
+            .any(|(instance_type, _)| declares(&self.declared, instance_type.as_deref()));
         let mut sizing = (!declared_observed).then_some(self.estimate);
         for &(_, capacity) in &self.observed {
             sizing = Some(sizing.map_or(capacity, |sizing| minimum(sizing, capacity)));
         }
         sizing.unwrap_or(self.estimate)
     }
+}
 
-    fn is_declared(&self, instance_type: Option<&InstanceType>) -> bool {
-        instance_type.is_some_and(|instance_type| self.declared.contains(instance_type))
-    }
+fn declares(declared: &[InstanceType], instance_type: Option<&InstanceType>) -> bool {
+    instance_type.is_some_and(|instance_type| declared.contains(instance_type))
 }
 
 fn minimum(left: Resources, right: Resources) -> Resources {
@@ -125,12 +130,14 @@ mod tests {
     fn a_fleet_without_declared_types_is_never_sized_above_its_estimate() {
         let estimate = resources(16, Bytes::gib(63));
         let mut fleet = InstanceCapacities::new(estimate, declared(&[]));
-        assert!(!fleet.observe(
-            Some(&instance_type("r7gd.4xlarge")),
+        let large = (
+            Some(instance_type("r7gd.4xlarge")),
             resources(16, Bytes::mib(125_460)),
-        ));
+        );
+        assert!(!fleet.refresh([(large.0.as_ref(), large.1)]));
         assert_eq!(fleet.sizing(), estimate, "an unknown type may launch");
-        assert!(fleet.observe(None, resources(8, Bytes::gib(90))));
+        let small = resources(8, Bytes::gib(90));
+        assert!(fleet.refresh([(large.0.as_ref(), large.1), (None, small)]));
         assert_eq!(fleet.sizing(), resources(8, Bytes::gib(63)));
     }
 
@@ -147,7 +154,7 @@ mod tests {
 
         let mut fleet = InstanceCapacities::new(estimate, types);
         let advertised = resources(16, Bytes::mib(125_460));
-        assert!(fleet.observe(Some(&instance_type("r7gd.4xlarge")), advertised));
+        assert!(fleet.refresh([(Some(&instance_type("r7gd.4xlarge")), advertised)]));
         assert_eq!(
             fleet.sizing(),
             advertised,
@@ -156,19 +163,25 @@ mod tests {
     }
 
     #[test]
-    fn an_observed_undeclared_type_lowers_the_sizing_capacity() {
+    fn undeclared_observations_end_with_their_workers_and_declared_ones_remain() {
+        let r7gd = instance_type("r7gd.4xlarge");
+        let declared_capacity = resources(16, Bytes::mib(125_460));
         let mut fleet =
             InstanceCapacities::new(resources(16, Bytes::gib(63)), declared(&["r7gd.4xlarge"]));
-        fleet.observe(
-            Some(&instance_type("r7gd.4xlarge")),
-            resources(16, Bytes::mib(125_460)),
-        );
-        assert_eq!(fleet.sizing(), resources(16, Bytes::mib(125_460)));
-        assert!(fleet.observe(
-            Some(&instance_type("m7gd.4xlarge")),
-            resources(16, Bytes::gib(62)),
-        ));
-        assert_eq!(fleet.sizing(), resources(16, Bytes::gib(62)));
+        assert!(fleet.refresh([(Some(&r7gd), declared_capacity)]));
+        for stray in [Some(instance_type("m7gd.4xlarge")), None] {
+            let small = resources(8, Bytes::gib(62));
+            assert!(fleet.refresh([(Some(&r7gd), declared_capacity), (stray.as_ref(), small)]));
+            assert_eq!(
+                fleet.sizing(),
+                small,
+                "a connected stray worker bounds the fleet"
+            );
+            assert!(fleet.refresh([]), "the stray worker left");
+            assert_eq!(fleet.sizing(), declared_capacity);
+            let observed: Vec<_> = fleet.observed().collect();
+            assert_eq!(observed, [(Some(&r7gd), declared_capacity)]);
+        }
     }
 
     #[test]
@@ -176,9 +189,9 @@ mod tests {
         let r7gd = instance_type("r7gd.4xlarge");
         let mut fleet =
             InstanceCapacities::new(resources(16, Bytes::gib(63)), declared(&["r7gd.4xlarge"]));
-        fleet.observe(Some(&r7gd), resources(16, Bytes::gib(120)));
-        assert!(fleet.observe(Some(&r7gd), resources(16, Bytes::gib(110))));
-        assert!(!fleet.observe(Some(&r7gd), resources(16, Bytes::gib(110))));
+        fleet.refresh([(Some(&r7gd), resources(16, Bytes::gib(120)))]);
+        assert!(fleet.refresh([(Some(&r7gd), resources(16, Bytes::gib(110)))]));
+        assert!(!fleet.refresh([(Some(&r7gd), resources(16, Bytes::gib(110)))]));
         let observed: Vec<_> = fleet.observed().collect();
         assert_eq!(observed, [(Some(&r7gd), resources(16, Bytes::gib(110)))]);
     }
