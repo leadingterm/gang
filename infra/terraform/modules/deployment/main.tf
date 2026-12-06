@@ -137,12 +137,22 @@ locals {
     local.manifest_buckets * (local.upload_limits.set_bucket_bytes + local.upload_limits.map_bucket_bytes) +
     local.manifest_entries * local.upload_limits.manifest_entry_bytes + 20
   )
-  sampled_upload_bytes = local.single_put_max + max(local.upload_limits.stream_zstd_context_bytes + 2 * local.single_put_max, local.single_put_max + floor(local.single_put_max / 256) + local.upload_limits.one_shot_zstd_context_bytes)
-  small_blob_max       = min(var.s3_cache_tuning.small_blob_max_bytes == null ? local.memory_defaults.small_blob_max_bytes : local.size_bytes[var.s3_cache_tuning.small_blob_max_bytes], local.single_put_max)
+  # The shares of the blob of the most parts whose plain parts are `single_put_max`, each rounded
+  # up to the budget's unit, as S3Tuning::minimum_upload_buffer_bytes does: its compressed parts
+  # are what zstd can make of that many bytes at worst (ZSTD_COMPRESSBOUND), divided by the part count.
+  upload_unit            = local.upload_limits.unit_bytes
+  capped_blob            = local.single_put_max * local.upload_limits.max_parts
+  capped_blob_bound      = local.capped_blob + floor(local.capped_blob / 256)
+  compressed_part        = ceil(min(max(ceil(local.capped_blob_bound / local.upload_limits.max_parts), local.single_put_max), local.upload_limits.max_part_bytes) / local.upload_unit) * local.upload_unit
+  plain_part             = ceil(min(local.single_put_max, local.upload_limits.max_part_bytes) / local.upload_unit) * local.upload_unit
+  part_list              = ceil(local.upload_limits.max_parts * local.upload_limits.completed_part_bytes / local.upload_unit) * local.upload_unit
+  sampled_upload_bytes   = ceil(local.single_put_max / local.upload_unit) * local.upload_unit + local.upload_limits.stream_zstd_context_bytes + 2 * local.compressed_part + local.part_list
+  multipart_upload_bytes = 2 * local.plain_part + local.part_list
+  small_blob_max         = min(var.s3_cache_tuning.small_blob_max_bytes == null ? local.memory_defaults.small_blob_max_bytes : local.size_bytes[var.s3_cache_tuning.small_blob_max_bytes], local.single_put_max)
   # ZSTD_COMPRESSBOUND, which adds a term below 128 KiB.
   small_blob_bound        = local.small_blob_max + floor(local.small_blob_max / 256) + (local.small_blob_max < 131072 ? floor((131072 - local.small_blob_max) / 2048) : 0)
   small_blob_upload_bytes = 2 * local.small_blob_max + local.small_blob_bound + local.upload_limits.one_shot_zstd_context_bytes
-  required_upload_bytes   = max(local.chunked_upload_bytes, local.sampled_upload_bytes, local.small_blob_upload_bytes)
+  required_upload_bytes   = max(local.chunked_upload_bytes, local.sampled_upload_bytes, local.multipart_upload_bytes, local.small_blob_upload_bytes)
   declared_memory_bytes = sum([
     local.transport_budget,
     local.memory_defaults.max_inflight_blob_bytes,

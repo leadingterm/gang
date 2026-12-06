@@ -255,7 +255,7 @@ pub fn max_frame_budget(
 /// A streaming ZSTD compressor that writes into buffers its caller owns, so that the caller
 /// accounts for every byte of output: the compressor holds its context and nothing else.
 pub struct ZstdCompressor {
-    encoder: Encoder<'static>,
+    context: zstd::zstd_safe::CCtx<'static>,
 }
 
 impl ZstdCompressor {
@@ -263,11 +263,19 @@ impl ZstdCompressor {
     ///
     /// # Errors
     ///
-    /// Returns [`PortError::Backend`] if the ZSTD encoder rejects the configuration.
+    /// Returns [`PortError::Backend`] if ZSTD rejects the level.
     pub fn new(level: i32) -> Result<Self, PortError> {
-        Ok(Self {
-            encoder: Encoder::new(level).map_err(PortError::backend)?,
-        })
+        let mut context = zstd::zstd_safe::CCtx::create();
+        context
+            .set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(level))
+            .map_err(zstd_failure)?;
+        Ok(Self { context })
+    }
+
+    /// What the compressor's context holds now, which grows to a ceiling as it compresses.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.context.sizeof()
     }
 
     /// Compresses from the front of `input` into the front of `output` until one is exhausted,
@@ -279,11 +287,15 @@ impl ZstdCompressor {
     /// Returns [`PortError::Backend`] if the encoder fails.
     pub fn compress(&mut self, input: &mut &[u8], output: &mut [u8]) -> Result<usize, PortError> {
         let mut in_buf = InBuffer::around(input);
-        let mut out_buf = OutBuffer::around(output);
+        let mut out_buf = zstd::zstd_safe::OutBuffer::around(output);
         while in_buf.pos() < input.len() && out_buf.pos() < out_buf.capacity() {
-            self.encoder
-                .run(&mut in_buf, &mut out_buf)
-                .map_err(PortError::backend)?;
+            self.context
+                .compress_stream2(
+                    &mut out_buf,
+                    &mut in_buf,
+                    zstd::zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_continue,
+                )
+                .map_err(zstd_failure)?;
         }
         let (consumed, written) = (in_buf.pos(), out_buf.pos());
         *input = &input[consumed..];
@@ -298,13 +310,22 @@ impl ZstdCompressor {
     ///
     /// Returns [`PortError::Backend`] if the encoder fails.
     pub fn finish(&mut self, output: &mut [u8]) -> Result<(usize, bool), PortError> {
-        let mut out_buf = OutBuffer::around(output);
+        let mut out_buf = zstd::zstd_safe::OutBuffer::around(output);
+        let mut nothing = InBuffer::around(&[]);
         let remaining = self
-            .encoder
-            .finish(&mut out_buf, true)
-            .map_err(PortError::backend)?;
+            .context
+            .compress_stream2(
+                &mut out_buf,
+                &mut nothing,
+                zstd::zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_end,
+            )
+            .map_err(zstd_failure)?;
         Ok((out_buf.pos(), remaining == 0))
     }
+}
+
+fn zstd_failure(code: usize) -> PortError {
+    PortError::backend(io::Error::other(zstd::zstd_safe::get_error_name(code)))
 }
 
 /// Compresses a stream of byte chunks into a ZSTD frame without buffering the full payload.

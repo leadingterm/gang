@@ -490,12 +490,13 @@ pub struct S3Tuning {
     /// Maximum blob size uploaded in a single `PutObject` request; larger blobs stream through
     /// multipart upload. Must be at least `5MiB`. Defaults to `5MiB`.
     pub single_put_max: SinglePutMax,
-    /// Ceiling on the bytes the controller holds in buffers of S3 uploads at once, across all
-    /// uploads and every path: the blob and its compressed copy of a single request, the
-    /// chunker and the chunks awaiting upload, and the parts of a multipart upload under assembly
-    /// or in flight. Uploads wait for it, so it bounds memory, not throughput per upload. Must
-    /// fund the largest share one upload asks for (about 129 MiB with the defaults), and for a
-    /// multipart blob a part of its size. Defaults to 256 MiB.
+    /// Ceiling on the bytes the controller holds for S3 uploads at once, across all uploads and
+    /// every path: the buffers of a blob and its compressed copy, the chunker and the chunks
+    /// awaiting upload with the bookkeeping of their manifest, and the parts of a multipart
+    /// upload with the compressor and the list of completed parts. An upload takes everything it
+    /// needs from it when it starts, waiting while others hold it, and never waits for it again, so
+    /// it bounds memory, not throughput per upload. Must fund the largest share one upload asks
+    /// for (about 129 MiB with the defaults). Defaults to 256 MiB.
     pub upload_buffer_bytes: NonZeroBytes,
     /// Maximum number of positive existence entries cached in memory. Defaults to `1_048_576`.
     pub existence_cache_entries: NonZeroUsize,

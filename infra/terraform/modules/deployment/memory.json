@@ -18,7 +18,11 @@
     "manifest_entry_bytes": 36,
     "manifest_vec_entry_bytes": 40,
     "set_bucket_bytes": 41,
-    "map_bucket_bytes": 73
+    "map_bucket_bytes": 73,
+    "completed_part_bytes": 384,
+    "max_parts": 10000,
+    "max_part_bytes": 5368709120,
+    "unit_bytes": 1024
   },
   "small_blob_max_bytes": 262144
 }

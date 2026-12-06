@@ -91,6 +91,8 @@ pub(crate) struct PartPlan {
     pub(crate) part_size: usize,
     /// How many parts are sent at once.
     pub(crate) max_in_flight: usize,
+    /// The most parts the upload has, which the list of completed parts is allocated for.
+    pub(crate) max_parts: usize,
     /// The most a sink that never sent a part may hold and still end as [`Finished::Whole`].
     pub(crate) whole_up_to: usize,
 }
@@ -115,7 +117,6 @@ pub(crate) struct PartSink {
     guard: Option<MultipartAbortGuard>,
     part_size: usize,
     max_in_flight: usize,
-    max_buffers: usize,
     base_buffers: usize,
     buffers: usize,
     assembly: Option<PartBuffer>,
@@ -142,6 +143,7 @@ impl PartSink {
             compressed,
             part_size,
             max_in_flight,
+            max_parts,
             whole_up_to,
         } = plan;
         Self {
@@ -152,13 +154,12 @@ impl PartSink {
             guard: None,
             part_size,
             max_in_flight: max_in_flight.max(1),
-            max_buffers: max_in_flight.max(1).saturating_add(1),
             base_buffers: 1 + free.len(),
             buffers: 1 + free.len(),
             assembly: Some(first),
             free,
             in_flight: FuturesUnordered::new(),
-            done: Vec::new(),
+            done: Vec::with_capacity(max_parts),
             next_part_number: 1,
         }
     }
@@ -281,15 +282,16 @@ impl PartSink {
     /// A buffer for the next part: a free share, else more parallelism if the budget has it free
     /// now, else the share of a part in flight when it completes. The sink holds a share per
     /// buffer of its own, so one of them is always free or in flight; it never waits for budget.
+    /// A buffer is asked for only after the previous part was sent, which waited for fewer than
+    /// `max_in_flight` parts to be in flight, so the sink never holds more than `max_in_flight`
+    /// parts and the one under assembly.
     async fn next_buffer(&mut self, budget: &UploadBudget) -> Result<PartBuffer, PortError> {
         let size = u64::try_from(self.part_size).unwrap_or(u64::MAX);
         loop {
             if let Some(share) = self.free.pop() {
                 return Ok(PartBuffer::new(share, self.part_size));
             }
-            if self.buffers < self.max_buffers
-                && let Some(share) = budget.try_reserve(size)
-            {
+            if let Some(share) = budget.try_reserve(size) {
                 self.buffers += 1;
                 return Ok(PartBuffer::new(share, self.part_size));
             }

@@ -393,9 +393,23 @@ fn terraform_computes_the_largest_upload_as_the_controller_does() -> Result<(), 
             + buckets * (limit("set_bucket_bytes")? + limit("map_bucket_bytes")?)
             + entries * limit("manifest_entry_bytes")?
             + 20;
-        let sampled = single_put_max
-            + (limit("stream_zstd_context_bytes")? + 2 * single_put_max)
-                .max(single_put_max + single_put_max / 256 + limit("one_shot_zstd_context_bytes")?);
+        let unit = limit("unit_bytes")?;
+        let whole = |bytes: u64| bytes.div_ceil(unit) * unit;
+        let max_parts = limit("max_parts")?;
+        let capped = single_put_max * max_parts;
+        let compressed_part = whole(
+            (capped + capped / 256)
+                .div_ceil(max_parts)
+                .max(single_put_max)
+                .min(limit("max_part_bytes")?),
+        );
+        let plain_part = whole(single_put_max.min(limit("max_part_bytes")?));
+        let list = whole(max_parts * limit("completed_part_bytes")?);
+        let sampled = whole(single_put_max)
+            + limit("stream_zstd_context_bytes")?
+            + 2 * compressed_part
+            + list;
+        let multipart = 2 * plain_part + list;
         let bound = |len: u64| {
             len + len / 256
                 + if len < 131_072 {
@@ -406,7 +420,7 @@ fn terraform_computes_the_largest_upload_as_the_controller_does() -> Result<(), 
         };
         let small = small_blob_max.min(single_put_max);
         let small_path = 2 * small + bound(small) + limit("one_shot_zstd_context_bytes")?;
-        Ok(chunked.max(sampled).max(small_path))
+        Ok(chunked.max(sampled).max(multipart).max(small_path))
     };
     let defaults = S3Tuning::default();
     assert_eq!(
@@ -424,6 +438,8 @@ fn terraform_computes_the_largest_upload_as_the_controller_does() -> Result<(), 
     );
     for (single_put_max, concurrency, small_blob_max) in [
         (5 << 20, 10, 256 << 10),
+        ((5 << 20) + 1, 10, 256 << 10),
+        (64 << 20, 1, 256 << 10),
         (5 << 20, 1, 0),
         (5 << 20, 64, 5 << 20),
         (16 << 20, 10, 100),

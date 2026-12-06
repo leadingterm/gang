@@ -571,7 +571,7 @@ run "rejects_an_upload_buffer_one_byte_below_the_largest_sampled_upload" {
     hostname         = "gang.example.com"
     load_balancer    = {}
     nat_mode         = "per_az"
-    s3_cache_tuning  = { single_put_max = "64MiB", upload_buffer_bytes = "205520895B" }
+    s3_cache_tuning  = { single_put_max = "64MiB", upload_buffer_bytes = "209885183B" }
   }
   expect_failures = [terraform_data.input_checks]
 }
@@ -584,7 +584,7 @@ run "accepts_an_upload_buffer_that_exactly_funds_the_largest_sampled_upload" {
     hostname         = "gang.example.com"
     load_balancer    = {}
     nat_mode         = "per_az"
-    s3_cache_tuning  = { single_put_max = "64MiB", upload_buffer_bytes = "205520896B" }
+    s3_cache_tuning  = { single_put_max = "64MiB", upload_buffer_bytes = "209885184B" }
   }
 }
 
