@@ -95,8 +95,9 @@ def _opentofu_contract_test_impl(ctx):
         "OPENTOFU_TOFU": runtime.tf.short_path,
         "OPENTOFU_PROVIDER_MIRROR": runtime.mirror.short_path,
         "OPENTOFU_ROOT": ctx.attr.root,
-        "OPENTOFU_TEST_FILE": ctx.attr.test_file,
     }
+    if ctx.attr.test_file:
+        environment["OPENTOFU_TEST_FILE"] = ctx.attr.test_file
     if ctx.file.test_expectations:
         files.append(ctx.file.test_expectations)
         environment["OPENTOFU_TEST_EXPECTATIONS"] = ctx.file.test_expectations.short_path
@@ -119,8 +120,7 @@ _opentofu_contract_test = rule(
             doc = "Module or root directory, relative to the sources directory.",
         ),
         "test_file": attr.string(
-            mandatory = True,
-            doc = "Test file, relative to root.",
+            doc = "Test file, relative to root. Empty runs every test file of the root in one invocation.",
         ),
         "test_expectations": attr.label(
             allow_single_file = [".json"],
@@ -143,6 +143,14 @@ _opentofu_contract_test = rule(
     toolchains = [_TOOLCHAIN],
 )
 
+def _declare_sources():
+    if not native.existing_rule("sources"):
+        native.filegroup(
+            name = "sources",
+            srcs = native.glob(["*.tf"]) + native.glob(["*.tftpl", "*.json"], allow_empty = True),
+            visibility = ["//visibility:public"],
+        )
+
 def opentofu_contract_test(name, test_file = None, deps = [], test_expectations = None, root_overlays = []):
     """Runs `tofu fmt`, `init`, `validate` and `test` for the OpenTofu root in the current package.
 
@@ -156,12 +164,7 @@ def opentofu_contract_test(name, test_file = None, deps = [], test_expectations 
         test_expectations: Optional JSON label containing test expectations.
         root_overlays: New test-only configuration runfiles installed only in the staged root.
     """
-    if not native.existing_rule("sources"):
-        native.filegroup(
-            name = "sources",
-            srcs = native.glob(["*.tf"]) + native.glob(["*.tftpl", "*.json"], allow_empty = True),
-            visibility = ["//visibility:public"],
-        )
+    _declare_sources()
     _opentofu_contract_test(
         name = name,
         root = native.package_name(),
@@ -173,4 +176,24 @@ def opentofu_contract_test(name, test_file = None, deps = [], test_expectations 
         timeout = "long",
         size = "small",
         tags = ["opentofu"],
+    )
+
+def opentofu_isolation_test(name, deps = []):
+    """Runs every test file of the OpenTofu root in the current package in one `tofu test` invocation.
+
+    Each file also has its own `opentofu_contract_test`. This target proves that no mock or
+    override from one file changes the plans of another, which per-file invocations cannot show.
+
+    Args:
+        name: Test target name.
+        deps: Further files the root needs, as for `opentofu_contract_test`.
+    """
+    _declare_sources()
+    _opentofu_contract_test(
+        name = name,
+        root = native.package_name(),
+        srcs = [":sources"] + deps + native.glob(["tests/*.tftest.hcl"]),
+        timeout = "long",
+        size = "small",
+        tags = ["opentofu", "opentofu_isolation"],
     )
