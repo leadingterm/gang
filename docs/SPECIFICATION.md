@@ -1236,6 +1236,7 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.scheduler.headroom.holds` | Counter | Count | `tier`, `result` | Headroom hold transitions, by priority tier and transition outcome. |
 | `gang.scheduler.headroom.held_workers` | Gauge | Count | `fleet`, `tier` | Workers pinned to a queue head; zero or one per fleet and tier. |
 | `gang.scheduler.headroom.age` | Gauge | Seconds | `fleet`, `tier` | Age of a fleet and tier's active hold, or zero when none is held. |
+| `gang.scheduler.backfill.assignments` | Counter | Count | `kind` | Backfill assignments: `extra` or `speculative`. |
 | `gang.cache.admission.permit_limit` | Gauge | Count | `class` | Serving slots in the `unary` or `streaming` cache pool. |
 | `gang.cache.admission.waiters` | Gauge | Count | `class` | Queued requests waiting for a serving slot. |
 | `gang.cache.admission.permits_in_use` | Gauge | Count | `class` | Requests holding a serving slot. |
@@ -1260,10 +1261,14 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.leadership.renewal_misses` | Counter | Count | `reason` | Renewal intervals exhausted without renewing the lease, after bounded retries. |
 | `gang.leadership.renewal_miss_streak` | Gauge | Count | — | Consecutive missed renewal intervals; resets on renewal or when a new term starts. |
 
-The exporter accepts bounded dimensions only (configured fleet names and fixed
-enumerations); it does not export series with per-worker or per-operation IDs. If the SDK
-combines series at its cardinality limit, the combined series has only `overflow=true`.
-The exporter counts rejected series and warns once per instrument per process.
+An instrument's label keys define its dimensions. A string label whose key is lowercase
+snake_case and whose value is non-empty and at most 1024 bytes is a dimension, up to 30 per
+series; `instance` is an EMF property. The exporter refuses the identity keys `attempt`,
+`build`, `instance`, `operation`, `principal`, `worker`, and `worker_id` as dimensions, so no
+series carries a per-worker or per-operation ID. A series with a refused key, a non-string
+value, or more than 30 dimensions is dropped. If the SDK combines series at its cardinality
+limit, the combined series has only `overflow=true`. The exporter counts rejected series
+(`gang.metrics.export.dropped`) and warns once per instrument per process.
 A histogram exports one metric, with an ADOT-compatible `Values`/`Counts` value set and
 `Min`, `Max`, `Sum`, and `Count`. The values are occupied bucket upper bounds clamped to
 the observed range (the observed maximum for the overflow bucket). Cache hold bounds are 1, 5, 10, 25, 50,

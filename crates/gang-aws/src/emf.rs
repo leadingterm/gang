@@ -15,10 +15,20 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Number;
 
-const DIMENSIONS: &[&str] = &[
-    "class", "fleet", "reason", "resource", "result", "role", "tier",
-];
 const PROPERTIES: &[&str] = &["instance"];
+/// Identity keys that are never dimensions: each is unbounded per worker or operation, so a
+/// dimension on it would create one `CloudWatch` series per entity. `instance` is a property.
+const DENIED_DIMENSIONS: &[&str] = &[
+    "attempt",
+    "build",
+    "instance",
+    "operation",
+    "principal",
+    "worker",
+    "worker_id",
+];
+/// The EMF limit on dimensions in one metric directive.
+const MAX_DIMENSIONS: usize = 30;
 const MAX_BUCKETS: usize = 100;
 
 /// Exports Gang metrics as raw EMF log records without making AWS API calls.
@@ -414,23 +424,31 @@ fn series_identity<'a>(
                 identity.dimensions.insert("overflow", "true");
             }
             Value::String(value)
-                if PROPERTIES.contains(&key)
-                    && !value.as_str().trim().is_empty()
-                    && value.as_str().len() <= 1024 =>
+                if PROPERTIES.contains(&key) && is_bounded_text(value.as_str()) =>
             {
                 identity.properties.insert(key, value.as_str());
             }
-            Value::String(value)
-                if DIMENSIONS.contains(&key)
-                    && !value.as_str().trim().is_empty()
-                    && value.as_str().len() <= 1024 =>
-            {
+            Value::String(value) if is_dimension_key(key) && is_bounded_text(value.as_str()) => {
                 identity.dimensions.insert(key, value.as_str());
             }
             _ => return None,
         }
     }
-    Some(identity)
+    (identity.dimensions.len() <= MAX_DIMENSIONS).then_some(identity)
+}
+
+fn is_bounded_text(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 1024
+}
+
+/// Lowercase `snake_case` `CloudWatch` dimension names, excluding identity keys.
+fn is_dimension_key(key: &str) -> bool {
+    key.len() <= 255
+        && key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        && !DENIED_DIMENSIONS.contains(&key)
 }
 
 #[cfg(test)]
@@ -480,6 +498,22 @@ mod tests {
             .expect("one JSON EMF record per line")
     }
 
+    /// Every label key the workspace records on production instruments (see the audit in the
+    /// commit that introduced the dimension rule). A key missing from the rule drops its series.
+    const AUDITED_DIMENSION_KEYS: &[&str] = &[
+        "action", "class", "fleet", "helper", "kind", "outcome", "reason", "resource", "result",
+        "role", "tier",
+    ];
+
+    /// Fails loudly when the exporter rejected a series, so positive tests cannot pass by losing data.
+    fn assert_no_drops(records: &[serde_json::Value]) {
+        let dropped: Vec<_> = records
+            .iter()
+            .filter(|record| record.get("gang.metrics.export.dropped").is_some())
+            .collect();
+        assert!(dropped.is_empty(), "EMF dropped series: {dropped:?}");
+    }
+
     #[test]
     fn allowlisted_instance_is_a_log_property_independent_of_metric_name() {
         let lines = Lines::default();
@@ -504,6 +538,7 @@ mod tests {
         );
         assert_eq!(records[0]["instance"], "i-stalled");
         assert_eq!(records[0]["gang.test.instance_status"], 1);
+        assert_no_drops(&records);
     }
 
     #[test]
@@ -594,6 +629,7 @@ mod tests {
 
         let records = read_records(&lines);
         assert_eq!(records.len(), 1);
+        assert_no_drops(&records);
         assert_eq!(
             records[0]["gang.test.hist"],
             json!({
@@ -616,6 +652,7 @@ mod tests {
         counter.add(-3, &[]);
         provider.shutdown().unwrap();
         let records = read_records(&lines);
+        assert_no_drops(&records);
         assert_eq!(records.len(), 2);
         for (record, count) in records.iter().zip([7, 4]) {
             assert_eq!(record["aggregation"], "gauge");
@@ -636,6 +673,7 @@ mod tests {
             provider.force_flush().unwrap();
         }
         let records = read_records(&lines);
+        assert_no_drops(&records);
         assert_eq!(records.len(), 3);
         for record in &records {
             assert_eq!(record["aggregation"], "gauge");
@@ -657,6 +695,7 @@ mod tests {
         provider.force_flush().unwrap();
         provider.force_flush().unwrap();
         let records = read_records(&lines);
+        assert_no_drops(&records);
         assert_eq!(records.len(), 2);
         for (record, value) in records.iter().zip([3, 4]) {
             assert_eq!(record["aggregation"], "counter");
@@ -678,6 +717,7 @@ mod tests {
         histogram.record(20.0, &[]);
         provider.force_flush().unwrap();
         let records = read_records(&lines);
+        assert_no_drops(&records);
         assert_eq!(records.len(), 2);
         assert_eq!(
             records[0]["gang.test.latency"],
@@ -705,6 +745,7 @@ mod tests {
         total.store(7, Ordering::SeqCst);
         provider.force_flush().unwrap();
         let records = read_records(&lines);
+        assert_no_drops(&records);
         assert_eq!(records.len(), 2);
         for (record, value) in records.iter().zip([3, 7]) {
             assert_eq!(record["aggregation"], "gauge");
@@ -737,6 +778,97 @@ mod tests {
             records
                 .iter()
                 .all(|record| record.get("gang.metrics.export.dropped").is_none())
+        );
+    }
+
+    #[test]
+    fn label_kind_is_exported_as_a_dimension() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        provider
+            .meter("gang.test")
+            .u64_counter("gang.test.assignments")
+            .build()
+            .add(1, &[KeyValue::new("kind", "extra")]);
+        provider.shutdown().unwrap();
+        let records = read_records(&lines);
+        assert_no_drops(&records);
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0]["_aws"]["CloudWatchMetrics"][0]["Dimensions"],
+            json!([["kind"]])
+        );
+        assert_eq!(records[0]["kind"], "extra");
+    }
+
+    #[test]
+    fn every_audited_label_key_is_a_dimension_and_nothing_is_dropped() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        let attributes: Vec<KeyValue> = AUDITED_DIMENSION_KEYS
+            .iter()
+            .map(|key| KeyValue::new(*key, format!("{key}-value")))
+            .collect();
+        provider
+            .meter("gang.test")
+            .u64_counter("gang.test.audited")
+            .build()
+            .add(1, &attributes);
+        provider.shutdown().unwrap();
+        let records = read_records(&lines);
+        assert_no_drops(&records);
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0]["_aws"]["CloudWatchMetrics"][0]["Dimensions"],
+            json!([AUDITED_DIMENSION_KEYS])
+        );
+        for key in AUDITED_DIMENSION_KEYS {
+            assert_eq!(records[0][*key], format!("{key}-value"));
+        }
+    }
+
+    #[test]
+    fn identity_key_is_refused_and_counted() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        provider
+            .meter("gang.test")
+            .u64_counter("gang.test.by_worker")
+            .build()
+            .add(1, &[KeyValue::new("worker", "w-1")]);
+        provider.shutdown().unwrap();
+        let records = read_records(&lines);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["gang.metrics.export.dropped"], 1);
+        assert_eq!(records[0]["reason"], "invalid_dimensions");
+        assert!(
+            records
+                .iter()
+                .all(|record| record.get("gang.test.by_worker").is_none())
+        );
+    }
+
+    #[test]
+    fn more_than_thirty_dimensions_are_refused_and_counted() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        let attributes: Vec<KeyValue> = (0..31)
+            .map(|index| KeyValue::new(format!("dim_{index}"), "x"))
+            .collect();
+        provider
+            .meter("gang.test")
+            .u64_counter("gang.test.wide")
+            .build()
+            .add(1, &attributes);
+        provider.shutdown().unwrap();
+        let records = read_records(&lines);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["gang.metrics.export.dropped"], 1);
+        assert_eq!(records[0]["reason"], "invalid_dimensions");
+        assert!(
+            records
+                .iter()
+                .all(|record| record.get("gang.test.wide").is_none())
         );
     }
 }
