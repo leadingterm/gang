@@ -7,12 +7,12 @@ use crate::{InstanceType, Resources};
 /// The usable per-instance capacity a fleet is sized by, from the last capacity each of its
 /// instance types advertised.
 ///
-/// The sizing capacity is the per-dimension minimum over every type the fleet may launch. A
-/// declared type contributes its last observed capacity, or the configured estimate until a worker
-/// of that type is observed. A fleet that declares no types also contributes the estimate, because
-/// any type may launch, and an observed type that is not declared contributes its observation.
-/// Sizing is exact for a homogeneous fleet and conservative for a mixed one. Observations outlive
-/// the workers that made them.
+/// The sizing capacity is the per-dimension minimum over the observed types. The declared types of
+/// a fleet share one nominal size (ADR-68), so an unseen declared type is sized like the observed
+/// ones, and the configured estimate applies only until a worker of some declared type is observed.
+/// A fleet that declares no types always contributes the estimate, because any type may launch, and
+/// an observed type that is not declared contributes its observation. Observations outlive the
+/// workers that made them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceCapacities {
     estimate: Resources,
@@ -73,16 +73,19 @@ impl InstanceCapacities {
     }
 
     fn compute_sizing(&self) -> Resources {
-        let unobserved = self.declared.is_empty()
-            || self
-                .declared
-                .iter()
-                .any(|declared| self.position(Some(declared)).is_err());
-        let mut sizing = unobserved.then_some(self.estimate);
+        let declared_observed = self
+            .observed
+            .iter()
+            .any(|(instance_type, _)| self.is_declared(instance_type.as_deref()));
+        let mut sizing = (!declared_observed).then_some(self.estimate);
         for &(_, capacity) in &self.observed {
             sizing = Some(sizing.map_or(capacity, |sizing| minimum(sizing, capacity)));
         }
         sizing.unwrap_or(self.estimate)
+    }
+
+    fn is_declared(&self, instance_type: Option<&InstanceType>) -> bool {
+        instance_type.is_some_and(|instance_type| self.declared.contains(instance_type))
     }
 }
 
@@ -129,6 +132,27 @@ mod tests {
         assert_eq!(fleet.sizing(), estimate, "an unknown type may launch");
         assert!(fleet.observe(None, resources(8, Bytes::gib(90))));
         assert_eq!(fleet.sizing(), resources(8, Bytes::gib(63)));
+    }
+
+    #[test]
+    fn an_unseen_declared_type_is_sized_like_the_observed_ones() {
+        let estimate = resources(16, Bytes::gib(63));
+        let types = declared(&["r7gd.4xlarge", "r8gd.4xlarge"]);
+        let unobserved = InstanceCapacities::new(estimate, Arc::clone(&types));
+        assert_eq!(
+            unobserved.sizing(),
+            estimate,
+            "no declared type observed yet"
+        );
+
+        let mut fleet = InstanceCapacities::new(estimate, types);
+        let advertised = resources(16, Bytes::mib(125_460));
+        assert!(fleet.observe(Some(&instance_type("r7gd.4xlarge")), advertised));
+        assert_eq!(
+            fleet.sizing(),
+            advertised,
+            "the unseen r8gd.4xlarge must not hold sizing at the estimate"
+        );
     }
 
     #[test]

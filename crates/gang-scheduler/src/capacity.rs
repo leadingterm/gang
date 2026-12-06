@@ -2,8 +2,8 @@
 //!
 //! Connected workers advertise their usable physical capacity and their instance type. The
 //! catalog keeps the last capacity each instance type advertised, also after its workers leave,
-//! and sizes each fleet by [`InstanceCapacities`]: the minimum over the instance types the fleet
-//! may launch, with the configured estimate standing in for types not yet observed. Configured
+//! and sizes each fleet by [`InstanceCapacities`]: the minimum over its observed instance types,
+//! with the configured estimate applying until a declared type is observed. Configured
 //! per-action ceilings stay independent of observed capacity.
 
 use std::sync::Arc;
@@ -270,7 +270,7 @@ mod tests {
     use crate::workers::{WorkerKey, WorkerRegistration};
 
     const R8ID: &str = "r8id.4xlarge";
-    const M8ID: &str = "m8id.4xlarge";
+    const R6ID: &str = "r6id.4xlarge";
     const R7GD: &str = "r7gd.4xlarge";
 
     fn now(secs: u64) -> Now {
@@ -306,12 +306,12 @@ mod tests {
         properties
     }
 
-    /// An undeclared fleet with a 4 GiB action ceiling, a mixed 128/64 GiB fleet whose estimate
-    /// is the 64 GiB type, and a homogeneous ARM fleet estimated at 63 GiB.
+    /// An undeclared fleet with a 4 GiB action ceiling, an x86 fleet of two 128 GiB types
+    /// estimated at 128 GiB, and an ARM fleet of one type estimated at 63 GiB.
     fn catalog() -> FleetCatalog {
         FleetCatalog::try_new(vec![
             fleet_props("alpha", 63, Some(4), &[]),
-            fleet_props("x86", 64, None, &[R8ID, M8ID]),
+            fleet_props("x86", 128, None, &[R8ID, R6ID]),
             fleet_props("arm", 63, None, &[R7GD]),
         ])
         .expect("catalog")
@@ -370,46 +370,46 @@ mod tests {
     }
 
     #[test]
-    fn a_mixed_fleet_is_sized_by_its_smallest_launchable_type() {
+    fn a_fleet_is_sized_by_the_minimum_its_declared_types_advertised() {
         let mut cap = CapacityCatalog::new(catalog());
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
-        let large = register(
+        let first = register(
             &mut workers,
             registration(
                 "x86",
                 "i-r8id",
                 1,
                 Some(R8ID),
-                resources(16, Bytes::gib(128)),
+                resources(16, Bytes::mib(125_460)),
             ),
             1,
         );
         assert!(
-            !cap.refresh_local(&workers),
-            "the unseen m8id type keeps its estimate"
+            cap.refresh_local(&workers),
+            "the unseen r6id type is sized like r8id, not by the estimate"
         );
-        assert_eq!(sizing_memory(&cap, 1), Bytes::gib(64));
+        assert_eq!(sizing_memory(&cap, 1), Bytes::mib(125_460));
 
-        let small = register(
+        let second = register(
             &mut workers,
             registration(
                 "x86",
-                "i-m8id",
+                "i-r6id",
                 2,
-                Some(M8ID),
-                resources(16, Bytes::gib(62)),
+                Some(R6ID),
+                resources(16, Bytes::mib(124_000)),
             ),
             2,
         );
         assert!(cap.refresh_local(&workers));
-        assert_eq!(sizing_memory(&cap, 1), Bytes::gib(62));
+        assert_eq!(sizing_memory(&cap, 1), Bytes::mib(124_000));
 
-        // Observations outlive their workers: the fleet keeps sizing by both types.
-        workers.disconnect(large);
-        workers.disconnect(small);
+        // Observations of declared types outlive their workers.
+        workers.disconnect(first);
+        workers.disconnect(second);
         let revision = cap.revision();
         assert!(!cap.refresh_local(&workers));
-        assert_eq!(sizing_memory(&cap, 1), Bytes::gib(62));
+        assert_eq!(sizing_memory(&cap, 1), Bytes::mib(124_000));
         assert_eq!(cap.revision(), revision);
         let mut observed = Vec::new();
         cap.observed_capacity(&mut observed);
@@ -426,8 +426,8 @@ mod tests {
         assert_eq!(
             rows,
             [
-                (1, Some(M8ID), Bytes::gib(62)),
-                (1, Some(R8ID), Bytes::gib(128))
+                (1, Some(R6ID), Bytes::mib(124_000)),
+                (1, Some(R8ID), Bytes::mib(125_460))
             ]
         );
     }
