@@ -9,7 +9,8 @@
   A kill peak counts as needing more than the memory it was killed at. When no fleet may hold the demand, every candidate stays and the reservation is clamped at the largest usable ceiling: learned demand never refuses or fails an action.
 - A change in a fleet's capacity, such as workers registering smaller than the estimate after a restart, refits the live actions matching that fleet from their history, so they place on the capacity now observed, at once, and rise again when capacity returns.
   Each refit starts from the admitted fleets, derived again from the current capacity, so a fleet dropped by an earlier refit returns when no fleet may hold the demand, and a fleet that grows to hold a client floor becomes admitted.
-- Refits follow history down as well as up: only an operation's own escalation floors its reservation, and escalation weighs every admitted fleet rather than the narrowed candidates.
+- Refits follow history down as well as up, resolved over the same history keys as admission: only an operation's own escalation floors its reservation, and escalation weighs every admitted fleet rather than the narrowed candidates.
+- A pinned action is admitted to the fleets serving its rootfs now: a fleet starting or stopping to serve it refits the queued actions pinned to it, and the action waits or fails only while no admitted fleet serves its rootfs.
 - The action listing reports a running action's attempt reservation, as the snapshot does.
 
 ### Upgrade notes
