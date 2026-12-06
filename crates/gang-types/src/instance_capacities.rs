@@ -8,7 +8,7 @@ use crate::{InstanceType, Resources};
 /// instance types advertised.
 ///
 /// The sizing capacity is the per-dimension minimum over the observed types. The declared types of
-/// a fleet share one nominal size (ADR-68), so an unseen declared type is sized like the observed
+/// a fleet share one nominal size (ADR-69), so an unseen declared type is sized like the observed
 /// ones, and the configured estimate applies only until a worker of some declared type is observed.
 /// A fleet that declares no types always contributes the estimate, because any type may launch.
 /// Observations of declared types outlive the workers that made them; an undeclared type, or
@@ -42,7 +42,7 @@ impl InstanceCapacities {
     }
 
     /// Whether the observed instance types advertise different vCPU counts, which the types of a
-    /// homogeneous fleet never do (ADR-68). Sizing still takes the minimum.
+    /// homogeneous fleet never do (ADR-69). Sizing still takes the minimum.
     #[must_use]
     pub fn vcpu_mismatch(&self) -> bool {
         let mut vcpus = self.observed.iter().map(|(_, capacity)| capacity.vcpus);

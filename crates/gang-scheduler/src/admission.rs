@@ -6,7 +6,7 @@
 //! 2. Compute `QoS` CPU weight and optional gate-tier audit marker.
 //! 3. Look up learned resource reservations from [`ResourceSketch`] (or cold-start defaults).
 //! 4. Narrow the admitted fleets to those whose usable memory holds the measured demand, refusing
-//!    the action when none does (ADR-68), and fit reservations to them.
+//!    the action when none does (ADR-69), and fit reservations to them.
 //! 5. Deduplicate (with priority promotion) or insert into [`Operations`] and [`OperationQueue`].
 
 use std::collections::BTreeMap;
@@ -131,7 +131,7 @@ pub enum AdmissionError {
     #[error("no fleet accepts this action: {0}")]
     Refused(Refusal),
     /// The action family's measured memory demand exceeds the usable memory per instance of
-    /// every candidate fleet (ADR-68), so no worker can run it without being OOM-killed.
+    /// every candidate fleet (ADR-69), so no worker can run it without being OOM-killed.
     #[error(
         "action {family} was measured at {peak} of memory, above the {usable} usable per instance of fleet {fleet}, its largest candidate"
     )]

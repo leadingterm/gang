@@ -1,4 +1,4 @@
-# ADR-68: Homogeneous fleets
+# ADR-69: Homogeneous fleets
 
 ## Status
 

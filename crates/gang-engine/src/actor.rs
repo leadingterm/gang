@@ -1863,7 +1863,7 @@ impl<C: Clock> ControllerActor<C> {
         }
     }
 
-    /// Records each fleet's vCPU mismatch (ADR-68) whenever the set of mismatched fleets changes.
+    /// Records each fleet's vCPU mismatch (ADR-69) whenever the set of mismatched fleets changes.
     fn record_capacity_mismatches(&mut self) {
         let capacity = self.scheduler.capacity();
         let mismatched = capacity.vcpu_mismatches();
