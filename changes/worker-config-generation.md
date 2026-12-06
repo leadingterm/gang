@@ -1,7 +1,8 @@
 ### Changed
 
 - A change confined to configuration only the controller reads (for example `[server.cache_admission]`, `[server.leadership]`, `[scaling]`, `[dashboard]`, identity providers or roles, or a fleet's `max_instances`) no longer replaces the worker launch templates, so it no longer rolls the worker fleet. Each fleet's workers pin the configuration generation in effect when the keys that fleet reads last changed, so a change to one fleet's worker-read keys rolls only that fleet; the controller still pins the newest generation. The deployment module exports `worker_config_parameter_references` (a map by fleet name) next to `config_parameter_reference`, and the `worker-fleet` module takes the reference per fleet in `fleets[].config_parameter_reference` instead of one top-level variable.
-- `extra_config_toml` is validated at plan time: multi-line strings, multi-line arrays or inline tables, inline values above a worker-read path, and quoted keys with whitespace or dots are rejected, because the module cannot tell which fleets read them. Write such values on one line.
+- A worker now rolls on the keys it reads, not on whole sections. Controller-only keys inside a section the worker also reads, such as `[provisioner.aws]` launch options, `[cache.s3]` usage settings, `[actions]` tuning the controller consumes and `[authentication.workers.mtls]` controller fields, no longer roll workers. Selecting a plugin counts as a read, so adding or removing an otherwise empty plugin or presence-significant table (for example `[limits.cgroup]` or `[sandbox.bwrap.egress]`) rolls every fleet that reads it.
+- `extra_config_toml` is validated at plan time: multi-line strings, multi-line arrays or inline tables, and quoted keys with whitespace or dots are rejected, because the module cannot tell which fleets read them. Write such values on one line; an inline table is classified as a whole by its key line.
 
 ### Upgrade notes
 
