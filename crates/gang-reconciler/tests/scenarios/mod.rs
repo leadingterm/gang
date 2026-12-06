@@ -1085,21 +1085,15 @@ fn stale_busy_instance_is_replaced_at_max_without_duplicate_purchase() -> TestRe
     serve(&mut h, "local-old", secs(60))?;
     serve(&mut h, "local-current", secs(60))?;
     h.set_running("local-old", 1)?;
-    h.snapshot
-        .workers
-        .iter_mut()
-        .find(|w| w.id.instance_name() == Some("local-old"))
-        .unwrap()
-        .protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
+    h.set_draining("local-old", true)?;
+    h.snapshot.cordons[0].replacing = true;
 
     let first = changes(&h.run());
-    assert!(first.contains(&Change::Reinforce(X86, "local-old".into())));
-    assert_eq!(
-        first
+    assert!(
+        !first
             .iter()
-            .filter(|change| matches!(change, Change::Reinforce(..)))
-            .count(),
-        1
+            .any(|change| matches!(change, Change::Reinforce(..))),
+        "a replacement cordon is already in force"
     );
     assert!(first.contains(&Change::Scale(X86, 2, 3, NeedCause::Minimum)));
     assert_eq!(h.outlook(X86)?.workers.running, 1);
@@ -1149,10 +1143,16 @@ fn busy_stale_work_creates_replacement_demand_without_a_minimum() -> TestResult 
     h.settle_term()?;
     serve(&mut h, "local-old", secs(60))?;
     h.set_running("local-old", 1)?;
-    h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
+    h.set_draining("local-old", true)?;
+    h.snapshot.cordons[0].replacing = true;
 
     let first = changes(&h.run());
-    assert!(first.contains(&Change::Reinforce(X86, "local-old".into())));
+    assert!(
+        !first
+            .iter()
+            .any(|change| matches!(change, Change::Reinforce(..))),
+        "a replacement cordon is already in force"
+    );
     assert!(first.contains(&Change::Scale(X86, 1, 2, NeedCause::Demand)));
     assert_eq!(h.outlook(X86)?.needed, 1);
     assert!(
@@ -1196,7 +1196,8 @@ fn replacement_intent_survives_current_reconnect_and_model_restart() -> TestResu
     h.settle_term()?;
     serve(&mut h, "local-old", secs(60))?;
     h.set_running("local-old", 1)?;
-    h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
+    h.set_draining("local-old", true)?;
+    h.snapshot.cordons[0].replacing = true;
     h.run();
     h.disconnect("local-old")?;
     h.connect(X86, "local-old")?;
@@ -1229,7 +1230,8 @@ fn disconnected_replacement_terminates_after_connection_grace_without_rebuying()
     h.settle_term()?;
     serve(&mut h, "local-old", grace + secs(1))?;
     h.set_running("local-old", 1)?;
-    h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
+    h.set_draining("local-old", true)?;
+    h.snapshot.cordons[0].replacing = true;
     h.run();
     h.disconnect("local-old")?;
     h.launch(X86, "local-new", InstanceLifecycle::InService, secs(0))?;
@@ -1254,87 +1256,6 @@ fn disconnected_replacement_terminates_after_connection_grace_without_rebuying()
             .any(|change| matches!(change, Change::Scale(..)))
     );
     assert_eq!(h.supply(X86)?.desired, 1);
-    Ok(())
-}
-
-#[test]
-fn one_stale_connection_replaces_the_entire_physical_instance() -> TestResult {
-    for (stale_running, current_running) in [(1, 0), (0, 1), (1, 1)] {
-        let mut policy = policy()?;
-        policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
-        let mut h = Harness::with_policy(policy);
-        h.settle_term()?;
-        serve(&mut h, "local-old", secs(60))?;
-        h.set_running("local-old", stale_running)?;
-        let mut current = renewed(&h.snapshot.workers[0], 1)?;
-        current.running_actions = current_running;
-        h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
-        h.snapshot.workers.push(current);
-        let plan = h.run();
-        let steps = changes(&plan);
-        assert!(steps.contains(&Change::Reinforce(X86, "local-old".into())));
-        assert!(
-            steps.contains(&Change::Scale(X86, 1, 2, NeedCause::Demand)),
-            "expected one replacement for the physical instance: {plan:?}"
-        );
-        assert!(h.snapshot.workers.iter().all(|worker| worker.draining));
-        assert!(h.snapshot.cordons[0].replacing);
-        let outlook = h.outlook(X86)?;
-        assert_eq!(outlook.workers.running, stale_running + current_running);
-        assert_eq!(
-            outlook.demand.actions(),
-            u64::from(stale_running + current_running)
-        );
-        assert_eq!(outlook.needed, 1);
-        assert!(
-            !steps
-                .iter()
-                .any(|change| matches!(change, Change::Cancel(..) | Change::Terminate(..))),
-            "busy replacement must keep draining: {plan:?}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn idle_stale_draining_instance_is_destroyed() -> TestResult {
-    let mut policy = policy()?;
-    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
-    let mut h = Harness::with_policy(policy);
-    h.settle_term()?;
-    serve(&mut h, "local-old", secs(60))?;
-    h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
-    h.snapshot.workers[0].draining = true;
-
-    let retirement = h.run();
-    assert_termination_mode(&retirement, "local-old", TerminationMode::Replace);
-    Ok(())
-}
-
-#[test]
-fn already_draining_stale_instance_gets_replacement_intent() -> TestResult {
-    let mut policy = policy()?;
-    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
-    let mut h = Harness::with_policy(policy);
-    h.settle_term()?;
-    serve(&mut h, "local-old", secs(60))?;
-    h.set_running("local-old", 1)?;
-    h.snapshot.workers[0].protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
-    h.snapshot.workers[0].draining = true;
-
-    let plan = h.run();
-    let steps = changes(&plan);
-    assert!(steps.contains(&Change::Reinforce(X86, "local-old".into())));
-    assert!(
-        steps.contains(&Change::Scale(X86, 1, 2, NeedCause::Demand)),
-        "expected replacement demand from the busy stale drain: {plan:?}"
-    );
-    assert!(h.snapshot.cordons[0].replacing);
-    assert!(
-        !steps
-            .iter()
-            .any(|change| matches!(change, Change::Cancel(..) | Change::Terminate(..)))
-    );
     Ok(())
 }
 

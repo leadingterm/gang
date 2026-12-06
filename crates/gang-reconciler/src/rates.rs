@@ -446,7 +446,7 @@ impl SourceRates {
                 && fleet.is_some_and(|fleet| {
                     worker.id.instance_name().is_some_and(|instance| {
                         !hosted.is_cordoned(fleet, instance)
-                            && !hosted.is_replacing(fleet, &worker.fleet, instance)
+                            && !hosted.is_replacing(fleet, instance)
                     })
                 });
             self.worker_fleets.push(fleet);
@@ -1006,7 +1006,6 @@ mod tests {
             cache: None,
             draining,
             current_build: true,
-            protocol: gang_spi::WorkerProtocol::NativeV1,
             paused: false,
             last_seen: Timestamp::default(),
         }

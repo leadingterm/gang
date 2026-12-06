@@ -412,23 +412,6 @@ pub struct WorkerCacheStats {
     pub budget_bytes: u64,
 }
 
-/// Versioned protocol used by a worker connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkerProtocol {
-    /// Native worker protocol, with additive release evolution.
-    NativeV1,
-    /// Legacy `NativeLink` bridge, which is drain-only.
-    LegacyNativeLink,
-}
-
-impl WorkerProtocol {
-    /// Whether this protocol supports action dispatch.
-    #[must_use]
-    pub const fn is_compatible(self) -> bool {
-        matches!(self, Self::NativeV1)
-    }
-}
-
 /// Placement diagnostics for a worker.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkerPlacement {
@@ -499,8 +482,6 @@ pub struct WorkerState {
     pub environment: Option<ActionEnvironment>,
     /// Whether the registered Gang package version matches this controller.
     pub current_build: bool,
-    /// The protocol on which the worker is connected.
-    pub protocol: WorkerProtocol,
     /// Actions it is running.
     pub running_actions: u32,
     /// Effective concurrent action ceiling; zero means none, `None` means unlimited.

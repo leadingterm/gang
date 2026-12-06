@@ -388,11 +388,6 @@ mod harness {
 
             WorkerRegistration {
                 effective_max_inflight: None,
-                protocol: if stale {
-                    gang_spi::WorkerProtocol::LegacyNativeLink
-                } else {
-                    gang_spi::WorkerProtocol::NativeV1
-                },
                 instance,
                 fleet: self.fleet_name(fleet_idx),
                 gang_version: if stale {
@@ -1199,7 +1194,6 @@ mod harness {
                 .expect("assigned worker connected");
             assert!(
                 !w.drain.blocks_assignment()
-                    && w.is_compatible()
                     && !w.has_disk_hold()
                     && op.candidates.contains(w.fleet),
                 "seed={} step={} ({context}): assigned to ineligible worker {worker:?}",
@@ -1499,7 +1493,6 @@ mod harness {
                 assert_eq!(ws.reserved, Some(w.ledger.reserved()));
                 assert_eq!(ws.draining, w.drain.is_draining());
                 assert_eq!(ws.current_build, w.is_current_build());
-                assert_eq!(ws.protocol.is_compatible(), w.is_compatible());
             }
             assert_eq!(self.snap.queued.len(), self.scheduler.queue().len());
             for pair in self.snap.queued.windows(2) {
@@ -3751,10 +3744,14 @@ mod harness {
         let gen2 = sim
             .register_new_worker(0, Arc::clone(&inst), false, false, None)
             .expect("gen2");
-        let gen3_stale = sim
-            .register_new_worker(0, Arc::clone(&inst), true, false, None)
-            .expect("gen3 stale");
-        for wk in [gen1, gen2, gen3_stale] {
+        sim.scheduler
+            .replace_instance(&fleet0, &inst, &mut sim.effects)
+            .expect("replace");
+        // A generation registering while the replacement cordon holds must join it.
+        let gen3 = sim
+            .register_new_worker(0, Arc::clone(&inst), false, false, None)
+            .expect("gen3");
+        for wk in [gen1, gen2, gen3] {
             let w = sim.scheduler.workers().get(wk).expect("worker");
             assert!(
                 w.drain.is_cordoned() && w.drain.is_draining() && !w.is_available_for_dispatch()
@@ -3767,7 +3764,7 @@ mod harness {
             .set_draining(sim.now(), &fleet0, &inst, false, &mut sim.effects)
             .expect("set_draining");
         assert!(sim.scheduler.cordons().is_replacing(0, &inst));
-        sim.check_invariants("stale_survives_uncordon");
+        sim.check_invariants("replacement_survives_uncordon");
 
         let empty_census = Census::new(Vec::new());
         let present_census = Census::new(vec![(fleet0, Arc::clone(&inst))]);
