@@ -185,6 +185,11 @@ genrule(
     """,
 )
 
+# Chromium renders at frame rate, so these tests are latency-bound: next to a compile on a four-CPU runner
+# layout_test takes three to five times its 40 s and can pass the test's own 240 s limit. Run them alone
+# whenever Bazel runs them locally; remote executors give every action their own machine.
+BROWSER_LAYOUT_TAGS = ["exclusive-if-local"]
+
 BROWSER_LAYOUT_DATA = [
     ":dist",
     ":layout_fonts",
@@ -209,6 +214,7 @@ js_test(
         "CHROMIUM": "$(rlocationpath //bazel/chromium:chromium)",
         "FONTCONFIG_FILE": "$(rlocationpath test/fonts.conf)",
     },
+    tags = BROWSER_LAYOUT_TAGS,
 )
 
 js_test(
@@ -229,6 +235,7 @@ js_test(
         "CHROMIUM": "$(rlocationpath //bazel/chromium:chromium)",
         "FONTCONFIG_FILE": "$(rlocationpath test/fonts.conf)",
     },
+    tags = BROWSER_LAYOUT_TAGS,
 )
 
 js_binary(
