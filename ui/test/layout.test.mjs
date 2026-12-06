@@ -599,6 +599,7 @@ test("dashboard layouts", { timeout: 240000 }, async () => {
       const widths = [];
       for (const screen of pages) {
         if (focused && !["overview", "overview-instances", "actions", "builds", "build", "workers", "workers-instances", "activity", "access"].includes(screen.name)) continue;
+        console.log(`layout: ${screen.name}@${width}`);
         await page.send("Network.clearBrowserCookies");
         await page.send("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: false });
         let frames;
