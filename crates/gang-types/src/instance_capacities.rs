@@ -41,6 +41,15 @@ impl InstanceCapacities {
         self.sizing
     }
 
+    /// Whether the observed instance types advertise different vCPU counts, which the types of a
+    /// homogeneous fleet never do (ADR-68). Sizing still takes the minimum.
+    #[must_use]
+    pub fn vcpu_mismatch(&self) -> bool {
+        let mut vcpus = self.observed.iter().map(|(_, capacity)| capacity.vcpus);
+        let first = vcpus.next();
+        vcpus.any(|other| Some(other) != first)
+    }
+
     /// Each observed instance type with its last capacity, ordered by type.
     pub fn observed(&self) -> impl Iterator<Item = (Option<&Arc<InstanceType>>, Resources)> {
         self.observed
@@ -182,6 +191,27 @@ mod tests {
             let observed: Vec<_> = fleet.observed().collect();
             assert_eq!(observed, [(Some(&r7gd), declared_capacity)]);
         }
+    }
+
+    #[test]
+    fn a_type_advertising_other_vcpus_is_a_mismatch_that_sizing_still_bounds() {
+        let r7gd = instance_type("r7gd.4xlarge");
+        let r8gd = instance_type("r8gd.4xlarge");
+        let mut fleet = InstanceCapacities::new(
+            resources(16, Bytes::gib(63)),
+            declared(&["r7gd.4xlarge", "r8gd.4xlarge"]),
+        );
+        assert!(!fleet.vcpu_mismatch(), "nothing observed");
+        let sixteen = resources(16, Bytes::mib(125_460));
+        fleet.refresh([(Some(&r7gd), sixteen)]);
+        fleet.refresh([(Some(&r8gd), resources(16, Bytes::mib(124_000)))]);
+        assert!(!fleet.vcpu_mismatch(), "memory alone differs by type");
+        let eight = resources(8, Bytes::mib(124_000));
+        fleet.refresh([(Some(&r8gd), eight)]);
+        assert!(fleet.vcpu_mismatch());
+        assert_eq!(fleet.sizing(), eight, "the minimum still sizes the fleet");
+        fleet.refresh([(Some(&r8gd), resources(16, Bytes::mib(124_000)))]);
+        assert!(!fleet.vcpu_mismatch(), "a later observation clears it");
     }
 
     #[test]
