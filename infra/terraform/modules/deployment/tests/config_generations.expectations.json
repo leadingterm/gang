@@ -231,6 +231,189 @@
       "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
         "no-op"
       ]
+    },
+    "planEventsQueueUrl": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ]
+    },
+    "planControllerCpuKnob": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ]
+    },
+    "planControllerActionsTable": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ]
+    },
+    "planWorkerCpuKnob": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "delete",
+        "create"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "update"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "update"
+      ]
+    },
+    "planSiblingMemoryTable": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "delete",
+        "create"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "update"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "update"
+      ]
+    },
+    "planSiblingDiskTable": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "delete",
+        "create"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "update"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "update"
+      ]
+    },
+    "planSiblingSwapped": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "delete",
+        "create"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "update"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "update"
+      ]
+    },
+    "planFleetBResources": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "update"
+      ]
+    },
+    "planPresenceSandboxNoop": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "update"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "update"
+      ]
+    },
+    "planInlineVfsChanged": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "update"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "update"
+      ]
+    },
+    "planControllerInlineChanged": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ]
+    },
+    "planPresenceInlineKey": {
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "update"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "update"
+      ]
     }
   },
   "state_checks": [
