@@ -673,28 +673,76 @@ variable "http2_transport_memory_budget" {
   }
 }
 
-variable "s3_cache_memory" {
+variable "s3_cache_tuning" {
   type = object({
-    small_blob_cache_bytes = optional(string, "256MiB")
-    upload_buffer_bytes    = optional(string, "256MiB")
+    max_retries                      = optional(number)
+    retry_delay                      = optional(string)
+    retry_jitter_percent             = optional(number)
+    multipart_max_concurrent_uploads = optional(number)
+    min_remaining_lifetime           = optional(string)
+    head_concurrency                 = optional(number)
+    refresh_concurrency              = optional(number)
+    single_put_max                   = optional(string)
+    upload_buffer_bytes              = optional(string)
+    existence_cache_entries          = optional(number)
+    existence_ttl                    = optional(string)
+    small_blob_cache_bytes           = optional(string)
+    small_blob_max_bytes             = optional(string)
+    existence_snapshot               = optional(bool)
   })
   nullable    = false
   default     = {}
   description = <<-EOT
-    The controller's S3 cache budgets, written to [cache.s3.tuning]. They are memory the controller holds
-    for the cache, so the plan counts them against the task memory it proves the controller fits (the
-    controller refuses to start in a task smaller than its declared budgets plus the reserve). That is
-    why they are settings of this module and cannot be set in extra_config_toml.
-    small_blob_cache_bytes: payloads of small blobs kept in memory, a byte size such as "256MiB"; "0B" disables the cache.
-    upload_buffer_bytes: ceiling on the buffers S3 uploads hold at once, across all uploads, a nonzero byte size. Uploads wait for it. It must fund the largest upload the controller makes, about 70 MiB at the default concurrency.
+    The controller's [cache.s3.tuning] table, every key of it. A key left null is not written, so the
+    controller's default applies. The module owns this table: extra_config_toml cannot open it or set
+    its keys, because small_blob_cache_bytes, upload_buffer_bytes and existence_cache_entries are
+    memory the controller holds, which the plan counts against the task memory it proves the
+    controller fits (the controller refuses to start in a task smaller than its declared budgets plus
+    the reserve). Values are validated as the controller parses them.
+    max_retries: retries after a failed S3 request, a whole number from 0 to 4294967295 (default 6).
+    retry_delay: base delay between retries, a nonzero duration in ms, s, m, h or d (default 300ms).
+    retry_jitter_percent: jitter applied to each retry delay, a whole number from 1 to 100 (default 50).
+    multipart_max_concurrent_uploads: parts of one upload, and chunks of one chunked upload, sent in parallel, from 1 to 4294967295 (default 10).
+    min_remaining_lifetime: remaining S3 object lifetime below which an object is refreshed, a nonzero duration (default 12h).
+    head_concurrency: concurrent HeadObject requests, a whole number of at least 1 (default 128).
+    refresh_concurrency: concurrent S3 self-copies, from 1 to 65535 (default 32).
+    single_put_max: largest blob written in one request, a byte size of at least 5MiB (default 5MiB).
+    upload_buffer_bytes: ceiling on the buffers S3 uploads hold at once, a nonzero byte size that must fund the largest upload the controller makes, about 70 MiB at the default concurrency (default 256MiB).
+    existence_cache_entries: positive existence entries kept in memory, a whole number of at least 1, each 64 bytes plus 17 bytes of table per bucket (default 1048576).
+    existence_ttl: how long a positive existence entry stays fresh, a nonzero duration (default 1h).
+    small_blob_cache_bytes: payloads of small blobs kept in memory, a byte size; 0B disables the cache (default 256MiB).
+    small_blob_max_bytes: largest blob the small-blob cache admits, a byte size, at most single_put_max (default 256KiB).
+    existence_snapshot: persist the existence cache across restarts (default true).
   EOT
 
   validation {
-    condition = (
-      can(regex("^(0|[1-9][0-9]*)(B|KiB|MiB|GiB|TiB)$", var.s3_cache_memory.small_blob_cache_bytes)) &&
-      can(regex("^[1-9][0-9]*(B|KiB|MiB|GiB|TiB)$", var.s3_cache_memory.upload_buffer_bytes))
-    )
-    error_message = "s3_cache_memory sizes must be byte sizes such as \"256MiB\": digits followed by B, KiB, MiB, GiB or TiB, with no spaces or fractions; small_blob_cache_bytes may be zero, upload_buffer_bytes may not."
+    condition     = var.s3_cache_tuning.max_retries == null ? true : (var.s3_cache_tuning.max_retries >= 0 && var.s3_cache_tuning.max_retries <= 4294967295 && var.s3_cache_tuning.max_retries == floor(var.s3_cache_tuning.max_retries))
+    error_message = "s3_cache_tuning.max_retries must be a whole number from 0 to 4294967295."
+  }
+
+  validation {
+    condition     = (var.s3_cache_tuning.retry_delay == null ? true : can(regex("^0*[1-9][0-9]*(ms|s|m|h|d)$", var.s3_cache_tuning.retry_delay))) && (var.s3_cache_tuning.min_remaining_lifetime == null ? true : can(regex("^0*[1-9][0-9]*(ms|s|m|h|d)$", var.s3_cache_tuning.min_remaining_lifetime))) && (var.s3_cache_tuning.existence_ttl == null ? true : can(regex("^0*[1-9][0-9]*(ms|s|m|h|d)$", var.s3_cache_tuning.existence_ttl)))
+    error_message = "s3_cache_tuning.retry_delay, min_remaining_lifetime and existence_ttl must be nonzero durations in ms, s, m, h or d, such as 300ms."
+  }
+
+  validation {
+    condition     = var.s3_cache_tuning.retry_jitter_percent == null ? true : (var.s3_cache_tuning.retry_jitter_percent >= 1 && var.s3_cache_tuning.retry_jitter_percent <= 100 && var.s3_cache_tuning.retry_jitter_percent == floor(var.s3_cache_tuning.retry_jitter_percent))
+    error_message = "s3_cache_tuning.retry_jitter_percent must be a whole number from 1 to 100."
+  }
+
+  validation {
+    condition     = (var.s3_cache_tuning.multipart_max_concurrent_uploads == null ? true : (var.s3_cache_tuning.multipart_max_concurrent_uploads >= 1 && var.s3_cache_tuning.multipart_max_concurrent_uploads <= 4294967295 && var.s3_cache_tuning.multipart_max_concurrent_uploads == floor(var.s3_cache_tuning.multipart_max_concurrent_uploads))) && (var.s3_cache_tuning.head_concurrency == null ? true : (var.s3_cache_tuning.head_concurrency >= 1 && var.s3_cache_tuning.head_concurrency <= 18446744073709551615 && var.s3_cache_tuning.head_concurrency == floor(var.s3_cache_tuning.head_concurrency))) && (var.s3_cache_tuning.refresh_concurrency == null ? true : (var.s3_cache_tuning.refresh_concurrency >= 1 && var.s3_cache_tuning.refresh_concurrency <= 65535 && var.s3_cache_tuning.refresh_concurrency == floor(var.s3_cache_tuning.refresh_concurrency))) && (var.s3_cache_tuning.existence_cache_entries == null ? true : (var.s3_cache_tuning.existence_cache_entries >= 1 && var.s3_cache_tuning.existence_cache_entries <= 18446744073709551615 && var.s3_cache_tuning.existence_cache_entries == floor(var.s3_cache_tuning.existence_cache_entries)))
+    error_message = "s3_cache_tuning.multipart_max_concurrent_uploads, head_concurrency, refresh_concurrency and existence_cache_entries must be whole numbers of at least 1 (refresh_concurrency at most 65535, multipart_max_concurrent_uploads at most 4294967295, existence_cache_entries at most 1099511627776)."
+  }
+
+  validation {
+    condition     = (var.s3_cache_tuning.upload_buffer_bytes == null ? true : (can(regex("^[0-9]+(B|KiB|MiB|GiB|TiB)$", var.s3_cache_tuning.upload_buffer_bytes)) && tonumber(regex("^[0-9]+", var.s3_cache_tuning.upload_buffer_bytes)) * { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }[regex("[A-Za-z]+$", var.s3_cache_tuning.upload_buffer_bytes)] >= 1)) && (var.s3_cache_tuning.single_put_max == null ? true : (can(regex("^[0-9]+(B|KiB|MiB|GiB|TiB)$", var.s3_cache_tuning.single_put_max)) && tonumber(regex("^[0-9]+", var.s3_cache_tuning.single_put_max)) * { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }[regex("[A-Za-z]+$", var.s3_cache_tuning.single_put_max)] >= 5242880)) && (var.s3_cache_tuning.small_blob_cache_bytes == null ? true : (can(regex("^[0-9]+(B|KiB|MiB|GiB|TiB)$", var.s3_cache_tuning.small_blob_cache_bytes)) && tonumber(regex("^[0-9]+", var.s3_cache_tuning.small_blob_cache_bytes)) * { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }[regex("[A-Za-z]+$", var.s3_cache_tuning.small_blob_cache_bytes)] >= 0)) && (var.s3_cache_tuning.small_blob_max_bytes == null ? true : (can(regex("^[0-9]+(B|KiB|MiB|GiB|TiB)$", var.s3_cache_tuning.small_blob_max_bytes)) && tonumber(regex("^[0-9]+", var.s3_cache_tuning.small_blob_max_bytes)) * { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }[regex("[A-Za-z]+$", var.s3_cache_tuning.small_blob_max_bytes)] >= 0))
+    error_message = "s3_cache_tuning sizes must be byte sizes such as \"256MiB\": digits followed by B, KiB, MiB, GiB or TiB, with no spaces or fractions; upload_buffer_bytes must be nonzero and single_put_max at least 5MiB."
+  }
+
+  validation {
+    condition     = try((var.s3_cache_tuning.small_blob_max_bytes == null ? 262144 : tonumber(regex("^[0-9]+", var.s3_cache_tuning.small_blob_max_bytes)) * { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }[regex("[A-Za-z]+$", var.s3_cache_tuning.small_blob_max_bytes)]) <= (var.s3_cache_tuning.single_put_max == null ? 5242880 : tonumber(regex("^[0-9]+", var.s3_cache_tuning.single_put_max)) * { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }[regex("[A-Za-z]+$", var.s3_cache_tuning.single_put_max)]), false)
+    error_message = "s3_cache_tuning.small_blob_max_bytes must not exceed single_put_max: small blobs are written in one request."
   }
 }
 
@@ -708,9 +756,7 @@ variable "extra_config_toml" {
     already opened by this module cannot be reopened here, even for settings omitted from the template such as
     [database.sqlite].busy_timeout and [authentication.workers.mtls].certificate_ttl. The module owns
     [metrics]: use gang_settings.metrics_interval to change the interval; the deployment name sets the namespace.
-    The module always opens
-    [cache.s3.tuning] and owns small_blob_cache_bytes and upload_buffer_bytes (s3_cache_memory) and existence_cache_entries (its default),
-    so other S3 tunables are not available here. The module always opens
+    The module owns [cache.s3.tuning]: set the S3 tunables in s3_cache_tuning. The module always opens
     [server.http2] and owns max_connections and transport_memory_budget. Other unexposed settings such as receive_window
     retain their runtime defaults.
     For load-balanced shared databases, the
@@ -729,7 +775,7 @@ variable "extra_config_toml" {
 
   validation {
     condition     = !can(regex("(?m)^\\s*(\\[\\s*cache\\s*\\.\\s*s3\\s*\\.\\s*tuning\\s*\\]|(small_blob_cache_bytes|upload_buffer_bytes|existence_cache_entries)\\s*=)", var.extra_config_toml))
-    error_message = "extra_config_toml cannot open [cache.s3.tuning] or set small_blob_cache_bytes, upload_buffer_bytes or existence_cache_entries: they are the controller's declared memory, which this module renders from s3_cache_memory (and fixes at the default for existence_cache_entries) and proves against the task memory."
+    error_message = "extra_config_toml cannot open [cache.s3.tuning] or set small_blob_cache_bytes, upload_buffer_bytes or existence_cache_entries: this module renders the table from s3_cache_tuning, and those keys are the controller's declared memory, which it proves against the task memory."
   }
 }
 

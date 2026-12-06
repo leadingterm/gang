@@ -273,7 +273,7 @@ run "the_controller_is_given_the_declared_memory_of_the_rendered_budgets" {
   }
 }
 
-run "the_declared_memory_follows_the_s3_cache_budgets_the_module_renders" {
+run "the_declared_memory_follows_the_s3_cache_tuning_the_module_renders" {
   command = apply
   variables {
     database         = { engine = "postgres", postgres = { rds = {} } }
@@ -281,18 +281,85 @@ run "the_declared_memory_follows_the_s3_cache_budgets_the_module_renders" {
     hostname         = "gang.example.com"
     load_balancer    = {}
     nat_mode         = "per_az"
-    s3_cache_memory  = { small_blob_cache_bytes = "0B", upload_buffer_bytes = "512MiB" }
+    s3_cache_tuning = {
+      max_retries             = 3
+      retry_delay             = "500ms"
+      retry_jitter_percent    = 20
+      head_concurrency        = 64
+      upload_buffer_bytes     = "512MiB"
+      small_blob_cache_bytes  = "0B"
+      existence_cache_entries = 1000
+      existence_snapshot      = false
+    }
   }
 
   assert {
-    condition     = output.controller_declared_memory_bytes == 1073741824 + 1073741824 + 536870912 + 402653184 + 0 + 536870912 + 102760448 + 1610612736
+    # 1000 entries: 1000 x 64 B nodes and next_pow2(1000 x 8 / 7) = 2048 buckets of 17 B.
+    condition     = output.controller_declared_memory_bytes == 1073741824 + 1073741824 + 536870912 + 402653184 + 0 + 536870912 + (64000 + 34816) + 1610612736
     error_message = "The declared memory must count the S3 cache budgets that gang.toml sets."
   }
 
   assert {
-    condition     = strcontains(output.gang_toml, "small_blob_cache_bytes = \"0B\"") && strcontains(output.gang_toml, "upload_buffer_bytes = \"512MiB\"")
-    error_message = "gang.toml must carry the S3 cache budgets the plan counted."
+    condition = alltrue([for line in [
+      "[cache.s3.tuning]",
+      "max_retries = 3",
+      "retry_delay = \"500ms\"",
+      "retry_jitter_percent = 20",
+      "head_concurrency = 64",
+      "upload_buffer_bytes = \"512MiB\"",
+      "small_blob_cache_bytes = \"0B\"",
+      "existence_cache_entries = 1000",
+      "existence_snapshot = false",
+    ] : strcontains(output.gang_toml, line)])
+    error_message = "gang.toml must carry every S3 tuning key the plan counted."
   }
+
+  assert {
+    condition     = !strcontains(output.gang_toml, "retry_buffer_per_request") && !strcontains(output.gang_toml, "single_put_max")
+    error_message = "Keys left null must not be written."
+  }
+}
+
+run "the_default_s3_tuning_writes_no_table" {
+  command = apply
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+  }
+
+  assert {
+    condition     = !strcontains(output.gang_toml, "[cache.s3.tuning]")
+    error_message = "With no tuning set the controller's defaults apply and no table is written."
+  }
+}
+
+run "rejects_s3_tuning_the_controller_would_refuse" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { single_put_max = "4MiB", retry_jitter_percent = 101, refresh_concurrency = 65536, upload_buffer_bytes = "0B" }
+  }
+  expect_failures = [var.s3_cache_tuning]
+}
+
+run "rejects_a_small_blob_limit_above_the_single_request_limit" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { small_blob_max_bytes = "6MiB" }
+  }
+  expect_failures = [var.s3_cache_tuning]
 }
 
 run "extra_config_toml_cannot_set_a_declared_s3_budget" {

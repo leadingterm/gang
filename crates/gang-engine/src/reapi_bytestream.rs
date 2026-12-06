@@ -404,6 +404,34 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
         Ok(true)
     }
 
+    /// Reserves, for a compressed upload whose bytes are all in `data`, the budget of the most
+    /// demanding frame it holds, so the decoder takes no budget while the store writes. Frames
+    /// are found from their headers alone; a cut-short last frame fails the write later.
+    async fn reserve_largest_frame(
+        &self,
+        progress: &mut UploadProgress,
+        data: &Bytes,
+        limit: u64,
+    ) -> Result<(), Status> {
+        if progress.decoder.is_none() {
+            return Ok(());
+        }
+        let work_bytes = stage_chunk_size(&self.budget);
+        let chunk = NonZeroUsize::new(work_bytes).unwrap_or(NonZeroUsize::MIN);
+        let Some(required) = gang_cas::max_frame_budget(limit, chunk, data)
+            .map_err(|error| map_port_error(&error))?
+        else {
+            return Ok(());
+        };
+        let (decoder_permit, work_permit) = self
+            .budget
+            .acquire_pair(required, u64::try_from(work_bytes).unwrap_or(u64::MAX))
+            .await?;
+        progress.decoder_permit = Some(decoder_permit);
+        progress.decoder_work_permit = Some(work_permit);
+        Ok(())
+    }
+
     async fn stage_request(
         &self,
         progress: &mut UploadProgress,
@@ -720,17 +748,17 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
     ) -> Result<WriteResponse, Status> {
         let mut progress = self.upload_progress(session, key, 0).await?;
         let wire_len = first.data.len();
-        let mut data = first.data;
+        let data = first.data;
         let result = async {
-            if progress.decoder.is_some() {
-                let _ = self.reserve_decoder_frame(&mut progress, &mut data).await?;
-            }
+            self.reserve_largest_frame(&mut progress, &data, key.digest.size())
+                .await?;
             tokio::time::timeout(self.idle_final_timeout, upload_eof(stream))
                 .await
                 .map_err(|_| stalled_upload_eof())??;
             // Every upload takes its in-flight budget before the store takes any buffer budget of
             // its own, and holds it while the store writes, so the two never wait for each other.
-            // A decoder holds its reservations by now. Bytes served as they are need one chunk.
+            // A decoder holds the budget of its largest frame by now, so it never asks for more
+            // while the store holds buffers. Bytes served as they are need one chunk.
             let slice_permit = if progress.decoder.is_none() {
                 let bytes = data.len().min(stage_chunk_size(&self.budget));
                 Some(
@@ -748,7 +776,7 @@ impl<C: ContentStore, U: UploadSessionStore> ByteStreamService<C, U> {
                 progress.decoder_permit.take(),
                 progress.decoder_work_permit.take(),
                 slice_permit,
-                self.budget.clone(),
+                &self.budget,
             );
             self.store
                 .write(key.digest, body)
@@ -1089,29 +1117,22 @@ fn merge_permit(slot: &mut Option<BlobPermit>, permit: BlobPermit) {
     }
 }
 
-fn map_budget_status(status: Status) -> PortError {
-    if status.code() == tonic::Code::ResourceExhausted {
-        PortError::refused(Rejection::ResourceExhausted)
-    } else {
-        PortError::unavailable(status)
-    }
-}
-
 struct DirectUploadState {
     data: Bytes,
     // `decoder` precedes `decoder_permit` and `decoder_work_permit` so libzstd buffers drop
     // before releasing budget bytes.
     decoder: Option<ZstdDecoder>,
     decoder_permit: Option<BlobPermit>,
-    decoder_work_permit: Option<BlobPermit>,
+    _decoder_work_permit: Option<BlobPermit>,
     decoded_offset: u64,
-    budget: InflightBlobBudget,
     /// The budget of the slices served as they are, held until the write ends.
     _slice_permit: Option<BlobPermit>,
 }
 
 impl DirectUploadState {
-    async fn prepare_next_frame(&mut self) -> Result<(), PortError> {
+    /// Consumes the next frame header. The budget of every frame was reserved before the write
+    /// (`reserve_largest_frame`), so this never waits for budget while the store holds buffers.
+    fn prepare_next_frame(&mut self) -> Result<(), PortError> {
         let Some(decoder) = &mut self.decoder else {
             return Ok(());
         };
@@ -1129,41 +1150,10 @@ impl DirectUploadState {
             } => (consumed, required_bytes),
         };
         self.data = self.data.slice(consumed..);
-        let work_bytes = u64::try_from(stage_chunk_size(&self.budget)).unwrap_or(u64::MAX);
         let reserved = self.decoder_permit.as_ref().map_or(0, BlobPermit::bytes);
-        let work_reserved = self
-            .decoder_work_permit
-            .as_ref()
-            .map_or(0, BlobPermit::bytes);
-        if required_bytes <= reserved && work_bytes <= work_reserved {
-            return Ok(());
+        if required_bytes > reserved {
+            return Err(PortError::refused(Rejection::ResourceExhausted));
         }
-        let extra_decoder = required_bytes.saturating_sub(reserved);
-        let extra_work = work_bytes.saturating_sub(work_reserved);
-        if let Some((decoder_permit, work_permit)) = self
-            .budget
-            .try_acquire_pair(extra_decoder, extra_work)
-            .map_err(map_budget_status)?
-        {
-            if extra_decoder > 0 {
-                merge_permit(&mut self.decoder_permit, decoder_permit);
-            }
-            if extra_work > 0 {
-                merge_permit(&mut self.decoder_work_permit, work_permit);
-            }
-            return Ok(());
-        }
-        // Release every held permit before blocking so this stream never holds and waits.
-        decoder.release_for_next_frame();
-        self.decoder_permit = None;
-        self.decoder_work_permit = None;
-        let (decoder_permit, work_permit) = self
-            .budget
-            .acquire_pair(required_bytes, work_bytes)
-            .await
-            .map_err(map_budget_status)?;
-        self.decoder_permit = Some(decoder_permit);
-        self.decoder_work_permit = Some(work_permit);
         Ok(())
     }
 }
@@ -1175,21 +1165,20 @@ fn direct_upload_body(
     decoder_permit: Option<BlobPermit>,
     decoder_work_permit: Option<BlobPermit>,
     slice_permit: Option<BlobPermit>,
-    budget: InflightBlobBudget,
+    budget: &InflightBlobBudget,
 ) -> BlobStream {
-    let chunk_size = stage_chunk_size(&budget);
+    let chunk_size = stage_chunk_size(budget);
     let state = DirectUploadState {
         data,
         decoder,
         decoder_permit,
-        decoder_work_permit,
+        _decoder_work_permit: decoder_work_permit,
         decoded_offset: 0,
-        budget,
         _slice_permit: slice_permit,
     };
     let chunks = stream::try_unfold(state, move |mut state| async move {
         loop {
-            state.prepare_next_frame().await?;
+            state.prepare_next_frame()?;
             let remaining = size.saturating_sub(state.decoded_offset);
             let need = if state.decoder.is_some() {
                 usize::try_from(remaining)
@@ -1828,6 +1817,134 @@ mod tests {
             "reading the body must not take more in-flight budget"
         );
         assert_eq!(store.inner.get_bytes(digest), Some(payload));
+        assert_eq!(budget.available(), budget.capacity());
+        handle.abort();
+    }
+
+    /// A store that, like the S3 store, holds a share of a budget of its own while it reads the
+    /// body: one at a time, so any upload that waits for in-flight budget while inside the store
+    /// blocks every other upload at the store's door.
+    #[derive(Debug)]
+    struct BufferedStore {
+        inner: MemoryContentStore,
+        buffers: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl ContentStore for BufferedStore {
+        async fn find_missing(
+            &self,
+            digests: &[Digest],
+            missing: &mut Vec<Digest>,
+        ) -> Result<(), PortError> {
+            self.inner.find_missing(digests, missing).await
+        }
+
+        async fn read(
+            &self,
+            digest: Digest,
+            range: ByteRange,
+        ) -> Result<Option<BlobStream>, PortError> {
+            self.inner.read(digest, range).await
+        }
+
+        async fn write(&self, digest: Digest, body: BlobStream) -> Result<(), PortError> {
+            let _buffers = self.buffers.acquire().await.map_err(PortError::backend)?;
+            self.inner.write(digest, body).await
+        }
+
+        fn usage(&self) -> Option<EngineStore> {
+            None
+        }
+    }
+
+    /// One budget order everywhere: in-flight budget, then the store's buffers. Uploads whose
+    /// second frame needs more decoder budget than their first, next to plain uploads, under a
+    /// budget that fits one such frame at a time and a store that serves one write at a time, must
+    /// all finish. A decoder that asked for the second frame's budget while inside the store would
+    /// wait for budget that other uploads hold while they wait for the store.
+    #[tokio::test]
+    async fn multi_frame_and_plain_uploads_share_a_tight_budget_without_deadlock() {
+        let small = Bytes::from(vec![1_u8; 100]);
+        let large = Bytes::from(vec![2_u8; 512 * 1024]);
+        let frames = [&small, &large]
+            .map(|plain| compress_zstd(plain, DEFAULT_ZSTD_LEVEL).expect("compress frame"));
+        let mut probe = gang_cas::ZstdDecoder::new(
+            (small.len() + large.len()) as u64,
+            NonZeroUsize::MIN.saturating_add(gang_cas::STREAM_CHUNK_BYTES - 1),
+        )
+        .expect("probe decoder");
+        let gang_cas::FrameBudget::Ready {
+            required_bytes: large_frame,
+            ..
+        } = probe.prepare_frame(&frames[1]).expect("frame header")
+        else {
+            panic!("a complete frame header yields its budget");
+        };
+        let budget = InflightBlobBudget::new(
+            NonZeroBytes::new(gang_types::Bytes::new(large_frame + 64 * 1024)).expect("budget"),
+        );
+        let store = Arc::new(BufferedStore {
+            inner: MemoryContentStore::new(),
+            buffers: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
+        let service = ByteStreamService::with_defaults(
+            Arc::clone(&store),
+            Arc::new(MemoryUploadSessionStore::default()),
+            budget.clone(),
+        );
+        let (channel, handle) = serve_service(service).await;
+
+        let upload = |id: String, plain: Bytes, compression: Compression, wire: Bytes| {
+            let channel = channel.clone();
+            async move {
+                let digest = Digest::from_bytes(&plain);
+                ByteStreamClient::new(channel)
+                    .write(futures::stream::iter([WriteRequest {
+                        resource_name: ResourceName::upload("", &id, compression, digest)
+                            .expect("name")
+                            .to_string(),
+                        write_offset: 0,
+                        finish_write: true,
+                        data: wire,
+                    }]))
+                    .await
+                    .expect("upload");
+                (digest, plain)
+            }
+        };
+        let mut uploads = Vec::new();
+        for index in 0..6_u8 {
+            let mut plain = vec![index; 100];
+            plain.extend(vec![index.wrapping_add(100); 512 * 1024]);
+            let mut wire = compress_zstd(&plain[..100], DEFAULT_ZSTD_LEVEL)
+                .expect("first frame")
+                .to_vec();
+            wire.extend_from_slice(
+                &compress_zstd(&plain[100..], DEFAULT_ZSTD_LEVEL).expect("second frame"),
+            );
+            uploads.push(upload(
+                format!("frames-{index}"),
+                Bytes::from(plain),
+                Compression::Zstd,
+                Bytes::from(wire),
+            ));
+        }
+        for index in 0..3_u8 {
+            let plain = Bytes::from(vec![index.wrapping_add(200); 256 * 1024]);
+            uploads.push(upload(
+                format!("plain-{index}"),
+                plain.clone(),
+                Compression::Identity,
+                plain,
+            ));
+        }
+        let stored =
+            tokio::time::timeout(Duration::from_secs(30), futures::future::join_all(uploads))
+                .await
+                .expect("uploads deadlocked: budgets are taken in different orders");
+        for (digest, plain) in stored {
+            assert_eq!(store.inner.get_bytes(digest), Some(plain));
+        }
         assert_eq!(budget.available(), budget.capacity());
         handle.abort();
     }

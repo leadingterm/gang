@@ -369,44 +369,56 @@ fn a_dropped_or_corrupted_secret_fails_the_round_trip() -> Result<(), Box<dyn Er
     Ok(())
 }
 
-/// The deployment module's plan-time check of the controller task's memory reads `memory.json`;
-/// it must state the defaults the production example (`gang.aws.toml`) declares at startup: every
-/// declared budget the module does not render from a variable of its own, and the unbudgeted
-/// reserve. Those it renders (the transport budget, and the S3 cache's small-blob and upload
-/// budgets) must default to what the controller defaults to, so a module that sets none of them
-/// declares what the controller does.
+/// The deployment module's plan-time check of the controller task's memory reads `memory.json`.
+/// It must state the Rust owner's defaults: the budgets the production example (`gang.aws.toml`)
+/// declares at startup (the module renders none of them but the transport budget and, when it sets
+/// them, the S3 cache's), the unbudgeted reserve, and the layout of the existence cache that turns
+/// its entry count into bytes.
 #[test]
 fn terraform_memory_json_renders_the_declared_defaults() -> Result<(), Box<dyn Error>> {
     let loaded = LoadedConfig::load(&checked_in_config("gang.aws.toml")?)?;
     let declared = loaded.config.declared_memory();
-    let s3: S3CacheConfig = serde_json::from_value(serde_json::json!({
-        "region": "eu-north-1", "bucket": "example-gang-cache"
-    }))?;
-    let small = s3.tuning.small_blob_cache_bytes;
-    let upload = s3.tuning.upload_buffer_bytes.get();
-    let existence = s3.declared_memory().get() - small.get() - upload.get();
-    let expected = format!(
-        "{{\n  \"max_inflight_blob_bytes\": {},\n  \"history_memory_budget\": {},\n  \"retained_operations_memory_budget\": {},\n  \"existence_cache_bytes\": {existence},\n  \"unbudgeted_memory_reserve\": {}\n}}\n",
-        declared.inflight_blobs.get(),
-        declared.history.get(),
-        declared.retained_operations.get(),
-        loaded.config.server.unbudgeted_memory_reserve.as_u64(),
-    );
-    assert_eq!(
-        include_str!("../../../infra/terraform/modules/deployment/memory.json"),
-        expected,
-        "memory.json must render these constants"
-    );
-    // The module's `s3_cache_memory` defaults, 256 MiB each, are pinned by its own contract test.
-    assert_eq!(
-        (small, upload),
-        (Bytes::mib(256), Bytes::mib(256)),
-        "the controller's S3 cache defaults moved: update the module's s3_cache_memory defaults"
-    );
+    let s3 = |tuning: serde_json::Value| -> Result<S3CacheConfig, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "region": "eu-north-1", "bucket": "example-gang-cache", "tuning": tuning,
+        }))
+    };
+    let defaults = s3(serde_json::json!({}))?.tuning;
     assert_eq!(
         declared.plugins,
-        s3.declared_memory(),
+        s3(serde_json::json!({}))?.declared_memory(),
         "gang.aws.toml declares no controller-side memory besides the S3 cache"
+    );
+    // The existence cache costs `entries x node + buckets x bucket`: two entry counts with a known
+    // bucket count give the layout.
+    let bytes_with = |entries: u32| -> Result<u64, Box<dyn Error>> {
+        let config = s3(serde_json::json!({
+            "small_blob_cache_bytes": "0B", "small_blob_max_bytes": "0B",
+            "upload_buffer_bytes": "128MiB", "existence_cache_entries": entries,
+        }))?;
+        Ok(config.declared_memory().get() - Bytes::mib(128).get())
+    };
+    let (one, four) = (bytes_with(1)?, bytes_with(4)?);
+    // one = node + 4 buckets; four = 4 nodes + 8 buckets.
+    let bucket = (4 * one - four) / 8;
+    let node = one - 4 * bucket;
+    let expected = serde_json::json!({
+        "max_inflight_blob_bytes": declared.inflight_blobs.get(),
+        "history_memory_budget": declared.history.get(),
+        "retained_operations_memory_budget": declared.retained_operations.get(),
+        "small_blob_cache_bytes": defaults.small_blob_cache_bytes.get(),
+        "upload_buffer_bytes": defaults.upload_buffer_bytes.get().get(),
+        "existence_cache_entries": defaults.existence_cache_entries.get(),
+        "existence_node_bytes": node,
+        "existence_bucket_bytes": bucket,
+        "unbudgeted_memory_reserve": loaded.config.server.unbudgeted_memory_reserve.as_u64(),
+    });
+    let rendered: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../infra/terraform/modules/deployment/memory.json"
+    ))?;
+    assert_eq!(
+        rendered, expected,
+        "memory.json must render these constants"
     );
     Ok(())
 }

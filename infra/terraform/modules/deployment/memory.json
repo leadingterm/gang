@@ -2,6 +2,10 @@
   "max_inflight_blob_bytes": 1073741824,
   "history_memory_budget": 536870912,
   "retained_operations_memory_budget": 402653184,
-  "existence_cache_bytes": 102760448,
+  "small_blob_cache_bytes": 268435456,
+  "upload_buffer_bytes": 268435456,
+  "existence_cache_entries": 1048576,
+  "existence_node_bytes": 64,
+  "existence_bucket_bytes": 17,
   "unbudgeted_memory_reserve": 1610612736
 }

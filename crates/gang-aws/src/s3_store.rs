@@ -5657,6 +5657,11 @@ mod tests {
 
     /// Waits, with a hard deadline and without sleeping, until `done` holds, polling `work` so that
     /// the uploads under test run.
+    ///
+    /// The budget tests do not pause the clock: the fake S3 is a real loopback server and the SDK
+    /// has operation timeouts, so an idle runtime waiting on a socket would jump time and fire them.
+    /// What they wait for is a state (a PUT held, a share taken), reached by yielding, and the
+    /// 30 s and 60 s deadlines only end a hang.
     async fn drive_until<T>(
         work: &mut (impl Future<Output = T> + Unpin),
         mut done: impl FnMut() -> bool,

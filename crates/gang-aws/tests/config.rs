@@ -559,6 +559,37 @@ fn the_upload_buffer_budget_must_fund_the_largest_upload() -> TestResult {
     Ok(())
 }
 
+/// The deployment module's `s3_cache_tuning` variable writes these keys and refuses these values
+/// at plan time (its tftests render and reject exactly them); the controller must parse what it
+/// renders and refuse what it rejects, so a plan that passes is a configuration that loads.
+#[test]
+fn the_deployment_modules_s3_tuning_matches_the_parser() -> TestResult {
+    let config = s3(json!({"tuning": {
+        "max_retries": 3, "retry_delay": "500ms", "retry_jitter_percent": 20,
+        "head_concurrency": 64, "upload_buffer_bytes": "512MiB", "small_blob_cache_bytes": "0B",
+        "existence_cache_entries": 1000, "existence_snapshot": false,
+        "single_put_max": "5MiB",
+        "min_remaining_lifetime": "12h", "existence_ttl": "1h",
+        "multipart_max_concurrent_uploads": 10, "refresh_concurrency": 65535,
+        "small_blob_max_bytes": "5MiB",
+    }}))?;
+    assert_eq!(config.tuning.max_retries, 3);
+    assert_eq!(config.tuning.existence_cache_entries.get(), 1000);
+    assert_all_rejected(
+        [
+            json!({"tuning": {"single_put_max": "4MiB"}}),
+            json!({"tuning": {"retry_jitter_percent": 101}}),
+            json!({"tuning": {"refresh_concurrency": 65536}}),
+            json!({"tuning": {"upload_buffer_bytes": "0B"}}),
+            json!({"tuning": {"small_blob_max_bytes": "6MiB"}}),
+            json!({"tuning": {"retry_delay": "0s"}}),
+            json!({"tuning": {"existence_cache_entries": 0}}),
+        ],
+        s3,
+    );
+    Ok(())
+}
+
 /// `min_remaining_lifetime` is a positive whole-millisecond duration, and the legacy
 /// `consider_expired_after` key is rejected as unknown.
 #[test]

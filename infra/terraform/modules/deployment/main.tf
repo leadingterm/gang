@@ -94,20 +94,32 @@ module "storage" {
 
 locals {
   # The controller's declared memory: every budget the rendered gang.toml sets, and the defaults of
-  # those it does not set, plus the unbudgeted reserve. memory.json pins the defaults to the Rust
-  # constants by a test. The controller refuses to start in a task smaller than this.
-  memory_defaults  = jsondecode(file("${path.module}/memory.json"))
-  byte_units       = { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }
-  bytes_of         = { for key, text in { transport = var.http2_transport_memory_budget, small = var.s3_cache_memory.small_blob_cache_bytes, upload = var.s3_cache_memory.upload_buffer_bytes } : key => tonumber(regex("^[0-9]+", text)) * local.byte_units[regex("[A-Za-z]+$", text)] }
-  transport_budget = local.bytes_of.transport
+  # those it does not set, plus the unbudgeted reserve. memory.json pins the defaults and the
+  # existence cache's layout to the Rust constants by tests. The controller refuses to start in a
+  # task smaller than this.
+  memory_defaults = jsondecode(file("${path.module}/memory.json"))
+  byte_units      = { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }
+  size_bytes = { for text in distinct(compact([
+    var.http2_transport_memory_budget,
+    var.s3_cache_tuning.small_blob_cache_bytes,
+    var.s3_cache_tuning.upload_buffer_bytes,
+  ])) : text => tonumber(regex("^[0-9]+", text)) * local.byte_units[regex("[A-Za-z]+$", text)] }
+  transport_budget = local.size_bytes[var.http2_transport_memory_budget]
+  small_blob_bytes = var.s3_cache_tuning.small_blob_cache_bytes == null ? local.memory_defaults.small_blob_cache_bytes : local.size_bytes[var.s3_cache_tuning.small_blob_cache_bytes]
+  upload_bytes     = var.s3_cache_tuning.upload_buffer_bytes == null ? local.memory_defaults.upload_buffer_bytes : local.size_bytes[var.s3_cache_tuning.upload_buffer_bytes]
+  # An existence cache of c entries holds c nodes and a table of next_pow2(floor(c * 8 / 7)) buckets,
+  # at least 4, and 8 from 4 entries up (hashbrown, behind lru).
+  existence_entries = coalesce(var.s3_cache_tuning.existence_cache_entries, local.memory_defaults.existence_cache_entries)
+  existence_buckets = local.existence_entries < 4 ? 4 : local.existence_entries < 8 ? 8 : min([for e in range(3, 63) : pow(2, e) if pow(2, e) >= floor(local.existence_entries * 8 / 7)]...)
+  existence_bytes   = local.existence_entries * local.memory_defaults.existence_node_bytes + local.existence_buckets * local.memory_defaults.existence_bucket_bytes
   declared_memory_bytes = sum([
     local.transport_budget,
     local.memory_defaults.max_inflight_blob_bytes,
     local.memory_defaults.history_memory_budget,
     local.memory_defaults.retained_operations_memory_budget,
-    local.bytes_of.small,
-    local.bytes_of.upload,
-    local.memory_defaults.existence_cache_bytes,
+    local.small_blob_bytes,
+    local.upload_bytes,
+    local.existence_bytes,
     local.memory_defaults.unbudgeted_memory_reserve,
   ])
   config_parameter_name = coalesce(var.config_parameter_name, "/${var.name}/gang.toml")
@@ -172,7 +184,7 @@ locals {
     worker_port                       = local.worker_port
     http2_max_connections             = var.http2_max_connections
     http2_transport_memory_budget     = var.http2_transport_memory_budget
-    s3_cache_memory                   = var.s3_cache_memory
+    s3_cache_tuning                   = var.s3_cache_tuning
     health_port                       = var.load_balancer == null ? null : module.network.health_port
     proxy_protocol_enabled            = local.group && var.load_balancer != null
     proxy_trusted_cidrs               = local.group && var.load_balancer != null ? module.load_balancer[0].proxy_protocol_trusted_cidrs : []

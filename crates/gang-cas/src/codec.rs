@@ -220,6 +220,38 @@ pub fn zstd_bound(len: u64) -> u64 {
     u64::try_from(zstd::zstd_safe::compress_bound(len)).unwrap_or(u64::MAX)
 }
 
+/// The memory budget a [`ZstdDecoder`] needs to decode every frame of `data`, a complete
+/// compressed upload: the largest requirement of any frame, which is what the decoder asks for as
+/// it meets them. `None` when `data` is empty. A frame that is cut short counts as far as its
+/// header is complete; decoding reports the rest.
+///
+/// # Errors
+///
+/// Returns [`PortError::Rejected`] with [`Rejection::DigestMismatch`] on a malformed header or a
+/// window above the streaming limit, as [`ZstdDecoder::prepare_frame`] does.
+pub fn max_frame_budget(
+    limit: u64,
+    chunk_size: std::num::NonZeroUsize,
+    data: &[u8],
+) -> Result<Option<u64>, PortError> {
+    let mut largest = None;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let mut probe = ZstdDecoder::new(limit, chunk_size)?;
+        match probe.prepare_frame(rest)? {
+            FrameBudget::Ready { required_bytes, .. } => {
+                largest = largest.max(Some(required_bytes));
+            }
+            FrameBudget::NeedMore { .. } => break,
+        }
+        let Ok(frame) = zstd::zstd_safe::find_frame_compressed_size(rest) else {
+            break;
+        };
+        rest = rest.get(frame..).unwrap_or_default();
+    }
+    Ok(largest)
+}
+
 /// Compresses a stream of byte chunks into a ZSTD frame without buffering the full payload.
 #[must_use]
 pub fn compress_zstd_stream(
@@ -856,6 +888,37 @@ mod tests {
         DEFAULT_ZSTD_LEVEL, compress_zstd, compress_zstd_stream, decompress_zstd_bounded,
         decompress_zstd_stream, verify_identity_stream,
     };
+
+    #[test]
+    fn max_frame_budget_is_the_largest_requirement_of_any_frame() {
+        let chunk = std::num::NonZeroUsize::MIN.saturating_add(64 * 1024 - 1);
+        let small = compress_zstd(&[1_u8; 100], DEFAULT_ZSTD_LEVEL).expect("small frame");
+        let big = Bytes::from(vec![2_u8; 4 * 1024 * 1024]);
+        let big_frame = compress_zstd(&big, DEFAULT_ZSTD_LEVEL).expect("big frame");
+        let requirement = |data: &[u8]| {
+            super::max_frame_budget(8 * 1024 * 1024, chunk, data).expect("frames parse")
+        };
+        let only_small = requirement(&small).expect("a frame");
+        let only_big = requirement(&big_frame).expect("a frame");
+        assert!(only_big > only_small, "{only_big} <= {only_small}");
+
+        let mut mixed = small.to_vec();
+        mixed.extend_from_slice(&big_frame);
+        mixed.extend_from_slice(&small);
+        assert_eq!(requirement(&mixed), Some(only_big));
+        assert_eq!(requirement(&[]), None);
+
+        let truncated = &mixed[..small.len() + 8];
+        assert!(
+            requirement(truncated).is_some(),
+            "a cut-short frame still counts"
+        );
+        assert_digest_mismatch(&super::max_frame_budget(
+            1,
+            chunk,
+            &[0x28, 0xb5, 0x2f, 0xfd, 0, 0x70, 9, 0, 0, b'x'],
+        ));
+    }
 
     #[test]
     fn zstd_bound_covers_the_frame_zstd_returns_for_incompressible_input() {
