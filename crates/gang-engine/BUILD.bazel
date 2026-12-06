@@ -9,7 +9,10 @@ filegroup(
 
 workspace_rust_library(
     name = "gang_engine",
-    dev_deps = ["//crates/gang-testkit:gang_testkit"],
+    dev_deps = [
+        "//crates/gang-aws:gang_aws",
+        "//crates/gang-testkit:gang_testkit",
+    ],
     deps = [
         "//crates/gang-cas:gang_cas",
         "//crates/gang-clock:gang_clock",

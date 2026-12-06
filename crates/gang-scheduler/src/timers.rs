@@ -371,8 +371,13 @@ pub fn on_timer(
                 effects
                     .finished_attempts
                     .extend(attempts.lost_attributions(worker_key, &worker.id, now.wall));
-                let loss =
-                    attempts.on_worker_lost(worker_key, max_worker_loss_retries, operations, queue);
+                let loss = attempts.on_worker_lost(
+                    worker_key,
+                    max_worker_loss_retries,
+                    now,
+                    operations,
+                    queue,
+                );
                 effects.timed_out_workers.push(worker_key);
                 effects.record_worker_loss(loss, timers);
             }
@@ -445,6 +450,7 @@ fn expire_ack(
     let outcome = attempts.on_ack_timeout(
         attempt_key,
         max_worker_loss_retries,
+        now,
         operations,
         queue,
         workers,

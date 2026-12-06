@@ -305,7 +305,7 @@ The [lazy input tree design](VFS.md) specifies the proposed read-only lower view
 - **EASY backfill.** While a hold drains, only unheld workers accept extra fills without a lease: reservation estimates do not prove that a fill on the pinned worker cannot delay the head. On the pinned worker, a speculative fill must pass ordinary eligibility and have dispatch credit; a same-tier fill must leave a credit for the holder. If the holder already fits the ledger and slot count, or is otherwise eligible, its shadow is now and no fill qualifies, even without holder credit. Otherwise the first grant fixes a monotonic shadow projected from learned attempt durations (or outstanding lease deadlines) and the head's CPU, memory, disk and slot requirements. A fill's p99 from assignment to completion, including staging and upload, must end strictly before the shadow. Only exact target-and-mnemonic history with at least `min_backfill_samples` completed observations can grant speculation. Legacy mean-only entries remain readable but do not contribute tail samples.
   A lease belongs to one hold. If that hold ends with no successor on the worker, the lease is disarmed and the attempt continues normally. A successor inherits outstanding leases with deadlines no later than either their original deadline or its own shadow. If the successor has no computable shadow, it keeps the inherited deadlines but grants no leases against them. A fresh shadow can be projected after the prior leases and their cleanup are gone. An existing lease never moves later.
   At shadow time a speculative attempt is cancelled; the ordinary assignment acknowledgment timeout still applies and can trigger cancellation sooner. Compute and disk reservations remain charged until the worker reports their release. A successful completion that races cancellation is kept. Interrupted actions requeue at their original sequence as preempted without spending their retry budget; after `max_backfill_preemptions` they can only run without a lease. An acknowledgment timeout does not count toward that limit. The cleanup deadline is the later of the lease deadline and cancellation send time, plus `kill_grace` and `backfill_cleanup_grace`. If the worker has not acknowledged cleanup by then, the controller cordons its physical instance for replacement and fails over without charging unrelated attempts a worker-loss retry. A cordon refusal for a registered worker violates an invariant: the controller records the refusal and still closes the affected worker connections. No delay attributable to speculative fills extends past the cleanup deadline on a healthy worker. Actual head start still depends on baseline eligibility: original blockers finishing, ordinary higher-tier admissions (which neither move nor inherit the shadow), tier credit, and disk and CPU admission. Failover after a fence uses the normal capacity path.
-  The controller records placements (`gang.scheduler.backfill.assignments`, labeled `extra` or `speculative`), lease revocations (`gang.scheduler.backfill.preemptions`, with `reason=shadow` or `reason=ack_timeout`), reported discarded CPU seconds (`gang.scheduler.backfill.wasted_cpu`), head queue wait and lateness relative to shadow (`gang.scheduler.backfill.head_wait` and `gang.scheduler.backfill.head_overrun`). Placement records typed pending reasons on the decisions it makes; the controller records counts by reason and tier (`gang.scheduler.pending.actions`). A reason superseded by a scan of its fleet that did not revisit the action reads `beyond_scan_limit`, without rechecking resource fit. These and the headroom metrics are OpenTelemetry instruments; exporter wiring is tracked in [#142](https://github.com/leadingterm/gang/issues/142).
+  The controller records placements (`gang.scheduler.backfill.assignments`, labeled `extra` or `speculative`), lease revocations (`gang.scheduler.backfill.preemptions`, with `reason=shadow` or `reason=ack_timeout`), reported discarded CPU seconds (`gang.scheduler.backfill.wasted_cpu`), head queue wait and lateness relative to shadow (`gang.scheduler.backfill.head_wait` and `gang.scheduler.backfill.head_overrun`). Placement records typed pending reasons on the decisions it makes; the controller records counts by reason and tier (`gang.scheduler.pending.actions`). A reason superseded by a scan of its fleet that did not revisit the action reads `beyond_scan_limit`, without rechecking resource fit. These and the headroom metrics are OpenTelemetry instruments exported through the EMF pipeline of §6.4.1.
   The controller refreshes hold age on its monotonic timer while any hold is active, independently of state requests.
 - **CPU QoS.** REAPI priority maps to per-core `CpuWeight`: ≥200 to 1000, 100–199 to 100, and below 100 to 20. The weight travels out of band; the dispatched scope weight scales by reserved whole cores and is capped at 10000 (§3.8).
 - **Worker.** `gang-engine` uses `gang-cas::Tiered`, combining bounded `DiskCas` with remote S3 or the controller, with single-flight deduplication. It caches read-only input trees when the sandbox supports read-only binds (`[execution] input_trees = "bind"`, the default); `"link"` disables tree binding and stages private files. Graveyard deletion runs in the background; `hash_concurrency` bounds upload file descriptors. `BlockingScope` joins cancelled blocking work before cleanup. Actions run one-shot through `gang-exec`; a single-use worker takes one action.
@@ -1235,6 +1235,17 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.scheduler.headroom.holds` | Counter | Count | `tier`, `result` | Headroom hold transitions, by priority tier and transition outcome. |
 | `gang.scheduler.headroom.held_workers` | Gauge | Count | `fleet`, `tier` | Workers pinned to a queue head; zero or one per fleet and tier. |
 | `gang.scheduler.headroom.age` | Gauge | Seconds | `fleet`, `tier` | Age of a fleet and tier's active hold, or zero when none is held. |
+| `gang.scheduler.pending.actions` | Gauge | Count | `tier`, `reason` | Queued actions by the reason of their last placement pass. |
+| `gang.scheduler.queue.depth` | Gauge | Count | `fleet`, `tier` | Queued, not yet assigned actions eligible for the fleet; an action eligible for several fleets counts in each. Sampled every 10 s for every configured fleet and tier, so an empty queue reports zero. |
+| `gang.scheduler.queue.wait` | Histogram | Seconds | `fleet`, `tier` | Time from the action's latest queue entry (admission, or requeue after preemption, worker loss or decline) until each assignment to a worker. Bounds: 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600 and 7200 s. |
+| `gang.scheduler.cpu.reserved` | Gauge | Count | `fleet` | CPU millicores reserved in the fleet's worker ledgers (the dashboard's worker `reserved.cpuMillicores`, summed). |
+| `gang.scheduler.cpu.observed` | Gauge | Count | `fleet` | CPU millicores measured in use across the fleet's workers: the all-tier pool reading of each worker's latest load sample (the dashboard's background `cpuAdmission` reading), not a sum over tiers. Workers without a fresh sample contribute nothing, so this is a lower bound while any worker is unsampled. |
+| `gang.scheduler.cpu.capacity` | Gauge | Count | `fleet` | Physical CPU millicores of the fleet's connected workers; a worker that times out or disconnects leaves the sum. |
+| `gang.scheduler.backfill.assignments` | Counter | Count | `kind` | Backfill placements, `extra` or `speculative`. |
+| `gang.scheduler.backfill.preemptions` | Counter | Count | `reason` | Speculative leases revoked, `shadow` or `ack_timeout`. |
+| `gang.scheduler.backfill.wasted_cpu` | Counter | Seconds | — | Measured CPU time of discarded speculative attempts. |
+| `gang.scheduler.backfill.head_wait` | Histogram | Seconds | — | Queue residence of a held head before dispatch. |
+| `gang.scheduler.backfill.head_overrun` | Histogram | Seconds | — | Time a held head started after its shadow; zero when on time. |
 | `gang.cache.admission.permit_limit` | Gauge | Count | `class` | Serving slots in the `unary` or `streaming` cache pool. |
 | `gang.cache.admission.waiters` | Gauge | Count | `class` | Queued requests waiting for a serving slot. |
 | `gang.cache.admission.permits_in_use` | Gauge | Count | `class` | Requests holding a serving slot. |
@@ -1267,7 +1278,8 @@ A histogram exports one metric, with an ADOT-compatible `Values`/`Counts` value 
 `Min`, `Max`, `Sum`, and `Count`. The values are occupied bucket upper bounds clamped to
 the observed range (the observed maximum for the overflow bucket). Cache hold bounds are 1, 5, 10, 25, 50,
 100, 250, 500, 1000, and 5000 milliseconds. Percentiles are bucket-based estimates, not
-percentiles of the individual observations.
+percentiles of the individual observations; for `gang.scheduler.queue.wait` the estimate
+resolves to the bounds listed in its row.
 
 In **CloudWatch → Metrics → Gang/&lt;deployment&gt;**, choose the metric's exact dimension set.
 Use **Sum** for counters, **Maximum** for peak and headroom gauges, and **p95** or **p99**
@@ -1277,6 +1289,24 @@ Insights to query the source records. For example:
 ```text
 filter ispresent(`gang.cache.admission.rejected`)
 | stats sum(`gang.cache.admission.rejected`) as rejected by class, bin(1m)
+```
+
+To find work queued while a fleet is idle, compare each fleet's queue depth with its
+measured CPU use (`observed` is a lower bound while workers are unsampled). Every
+series is sampled every 10 s, so the first stage keeps one value per fleet, tier and minute
+with `max`; the second sums the tiers. CPU records carry no `tier`, so it is defaulted to
+keep them in the first stage:
+
+```text
+filter ispresent(`gang.scheduler.queue.depth`) or ispresent(`gang.scheduler.cpu.observed`)
+  or ispresent(`gang.scheduler.cpu.capacity`)
+| fields coalesce(tier, "-") as tier_key
+| stats max(`gang.scheduler.queue.depth`) as queued,
+        max(`gang.scheduler.cpu.observed`) as observed,
+        max(`gang.scheduler.cpu.capacity`) as capacity by fleet, tier_key, bin(1m)
+| stats sum(queued) as queued, max(observed) as observed, max(capacity) as capacity
+  by fleet, `bin(1m)`
+| filter queued > 0 and capacity > 0 and observed / capacity < 0.6
 ```
 
 ### 6.5 The end-to-end harness (`gang-e2e`)
