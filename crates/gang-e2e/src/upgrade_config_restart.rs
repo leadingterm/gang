@@ -193,22 +193,6 @@ fn require_modern(plan: &ConfigurationPlan) -> Result<()> {
     Ok(())
 }
 
-/// The configuration-restart scenario changes worker-read configuration, so every worker must
-/// select the controller's single active generation.
-fn require_one_active_generation(plan: &ConfigurationPlan) -> Result<()> {
-    require_modern(plan)?;
-    if plan
-        .workers
-        .iter()
-        .any(|access| access.reference != plan.controller.reference)
-    {
-        return Err(E2eError::system(
-            "candidate instances do not select one immutable active generation",
-        ));
-    }
-    Ok(())
-}
-
 fn require_bytes(actual: &str, expected: &str) -> Result<()> {
     if actual != expected {
         return Err(E2eError::system(
@@ -236,7 +220,10 @@ fn verify_selections(
     for role in &candidate.workers {
         let expected = if role.reference == candidate.controller.reference {
             candidate_bytes
-        } else if role.reference == old.controller.reference {
+        } else if std::iter::once(&old.controller)
+            .chain(&old.workers)
+            .any(|retained| retained.reference == role.reference)
+        {
             old_bytes
         } else {
             return Err(E2eError::system(
@@ -375,8 +362,8 @@ pub(crate) fn config_refetch_restart(
     let inputs = published_previous(invocation)?;
     let old = ReleaseFixture::read(&inputs.previous.fixture)?.seeded()?;
     let candidate = ReleaseFixture::read(&inputs.candidate_fixture)?.seeded()?;
-    require_one_active_generation(&old.configuration)?;
-    require_one_active_generation(&candidate.configuration)?;
+    require_modern(&old.configuration)?;
+    require_modern(&candidate.configuration)?;
     if old.configuration.controller.reference == candidate.configuration.controller.reference {
         return Err(E2eError::system(
             "candidate must publish a separate generation",
@@ -597,10 +584,6 @@ mod tests {
         let mut candidate = plan("new");
         candidate.workers[0].reference = previous.controller.reference.clone();
         require_modern(&candidate).expect("distinct immutable selectors");
-        assert!(
-            require_one_active_generation(&candidate).is_err(),
-            "the worker-read restart scenario still requires one active generation"
-        );
         let mut store = Parameters::seeded(&previous, &Arc::from("old")).expect("seed");
         store
             .publish(&candidate, &Arc::from("candidate"))

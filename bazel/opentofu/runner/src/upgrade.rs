@@ -4,6 +4,7 @@
 //! resource set. The expected forgotten-instance diagnostic has no inventory.
 //! Cleanup failures retain resource inventory and diagnostics, never plan or state payloads.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -622,13 +623,9 @@ fn validate_migration_payloads(
             return Err("migration applied incorrect configuration".into());
         }
         if index == 0 {
-            if state_output(get(0)?, "worker_config_parameter_reference")?
-                != state_output(get(0)?, "config_parameter_reference")?
-            {
-                return Err("first apply does not pin workers to its generation".into());
-            }
+            validate_first_apply_pointers(get(0)?)?;
         } else {
-            validate_worker_pointer_unchanged(get(0)?, get(index)?)?;
+            validate_pointers_stay_put(get(0)?, get(index)?)?;
         }
         for address in [
             "module.controller.aws_ecs_service.controller[0]",
@@ -979,10 +976,9 @@ fn validate_target_plan_phase(
             || is(&["no-op"])
             || is(&["create"])
             || (resource["mode"] == "data" && is(&["read"]))
-            || (matches!(
-                address,
-                "terraform_data.config_generation" | "terraform_data.worker_generation"
-            ) && is(&["delete", "create"]))
+            || ((address == "terraform_data.config_generation"
+                || (address.starts_with(POINTER_PREFIX) && address.ends_with(']')))
+                && is(&["delete", "create"]))
             || (address == "aws_ssm_parameter.config_generation" && is(&["forget", "create"])))
         {
             return Err(format!("unsafe targeted action for {address}").into());
@@ -1204,7 +1200,7 @@ fn state_configuration(
 ) -> Result<Configuration> {
     let resources = state_resources(state)?;
     let active = state_output(state, "config_parameter_reference")?;
-    let worker_reference = worker_reference(state, &resources)?;
+    let pointers = worker_pointers(state, &resources)?;
     let generation = &resource(&resources, "aws_ssm_parameter.config_generation")?["values"];
     let arn = string(generation, "arn")?;
     let (arn_prefix, _) = arn
@@ -1216,8 +1212,10 @@ fn state_configuration(
         .ok_or("invalid generation name")?;
     let namespace = format!("{arn_prefix}:parameter{name_prefix}/generations/*");
     validate_reference(active, &resources, state_output(state, "gang_toml")?)?;
-    if worker_reference != active {
-        validate_retained_worker_reference(worker_reference, &resources, name_prefix)?;
+    for (fleet, reference) in pointers.iter().flatten() {
+        if *reference != active {
+            validate_retained_worker_reference(reference, &resources, name_prefix, fleet)?;
+        }
     }
     let controller = if resources
         .iter()
@@ -1233,7 +1231,7 @@ fn state_configuration(
             &namespace,
         )?
     };
-    let workers = worker_access(&resources, config, worker_reference, &namespace)?;
+    let workers = worker_access(&resources, config, pointers.as_ref(), active, &namespace)?;
     Ok(Configuration {
         controller,
         workers,
@@ -1244,7 +1242,8 @@ fn state_configuration(
 fn worker_access(
     resources: &[&Value],
     config: &toml::Value,
-    worker_reference: &str,
+    pointers: Option<&BTreeMap<&str, &str>>,
+    active: &str,
     namespace: &str,
 ) -> Result<Vec<Access>> {
     let fleets = config
@@ -1265,12 +1264,13 @@ fn worker_access(
             serde_json::to_string(name)?
         );
         let template = resource(resources, &address)?;
+        let reference = fleet_reference(pointers, name, active)?;
         let mut access = instance_access(
             template,
             resources,
             "module.worker_fleet",
             "worker",
-            worker_reference,
+            reference,
         )?;
         validate_namespace(&mut access, namespace)?;
         workers.push(access);
@@ -1334,12 +1334,75 @@ fn is_uuid(id: &str) -> bool {
         })
 }
 
-/// A worker pointer that differs from the controller's selector names a retained generation whose
+/// Worker pointers keyed by fleet name. `None` is a module before the worker split, whose workers
+/// pin the controller selector. The pointer instances and the output map must describe one set.
+fn worker_pointers<'a>(
+    state: &'a Value,
+    resources: &[&Value],
+) -> Result<Option<BTreeMap<&'a str, &'a str>>> {
+    let instances: Vec<&str> = resources
+        .iter()
+        .filter_map(|r| r["address"].as_str())
+        .filter(|address| address.starts_with(POINTER_PREFIX))
+        .collect();
+    let output = &state["values"]["outputs"][WORKER_POINTERS_OUTPUT];
+    if instances.is_empty() && output.is_null() {
+        return Ok(None);
+    }
+    if instances.is_empty() || output.is_null() {
+        return Err("worker pointer resources and output disagree".into());
+    }
+    let map = output["value"]
+        .as_object()
+        .ok_or("worker pointer output is not a map")?;
+    if map.len() != instances.len() {
+        return Err("worker pointer output does not cover every pointer instance".into());
+    }
+    let mut pointers = BTreeMap::new();
+    for (fleet, reference) in map {
+        let reference = reference.as_str().ok_or("worker pointer is not a string")?;
+        let pointer = &resource(resources, &pointer_address(fleet)?)?["values"];
+        if string(pointer, "output")? != reference.trim_end_matches(":1") {
+            return Err(format!("worker pointer output disagrees for fleet {fleet}").into());
+        }
+        pointers.insert(fleet.as_str(), reference);
+    }
+    Ok(Some(pointers))
+}
+
+const POINTER_PREFIX: &str = "terraform_data.worker_generation[";
+const WORKER_POINTERS_OUTPUT: &str = "worker_config_parameter_references";
+
+fn pointer_address(fleet: &str) -> Result<String> {
+    Ok(format!(
+        "{POINTER_PREFIX}{}]",
+        serde_json::to_string(fleet)?
+    ))
+}
+
+/// The selector a fleet's launch template must pin: its own pointer, or the controller's selector
+/// for a module before the worker split.
+fn fleet_reference<'a>(
+    pointers: Option<&BTreeMap<&'a str, &'a str>>,
+    fleet: &str,
+    active: &'a str,
+) -> Result<&'a str> {
+    match pointers {
+        None => Ok(active),
+        Some(pointers) => pointers
+            .get(fleet)
+            .copied()
+            .ok_or_else(|| format!("missing worker pointer for fleet {fleet}").into()),
+    }
+}
+
+/// A fleet pointer that differs from the controller's selector names a retained generation whose
 /// bytes are not in state, so only its shape, namespace and recorded pointer can be checked here.
 fn validate_retained_worker_reference(
     reference: &str,
     resources: &[&Value],
     namespace: &str,
+    fleet: &str,
 ) -> Result<()> {
     let (name, version) = reference
         .rsplit_once(':')
@@ -1350,72 +1413,108 @@ fn validate_retained_worker_reference(
     if version.parse::<u64>()? != 1 || !is_uuid(id) || name_namespace != namespace {
         return Err("worker selector is not a version-one generation in the namespace".into());
     }
-    let pointer = &resource(resources, "terraform_data.worker_generation")?["values"];
+    let pointer = &resource(resources, &pointer_address(fleet)?)?["values"];
     if string(pointer, "output")? != name {
         return Err("worker pointer does not name the selected worker generation".into());
     }
     Ok(())
 }
 
-/// Modules before the worker split have neither the pointer resource nor its output and pin workers
-/// to the controller selector. The split is recognised by the pointer resource, and the output must
-/// agree with it, so a current module cannot silently lose its worker pointer.
-fn has_worker_pointer(state: &Value, resources: &[&Value]) -> Result<bool> {
-    let resource_exists = resources
-        .iter()
-        .any(|r| r["address"] == "terraform_data.worker_generation");
-    let output_exists = state["values"]["outputs"]
-        .get("worker_config_parameter_reference")
-        .is_some();
-    if resource_exists != output_exists {
-        return Err("worker pointer resource and output disagree".into());
+/// Whether the transition replaces one fleet's pointer (`delete`, `create`) or leaves it alone.
+fn pointer_replaced(transition: &Value, fleet: &str) -> Result<bool> {
+    let address = pointer_address(fleet)?;
+    let changes = transition["resource_changes"]
+        .as_array()
+        .ok_or("missing resource changes")?;
+    let mut matches = changes.iter().filter(|r| r["address"] == address.as_str());
+    let Some(change) = matches.next() else {
+        return Ok(false);
+    };
+    if matches.next().is_some() {
+        return Err("duplicate worker pointer transition".into());
     }
-    Ok(resource_exists)
-}
-
-fn worker_reference<'a>(state: &'a Value, resources: &[&Value]) -> Result<&'a str> {
-    if has_worker_pointer(state, resources)? {
-        return state_output(state, "worker_config_parameter_reference");
-    }
-    state_output(state, "config_parameter_reference")
-}
-
-/// The upgrade scenario changes `fleets`, a worker-read path, so the worker pointer moves with
-/// the controller generation in both states and the transition replaces it.
-fn validate_worker_pointer_follows_upgrade(evidence: &Evidence) -> Result<()> {
-    let split = has_worker_pointer(&evidence.seed, &state_resources(&evidence.seed)?)?;
-    if split != has_worker_pointer(&evidence.promote, &state_resources(&evidence.promote)?)? {
-        return Err("worker pointer appears or disappears across the upgrade".into());
-    }
-    if !split {
-        return Ok(());
-    }
-    for state in [&evidence.seed, &evidence.promote] {
-        if state_output(state, "worker_config_parameter_reference")?
-            != state_output(state, "config_parameter_reference")?
+    match change["change"]["actions"].as_array() {
+        Some(actions)
+            if actions
+                .iter()
+                .map(Value::as_str)
+                .eq([Some("delete"), Some("create")]) =>
         {
-            return Err("worker pointer lags a worker-read configuration change".into());
+            Ok(true)
         }
+        Some(actions) if actions.iter().map(Value::as_str).eq([Some("no-op")]) => Ok(false),
+        _ => Err(format!("unexpected worker pointer transition for fleet {fleet}").into()),
     }
-    if !has_actions(
-        &evidence.transition,
-        "terraform_data.worker_generation",
-        &["delete", "create"],
-    )? {
-        return Err("worker-read configuration change does not replace the worker pointer".into());
+}
+
+/// Checks each fleet's pointer across an upgrade. A pointer whose fleet the transition replaces
+/// must move to the promoted controller selector; every other pointer must stay where it was. So a
+/// controller-only change (such as `max_instances`) rolls no worker, and a worker-read change rolls
+/// exactly its own fleet.
+fn validate_pointer_transition(
+    before: &BTreeMap<&str, &str>,
+    after: &BTreeMap<&str, &str>,
+    promoted_controller: &str,
+    transition: &Value,
+) -> Result<()> {
+    if before.keys().ne(after.keys()) {
+        return Err("worker pointer fleets change across the upgrade".into());
+    }
+    for (fleet, old) in before {
+        let new = after[fleet];
+        let expected = if pointer_replaced(transition, fleet)? {
+            promoted_controller
+        } else {
+            *old
+        };
+        if new != expected {
+            return Err(
+                format!("worker pointer for fleet {fleet} did not follow its change").into(),
+            );
+        }
     }
     Ok(())
 }
 
-/// The migration bootstrap changes only controller-read configuration, so the worker pointer
-/// keeps the baseline generation and must not follow the controller's new one.
-fn validate_worker_pointer_unchanged(baseline: &Value, applied: &Value) -> Result<()> {
-    let pinned = state_output(baseline, "worker_config_parameter_reference")?;
-    if pinned != state_output(baseline, "config_parameter_reference")?
-        || pinned != state_output(applied, "worker_config_parameter_reference")?
-        || pinned == state_output(applied, "config_parameter_reference")?
-    {
-        return Err("controller-only migration moved the worker pointer".into());
+/// A first apply pins every fleet's pointer to the generation it just created.
+fn validate_first_apply_pointers(state: &Value) -> Result<()> {
+    let controller = state_output(state, "config_parameter_reference")?;
+    let pointers = worker_pointers(state, &state_resources(state)?)?
+        .ok_or("first apply has no worker pointers")?;
+    if pointers.values().any(|reference| *reference != controller) {
+        return Err("first apply does not pin workers to its generation".into());
+    }
+    Ok(())
+}
+
+fn validate_worker_pointer_follows_upgrade(evidence: &Evidence) -> Result<()> {
+    let before = worker_pointers(&evidence.seed, &state_resources(&evidence.seed)?)?;
+    let after = worker_pointers(&evidence.promote, &state_resources(&evidence.promote)?)?;
+    match (before, after) {
+        (None, None) => Ok(()),
+        (Some(before), Some(after)) => {
+            validate_first_apply_pointers(&evidence.seed)?;
+            validate_pointer_transition(
+                &before,
+                &after,
+                state_output(&evidence.promote, "config_parameter_reference")?,
+                &evidence.transition,
+            )
+        }
+        _ => Err("worker pointers appear or disappear across the upgrade".into()),
+    }
+}
+
+/// The migration bootstrap and handoff change only controller-read configuration, so every fleet
+/// pointer keeps its baseline generation and must not follow the controller's new one.
+fn validate_pointers_stay_put(baseline: &Value, applied: &Value) -> Result<()> {
+    let base = worker_pointers(baseline, &state_resources(baseline)?)?
+        .ok_or("migration baseline has no worker pointers")?;
+    let now = worker_pointers(applied, &state_resources(applied)?)?
+        .ok_or("migration state has no worker pointers")?;
+    let controller = state_output(applied, "config_parameter_reference")?;
+    if base.keys().ne(now.keys()) || base != now || now.values().any(|r| *r == controller) {
+        return Err("controller-only migration moved a worker pointer".into());
     }
     Ok(())
 }
@@ -2263,12 +2362,9 @@ mod tests {
             false,
         );
         let promote = state(gang, unrelated, true);
-        let changes = vec![
-            json!({"address":"aws_ssm_parameter.config_generation",
-            "change":{"actions":["forget","create"]}}),
-            json!({"address":"terraform_data.worker_generation",
-            "change":{"actions":["delete","create"]}}),
-        ];
+        // A max_instances change is controller-only: the fleet pointer is not in the transition.
+        let changes = vec![json!({"address":"aws_ssm_parameter.config_generation",
+            "change":{"actions":["forget","create"]}})];
         let retention = json!({"resource_changes":[{
             "address":"aws_ssm_parameter.config_generation",
             "change":{"actions":["forget", "create"]}
@@ -2342,11 +2438,14 @@ mod tests {
             "11111111-1111-4111-8111-111111111111"
         };
         let active = format!("{prefix}/generations/{id}:1");
+        // The upgrade changes only controller-read fields, so the fleet pointer keeps the seed generation.
+        let seed_id = "11111111-1111-4111-8111-111111111111";
+        let worker_pointer = format!("{prefix}/generations/{seed_id}:1");
         let mut resources = vec![
             json!({"address":"aws_ssm_parameter.config_generation","type":"aws_ssm_parameter","mode":"managed",
                 "values":{"name":format!("{prefix}/generations/{id}"),"arn":format!("{arn}/generations/{id}"),"version":1,"value":gang,"overwrite":false}}),
             json!({"address":"terraform_data.config_generation","type":"terraform_data","values":{"id":id}}),
-            json!({"address":"terraform_data.worker_generation","type":"terraform_data","values":{"id":"worker","output":format!("{prefix}/generations/{id}")}}),
+            json!({"address":"terraform_data.worker_generation[\"gang-worker-x86-64\"]","type":"terraform_data","values":{"id":"worker","output":format!("{prefix}/generations/{seed_id}")}}),
         ];
         if unrelated {
             resources.push(json!({"address":"aws_ssm_parameter.config","type":"aws_ssm_parameter","mode":"managed",
@@ -2361,9 +2460,14 @@ mod tests {
             ),
         ] {
             let profile = format!("arn:aws:iam::000000000000:instance-profile/{role}");
+            let selector = if role == "worker" {
+                &worker_pointer
+            } else {
+                &active
+            };
             resources.push(json!({"address":format!("{module}.aws_launch_template.{template}"),
                 "type":"aws_launch_template","values":{
-                    "user_data":base64::engine::general_purpose::STANDARD.encode(format!("{role} {active}\n# config digest")),
+                    "user_data":base64::engine::general_purpose::STANDARD.encode(format!("{role} {selector}\n# config digest")),
                     "iam_instance_profile":[{"arn":profile}]
                 }}));
             resources.push(json!({"address":format!("{module}.module.instance_role.aws_iam_instance_profile.this"),
@@ -2380,7 +2484,7 @@ mod tests {
         }
         let outputs = json!({"gang_toml":{"value":gang},
             "config_parameter_reference":{"value":active},
-            "worker_config_parameter_reference":{"value":active}});
+            "worker_config_parameter_references":{"value":{"gang-worker-x86-64":worker_pointer}}});
         json!({"values":{"outputs":outputs,"root_module":{"resources":resources}}})
     }
 
@@ -2556,6 +2660,23 @@ mod tests {
         }
     }
 
+    /// Moves the single fleet pointer of a migration state, which a controller-only bootstrap must not do.
+    fn move_fleet_pointer(state: &mut Value, reference: &str) {
+        state["values"]["outputs"]["worker_config_parameter_references"]["value"]["gang-worker-x86-64"] =
+            json!(reference);
+        let pointer = state["values"]["root_module"]["resources"]
+            .as_array_mut()
+            .expect("resources")
+            .iter_mut()
+            .find(|r| {
+                r["address"]
+                    .as_str()
+                    .is_some_and(|a| a.starts_with(POINTER_PREFIX))
+            })
+            .expect("pointer");
+        pointer["values"]["output"] = json!(reference.trim_end_matches(":1"));
+    }
+
     #[test]
     fn migration_requires_applied_states_and_post_apply_convergence() {
         let config = |value| {
@@ -2568,10 +2689,15 @@ mod tests {
         let asg = json!({"address":"module.controller.aws_autoscaling_group.capacity[0]"});
         let old_generation = "/gang/gang.toml/generations/old:1";
         let new_generation = "/gang/gang.toml/generations/new:1";
-        let state = |resources: Vec<Value>, controller: &str, worker: &str| {
+        let state = |mut resources: Vec<Value>, controller: &str, worker: &str| {
+            let pointer = worker.trim_end_matches(":1");
+            resources.push(
+                json!({"address":"terraform_data.worker_generation[\"gang-worker-x86-64\"]",
+                "type":"terraform_data","values":{"output":pointer}}),
+            );
             json!({"values":{"outputs":{
                 "config_parameter_reference":{"value":controller},
-                "worker_config_parameter_reference":{"value":worker}
+                "worker_config_parameter_references":{"value":{"gang-worker-x86-64":worker}}
             },"root_module":{"resources":resources}}})
         };
         let config_change = |actions| {
@@ -2639,8 +2765,7 @@ mod tests {
         assert!(validate_migration_payloads(&unchanged, "new", false).is_err());
         for index in [2, 5, 8] {
             let mut moved = payloads.clone();
-            moved[index].as_mut().expect("state")["values"]["outputs"]["worker_config_parameter_reference"]
-                ["value"] = json!(new_generation);
+            move_fleet_pointer(moved[index].as_mut().expect("state"), new_generation);
             assert!(
                 validate_migration_payloads(&moved, "new", false).is_err(),
                 "controller-only bootstrap moved the worker pointer at payload {index}"
@@ -2650,18 +2775,13 @@ mod tests {
         assert!(validate_migration_payloads(&payloads, "new", false).is_err());
     }
 
-    const WORKER_TEMPLATE: &str =
-        "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]";
-    const CONTROLLER_TEMPLATE: &str = "module.controller.aws_launch_template.controller[0]";
+    const FLEET: &str = "gang-worker-x86-64";
+    const OTHER_FLEET: &str = "gang-worker-other";
+    const SEED_NAME: &str = "/gang/gang.toml/generations/11111111-1111-4111-8111-111111111111";
+    const PROMOTED_NAME: &str = "/gang/gang.toml/generations/22222222-2222-4222-8222-222222222222";
 
-    /// Pins every worker to `selector` and makes the worker pointer name the same generation.
-    fn pin_workers(evidence: &mut Evidence, selector: &str) {
-        let name = selector.split_once(':').map_or(selector, |(name, _)| name);
-        evidence.promote["values"]["outputs"]["worker_config_parameter_reference"]["value"] =
-            json!(selector);
-        applied_resource(evidence, "terraform_data.worker_generation")["values"]["output"] =
-            json!(name);
-        pin_template(evidence, WORKER_TEMPLATE, "worker", selector);
+    fn fleet_template(fleet: &str) -> String {
+        format!("module.worker_fleet.aws_launch_template.this[\"{fleet}\"]")
     }
 
     fn pin_template(evidence: &mut Evidence, address: &str, role: &str, selector: &str) {
@@ -2670,66 +2790,134 @@ mod tests {
         applied_resource(evidence, address)["values"]["user_data"] = json!(user_data);
     }
 
-    fn promoted_configuration(evidence: &Evidence) -> Result<Configuration> {
-        let config = toml::from_str(state_output(&evidence.promote, "gang_toml")?)?;
+    /// Points the fleet pointer instance and its map entry at `reference`, as `OpenTofu` records it.
+    fn set_fleet_pointer(evidence: &mut Evidence, fleet: &str, name: &str) {
+        evidence.promote["values"]["outputs"]["worker_config_parameter_references"]["value"]
+            [fleet] = json!(format!("{name}:1"));
+        applied_resource(evidence, &pointer_address(fleet).expect("address"))["values"]["output"] =
+            json!(name);
+    }
+
+    fn promoted_configuration(evidence: &Evidence, fleets: &str) -> Result<Configuration> {
+        let config: toml::Value = toml::from_str(fleets)?;
         state_configuration(&evidence.promote, &config, true)
     }
 
-    fn seed_selector(evidence: &Evidence) -> String {
-        state_output(&evidence.seed, "config_parameter_reference")
-            .expect("seed selector")
-            .to_owned()
+    fn fleets_toml(names: &[&str]) -> String {
+        let mut toml = String::new();
+        for name in names {
+            let _ = write!(toml, "[[fleets]]\nname = \"{name}\"\n");
+        }
+        toml
+    }
+
+    /// The promoted state with a second worker fleet whose template and pointer mirror the first.
+    fn two_fleet_evidence() -> Evidence {
+        let mut evidence = evidence(false);
+        let first = fleet_template(FLEET);
+        let other = fleet_template(OTHER_FLEET);
+        let mut template = applied_resource(&mut evidence, &first).clone();
+        template["address"] = json!(other);
+        let mut pointer =
+            applied_resource(&mut evidence, &pointer_address(FLEET).expect("address")).clone();
+        pointer["address"] = json!(pointer_address(OTHER_FLEET).expect("address"));
+        let resources = applied_resources(&mut evidence);
+        resources.push(template);
+        resources.push(pointer);
+        evidence.promote["values"]["outputs"]["worker_config_parameter_references"]["value"]
+            [OTHER_FLEET] = json!(format!("{SEED_NAME}:1"));
+        evidence
+    }
+
+    fn two_fleets() -> String {
+        fleets_toml(&[FLEET, OTHER_FLEET])
     }
 
     #[test]
-    fn worker_pointer_may_retain_an_older_generation_only_when_it_names_it() {
-        let mut evidence = evidence(false);
-        let retained = seed_selector(&evidence);
-        pin_workers(&mut evidence, &retained);
-        let configuration = promoted_configuration(&evidence).expect("retained worker pin");
-        assert_eq!(configuration.workers[0].reference, retained);
-        assert_ne!(
-            configuration.controller.reference, configuration.workers[0].reference,
-            "controller-only change keeps workers on the retained generation"
+    fn fleet_template_must_pin_its_own_fleet_pointer() {
+        let mut evidence = two_fleet_evidence();
+        set_fleet_pointer(&mut evidence, FLEET, SEED_NAME);
+        set_fleet_pointer(&mut evidence, OTHER_FLEET, PROMOTED_NAME);
+        pin_template(
+            &mut evidence,
+            &fleet_template(FLEET),
+            "worker",
+            &format!("{SEED_NAME}:1"),
         );
-        let promoted = state_output(&evidence.promote, "config_parameter_reference")
-            .expect("promoted")
-            .to_owned();
-        let promoted_name = promoted
-            .split_once(':')
-            .map_or(promoted.as_str(), |(n, _)| n);
-        applied_resource(&mut evidence, "terraform_data.worker_generation")["values"]["output"] =
-            json!(promoted_name);
-        assert!(promoted_configuration(&evidence).is_err());
+        pin_template(
+            &mut evidence,
+            &fleet_template(OTHER_FLEET),
+            "worker",
+            &format!("{PROMOTED_NAME}:1"),
+        );
+        let configuration = promoted_configuration(&evidence, &two_fleets()).expect("own pins");
+        assert_eq!(configuration.workers[0].reference, format!("{SEED_NAME}:1"));
+        assert_eq!(
+            configuration.workers[1].reference,
+            format!("{PROMOTED_NAME}:1")
+        );
+
+        pin_template(
+            &mut evidence,
+            &fleet_template(OTHER_FLEET),
+            "worker",
+            &format!("{SEED_NAME}:1"),
+        );
+        assert!(
+            promoted_configuration(&evidence, &two_fleets()).is_err(),
+            "fleet B's template must not pin fleet A's reference"
+        );
     }
 
     #[test]
-    fn worker_template_must_pin_the_worker_pointer() {
+    fn worker_template_must_pin_its_fleet_pointer_not_the_controller() {
         let mut evidence = evidence(false);
-        let retained = seed_selector(&evidence);
-        pin_workers(&mut evidence, &retained);
-        let active = state_output(&evidence.promote, "config_parameter_reference")
-            .expect("promoted")
-            .to_owned();
-        pin_template(&mut evidence, WORKER_TEMPLATE, "worker", &active);
-        assert!(promoted_configuration(&evidence).is_err());
+        set_fleet_pointer(&mut evidence, FLEET, SEED_NAME);
+        pin_template(
+            &mut evidence,
+            &fleet_template(FLEET),
+            "worker",
+            &format!("{PROMOTED_NAME}:1"),
+        );
+        assert!(promoted_configuration(&evidence, &fleets_toml(&[FLEET])).is_err());
     }
 
     #[test]
     fn controller_template_must_pin_the_controller_selector() {
         let mut evidence = evidence(false);
-        let retained = seed_selector(&evidence);
-        pin_template(&mut evidence, CONTROLLER_TEMPLATE, "controller", &retained);
-        assert!(promoted_configuration(&evidence).is_err());
+        set_fleet_pointer(&mut evidence, FLEET, SEED_NAME);
+        pin_template(
+            &mut evidence,
+            "module.controller.aws_launch_template.controller[0]",
+            "controller",
+            &format!("{SEED_NAME}:1"),
+        );
+        assert!(configuration_from(&evidence).is_err());
     }
 
     #[test]
-    fn worker_generation_replacement_requires_delete_then_create() {
+    fn retained_fleet_pointer_must_name_its_own_generation() {
+        let mut evidence = evidence(false);
+        set_fleet_pointer(&mut evidence, FLEET, SEED_NAME);
+        pin_template(
+            &mut evidence,
+            &fleet_template(FLEET),
+            "worker",
+            &format!("{SEED_NAME}:1"),
+        );
+        assert!(promoted_configuration(&evidence, &fleets_toml(&[FLEET])).is_ok());
+        applied_resource(&mut evidence, &pointer_address(FLEET).expect("address"))["values"]["output"] =
+            json!(PROMOTED_NAME);
+        assert!(promoted_configuration(&evidence, &fleets_toml(&[FLEET])).is_err());
+    }
+
+    #[test]
+    fn fleet_pointer_replacement_requires_delete_then_create_per_instance() {
         let plan = |actions: Value| {
             json!({"resource_changes":[
                 {"address":"aws_ssm_parameter.config_generation","mode":"managed",
                  "change":{"actions":["no-op"],"after":{"value":"config"},"after_unknown":{}}},
-                {"address":"terraform_data.worker_generation","mode":"managed","change":{"actions":actions}}
+                {"address":pointer_address(FLEET).expect("address"),"mode":"managed","change":{"actions":actions}}
             ]})
         };
         assert!(validate_target_plan(&plan(json!(["delete", "create"])), "config", false).is_ok());
@@ -2737,19 +2925,37 @@ mod tests {
         assert!(validate_target_plan(&plan(json!(["update"])), "config", false).is_err());
     }
 
-    #[test]
-    fn worker_read_upgrade_must_replace_the_worker_pointer() {
-        let mut evidence = evidence(false);
-        let change = evidence.transition["resource_changes"]
-            .as_array_mut()
-            .expect("transition changes")
-            .iter_mut()
-            .find(|change| change["address"] == "terraform_data.worker_generation")
-            .expect("worker pointer change");
-        change["change"]["actions"] = json!(["no-op"]);
-        assert!(configuration_from(&evidence).is_err());
+    fn transition_replacing(fleets: &[&str]) -> Value {
+        let changes: Vec<Value> = fleets
+            .iter()
+            .map(|fleet| {
+                json!({"address":pointer_address(fleet).expect("address"),
+                       "change":{"actions":["delete","create"]}})
+            })
+            .collect();
+        json!({"resource_changes": changes})
     }
 
+    #[test]
+    fn fleet_pointer_follows_only_its_own_worker_read_change() {
+        let seed = format!("{SEED_NAME}:1");
+        let promoted = format!("{PROMOTED_NAME}:1");
+        let before = BTreeMap::from([(FLEET, seed.as_str()), (OTHER_FLEET, seed.as_str())]);
+        let transition = transition_replacing(&[OTHER_FLEET]);
+        let follows = BTreeMap::from([(FLEET, seed.as_str()), (OTHER_FLEET, promoted.as_str())]);
+        let lagging = BTreeMap::from([(FLEET, seed.as_str()), (OTHER_FLEET, seed.as_str())]);
+        let moved_unchanged =
+            BTreeMap::from([(FLEET, promoted.as_str()), (OTHER_FLEET, promoted.as_str())]);
+        assert!(validate_pointer_transition(&before, &follows, &promoted, &transition).is_ok());
+        assert!(
+            validate_pointer_transition(&before, &lagging, &promoted, &transition).is_err(),
+            "a fleet whose own worker-read fields changed must not keep its old pointer"
+        );
+        assert!(
+            validate_pointer_transition(&before, &moved_unchanged, &promoted, &transition).is_err(),
+            "a fleet whose fields did not change must not move its pointer"
+        );
+    }
     #[test]
     fn pre_split_release_pins_workers_to_its_controller_selector() {
         let mut evidence = evidence(false);
@@ -2757,16 +2963,30 @@ mod tests {
             state["values"]["outputs"]
                 .as_object_mut()
                 .expect("outputs")
-                .remove("worker_config_parameter_reference");
+                .remove("worker_config_parameter_references");
             state["values"]["root_module"]["resources"]
                 .as_array_mut()
                 .expect("resources")
-                .retain(|r| r["address"] != "terraform_data.worker_generation");
+                .retain(|r| {
+                    !r["address"]
+                        .as_str()
+                        .is_some_and(|a| a.starts_with(POINTER_PREFIX))
+                });
         }
         evidence.transition["resource_changes"]
             .as_array_mut()
             .expect("transition changes")
-            .retain(|c| c["address"] != "terraform_data.worker_generation");
+            .retain(|c| {
+                !c["address"]
+                    .as_str()
+                    .is_some_and(|a| a.starts_with(POINTER_PREFIX))
+            });
+        pin_template(
+            &mut evidence,
+            &fleet_template(FLEET),
+            "worker",
+            &format!("{PROMOTED_NAME}:1"),
+        );
         let configuration = configuration_from(&evidence).expect("pre-split release");
         assert_eq!(
             configuration.workers[0].reference,
@@ -2776,7 +2996,7 @@ mod tests {
         half_split.promote["values"]["outputs"]
             .as_object_mut()
             .expect("outputs")
-            .remove("worker_config_parameter_reference");
+            .remove("worker_config_parameter_references");
         assert!(configuration_from(&half_split).is_err());
     }
 
@@ -2808,8 +3028,8 @@ mod tests {
         );
         assert_eq!(fixture.configuration.controller.readable_resources.len(), 1);
         assert_eq!(
-            fixture.configuration.controller.reference,
-            fixture.configuration.workers[0].reference
+            fixture.configuration.workers[0].reference,
+            fixture.seed.configuration.controller.reference,
         );
         let old = extract(&stream(GANG), "local".into()).expect("historical fixture");
         let old = serde_json::to_value(old.controller).expect("historical JSON");
@@ -3046,6 +3266,11 @@ mod tests {
             }
             assert_eq!(fixture.configuration.workers.len(), 1);
             assert_eq!(
+                fixture.configuration.workers[0].reference,
+                fixture.seed.configuration.controller.reference,
+                "a controller-only upgrade leaves the fleet on its retained generation"
+            );
+            assert_ne!(
                 fixture.configuration.controller.reference,
                 fixture.configuration.workers[0].reference
             );
@@ -3228,6 +3453,18 @@ mod tests {
         let mut template = applied_resource(&mut evidence, address).clone();
         template["address"] = json!("module.worker_fleet.aws_launch_template.this[\"other\"]");
         applied_resources(&mut evidence).push(template);
+        let seed_name = "/gang/gang.toml/generations/11111111-1111-4111-8111-111111111111";
+        for state in [&mut evidence.seed, &mut evidence.promote] {
+            state["values"]["root_module"]["resources"]
+                .as_array_mut()
+                .expect("resources")
+                .push(
+                    json!({"address": pointer_address("other").expect("address"),
+                    "type": "terraform_data", "values": {"output": seed_name}}),
+                );
+            state["values"]["outputs"]["worker_config_parameter_references"]["value"]["other"] =
+                json!(format!("{seed_name}:1"));
+        }
         assert_eq!(
             configuration(&evidence, &config)
                 .expect("two workers")
