@@ -1511,9 +1511,7 @@ mod tests {
 
         stage_upgrade_test(&root, &template, &manifest).unwrap();
         let staged = fs::read_to_string(root.join(TEST)).unwrap();
-        assert!(
-            staged.contains("release_tag = \"v0.3.9\"\n  controller_image_digest = \"sha256:")
-        );
+        assert!(staged.contains("release_tag = \"v0.3.9\"\n  controller_image_digest = \"sha256:"));
     }
 
     fn plan(gang: &str) -> Value {
@@ -1781,7 +1779,6 @@ mod tests {
         }
         events
     }
-
 
     #[test]
     fn extracts_ecs_service_and_execution_role_evidence() {
