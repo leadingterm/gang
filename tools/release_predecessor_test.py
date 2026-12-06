@@ -1,4 +1,3 @@
-import hashlib
 import json
 import tempfile
 import unittest
@@ -54,20 +53,15 @@ class PredecessorTest(unittest.TestCase):
             check(pin, TAG, "v0.4.10")
             check(pin, TAG, "v0.4.10-rc.1")
 
-    def test_only_existing_bootstrap_can_lack_published_fixture(self):
+    def test_predecessor_without_published_fixture_fails_closed(self):
         with tempfile.TemporaryDirectory() as scratch:
             pin = Path(scratch) / "predecessor.json"
-            local = pin.with_name(f"{TAG}-fixture.json")
-            local.write_bytes(b"immutable fixture")
-            digest = hashlib.sha256(local.read_bytes()).hexdigest()
-            pin.write_text(json.dumps({"tag": TAG, "fixture": digest, "bootstrap": local.name}))
-            legacy_sums = SUMS.replace("gang-upgrade-fixture.json", "other")
-            prepare(pin, TAG, legacy_sums)
+            prepare(pin, "v0.4.8", SUMS)
             with self.assertRaisesRegex(ValueError, "gang-upgrade-fixture.json"):
-                prepare(pin, "v0.4.10", legacy_sums)
-            local.write_bytes(b"unexpected fixture")
-            with self.assertRaisesRegex(ValueError, "digest does not match"):
-                check(pin, TAG)
-            prepare(pin, "v0.4.10", SUMS)
-            check(pin, "v0.4.10")
-            self.assertNotIn("bootstrap", json.loads(pin.read_text()))
+                prepare(pin, TAG, SUMS.replace("gang-upgrade-fixture.json", "other"))
+            check(pin, "v0.4.8")
+            data = json.loads(pin.read_text())
+            del data["fixture"]
+            pin.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "pins no valid gang-upgrade-fixture.json"):
+                check(pin, "v0.4.8")

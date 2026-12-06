@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use crate::errors::{E2eError, Result};
 use crate::issuer::{TestIssuer, TokenSpec};
 
-pub(crate) const LEGACY: &str = "i-00000000000000001";
+pub(crate) const PREVIOUS: &str = "i-00000000000000001";
 pub(crate) const CURRENT: &str = "i-00000000000000002";
 const ACCOUNT: &str = "000000000000";
 const SECRET: &str = "qualification-instance-secret";
@@ -96,7 +96,7 @@ impl Fleet {
     ) -> Result<Self> {
         let mut members = BTreeMap::new();
         let version = if matches!(mode, Mode::Replace) { 1 } else { 2 };
-        members.insert(LEGACY, member(issuer, LEGACY, version)?);
+        members.insert(PREVIOUS, member(issuer, PREVIOUS, version)?);
         if matches!(mode, Mode::Replace) {
             members.insert(CURRENT, member(issuer, CURRENT, 2)?);
             for member in members.values_mut() {
@@ -188,7 +188,7 @@ impl Fleet {
             )));
         }
         if matches!(inventory.mode, Mode::Replace)
-            && inventory.protection_batches != [vec![LEGACY.to_owned(), CURRENT.to_owned()]]
+            && inventory.protection_batches != [vec![PREVIOUS.to_owned(), CURRENT.to_owned()]]
         {
             return Err(E2eError::system(format!(
                 "expected one batch re-protecting both existing workers, got {:?}",
@@ -332,13 +332,13 @@ impl Inventory {
                 String::new()
             }
             "CreateTags"
-                if value("ResourceId.1") == Some(LEGACY)
+                if value("ResourceId.1") == Some(PREVIOUS)
                     && value("Tag.1.Key") == Some("gang-retirement")
                     && value("Tag.1.Value") == Some("authorized") =>
             {
                 self.members
-                    .get_mut(LEGACY)
-                    .ok_or("unknown legacy worker")?
+                    .get_mut(PREVIOUS)
+                    .ok_or("unknown N-1 worker")?
                     .marked = true;
                 self.mutations.push("mark");
                 return Ok(format!(
@@ -347,15 +347,15 @@ impl Inventory {
             }
             "DetachInstances"
                 if value("AutoScalingGroupName") == Some(group)
-                    && value("InstanceIds.member.1") == Some(LEGACY) =>
+                    && value("InstanceIds.member.1") == Some(PREVIOUS) =>
             {
                 self.detach(value("ShouldDecrementDesiredCapacity"))?;
                 "<Activities/>".into()
             }
-            "TerminateInstances" if value("InstanceId.1") == Some(LEGACY) => {
+            "TerminateInstances" if value("InstanceId.1") == Some(PREVIOUS) => {
                 self.terminate()?;
                 return Ok(format!(
-                    "<TerminateInstancesResponse xmlns=\"{EC2}\"><instancesSet><item><instanceId>{LEGACY}</instanceId><currentState><code>48</code><name>terminated</name></currentState></item></instancesSet></TerminateInstancesResponse>"
+                    "<TerminateInstancesResponse xmlns=\"{EC2}\"><instancesSet><item><instanceId>{PREVIOUS}</instanceId><currentState><code>48</code><name>terminated</name></currentState></item></instancesSet></TerminateInstancesResponse>"
                 ));
             }
             _ => return Err("unexpected provider operation or parameters"),
@@ -386,12 +386,9 @@ impl Inventory {
         if decrement_parameter != Some(if decrement { "true" } else { "false" }) {
             return Err("wrong decrement for retirement mode");
         }
-        let member = self
-            .members
-            .get_mut(LEGACY)
-            .ok_or("unknown legacy worker")?;
+        let member = self.members.get_mut(PREVIOUS).ok_or("unknown N-1 worker")?;
         if member.membership != Membership::Attached || !member.marked || !member.protected {
-            return Err("expected protected, marked, attached legacy worker");
+            return Err("expected protected, marked, attached N-1 worker");
         }
         member.membership = Membership::Detached;
         self.desired -= u32::from(decrement);
@@ -400,21 +397,15 @@ impl Inventory {
     }
 
     fn terminate(&mut self) -> Result<(), &'static str> {
-        let member = self
-            .members
-            .get_mut(LEGACY)
-            .ok_or("unknown legacy worker")?;
+        let member = self.members.get_mut(PREVIOUS).ok_or("unknown N-1 worker")?;
         if member.membership != Membership::Detached || !member.marked {
-            return Err("legacy worker is not eligible for EC2 termination");
+            return Err("N-1 worker is not eligible for EC2 termination");
         }
         pidfd_send_signal(
-            member
-                .process
-                .as_ref()
-                .ok_or("legacy process not recorded")?,
+            member.process.as_ref().ok_or("N-1 process not recorded")?,
             Signal::TERM,
         )
-        .map_err(|_| "cannot terminate the legacy process")?;
+        .map_err(|_| "cannot terminate the N-1 process")?;
         member.membership = Membership::Terminated;
         self.mutations.push("terminate");
         Ok(())

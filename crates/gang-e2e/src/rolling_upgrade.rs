@@ -44,7 +44,7 @@ const PROBES: [Probe; 8] = [
     Probe::ControllerLoss7,
 ];
 
-fn version(binary: &Path, timeout: Duration) -> Result<String> {
+pub(crate) fn version(binary: &Path, timeout: Duration) -> Result<String> {
     let mut command = Command::new(binary);
     command.arg("--version");
     let output = process::run(command, None, timeout)?;
@@ -1196,7 +1196,7 @@ pub(crate) fn rolling_upgrade<'a>(
 ) -> Result<Vec<Check>> {
     #[cfg(target_os = "linux")]
     let retirement = if std::env::var("GANG_E2E_N1_RETIREMENT").as_deref() == Ok("1") {
-        crate::legacy_retirement::qualify(invocation, variant, issuer)?
+        crate::n1_retirement::qualify(invocation, variant, issuer)?
     } else {
         Vec::new()
     };

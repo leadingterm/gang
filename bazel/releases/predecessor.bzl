@@ -13,11 +13,7 @@ def _predecessor_impl(ctx):
         ctx.file("BUILD.bazel", 'exports_files(["gang"])\n')
         return ctx.repo_metadata(reproducible = True)
 
-    bootstrap = pin.get("bootstrap")
-    if bootstrap != None:
-        url = "file://" + str(ctx.path(Label("//bazel/releases:" + bootstrap)))
-    else:
-        url = "https://github.com/leadingterm/gang/releases/download/{}/gang-upgrade-fixture.json".format(tag)
+    url = "https://github.com/leadingterm/gang/releases/download/{}/gang-upgrade-fixture.json".format(tag)
     ctx.download(url = url, output = "gang-upgrade-fixture.json", sha256 = pin["fixture"])
     ctx.file("BUILD.bazel", 'exports_files(["gang-upgrade-fixture.json"])\n')
     return ctx.repo_metadata(reproducible = True)

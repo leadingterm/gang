@@ -1,5 +1,5 @@
 {
-  "checksum": "f753ffb61a6d3908ceb3855a8cfb582a46610d3c37ba45c83a7ab45114618230",
+  "checksum": "879e88c2a9708e293b878ae2b0cdd99131c83824b2073498d95a679a8b2b53fd",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -9859,9 +9859,9 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "gang-authn 0.4.10": {
+    "gang-authn 0.4.11": {
       "name": "gang-authn",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -9934,7 +9934,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -9942,9 +9942,9 @@
       ],
       "license_file": null
     },
-    "gang-aws 0.4.10": {
+    "gang-aws 0.4.11": {
       "name": "gang-aws",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -10117,7 +10117,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10125,9 +10125,9 @@
       ],
       "license_file": null
     },
-    "gang-aws-sdk 0.4.10": {
+    "gang-aws-sdk 0.4.11": {
       "name": "gang-aws-sdk",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -10196,7 +10196,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10204,9 +10204,9 @@
       ],
       "license_file": null
     },
-    "gang-bindings 0.4.10": {
+    "gang-bindings 0.4.11": {
       "name": "gang-bindings",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [],
@@ -10237,7 +10237,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10245,9 +10245,9 @@
       ],
       "license_file": null
     },
-    "gang-bwrap 0.4.10": {
+    "gang-bwrap 0.4.11": {
       "name": "gang-bwrap",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -10312,7 +10312,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10320,9 +10320,9 @@
       ],
       "license_file": null
     },
-    "gang-cas 0.4.10": {
+    "gang-cas 0.4.11": {
       "name": "gang-cas",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -10415,7 +10415,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10423,9 +10423,9 @@
       ],
       "license_file": null
     },
-    "gang-cgroup 0.4.10": {
+    "gang-cgroup 0.4.11": {
       "name": "gang-cgroup",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -10490,7 +10490,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10498,9 +10498,9 @@
       ],
       "license_file": null
     },
-    "gang-client 0.4.10": {
+    "gang-client 0.4.11": {
       "name": "gang-client",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -10601,7 +10601,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10609,9 +10609,9 @@
       ],
       "license_file": null
     },
-    "gang-clock 0.4.10": {
+    "gang-clock 0.4.11": {
       "name": "gang-clock",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -10672,7 +10672,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10680,9 +10680,9 @@
       ],
       "license_file": null
     },
-    "gang-config 0.4.10": {
+    "gang-config 0.4.11": {
       "name": "gang-config",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -10739,7 +10739,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10747,9 +10747,9 @@
       ],
       "license_file": null
     },
-    "gang-deploy 0.4.10": {
+    "gang-deploy 0.4.11": {
       "name": "gang-deploy",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -10805,7 +10805,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10813,9 +10813,9 @@
       ],
       "license_file": null
     },
-    "gang-dynamodb 0.4.10": {
+    "gang-dynamodb 0.4.11": {
       "name": "gang-dynamodb",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -10898,7 +10898,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -10906,9 +10906,9 @@
       ],
       "license_file": null
     },
-    "gang-e2e 0.4.10": {
+    "gang-e2e 0.4.11": {
       "name": "gang-e2e",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11085,7 +11085,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11093,9 +11093,9 @@
       ],
       "license_file": null
     },
-    "gang-embed 0.4.10": {
+    "gang-embed 0.4.11": {
       "name": "gang-embed",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11144,7 +11144,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11152,9 +11152,9 @@
       ],
       "license_file": null
     },
-    "gang-engine 0.4.10": {
+    "gang-engine 0.4.11": {
       "name": "gang-engine",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11299,7 +11299,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11307,9 +11307,9 @@
       ],
       "license_file": null
     },
-    "gang-exec 0.4.10": {
+    "gang-exec 0.4.11": {
       "name": "gang-exec",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11382,7 +11382,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11390,9 +11390,9 @@
       ],
       "license_file": null
     },
-    "gang-insight 0.4.10": {
+    "gang-insight 0.4.11": {
       "name": "gang-insight",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11424,7 +11424,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11432,9 +11432,9 @@
       ],
       "license_file": null
     },
-    "gang-local 0.4.10": {
+    "gang-local 0.4.11": {
       "name": "gang-local",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11535,7 +11535,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11543,9 +11543,9 @@
       ],
       "license_file": null
     },
-    "gang-macros 0.4.10": {
+    "gang-macros 0.4.11": {
       "name": "gang-macros",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11585,7 +11585,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11593,9 +11593,9 @@
       ],
       "license_file": null
     },
-    "gang-main 0.4.10": {
+    "gang-main 0.4.11": {
       "name": "gang-main",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11720,7 +11720,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11728,9 +11728,9 @@
       ],
       "license_file": null
     },
-    "gang-mtls 0.4.10": {
+    "gang-mtls 0.4.11": {
       "name": "gang-mtls",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11819,7 +11819,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11827,9 +11827,9 @@
       ],
       "license_file": null
     },
-    "gang-noop 0.4.10": {
+    "gang-noop 0.4.11": {
       "name": "gang-noop",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11886,7 +11886,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11894,9 +11894,9 @@
       ],
       "license_file": null
     },
-    "gang-oidc 0.4.10": {
+    "gang-oidc 0.4.11": {
       "name": "gang-oidc",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -11977,7 +11977,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -11985,9 +11985,9 @@
       ],
       "license_file": null
     },
-    "gang-os 0.4.10": {
+    "gang-os 0.4.11": {
       "name": "gang-os",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12039,7 +12039,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12047,9 +12047,9 @@
       ],
       "license_file": null
     },
-    "gang-postgres 0.4.10": {
+    "gang-postgres 0.4.11": {
       "name": "gang-postgres",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12122,7 +12122,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12130,9 +12130,9 @@
       ],
       "license_file": null
     },
-    "gang-protogen 0.4.10": {
+    "gang-protogen 0.4.11": {
       "name": "gang-protogen",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [],
@@ -12172,7 +12172,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12180,9 +12180,9 @@
       ],
       "license_file": null
     },
-    "gang-reapi 0.4.10": {
+    "gang-reapi 0.4.11": {
       "name": "gang-reapi",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12234,7 +12234,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12242,9 +12242,9 @@
       ],
       "license_file": null
     },
-    "gang-reconciler 0.4.10": {
+    "gang-reconciler 0.4.11": {
       "name": "gang-reconciler",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12305,7 +12305,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12313,9 +12313,9 @@
       ],
       "license_file": null
     },
-    "gang-scheduler 0.4.10": {
+    "gang-scheduler 0.4.11": {
       "name": "gang-scheduler",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12351,7 +12351,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12359,9 +12359,9 @@
       ],
       "license_file": null
     },
-    "gang-server 0.4.10": {
+    "gang-server 0.4.11": {
       "name": "gang-server",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12494,7 +12494,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12502,9 +12502,9 @@
       ],
       "license_file": null
     },
-    "gang-spi 0.4.10": {
+    "gang-spi 0.4.11": {
       "name": "gang-spi",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12589,7 +12589,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12597,9 +12597,9 @@
       ],
       "license_file": null
     },
-    "gang-sqlite 0.4.10": {
+    "gang-sqlite 0.4.11": {
       "name": "gang-sqlite",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12656,7 +12656,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12664,9 +12664,9 @@
       ],
       "license_file": null
     },
-    "gang-state 0.4.10": {
+    "gang-state 0.4.11": {
       "name": "gang-state",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12723,7 +12723,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12731,9 +12731,9 @@
       ],
       "license_file": null
     },
-    "gang-testkit 0.4.10": {
+    "gang-testkit 0.4.11": {
       "name": "gang-testkit",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12862,7 +12862,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12870,9 +12870,9 @@
       ],
       "license_file": null
     },
-    "gang-tls 0.4.10": {
+    "gang-tls 0.4.11": {
       "name": "gang-tls",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -12981,7 +12981,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -12989,9 +12989,9 @@
       ],
       "license_file": null
     },
-    "gang-types 0.4.10": {
+    "gang-types 0.4.11": {
       "name": "gang-types",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -13076,7 +13076,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -13084,9 +13084,9 @@
       ],
       "license_file": null
     },
-    "gang-ui 0.4.10": {
+    "gang-ui 0.4.11": {
       "name": "gang-ui",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -13122,7 +13122,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -13130,9 +13130,9 @@
       ],
       "license_file": null
     },
-    "gang-wire 0.4.10": {
+    "gang-wire 0.4.11": {
       "name": "gang-wire",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -13184,7 +13184,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -13192,9 +13192,9 @@
       ],
       "license_file": null
     },
-    "gang-worker 0.4.10": {
+    "gang-worker 0.4.11": {
       "name": "gang-worker",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -13255,7 +13255,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -19527,9 +19527,9 @@
       ],
       "license_file": null
     },
-    "opentofu-runner 0.4.10": {
+    "opentofu-runner 0.4.11": {
       "name": "opentofu-runner",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -19585,7 +19585,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -30634,9 +30634,9 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "unix-ready 0.4.10": {
+    "unix-ready 0.4.11": {
       "name": "unix-ready",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -30672,7 +30672,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -31089,9 +31089,9 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "vfs-fuse 0.4.10": {
+    "vfs-fuse 0.4.11": {
       "name": "vfs-fuse",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -31164,7 +31164,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -31172,9 +31172,9 @@
       ],
       "license_file": null
     },
-    "vfs-mount 0.4.10": {
+    "vfs-mount 0.4.11": {
       "name": "vfs-mount",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -31197,7 +31197,7 @@
           "**"
         ],
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -31205,9 +31205,9 @@
       ],
       "license_file": null
     },
-    "vfs-store 0.4.10": {
+    "vfs-store 0.4.11": {
       "name": "vfs-store",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -31268,7 +31268,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -31276,9 +31276,9 @@
       ],
       "license_file": null
     },
-    "vfs-testkit 0.4.10": {
+    "vfs-testkit 0.4.11": {
       "name": "vfs-testkit",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -31318,7 +31318,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -31326,9 +31326,9 @@
       ],
       "license_file": null
     },
-    "vfs-view 0.4.10": {
+    "vfs-view 0.4.11": {
       "name": "vfs-view",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -31351,7 +31351,7 @@
           "**"
         ],
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -34024,9 +34024,9 @@
       ],
       "license_file": "LICENSE-APACHE"
     },
-    "workspace-architecture 0.4.10": {
+    "workspace-architecture 0.4.11": {
       "name": "workspace-architecture",
-      "version": "0.4.10",
+      "version": "0.4.11",
       "package_url": null,
       "repository": null,
       "targets": [
@@ -34079,7 +34079,7 @@
           "selects": {}
         },
         "edition": "2024",
-        "version": "0.4.10"
+        "version": "0.4.11"
       },
       "license": "Apache-2.0",
       "license_ids": [
@@ -35520,53 +35520,53 @@
   },
   "binary_crates": [],
   "workspace_members": {
-    "gang-authn 0.4.10": "crates/gang-authn",
-    "gang-aws 0.4.10": "crates/gang-aws",
-    "gang-aws-sdk 0.4.10": "crates/gang-aws-sdk",
-    "gang-bindings 0.4.10": "crates/gang-bindings",
-    "gang-bwrap 0.4.10": "crates/gang-bwrap",
-    "gang-cas 0.4.10": "crates/gang-cas",
-    "gang-cgroup 0.4.10": "crates/gang-cgroup",
-    "gang-client 0.4.10": "crates/gang-client",
-    "gang-clock 0.4.10": "crates/gang-clock",
-    "gang-config 0.4.10": "crates/gang-config",
-    "gang-deploy 0.4.10": "crates/gang-deploy",
-    "gang-dynamodb 0.4.10": "crates/gang-dynamodb",
-    "gang-e2e 0.4.10": "crates/gang-e2e",
-    "gang-embed 0.4.10": "crates/gang-embed",
-    "gang-engine 0.4.10": "crates/gang-engine",
-    "gang-exec 0.4.10": "crates/gang-exec",
-    "gang-insight 0.4.10": "crates/gang-insight",
-    "gang-local 0.4.10": "crates/gang-local",
-    "gang-macros 0.4.10": "crates/gang-macros",
-    "gang-main 0.4.10": "crates/gang-main",
-    "gang-mtls 0.4.10": "crates/gang-mtls",
-    "gang-noop 0.4.10": "crates/gang-noop",
-    "gang-oidc 0.4.10": "crates/gang-oidc",
-    "gang-os 0.4.10": "crates/gang-os",
-    "gang-postgres 0.4.10": "crates/gang-postgres",
-    "gang-protogen 0.4.10": "crates/gang-protogen",
-    "gang-reapi 0.4.10": "crates/gang-reapi",
-    "gang-reconciler 0.4.10": "crates/gang-reconciler",
-    "gang-scheduler 0.4.10": "crates/gang-scheduler",
-    "gang-server 0.4.10": "crates/gang-server",
-    "gang-spi 0.4.10": "crates/gang-spi",
-    "gang-sqlite 0.4.10": "crates/gang-sqlite",
-    "gang-state 0.4.10": "crates/gang-state",
-    "gang-testkit 0.4.10": "crates/gang-testkit",
-    "gang-tls 0.4.10": "crates/gang-tls",
-    "gang-types 0.4.10": "crates/gang-types",
-    "gang-ui 0.4.10": "crates/gang-ui",
-    "gang-wire 0.4.10": "crates/gang-wire",
-    "gang-worker 0.4.10": "crates/gang-worker",
-    "opentofu-runner 0.4.10": "bazel/opentofu/runner",
-    "unix-ready 0.4.10": "crates/unix-ready",
-    "vfs-fuse 0.4.10": "crates/vfs-fuse",
-    "vfs-mount 0.4.10": "crates/vfs-mount",
-    "vfs-store 0.4.10": "crates/vfs-store",
-    "vfs-testkit 0.4.10": "crates/vfs-testkit",
-    "vfs-view 0.4.10": "crates/vfs-view",
-    "workspace-architecture 0.4.10": "bazel/architecture"
+    "gang-authn 0.4.11": "crates/gang-authn",
+    "gang-aws 0.4.11": "crates/gang-aws",
+    "gang-aws-sdk 0.4.11": "crates/gang-aws-sdk",
+    "gang-bindings 0.4.11": "crates/gang-bindings",
+    "gang-bwrap 0.4.11": "crates/gang-bwrap",
+    "gang-cas 0.4.11": "crates/gang-cas",
+    "gang-cgroup 0.4.11": "crates/gang-cgroup",
+    "gang-client 0.4.11": "crates/gang-client",
+    "gang-clock 0.4.11": "crates/gang-clock",
+    "gang-config 0.4.11": "crates/gang-config",
+    "gang-deploy 0.4.11": "crates/gang-deploy",
+    "gang-dynamodb 0.4.11": "crates/gang-dynamodb",
+    "gang-e2e 0.4.11": "crates/gang-e2e",
+    "gang-embed 0.4.11": "crates/gang-embed",
+    "gang-engine 0.4.11": "crates/gang-engine",
+    "gang-exec 0.4.11": "crates/gang-exec",
+    "gang-insight 0.4.11": "crates/gang-insight",
+    "gang-local 0.4.11": "crates/gang-local",
+    "gang-macros 0.4.11": "crates/gang-macros",
+    "gang-main 0.4.11": "crates/gang-main",
+    "gang-mtls 0.4.11": "crates/gang-mtls",
+    "gang-noop 0.4.11": "crates/gang-noop",
+    "gang-oidc 0.4.11": "crates/gang-oidc",
+    "gang-os 0.4.11": "crates/gang-os",
+    "gang-postgres 0.4.11": "crates/gang-postgres",
+    "gang-protogen 0.4.11": "crates/gang-protogen",
+    "gang-reapi 0.4.11": "crates/gang-reapi",
+    "gang-reconciler 0.4.11": "crates/gang-reconciler",
+    "gang-scheduler 0.4.11": "crates/gang-scheduler",
+    "gang-server 0.4.11": "crates/gang-server",
+    "gang-spi 0.4.11": "crates/gang-spi",
+    "gang-sqlite 0.4.11": "crates/gang-sqlite",
+    "gang-state 0.4.11": "crates/gang-state",
+    "gang-testkit 0.4.11": "crates/gang-testkit",
+    "gang-tls 0.4.11": "crates/gang-tls",
+    "gang-types 0.4.11": "crates/gang-types",
+    "gang-ui 0.4.11": "crates/gang-ui",
+    "gang-wire 0.4.11": "crates/gang-wire",
+    "gang-worker 0.4.11": "crates/gang-worker",
+    "opentofu-runner 0.4.11": "bazel/opentofu/runner",
+    "unix-ready 0.4.11": "crates/unix-ready",
+    "vfs-fuse 0.4.11": "crates/vfs-fuse",
+    "vfs-mount 0.4.11": "crates/vfs-mount",
+    "vfs-store 0.4.11": "crates/vfs-store",
+    "vfs-testkit 0.4.11": "crates/vfs-testkit",
+    "vfs-view 0.4.11": "crates/vfs-view",
+    "workspace-architecture 0.4.11": "bazel/architecture"
   },
   "conditions": {
     "aarch64-apple-darwin": [
