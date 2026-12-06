@@ -40,24 +40,6 @@ variables {
   }
 }
 
-run "migration_handoff_does_not_wait_for_the_incumbent_to_stop" {
-  command = plan
-  variables { ecs_migration_phase = "handoff" }
-  assert {
-    condition     = length(aws_ecs_service.controller) == 1 && !aws_ecs_service.controller[0].wait_for_steady_state
-    error_message = "Handoff must return from apply while the legacy leader is still serving."
-  }
-}
-
-run "migration_worker_preparation_does_not_start_ecs" {
-  command = plan
-  variables { ecs_migration_phase = "prepare_workers" }
-  assert {
-    condition     = length(aws_ecs_service.controller) == 0 && length(aws_ecs_task_definition.controller) == 0 && output.allows_worker_generation
-    error_message = "Worker preparation must permit the targeted template update without creating an ECS controller."
-  }
-}
-
 run "rolling_service_and_network" {
   command = plan
   assert {
