@@ -30,9 +30,9 @@ mod harness {
     use gang_scheduler::{
         AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, Census, CompletionStatus,
         DeclineReason, Effect, Effects, ExecuteError, HeadroomEvents, KillCause, Learned, Now,
-        OperationKey, OperationStage, OperationUpdate, PriorityTier, QueueKey, RegisterError,
-        RehomeReason, RetryCounts, Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted,
-        WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey,
+        Operation, OperationKey, OperationStage, OperationUpdate, PriorityTier, QueueKey,
+        RegisterError, RehomeReason, RetryCounts, Scheduler, SchedulerPolicy, SketchKey, Worker,
+        WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey,
         WorkerRegistration, candidate_fleets, cmp_reserved_cpu_fraction, compare_workers,
         weight_for_reservation,
     };
@@ -1276,6 +1276,7 @@ mod harness {
                 }
             }
             self.verify_hold_releases(context);
+            self.verify_released_heads_keep_rank(context);
         }
 
         /// Whether the hold `head` had on `worker` before this step still stands.
@@ -1319,6 +1320,48 @@ mod harness {
                 self.step,
                 self.step_releases
             );
+        }
+
+        /// A head that lost its hold this step while it could still drain that worker must not
+        /// rank ahead of a holder of its tier in that fleet whose worker it could drain: the
+        /// hold that gives way is always its tier's youngest. Heads whose own worker no longer
+        /// fits them lost their hold as ineligible and take a new one when their fleet is scanned.
+        fn verify_released_heads_keep_rank(&self, context: &str) {
+            let queue = self.scheduler.queue();
+            let workers = self.scheduler.workers();
+            for (&pinned, before) in &self.pre_workers {
+                let Some(released) = before.held_head else {
+                    continue;
+                };
+                let Some(op) = self.scheduler.operations().get(released.key) else {
+                    continue;
+                };
+                let still_queued = op.stage == OperationStage::Queued
+                    && QueueKey::new(op.priority, op.seq, released.key) == released;
+                let unheld = op
+                    .candidates
+                    .into_iter()
+                    .all(|fleet| queue.headrooms(fleet).all(|(held, _)| held != released));
+                let drains_own = workers
+                    .get(pinned)
+                    .is_some_and(|worker| drainable(worker, op));
+                if !(still_queued && unheld && drains_own) {
+                    continue;
+                }
+                for (holder, worker) in queue.headrooms(before.fleet) {
+                    let inverted = PriorityTier::from_priority(holder.priority.0)
+                        == PriorityTier::from_priority(released.priority.0)
+                        && released < holder
+                        && workers
+                            .get(worker)
+                            .is_some_and(|worker| drainable(worker, op));
+                    assert!(
+                        !inverted,
+                        "seed={} step={} ({context}): {released:?} lost its hold while younger {holder:?} of its tier keeps {worker:?}",
+                        self.seed, self.step
+                    );
+                }
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1566,9 +1609,33 @@ mod harness {
             }
         }
 
-        /// Holds pin distinct workers, so no worker answers to two heads.
+        /// Holds pin distinct workers, so no worker answers to two heads, and the worker index
+        /// agrees with the holds in both directions.
         fn check_distinct_pins(&self, context: &str) {
+            let queue = self.scheduler.queue();
             for fleet in 0..self.catalog.len() {
+                for (head, worker) in queue.headrooms(fleet) {
+                    assert_eq!(
+                        queue.holder_of(fleet, worker),
+                        Some(head),
+                        "seed={} step={} ({context}): the worker index misses {head:?} on {worker:?}",
+                        self.seed,
+                        self.step
+                    );
+                }
+                for (worker, record) in self.scheduler.workers().workers_sorted() {
+                    if record.fleet != fleet {
+                        continue;
+                    }
+                    if let Some(head) = queue.holder_of(fleet, worker) {
+                        assert!(
+                            queue.headrooms(fleet).any(|hold| hold == (head, worker)),
+                            "seed={} step={} ({context}): the worker index names {head:?} on {worker:?} without its hold",
+                            self.seed,
+                            self.step
+                        );
+                    }
+                }
                 let mut pinned: Vec<WorkerKey> = self
                     .scheduler
                     .queue()
@@ -2518,9 +2585,15 @@ mod harness {
             OperationStage::Queued
         );
         assert_eq!(
-            sim.headroom[PriorityTier::Interactive.dispatch_index()].displaced,
-            1
+            sim.scheduler
+                .queue()
+                .headrooms(0)
+                .find_map(|(head, pinned)| (head.key == interactive).then_some(pinned)),
+            Some(gate_worker),
+            "the Interactive hold takes the worker the Gate head left"
         );
+        let events = sim.headroom[PriorityTier::Interactive.dispatch_index()];
+        assert_eq!((events.displaced, events.repinned), (0, 1));
         sim.run_to_quiescence();
     }
 
@@ -2739,6 +2812,25 @@ mod harness {
                 u128::from(DRAIN_FILLER_CORES * 1_000 * unused_ms)
             })
             .sum()
+    }
+
+    /// Whether `op` could start draining `worker` for a hold: the worker accepts assignments,
+    /// a single-use one has not started its action, it has no disk hold, it serves `op`'s fleet
+    /// and rootfs pin, and empty it fits `op`.
+    fn drainable(worker: &Worker, op: &Operation) -> bool {
+        let capacity = worker.ledger.capacity();
+        !worker.drain().blocks_assignment()
+            && (!worker.is_single_use()
+                || (!worker.is_single_use_exhausted() && worker.inflight_attempts == 0))
+            && !worker.has_disk_hold()
+            && op.candidates.contains(worker.fleet)
+            && op
+                .environment
+                .as_ref()
+                .is_none_or(|pin| worker.environment() == Some(pin))
+            && op.reservation.cpu_millicores <= capacity.cpu_millicores
+            && op.reservation.memory <= capacity.memory
+            && op.reservation.disk <= capacity.disk
     }
 
     fn origin_ms(tick: Tick) -> u64 {
@@ -3308,6 +3400,8 @@ mod harness {
     /// per tier that costs at most 5% more idle CPU and Interactive test wait, and starts no Gate
     /// head later. Compared over seeds: under jitter a pin ranked by projection can drain after a
     /// worker an unheld head would have found later, so a single seed may start one head later.
+    /// On every seed the Gate heads start in queue order: capacity that frees on a younger head's
+    /// worker goes to the oldest head waiting.
     #[test]
     fn mixed_sizes_cost_little_idle_and_no_head_delay() {
         let mut idle_core_s = 0_u128;
@@ -3321,9 +3415,20 @@ mod harness {
                 "seed {seed}: all work started"
             );
             idle_core_s += fleet.fleet_idle / 1_000_000;
-            for (sum, &head) in starts_s.iter_mut().zip(&fleet.heads) {
-                let (_, dispatched_ms) = fleet.head_start(head).expect("head started");
-                *sum += (dispatched_ms - fleet.started_ms) / 1_000;
+            let seed_starts_s: Vec<u64> = fleet
+                .heads
+                .iter()
+                .map(|&head| {
+                    let (_, dispatched_ms) = fleet.head_start(head).expect("head started");
+                    (dispatched_ms - fleet.started_ms) / 1_000
+                })
+                .collect();
+            assert!(
+                seed_starts_s.is_sorted(),
+                "seed {seed}: Gate heads started out of queue order at {seed_starts_s:?} s"
+            );
+            for (sum, started_s) in starts_s.iter_mut().zip(seed_starts_s) {
+                *sum += started_s;
             }
             let waits = fleet.waits_ms(&fleet.tests);
             let count = u64::try_from(waits.len()).expect("fits u64");
@@ -3454,6 +3559,50 @@ mod harness {
         }
     }
 
+    /// The review's eviction scenario on four workers (hold limit 3): a Gate head and two
+    /// Interactive heads hold the drains at 100, 200 and 300 s. A second Gate head ages and pins
+    /// the 200 s drain, held by the Interactive tier's first; the tier's youngest extra gives way
+    /// and the first moves to its worker, so no Interactive head is left ranking ahead of a holder.
+    #[test]
+    fn a_gate_eviction_keeps_the_interactive_first_hold() {
+        let drains = [100_000, 200_000, 300_000, 400_000];
+        let history =
+            drains.map(|runtime_ms| (format!("//evict:{runtime_ms}"), "Block", runtime_ms));
+        let mut fleet = DrainFleet::with_history(&history);
+        for runtime_ms in drains {
+            fleet.add_worker();
+            let request = drain_request(
+                &format!("operations/block-{runtime_ms}"),
+                &format!("//evict:{runtime_ms}"),
+                "Block",
+                10,
+                (property::CPU_COUNT, 15),
+            );
+            fleet.submit(request, runtime_ms);
+        }
+        let [w1, w2, w3] = [0, 1, 2].map(|index| fleet.workers[index]);
+        let gate = fleet.submit_head("operations/gate");
+        let interactive = ["first", "extra"].map(|name| {
+            fleet.submit_head_with(
+                &format!("operations/interactive-{name}"),
+                100,
+                (property::CPU_MILLICORES, HEAD_MILLICORES),
+            )
+        });
+        fleet.run_until(fleet.started_ms + 30_000);
+        assert_eq!(
+            [gate, interactive[0], interactive[1]].map(|head| fleet.pinned(head)),
+            [Some(w1), Some(w2), Some(w3)],
+            "every aged head holds within one scan"
+        );
+        let late_gate = fleet.submit_head("operations/late-gate");
+        fleet.run_until(fleet.started_ms + 60_000);
+        assert_eq!(
+            [late_gate, interactive[0], interactive[1]].map(|head| fleet.pinned(head)),
+            [Some(w2), Some(w3), None]
+        );
+    }
+
     /// Projections never precede now, so the older head's worker, past its learned drain but
     /// within the overdue horizon, projects to free now, as does the younger head's worker when it
     /// actually frees. The worker the older head fits now wins the tie: it starts there at 370 s
@@ -3533,8 +3682,8 @@ mod harness {
         fleet.sim.run_to_quiescence();
     }
 
-    /// A hold whose worker overruns its projected drain moves to a worker now projected to
-    /// drain sooner, and stays while that worker remains the earliest.
+    /// A hold whose worker overruns its projected drain moves to a worker firmly projected to drain
+    /// sooner, never to one only guessed to free now.
     #[test]
     fn an_overrun_hold_moves_to_the_sooner_drain() {
         let history = [("a", 60_000), ("b", 120_000), ("c", 300_000)]
@@ -3552,30 +3701,25 @@ mod harness {
             );
             fleet.submit(request, runtime_ms);
         }
-        let [a, b, c] = [0, 1, 2].map(|index| fleet.workers[index]);
+        let [a, c] = [0, 2].map(|index| fleet.workers[index]);
         let head = fleet.submit_head("operations/head");
         assert_eq!(fleet.pinned(head), Some(a), "`a` is learned to drain first");
 
-        // An overdue horizon past `a`'s 60 s drain, at 120 s, `a` is past every learned bound and
-        // expected to run another 60 s, while `b`, at its 120 s mean, is due now: the hold moves.
-        // `b` then overruns too, but stays projected ahead of `a` until `c` frees at 300 s.
-        fleet.run_until(fleet.started_ms + 119_999);
-        assert_eq!(fleet.pinned(head), Some(a));
+        // At 120 s `a` is past every learned bound and guessed to run another 60 s, while `b`, at
+        // its 120 s mean, is only guessed to free now: no firm fit is sooner, so the hold stays.
         fleet.run_until(fleet.started_ms + 120_000);
-        assert_eq!(
-            fleet.pinned(head),
-            Some(b),
-            "the overrun hold re-pins to `b`"
-        );
+        assert_eq!(fleet.pinned(head), Some(a), "`b` frees now only by guess");
         let repinned =
             |fleet: &DrainFleet| fleet.sim.headroom[PriorityTier::Gate.dispatch_index()].repinned;
-        assert_eq!(repinned(&fleet), 1);
+        assert_eq!(repinned(&fleet), 0);
 
+        // `a`'s guess keeps drifting while `c` drains firmly at 300 s; once the guess passes it,
+        // the hold moves to `c`, and `b`, overrun too, never lures it.
         fleet.run_until(fleet.started_ms + 299_999);
         assert_eq!(
             (fleet.pinned(head), repinned(&fleet)),
-            (Some(b), 1),
-            "`b` stays the earliest projection, so the hold stays"
+            (Some(c), 1),
+            "the hold moves once, to the firm drain"
         );
         fleet.run_until(fleet.started_ms + 300_000);
         assert_eq!(

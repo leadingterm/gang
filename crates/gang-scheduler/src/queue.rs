@@ -542,7 +542,8 @@ impl OperationQueue {
     }
 
     /// Head whose hold pins `worker` in `fleet`, if any.
-    pub(crate) fn holder_of(&self, fleet: usize, worker: WorkerKey) -> Option<QueueKey> {
+    #[must_use]
+    pub fn holder_of(&self, fleet: usize, worker: WorkerKey) -> Option<QueueKey> {
         let pinned = &self.by_fleet.get(fleet)?.pinned;
         let position = pinned
             .binary_search_by_key(&worker, |&(pinned, _)| pinned)
@@ -555,15 +556,27 @@ impl OperationQueue {
         self.headrooms(fleet).any(|(head, _)| head.tier() == tier)
     }
 
-    /// The hold that gives way first: among the holds that are not their tier's first, the
-    /// youngest of the lowest tier.
-    pub(crate) fn last_extra_hold(&self, fleet: usize) -> Option<QueueKey> {
+    /// The hold that gives way first once `joining` holds too: among the holds that are not
+    /// their tier's first, the youngest of the lowest tier, which may be `joining` itself.
+    pub(crate) fn yielding_hold(
+        &self,
+        fleet: usize,
+        joining: Option<QueueKey>,
+    ) -> Option<QueueKey> {
         let holds = &self.by_fleet.get(fleet)?.holds;
-        holds
-            .windows(2)
-            .rev()
-            .find(|pair| pair[0].head.tier() == pair[1].head.tier())
-            .map(|pair| pair[1].head)
+        let split = joining.map_or(holds.len(), |joining| {
+            holds.partition_point(|hold| hold.head < joining)
+        });
+        let head_at = |position: usize| match joining {
+            Some(joining) if position == split => Some(joining),
+            Some(_) if position > split => holds.get(position - 1).map(|hold| hold.head),
+            _ => holds.get(position).map(|hold| hold.head),
+        };
+        let len = holds.len() + usize::from(joining.is_some());
+        (1..len).rev().find_map(|position| {
+            let (previous, head) = (head_at(position - 1)?, head_at(position)?);
+            (previous.tier() == head.tier()).then_some(head)
+        })
     }
 
     fn hold(&self, fleet: usize, head: QueueKey) -> Option<&HeadroomHold> {
@@ -877,7 +890,8 @@ impl OperationQueue {
     }
 
     /// Gives `older` the worker `younger` pins and `younger` the one `older` pinned, keeping both
-    /// ages. Leases on either worker lose their holder.
+    /// ages. Leases on either worker lose their holder. A swap within a tier counts as
+    /// compressed; a Gate head trading with a lower tier counts as a move of each.
     pub(crate) fn swap_headroom(
         &mut self,
         fleet: usize,
@@ -897,8 +911,15 @@ impl OperationQueue {
             index.pin(younger_worker, older.0);
             index.pin(older_worker, younger.0);
         }
-        let events = &mut self.headroom_events[older.0.tier().dispatch_index()];
-        events.compressed = events.compressed.saturating_add(1);
+        if older.0.tier() == younger.0.tier() {
+            let events = &mut self.headroom_events[older.0.tier().dispatch_index()];
+            events.compressed = events.compressed.saturating_add(1);
+            return;
+        }
+        for head in [older.0, younger.0] {
+            let events = &mut self.headroom_events[head.tier().dispatch_index()];
+            events.repinned = events.repinned.saturating_add(1);
+        }
     }
 
     /// Points `head`'s hold at `worker`, leaving the worker index to the caller; returns the

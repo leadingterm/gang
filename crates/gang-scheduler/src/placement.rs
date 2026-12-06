@@ -14,7 +14,6 @@
 
 use std::cmp::Ordering;
 
-use gang_clock::Tick;
 use gang_types::ActionResources;
 
 use crate::backfill::{Backfill, BackfillKind, ProjectedFit};
@@ -355,9 +354,9 @@ enum HoldRoom {
 
 /// Whether `head` may start a hold in `fleet`.
 ///
-/// A tier's first hold is guaranteed: at the fleet hold limit it evicts the youngest extra hold
-/// of the lowest tier, or else the lowest hold if that belongs to a lower tier. A further hold of
-/// a tier only takes a free slot, or evicts an extra hold that ranks below it.
+/// Each tier's first hold is guaranteed. At the fleet hold limit the hold that gives way is the
+/// youngest extra hold of the lowest tier, counting `head`'s own: when that is `head`, it gets no
+/// room. Without any extra hold, the lowest hold gives way to a higher tier's first.
 fn hold_room(
     fleet: usize,
     head: QueueKey,
@@ -367,18 +366,16 @@ fn hold_room(
     if queue.headrooms(fleet).count() < fleet_hold_limit(fleet, workers) {
         return Some(HoldRoom::Free);
     }
-    let extra = queue.last_extra_hold(fleet);
-    if queue.tier_holds(fleet, head.tier()) {
-        return extra.filter(|&extra| extra > head).map(HoldRoom::Evict);
-    }
-    if let Some(extra) = extra {
-        return Some(HoldRoom::Evict(extra));
+    if let Some(victim) = queue.yielding_hold(fleet, Some(head)) {
+        return (victim != head).then_some(HoldRoom::Evict(victim));
     }
     let (lowest, _) = queue.headrooms(fleet).last()?;
     (lowest.tier() < head.tier()).then_some(HoldRoom::Evict(lowest))
 }
 
-/// Whether any head of `tier` could start a hold in `fleet`, checked before walking candidates.
+/// Whether any head of `tier` could start a hold in `fleet`, checked before walking candidates:
+/// below the limit, as the tier's first hold, ahead of the tier's first holder, or in place of an
+/// extra hold of its tier or a lower one.
 fn tier_may_hold(
     fleet: usize,
     tier: qos::PriorityTier,
@@ -388,13 +385,67 @@ fn tier_may_hold(
     queue.headrooms(fleet).count() < fleet_hold_limit(fleet, workers)
         || !queue.tier_holds(fleet, tier)
         || queue
-            .last_extra_hold(fleet)
+            .aging_candidates(fleet, tier)
+            .next()
+            .is_some_and(|first| queue.held_by(fleet, first).is_none())
+        || queue
+            .yielding_hold(fleet, None)
             .is_some_and(|extra| extra.tier() <= tier)
 }
 
 /// Whether a Gate `head` may pin a worker that `holder` pins for a lower tier.
 fn gate_outranks(head: QueueKey, holder: QueueKey) -> bool {
     head.tier().is_gate() && holder.tier() < head.tier()
+}
+
+/// Whether `occupant`'s hold has somewhere to go when another head takes its worker: `freed`,
+/// the worker that head leaves, or an unheld worker it can drain.
+fn can_move_aside(
+    fleet: usize,
+    occupant: QueueKey,
+    freed: Option<WorkerKey>,
+    operations: &Operations,
+    queue: &OperationQueue,
+    workers: &WorkerRegistry,
+) -> bool {
+    let Some(op) = operations.get(occupant.key) else {
+        return false;
+    };
+    let drains = |key: WorkerKey| {
+        workers
+            .get(key)
+            .is_some_and(|worker| can_start_drain(worker, op))
+    };
+    freed.is_some_and(drains)
+        || workers
+            .fleet_workers(fleet)
+            .iter()
+            .any(|&key| queue.holder_of(fleet, key).is_none() && drains(key))
+}
+
+/// Moves `occupant`'s hold to the unheld worker it is projected to fit first, so another head can
+/// take the worker it pins. Returns `false` when it can drain none.
+fn move_aside(
+    fleet: usize,
+    occupant: QueueKey,
+    operations: &Operations,
+    queue: &mut OperationQueue,
+    workers: &WorkerRegistry,
+    projection: Option<&mut Backfill<'_>>,
+) -> bool {
+    let Some(refuge) = pin_worker(
+        fleet,
+        occupant,
+        |_| false,
+        operations,
+        queue,
+        workers,
+        projection,
+    ) else {
+        return false;
+    };
+    queue.move_headroom(fleet, occupant, refuge.key, refuge.fit.map(|fit| fit.at));
+    true
 }
 
 /// A worker `head` could drain, with the facts that rank it as a pin.
@@ -426,18 +477,33 @@ impl PinCandidate<'_> {
             .then_with(|| compare_workers(self.worker, other.worker))
     }
 
-    /// Whether the head starts here strictly before `own`, its projected fit on a worker it
-    /// does not fit now.
-    fn precedes(&self, own: Option<Tick>) -> bool {
-        self.fit
-            .is_some_and(|fit| own.is_none_or(|own| fit.at < own || (fit.at == own && self.ready)))
+    /// Whether a hold whose head does not fit its own worker, projected at `own`, moves here.
+    ///
+    /// The head must start here strictly sooner, and on firm ground: either it fits now, or this
+    /// worker's firm fit precedes the pin's own. A guess about a late attempt ranks a new pin but
+    /// never lures an existing one, while a pin that itself rests on a guess yields to any firm
+    /// fit that is sooner.
+    fn precedes(&self, own: Option<ProjectedFit>) -> bool {
+        let Some(fit) = self.fit else {
+            return false;
+        };
+        let Some(own) = own else {
+            return true;
+        };
+        let sooner = fit.at < own.at || (fit.at == own.at && self.ready);
+        let firm = self.ready
+            || fit
+                .firm
+                .is_some_and(|firm| own.firm.is_none_or(|own| firm < own));
+        sooner && firm
     }
 }
 
 /// Picks the worker `head` drains: the one it is projected to fit first.
 ///
 /// Holds pin distinct workers: a held worker is a candidate only when `may_take` accepts its
-/// hold's head; every other held worker is skipped, the head's own included.
+/// hold's head; every other held worker is skipped, the head's own included. `may_take` is asked
+/// only about a worker that would rank first, so it may be costly.
 fn pin_worker<'a>(
     fleet: usize,
     head: QueueKey,
@@ -454,7 +520,7 @@ fn pin_worker<'a>(
             continue;
         };
         let occupied = queue.holder_of(fleet, key);
-        if !occupied.is_none_or(&may_take) || !can_start_drain(worker, op) {
+        if occupied == Some(head) || !can_start_drain(worker, op) {
             continue;
         }
         let fit = projection
@@ -467,7 +533,9 @@ fn pin_worker<'a>(
             fit,
             ready: check_worker(worker, op).is_ok(),
         };
-        if best.is_none_or(|current| candidate.rank(&current).is_lt()) {
+        if best.is_none_or(|current| candidate.rank(&current).is_lt())
+            && occupied.is_none_or(&may_take)
+        {
             best = Some(candidate);
         }
     }
@@ -477,14 +545,16 @@ fn pin_worker<'a>(
 /// Starts `head`'s hold on the worker it is projected to fit first.
 ///
 /// Every blocked head may hold one worker, within [`hold_room`]. It may pin the worker of the
-/// hold it evicts, and a Gate head any worker held for a lower tier.
+/// hold it evicts, and a Gate head a worker held for a lower tier when that hold can move aside,
+/// to the evicted hold's worker or an unheld one; the hold that gives way is always the one
+/// [`hold_room`] chose.
 fn start_headroom(
     fleet: usize,
     head: QueueKey,
     operations: &Operations,
     queue: &mut OperationQueue,
     workers: &WorkerRegistry,
-    projection: Option<&mut Backfill<'_>>,
+    mut projection: Option<&mut Backfill<'_>>,
 ) -> bool {
     if queue.held_by(fleet, head).is_some()
         || !queue.allows_dispatch_on_fleet(fleet, head.priority.0)
@@ -494,18 +564,34 @@ fn start_headroom(
     let Some(room) = hold_room(fleet, head, queue, workers) else {
         return false;
     };
-    let evictable = match room {
+    let victim = match room {
         HoldRoom::Free => None,
         HoldRoom::Evict(victim) => Some(victim),
     };
-    let may_take = |held| Some(held) == evictable || gate_outranks(head, held);
+    let freed = victim.and_then(|victim| queue.held_by(fleet, victim));
+    let may_take = |held| {
+        Some(held) == victim
+            || (gate_outranks(head, held)
+                && can_move_aside(fleet, held, freed, operations, queue, workers))
+    };
     let Some(pin) = pin_worker(
-        fleet, head, may_take, operations, queue, workers, projection,
+        fleet,
+        head,
+        may_take,
+        operations,
+        queue,
+        workers,
+        projection.as_deref_mut(),
     ) else {
         return false;
     };
-    if let Some(displaced) = pin.occupied.or(evictable) {
-        queue.clear_headroom(fleet, displaced, HeadroomRelease::Displaced);
+    if let Some(victim) = victim {
+        queue.clear_headroom(fleet, victim, HeadroomRelease::Displaced);
+    }
+    if let Some(occupant) = pin.occupied.filter(|&occupant| Some(occupant) != victim)
+        && !move_aside(fleet, occupant, operations, queue, workers, projection)
+    {
+        queue.clear_headroom(fleet, occupant, HeadroomRelease::Displaced);
     }
     queue.hold_headroom(fleet, head, pin.key, pin.fit.map(|fit| fit.at));
     true
@@ -514,11 +600,13 @@ fn start_headroom(
 /// Re-plans every hold once per scheduling step, oldest head first, the way conservative
 /// backfill re-plans its reservations each cycle.
 ///
-/// A head that cannot start on its pin moves to a worker projected to fit it strictly sooner, or
-/// to one it fits now when its own pin is only projected to free now: a free one, one a younger hold of its tier pins, which then takes its old pin, or for Gate one
-/// a lower tier holds, displacing that hold. Older heads never lose a worker to younger ones and a
-/// move needs a strictly earlier start, so pins never oscillate. A hold that stays is re-planned
-/// again at least an overdue horizon after its worker's new projection.
+/// A head that cannot start on its pin moves where [`PinCandidate::precedes`] allows: to a free
+/// worker, to one a younger hold of its tier pins, or, for a Gate head with dispatch credit, to
+/// one a lower tier holds that can move aside. The hold it takes over moves to the worker the
+/// head leaves when it can drain that worker, else to its best unheld fit; a younger hold of the
+/// head's tier with nowhere to go is released. Older heads never lose a worker to younger ones
+/// and a move needs a strictly earlier start, so pins never oscillate. A hold that stays is
+/// re-planned no later than `overdue_horizon` after its worker's projected drain.
 fn replan_holds(
     fleet: usize,
     queue: &mut OperationQueue,
@@ -540,11 +628,13 @@ fn replan_holds(
             queue.set_headroom_drain(fleet, head, None);
             continue;
         }
-        let own = projection
-            .projected_start(operations, head, pinned, worker)
-            .map(|fit| fit.at);
+        let own = projection.projected_start(operations, head, pinned, worker);
+        let displaces = queue.allows_dispatch_on_fleet(fleet, head.priority.0);
         let may_take = |held: QueueKey| {
-            (held.tier() == head.tier() && held > head) || gate_outranks(head, held)
+            (held.tier() == head.tier() && held > head)
+                || (displaces
+                    && gate_outranks(head, held)
+                    && can_move_aside(fleet, held, Some(pinned), operations, queue, workers))
         };
         let sooner = pin_worker(
             fleet,
@@ -558,24 +648,35 @@ fn replan_holds(
         .filter(|pin| pin.precedes(own));
         let Some(pin) = sooner else {
             let now = queue.placement_tick();
-            queue.set_headroom_drain(fleet, head, own.filter(|&at| at > now));
+            queue.set_headroom_drain(fleet, head, own.map(|fit| fit.at).filter(|&at| at > now));
             continue;
         };
         let drain = pin.fit.map(|fit| fit.at);
-        match pin.occupied {
-            Some(younger) if younger.tier() == head.tier() => {
-                let younger_drain = projection
-                    .projected_start(operations, younger, pinned, worker)
-                    .map(|fit| fit.at);
-                queue.swap_headroom(fleet, (head, drain), (younger, younger_drain));
-            }
-            occupied => {
-                if let Some(lower) = occupied {
-                    queue.clear_headroom(fleet, lower, HeadroomRelease::Displaced);
-                }
-                queue.move_headroom(fleet, head, pin.key, drain);
-            }
+        let Some(occupant) = pin.occupied else {
+            queue.move_headroom(fleet, head, pin.key, drain);
+            continue;
+        };
+        let takes_leftover = operations
+            .get(occupant.key)
+            .is_some_and(|occupant_op| can_start_drain(worker, occupant_op));
+        if takes_leftover {
+            let occupant_drain = projection
+                .projected_start(operations, occupant, pinned, worker)
+                .map(|fit| fit.at);
+            queue.swap_headroom(fleet, (head, drain), (occupant, occupant_drain));
+            continue;
         }
+        if !move_aside(
+            fleet,
+            occupant,
+            operations,
+            queue,
+            workers,
+            Some(&mut *projection),
+        ) {
+            queue.clear_headroom(fleet, occupant, HeadroomRelease::Displaced);
+        }
+        queue.move_headroom(fleet, head, pin.key, drain);
     }
 }
 
@@ -600,7 +701,7 @@ fn refresh_headroom(queue: &mut OperationQueue, operations: &Operations, workers
             .saturating_sub(fleet_hold_limit(fleet, workers));
         for _ in 0..excess {
             let Some(head) = queue
-                .last_extra_hold(fleet)
+                .yielding_hold(fleet, None)
                 .or_else(|| queue.headrooms(fleet).last().map(|(head, _)| head))
             else {
                 break;
@@ -629,37 +730,50 @@ fn protect_aged_heads(
     }
 }
 
+/// Starts holds for `tier`'s aged blocked heads in queue order, as many as the fleet has room
+/// for, so every aged head holds within one scan rather than one per scan.
 fn protect_aged_head(
     fleet: usize,
     tier: qos::PriorityTier,
     queue: &mut OperationQueue,
     operations: &Operations,
     workers: &WorkerRegistry,
-    projection: Option<&mut Backfill<'_>>,
+    mut projection: Option<&mut Backfill<'_>>,
 ) {
-    if !tier_may_hold(fleet, tier, queue, workers) {
-        let _ = queue.can_age_head(fleet, tier, None);
-        return;
-    }
-    let head = queue.aging_candidates(fleet, tier).find_map(|head| {
-        let op = operations.get(head.key)?;
-        (queue.allows_dispatch_on_fleet(fleet, head.priority.0)
-            && !already_held(queue, head, op)
-            && workers
-                .fleet_workers(fleet)
-                .iter()
-                .filter_map(|&key| workers.get(key))
-                .any(|worker| can_start_drain(worker, op)))
-        .then_some((head, op))
-    });
-    if !queue.can_age_head(fleet, tier, head.map(|(_, op)| op.queued_since.tick)) {
-        return;
-    }
-    let Some((head, op)) = head else {
-        return;
-    };
-    if select_worker_for_operation(op, workers).is_none() {
-        start_headroom(fleet, head, operations, queue, workers, projection);
+    for _ in 0..fleet_hold_limit(fleet, workers) {
+        if !tier_may_hold(fleet, tier, queue, workers) {
+            let _ = queue.can_age_head(fleet, tier, None);
+            return;
+        }
+        let head = queue.aging_candidates(fleet, tier).find_map(|head| {
+            let op = operations.get(head.key)?;
+            (queue.allows_dispatch_on_fleet(fleet, head.priority.0)
+                && !already_held(queue, head, op)
+                && workers
+                    .fleet_workers(fleet)
+                    .iter()
+                    .filter_map(|&key| workers.get(key))
+                    .any(|worker| can_start_drain(worker, op)))
+            .then_some((head, op))
+        });
+        if !queue.can_age_head(fleet, tier, head.map(|(_, op)| op.queued_since.tick)) {
+            return;
+        }
+        let Some((head, op)) = head else {
+            return;
+        };
+        if select_worker_for_operation(op, workers).is_some()
+            || !start_headroom(
+                fleet,
+                head,
+                operations,
+                queue,
+                workers,
+                projection.as_deref_mut(),
+            )
+        {
+            return;
+        }
     }
 }
 
@@ -1413,11 +1527,17 @@ mod tests {
 
     impl PinFleet {
         fn new(worker_count: u8) -> (Self, Vec<WorkerKey>) {
+            Self::sized(&vec![8_000; usize::from(worker_count)])
+        }
+
+        /// A fleet of one worker per entry of `cpu_millicores`.
+        fn sized(cpu_millicores: &[u64]) -> (Self, Vec<WorkerKey>) {
             let catalog = FleetCatalog::try_new(vec![fleet_props("pool")]).unwrap();
             let mut workers = WorkerRegistry::from_catalog(&catalog).unwrap();
-            let keys = (1..=worker_count)
-                .map(|seed| {
-                    register_worker(&mut workers, "pool", &format!("i-{seed}"), seed, 8_000, 32)
+            let keys = (1_u8..)
+                .zip(cpu_millicores)
+                .map(|(seed, &cpu)| {
+                    register_worker(&mut workers, "pool", &format!("i-{seed}"), seed, cpu, 32)
                 })
                 .collect();
             let fleet = Self {
@@ -1523,6 +1643,31 @@ mod tests {
                 &mut self.workers,
                 Some(&mut backfill),
             )
+        }
+
+        /// Runs a fleet scan at `self.at`, with backfill, so holds are re-planned.
+        fn scan(&mut self) -> Vec<PlacedAssignment> {
+            self.queue.advance_headroom(self.at.tick);
+            let mut schedules = ReleaseSchedules::default();
+            let mut backfill = Backfill::new(
+                self.at,
+                Duration::from_mins(10),
+                Duration::from_mins(1),
+                &self.attempts,
+                &mut self.durations,
+                &mut schedules,
+            );
+            let mut out = Vec::new();
+            scan_queue(
+                ScanTarget::Fleet(0),
+                64,
+                &mut self.ops,
+                &mut self.queue,
+                &mut self.workers,
+                &mut out,
+                Some(&mut backfill),
+            );
+            out
         }
 
         /// Queues a head and lets placement pin it; returns the head and its pinned worker.
@@ -1717,7 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn gate_pin_displaces_an_earlier_lower_tier_hold() {
+    fn gate_pin_moves_an_earlier_lower_tier_hold_aside() {
         let (mut fleet, keys) = PinFleet::new(3);
         for (worker, runtime) in keys.iter().zip([100, 300, 500]) {
             fleet.run(*worker, resources(6_000, 1, 1), runtime);
@@ -1733,12 +1878,174 @@ mod tests {
             "Gate outranks the Interactive hold on the earliest drain, not a later free worker"
         );
         assert_eq!(fleet.queue.held_by(0, gate), Some(keys[0]));
-        assert_eq!(fleet.queue.held_by(0, interactive), None);
         assert_eq!(
-            fleet.queue.take_headroom_events()[qos::PriorityTier::Interactive.dispatch_index()]
-                .displaced,
-            1
+            fleet.queue.held_by(0, interactive),
+            Some(keys[1]),
+            "the Interactive hold moves to its next best fit instead of losing its hold"
         );
+        let events =
+            fleet.queue.take_headroom_events()[qos::PriorityTier::Interactive.dispatch_index()];
+        assert_eq!((events.displaced, events.repinned), (0, 1));
+    }
+
+    /// At the limit, a Gate head that pins a worker held by another tier's first hold evicts the
+    /// hold [`hold_room`] chose, the tier's youngest extra, and moves the first hold aside.
+    #[test]
+    fn gate_eviction_keeps_the_tier_first_hold() {
+        let (mut fleet, keys) = PinFleet::new(4);
+        for (worker, runtime) in keys.iter().zip([100, 200, 300, 400]) {
+            fleet.run(*worker, resources(8_000, 1, 1), runtime);
+        }
+        let (_, first) = fleet.hold(200, resources(6_000, 1, 1));
+        assert_eq!(first, keys[0]);
+        let interactive = [100, 100].map(|priority| fleet.admit(priority, resources(6_000, 1, 1)));
+        fleet.at = now(31);
+        for entry in interactive {
+            assert!(fleet.place(entry).is_none());
+        }
+        assert_eq!(
+            interactive.map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[1]), Some(keys[2])]
+        );
+        let gate = fleet.admit(200, resources(6_000, 1, 1));
+        assert!(fleet.place(gate).is_none());
+        assert_eq!(
+            fleet.queue.held_by(0, gate),
+            Some(keys[1]),
+            "the Gate head pins the earliest drain, held by the Interactive tier's first"
+        );
+        assert_eq!(
+            fleet.queue.held_by(0, interactive[1]),
+            None,
+            "the youngest Interactive extra gives way"
+        );
+        assert_eq!(
+            fleet.queue.held_by(0, interactive[0]),
+            Some(keys[2]),
+            "the Interactive tier's first moves to the evicted hold's worker"
+        );
+    }
+
+    /// A pin with a firm drain stays put while another worker is only guessed to free now.
+    #[test]
+    fn a_firm_pin_ignores_a_due_now_guess() {
+        let (mut fleet, keys) = PinFleet::new(3);
+        for (worker, runtime) in keys.iter().zip([420, 200, 900]) {
+            fleet.run(*worker, resources(8_000, 1, 1), runtime);
+        }
+        fleet.workers.set_disk_hold(keys[1]);
+        let (head, pinned) = fleet.hold(200, resources(6_000, 1, 1));
+        assert_eq!(
+            pinned, keys[0],
+            "a disk hold keeps `keys[1]` out of the first pin"
+        );
+        let _ = fleet.workers.on_keepalive(keys[1], now(230), None, None);
+        fleet.at = now(230);
+        assert!(fleet.scan().is_empty());
+        assert_eq!(
+            fleet.queue.held_by(0, head),
+            Some(keys[0]),
+            "`keys[1]` is 28 s past its 200 s mean, due now only by guess; `keys[0]` drains firmly at 422 s"
+        );
+    }
+
+    /// Re-planning gives the older head the younger's worker. The younger, too large for the
+    /// older head's worker, moves to its best unheld fit instead, or without one loses its hold.
+    #[test]
+    fn a_younger_hold_that_cannot_drain_the_older_pin_repicks() {
+        for spare_cpu in [16_000, 8_000] {
+            let (mut fleet, keys) = PinFleet::sized(&[8_000, 16_000, spare_cpu]);
+            for (worker, (cpu, runtime)) in
+                keys.iter()
+                    .zip([(8_000, 60), (16_000, 200), (spare_cpu, 400)])
+            {
+                fleet.run(*worker, resources(cpu, 1, 1), runtime);
+            }
+            let older = fleet.admit(100, resources(6_000, 1, 1));
+            let younger = fleet.admit(100, resources(12_000, 1, 1));
+            fleet.at = now(31);
+            for entry in [older, younger] {
+                assert!(fleet.place(entry).is_none());
+            }
+            assert_eq!(
+                [older, younger].map(|entry| fleet.queue.held_by(0, entry)),
+                [Some(keys[0]), Some(keys[1])]
+            );
+            // At 190 s the 60 s attempt on `keys[0]` is a guess; `keys[1]` drains firmly at 202 s.
+            fleet.at = now(190);
+            assert!(fleet.scan().is_empty());
+            let spare = spare_cpu == 16_000;
+            assert_eq!(
+                [older, younger].map(|entry| fleet.queue.held_by(0, entry)),
+                [Some(keys[1]), spare.then_some(keys[2])],
+                "the 12-core younger head cannot drain the 8-core `keys[0]` (spare: {spare})"
+            );
+            let events =
+                fleet.queue.take_headroom_events()[qos::PriorityTier::Interactive.dispatch_index()];
+            assert_eq!(
+                (events.compressed, events.displaced),
+                (0, u64::from(!spare)),
+                "no swap onto a worker the younger head cannot drain (spare: {spare})"
+            );
+        }
+    }
+
+    /// An Interactive head that outranks its tier's first hold takes the tier's guaranteed slot
+    /// at the limit; the holder it outranks becomes the extra that gives way.
+    #[test]
+    fn a_higher_priority_head_takes_its_tier_first_hold() {
+        let (mut fleet, keys) = PinFleet::new(3);
+        for (worker, runtime) in keys.iter().zip([100, 200, 300]) {
+            fleet.run(*worker, resources(8_000, 1, 1), runtime);
+        }
+        let (_, gate_pin) = fleet.hold(200, resources(6_000, 1, 1));
+        assert_eq!(gate_pin, keys[0]);
+        let lower = fleet.admit(100, resources(6_000, 1, 1));
+        fleet.at = now(31);
+        assert!(fleet.place(lower).is_none());
+        assert_eq!(fleet.queue.held_by(0, lower), Some(keys[1]));
+        let higher = fleet.admit(150, resources(6_000, 1, 1));
+        assert!(fleet.place(higher).is_none());
+        assert_eq!(
+            [higher, lower].map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[1]), None],
+            "the two-hold limit keeps one Interactive hold, the first-ranked head's"
+        );
+    }
+
+    /// A Gate head displaces a lower tier's hold in re-planning only with dispatch credit, like
+    /// any new Gate hold.
+    #[test]
+    fn gate_replan_displaces_only_with_credit() {
+        for credited in [false, true] {
+            let (mut fleet, keys) = PinFleet::new(3);
+            for (worker, runtime) in keys.iter().zip([60, 200, 400]) {
+                fleet.run(*worker, resources(8_000, 1, 1), runtime);
+            }
+            let (gate, pinned) = fleet.hold(200, resources(6_000, 1, 1));
+            assert_eq!(pinned, keys[0]);
+            let interactive = fleet.admit(100, resources(6_000, 1, 1));
+            fleet.at = now(31);
+            assert!(fleet.place(interactive).is_none());
+            assert_eq!(fleet.queue.held_by(0, interactive), Some(keys[1]));
+            if !credited {
+                for _ in 0..qos::PriorityTier::Gate.dispatch_weight() {
+                    fleet.queue.record_dispatch(0, 200);
+                }
+            }
+            fleet.at = now(190);
+            assert!(fleet.scan().is_empty());
+            let expected = if credited {
+                [Some(keys[1]), Some(keys[0])]
+            } else {
+                [Some(keys[0]), Some(keys[1])]
+            };
+            assert_eq!(
+                [gate, interactive].map(|entry| fleet.queue.held_by(0, entry)),
+                expected,
+                "credited: {credited}"
+            );
+        }
     }
 
     #[test]

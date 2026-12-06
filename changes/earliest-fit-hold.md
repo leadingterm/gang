@@ -4,11 +4,14 @@
   durations project to free its resources first, instead of the least loaded one. On a
   saturated fleet it starts when the first suitable worker drains.
 - Several blocked actions of one priority tier can each hold their own worker, up to the fleet's
-  hold limit, so they drain in parallel instead of each waiting for the previous one to start.
-  Each tier's first hold is guaranteed; further holds give way first. Gate actions may take the
-  earliest-draining worker from a lower-tier hold.
-- Holds are re-planned every scheduling step, oldest first: capacity that frees early goes to the
-  older of two same-tier holds, and the younger takes the older's worker.
+  hold limit, so they drain in parallel instead of each waiting for the previous one to start;
+  every aged action takes its hold in the same scan. Each tier's first hold is guaranteed on
+  fleets with at least four workers; further holds give way first, youngest of the lowest tier.
+  Gate actions may take the earliest-draining worker from a lower-tier hold, which moves aside.
+- Holds are re-planned every scheduling step, oldest first: any hold moves to a worker where its
+  action starts strictly sooner on firm ground, never onto a guess about a late attempt. Capacity
+  that frees early goes to the older of two same-tier holds, and the younger takes the older's
+  worker when it fits there.
 - An attempt that runs past its learned duration no longer makes its worker look like it never
   drains, and a hung attempt no longer keeps looking a minute from done. Within
   `[actions.headroom] overdue_horizon` past its mean it counts as due now, and a hold whose worker
