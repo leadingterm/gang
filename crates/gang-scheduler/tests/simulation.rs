@@ -1025,7 +1025,7 @@ mod harness {
                 if self.rng.chance(1, 8) {
                     self.metrics.replacements += 1;
                     self.scheduler
-                        .replace_instance(&fleet_name, &inst, &mut self.effects)
+                        .replace_instance(now, &fleet_name, &inst, &mut self.effects)
                         .expect("known fleet");
                 } else {
                     self.scheduler
@@ -4008,7 +4008,7 @@ mod harness {
             .register_new_worker(0, Arc::clone(&inst), false, false, None)
             .expect("gen2");
         sim.scheduler
-            .replace_instance(&fleet0, &inst, &mut sim.effects)
+            .replace_instance(sim.now(), &fleet0, &inst, &mut sim.effects)
             .expect("replace");
         // A generation registering while the replacement cordon holds must join it.
         let gen3 = sim
