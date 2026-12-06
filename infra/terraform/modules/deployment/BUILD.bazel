@@ -5,6 +5,11 @@ exports_files(
     visibility = ["//crates/gang-main:__pkg__"],
 )
 
+exports_files(
+    ["transport.json"],
+    visibility = ["//crates/gang-engine:__pkg__"],
+)
+
 opentofu_contract_test(
     name = "deployment_contract",
     deps = [

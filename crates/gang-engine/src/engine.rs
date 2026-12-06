@@ -17,7 +17,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use gang_clock::{Clock, SystemClock, Tick, Timestamp};
-use gang_config::{ActionsConfig, OpenFileLimit, ScalingConfig};
+use gang_config::{ActionsConfig, Http2Config, OpenFileLimit, ScalingConfig};
 use gang_scheduler::{Learned, PolicyError, RatesError, Scheduler, SchedulerPolicy};
 use gang_spi::{
     ActionStore, ActionsView, ApiRequestBody, ApiService, BoxedError, ContentStore,
@@ -32,6 +32,7 @@ use gang_types::{
 };
 use http::{Request, Response};
 use http_body_util::BodyExt;
+use opentelemetry::global;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -51,6 +52,7 @@ use crate::reapi_capabilities::{CapabilitiesConfig, CapabilitiesService};
 use crate::reapi_cas::{CasConfig, CasService, InflightBlobBudget};
 use crate::reapi_execution::{ExecutionService, ExecutionServiceConfig};
 use crate::serve::{Listener, ScopedRoutes, ServeShutdown, serve};
+use crate::transport::ListenerBudget;
 use crate::worker::{DEFAULT_WORKER_MAX_MESSAGE_SIZE, WorkerRuntimeSpec};
 use crate::worker_service::{WorkerGrpcService, WorkerServiceConfig};
 use crate::worker_session::{ConnectError, ConnectedChannel, SessionConnector};
@@ -323,6 +325,22 @@ fn compute_connection_limits(
     }
 }
 
+/// The ledger-backed budgets of the controller's public and worker listeners, sized for every
+/// connection they can hold.
+fn transport_budgets(
+    http2: &Http2Config,
+    limits: ConnectionLimits,
+) -> Result<(ListenerBudget, ListenerBudget), PortError> {
+    ListenerBudget::controller(
+        http2,
+        limits.public,
+        limits.worker,
+        &global::meter("gang.http2"),
+    )
+    .map_err(EngineConfigError::from)
+    .map_err(PortError::from)
+}
+
 impl Engine {
     /// Validates `config` and constructs an [`Engine`] without starting a controller or worker.
     ///
@@ -528,6 +546,8 @@ impl Engine {
                 .map_err(|err| PortError::from(EngineError::Rates(err)))?,
         };
         let policy = build_scheduler_policy(&self.config, spec)?;
+        let limits = compute_connection_limits(self.config.http2.max_connections, spec.max_workers);
+        let (public_budget, worker_budget) = transport_budgets(&self.config.http2, limits)?;
         let mut scheduler = Scheduler::new(policy, spec.fleets, learned)
             .map_err(|err| PortError::from(EngineError::Policy(err)))?;
         scheduler
@@ -564,7 +584,6 @@ impl Engine {
 
         let (public_routes, worker_routes, bytestream_shutdowns) =
             build_controller_routes(&self.config, spec, &handle, &handoff, connections.api);
-        let limits = compute_connection_limits(self.config.http2.max_connections, spec.max_workers);
         let store_usage = make_store_usage_fn(&spec.stores);
 
         *self.live.lock() = Some(LiveController {
@@ -583,7 +602,8 @@ impl Engine {
             connections.worker,
             public_routes,
             worker_routes,
-            limits,
+            public_budget,
+            worker_budget,
             Arc::clone(&spec.clock),
             spec.observations.clone(),
             &handle,
@@ -828,7 +848,10 @@ impl SchedulerPort for Engine {
             fast_cas_budget: spec.fast_cas_budget,
             admission_metrics: self
                 .admission_metrics
-                .get_or_init(crate::worker::register_admission_metrics)
+                .get_or_init(|| {
+                    let meter = opentelemetry::global::meter("gang.worker.cas");
+                    crate::worker::register_admission_metrics(&meter)
+                })
                 .clone(),
             trees_directory: spec.trees_directory.clone(),
             entrypoint: spec.entrypoint.clone(),
@@ -951,6 +974,14 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
     ready: ControllerReady,
 ) -> Result<(), PortError> {
     config.validate().map_err(PortError::from)?;
+    let transport = ListenerBudget::alone(
+        &config.http2,
+        Listener::Public,
+        config.http2.max_connections,
+        &global::meter("gang.http2"),
+    )
+    .map_err(EngineConfigError::from)
+    .map_err(PortError::from)?;
     raise_open_file_limit(config.max_open_files);
     let budget = InflightBlobBudget::new(config.max_inflight_blob_bytes);
     let limit = config.http2.max_message_size.get().as_usize();
@@ -982,8 +1013,7 @@ pub async fn serve_cache<C: ContentStore, A: ActionStore, U: UploadSessionStore,
         listening,
         routes,
         &config.http2,
-        Listener::Public,
-        config.http2.max_connections,
+        transport,
         clock,
         ServeShutdown {
             ended,
@@ -1127,7 +1157,8 @@ async fn serve_controller<P: RequestGate, W: RequestGate>(
     worker: gang_spi::Listening<W>,
     public_routes: ScopedRoutes,
     worker_routes: ScopedRoutes,
-    limits: ConnectionLimits,
+    public_budget: ListenerBudget,
+    worker_budget: ListenerBudget,
     clock: Arc<dyn Clock>,
     observations: ObservationSink,
     handle: &ControllerHandle,
@@ -1140,7 +1171,7 @@ async fn serve_controller<P: RequestGate, W: RequestGate>(
         observations: Some(observations),
     };
     let mut public_task = tokio::task::JoinSet::new();
-    let tuning = config.http2.clone();
+    let public_tuning = config.http2.clone();
     let public_clock = Arc::clone(&clock);
     let public_shutdown = shutdown.clone();
     public_task.spawn_on(
@@ -1148,9 +1179,8 @@ async fn serve_controller<P: RequestGate, W: RequestGate>(
             serve(
                 public,
                 public_routes,
-                &tuning,
-                Listener::Public,
-                limits.public,
+                &public_tuning,
+                public_budget,
                 public_clock,
                 public_shutdown,
             )
@@ -1171,8 +1201,7 @@ async fn serve_controller<P: RequestGate, W: RequestGate>(
                 worker,
                 worker_routes,
                 &config.http2,
-                Listener::Worker,
-                limits.worker,
+                worker_budget,
                 clock,
                 shutdown
             ),
@@ -1842,6 +1871,53 @@ mod tests {
                 .get(),
             usize::MAX
         );
+    }
+
+    #[test]
+    fn transport_budgets_cover_worker_listener_connections_the_public_share_hides() -> TestResult {
+        let http2 = Http2Config {
+            transport_memory_budget: NonZeroBytes::new(GangBytes::new(
+                u64::try_from(Http2Config::default().max_connections.get())?
+                    * gang_config::MIN_RECEIVE_WINDOW,
+            ))
+            .ok_or("nonzero budget")?,
+            ..Http2Config::default()
+        };
+        let config = EngineConfig {
+            http2: http2.clone(),
+            ..EngineConfig::default()
+        };
+        assert_eq!(config.validate(), Ok(()));
+        let limits = compute_connection_limits(http2.max_connections, 100);
+        assert!(matches!(
+            transport_budgets(&http2, limits),
+            Err(PortError::Config(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn terraform_transport_json_renders_the_constants() {
+        let expected = format!(
+            "{{\n  \"worker_connections_per_instance\": {},\n  \"minimum_window_bytes\": {}\n}}\n",
+            WORKER_GENERATIONS * WORKER_CONNECTIONS,
+            gang_config::MIN_RECEIVE_WINDOW,
+        );
+        assert_eq!(
+            include_str!("../../../infra/terraform/modules/deployment/transport.json"),
+            expected,
+            "transport.json must render these constants"
+        );
+    }
+
+    #[test]
+    fn transport_budgets_fund_the_default_listeners_and_carry_their_limits() -> TestResult {
+        let http2 = Http2Config::default();
+        let limits = compute_connection_limits(http2.max_connections, 100);
+        let (public, worker) = transport_budgets(&http2, limits)?;
+        assert_eq!(public.max_connections(), limits.public);
+        assert_eq!(worker.max_connections(), limits.worker);
+        Ok(())
     }
 
     #[tokio::test]

@@ -182,8 +182,9 @@ fn select_fleet_worker(
             continue;
         }
         let held = queued.and_then(|(queue, entry)| other_head(queue, entry, worker_key, fleet));
-        if let Some((_, entry)) = queued
-            && let Some(head) = held.filter(|head| entry.tier() <= head.tier())
+        if let Some((queue, entry)) = queued
+            && let Some(head) = held
+            && !hold_admits(queue, workers, fleet, head, entry)
         {
             blocked = blocked.prefer(Block::HeldBy {
                 head,
@@ -204,16 +205,9 @@ fn select_fleet_worker(
 }
 
 fn fits_total(worker: &Worker, op: &Operation) -> bool {
-    can_drain(worker)
+    worker.can_drain()
         && op.candidates.contains(worker.fleet)
         && WorkerLedger::new(worker.ledger.capacity()).fits(op.reservation)
-}
-
-fn can_drain(worker: &Worker) -> bool {
-    !worker.drain.blocks_assignment()
-        && worker.is_compatible()
-        && (!worker.is_single_use()
-            || (!worker.is_single_use_exhausted() && worker.inflight_attempts == 0))
 }
 
 fn can_start_drain(worker: &Worker, op: &Operation) -> bool {
@@ -229,6 +223,25 @@ fn other_head(
     queue
         .headrooms(fleet)
         .find_map(|(head, held)| (held == worker_key && head != entry).then_some(head))
+}
+
+/// Whether `head`'s hold on a worker in `fleet` lets `entry` use that worker.
+///
+/// Higher tiers always pass. While the holder has spent its tier credit, a singleton fleet's
+/// hold yields to lower tiers that still have credit. Same-tier work never passes. A yield never
+/// releases the hold: every placement is checked against it again.
+fn hold_admits(
+    queue: &OperationQueue,
+    workers: &WorkerRegistry,
+    fleet: usize,
+    head: QueueKey,
+    entry: QueueKey,
+) -> bool {
+    entry.tier() > head.tier()
+        || (entry.tier() < head.tier()
+            && is_singleton_fleet(fleet, workers)
+            && !queue.allows_dispatch_on_fleet(fleet, head.priority.0)
+            && queue.allows_dispatch_on_fleet(fleet, entry.priority.0))
 }
 
 fn allows_held_dispatch(
@@ -299,15 +312,14 @@ fn already_held(queue: &OperationQueue, entry: QueueKey, op: &Operation) -> bool
     })
 }
 
+/// A singleton fleet has one drainable worker, so its one hold cannot leave a worker unheld.
+fn is_singleton_fleet(fleet: usize, workers: &WorkerRegistry) -> bool {
+    workers.drainable_workers(fleet) == 1
+}
+
+/// Fleets with two or more drainable workers leave one unheld; any other fleet permits one hold.
 fn fleet_hold_limit(fleet: usize, workers: &WorkerRegistry) -> usize {
-    workers
-        .fleet_workers(fleet)
-        .iter()
-        .filter_map(|&key| workers.get(key))
-        .filter(|worker| can_drain(worker))
-        .count()
-        .saturating_sub(1)
-        .max(1)
+    workers.drainable_workers(fleet).saturating_sub(1).max(1)
 }
 
 fn start_headroom(
@@ -364,7 +376,6 @@ fn start_headroom(
 
 fn refresh_headroom(queue: &mut OperationQueue, operations: &Operations, workers: &WorkerRegistry) {
     for fleet in 0..queue.fleet_count() {
-        let singleton = workers.fleet_workers(fleet).len() == 1;
         for tier in qos::PriorityTier::DISPATCH_ORDER {
             let Some((head, pinned_worker)) = queue.tier_hold(fleet, tier) else {
                 continue;
@@ -377,8 +388,6 @@ fn refresh_headroom(queue: &mut OperationQueue, operations: &Operations, workers
                 });
             if !feasible {
                 queue.clear_headroom(fleet, tier, HeadroomRelease::Ineligible);
-            } else if singleton && !queue.allows_dispatch_on_fleet(fleet, head.priority.0) {
-                queue.clear_headroom(fleet, tier, HeadroomRelease::Yielded);
             }
         }
         let hold_count = queue.headrooms(fleet).count();
@@ -629,19 +638,16 @@ impl ScanTarget {
                 let worker = workers.get(key).ok_or(Block::NoFittingWorker)?;
                 let fleet = worker.fleet;
                 check_worker(worker, op)?;
-                match other_head(queue, entry, key, fleet) {
-                    Some(head) if entry.tier() > head.tier() => Ok(select_fleet_worker(
-                        op,
-                        fleet,
-                        workers,
-                        Some((queue, entry)),
-                    )
-                    .ok()
-                    .filter(|&candidate| other_head(queue, entry, candidate, fleet).is_none())
-                    .unwrap_or(key)),
-                    Some(head) => Err(Block::HeldBy { head, worker: key }),
-                    None => Ok(key),
+                let Some(head) = other_head(queue, entry, key, fleet) else {
+                    return Ok(key);
+                };
+                if !hold_admits(queue, workers, fleet, head, entry) {
+                    return Err(Block::HeldBy { head, worker: key });
                 }
+                let unheld = select_fleet_worker(op, fleet, workers, Some((queue, entry)))
+                    .ok()
+                    .filter(|&candidate| other_head(queue, entry, candidate, fleet).is_none());
+                Ok(unheld.unwrap_or(key))
             }
             Self::Fleet(fleet) => select_worker_up_to_fleet(op, fleet, workers, queue, entry),
         }
@@ -1589,6 +1595,193 @@ mod tests {
                 "Background waits for no more than 13 assignments"
             );
         }
+    }
+
+    struct HeldSingleton {
+        operations: Operations,
+        queue: OperationQueue,
+        workers: WorkerRegistry,
+        worker: WorkerKey,
+        head: OperationKey,
+        peer: OperationKey,
+    }
+
+    impl HeldSingleton {
+        /// The fleet's one drainable worker, held by an Interactive head, while a same-tier peer
+        /// that lost its attempt on that worker requeues ahead of the head. `paused` more workers
+        /// register in the fleet but cannot drain.
+        fn new(paused: u8) -> Self {
+            let catalog = two_fleet_catalog();
+            let mut workers = WorkerRegistry::from_catalog(&catalog).expect("workers");
+            let worker = register_worker(&mut workers, "preferred", "singleton", 1, 8_000, 8);
+            for seed in 2..paused.saturating_add(2) {
+                let instance = format!("paused-{seed}");
+                let idle = register_worker(&mut workers, "preferred", &instance, seed, 8_000, 8);
+                assert!(workers.set_paused(idle, true));
+            }
+            let occupied = ActionResources {
+                cpu_millicores: 4_000,
+                memory: Bytes::gib(4),
+                disk: Bytes::gib(1),
+            };
+            workers
+                .commit_assignment(worker, occupied, qos::PriorityTier::Background, false)
+                .expect("busy");
+            let mut operations = Operations::new();
+            let mut queue = OperationQueue::new(catalog.len()).expect("queue");
+            let peer = admit_op(
+                &mut operations,
+                &mut queue,
+                "operations/peer",
+                &[0],
+                100,
+                2_000,
+                2,
+            );
+            let running = place_operation(peer, &mut operations, &mut queue, &mut workers)
+                .expect("peer runs before the head arrives");
+            let head = admit_op(
+                &mut operations,
+                &mut queue,
+                "operations/head",
+                &[0],
+                100,
+                8_000,
+                8,
+            );
+            assert!(place_operation(head, &mut operations, &mut queue, &mut workers).is_none());
+            workers
+                .on_attempt_aborted(
+                    worker,
+                    running.reservation,
+                    qos::PriorityTier::Interactive,
+                    running.guaranteed,
+                    running.assign_seq,
+                )
+                .expect("peer lost");
+            assert!(
+                operations.requeue(peer, &mut queue),
+                "the lost peer requeues ahead of the head"
+            );
+            let fleet = Self {
+                operations,
+                queue,
+                workers,
+                worker,
+                head,
+                peer,
+            };
+            assert_eq!(fleet.hold(), Some((head, worker)));
+            fleet
+        }
+
+        fn admit(&mut self, name: &str, priority: i32) -> OperationKey {
+            admit_op(
+                &mut self.operations,
+                &mut self.queue,
+                name,
+                &[0],
+                priority,
+                1_000,
+                1,
+            )
+        }
+
+        /// Spends the holder's tier credit; call it after queueing the work that keeps credit.
+        fn spend_holder_credit(&mut self) {
+            for _ in 0..qos::PriorityTier::Interactive.dispatch_weight() {
+                self.queue.record_dispatch(0, 100);
+            }
+            assert!(
+                !self.queue.allows_dispatch_on_fleet(0, 100),
+                "the holder spent its tier credit"
+            );
+        }
+
+        fn hold(&self) -> Option<(OperationKey, WorkerKey)> {
+            self.queue.headroom(0).map(|(head, at)| (head.key, at))
+        }
+
+        fn scan(&mut self) -> Vec<OperationKey> {
+            let mut out = Vec::new();
+            scan_queue_for_worker(
+                self.worker,
+                20,
+                &mut self.operations,
+                &mut self.queue,
+                &mut self.workers,
+                &mut out,
+            );
+            out.iter().map(|assignment| assignment.operation).collect()
+        }
+    }
+
+    #[test]
+    fn singleton_hold_never_yields_to_same_tier_work() {
+        let mut fleet = HeldSingleton::new(0);
+        let gate = fleet.admit("operations/gate", 200);
+        for _ in 1..qos::PriorityTier::Gate.dispatch_weight() {
+            fleet.queue.record_dispatch(0, 200);
+        }
+        fleet.spend_holder_credit();
+        assert!(
+            fleet.queue.allows_dispatch_on_fleet(0, 200),
+            "Gate keeps its last credit"
+        );
+
+        assert_eq!(
+            fleet.scan(),
+            [gate],
+            "Gate passes the hold; the credit it refreshes belongs to the holder, not its peer"
+        );
+        assert_eq!(fleet.hold(), Some((fleet.head, fleet.worker)));
+    }
+
+    #[test]
+    fn singleton_hold_stays_through_a_lower_tier_yield() {
+        let mut fleet = HeldSingleton::new(0);
+        let background = fleet.admit("operations/background", 0);
+        fleet.spend_holder_credit();
+        assert!(
+            fleet.queue.allows_dispatch_on_fleet(0, 0),
+            "Background keeps its credit"
+        );
+
+        assert_eq!(
+            fleet.scan(),
+            [background],
+            "the hold yields to credited Background work, never to the holder's peer"
+        );
+        assert_eq!(fleet.hold(), Some((fleet.head, fleet.worker)));
+        assert!(
+            fleet.queue.allows_dispatch_on_fleet(0, 100),
+            "the yield completed the credit round"
+        );
+        assert!(
+            fleet.scan().is_empty(),
+            "with fresh credits the peer still cannot take the worker the head holds"
+        );
+        assert_eq!(fleet.hold(), Some((fleet.head, fleet.worker)));
+        for queued in [fleet.head, fleet.peer] {
+            assert_eq!(
+                fleet.operations.get(queued).expect("queued").stage,
+                OperationStage::Queued
+            );
+        }
+    }
+
+    #[test]
+    fn a_fleet_with_one_drainable_worker_is_a_singleton() {
+        let mut fleet = HeldSingleton::new(1);
+        assert_eq!(fleet_hold_limit(0, &fleet.workers), 1);
+        let background = fleet.admit("operations/background", 0);
+        fleet.spend_holder_credit();
+
+        assert_eq!(
+            fleet.scan().first(),
+            Some(&background),
+            "a paused worker cannot drain, so the hold yields as on a one-worker fleet"
+        );
     }
 
     #[test]

@@ -229,14 +229,12 @@ pub struct HeadroomEvents {
     pub capacity: u64,
     /// Holds displaced by an entitled Gate head at the fleet's cap.
     pub displaced: u64,
-    /// Singleton holds yielded to a tier with dispatch credit.
-    pub yielded: u64,
 }
 
 impl HeadroomEvents {
     /// All transition counters and their metric labels.
     #[must_use]
-    pub const fn counts(self) -> [(&'static str, u64); 7] {
+    pub const fn counts(self) -> [(&'static str, u64); 6] {
         [
             ("started", self.started),
             ("dispatched", self.dispatched),
@@ -244,7 +242,6 @@ impl HeadroomEvents {
             ("ineligible", self.ineligible),
             ("capacity", self.capacity),
             ("displaced", self.displaced),
-            ("yielded", self.yielded),
         ]
     }
 }
@@ -256,7 +253,6 @@ pub(crate) enum HeadroomRelease {
     Ineligible,
     Capacity,
     Displaced,
-    Yielded,
 }
 
 /// Global and per-fleet priority queue indices for queued operations.
@@ -531,7 +527,6 @@ impl OperationQueue {
                 HeadroomRelease::Ineligible => &mut events.ineligible,
                 HeadroomRelease::Capacity => &mut events.capacity,
                 HeadroomRelease::Displaced => &mut events.displaced,
-                HeadroomRelease::Yielded => &mut events.yielded,
             };
             *count = count.saturating_add(1);
         }
