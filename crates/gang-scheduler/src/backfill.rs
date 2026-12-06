@@ -137,10 +137,9 @@ impl Backfill<'_> {
     }
 
     /// Projects when `head` fits `worker`: attempts release at their learned runtime
-    /// ([`ActionDurations::runtime`]), never after their attempt deadline, and leases at their
-    /// deadlines, against the head's CPU,
-    /// memory, disk and slot needs. `None` only when the head waits for an attempt with no
-    /// duration history.
+    /// ([`ActionDurations::runtime`]), never after their attempt deadline, attempts without
+    /// duration history at that deadline, and leases at their deadlines, against the head's CPU,
+    /// memory, disk and slot needs. `None` only when releasing everything still leaves no room.
     ///
     /// Its time ranks a hold's pin; its firm time is the shadow of the hold's speculative leases.
     pub(crate) fn projected_start(
@@ -183,20 +182,19 @@ impl Backfill<'_> {
                     continue;
                 };
                 let started = attempt.accepted_at.unwrap_or(attempt.dispatched_at).tick;
-                let Some(runtime) = self.durations.runtime(
+                let runtime = self.durations.runtime(
                     target(op),
                     mnemonic(op),
                     self.now.tick.saturating_duration_since(started),
                     self.overdue_horizon,
                     self.now.wall,
-                ) else {
-                    continue;
-                };
-                // No attempt outlives its deadline: it is killed there.
-                let end = (started + runtime.total)
-                    .min(attempt.attempt_deadline)
-                    .max(self.now.tick);
-                (end, runtime.late)
+                );
+                // No attempt outlives its deadline: it is killed there. Without history the
+                // deadline is the only bound, and like a guess it backs no shadow.
+                let (end, late) = runtime.map_or((attempt.attempt_deadline, true), |runtime| {
+                    (started + runtime.total, runtime.late)
+                });
+                (end.min(attempt.attempt_deadline).max(self.now.tick), late)
             };
             let compute = attempt.phase != AttemptPhase::Executed;
             let resources = if compute {
@@ -257,8 +255,8 @@ impl Release {
 pub(crate) struct ProjectedFit {
     /// Projected fit time, never before now. It ranks pins.
     pub at: Tick,
-    /// The fit when attempts that outlived their learned mean never release, so no guess about
-    /// an overdue attempt backs it; `None` when the head needs such an attempt's resources.
+    /// The fit when attempts that outlived their learned mean, or have no duration history, never
+    /// release, so no guess backs it; `None` when the head needs such an attempt's resources.
     pub firm: Option<Tick>,
 }
 

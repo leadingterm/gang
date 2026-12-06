@@ -5,18 +5,22 @@
   saturated fleet it starts when the first suitable worker drains.
 - Several blocked actions of one priority tier can each hold their own worker, up to the fleet's
   hold limit, so they drain in parallel instead of each waiting for the previous one to start.
-  Gate actions may take the earliest-draining worker from a lower-tier hold.
+  Each tier's first hold is guaranteed; further holds give way first. Gate actions may take the
+  earliest-draining worker from a lower-tier hold.
+- Holds are re-planned every scheduling step, oldest first: capacity that frees early goes to the
+  older of two same-tier holds, and the younger takes the older's worker.
 - An attempt that runs past its learned duration no longer makes its worker look like it never
-  drains, and a hung attempt no longer keeps looking a minute from done. A hold whose worker
-  overruns its projected drain by `[actions.headroom] overdue_horizon` moves once to a worker
-  that will drain sooner.
+  drains, and a hung attempt no longer keeps looking a minute from done. Within
+  `[actions.headroom] overdue_horizon` past its mean it counts as due now, and a hold whose worker
+  overruns its projected drain moves to a worker that will drain sooner. An attempt without
+  duration history counts as running until its deadline.
 - Revocable backfill considers every held worker whose drain leaves room, not only the first.
 
 ### Changed
 
 - `gang.scheduler.headroom.held_workers` counts every held worker in a fleet and tier, and
   `gang.scheduler.headroom.age` reports the oldest hold. `gang.scheduler.headroom.holds` adds the
-  `repinned` result.
+  `repinned` and `compressed` results.
 
 ### Upgrade notes
 

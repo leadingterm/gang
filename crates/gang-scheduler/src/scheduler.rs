@@ -2022,10 +2022,7 @@ impl Scheduler {
             return;
         };
         let fleet = record.fleet;
-        let holder = self
-            .queue
-            .headrooms(fleet)
-            .find_map(|(head, held)| (held == worker).then_some(head));
+        let holder = self.queue.holder_of(fleet, worker);
         let attempts = self.attempts.worker_attempts(worker);
         let inherited = attempts
             .iter()
