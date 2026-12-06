@@ -7,7 +7,10 @@
 //! [`QuiescenceGate`], and [`pick_pressure_victim`] to terminate victims cleanly.
 
 #[cfg(any(target_os = "linux", test))]
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
+#[cfg(any(target_os = "linux", test))]
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::os::unix::ffi::OsStrExt;
