@@ -91,8 +91,11 @@ impl<W: Write + Send + 'static> PushMetricExporter for EmfExporter<W> {
         )
     }
 
+    /// Counters and histograms export per-interval deltas; gauges, up-down counters and
+    /// observable counters export their current value every interval (`Delta` would clear
+    /// a gauge after one export, so a value recorded only on change disappears).
     fn temporality(&self) -> Temporality {
-        Temporality::Delta
+        Temporality::LowMemory
     }
 }
 
@@ -433,6 +436,7 @@ fn series_identity<'a>(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
@@ -527,7 +531,6 @@ mod tests {
         hist.record(0.5, &attributes);
         hist.record(0.75, &attributes);
         hist.record(12.0, &attributes);
-        provider.force_flush().expect("initial export");
         provider.shutdown().expect("final export");
 
         let mut records = read_records(&lines);
@@ -617,6 +620,95 @@ mod tests {
         for (record, count) in records.iter().zip([7, 4]) {
             assert_eq!(record["aggregation"], "gauge");
             assert_eq!(record["gang.test.queued"], count);
+        }
+    }
+
+    #[test]
+    fn gauge_recorded_once_is_reexported_with_its_last_value() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        provider
+            .meter("gang.test")
+            .u64_gauge("gang.test.startup")
+            .build()
+            .record(5, &[]);
+        for _ in 0..3 {
+            provider.force_flush().unwrap();
+        }
+        let records = read_records(&lines);
+        assert_eq!(records.len(), 3);
+        for record in &records {
+            assert_eq!(record["aggregation"], "gauge");
+            assert_eq!(record["gang.test.startup"], 5);
+        }
+    }
+
+    #[test]
+    fn counter_exports_per_interval_deltas() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        let counter = provider
+            .meter("gang.test")
+            .u64_counter("gang.test.bytes")
+            .build();
+        counter.add(3, &[]);
+        provider.force_flush().unwrap();
+        counter.add(4, &[]);
+        provider.force_flush().unwrap();
+        provider.force_flush().unwrap();
+        let records = read_records(&lines);
+        assert_eq!(records.len(), 2);
+        for (record, value) in records.iter().zip([3, 4]) {
+            assert_eq!(record["aggregation"], "counter");
+            assert_eq!(record["gang.test.bytes"], value);
+        }
+    }
+
+    #[test]
+    fn histogram_exports_only_each_intervals_values() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        let histogram = provider
+            .meter("gang.test")
+            .f64_histogram("gang.test.latency")
+            .with_boundaries(vec![10.0])
+            .build();
+        histogram.record(1.0, &[]);
+        provider.force_flush().unwrap();
+        histogram.record(20.0, &[]);
+        provider.force_flush().unwrap();
+        let records = read_records(&lines);
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0]["gang.test.latency"],
+            json!({"Values": [1.0], "Counts": [1], "Min": 1.0, "Max": 1.0, "Sum": 1.0, "Count": 1})
+        );
+        assert_eq!(
+            records[1]["gang.test.latency"],
+            json!({"Values": [20.0], "Counts": [1], "Min": 20.0, "Max": 20.0, "Sum": 20.0, "Count": 1})
+        );
+    }
+
+    #[test]
+    fn observable_counter_exports_running_total_as_gauge() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        let total = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&total);
+        let _counter = provider
+            .meter("gang.test")
+            .u64_observable_counter("gang.test.reservation_failures")
+            .with_callback(move |observer| observer.observe(observed.load(Ordering::SeqCst), &[]))
+            .build();
+        total.store(3, Ordering::SeqCst);
+        provider.force_flush().unwrap();
+        total.store(7, Ordering::SeqCst);
+        provider.force_flush().unwrap();
+        let records = read_records(&lines);
+        assert_eq!(records.len(), 2);
+        for (record, value) in records.iter().zip([3, 7]) {
+            assert_eq!(record["aggregation"], "gauge");
+            assert_eq!(record["gang.test.reservation_failures"], value);
         }
     }
 

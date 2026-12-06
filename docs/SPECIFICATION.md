@@ -1220,9 +1220,12 @@ collects once more after a graceful service exit. A forced process kill does not
 module sets it to `Gang/<deployment>` and exposes the interval as `gang_settings.metrics_interval`.
 Use distinct namespaces for deployments in the same AWS account and region.
 Each series is written as a raw CloudWatch Embedded Metric Format (EMF) JSON line to stderr,
-independently of `GANG_LOG`. Monotonic delta sums and histograms report changes since the
-preceding collection (or since process start for the first sample). Gauges report the last
-value observed in the interval; non-monotonic and cumulative sums are also gauge samples.
+independently of `GANG_LOG`. Counters and histograms report changes since the preceding
+collection (or since process start for the first sample) and are exported as CloudWatch
+`counter` and `histogram` aggregations. Gauges, up-down counters and observable counters are
+level samples: each is re-exported every collection with its last value, including one that was
+recorded once or only on change, until the process exits. Observable counters therefore export
+a running total as a `gauge` sample; use `Maximum` (not `Sum`) when reading them in CloudWatch.
 Cache admission gauges sample both pools and the shared byte budget on every collection.
 An absent headroom gauge sample is missing data, not zero.
 
@@ -1250,7 +1253,7 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.control.worker.retirements` | Counter | Count | `reason` | Committed voluntary retirements by approval path (`ack` or `legacy`). |
 | `gang.control.worker.losses` | Counter | Count | `reason` | Committed replacements for `provider_dead`, `spot_interruption`, or `never_registered`. |
 | `gang.control.worker.stranded_capacity` | Counter | Instance-seconds | `reason` | Time sampled between fresh observations of still-attached `provider_dead` or `never_registered` members after replacement is authorized. Missing observations and term changes are not extrapolated. |
-| `gang.control.worker.rollout_stalled` | Gauge | Count | `fleet`, `reason` | One for each reported stall: `drain_stalled`, `unbound_worker`, `removal_stalled`, `rollout_deadline`, or `surge_disabled`; zero when evaluated but clear. Unknown generation leaves `rollout_deadline` and `surge_disabled` samples absent; their CloudWatch alarms treat missing data as unknown (`INSUFFICIENT_DATA` without recent observations), not healthy. Per-instance stalls remain observable; the EMF `instance` property identifies the member. The module exports alarm names and ARNs in `worker_rollout_alarms`; the calling deployment owns notifications. |
+| `gang.control.worker.rollout_stalled` | Gauge | Count | `fleet`, `reason` | One for each reported stall: `drain_stalled`, `unbound_worker`, `removal_stalled`, `rollout_deadline`, or `surge_disabled`; zero when evaluated but clear. While the generation is unknown, no `rollout_deadline` or `surge_disabled` sample is recorded; the exporter keeps re-exporting the last recorded value, so the series does not go missing and its alarm sees that last value, not `INSUFFICIENT_DATA`. Per-instance stalls remain observable; the EMF `instance` property identifies the member. The module exports alarm names and ARNs in `worker_rollout_alarms`; the calling deployment owns notifications. |
 | `gang.control.worker.lifecycle_decode_failures` | Counter | Count | — | Undecodable worker lifecycle records encountered while scanning committed retirements. |
 | `gang.control.worker.unbound_sessions` | Counter | Count | — | Admitted sessions without a certificate-bound instance; they may serve but cannot approve retirement. |
 | `gang.control.worker.identity_mismatches` | Counter | Count | `reason` | Invalid certificate instance proof during registration (`register`) or identity disagreement with authoritative fleet inventory (`provider`). |
