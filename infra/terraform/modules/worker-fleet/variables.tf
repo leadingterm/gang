@@ -4,7 +4,6 @@ variable "name_prefix" {
   default     = "gang-worker"
   nullable    = false
 }
-
 variable "logs" {
   description = "CloudWatch Logs group for worker journals. The group defaults to /gang/<name_prefix> and retains logs for 30 days."
   type = object({
@@ -226,6 +225,13 @@ variable "fleet_tag_key" {
 
 variable "manage_outbound_web_identity_federation" {
   description = "Whether this module enables outbound web identity federation for the account. False reads the account's already-enabled federation instead, so a second deployment in the same account does not conflict."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "controller_allows_worker_generation" {
+  description = "Whether the deployment's controller can own worker launch generation changes."
   type        = bool
   default     = true
   nullable    = false

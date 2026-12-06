@@ -748,6 +748,9 @@ pub struct Fleet {
     pub policy: Policy,
     /// The number of instances the fleet wants.
     pub desired: u32,
+    /// Latest leader-observed rollout, absent when the generation is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<FleetRollout>,
     /// Why the newest launch attempt failed while the request is unmet and no launch is in
     /// flight; absent when the request is met, a launch is in flight, or the provider cannot tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -764,6 +767,70 @@ pub struct Fleet {
     pub worker_cache: FleetWorkerCache,
     /// The fleet's share of demand.
     pub demand: Demand,
+}
+
+/// Progress towards the provider's target worker generation.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct FleetRollout {
+    /// Effective launch template by Auto Scaling group name.
+    pub generation: BTreeMap<String, LaunchTemplateVersion>,
+    /// Provider-visible stale members, including members being removed.
+    pub stale: u32,
+    /// Whether this generation began with stale members.
+    pub replacement_required: bool,
+    /// Overall rollout deadline in RFC 3339.
+    #[serde(with = "crate::time")]
+    #[ts(type = "Timestamp")]
+    pub deadline_time: Timestamp,
+    /// First replacement deadline in RFC 3339.
+    #[serde(with = "crate::time")]
+    #[ts(type = "Timestamp")]
+    pub first_replacement_deadline_time: Timestamp,
+    /// Serving current-generation `instances/{instance}` eligible for running-version verification.
+    pub current_instances: Vec<String>,
+    /// Why the rollout needs attention, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<RolloutStall>,
+}
+
+/// A group's effective launch template selection.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+pub struct LaunchTemplateVersion {
+    /// The EC2 launch template identifier.
+    pub id: String,
+    /// Its resolved numeric version.
+    #[ts(type = "number")]
+    pub version: u64,
+}
+
+/// A worker rollout progress failure.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct RolloutStall {
+    /// Machine-readable stall reason.
+    pub reason: RolloutStallReason,
+    /// Reference `instances/{instance}` of the stalled member, when one is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+}
+
+wire_enum! {
+    /// The condition preventing timely rollout progress.
+    pub enum RolloutStallReason {
+        /// A member did not finish draining within its bound.
+        DrainStalled = "DRAIN_STALLED",
+        /// A stale worker outlived its role-only certificate and reconnect grace.
+        UnboundWorker = "UNBOUND_WORKER",
+        /// The provider has not removed a committed retirement within its bound.
+        RemovalStalled = "REMOVAL_STALLED",
+        /// The rollout's overall deadline elapsed with stale members remaining.
+        RolloutDeadline = "ROLLOUT_DEADLINE",
+        /// The configured rollout budget does not permit any replacements.
+        SurgeDisabled = "SURGE_DISABLED",
+    }
 }
 
 /// The provisioner's reason for an unmet fleet request with no launch in flight.
@@ -1007,6 +1074,9 @@ pub struct Worker {
     pub fleet: String,
     /// Reference `instances/{instance}` of the instance the worker runs on.
     pub instance: String,
+    /// Whether the controller verified the connected session's certificate binds its instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_bound: Option<bool>,
     /// The worker's phase.
     pub phase: Phase,
     /// Whether the worker's release differs from the controller's or is unknown.
@@ -1310,6 +1380,25 @@ mod tests {
                 .expect("old worker parses")
                 .stale
         );
+    }
+
+    #[test]
+    fn worker_binding_distinguishes_role_only_from_unreported() {
+        for binding in [None, Some(false), Some(true)] {
+            let worker = Worker {
+                instance_bound: binding,
+                ..Worker::default()
+            };
+            let value = serde_json::to_value(&worker).expect("worker serializes");
+            assert_eq!(
+                value.get("instanceBound"),
+                binding.map(Value::Bool).as_ref()
+            );
+            assert_eq!(
+                serde_json::from_value::<Worker>(value).expect("worker parses"),
+                worker
+            );
+        }
     }
 
     #[test]

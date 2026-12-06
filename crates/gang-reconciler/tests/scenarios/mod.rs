@@ -19,6 +19,420 @@ use gang_types::{
 use crate::support::{ARM, Harness, X86, policy, policy_named};
 use work_aware::{Workload, fleet, purchases, secs, settings, source};
 
+fn next_generation() -> std::collections::BTreeMap<String, gang_spi::LaunchTemplateVersion> {
+    [(
+        "gang-x86".to_owned(),
+        gang_spi::LaunchTemplateVersion {
+            id: "lt-next".to_owned(),
+            version: 2,
+        },
+    )]
+    .into()
+}
+
+#[test]
+fn draining_member_at_cap_does_not_generate_phantom_scale_out() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(12, NonZeroU32::new(12).unwrap())?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for index in 0..12 {
+        serve(&mut harness, &format!("worker-{index}"), secs(60))?;
+    }
+    harness.set_desired_capacity(X86, 12);
+    harness.supply_mut(X86)?.requested = Some(12);
+    harness.set_draining("worker-0", true)?;
+    harness.snapshot.cordons[0].replacing = true;
+    harness.queue(X86, 12)?;
+
+    for _ in 0..3 {
+        let steps = harness.reconcile();
+        assert!(
+            steps
+                .iter()
+                .any(|step| matches!(step.action, Action::Terminate { .. }))
+        );
+        assert!(
+            steps
+                .iter()
+                .all(|step| !matches!(step.action, Action::ScaleOut { .. })),
+            "{steps:?}"
+        );
+        for step in steps {
+            if let Action::Terminate { instance, .. } = step.action {
+                harness.reconciler.forget_order(X86, &instance);
+            }
+        }
+        harness.advance(secs(2));
+    }
+    Ok(())
+}
+
+#[test]
+fn rollout_at_cap_waits_for_connected_standby_and_observed_removal() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(12, NonZeroU32::new(12).unwrap())?;
+    let max_drain_wait = policy.max_drain_wait;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for index in 0..12 {
+        let name = format!("old-{index}");
+        serve(&mut harness, &name, secs(60))?;
+        harness.set_running(&name, 1)?;
+    }
+    for instance in &mut harness.supply_mut(X86)?.instances {
+        instance.generation = InstanceGeneration::Stale;
+    }
+    harness.set_desired_capacity(X86, 12);
+    harness.supply_mut(X86)?.requested = Some(12);
+    harness.queue(X86, 12)?;
+    harness.supply_mut(X86)?.target_generation = Some(next_generation());
+    assert!(harness.run().iter().any(|step| matches!(
+        step.action,
+        Action::ScaleOut {
+            from: 12,
+            to: 13,
+            need: NeedCause::VersionSkew,
+            ..
+        }
+    )));
+
+    harness.launch(X86, "surge", InstanceLifecycle::Pending, secs(0))?;
+    harness
+        .supply_mut(X86)?
+        .instances
+        .last_mut()
+        .unwrap()
+        .generation = InstanceGeneration::Current;
+    harness.connect(X86, "surge")?;
+    harness
+        .snapshot
+        .workers
+        .last_mut()
+        .unwrap()
+        .placement
+        .standby = true;
+    assert!(harness.run().iter().all(|step| !matches!(
+        step.action,
+        Action::SwapInstance { .. } | Action::ReplaceInstance(_)
+    )));
+
+    harness.set_lifecycle(X86, "surge", InstanceLifecycle::InService, secs(0))?;
+    let steps = harness.run();
+    let victim = steps
+        .iter()
+        .find_map(|step| match &step.action {
+            Action::SwapInstance {
+                instance, standby, ..
+            } if standby.instance_name() == Some("surge") => Some(instance.clone()),
+            _ => None,
+        })
+        .expect("ready surge atomically replaces one old worker");
+    assert_eq!(
+        harness
+            .snapshot
+            .workers
+            .iter()
+            .filter(|worker| !worker.draining && !worker.placement.standby)
+            .count(),
+        12
+    );
+    assert_eq!(harness.supply(X86)?.instances.len(), 13);
+    harness.run();
+    harness.advance(max_drain_wait);
+    let stalled = harness.run();
+    assert!(stalled.iter().all(|step| !matches!(
+        step.action,
+        Action::Terminate { .. } | Action::ScaleOut { .. }
+    )));
+
+    harness.set_running(victim.as_str(), 0)?;
+    assert_termination_mode(
+        &harness.reconcile(),
+        victim.as_str(),
+        TerminationMode::ScaleIn,
+    );
+    harness.set_lifecycle(
+        X86,
+        victim.as_str(),
+        InstanceLifecycle::Terminating,
+        secs(0),
+    )?;
+    assert!(harness.reconcile().iter().all(|step| !matches!(
+        step.action,
+        Action::ScaleOut { .. } | Action::SwapInstance { .. }
+    )));
+    Ok(())
+}
+
+#[test]
+fn mixed_stale_fleet_prefers_bound_victim_over_idle_role_only_worker() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(2, NonZeroU32::new(2).unwrap())?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for name in ["bound", "role-only", "surge"] {
+        serve(&mut harness, name, secs(60))?;
+    }
+    for member in &mut harness.supply_mut(X86)?.instances {
+        member.generation = if member.id.as_str() == "surge" {
+            InstanceGeneration::Current
+        } else {
+            InstanceGeneration::Stale
+        };
+    }
+    for worker in &mut harness.snapshot.workers {
+        worker.placement.standby = worker.id.instance_name() == Some("surge");
+        worker.placement.instance_bound = Some(worker.id.instance_name() != Some("role-only"));
+    }
+    harness.set_running("bound", 1)?;
+    harness.set_desired_capacity(X86, 3);
+    harness.supply_mut(X86)?.requested = Some(3);
+    harness.supply_mut(X86)?.target_generation = Some(next_generation());
+    harness.queue(X86, 2)?;
+    let steps = harness.reconcile();
+    assert!(
+        steps.iter().any(|step| matches!(
+            &step.action,
+            Action::SwapInstance { instance, .. } if instance.as_str() == "bound"
+        )),
+        "expected bound victim: {steps:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn current_generation_at_cap_needs_no_rollout() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    serve(&mut harness, "current", secs(60))?;
+    harness.supply_mut(X86)?.instances[0].generation = InstanceGeneration::Current;
+    harness.set_running("current", 1)?;
+    assert!(harness.run().is_empty());
+    Ok(())
+}
+
+#[test]
+fn arm_idle_stale_cordon_replaces_at_cap_in_both_terms() -> TestResult {
+    for takeover in [false, true] {
+        stale_cordon_rollout(Isa::Aarch64, 4, 81, false, takeover)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn x86_idle_stale_cordon_spends_existing_surge_in_both_terms() -> TestResult {
+    for takeover in [false, true] {
+        stale_cordon_rollout(Isa::X86_64, 12, 81, true, takeover)?;
+    }
+    Ok(())
+}
+
+fn stale_cordon_rollout(
+    isa: Isa,
+    cap: u32,
+    queued: u32,
+    surge: bool,
+    takeover: bool,
+) -> TestResult {
+    let mut policy = policy_named("worker-fleet", isa)?;
+    policy.instances = InstanceBounds::try_new(cap, NonZeroU32::new(cap).ok_or("invalid cap")?)?;
+    let mut scaling = settings(50)?;
+    scaling.max_cordons = 1;
+    let mut harness = Harness::with_scaling(vec![policy], scaling);
+    harness.settle_term()?;
+    serve(&mut harness, "stale", secs(60))?;
+    harness.set_draining("stale", true)?;
+    for index in 1..cap + u32::from(surge) {
+        let name = format!("current-{index}");
+        serve(&mut harness, &name, secs(60))?;
+        harness.set_running(&name, 1)?;
+    }
+    harness.queue(X86, queued.try_into()?)?;
+    let supply = harness.supply_mut(X86)?;
+    supply.requested = Some(supply.desired);
+    supply.target_generation = Some(next_generation());
+    for member in &mut supply.instances {
+        member.generation = if member.id.as_str() == "stale" {
+            InstanceGeneration::Stale
+        } else {
+            InstanceGeneration::Current
+        };
+    }
+    if takeover {
+        harness.set_draining("stale", false)?;
+        if surge {
+            harness.set_running(&format!("current-{cap}"), 0)?;
+            harness
+                .snapshot
+                .workers
+                .last_mut()
+                .ok_or("missing surge")?
+                .placement
+                .standby = true;
+        }
+        harness.restart();
+        harness.settle_term()?;
+    }
+
+    let mut retired = false;
+    for _ in 0..6 {
+        let steps = harness.run();
+        for step in steps {
+            match step.action {
+                Action::Terminate { instance, mode, .. } => {
+                    assert_eq!(instance.as_str(), "stale");
+                    assert_eq!(
+                        mode,
+                        if surge || takeover {
+                            TerminationMode::ScaleIn
+                        } else {
+                            TerminationMode::Replace
+                        }
+                    );
+                    assert!(!retired);
+                    retired = true;
+                }
+                Action::ScaleOut { to, .. } => assert!(to <= cap + 1),
+                _ => {}
+            }
+        }
+        complete_rollout_launch(&mut harness, retired)?;
+        assert!(
+            harness
+                .snapshot
+                .workers
+                .iter()
+                .filter(|worker| !worker.draining && !worker.placement.standby)
+                .count()
+                <= usize::try_from(cap)?
+        );
+    }
+    assert!(
+        retired,
+        "idle stale member did not retire: {isa:?}, surge={surge}, takeover={takeover}"
+    );
+    assert_eq!(harness.supply(X86)?.desired, cap);
+    assert_eq!(harness.supply(X86)?.instances.len(), usize::try_from(cap)?);
+    assert!(
+        harness
+            .supply(X86)?
+            .instances
+            .iter()
+            .all(|member| member.generation == InstanceGeneration::Current)
+    );
+    Ok(())
+}
+
+fn complete_rollout_launch(harness: &mut Harness, retired: bool) -> TestResult {
+    let supply = harness.supply(X86)?;
+    if supply.desired <= u32::try_from(supply.instances.len())? {
+        return Ok(());
+    }
+    let name = if retired { "backfill" } else { "replacement" };
+    harness.launch(X86, name, InstanceLifecycle::InService, secs(0))?;
+    harness
+        .supply_mut(X86)?
+        .instances
+        .last_mut()
+        .ok_or("missing launch")?
+        .generation = InstanceGeneration::Current;
+    harness.connect(X86, name)?;
+    if !retired {
+        harness
+            .snapshot
+            .workers
+            .last_mut()
+            .ok_or("missing launch connection")?
+            .placement
+            .standby = true;
+    }
+    Ok(())
+}
+
+#[test]
+fn spot_loss_of_last_stale_withdraws_unlaunched_capacity_without_removing_standby() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(2, NonZeroU32::new(2).unwrap())?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for name in ["old", "current", "surge"] {
+        serve(&mut harness, name, secs(60))?;
+    }
+    let supply = harness.supply_mut(X86)?;
+    supply.target_generation = Some(next_generation());
+    supply
+        .instances
+        .retain(|member| member.id.as_str() != "old");
+    for member in &mut supply.instances {
+        member.generation = InstanceGeneration::Current;
+    }
+    harness.disconnect("old")?;
+    harness
+        .snapshot
+        .workers
+        .last_mut()
+        .unwrap()
+        .placement
+        .standby = true;
+    harness.set_desired_capacity(X86, 3);
+    harness.supply_mut(X86)?.requested = Some(3);
+    let steps = harness.run();
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step.action, Action::Withdraw { from: 3, to: 2 })),
+        "must withdraw unlaunched surplus: {steps:?}"
+    );
+    assert_eq!(harness.supply(X86)?.instances.len(), 2);
+    assert_eq!(harness.supply(X86)?.desired, 2);
+    Ok(())
+}
+
+#[test]
+fn live_surplus_standby_is_drained_not_withdrawn() -> TestResult {
+    let mut policy = policy()?;
+    let fleet_name = policy.name.clone();
+    policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for name in ["current", "surge"] {
+        serve(&mut harness, name, secs(60))?;
+    }
+    let supply = harness.supply_mut(X86)?;
+    supply.target_generation = Some(next_generation());
+    for member in &mut supply.instances {
+        member.generation = InstanceGeneration::Current;
+    }
+    harness
+        .snapshot
+        .workers
+        .last_mut()
+        .unwrap()
+        .placement
+        .standby = true;
+    harness.set_desired_capacity(X86, 2);
+    harness.supply_mut(X86)?.requested = Some(2);
+    let steps = harness.run();
+    let drain = steps.iter().find(|step| matches!(&step.action, Action::StartDrain { worker, .. } if worker.instance_name() == Some("surge"))).ok_or("missing standby drain")?;
+    assert_eq!(
+        drain
+            .audit_event(harness.clock.wall(), &fleet_name)
+            .ok_or("missing standby drain audit event")?
+            .cause,
+        Some(ScalingCause::VersionSkew)
+    );
+    assert!(steps.iter().all(|step| !matches!(
+        step.action,
+        Action::Withdraw { .. } | Action::Terminate { .. }
+    )));
+    assert_termination_mode(&harness.run(), "surge", TerminationMode::ScaleIn);
+    assert_eq!(harness.supply(X86)?.desired, 1);
+    Ok(())
+}
+
 #[test]
 fn rollout_budget_refills_without_losing_serving_capacity() -> TestResult {
     let mut policy = policy()?;
@@ -967,7 +1381,7 @@ fn changes(steps: &[PlanStep]) -> Vec<Change> {
                 step.fleet,
                 worker.instance_name().unwrap_or(worker.as_str()).to_owned(),
             ),
-            Action::ReplaceInstance(instance) => {
+            Action::ReplaceInstance(instance) | Action::SwapInstance { instance, .. } => {
                 Change::Replace(step.fleet, instance.as_str().to_owned())
             }
         })

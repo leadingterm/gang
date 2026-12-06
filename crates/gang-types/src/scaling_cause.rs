@@ -7,6 +7,8 @@ crate::string_enum! {
         Demand = "demand",
         /// The fleet's minimum in force, not its work, needed the capacity.
         Minimum = "minimum",
+        /// Capacity is changing to replace an obsolete launch generation.
+        VersionSkew = "version_skew",
         /// A worker stayed idle past its timeout.
         IdleTimeout = "idle_timeout",
         /// A worker was cordoned because measured fleet load stayed below the waterline for the dwell.

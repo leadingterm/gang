@@ -418,6 +418,8 @@ pub enum ControlMsg {
         fleet: gang_types::FleetName,
         /// Physical instance identifier.
         instance: InstanceId,
+        /// Exact standby session to activate, if the fleet has no free dispatch slots.
+        standby: Option<WorkerId>,
         /// Result of installing the replacement intent.
         reply: oneshot::Sender<Result<(), CordonError>>,
     },
@@ -502,6 +504,7 @@ struct WorkerRegistrationRequest {
     retirement: bool,
     admission: Option<proto::AdmissionState>,
     instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
+    role_only_expires: Option<Timestamp>,
     session_version: Option<RecordVersion>,
     reply: oneshot::Sender<Result<RegisteredWorker, RegisterError>>,
 }
@@ -528,6 +531,8 @@ pub enum WorkerMsg {
         admission: Option<proto::AdmissionState>,
         /// Certificate-bound instance ARN and the proof's expiry, when supplied.
         instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
+        /// The verified role-only client certificate's expiry, when supplied.
+        role_only_expires: Option<Timestamp>,
         /// Durable version of this admission, if the provider requires one.
         session_version: Option<RecordVersion>,
         /// Reply channel delivering the registered handle and outbound receiver.
@@ -769,12 +774,23 @@ struct WorkerChannel {
     outbound: mpsc::Sender<WorkerOutbound>,
     retirement: bool,
     instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
+    role_only_expires: Option<Timestamp>,
     session_version: Option<RecordVersion>,
     evacuation: Option<WorkerEvacuation>,
     request: Option<proto::Retirement>,
     reported_retiring: bool,
     acknowledged: bool,
     legacy_idle: Option<LegacyIdle>,
+}
+
+impl WorkerChannel {
+    fn instance_bound(&self, now: Timestamp) -> Option<bool> {
+        if let Some((_, expires)) = self.instance_proof.as_ref() {
+            Some(*expires > now)
+        } else {
+            self.session_version.map(|_| false)
+        }
+    }
 }
 
 fn reported_evacuation(reason: proto::EvacuationReason) -> Option<WorkerEvacuation> {
@@ -994,6 +1010,7 @@ impl<C: Clock> ControllerActor<C> {
             ControlMsg::Snapshot { mut into, reply } => {
                 self.advance_due_timers(now);
                 self.scheduler.snapshot(now, &mut into);
+                self.mark_worker_bindings(&mut into, now.wall);
                 let _ = reply.send(into);
             }
             ControlMsg::Actions {
@@ -1016,9 +1033,10 @@ impl<C: Clock> ControllerActor<C> {
             ControlMsg::ReplaceInstance {
                 fleet,
                 instance,
+                standby,
                 reply,
             } => {
-                self.replace_instance(now, &fleet, &instance, reply);
+                self.replace_instance(now, &fleet, &instance, standby.as_ref(), reply);
             }
             ControlMsg::RetireWorker {
                 worker,
@@ -1090,11 +1108,16 @@ impl<C: Clock> ControllerActor<C> {
         now: Now,
         fleet: &gang_types::FleetName,
         instance: &InstanceId,
+        standby: Option<&WorkerId>,
         reply: oneshot::Sender<Result<(), CordonError>>,
     ) {
-        let result = self
-            .scheduler
-            .replace_instance(fleet, instance, &mut self.effects);
+        let result = if let Some(standby) = standby {
+            self.scheduler
+                .swap_instance(now, fleet, instance, standby, &mut self.effects)
+        } else {
+            self.scheduler
+                .replace_instance(fleet, instance, &mut self.effects)
+        };
         self.drain_effects(now);
         let _ = reply.send(result);
     }
@@ -1194,6 +1217,7 @@ impl<C: Clock> ControllerActor<C> {
             retirement,
             admission,
             instance_proof,
+            role_only_expires,
             session_version,
             reply,
         } = request;
@@ -1232,6 +1256,7 @@ impl<C: Clock> ControllerActor<C> {
                         outbound: out_tx,
                         retirement,
                         instance_proof,
+                        role_only_expires,
                         session_version,
                         evacuation,
                         request: None,
@@ -1250,6 +1275,8 @@ impl<C: Clock> ControllerActor<C> {
                     // Caller dropped before taking the outbound stream: evict cleanly.
                     self.worker_outbound.remove(&key);
                     self.scheduler.on_worker_lost(now, key, &mut self.effects);
+                } else {
+                    self.log_worker_binding(key, now.wall);
                 }
                 self.drain_effects(now);
             }
@@ -1267,6 +1294,7 @@ impl<C: Clock> ControllerActor<C> {
                 retirement,
                 admission,
                 instance_proof,
+                role_only_expires,
                 session_version,
                 reply,
             } => {
@@ -1277,6 +1305,7 @@ impl<C: Clock> ControllerActor<C> {
                         retirement,
                         admission,
                         instance_proof,
+                        role_only_expires,
                         session_version,
                         reply,
                     },
@@ -1337,6 +1366,36 @@ impl<C: Clock> ControllerActor<C> {
 
     fn retirement_epoch(&self) -> Option<LeaseEpoch> {
         self.retirement_fence.as_ref()?.active_epoch()
+    }
+
+    fn log_worker_binding(&self, key: WorkerKey, now: Timestamp) {
+        if let Some(worker) = self.scheduler.workers().get(key)
+            && let Some(instance_bound) = self
+                .worker_outbound
+                .get(&key)
+                .and_then(|channel| channel.instance_bound(now))
+        {
+            tracing::info!(
+                worker = %worker.id,
+                fleet = %worker.fleet_name,
+                instance = %worker.instance,
+                instance_bound,
+                "registered worker session"
+            );
+        }
+    }
+
+    fn mark_worker_bindings(&self, snapshot: &mut SchedulerSnapshot, now: Timestamp) {
+        let registry = self.scheduler.workers();
+        for worker in &mut snapshot.workers {
+            let channel = registry
+                .lookup_id(&worker.id)
+                .and_then(|key| self.worker_outbound.get(&key));
+            worker.placement.instance_bound =
+                channel.and_then(|channel| channel.instance_bound(now));
+            worker.placement.role_only_expires =
+                channel.and_then(|channel| channel.role_only_expires);
+        }
     }
 
     fn can_cancel_drain(&self, fleet: &gang_types::FleetName, instance: &InstanceId) -> bool {
@@ -2617,6 +2676,7 @@ mod tests {
             retirement: capable,
             admission,
             instance_proof: bound.then_some((arn, actor.clock.wall() + Duration::from_secs(30))),
+            role_only_expires: (!bound).then(|| actor.clock.wall() + Duration::from_secs(30)),
             session_version: Some(RecordVersion::fresh().expect("record version")),
             reply,
         });
@@ -2641,6 +2701,72 @@ mod tests {
 
     fn set_draining(actor: &mut ControllerActor<TestClock>, key: WorkerKey, draining: bool) {
         drain_reply(actor, key, draining).expect("set draining");
+    }
+
+    #[test]
+    fn unbound_draining_session_cannot_approve_retirement() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let worker = register_for_retirement(&mut actor, 1, false, false, None);
+        set_draining(&mut actor, worker.key, true);
+        let (reply, mut receiver) = oneshot::channel();
+        actor.handle_control_msg(ControlMsg::Snapshot {
+            into: SchedulerSnapshot::default(),
+            reply,
+        });
+        let snapshot = receiver.try_recv().expect("snapshot");
+        assert!(
+            snapshot.workers.iter().any(
+                |row| row.id == worker.worker_id && row.placement.instance_bound == Some(false)
+            )
+        );
+        let now = actor.now();
+        assert!(
+            actor
+                .retire_worker(now, &worker.worker_id, now.wall)
+                .is_none()
+        );
+        actor.clock.advance(actor.config.legacy_settle.get());
+        let now = actor.now();
+        assert!(
+            actor
+                .retire_worker(now, &worker.worker_id, now.wall)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn worker_session_binding_tracks_reenrollment() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        for (generation, bound) in [(1, false), (2, true)] {
+            let worker = register_for_retirement(&mut actor, generation, false, bound, None);
+            let (reply, mut receiver) = oneshot::channel();
+            actor.handle_control_msg(ControlMsg::Snapshot {
+                into: SchedulerSnapshot::default(),
+                reply,
+            });
+            let snapshot = receiver.try_recv().expect("snapshot");
+            let row = snapshot
+                .workers
+                .iter()
+                .find(|row| row.id == worker.worker_id)
+                .expect("registered worker");
+            assert_eq!(row.placement.instance_bound, Some(bound));
+            if bound {
+                actor.clock.advance(Duration::from_secs(30));
+                let now = actor.now();
+                assert_eq!(
+                    actor.worker_outbound[&worker.key].instance_bound(now.wall),
+                    Some(false)
+                );
+                assert!(
+                    actor
+                        .retire_worker(now, &worker.worker_id, now.wall)
+                        .is_none()
+                );
+            }
+        }
     }
 
     fn assert_retiring(result: Result<(), PortError>) {
@@ -2940,6 +3066,7 @@ mod tests {
             retirement: false,
             admission: None,
             instance_proof: None,
+            role_only_expires: None,
             session_version: None,
             reply,
         });

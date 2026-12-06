@@ -1,3 +1,4 @@
 Cargo.Bazel.lock linguist-generated=true
 MODULE.bazel.lock linguist-generated=true
 flake.lock linguist-generated=true
+ui/src/wire.ts linguist-generated=true whitespace=-blank-at-eol

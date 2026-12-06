@@ -137,6 +137,8 @@ pub enum NeedCause {
     Demand,
     /// The configured minimum exceeds the work's need.
     Minimum,
+    /// Another launch slot is needed to replace an obsolete worker.
+    VersionSkew,
 }
 
 impl From<NeedCause> for ScalingCause {
@@ -144,6 +146,7 @@ impl From<NeedCause> for ScalingCause {
         match cause {
             NeedCause::Demand => Self::Demand,
             NeedCause::Minimum => Self::Minimum,
+            NeedCause::VersionSkew => Self::VersionSkew,
         }
     }
 }
@@ -155,6 +158,8 @@ pub enum DrainReason {
     IdleTimeout,
     /// N−1 capacity held the load waterline for a full dwell.
     Utilization,
+    /// A rollout no longer needs the surplus instance it launched.
+    VersionSkew,
 }
 
 impl From<DrainReason> for ScalingCause {
@@ -162,6 +167,7 @@ impl From<DrainReason> for ScalingCause {
         match reason {
             DrainReason::IdleTimeout => Self::IdleTimeout,
             DrainReason::Utilization => Self::Utilization,
+            DrainReason::VersionSkew => Self::VersionSkew,
         }
     }
 }
@@ -221,6 +227,15 @@ pub enum Action {
     ReinforceDrain(WorkerId),
     /// Permanently cordons an instance whose launch generation is obsolete.
     ReplaceInstance(InstanceId),
+    /// Trades one dispatch slot for a connected worker of the current generation.
+    SwapInstance {
+        /// Physical instance to cordon.
+        instance: InstanceId,
+        /// Representative worker on that instance, for audit.
+        worker: WorkerId,
+        /// Exact standby session to activate.
+        standby: WorkerId,
+    },
     /// Resumes an owned physical drain before buying capacity.
     CancelDrain(WorkerId, NeedCause),
     /// Terminates an instance; the provisioner lowers desired capacity itself.
@@ -248,11 +263,15 @@ impl Action {
                 from: *from,
                 to: *to,
             },
-            Self::StartDrain { worker, .. } => ScalingEventKind::DrainStarted {
-                worker: worker.clone(),
-                detail: None,
-            },
-            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) => return None,
+            Self::StartDrain { worker, .. } | Self::SwapInstance { worker, .. } => {
+                ScalingEventKind::DrainStarted {
+                    worker: worker.clone(),
+                    detail: None,
+                }
+            }
+            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) => {
+                return None;
+            }
             Self::CancelDrain(worker, _) => ScalingEventKind::DrainCancelled {
                 worker: worker.clone(),
             },
@@ -269,7 +288,10 @@ impl Action {
             Self::ScaleOut { need, .. } | Self::CancelDrain(_, need) => (*need).into(),
             Self::Withdraw { .. } => ScalingCause::Demand,
             Self::StartDrain { reason, .. } => (*reason).into(),
-            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) => return None,
+            Self::SwapInstance { .. } => ScalingCause::VersionSkew,
+            Self::ReinforceDrain(_) | Self::ReplaceInstance(_) => {
+                return None;
+            }
             Self::Terminate { cause, .. } => (*cause).into(),
         })
     }

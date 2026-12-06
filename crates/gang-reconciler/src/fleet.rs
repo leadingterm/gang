@@ -1,9 +1,12 @@
 //! One fleet as a reconcile pass sees it: its configuration, its supply, and its outlook.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
+use gang_clock::Timestamp;
 use gang_config::FleetPolicy;
-use gang_spi::FleetSupply;
+use gang_spi::{FleetSupply, LaunchTemplateVersion};
+use gang_types::InstanceId;
 
 use crate::Demand;
 
@@ -69,6 +72,42 @@ pub struct FleetPass {
     /// Sorted physical instances owned by a draining previous engine. They count as live,
     /// but provide no usable or booting capacity and may not be selected for termination.
     pub handover_protected: Vec<gang_types::InstanceId>,
+    /// The leader's observed rollout progress, when generation is known.
+    pub rollout: Option<FleetRollout>,
+}
+
+/// Observed progress towards a fleet's provider launch generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetRollout {
+    /// The target launch generation.
+    pub generation: BTreeMap<String, LaunchTemplateVersion>,
+    /// Provider-visible stale members, including members being removed.
+    pub stale: u32,
+    /// Whether this generation began with stale members.
+    pub replacement_required: bool,
+    /// Absolute deadline for the rollout.
+    pub deadline: Timestamp,
+    /// Absolute deadline for the first completed replacement.
+    pub first_replacement_deadline: Timestamp,
+    /// Current, dispatch-eligible workers added since rollout start, once removal is observed.
+    pub current_workers: Vec<InstanceId>,
+    /// The reason the rollout needs attention, if any.
+    pub stalled: Option<RolloutStall>,
+}
+
+/// Why a fleet rollout has not completed on time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RolloutStall {
+    /// The identified stale member is still draining at its bound.
+    Drain(InstanceId),
+    /// A stale, cordoned member outlived its role-only certificate and reconnect grace.
+    Unbound(InstanceId),
+    /// The identified stale member was authorized for retirement but has not been removed.
+    Removal(InstanceId),
+    /// The rollout deadline passed with stale members remaining.
+    Deadline,
+    /// Surge was disabled, leaving no reserved replacement capacity.
+    SurgeDisabled,
 }
 
 impl FleetPass {
@@ -81,6 +120,7 @@ impl FleetPass {
             outlook: FleetOutlook::default(),
             past_boot_grace: Vec::new(),
             handover_protected: Vec::new(),
+            rollout: None,
         }
     }
 }

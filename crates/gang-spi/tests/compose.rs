@@ -388,8 +388,8 @@ impl ProvisionerPort for DefaultConverge {
         _held: &gang_spi::Held,
         _fleet: Fleet<'_, Self::FleetOptions>,
         _desired: u32,
-    ) -> Result<(), PortError> {
-        Ok(())
+    ) -> Result<gang_spi::CapacityChange, PortError> {
+        Ok(gang_spi::CapacityChange { from: 0, to: 0 })
     }
 
     async fn terminate(
@@ -705,6 +705,7 @@ fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
         )),
         fleets: &catalog,
         max_workers: 8,
+        dispatch_limits: &[],
         client_action_timeout: Duration::from_mins(1),
         attempt_budget: gang_config::WorkerConfig::default()
             .attempt_budget(gang_config::ActionsConfig::default().timeout),

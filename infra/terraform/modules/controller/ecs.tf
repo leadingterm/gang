@@ -20,12 +20,12 @@ resource "aws_ecr_repository" "controller" {
 }
 
 data "aws_ssm_parameter" "ecs_ami" {
-  count = local.service_shape && var.ecs_ami_id == null ? 1 : 0
+  count = local.ecs_enabled && var.ecs_ami_id == null ? 1 : 0
   name  = "/aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id"
 }
 
 data "aws_ami" "ecs" {
-  count = local.service_shape ? 1 : 0
+  count = local.ecs_enabled ? 1 : 0
   filter {
     name   = "image-id"
     values = [var.ecs_ami_id != null ? var.ecs_ami_id : data.aws_ssm_parameter.ecs_ami[0].value]
@@ -54,7 +54,7 @@ data "aws_iam_policy_document" "ecs_task_assume" {
 }
 
 resource "aws_iam_role" "ecs_host" {
-  count                = local.service_shape ? 1 : 0
+  count                = local.ecs_enabled ? 1 : 0
   name                 = "${var.iam_name_prefix}${var.name}-ecs-host"
   assume_role_policy   = data.aws_iam_policy_document.ecs_host_assume.json
   permissions_boundary = var.iam_permissions_boundary_arn
@@ -62,7 +62,7 @@ resource "aws_iam_role" "ecs_host" {
 }
 
 resource "aws_iam_role_policy_attachments_exclusive" "ecs_host" {
-  count       = local.service_shape ? 1 : 0
+  count       = local.ecs_enabled ? 1 : 0
   role_name   = aws_iam_role.ecs_host[0].name
   policy_arns = []
 }
@@ -134,20 +134,20 @@ data "aws_iam_policy_document" "ecs_host" {
 }
 
 resource "aws_iam_role_policy" "ecs_host" {
-  count  = local.service_shape ? 1 : 0
+  count  = local.ecs_enabled ? 1 : 0
   role   = aws_iam_role.ecs_host[0].id
   policy = data.aws_iam_policy_document.ecs_host.json
 }
 
 resource "aws_iam_instance_profile" "ecs_host" {
-  count = local.service_shape ? 1 : 0
+  count = local.ecs_enabled ? 1 : 0
   name  = "${var.iam_name_prefix}${var.name}-ecs-host"
   role  = aws_iam_role.ecs_host[0].name
   tags  = var.tags
 }
 
 resource "aws_iam_role" "execution" {
-  count                = local.service_shape ? 1 : 0
+  count                = local.ecs_enabled ? 1 : 0
   name                 = "${var.iam_name_prefix}${var.name}-ecs-execution"
   assume_role_policy   = data.aws_iam_policy_document.ecs_task_assume.json
   permissions_boundary = var.iam_permissions_boundary_arn
@@ -155,13 +155,13 @@ resource "aws_iam_role" "execution" {
 }
 
 resource "aws_iam_role_policy_attachments_exclusive" "execution" {
-  count       = local.service_shape ? 1 : 0
+  count       = local.ecs_enabled ? 1 : 0
   role_name   = aws_iam_role.execution[0].name
   policy_arns = []
 }
 
 data "aws_iam_policy_document" "execution" {
-  count = local.service_shape ? 1 : 0
+  count = local.ecs_enabled ? 1 : 0
 
   statement {
     sid       = "EcrAuthorization"
@@ -181,7 +181,7 @@ data "aws_iam_policy_document" "execution" {
 }
 
 resource "aws_iam_role_policy" "execution" {
-  count  = local.service_shape ? 1 : 0
+  count  = local.ecs_enabled ? 1 : 0
   role   = aws_iam_role.execution[0].id
   policy = data.aws_iam_policy_document.execution[0].json
 }
@@ -210,19 +210,19 @@ data "aws_iam_policy_document" "execution_secrets" {
 }
 
 resource "aws_iam_role_policy" "execution_secrets" {
-  count  = local.service_shape ? 1 : 0
+  count  = local.ecs_enabled ? 1 : 0
   role   = aws_iam_role.execution[0].id
   policy = data.aws_iam_policy_document.execution_secrets.json
 }
 
 resource "aws_ecs_cluster" "controller" {
-  count = local.service_shape ? 1 : 0
+  count = local.ecs_enabled ? 1 : 0
   name  = var.name
   tags  = var.tags
 }
 
 resource "aws_launch_template" "capacity" {
-  count                  = local.service_shape ? 1 : 0
+  count                  = local.ecs_enabled ? 1 : 0
   name_prefix            = "${var.name}-ecs-"
   image_id               = data.aws_ami.ecs[0].id
   instance_type          = var.instance_type
@@ -327,7 +327,7 @@ resource "aws_launch_template" "capacity" {
 }
 
 resource "aws_autoscaling_group" "capacity" {
-  count                 = local.service_shape ? 1 : 0
+  count                 = local.ecs_enabled ? 1 : 0
   name                  = "${var.name}-ecs-capacity"
   vpc_zone_identifier   = var.subnet_ids
   min_size              = var.controller_count
@@ -365,7 +365,7 @@ resource "aws_autoscaling_group" "capacity" {
 }
 
 resource "aws_ecs_capacity_provider" "controller" {
-  count = local.service_shape ? 1 : 0
+  count = local.ecs_enabled ? 1 : 0
   name  = "${var.name}-capacity"
   auto_scaling_group_provider {
     auto_scaling_group_arn         = aws_autoscaling_group.capacity[0].arn
@@ -382,14 +382,14 @@ resource "aws_ecs_capacity_provider" "controller" {
 }
 
 resource "aws_ecs_cluster_capacity_providers" "controller" {
-  count              = local.service_shape ? 1 : 0
+  count              = local.ecs_enabled ? 1 : 0
   cluster_name       = aws_ecs_cluster.controller[0].name
   capacity_providers = [aws_ecs_capacity_provider.controller[0].name]
 }
 
 resource "aws_ecs_task_definition" "controller" {
   depends_on               = [data.aws_iam_policy_document.this]
-  count                    = local.service_shape ? 1 : 0
+  count                    = local.ecs_enabled ? 1 : 0
   family                   = var.name
   network_mode             = "host"
   requires_compatibilities = ["EC2"]
@@ -445,7 +445,7 @@ resource "aws_ecs_task_definition" "controller" {
 }
 
 resource "aws_ecs_service" "controller" {
-  count                              = local.service_shape ? 1 : 0
+  count                              = local.ecs_enabled ? 1 : 0
   name                               = var.name
   cluster                            = aws_ecs_cluster.controller[0].arn
   task_definition                    = aws_ecs_task_definition.controller[0].arn
@@ -453,8 +453,7 @@ resource "aws_ecs_service" "controller" {
   health_check_grace_period_seconds  = 300
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
-  # The deployment verifier owns convergence; migration must stop the old host first.
-  wait_for_steady_state = false
+  wait_for_steady_state              = var.ecs_migration_phase != "handoff"
   timeouts {
     create = "${max(1200, var.stop_timeout_seconds + 600)}s"
     update = "${max(1200, var.stop_timeout_seconds + 600)}s"

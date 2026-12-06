@@ -240,7 +240,11 @@ pub fn upgrade_fixture(
             )
             .into());
         }
-        validate_migration_evidence(&result.stdout, &fixture.gang_toml)?;
+        validate_migration_evidence(
+            &result.stdout,
+            &fixture.gang_toml,
+            has_migration_phases(&root)?,
+        )?;
     }
     let document = FixtureDocument {
         handoff_protocol,
@@ -323,7 +327,7 @@ override_resource {
         );
     }
     if ecs {
-        stage_migration_test(root, &test_content)?;
+        stage_migration_test(root, &test_content, has_migration_phases(root)?)?;
     }
     test_content = test_content
         .replace("# LAUNCH_TEMPLATE_DEFAULTS", "defaults = { id = \"lt-0123456789abcdef0\" }")
@@ -356,7 +360,11 @@ fn controller_ecs_inputs(manifest: &Path) -> Result<String> {
 
 // This isolated baseline is new-source infrastructure without ECS resources,
 // not a simulation of historical ASG state.
-fn stage_migration_test(root: &Path, content: &str) -> Result<()> {
+fn has_migration_phases(root: &Path) -> Result<bool> {
+    Ok(fs::read_to_string(root.join("variables.tf"))?.contains("variable \"ecs_migration_phase\""))
+}
+
+fn stage_migration_test(root: &Path, content: &str, phased: bool) -> Result<()> {
     let (prefix, _) = content
         .split_once("run \"seed\" {")
         .ok_or("missing seed run")?;
@@ -380,6 +388,7 @@ run "baseline" {
   variables {
     gang_settings = { poll_interval = "100ms" }
     images = { x86_64 = { owner = "072320588884", sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }
+    ecs_migration_phase = "prepare_workers"
   }
   plan_options {
     target = [module.network, module.storage, module.load_balancer, module.worker_fleet, module.controller.module.instance_role, aws_ssm_parameter.config_generation]
@@ -403,10 +412,12 @@ run "bootstrap_converge" {
 }
 run "worker_plan" {
   command = plan
+  variables { ecs_migration_phase = "prepare_workers" }
   plan_options { target = [module.worker_fleet.aws_launch_template.this, module.worker_fleet.aws_autoscaling_group.this, aws_ssm_parameter.config_generation] }
 }
 run "worker_apply" {
   command = apply
+  variables { ecs_migration_phase = "prepare_workers" }
   plan_options { target = [module.worker_fleet.aws_launch_template.this, module.worker_fleet.aws_autoscaling_group.this, aws_ssm_parameter.config_generation] }
   override_resource {
     target = module.worker_fleet.aws_launch_template.this
@@ -415,26 +426,38 @@ run "worker_apply" {
 }
 run "worker_converge" {
   command = plan
+  variables { ecs_migration_phase = "prepare_workers" }
   plan_options { target = [module.worker_fleet.aws_launch_template.this, module.worker_fleet.aws_autoscaling_group.this, aws_ssm_parameter.config_generation] }
 }
 run "handoff_plan" {
   command = plan
+  variables { ecs_migration_phase = "handoff" }
   plan_options { target = [module.controller.aws_ecs_service.controller, aws_ssm_parameter.config_generation] }
 }
 run "handoff_apply" {
   command = apply
+  variables { ecs_migration_phase = "handoff" }
   plan_options { target = [module.controller.aws_ecs_service.controller, aws_ssm_parameter.config_generation] }
 }
 run "handoff_converge" {
   command = plan
+  variables { ecs_migration_phase = "handoff" }
   plan_options { target = [module.controller.aws_ecs_service.controller, aws_ssm_parameter.config_generation] }
 }
 "#;
+    let runs = if phased {
+        runs.to_owned()
+    } else {
+        runs.lines()
+            .filter(|line| !line.contains("ecs_migration_phase"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     fs::write(root.join(MIGRATION_TEST), format!("{prefix}{runs}"))?;
     Ok(())
 }
 
-fn validate_migration_evidence(stdout: &[u8], gang: &str) -> Result<()> {
+fn validate_migration_evidence(stdout: &[u8], gang: &str, phased: bool) -> Result<()> {
     let mut runs = [false; 10];
     let mut payloads: [Option<Value>; 10] = std::array::from_fn(|_| None);
     let mut abstract_seen = false;
@@ -532,7 +555,7 @@ fn validate_migration_evidence(stdout: &[u8], gang: &str) -> Result<()> {
     {
         return Err("incomplete migration evidence".into());
     }
-    validate_migration_payloads(&payloads, gang)
+    validate_migration_payloads(&payloads, gang, phased)
 }
 
 fn migration_diagnostic(event: &Value, forgotten: &mut bool, complete: bool) -> Result<()> {
@@ -562,7 +585,11 @@ fn migration_diagnostic(event: &Value, forgotten: &mut bool, complete: bool) -> 
     .into())
 }
 
-fn validate_migration_payloads(payloads: &[Option<Value>; 10], gang: &str) -> Result<()> {
+fn validate_migration_payloads(
+    payloads: &[Option<Value>; 10],
+    gang: &str,
+    phased: bool,
+) -> Result<()> {
     let get = |index: usize| payloads[index].as_ref().ok_or("missing migration payload");
     for index in [1, 3, 4, 6, 7, 9] {
         validate_target_plan_phase(get(index)?, gang, matches!(index, 3 | 6 | 9), index == 4)?;
@@ -578,7 +605,7 @@ fn validate_migration_payloads(payloads: &[Option<Value>; 10], gang: &str) -> Re
     )? || !has_actions(
         get(1)?,
         "module.controller.aws_ecr_repository.controller[0]",
-        &["create"],
+        &[if phased { "no-op" } else { "create" }],
     )? || !has_actions(
         get(7)?,
         "module.controller.aws_ecs_service.controller[0]",
@@ -607,7 +634,7 @@ fn validate_migration_payloads(payloads: &[Option<Value>; 10], gang: &str) -> Re
         let repository = resources
             .iter()
             .any(|r| r["address"] == "module.controller.aws_ecr_repository.controller[0]");
-        if repository != (index != 0) {
+        if repository != (phased || index != 0) {
             return Err("migration repository exists in wrong phase".into());
         }
     }
@@ -2467,17 +2494,17 @@ mod tests {
             Some(state(vec![config("new"), ecr, service, task, asg])),
             Some(no_op),
         ];
-        assert!(validate_migration_payloads(&payloads, "new").is_ok());
+        assert!(validate_migration_payloads(&payloads, "new", false).is_ok());
         let mut outdated = payloads.clone();
         outdated[5].as_mut().expect("state")["values"]["root_module"]["resources"][3]["values"]["mixed_instances_policy"]
             [0]["launch_template"][0]["launch_template_specification"][0]["version"] = json!("1");
-        assert!(validate_migration_payloads(&outdated, "new").is_err());
+        assert!(validate_migration_payloads(&outdated, "new", false).is_err());
         let mut unchanged = payloads.clone();
         unchanged[5].as_mut().expect("state")["values"]["root_module"]["resources"][2]["values"]
             ["image_id"] = json!("ami-old");
-        assert!(validate_migration_payloads(&unchanged, "new").is_err());
+        assert!(validate_migration_payloads(&unchanged, "new", false).is_err());
         payloads[3] = payloads[1].clone();
-        assert!(validate_migration_payloads(&payloads, "new").is_err());
+        assert!(validate_migration_payloads(&payloads, "new", false).is_err());
     }
 
     #[test]

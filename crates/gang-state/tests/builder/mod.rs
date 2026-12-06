@@ -63,6 +63,7 @@ impl World {
                 outlook: self.outlook.get(index).copied().unwrap_or_default(),
                 past_boot_grace: self.past_boot_grace.get(index).cloned().unwrap_or_default(),
                 handover_protected: Vec::new(),
+                rollout: None,
             })
             .collect()
     }
@@ -310,6 +311,7 @@ fn fleets_follow_declaration_order_and_units() -> TestResult {
         .collect();
     world.supplies = vec![
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -320,6 +322,7 @@ fn fleets_follow_declaration_order_and_units() -> TestResult {
             launch_failure: None,
         },
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -476,6 +479,7 @@ fn provisioner_properties_exclude_reserved_keys() -> TestResult {
     world.properties = vec![properties(&alpha, vec![("custom.option", "v".to_owned())])];
     world.policies = vec![alpha];
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -749,6 +753,7 @@ fn counts_workers_by_phase_and_instances_by_lifecycle() -> TestResult {
     let other = instance_id(9)?;
     world.supplies = vec![
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -765,6 +770,7 @@ fn counts_workers_by_phase_and_instances_by_lifecycle() -> TestResult {
             ],
         },
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -855,6 +861,7 @@ fn worker_phase_and_phase_time_copy_or_reset_across_frames() -> TestResult {
     let instance = instance_id(1)?;
     let worker = worker_on(&instance)?;
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -928,6 +935,7 @@ fn launch_time_of_a_worker_without_instance_is_carried_over() -> TestResult {
     world.properties = vec![properties(&alpha, Vec::new())];
     world.policies = vec![alpha];
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -984,6 +992,7 @@ fn merge_pairs_workers_and_instances_with_interleaving_ids() -> TestResult {
     };
     world.supplies = vec![
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -998,6 +1007,7 @@ fn merge_pairs_workers_and_instances_with_interleaving_ids() -> TestResult {
             launch_failure: None,
         },
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -1078,6 +1088,7 @@ fn every_worker_on_an_instance_gets_its_launch_time() -> TestResult {
     world.policies = vec![alpha];
     let instance = instance_id(1)?;
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -1118,6 +1129,7 @@ fn slots_are_none_for_unbounded_workers() -> TestResult {
     world.properties = vec![properties(&alpha, Vec::new())];
     world.policies = vec![alpha];
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -1157,6 +1169,7 @@ fn instances_without_worker_are_listed_with_boot_grace() -> TestResult {
     let pending = instance_id(4)?;
     let young = instance_id(5)?;
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -1200,6 +1213,7 @@ fn old_unserved_instance_uses_the_pass_boot_grace_verdict() -> TestResult {
     world.policies = vec![alpha];
     let instance = instance_id(5)?;
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -1230,6 +1244,7 @@ fn unplaceable_plus_charged_equals_queue_total() -> TestResult {
         .collect();
     world.supplies = vec![
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -1240,6 +1255,7 @@ fn unplaceable_plus_charged_equals_queue_total() -> TestResult {
             launch_failure: None,
         },
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -1288,6 +1304,7 @@ fn oldest_queue_time_is_the_earliest_queued_since_whatever_the_order() -> TestRe
     world.properties = vec![properties(&alpha, Vec::new())];
     world.policies = vec![alpha];
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -1397,6 +1414,7 @@ fn skipped_pass_keeps_rows_and_counts_skips() -> TestResult {
     let instance = instance_id(1)?;
     let worker = worker_on(&instance)?;
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -1479,6 +1497,7 @@ fn skipped_pass_refreshes_the_actions_part() -> TestResult {
     world.properties = vec![properties(&alpha, Vec::new())];
     world.policies = vec![alpha];
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -1544,6 +1563,7 @@ fn a_pass_without_a_sample_keeps_the_previous_actions() -> TestResult {
     world.properties = vec![properties(&alpha, Vec::new())];
     world.policies = vec![alpha];
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -1605,6 +1625,7 @@ fn scale_sweep_matches_a_naive_reference() -> TestResult {
         ));
     }
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -1712,6 +1733,7 @@ fn a_worker_of_another_fleet_does_not_host_the_instance() -> TestResult {
     let instance = instance_id(1)?;
     world.supplies = vec![
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -1796,6 +1818,7 @@ fn larger_world() -> Result<World, Box<dyn Error>> {
     world.policies = vec![alpha, beta];
     world.supplies = vec![
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -1809,6 +1832,7 @@ fn larger_world() -> Result<World, Box<dyn Error>> {
             launch_failure: None,
         },
         FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -1879,6 +1903,7 @@ fn smaller_world() -> Result<World, Box<dyn Error>> {
     world.properties = vec![properties(&alpha, Vec::new())];
     world.policies = vec![alpha];
     world.supplies = vec![FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,

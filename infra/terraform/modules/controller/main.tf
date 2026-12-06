@@ -4,6 +4,7 @@ data "aws_region" "this" {}
 locals {
   instance_shape = var.shape == "instance"
   service_shape  = var.shape == "service"
+  ecs_enabled    = local.service_shape && var.ecs_migration_phase != "prepare_workers"
   state_device   = "/dev/sdg"
   log_group_name = coalesce(var.logs.group_name, local.service_shape ? "/ecs/${var.name}" : "/gang/${var.name}")
 }

@@ -41,6 +41,7 @@ fn push_fleet(
     world.properties.push(properties(&spec, options));
     world.policies.push(spec);
     world.supplies.push(FleetSupply {
+        target_generation: None,
         requested: None,
         events: Vec::new(),
         abandoned: 0,
@@ -659,6 +660,9 @@ fn placement_diagnostics_project_and_clear_on_reuse() -> TestResult {
         saturated: true,
     };
     world.snapshot.workers[0].placement = gang_spi::WorkerPlacement {
+        standby: false,
+        instance_bound: Some(false),
+        role_only_expires: None,
         headroom: Some(gang_spi::HeadroomHold {
             operation: operation.clone(),
             tier: gang_spi::HeadroomTier::Interactive,
@@ -678,6 +682,7 @@ fn placement_diagnostics_project_and_clear_on_reuse() -> TestResult {
     let prev = blank();
     fill_into(&mut builder, &mut frame, &prev, 1, &world, 1_000, ok(0))?;
     let worker = &frame.workers[0];
+    assert_eq!(worker.instance_bound, Some(false));
     assert_eq!(
         worker.headroom,
         Some(gang_wire::HeadroomHold {
@@ -711,6 +716,7 @@ fn placement_diagnostics_project_and_clear_on_reuse() -> TestResult {
     world.actions.as_mut().expect("sample").view.queued[0].pending_reason = None;
     fill_into(&mut builder, &mut frame, &prev, 2, &world, 2_000, ok(0))?;
     assert_eq!(frame.workers[0].headroom, None);
+    assert_eq!(frame.workers[0].instance_bound, None);
     assert_eq!(frame.workers[0].cpu_admission, None);
     assert_eq!(
         frame.actions.as_ref().expect("actions").queued[0].pending_reason,

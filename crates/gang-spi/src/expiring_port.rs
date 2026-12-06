@@ -136,11 +136,13 @@ pub enum RecordKind {
     WorkerLifecycle,
     /// Index of worker lifecycle records with committed removal work.
     WorkerRetirement,
+    /// The current worker rollout checkpoint for a fleet.
+    FleetRollout,
 }
 
 impl RecordKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::LoginAttempt,
         Self::DeviceCode,
         Self::UserCode,
@@ -153,6 +155,7 @@ impl RecordKind {
         Self::ControllerDrain,
         Self::WorkerLifecycle,
         Self::WorkerRetirement,
+        Self::FleetRollout,
     ];
 
     /// The kind's stable name in storage.
@@ -171,6 +174,7 @@ impl RecordKind {
             Self::ControllerDrain => "controller-drain",
             Self::WorkerLifecycle => "worker-lifecycle",
             Self::WorkerRetirement => "worker-retirement",
+            Self::FleetRollout => "fleet-rollout",
         }
     }
 }

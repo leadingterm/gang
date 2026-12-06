@@ -52,6 +52,7 @@ fn fleet(in_service: u32) -> Fleet {
             boot_grace: Duration::from_secs(30),
         },
         desired: in_service,
+        rollout: None,
         launch_failure: None,
         launch_warning: None,
         instances: InstanceCounts {
@@ -93,6 +94,7 @@ fn worker(phase: Phase) -> Worker {
         name: worker_name(),
         fleet: fleet_name(),
         instance: instance_name(),
+        instance_bound: None,
         phase,
         phase_time: at(0),
         running: 0,

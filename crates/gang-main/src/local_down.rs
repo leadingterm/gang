@@ -390,7 +390,7 @@ mod tests {
             held: &Held,
             fleet: Fleet<'_, ()>,
             desired: u32,
-        ) -> Result<(), PortError> {
+        ) -> Result<gang_spi::CapacityChange, PortError> {
             self.record_change(held)?;
             self.record(format!(
                 "set_desired_capacity({}, {desired})",
@@ -399,7 +399,9 @@ mod tests {
             if self.failing_capacity {
                 return Err(PortError::unavailable("capacity change refused"));
             }
-            Ok(())
+            let from = u32::try_from(self.instances_of(fleet.name.as_str()).len())
+                .expect("small test fleet");
+            Ok(gang_spi::CapacityChange { from, to: desired })
         }
 
         async fn terminate(
@@ -498,7 +500,7 @@ mod tests {
             held: &Held,
             _fleet: Fleet<'_, ()>,
             desired: u32,
-        ) -> Result<(), PortError> {
+        ) -> Result<gang_spi::CapacityChange, PortError> {
             held.check()?;
             let mut state = self.state.lock();
             let serving = u32::try_from(
@@ -509,6 +511,7 @@ mod tests {
                     .count(),
             )
             .expect("the test fleet is small");
+            let from = state.desired;
             state.desired = desired.max(serving);
             state.capacity_calls += 1;
             if state.capacity_calls == 1
@@ -519,7 +522,10 @@ mod tests {
             {
                 *live = false;
             }
-            Ok(())
+            Ok(gang_spi::CapacityChange {
+                from,
+                to: state.desired,
+            })
         }
 
         async fn terminate(

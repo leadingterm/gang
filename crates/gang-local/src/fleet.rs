@@ -147,6 +147,7 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
         into: &mut FleetSupply,
     ) -> Result<(), LocalError> {
         into.warm = 0;
+        into.target_generation = None;
         into.abandoned = 0;
         into.requested = None;
         into.events.clear();
@@ -212,7 +213,7 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
         deadline: &Deadline,
         fleet: Fleet<'_, LocalFleetOptions>,
         desired: u32,
-    ) -> Result<(), LocalError> {
+    ) -> Result<gang_spi::CapacityChange, LocalError> {
         let mutation = self.records.mutation(deadline)?;
         self.records.recover_release(&mutation, fleet.name)?;
         let mut serving = 0_u32;
@@ -226,11 +227,14 @@ impl<P: Processes, C: Clock> LocalFleet<P, C> {
             }
         }
         let desired = desired.max(serving);
-        self.records.set_desired(&mutation, fleet.name, desired)?;
+        let from = self.records.desired(fleet.name)?;
+        if from != desired {
+            self.records.set_desired(&mutation, fleet.name, desired)?;
+        }
         if serving >= desired {
             self.launch_failures.lock().remove(fleet.name);
         }
-        Ok(())
+        Ok(gang_spi::CapacityChange { from, to: desired })
     }
 
     /// Drains one instance: marks it terminating and signals its process, or removes it outright
@@ -1118,6 +1122,7 @@ mod tests {
         assert_eq!(
             supply,
             FleetSupply {
+                target_generation: None,
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),
@@ -2269,6 +2274,7 @@ mod tests {
         assert_eq!(
             supply_of(&manager, fleet),
             FleetSupply {
+                target_generation: None,
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),
@@ -2295,6 +2301,7 @@ mod tests {
         assert_eq!(
             supply_of(&manager, fleet),
             FleetSupply {
+                target_generation: None,
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),
@@ -2445,6 +2452,7 @@ mod tests {
         assert_eq!(
             supply_of(&manager, small),
             FleetSupply {
+                target_generation: None,
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),
@@ -2456,6 +2464,7 @@ mod tests {
             }
         );
         let big_expected = FleetSupply {
+            target_generation: None,
             abandoned: 0,
             warm: 0,
             exits: Vec::new(),
@@ -2495,6 +2504,7 @@ mod tests {
         assert_eq!(
             supply_of(&manager, small),
             FleetSupply {
+                target_generation: None,
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),
@@ -2540,6 +2550,7 @@ mod tests {
         assert_eq!(
             supply_of(&manager, x86),
             FleetSupply {
+                target_generation: None,
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),
@@ -2553,6 +2564,7 @@ mod tests {
         assert_eq!(
             supply_of(&manager, arm),
             FleetSupply {
+                target_generation: None,
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),
@@ -2744,6 +2756,7 @@ mod tests {
         assert_eq!(
             supply_of(&manager, fleet),
             FleetSupply {
+                target_generation: None,
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),
@@ -2771,6 +2784,7 @@ mod tests {
         assert_eq!(
             supply_of(&manager, fleet),
             FleetSupply {
+                target_generation: None,
                 abandoned: 0,
                 warm: 0,
                 exits: Vec::new(),

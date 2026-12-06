@@ -134,7 +134,7 @@ fn fill_workers(
             capacity: Some(worker.ledger.capacity()),
             reserved: Some(worker.ledger.reserved()),
             cache: worker.cache_stats,
-            draining: worker.drain.is_draining(),
+            draining: worker.drain.is_draining() || worker.drain.is_provider_absent(),
             paused: worker.drain.is_paused() || worker.has_disk_hold(),
             last_seen: worker.last_seen.wall,
             placement: worker_placement(key, worker, queue, operations, now),
@@ -217,6 +217,9 @@ fn worker_placement(
         }
     });
     WorkerPlacement {
+        standby: worker.drain.is_standby() && worker.drain.can_take_slot(),
+        instance_bound: None,
+        role_only_expires: None,
         headroom,
         cpu_admission,
     }

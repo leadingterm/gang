@@ -1,4 +1,14 @@
 {
+  "plan_dependencies": [
+    {
+      "resource": "module.worker_fleet.aws_launch_template.this",
+      "requires": "module.controller.aws_ecs_service.controller"
+    },
+    {
+      "resource": "module.worker_fleet.aws_launch_template.this",
+      "requires": "module.controller.aws_volume_attachment.state"
+    }
+  ],
   "plans": {
     "planUnchanged": {
       "aws_ssm_parameter.config_generation": ["no-op"]

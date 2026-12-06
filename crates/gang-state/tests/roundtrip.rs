@@ -182,6 +182,7 @@ fn worker(slot: usize, phase: Phase, running: u32) -> Result<Worker, Box<dyn Err
         name: worker_name(slot)?,
         fleet: fleet_name("alpha")?,
         instance: instance_name(slot % INSTANCES)?,
+        instance_bound: Some(slot.is_multiple_of(2)),
         phase,
         stale: false,
         phase_time: timestamped(1),
@@ -343,6 +344,7 @@ fn random_fleet(rng: &mut Rng, fleet: &str) -> Result<Fleet, Box<dyn Error>> {
             boot_grace: Duration::from_mins(2),
         },
         desired: rng.small() % 9,
+        rollout: None,
         launch_failure: rng.chance(50).then(|| gang_wire::LaunchFailure {
             reason: "capacity unavailable".to_owned(),
         }),

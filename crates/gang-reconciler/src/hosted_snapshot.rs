@@ -35,7 +35,8 @@ impl HostedSnapshot {
     }
 
     /// Whether the scheduler owns this physical cordon. The producer maintains sorted intents.
-    pub(crate) fn is_cordoned(&self, fleet: usize, instance: &str) -> bool {
+    #[must_use]
+    pub fn is_cordoned(&self, fleet: usize, instance: &str) -> bool {
         self.snapshot
             .cordons
             .binary_search_by(|cordon| {

@@ -15,7 +15,7 @@ use gang_reconciler::{
 };
 use gang_spi::{
     ExecutingDemand, FleetInstance, FleetSupply, InstanceCordon, QueuedDemand, ScalingAuditEvent,
-    SchedulerSnapshot, WorkerState,
+    SchedulerSnapshot, TerminationMode, WorkerState,
 };
 use gang_testkit::{TestResult, worker_id};
 use gang_types::health::CLIENT_REROUTE_BOUND;
@@ -259,6 +259,9 @@ impl Harness {
             } else {
                 desired
             };
+            if pass.supply.requested.is_some() {
+                pass.supply.requested = Some(pass.supply.desired);
+            }
         }
     }
 
@@ -490,7 +493,7 @@ impl Harness {
     /// * `StartDrain` marks the worker as draining.
     /// * `CancelDrain` clears the worker's draining flag.
     /// * `Terminate` removes the instance and its worker, removes the instance from the fleet's
-    ///   supply, and lowers the fleet's desired capacity by one.
+    ///   supply, and lowers the fleet's desired capacity by one only for scale-in.
     #[allow(clippy::expect_used)] // An applied plan can name only a worker in this snapshot.
     pub fn apply(&mut self) {
         let steps = self.plan.steps.clone();
@@ -505,14 +508,24 @@ impl Harness {
                             .expect("planned worker is connected");
                     }
                 }
-                Action::ReplaceInstance(instance) => {
+                Action::ReplaceInstance(ref instance)
+                | Action::SwapInstance { ref instance, .. } => {
                     let name = instance.as_str();
                     self.set_draining(name, true)
                         .expect("planned worker is connected");
                     if let Some(cordon) = self.snapshot.cordons.iter_mut().find(|cordon| {
-                        cordon.fleet == step.fleet && cordon.instance.as_ref() == &instance
+                        cordon.fleet == step.fleet && cordon.instance.as_ref() == instance
                     }) {
                         cordon.replacing = true;
+                    }
+                    if let Action::SwapInstance { standby, .. } = step.action {
+                        self.snapshot
+                            .workers
+                            .iter_mut()
+                            .find(|worker| worker.id == standby)
+                            .expect("planned standby is connected")
+                            .placement
+                            .standby = false;
                     }
                 }
                 Action::CancelDrain(worker, _) => {
@@ -521,11 +534,16 @@ impl Harness {
                             .expect("planned worker is connected");
                     }
                 }
-                Action::Terminate { instance, .. } => {
+                Action::Terminate { instance, mode, .. } => {
                     self.retain_workers(|worker| !instance.hosts(&worker.id));
                     if let Some(pass) = self.passes.get_mut(step.fleet) {
                         pass.supply.instances.retain(|entry| entry.id != instance);
-                        pass.supply.desired = pass.supply.desired.saturating_sub(1);
+                        if mode == TerminationMode::ScaleIn || pass.supply.requested.is_none() {
+                            pass.supply.desired = pass.supply.desired.saturating_sub(1);
+                        }
+                        if pass.supply.requested.is_some() {
+                            pass.supply.requested = Some(pass.supply.desired);
+                        }
                     }
                 }
             }

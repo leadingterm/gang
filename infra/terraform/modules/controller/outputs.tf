@@ -35,22 +35,30 @@ output "state_volume_id" {
 
 output "service_name" {
   description = "ECS service name, or null for the instance shape."
-  value       = local.service_shape ? aws_ecs_service.controller[0].name : null
+  value       = local.ecs_enabled ? aws_ecs_service.controller[0].name : null
+}
+
+output "allows_worker_generation" {
+  description = "Normal applies must converge the controller before worker generations change. The targeted legacy worker preparation phase has no ECS service yet."
+  value = var.ecs_migration_phase == "prepare_workers" ? true : local.service_shape ? (
+    var.ecs_migration_phase == null &&
+    aws_ecs_service.controller[0].task_definition == aws_ecs_task_definition.controller[0].arn
+  ) : aws_volume_attachment.state[0].instance_id == aws_instance.this[0].id
 }
 
 output "cluster_name" {
   description = "ECS cluster name, or null for the instance shape."
-  value       = local.service_shape ? aws_ecs_cluster.controller[0].name : null
+  value       = local.ecs_enabled ? aws_ecs_cluster.controller[0].name : null
 }
 
 output "task_definition_arn" {
   description = "Controller task definition ARN, or null for the instance shape."
-  value       = local.service_shape ? aws_ecs_task_definition.controller[0].arn : null
+  value       = local.ecs_enabled ? aws_ecs_task_definition.controller[0].arn : null
 }
 
 output "capacity_asg_name" {
   description = "ECS capacity Auto Scaling group name, or null for the instance shape."
-  value       = local.service_shape ? aws_autoscaling_group.capacity[0].name : null
+  value       = local.ecs_enabled ? aws_autoscaling_group.capacity[0].name : null
 }
 
 output "repository_url" {

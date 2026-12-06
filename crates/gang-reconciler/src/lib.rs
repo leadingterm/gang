@@ -74,7 +74,7 @@ mod wait;
 pub use activity::Activity;
 pub use decision::{CordonDecision, Metric, ScaleDecision, ScalingDimension};
 pub use demand::Demand;
-pub use fleet::{FleetOutlook, FleetPass, WorkerCounts};
+pub use fleet::{FleetOutlook, FleetPass, FleetRollout, RolloutStall, WorkerCounts};
 pub use hosted_snapshot::HostedSnapshot;
 pub use pass_time::PassTime;
 pub use plan::{Action, DrainReason, NeedCause, Plan, PlanStep, TerminationCause};

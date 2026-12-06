@@ -276,12 +276,27 @@ jobs:
       - name: Confirm convergence
         run: .gang/infra/scripts/reviewed-plan.sh converge
       - name: Verify server version and controller targets
+        id: controller
         # The verifier owns the configured deadline; GitHub's job limit still applies.
         timeout-minutes: 360
         env:
           GANG_WORKFLOW_REF: ${{ job.workflow_ref }}
           GANG_RELEASE_TAG: ${{ inputs.release_tag }}
-        run: .gang/infra/scripts/verify-deployment.sh
+        run: .gang/infra/scripts/verify-deployment.sh --controller-only
+      - name: Log in to Gang for worker verification
+        uses: ./.gang/.github/actions/login
+        with:
+          server: ${{ steps.controller.outputs.server }}
+          audience: gang
+          provider: github-actions
+          gang: ${{ env.GANG }}
+          ca-pin: ${{ steps.controller.outputs.ca-pin }}
+      - name: Verify worker rollout
+        timeout-minutes: 360
+        env:
+          GANG_WORKFLOW_REF: ${{ job.workflow_ref }}
+          GANG_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: .gang/infra/scripts/verify-deployment.sh --workers-only
       - name: Verify a real remote build
         timeout-minutes: 125
         env:

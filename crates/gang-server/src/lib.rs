@@ -64,6 +64,7 @@ mod resources;
 mod responses;
 mod revocation;
 mod revocation_refresh;
+mod rollout;
 mod security;
 mod server;
 mod settings;

@@ -189,6 +189,8 @@ fn refusal(error: &PortError) -> http::Response<ApiResponseBody> {
 pub struct Controller {
     /// Action policy passed to the controller.
     pub actions: Arc<gang_config::ActionsConfig>,
+    /// Per-fleet dispatch limits received at controller startup.
+    pub dispatch_limits: Vec<u32>,
     /// The gates and the Gang API.
     services: Arc<dyn Services>,
     observations: gang_spi::ObservationSink,
@@ -351,6 +353,7 @@ struct SchedulerState {
     specs: Vec<RecordedSpec>,
     /// The `set_draining` calls that succeeded, in order, with their flags.
     draining_calls: Vec<(FleetName, InstanceId, bool)>,
+    retirement_approval: Option<(gang_types::WorkerId, gang_spi::WorkerRetirementApproval)>,
     /// Configured fleet order and noncancelable replacement intents.
     fleets: Vec<FleetName>,
     replacements: Vec<(usize, FleetName, InstanceId, Option<Tick>)>,
@@ -597,6 +600,7 @@ impl FakeScheduler {
                 behaviour: Behaviour::Pending,
                 specs: Vec::new(),
                 draining_calls: Vec::new(),
+                retirement_approval: None,
                 fleets: Vec::new(),
                 replacements: Vec::new(),
                 retention_calls: Vec::new(),
@@ -813,6 +817,15 @@ impl FakeScheduler {
         self.state.lock().failing.cancel_drain = Some((fleet, instance));
     }
 
+    /// Publishes an exact worker session's retirement acknowledgement.
+    pub fn set_retirement_approval(
+        &self,
+        worker: gang_types::WorkerId,
+        approval: gang_spi::WorkerRetirementApproval,
+    ) {
+        self.state.lock().retirement_approval = Some((worker, approval));
+    }
+
     /// Complete census retention requests in call order, including the supplied clock and grace.
     #[must_use]
     pub fn retain_drains_calls(&self) -> Vec<DrainRetention> {
@@ -986,6 +999,46 @@ impl SchedulerPort for FakeScheduler {
         Ok(())
     }
 
+    async fn retire_worker(
+        &self,
+        worker: &gang_types::WorkerId,
+        incarnation: Timestamp,
+    ) -> Result<Option<gang_spi::WorkerRetirementApproval>, PortError> {
+        let _acquisition = self.acquire_control().await?;
+        let state = self.state.lock();
+        Ok(state
+            .retirement_approval
+            .as_ref()
+            .and_then(|(approved, proof)| {
+                (worker == approved && incarnation == proof.incarnation).then(|| proof.clone())
+            }))
+    }
+
+    async fn swap_instance(
+        &self,
+        fleet: &FleetName,
+        instance: &InstanceId,
+        standby: &gang_types::WorkerId,
+    ) -> Result<(), PortError> {
+        let _acquisition = self.acquire_control().await?;
+        let mut state = self.state.lock();
+        let Some(index) = state.fleets.iter().position(|name| name == fleet) else {
+            return Err(PortError::config(io::Error::other("unknown fleet")));
+        };
+        let Some(worker) = state.snapshot.workers.iter_mut().find(|worker| {
+            worker.fleet == *fleet && worker.id == *standby && worker.placement.standby
+        }) else {
+            return Err(PortError::NotFound(gang_spi::Subject::Worker(
+                standby.clone(),
+            )));
+        };
+        worker.placement.standby = false;
+        state
+            .replacements
+            .push((index, fleet.clone(), instance.clone(), None));
+        Ok(())
+    }
+
     async fn retain_drains(
         &self,
         now: Tick,
@@ -1086,6 +1139,7 @@ impl SchedulerPort for FakeScheduler {
         } = worker;
         let controller = Controller {
             actions: Arc::clone(&spec.actions),
+            dispatch_limits: spec.dispatch_limits.to_vec(),
             services: Arc::new(Gates {
                 public: public_gate,
                 worker: worker_gate,
@@ -2308,6 +2362,7 @@ mod tests {
             worker_admission: None,
             fleets: &catalog,
             max_workers: 8,
+            dispatch_limits: &[],
             client_action_timeout: std::time::Duration::from_mins(1),
             attempt_budget: gang_config::WorkerConfig::default()
                 .attempt_budget(gang_config::ActionsConfig::default().timeout),
@@ -2557,6 +2612,7 @@ mod tests {
             worker_admission: None,
             fleets: &catalog,
             max_workers: 8,
+            dispatch_limits: &[],
             client_action_timeout: std::time::Duration::from_mins(1),
             attempt_budget: gang_config::WorkerConfig::default()
                 .attempt_budget(gang_config::ActionsConfig::default().timeout),
@@ -2605,6 +2661,7 @@ mod tests {
             worker_admission: None,
             fleets: &catalog,
             max_workers: 8,
+            dispatch_limits: &[],
             client_action_timeout: std::time::Duration::from_mins(1),
             attempt_budget: gang_config::WorkerConfig::default()
                 .attempt_budget(gang_config::ActionsConfig::default().timeout),

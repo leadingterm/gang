@@ -1274,16 +1274,7 @@ impl<D: Deployment> Server<D> {
     ) -> Result<(), ServerError> {
         let core = &*self.core;
         self.warn_startup();
-        let warm = core
-            .host
-            .clock
-            .timeout(std::time::Duration::from_secs(5), self.cache.warm_cache())
-            .await;
-        match warm {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "cache warmup failed"),
-            Err(error) => tracing::warn!(%error, "cache warmup timed out"),
-        }
+        warm_cache(&self.cache, &*core.host.clock).await;
         let stores = self.cache_stores()?;
         let leadership = controller_leadership(core, &self.controller, self.leadership.clone());
         let record_order = Arc::new(crate::records::RecordOrder::default());
@@ -1293,9 +1284,18 @@ impl<D: Deployment> Server<D> {
             core.host.clock.clone(),
             self.worker_lifecycle_settings,
         ));
+        let dispatch_limits: Vec<_> = self
+            .fleets
+            .iter()
+            .map(|fleet| fleet.policy.instances.max().get())
+            .collect();
         let spec = ControllerSpec {
             fleets: self.fleets.catalog(),
-            max_workers: self.fleets.max_instances(),
+            dispatch_limits: &dispatch_limits,
+            max_workers: self.fleets.max_instances().saturating_add(
+                (self.fleets.len() as u64)
+                    .saturating_mul(u64::from(self.scaling.max_cordons.max(1))),
+            ),
             client_action_timeout: self.client_action_timeout.get(),
             control_acquire_timeout: self.control_settings.poll_interval,
             retirement_fence: Some(leadership.fence().clone()),
@@ -1389,6 +1389,17 @@ impl<D: Deployment> Server<D> {
             provisioner: Arc::clone(&self.provisioner),
             lifecycle: Arc::clone(lifecycle),
         })))
+    }
+}
+
+async fn warm_cache(cache: &impl CacheStorePort, clock: &impl Clock) {
+    let warm = clock
+        .timeout(Duration::from_secs(5), cache.warm_cache())
+        .await;
+    match warm {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "cache warmup failed"),
+        Err(error) => tracing::warn!(%error, "cache warmup timed out"),
     }
 }
 
@@ -1952,6 +1963,26 @@ mod tests {
             }
             Ok(())
         })).await?
+    }
+
+    #[tokio::test]
+    async fn server_passes_each_fleet_maximum_to_scheduler_dispatch_limits()
+    -> gang_testkit::TestResult {
+        let (mut parts, _, handles) = crate::test_support::plain_parts();
+        parts.fleets = crate::test_support_fleet::fleets_of(vec![("small", 12), ("large", 4)]);
+        let server = super::Server::prepare(parts, crate::test_support::plain_settings()).await?;
+        let (stop, stopped) = super::stop_channel();
+        let mut run = Box::pin(server.run(stopped, gang_spi::ControllerReady::channel().0));
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        let controller = handles
+            .scheduler
+            .controller()
+            .await
+            .ok_or("controller missing")?;
+        assert_eq!(controller.dispatch_limits, [12, 4]);
+        stop.send(()).map_err(|()| "controller stopped early")?;
+        run.await?;
+        Ok(())
     }
 
     #[tokio::test]

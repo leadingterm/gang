@@ -116,9 +116,10 @@ pub use operation::{
 pub use plugin::{Plugin, PluginContext, SandboxPrograms};
 pub use private::__private;
 pub use provisioner_port::{
-    FleetIncarnation, FleetInstance, FleetMutationUnsettled, FleetSupply, InstanceExit,
-    InstanceGeneration, LaunchFailure, ProvisionerPort, RecoveryHealth, RecoveryMember,
-    RemovalCause, RemovalIntent, RemovalProgress, ServerEndpoints, Sidecar, TerminationMode,
+    CapacityChange, FleetIncarnation, FleetInstance, FleetMutationUnsettled, FleetSupply,
+    InstanceExit, InstanceGeneration, LaunchFailure, LaunchTemplateVersion, ProvisionerPort,
+    RecoveryHealth, RecoveryMember, RemovalCause, RemovalIntent, RemovalProgress, ServerEndpoints,
+    Sidecar, TerminationMode,
 };
 pub use repository_port::{
     CertStatus, IssuedCertRecord, PrincipalRecord, RecordedScalingEvent, RevocationEpoch,

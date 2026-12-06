@@ -40,6 +40,7 @@ struct Candidate {
 #[derive(Debug, Default, Clone, Copy)]
 struct Hosted {
     worker: Option<usize>,
+    standby: Option<usize>,
     idle_since: Option<Tick>,
     draining_since: Option<Tick>,
     serving: bool,
@@ -57,6 +58,15 @@ impl Hosted {
             self.worker
                 .map_or(index, |previous| newest(index, previous, workers)),
         );
+        if worker.placement.standby {
+            if rollout_ready(worker) {
+                self.standby = Some(
+                    self.standby
+                        .map_or(index, |previous| newest(index, previous, workers)),
+                );
+            }
+            return;
+        }
         match seen.activity {
             Activity::Busy => {
                 self.serving = true;
@@ -96,6 +106,7 @@ enum DrainKind {
     Worker,
     Surplus,
     Replacement,
+    Irreversible,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +127,8 @@ struct Serving {
     running: u32,
     release_first: bool,
     rollout_ready: bool,
+    standby: bool,
+    instance_bound: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +246,12 @@ impl Reconciler {
     pub fn interrupt(&mut self) {
         self.observations.interrupt();
         self.planner.interrupt();
+    }
+
+    /// Maximum concurrent worker replacements per fleet.
+    #[must_use]
+    pub fn surge(&self) -> u16 {
+        self.scaling.max_cordons
     }
 
     /// Clears and fills `plan` and each fleet's outlook using a single observed pass time.
@@ -363,7 +382,7 @@ impl Reconciler {
                     .id
                     .instance_name()
                     .is_some_and(|id| hosted.is_replacing(index, &worker.fleet, id));
-                if replacing || (!worker.draining && !owned) {
+                if replacing || (!worker.draining && !owned && !worker.placement.standby) {
                     fleet.outlook.demand.add_running(worker.running_actions);
                     let known = self.running_reservations[worker_index];
                     let mut resources = known.resources();
@@ -387,6 +406,11 @@ impl Reconciler {
     /// Forgets a failed termination so the next good pass may retry it.
     pub fn forget_order(&mut self, fleet: usize, instance: &InstanceId) {
         self.observations.forget_order(fleet, instance);
+    }
+
+    /// Stops trying to resume a drain whose cancellation was definitively refused.
+    pub fn refuse_cancel(&mut self, worker: &gang_types::WorkerId) {
+        self.observations.refuse_cancel(worker);
     }
 
     fn classify_all(&mut self, fleets: &mut [FleetPass], pass: &Pass<'_>, plan: &mut Plan) {
@@ -522,7 +546,7 @@ impl Reconciler {
         let draining_since = self.observations.observe_drain(
             view.index,
             &instance.id,
-            owned || replacing || (hosted.worker.is_some() && !hosted.serving),
+            owned || replacing || hosted.draining_since.is_some(),
             pass.now,
         );
         let launched_for = pass.wall.saturating_duration_since(instance.launched_at);
@@ -549,6 +573,24 @@ impl Reconciler {
         if replacing {
             Self::classify_replacement(pass, view, instance, hosted, census, plan);
         }
+        if !owned
+            && !replacing
+            && !hosted.serving
+            && let Some(worker) = hosted.standby
+        {
+            self.serving.push(Serving {
+                worker,
+                instance: position,
+                running: 0,
+                release_first: instance.release_first,
+                rollout_ready: instance.lifecycle == InstanceLifecycle::InService,
+                standby: true,
+                instance_bound: pass.hosted.snapshot().workers[worker]
+                    .placement
+                    .instance_bound,
+            });
+            return Standing::Retained;
+        }
         if owned || hosted.draining_since.is_some() {
             census.busy_cordons = census.busy_cordons.saturating_add(1);
         }
@@ -565,7 +607,8 @@ impl Reconciler {
                     Standing::Usable
                 };
             }
-            self.terminate(pass, view, &instance.id, TerminationCause::Orphan, plan);
+            let cause = TerminationCause::Orphan;
+            self.terminate(pass, view, &instance.id, cause, false, plan);
             return Standing::Ordered;
         };
         if owned || replacing || !hosted.serving {
@@ -577,6 +620,19 @@ impl Reconciler {
                 (worker, owned, replacing, draining_since.unwrap_or(pass.now)),
             );
         }
+        self.record_serving(pass, view, entry, hosted, worker, census);
+        Standing::Usable
+    }
+
+    fn record_serving(
+        &mut self,
+        pass: &Pass<'_>,
+        view: &FleetView<'_>,
+        (position, instance): (usize, &FleetInstance),
+        hosted: Hosted,
+        worker: usize,
+        census: &mut Census,
+    ) {
         census.serving = census.serving.saturating_add(1);
         self.serving.push(Serving {
             worker,
@@ -585,6 +641,10 @@ impl Reconciler {
             release_first: instance.release_first,
             rollout_ready: hosted.rollout_ready
                 && instance.lifecycle == InstanceLifecycle::InService,
+            standby: false,
+            instance_bound: pass.hosted.snapshot().workers[worker]
+                .placement
+                .instance_bound,
         });
         if !hosted.busy
             && hosted.running == 0
@@ -598,7 +658,6 @@ impl Reconciler {
                 release_first: instance.release_first,
             });
         }
-        Standing::Usable
     }
 
     fn classify_replacement(
@@ -647,8 +706,20 @@ impl Reconciler {
         hosted: Hosted,
         (worker, owned, replacing, since): (usize, bool, bool, Tick),
     ) -> Standing {
-        let kind = if replacing {
+        let workers = &pass.hosted.snapshot().workers;
+        let target = self
+            .observations
+            .victim(view.index, &instance.id)
+            .and_then(|victim| {
+                pass.hosted
+                    .workers_on(&view.policy.name, &instance.id)
+                    .find(|&index| workers[index].id == *victim)
+            })
+            .unwrap_or(worker);
+        let kind = if replacing || (owned && version_skew(view.supply, instance)) {
             DrainKind::Replacement
+        } else if !self.observations.can_resume(&workers[target].id) {
+            DrainKind::Irreversible
         } else if owned {
             DrainKind::Surplus
         } else {
@@ -669,16 +740,6 @@ impl Reconciler {
         } else {
             None
         };
-        let workers = &pass.hosted.snapshot().workers;
-        let target = self
-            .observations
-            .victim(view.index, &instance.id)
-            .and_then(|victim| {
-                pass.hosted
-                    .workers_on(&view.policy.name, &instance.id)
-                    .find(|&index| workers[index].id == *victim)
-            })
-            .unwrap_or(worker);
         self.draining.push(Draining {
             worker: target,
             instance: position,
@@ -708,7 +769,11 @@ impl Reconciler {
             .filter(|s| matches!(s.action, Action::Terminate { .. }))
             .count()
             .saturating_into();
-        let from = view.supply.desired.saturating_sub(terminated);
+        let from = if view.supply.requested.is_some() {
+            view.supply.desired
+        } else {
+            view.supply.desired.saturating_sub(terminated)
+        };
         let to = self.purchase_target_after_drains(pass, view, planned, from, plan);
         if view.supply.abandoned > 0 && resumed == 0 {
             plan.steps.push(PlanStep {
@@ -784,31 +849,49 @@ impl Reconciler {
         let index = view.index;
         let census = self.census[index].census;
         let range = self.census[index].serving.clone();
-        let mut active_current = 0u32;
-        let mut active_stale = 0u32;
-        for serving in self.serving[range.clone()]
-            .iter()
-            .filter(|worker| worker.rollout_ready)
-        {
-            match view.supply.instances[serving.instance].generation {
-                InstanceGeneration::Current => active_current = active_current.saturating_add(1),
-                InstanceGeneration::Stale => active_stale = active_stale.saturating_add(1),
-                InstanceGeneration::Unknown => {}
-            }
-        }
+        let (active_current, active_stale, standby_current, standby_stale, active_bound) =
+            Self::rollout_counts(view, &self.serving[range.clone()]);
         let awaiting_replacement = Self::pending_rollout(pass, view)
             || (view.supply.desired > census.live && view.supply.launch_failure.is_none());
-        if active_stale == 0 {
-            return census.replacing > 0 && awaiting_replacement;
-        }
-        let available = budget.saturating_sub(census.busy_cordons);
+        let retiring: u32 = view
+            .supply
+            .instances
+            .iter()
+            .filter(|instance| {
+                instance.lifecycle == InstanceLifecycle::Terminating
+                    && pass
+                        .hosted
+                        .is_replacing(view.index, &view.policy.name, instance.id.as_str())
+            })
+            .count()
+            .saturating_into();
+        let available = budget.saturating_sub(census.busy_cordons.saturating_add(retiring));
         if available == 0 {
             return awaiting_replacement;
         }
+        if let Some(standby) =
+            standby_stale.filter(|standby| standby.instance_bound == Some(true) || !active_bound)
+        {
+            plan.steps.push(PlanStep {
+                fleet: view.index,
+                action: Action::ReplaceInstance(view.supply.instances[standby.instance].id.clone()),
+            });
+            return true;
+        }
+        if active_stale == 0 {
+            if census.replacing == 0
+                && Self::withdraw_surplus_surge(pass, view, &self.serving[range], plan)
+            {
+                return true;
+            }
+            return census.replacing > 0 && awaiting_replacement;
+        }
         let max = view.policy.instances.max().get();
         let target = view.needed.max(view.ceiling).max(self.planner.work(index));
-        let active = active_current.saturating_add(active_stale);
-        let surplus = if active_current == 0 {
+        let active = active_current
+            .saturating_add(active_stale)
+            .saturating_add(standby_current);
+        let surplus = if active_current.saturating_add(standby_current) == 0 {
             active.saturating_sub(max.max(target))
         } else {
             active.saturating_sub(target)
@@ -816,9 +899,11 @@ impl Reconciler {
         let replacements = available.min(surplus).min(active_stale);
         if replacements > 0 {
             Self::rollout_drains(
+                pass,
                 view,
                 &mut self.serving[range],
                 replacements.saturating_into(),
+                surplus.saturating_sub(standby_current).saturating_into(),
                 plan,
             );
             return true;
@@ -833,11 +918,15 @@ impl Reconciler {
         if uncertain || census.transient > 0 || view.supply.launch_failure.is_some() {
             return false;
         }
-        let to = census
-            .live
+        let physical: u32 = view.supply.instances.len().saturating_into();
+        let to = physical
             .saturating_add(available.min(active_stale))
             .min(max.saturating_add(budget));
-        if to <= view.supply.desired {
+        if to <= view.supply.desired || to <= physical {
+            if standby_stale.is_some() && active_bound {
+                Self::rollout_drains(pass, view, &mut self.serving[range], 1, 1, plan);
+                return true;
+            }
             return false;
         }
         plan.steps.push(PlanStep {
@@ -845,36 +934,139 @@ impl Reconciler {
             action: Action::ScaleOut {
                 from: view.supply.desired,
                 to,
-                need: view.need,
+                need: NeedCause::VersionSkew,
                 summary: self.planner.scale_decision(index),
             },
         });
         true
     }
 
+    fn withdraw_surplus_surge(
+        pass: &Pass<'_>,
+        view: &FleetView<'_>,
+        serving: &[Serving],
+        plan: &mut Plan,
+    ) -> bool {
+        let cap = view.policy.instances.max().get();
+        let desired = view.supply.desired;
+        if desired <= cap
+            || view.supply.target_generation.is_none()
+            || view
+                .supply
+                .instances
+                .iter()
+                .any(|member| member.generation != InstanceGeneration::Current)
+        {
+            return false;
+        }
+        let live: u32 = view.supply.instances.len().saturating_into();
+        let action = if desired > live.max(cap) {
+            Action::Withdraw {
+                from: desired,
+                to: live.max(cap),
+            }
+        } else if let Some(standby) = serving
+            .iter()
+            .find(|worker| worker.standby && worker.rollout_ready)
+        {
+            Action::StartDrain {
+                worker: pass.hosted.snapshot().workers[standby.worker].id.clone(),
+                reason: DrainReason::VersionSkew,
+                summary: None,
+            }
+        } else {
+            return false;
+        };
+        plan.steps.push(PlanStep {
+            fleet: view.index,
+            action,
+        });
+        true
+    }
+
+    fn rollout_counts(
+        view: &FleetView<'_>,
+        serving: &[Serving],
+    ) -> (u32, u32, u32, Option<Serving>, bool) {
+        let mut active_current = 0u32;
+        let mut active_stale = 0u32;
+        let mut standby_current = 0u32;
+        let mut standby_stale: Option<Serving> = None;
+        let mut active_bound = false;
+        for worker in serving.iter().filter(|worker| worker.rollout_ready) {
+            match view.supply.instances[worker.instance].generation {
+                InstanceGeneration::Current if worker.standby => standby_current += 1,
+                InstanceGeneration::Current => active_current += 1,
+                InstanceGeneration::Stale if worker.standby => {
+                    if standby_stale.is_none_or(|current| {
+                        worker.instance_bound == Some(true) && current.instance_bound != Some(true)
+                    }) {
+                        standby_stale = Some(*worker);
+                    }
+                }
+                InstanceGeneration::Stale => {
+                    active_stale += 1;
+                    active_bound |= worker.instance_bound == Some(true);
+                }
+                InstanceGeneration::Unknown => {}
+            }
+        }
+        (
+            active_current,
+            active_stale,
+            standby_current,
+            standby_stale,
+            active_bound,
+        )
+    }
+
     fn rollout_drains(
+        pass: &Pass<'_>,
         view: &FleetView<'_>,
         serving: &mut [Serving],
         count: usize,
+        without_swap: usize,
         plan: &mut Plan,
     ) {
         let victim = |worker: &Serving| {
             let instance = &view.supply.instances[worker.instance];
-            worker.rollout_ready && instance.generation == InstanceGeneration::Stale
+            !worker.standby
+                && worker.rollout_ready
+                && instance.generation == InstanceGeneration::Stale
         };
         serving.sort_unstable_by_key(|worker| {
             let instance = &view.supply.instances[worker.instance];
             (
                 !victim(worker),
+                worker.instance_bound != Some(true),
                 worker.running,
                 std::cmp::Reverse(instance.launched_at),
                 &instance.id,
             )
         });
-        for worker in serving.iter().take(count) {
+        let mut standby = serving.iter().filter(|worker| {
+            worker.standby
+                && worker.rollout_ready
+                && view.supply.instances[worker.instance].generation == InstanceGeneration::Current
+        });
+        for (index, worker) in serving.iter().take(count).enumerate() {
+            let instance = view.supply.instances[worker.instance].id.clone();
+            let action = if index < without_swap {
+                Action::ReplaceInstance(instance)
+            } else {
+                let Some(successor) = standby.next() else {
+                    break;
+                };
+                let workers = &pass.hosted.snapshot().workers;
+                Action::SwapInstance {
+                    instance,
+                    worker: workers[worker.worker].id.clone(),
+                    standby: workers[successor.worker].id.clone(),
+                }
+            };
             plan.steps.push(PlanStep {
                 fleet: view.index,
-                action: Action::ReplaceInstance(view.supply.instances[worker.instance].id.clone()),
+                action,
             });
         }
     }
@@ -983,7 +1175,14 @@ impl Reconciler {
             }
             let instance = &view.supply.instances[drain.instance].id;
             if let Some(cause) = drain.end {
-                self.terminate(pass, view, instance, cause, plan);
+                self.terminate(
+                    pass,
+                    view,
+                    instance,
+                    cause,
+                    drain.kind == DrainKind::Irreversible,
+                    plan,
+                );
             } else if drain.kind != DrainKind::Worker {
                 for worker in pass.hosted.workers_on(&view.policy.name, instance) {
                     if !workers[worker].draining {
@@ -1010,17 +1209,57 @@ impl Reconciler {
         view: &FleetView<'_>,
         instance: &InstanceId,
         cause: TerminationCause,
+        irreversible: bool,
         plan: &mut Plan,
     ) {
+        let stale_drain = cause == TerminationCause::DrainFinished
+            && pass.hosted.is_cordoned(view.index, instance.as_str())
+            && view
+                .supply
+                .instances
+                .iter()
+                .any(|member| member.id == *instance && version_skew(view.supply, member));
+        let replacing = stale_drain
+            || pass
+                .hosted
+                .is_replacing(view.index, &view.policy.name, instance.as_str());
+        let target = view
+            .needed
+            .max(view.ceiling)
+            .max(self.planner.work(view.index));
+        let surplus = view
+            .supply
+            .desired
+            .saturating_sub(target.min(view.policy.instances.max().get()));
+        let withdrawals: u32 = plan
+            .steps
+            .iter()
+            .filter(|step| {
+                step.fleet == view.index
+                    && matches!(
+                        step.action,
+                        Action::Terminate {
+                            mode: TerminationMode::ScaleIn,
+                            ..
+                        }
+                    )
+            })
+            .count()
+            .saturating_into();
+        let desired_surge = view.supply.requested.is_some()
+            && view.supply.desired > view.policy.instances.max().get();
+        let spent_surge = replacing
+            && desired_surge
+            && surplus > withdrawals
+            && view.supply.instances.iter().any(|member| {
+                member.id == *instance && member.generation == InstanceGeneration::Stale
+            });
         plan.steps.push(PlanStep {
             fleet: view.index,
             action: Action::Terminate {
                 instance: instance.clone(),
                 cause,
-                mode: if pass
-                    .hosted
-                    .is_replacing(view.index, &view.policy.name, instance.as_str())
-                {
+                mode: if (replacing && !spent_surge) || (irreversible && surplus <= withdrawals) {
                     TerminationMode::Replace
                 } else {
                     TerminationMode::ScaleIn
@@ -1145,6 +1384,10 @@ impl Reconciler {
         });
         self.observations.reset_dwell(index);
     }
+}
+
+fn version_skew(supply: &FleetSupply, instance: &FleetInstance) -> bool {
+    supply.target_generation.is_some() && instance.generation == InstanceGeneration::Stale
 }
 
 fn purchase_target(needed: u32, retaining: u32, maximum: u32) -> u32 {

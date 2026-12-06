@@ -154,6 +154,7 @@ fn supplies() -> Result<Vec<FleetSupply>, Box<dyn Error>> {
     let mut supplies = Vec::new();
     for instances in fleets {
         supplies.push(FleetSupply {
+            target_generation: None,
             requested: None,
             events: Vec::new(),
             abandoned: 0,
@@ -311,6 +312,7 @@ fn world() -> Result<World, Box<dyn Error>> {
             outlook: outlook(),
             past_boot_grace: Vec::new(),
             handover_protected: Vec::new(),
+            rollout: None,
         })
         .collect();
     let mut snapshot = scheduler_snapshot()?;

@@ -271,7 +271,7 @@ bytes: number, };
 
 export type CacheStore = "CAS" | "AC";
 
-export type Cause = "DEMAND" | "MINIMUM" | "IDLE_TIMEOUT" | "UTILIZATION" | "ORPHAN" | "DRAIN_FINISHED" | "MAX_DRAIN_WAIT";
+export type Cause = "DEMAND" | "MINIMUM" | "VERSION_SKEW" | "IDLE_TIMEOUT" | "UTILIZATION" | "ORPHAN" | "DRAIN_FINISHED" | "MAX_DRAIN_WAIT";
 
 export type Closed = { 
 /**
@@ -589,6 +589,10 @@ policy: Policy,
  */
 desired: number, 
 /**
+ * Latest leader-observed rollout, absent when the generation is not known.
+ */
+rollout?: FleetRollout, 
+/**
  * Why the newest launch attempt failed while the request is unmet and no launch is in
  * flight; absent when the request is met, a launch is in flight, or the provider cannot tell.
  */
@@ -631,6 +635,36 @@ desired: number,
  * Maximum instances at observation time.
  */
 max: number, };
+
+export type FleetRollout = { 
+/**
+ * Effective launch template by Auto Scaling group name.
+ */
+generation: { [key in string]: LaunchTemplateVersion }, 
+/**
+ * Provider-visible stale members, including members being removed.
+ */
+stale: number, 
+/**
+ * Whether this generation began with stale members.
+ */
+replacementRequired: boolean, 
+/**
+ * Overall rollout deadline in RFC 3339.
+ */
+deadlineTime: Timestamp, 
+/**
+ * First replacement deadline in RFC 3339.
+ */
+firstReplacementDeadlineTime: Timestamp, 
+/**
+ * Serving current-generation `instances/{instance}` eligible for running-version verification.
+ */
+currentInstances: Array<string>, 
+/**
+ * Why the rollout needs attention, if any.
+ */
+stalled?: RolloutStall, };
 
 export type FleetWorkerCache = { 
 /**
@@ -753,6 +787,16 @@ export type LaunchFailure = {
  * The provider's failure message, verbatim.
  */
 reason: string, };
+
+export type LaunchTemplateVersion = { 
+/**
+ * The EC2 launch template identifier.
+ */
+id: string, 
+/**
+ * Its resolved numeric version.
+ */
+version: number, };
 
 export type LaunchWarning = { 
 /**
@@ -1042,6 +1086,18 @@ permissions: Array<Permission>,
  * References `principals/{id}` of the principals that hold the role.
  */
 principals: Array<string>, };
+
+export type RolloutStall = { 
+/**
+ * Machine-readable stall reason.
+ */
+reason: RolloutStallReason, 
+/**
+ * Reference `instances/{instance}` of the stalled member, when one is known.
+ */
+instance?: string, };
+
+export type RolloutStallReason = "DRAIN_STALLED" | "UNBOUND_WORKER" | "REMOVAL_STALLED" | "ROLLOUT_DEADLINE" | "SURGE_DISABLED";
 
 export type RunningAction = { 
 /**
@@ -1488,6 +1544,10 @@ fleet: string,
  * Reference `instances/{instance}` of the instance the worker runs on.
  */
 instance: string, 
+/**
+ * Whether the controller verified the connected session's certificate binds its instance.
+ */
+instanceBound?: boolean, 
 /**
  * The worker's phase.
  */

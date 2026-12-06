@@ -37,6 +37,8 @@ wire_enum! {
         Demand = "DEMAND",
         /// The fleet's minimum in force, not its work, needed the capacity.
         Minimum = "MINIMUM",
+        /// Capacity is changing to replace an obsolete launch generation.
+        VersionSkew = "VERSION_SKEW",
         /// A worker stayed idle past its timeout.
         IdleTimeout = "IDLE_TIMEOUT",
         /// A worker was cordoned because measured fleet load stayed below the waterline for the dwell.

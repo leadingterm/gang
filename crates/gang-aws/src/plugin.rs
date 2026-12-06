@@ -270,7 +270,7 @@ impl ProvisionerPort for Aws {
         fence: &gang_spi::Fence,
         fleet: Fleet<'_, AwsFleetOptions>,
         desired: u32,
-    ) -> Result<(), PortError> {
+    ) -> Result<gang_spi::CapacityChange, PortError> {
         self.runtime()
             .await?
             .fleets
