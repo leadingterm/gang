@@ -166,6 +166,42 @@ fn rollout_at_cap_waits_for_connected_standby_and_observed_removal() -> TestResu
 }
 
 #[test]
+fn mixed_stale_fleet_prefers_bound_victim_over_idle_role_only_worker() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(2, NonZeroU32::new(2).unwrap())?;
+    let mut harness = Harness::with_policy(policy);
+    harness.settle_term()?;
+    for name in ["bound", "role-only", "surge"] {
+        serve(&mut harness, name, secs(60))?;
+    }
+    for member in &mut harness.supply_mut(X86)?.instances {
+        member.generation = if member.id.as_str() == "surge" {
+            InstanceGeneration::Current
+        } else {
+            InstanceGeneration::Stale
+        };
+    }
+    for worker in &mut harness.snapshot.workers {
+        worker.placement.standby = worker.id.instance_name() == Some("surge");
+        worker.placement.instance_bound = Some(worker.id.instance_name() != Some("role-only"));
+    }
+    harness.set_running("bound", 1)?;
+    harness.set_desired_capacity(X86, 3);
+    harness.supply_mut(X86)?.requested = Some(3);
+    harness.supply_mut(X86)?.target_generation = Some(next_generation());
+    harness.queue(X86, 2)?;
+    let steps = harness.reconcile();
+    assert!(
+        steps.iter().any(|step| matches!(
+            &step.action,
+            Action::SwapInstance { instance, .. } if instance.as_str() == "bound"
+        )),
+        "expected bound victim: {steps:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn current_generation_at_cap_needs_no_rollout() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;

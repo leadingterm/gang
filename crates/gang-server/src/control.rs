@@ -1037,11 +1037,11 @@ where
             return true;
         };
         match self.can_cancel_drain(step.fleet, worker).await {
-            Ok(true) => true,
-            Ok(false) => {
+            Ok(None) => true,
+            Ok(Some(refusal)) => {
                 self.reconciler.refuse_cancel(worker);
                 self.step_outcomes
-                    .add(1, &step_outcome(&step.action, "refused", "worker_retiring"));
+                    .add(1, &step_outcome(&step.action, "refused", refusal.label()));
                 false
             }
             Err(error) => {
@@ -1086,9 +1086,13 @@ where
         });
     }
 
-    async fn can_cancel_drain(&self, fleet: usize, worker: &WorkerId) -> Result<bool, PortError> {
+    async fn can_cancel_drain(
+        &self,
+        fleet: usize,
+        worker: &WorkerId,
+    ) -> Result<Option<CancelRefusal>, PortError> {
         let Some((lifecycle, _)) = self.lifecycle.as_ref() else {
-            return Ok(false);
+            return Ok(Some(CancelRefusal::LifecycleUnavailable));
         };
         let pass = &self.passes[fleet];
         let Some(member) = pass
@@ -1097,21 +1101,24 @@ where
             .iter()
             .find(|member| worker.instance_name() == Some(member.id.as_str()))
         else {
-            return Ok(false);
+            return Ok(Some(CancelRefusal::ProviderMemberAbsent));
         };
         if self
             .pending_terminations
             .iter()
             .any(|step| termination_matches(step, fleet, &member.id))
         {
-            return Ok(false);
+            return Ok(Some(CancelRefusal::RetirementPending));
         }
         let incarnation = gang_spi::FleetIncarnation {
             fleet: pass.policy.name.clone(),
             instance: member.id.clone(),
             launched_at: member.launched_at,
         };
-        lifecycle.can_resume(self.repository, &incarnation).await
+        Ok(
+            (!lifecycle.can_resume(self.repository, &incarnation).await?)
+                .then_some(CancelRefusal::LifecycleNotServing),
+        )
     }
 
     async fn authorize_retirement(
@@ -1285,6 +1292,24 @@ enum ManagedRemoval {
     Pending,
     Authorized,
     Observed,
+}
+
+enum CancelRefusal {
+    LifecycleUnavailable,
+    ProviderMemberAbsent,
+    RetirementPending,
+    LifecycleNotServing,
+}
+
+impl CancelRefusal {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LifecycleUnavailable => "lifecycle_unavailable",
+            Self::ProviderMemberAbsent => "provider_member_absent",
+            Self::RetirementPending => "retirement_pending",
+            Self::LifecycleNotServing => "lifecycle_not_serving",
+        }
+    }
 }
 
 fn step_outcome(action: &Action, outcome: &'static str, reason: &'static str) -> [KeyValue; 3] {

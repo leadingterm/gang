@@ -94,6 +94,7 @@ fn worker(phase: Phase) -> Worker {
         name: worker_name(),
         fleet: fleet_name(),
         instance: instance_name(),
+        instance_bound: None,
         phase,
         phase_time: at(0),
         running: 0,

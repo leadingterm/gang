@@ -137,9 +137,11 @@ impl LegacyWorkerService {
             bound_instance,
             &registration.instance,
         )?;
+        let role_only_expires =
+            crate::worker_service::role_only_expiry(caller.as_ref(), proof.as_ref());
         let registered = self
             .controller
-            .register_session(registration, false, None, proof)
+            .register_session(registration, false, None, proof, role_only_expires)
             .await
             .map_err(map_register_error)?;
         Ok((inbound, registered))

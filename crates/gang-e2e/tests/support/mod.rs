@@ -1259,6 +1259,7 @@ impl Simulation {
             name: worker_name(number)?,
             fleet: fleet_name(fleet.name)?,
             instance: instance_name(number)?,
+            instance_bound: None,
             phase,
             phase_time: at(0),
             running: 0,

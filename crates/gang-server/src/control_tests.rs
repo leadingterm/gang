@@ -2911,7 +2911,7 @@ fn initial_state() -> State {
     }
 }
 
-fn hub() -> StateHub {
+pub(crate) fn hub() -> StateHub {
     StateHub::new(
         HubConfig {
             max_viewers: NonZeroUsize::MIN,
@@ -2924,7 +2924,7 @@ fn hub() -> StateHub {
 }
 
 /// A publisher that writes into `hub`, with no actions sample, traffic or cache measurement.
-fn publisher(hub: &StateHub) -> StatePublisher {
+pub(crate) fn publisher(hub: &StateHub) -> StatePublisher {
     publisher_with_sink(hub).0
 }
 
@@ -2952,7 +2952,7 @@ fn publisher_with_sink(hub: &StateHub) -> (StatePublisher, gang_spi::Observation
 }
 
 /// The state the hub serves now.
-fn served(hub: &StateHub) -> State {
+pub(crate) fn served(hub: &StateHub) -> State {
     let bytes = hub.state_json().expect("state encodes");
     serde_json::from_slice(&bytes).expect("served state parses")
 }

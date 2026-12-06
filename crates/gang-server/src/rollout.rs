@@ -40,6 +40,22 @@ struct DrainStart {
     started_at: Timestamp,
 }
 
+pub(crate) const CERTIFICATE_RECONNECT_GRACE: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct DrainStalls {
+    drain: Option<InstanceId>,
+    unbound: Option<InstanceId>,
+}
+
+impl DrainStalls {
+    fn first(self) -> Option<RolloutStall> {
+        self.unbound
+            .map(RolloutStall::Unbound)
+            .or_else(|| self.drain.map(RolloutStall::Drain))
+    }
+}
+
 impl Rollouts {
     pub(crate) fn new(fleets: usize, surge: u16) -> Self {
         Self {
@@ -67,7 +83,7 @@ impl Rollouts {
                     .supply
                     .instances
                     .iter()
-                    .any(|member| member.generation == InstanceGeneration::Stale)
+                    .any(|member| member.generation != InstanceGeneration::Current)
         }) && let Err(error) = lifecycle
             .timed_retirements(repository, &mut self.retirements)
             .await
@@ -77,72 +93,59 @@ impl Rollouts {
         }
         for (index, (fleet, checkpoint)) in fleets.iter_mut().zip(&mut self.checkpoints).enumerate()
         {
-            let Some(generation) = fleet.supply.target_generation.as_ref().filter(|_| {
-                !fleet
-                    .supply
-                    .instances
-                    .iter()
-                    .any(|member| member.generation == InstanceGeneration::Unknown)
-            }) else {
-                fleet.rollout = None;
-                if let Some(checkpoint) = checkpoint {
-                    Self::observe_drain_continuity(
-                        repository, lifecycle, fleet, hosted, index, checkpoint, now,
-                    )
-                    .await?;
+            let stale = stale_count(fleet);
+            if let Some(generation) = &fleet.supply.target_generation
+                && (stale.is_some()
+                    || fleet
+                        .supply
+                        .instances
+                        .iter()
+                        .any(|member| member.generation == InstanceGeneration::Stale))
+            {
+                let initial_stale = stale.unwrap_or(0);
+                let replaced = checkpoint.as_ref().is_none_or(|entry| {
+                    entry.generation != *generation
+                        || (entry.initial_stale == 0 && initial_stale != 0)
+                });
+                if replaced {
+                    let cycle = fleet
+                        .policy
+                        .max_drain_wait
+                        .saturating_add(fleet.policy.boot_grace);
+                    let mut initial =
+                        Checkpoint::new(generation, initial_stale, self.surge, now, cycle);
+                    initial.initial_current = serving_current(fleet, hosted, index);
+                    *checkpoint =
+                        Some(load_or_start(repository, lifecycle, fleet, initial, now).await?);
                 }
-                record_stalls(&self.overdue, &fleet.policy.name, None, None, None);
-                continue;
-            };
-            let stale = u32::try_from(
-                fleet
-                    .supply
-                    .instances
-                    .iter()
-                    .filter(|member| member.generation == InstanceGeneration::Stale)
-                    .count(),
-            )
-            .unwrap_or(u32::MAX);
-            let mut serving = serving_current(fleet, hosted, index);
-            let replaced = checkpoint.as_ref().is_none_or(|entry| {
-                entry.generation != *generation || (entry.initial_stale == 0 && stale != 0)
-            });
-            if replaced {
-                let cycle = fleet
-                    .policy
-                    .max_drain_wait
-                    .saturating_add(fleet.policy.boot_grace);
-                let mut initial = Checkpoint::new(generation, stale, self.surge, now, cycle);
-                initial.initial_current.clone_from(&serving);
-                *checkpoint =
-                    Some(load_or_start(repository, lifecycle, fleet, initial, now).await?);
             }
-            let Some(checkpoint) = checkpoint else {
+            let drains = if let Some(checkpoint) = checkpoint.as_mut() {
+                Self::observe_drain_continuity(
+                    repository, lifecycle, fleet, hosted, index, checkpoint, now,
+                )
+                .await?;
+                checkpoint.stalled_drains(&self.retirements, fleet, hosted, index, now)
+            } else {
+                DrainStalls::default()
+            };
+            let removal = stalled_retirement(&self.retirements, fleet, now);
+            record_instance_stalls(&self.overdue, &fleet.policy.name, &drains, removal.as_ref());
+            let Some((checkpoint, stale)) = checkpoint.as_ref().zip(stale) else {
+                fleet.rollout = None;
                 continue;
             };
-            Self::observe_drain_continuity(
-                repository, lifecycle, fleet, hosted, index, checkpoint, now,
-            )
-            .await?;
-            let drain = checkpoint.stalled_drain(&self.retirements, fleet, hosted, index, now);
-            let removal = stalled_retirement(&self.retirements, fleet, now);
             let rollout = checkpoint.stall(stale, self.surge, now);
+            record_fleet_stalls(&self.overdue, &fleet.policy.name, rollout.as_ref());
+            let mut serving = serving_current(fleet, hosted, index);
             checkpoint.retain_witnesses(stale, &mut serving);
-            record_stalls(
-                &self.overdue,
-                &fleet.policy.name,
-                drain.as_ref(),
-                removal.as_ref(),
-                rollout.as_ref(),
-            );
             fleet.rollout = Some(FleetRollout {
-                generation: generation.clone(),
+                generation: checkpoint.generation.clone(),
                 stale,
                 replacement_required: checkpoint.initial_stale != 0,
                 deadline: checkpoint.deadline,
                 first_replacement_deadline: checkpoint.first_replacement_deadline,
                 current_workers: serving,
-                stalled: drain.or(removal).or(rollout),
+                stalled: drains.first().or(removal).or(rollout),
             });
         }
         Ok(())
@@ -189,23 +192,25 @@ impl Rollouts {
     }
 }
 
-fn record_stalls(
+fn stale_count(fleet: &FleetPass) -> Option<u32> {
+    fleet.supply.target_generation.as_ref()?;
+    let mut stale = 0u32;
+    for member in &fleet.supply.instances {
+        match member.generation {
+            InstanceGeneration::Unknown => return None,
+            InstanceGeneration::Stale => stale = stale.saturating_add(1),
+            InstanceGeneration::Current => {}
+        }
+    }
+    Some(stale)
+}
+
+fn record_fleet_stalls(
     gauge: &Gauge<u64>,
     fleet: &gang_types::FleetName,
-    drain: Option<&RolloutStall>,
-    removal: Option<&RolloutStall>,
     rollout: Option<&RolloutStall>,
 ) {
     for (reason, stall) in [
-        (
-            "drain_stalled",
-            drain.filter(|stall| matches!(stall, RolloutStall::Drain(_))),
-        ),
-        (
-            "unbound_worker",
-            drain.filter(|stall| matches!(stall, RolloutStall::Unbound(_))),
-        ),
-        ("removal_stalled", removal),
         (
             "rollout_deadline",
             rollout.filter(|stall| matches!(stall, RolloutStall::Deadline)),
@@ -215,16 +220,36 @@ fn record_stalls(
             rollout.filter(|stall| matches!(stall, RolloutStall::SurgeDisabled)),
         ),
     ] {
+        gauge.record(
+            u64::from(stall.is_some()),
+            &[
+                KeyValue::new("fleet", fleet.to_string()),
+                KeyValue::new("reason", reason),
+            ],
+        );
+    }
+}
+
+fn record_instance_stalls(
+    gauge: &Gauge<u64>,
+    fleet: &gang_types::FleetName,
+    drains: &DrainStalls,
+    removal: Option<&RolloutStall>,
+) {
+    let removed = match removal {
+        Some(RolloutStall::Removal(instance)) => Some(instance),
+        _ => None,
+    };
+    for (reason, instance) in [
+        ("drain_stalled", drains.drain.as_ref()),
+        ("unbound_worker", drains.unbound.as_ref()),
+        ("removal_stalled", removed),
+    ] {
         let labels = [
             KeyValue::new("fleet", fleet.to_string()),
             KeyValue::new("reason", reason),
         ];
-        if let Some(
-            RolloutStall::Drain(instance)
-            | RolloutStall::Removal(instance)
-            | RolloutStall::Unbound(instance),
-        ) = stall
-        {
+        if let Some(instance) = instance {
             let [fleet, reason] = labels;
             gauge.record(
                 1,
@@ -235,7 +260,7 @@ fn record_stalls(
                 ],
             );
         } else {
-            gauge.record(u64::from(stall.is_some()), &labels);
+            gauge.record(0, &labels);
         }
     }
 }
@@ -251,7 +276,7 @@ fn stalled_retirement(
             incarnation.fleet == fleet.policy.name
                 && now.saturating_duration_since(*committed) >= fleet.policy.max_drain_wait
                 && fleet.supply.instances.iter().any(|member| {
-                    member.generation == InstanceGeneration::Stale
+                    member.generation != InstanceGeneration::Current
                         && member.id == incarnation.instance
                         && member.launched_at == incarnation.launched_at
                 })
@@ -324,7 +349,7 @@ async fn load_or_start<R: ExpiringRecordPort>(
     repository: &R,
     lifecycle: &WorkerLifecycle,
     fleet: &FleetPass,
-    checkpoint: Checkpoint,
+    mut checkpoint: Checkpoint,
     now: Timestamp,
 ) -> Result<Checkpoint, PortError> {
     let key = checkpoint_key(fleet);
@@ -336,6 +361,9 @@ async fn load_or_start<R: ExpiringRecordPort>(
                     && (value.initial_stale != 0 || checkpoint.initial_stale == 0) =>
             {
                 return Ok(value);
+            }
+            Ok(value) if value.generation == checkpoint.generation => {
+                checkpoint.drains = value.drains;
             }
             Ok(_) => {}
             Err(error) => {
@@ -389,7 +417,7 @@ impl Checkpoint {
         let continuing = |entry: &DrainStart| {
             hosted.is_cordoned(index, entry.instance.as_str())
                 && fleet.supply.instances.iter().any(|member| {
-                    member.generation == InstanceGeneration::Stale && entry.matches(member)
+                    member.generation != InstanceGeneration::Current && entry.matches(member)
                 })
         };
         let mut observed = fleet
@@ -412,49 +440,58 @@ impl Checkpoint {
         Some(next)
     }
 
-    fn stalled_drain(
+    fn stalled_drains(
         &self,
         retirements: &[(FleetIncarnation, Timestamp)],
         fleet: &FleetPass,
         hosted: &HostedSnapshot,
         index: usize,
         now: Timestamp,
-    ) -> Option<RolloutStall> {
-        self.drains
-            .iter()
-            .filter(|entry| {
-                now.saturating_duration_since(entry.started_at) >= fleet.policy.max_drain_wait
-                    && fleet
-                        .supply
-                        .instances
-                        .iter()
-                        .any(|member| entry.matches(member))
-                    && hosted.is_cordoned(index, entry.instance.as_str())
-                    && !retirements.iter().any(|(incarnation, _)| {
-                        incarnation.fleet == fleet.policy.name
-                            && incarnation.instance == entry.instance
-                            && incarnation.launched_at == entry.launched_at
+    ) -> DrainStalls {
+        let mut stalls = DrainStalls::default();
+        let drains = self.drains.iter().filter(|entry| {
+            fleet
+                .supply
+                .instances
+                .iter()
+                .any(|member| entry.matches(member))
+                && hosted.is_cordoned(index, entry.instance.as_str())
+                && !retirements.iter().any(|(incarnation, _)| {
+                    incarnation.fleet == fleet.policy.name
+                        && incarnation.instance == entry.instance
+                        && incarnation.launched_at == entry.launched_at
+                })
+        });
+        for entry in drains {
+            let mut sessions = hosted.workers_on(&fleet.policy.name, &entry.instance);
+            let role_only_expires = sessions.next().and_then(|worker| {
+                (sessions.next().is_none())
+                    .then(|| {
+                        hosted.snapshot().workers[worker]
+                            .placement
+                            .role_only_expires
                     })
-            })
-            .map(|entry| {
-                let workers = &hosted.snapshot().workers;
-                let mut session = hosted.workers_on(&fleet.policy.name, &entry.instance);
-                let idle_unbound = session.next().is_some_and(|worker| {
-                    let worker = &workers[worker];
-                    worker.placement.instance_bound == Some(false)
-                        && worker.draining
-                        && worker.running_actions == 0
-                }) && session.next().is_none();
-                (!idle_unbound, &entry.instance)
-            })
-            .min()
-            .map(|(ordinary_drain, instance)| {
-                if ordinary_drain {
-                    RolloutStall::Drain(instance.clone())
-                } else {
-                    RolloutStall::Unbound(instance.clone())
+                    .flatten()
+            });
+            let slot = match role_only_expires {
+                Some(expires) if now >= expires + CERTIFICATE_RECONNECT_GRACE => {
+                    &mut stalls.unbound
                 }
-            })
+                None if now.saturating_duration_since(entry.started_at)
+                    >= fleet.policy.max_drain_wait =>
+                {
+                    &mut stalls.drain
+                }
+                _ => continue,
+            };
+            if slot
+                .as_ref()
+                .is_none_or(|instance| entry.instance < *instance)
+            {
+                *slot = Some(entry.instance.clone());
+            }
+        }
+        stalls
     }
     fn retain_witnesses(&self, stale: u32, serving: &mut Vec<InstanceId>) {
         if stale >= self.initial_stale {
@@ -518,7 +555,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_generation_reports_zero_for_each_stall_alarm() -> gang_testkit::TestResult {
+    async fn unknown_generation_reports_tracked_drain_without_fleet_alarm_samples()
+    -> gang_testkit::TestResult {
         let clock = Arc::new(TestClock::default());
         let lifecycle = WorkerLifecycle::new(
             Arc::default(),
@@ -538,24 +576,42 @@ mod tests {
         let samples = Arc::new(Measurements::default());
         let mut rollouts = Rollouts::new(1, 1);
         rollouts.overdue = Gauge::new(samples.clone());
+        let mut checkpoint =
+            Checkpoint::new(&BTreeMap::new(), 1, 1, clock.wall(), Duration::from_mins(1));
+        let member = &fleet.supply.instances[0];
+        checkpoint
+            .drains
+            .push(DrainStart::new(member, clock.wall()));
+        rollouts.checkpoints[0] = Some(checkpoint);
+        let mut snapshot = gang_spi::SchedulerSnapshot::default();
+        snapshot.cordons.push(gang_spi::InstanceCordon {
+            fleet: 0,
+            instance: Arc::new(member.id.clone()),
+            replacing: true,
+        });
+        let mut hosted = HostedSnapshot::default();
+        hosted.replace(&mut snapshot);
+        clock.advance(fleet.policy.max_drain_wait);
         rollouts
             .observe(
                 &gang_testkit::FakeRepository::default(),
                 &lifecycle,
                 std::slice::from_mut(&mut fleet),
-                &HostedSnapshot::default(),
+                &hosted,
                 clock.wall(),
             )
             .await?;
         assert!(fleet.rollout.is_none());
         let samples = samples.0.lock();
-        for reason in [
-            "drain_stalled",
-            "unbound_worker",
-            "removal_stalled",
-            "rollout_deadline",
-            "surge_disabled",
-        ] {
+        assert!(samples.contains(&(
+            1,
+            vec![
+                KeyValue::new("fleet", fleet.policy.name.to_string()),
+                KeyValue::new("reason", "drain_stalled"),
+                KeyValue::new("instance", "i-unknown"),
+            ]
+        )));
+        for reason in ["unbound_worker", "removal_stalled"] {
             assert!(samples.contains(&(
                 0,
                 vec![
@@ -564,6 +620,7 @@ mod tests {
                 ]
             )));
         }
+        assert_eq!(samples.len(), 3);
         Ok(())
     }
 

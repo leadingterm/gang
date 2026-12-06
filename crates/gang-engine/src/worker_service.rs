@@ -330,9 +330,16 @@ impl WorkerService for WorkerGrpcService {
         let admission = register_proto.admission.take();
         let registration = parse_register_frame(register_proto, effective_max_inflight)?;
         let proof = authenticate_instance(caller.as_ref(), bound_instance, &registration.instance)?;
+        let role_only_expires = role_only_expiry(caller.as_ref(), proof.as_ref());
         let registered = self
             .controller
-            .register_session(registration, retirement, admission, proof)
+            .register_session(
+                registration,
+                retirement,
+                admission,
+                proof,
+                role_only_expires,
+            )
             .await
             .map_err(map_register_error)?;
 
@@ -728,6 +735,17 @@ pub(crate) fn authenticate_instance(
             ))
         }
         (None, _) => Ok(None),
+    }
+}
+
+pub(crate) fn role_only_expiry(
+    caller: Option<&Authenticated>,
+    proof: Option<&(Ec2InstanceArn, Timestamp)>,
+) -> Option<Timestamp> {
+    if proof.is_some() {
+        None
+    } else {
+        caller.and_then(|caller| caller.valid_until)
     }
 }
 

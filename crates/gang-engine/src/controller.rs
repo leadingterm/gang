@@ -403,7 +403,8 @@ impl ControllerHandle {
         &self,
         registration: WorkerRegistration,
     ) -> Result<RegisteredWorker, ControllerRegisterError> {
-        self.register_session(registration, false, None, None).await
+        self.register_session(registration, false, None, None, None)
+            .await
     }
 
     pub(crate) async fn register_session(
@@ -412,6 +413,7 @@ impl ControllerHandle {
         retirement: bool,
         admission: Option<gang_reapi::leadingterm::gang::worker::v1::AdmissionState>,
         instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
+        role_only_expires: Option<Timestamp>,
     ) -> Result<RegisteredWorker, ControllerRegisterError> {
         if self.worker_admission.is_some()
             && admission.as_ref().is_some_and(|state| {
@@ -444,6 +446,7 @@ impl ControllerHandle {
                 retirement,
                 admission,
                 instance_proof,
+                role_only_expires,
                 session_version,
                 reply: reply_tx,
             })

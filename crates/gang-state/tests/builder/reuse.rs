@@ -662,6 +662,7 @@ fn placement_diagnostics_project_and_clear_on_reuse() -> TestResult {
     world.snapshot.workers[0].placement = gang_spi::WorkerPlacement {
         standby: false,
         instance_bound: Some(false),
+        role_only_expires: None,
         headroom: Some(gang_spi::HeadroomHold {
             operation: operation.clone(),
             tier: gang_spi::HeadroomTier::Interactive,

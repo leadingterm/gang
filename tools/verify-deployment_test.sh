@@ -266,6 +266,9 @@ curl() {
     if [[ $CASE == worker_transient && ! -e $PENDING_MARKER-transient ]]; then
       : >"$PENDING_MARKER-transient"; printf 503; return 22
     fi
+    if [[ $CASE == worker_confirm_after_first && $(<"$CLOCK") -ge 10 && ! -e $PENDING_MARKER-transient ]]; then
+      : >"$PENDING_MARKER-transient"; printf 503; return 22
+    fi
     worker_state >"$4"
     printf 200
     return 0
@@ -468,7 +471,7 @@ for CASE in worker_zero worker_zero_completed worker_zero_before_attestation wor
       [[ ! -s $SLEEPS && $(grep -c 'ssm send-command' "$CALLS") == 1 && $(wc -l <"$CURL_CALLS") -eq 2 ]]
       grep -F 'Worker rollout in progress for fleets/worker-one: stale=2 deadline=1970-01-01T00:00:20.000Z' "$scratch/out" >/dev/null ;;
     worker_confirm_after_first)
-      [[ $(<"$CLOCK") == 10 && $(wc -l <"$CURL_CALLS") -eq 2 ]]
+      [[ $(<"$CLOCK") == 11 && $(wc -l <"$CURL_CALLS") -eq 3 ]]
       grep -F 'Worker rollout in progress for fleets/worker-one' "$scratch/out" >/dev/null ;;
     worker_follow|sqlite_worker)
       [[ $(<"$CLOCK") == 15 && $(grep -c 'ssm send-command' "$CALLS") == 1 ]]

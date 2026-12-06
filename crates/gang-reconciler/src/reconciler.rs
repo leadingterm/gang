@@ -128,6 +128,7 @@ struct Serving {
     release_first: bool,
     rollout_ready: bool,
     standby: bool,
+    instance_bound: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,6 +585,9 @@ impl Reconciler {
                 release_first: instance.release_first,
                 rollout_ready: instance.lifecycle == InstanceLifecycle::InService,
                 standby: true,
+                instance_bound: pass.hosted.snapshot().workers[worker]
+                    .placement
+                    .instance_bound,
             });
             return Standing::Retained;
         }
@@ -603,7 +607,8 @@ impl Reconciler {
                     Standing::Usable
                 };
             }
-            self.terminate(pass, view, &instance.id, TerminationCause::Orphan, plan);
+            let cause = TerminationCause::Orphan;
+            self.terminate(pass, view, &instance.id, cause, false, plan);
             return Standing::Ordered;
         };
         if owned || replacing || !hosted.serving {
@@ -637,6 +642,9 @@ impl Reconciler {
             rollout_ready: hosted.rollout_ready
                 && instance.lifecycle == InstanceLifecycle::InService,
             standby: false,
+            instance_bound: pass.hosted.snapshot().workers[worker]
+                .placement
+                .instance_bound,
         });
         if !hosted.busy
             && hosted.running == 0
@@ -841,7 +849,7 @@ impl Reconciler {
         let index = view.index;
         let census = self.census[index].census;
         let range = self.census[index].serving.clone();
-        let (active_current, active_stale, standby_current, standby_stale) =
+        let (active_current, active_stale, standby_current, standby_stale, active_bound) =
             Self::rollout_counts(view, &self.serving[range.clone()]);
         let awaiting_replacement = Self::pending_rollout(pass, view)
             || (view.supply.desired > census.live && view.supply.launch_failure.is_none());
@@ -861,10 +869,12 @@ impl Reconciler {
         if available == 0 {
             return awaiting_replacement;
         }
-        if let Some(position) = standby_stale {
+        if let Some(standby) =
+            standby_stale.filter(|standby| standby.instance_bound == Some(true) || !active_bound)
+        {
             plan.steps.push(PlanStep {
                 fleet: view.index,
-                action: Action::ReplaceInstance(view.supply.instances[position].id.clone()),
+                action: Action::ReplaceInstance(view.supply.instances[standby.instance].id.clone()),
             });
             return true;
         }
@@ -913,6 +923,10 @@ impl Reconciler {
             .saturating_add(available.min(active_stale))
             .min(max.saturating_add(budget));
         if to <= view.supply.desired || to <= physical {
+            if standby_stale.is_some() && active_bound {
+                Self::rollout_drains(pass, view, &mut self.serving[range], 1, 1, plan);
+                return true;
+            }
             return false;
         }
         plan.steps.push(PlanStep {
@@ -970,23 +984,40 @@ impl Reconciler {
         true
     }
 
-    fn rollout_counts(view: &FleetView<'_>, serving: &[Serving]) -> (u32, u32, u32, Option<usize>) {
+    fn rollout_counts(
+        view: &FleetView<'_>,
+        serving: &[Serving],
+    ) -> (u32, u32, u32, Option<Serving>, bool) {
         let mut active_current = 0u32;
         let mut active_stale = 0u32;
         let mut standby_current = 0u32;
-        let mut standby_stale = None;
+        let mut standby_stale: Option<Serving> = None;
+        let mut active_bound = false;
         for worker in serving.iter().filter(|worker| worker.rollout_ready) {
             match view.supply.instances[worker.instance].generation {
                 InstanceGeneration::Current if worker.standby => standby_current += 1,
                 InstanceGeneration::Current => active_current += 1,
                 InstanceGeneration::Stale if worker.standby => {
-                    standby_stale = Some(worker.instance);
+                    if standby_stale.is_none_or(|current| {
+                        worker.instance_bound == Some(true) && current.instance_bound != Some(true)
+                    }) {
+                        standby_stale = Some(*worker);
+                    }
                 }
-                InstanceGeneration::Stale => active_stale += 1,
+                InstanceGeneration::Stale => {
+                    active_stale += 1;
+                    active_bound |= worker.instance_bound == Some(true);
+                }
                 InstanceGeneration::Unknown => {}
             }
         }
-        (active_current, active_stale, standby_current, standby_stale)
+        (
+            active_current,
+            active_stale,
+            standby_current,
+            standby_stale,
+            active_bound,
+        )
     }
 
     fn rollout_drains(
@@ -1007,6 +1038,7 @@ impl Reconciler {
             let instance = &view.supply.instances[worker.instance];
             (
                 !victim(worker),
+                worker.instance_bound != Some(true),
                 worker.running,
                 std::cmp::Reverse(instance.launched_at),
                 &instance.id,
@@ -1143,7 +1175,14 @@ impl Reconciler {
             }
             let instance = &view.supply.instances[drain.instance].id;
             if let Some(cause) = drain.end {
-                self.terminate(pass, view, instance, cause, plan);
+                self.terminate(
+                    pass,
+                    view,
+                    instance,
+                    cause,
+                    drain.kind == DrainKind::Irreversible,
+                    plan,
+                );
             } else if drain.kind != DrainKind::Worker {
                 for worker in pass.hosted.workers_on(&view.policy.name, instance) {
                     if !workers[worker].draining {
@@ -1170,6 +1209,7 @@ impl Reconciler {
         view: &FleetView<'_>,
         instance: &InstanceId,
         cause: TerminationCause,
+        irreversible: bool,
         plan: &mut Plan,
     ) {
         let stale_drain = cause == TerminationCause::DrainFinished
@@ -1219,7 +1259,7 @@ impl Reconciler {
             action: Action::Terminate {
                 instance: instance.clone(),
                 cause,
-                mode: if replacing && !spent_surge {
+                mode: if (replacing && !spent_surge) || (irreversible && surplus <= withdrawals) {
                     TerminationMode::Replace
                 } else {
                     TerminationMode::ScaleIn

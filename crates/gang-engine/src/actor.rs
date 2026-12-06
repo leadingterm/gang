@@ -504,6 +504,7 @@ struct WorkerRegistrationRequest {
     retirement: bool,
     admission: Option<proto::AdmissionState>,
     instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
+    role_only_expires: Option<Timestamp>,
     session_version: Option<RecordVersion>,
     reply: oneshot::Sender<Result<RegisteredWorker, RegisterError>>,
 }
@@ -530,6 +531,8 @@ pub enum WorkerMsg {
         admission: Option<proto::AdmissionState>,
         /// Certificate-bound instance ARN and the proof's expiry, when supplied.
         instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
+        /// The verified role-only client certificate's expiry, when supplied.
+        role_only_expires: Option<Timestamp>,
         /// Durable version of this admission, if the provider requires one.
         session_version: Option<RecordVersion>,
         /// Reply channel delivering the registered handle and outbound receiver.
@@ -771,6 +774,7 @@ struct WorkerChannel {
     outbound: mpsc::Sender<WorkerOutbound>,
     retirement: bool,
     instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
+    role_only_expires: Option<Timestamp>,
     session_version: Option<RecordVersion>,
     evacuation: Option<WorkerEvacuation>,
     request: Option<proto::Retirement>,
@@ -780,9 +784,9 @@ struct WorkerChannel {
 }
 
 impl WorkerChannel {
-    fn instance_bound(&self) -> Option<bool> {
-        if self.instance_proof.is_some() {
-            Some(true)
+    fn instance_bound(&self, now: Timestamp) -> Option<bool> {
+        if let Some((_, expires)) = self.instance_proof.as_ref() {
+            Some(*expires > now)
         } else {
             self.session_version.map(|_| false)
         }
@@ -1006,7 +1010,7 @@ impl<C: Clock> ControllerActor<C> {
             ControlMsg::Snapshot { mut into, reply } => {
                 self.advance_due_timers(now);
                 self.scheduler.snapshot(now, &mut into);
-                self.mark_worker_bindings(&mut into);
+                self.mark_worker_bindings(&mut into, now.wall);
                 let _ = reply.send(into);
             }
             ControlMsg::Actions {
@@ -1213,6 +1217,7 @@ impl<C: Clock> ControllerActor<C> {
             retirement,
             admission,
             instance_proof,
+            role_only_expires,
             session_version,
             reply,
         } = request;
@@ -1251,6 +1256,7 @@ impl<C: Clock> ControllerActor<C> {
                         outbound: out_tx,
                         retirement,
                         instance_proof,
+                        role_only_expires,
                         session_version,
                         evacuation,
                         request: None,
@@ -1270,7 +1276,7 @@ impl<C: Clock> ControllerActor<C> {
                     self.worker_outbound.remove(&key);
                     self.scheduler.on_worker_lost(now, key, &mut self.effects);
                 } else {
-                    self.log_worker_binding(key);
+                    self.log_worker_binding(key, now.wall);
                 }
                 self.drain_effects(now);
             }
@@ -1288,6 +1294,7 @@ impl<C: Clock> ControllerActor<C> {
                 retirement,
                 admission,
                 instance_proof,
+                role_only_expires,
                 session_version,
                 reply,
             } => {
@@ -1298,6 +1305,7 @@ impl<C: Clock> ControllerActor<C> {
                         retirement,
                         admission,
                         instance_proof,
+                        role_only_expires,
                         session_version,
                         reply,
                     },
@@ -1360,12 +1368,12 @@ impl<C: Clock> ControllerActor<C> {
         self.retirement_fence.as_ref()?.active_epoch()
     }
 
-    fn log_worker_binding(&self, key: WorkerKey) {
+    fn log_worker_binding(&self, key: WorkerKey, now: Timestamp) {
         if let Some(worker) = self.scheduler.workers().get(key)
             && let Some(instance_bound) = self
                 .worker_outbound
                 .get(&key)
-                .and_then(WorkerChannel::instance_bound)
+                .and_then(|channel| channel.instance_bound(now))
         {
             tracing::info!(
                 worker = %worker.id,
@@ -1377,13 +1385,16 @@ impl<C: Clock> ControllerActor<C> {
         }
     }
 
-    fn mark_worker_bindings(&self, snapshot: &mut SchedulerSnapshot) {
+    fn mark_worker_bindings(&self, snapshot: &mut SchedulerSnapshot, now: Timestamp) {
         let registry = self.scheduler.workers();
         for worker in &mut snapshot.workers {
-            worker.placement.instance_bound = registry
+            let channel = registry
                 .lookup_id(&worker.id)
-                .and_then(|key| self.worker_outbound.get(&key))
-                .and_then(WorkerChannel::instance_bound);
+                .and_then(|key| self.worker_outbound.get(&key));
+            worker.placement.instance_bound =
+                channel.and_then(|channel| channel.instance_bound(now));
+            worker.placement.role_only_expires =
+                channel.and_then(|channel| channel.role_only_expires);
         }
     }
 
@@ -2665,6 +2676,7 @@ mod tests {
             retirement: capable,
             admission,
             instance_proof: bound.then_some((arn, actor.clock.wall() + Duration::from_secs(30))),
+            role_only_expires: (!bound).then(|| actor.clock.wall() + Duration::from_secs(30)),
             session_version: Some(RecordVersion::fresh().expect("record version")),
             reply,
         });
@@ -2741,6 +2753,19 @@ mod tests {
                 .find(|row| row.id == worker.worker_id)
                 .expect("registered worker");
             assert_eq!(row.placement.instance_bound, Some(bound));
+            if bound {
+                actor.clock.advance(Duration::from_secs(30));
+                let now = actor.now();
+                assert_eq!(
+                    actor.worker_outbound[&worker.key].instance_bound(now.wall),
+                    Some(false)
+                );
+                assert!(
+                    actor
+                        .retire_worker(now, &worker.worker_id, now.wall)
+                        .is_none()
+                );
+            }
         }
     }
 
@@ -3041,6 +3066,7 @@ mod tests {
             retirement: false,
             admission: None,
             instance_proof: None,
+            role_only_expires: None,
             session_version: None,
             reply,
         });

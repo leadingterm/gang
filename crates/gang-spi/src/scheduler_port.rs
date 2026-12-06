@@ -434,8 +434,10 @@ impl WorkerProtocol {
 pub struct WorkerPlacement {
     /// Connected and eligible to take a dispatch slot when one becomes free.
     pub standby: bool,
-    /// Whether the authenticated session's certificate binds its instance, when applicable.
+    /// Whether the current session has unexpired certificate proof of its instance identity.
     pub instance_bound: Option<bool>,
+    /// When the verified role-only certificate expires, if the session lacks instance identity.
+    pub role_only_expires: Option<Timestamp>,
     /// Capacity held for an operation.
     pub headroom: Option<HeadroomHold>,
     /// CPU admission observations by tier.

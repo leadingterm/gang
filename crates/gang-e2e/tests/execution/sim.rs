@@ -905,6 +905,7 @@ impl ExecSim {
             name: "workers/local-1".to_owned(),
             fleet: "fleets/local-worker-x86-64".to_owned(),
             instance: "instances/local-1".to_owned(),
+            instance_bound: None,
             phase: Phase::Idle,
             phase_time: at,
             running: 0,

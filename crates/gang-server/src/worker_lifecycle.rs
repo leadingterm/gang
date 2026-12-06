@@ -796,7 +796,7 @@ mod tests {
         InstanceGeneration, Keeper, LeaderLeasePort, LeaseCandidate, SchedulerPort,
         SchedulerSnapshot, Takeover, WorkerRetirementApproval, WorkerRetirementPath,
     };
-    use gang_testkit::{FakeProvisioner, FakeRepository, FakeScheduler, TestResult, worker_on};
+    use gang_testkit::{FakeProvisioner, FakeRepository, FakeScheduler, TestResult};
 
     use super::*;
 
@@ -956,12 +956,11 @@ mod tests {
                 leader.fence.clone(),
             )
             .with_worker_lifecycle(&leader, presence);
-            let expected =
-                if case.surge || takeover || case.generation == InstanceGeneration::Current {
-                    TerminationMode::ScaleIn
-                } else {
-                    TerminationMode::Replace
-                };
+            let expected = if case.surge || takeover {
+                TerminationMode::ScaleIn
+            } else {
+                TerminationMode::Replace
+            };
             assert_managed_convergence(
                 control, &ports, &leader, &fleets, &victim, approval, expected,
             )
@@ -980,6 +979,166 @@ mod tests {
         FakeRepository,
         Arc<TestClock>,
     >;
+
+    #[tokio::test]
+    async fn role_only_victim_waits_for_expiry_then_retires_after_reenrollment() -> TestResult {
+        use crate::control_tests::{hub, publisher};
+
+        let case = X86_DRAIN;
+        let fleets = crate::test_support::fleets_of(vec![(case.fleet, case.cap)]);
+        let victim = FleetIncarnation {
+            fleet: FleetName::try_new(case.fleet)?,
+            instance: InstanceId::try_new(case.instance)?,
+            launched_at: Timestamp::from_unix_millis(case.launch),
+        };
+        let repository = FakeRepository::default();
+        let clock = crate::test_support::clock_at(1_796_490_000_000);
+        let (leader, lease, _keeper) = term(&repository, &clock, "leader").await?;
+        let first_version = leader.admit(&repository, victim.clone()).await?;
+        let provisioner = FakeProvisioner::default();
+        provisioner.require_retirement_approval();
+        let scheduler = FakeScheduler::new()?;
+        scheduler.set_fleets(vec![victim.fleet.clone()]);
+        let (supply, mut snapshot) = case.snapshot(&victim, clock.wall(), false)?;
+        let certificate_lifetime = fleets.policies()[0].max_drain_wait;
+        snapshot.workers[0].placement.instance_bound = Some(false);
+        snapshot.workers[0].placement.role_only_expires = Some(clock.wall() + certificate_lifetime);
+        provisioner.set_supply(&victim.fleet, supply);
+        scheduler.set_snapshot(snapshot.clone());
+        let scaling = Arc::new(ScalingConfig {
+            max_cordons: 1,
+            ..ScalingConfig::default()
+        });
+        let profiles = SourceProfiles::new(
+            &scaling,
+            gang_config::ActionsConfig::default().history_window,
+        );
+        let ports = ControlPorts {
+            provisioner: &provisioner,
+            scheduler: &scheduler,
+            repository: &repository,
+            clock: &clock,
+        };
+        let (presence, _) = tokio::sync::watch::channel(None);
+        let hub = hub();
+        let mut control = ControlLoop::new(
+            &fleets,
+            ControlSettings::new(NonZeroDuration::from_secs(1), &DashboardConfig::default()),
+            scaling,
+            profiles,
+            &ports,
+            leader.fence.clone(),
+        )
+        .with_worker_lifecycle(&leader, presence)
+        .with_publisher(publisher(&hub));
+        assert_role_only_waits(&mut control, &ports, &hub, certificate_lifetime).await?;
+        let session_version = leader.admit(&repository, victim.clone()).await?;
+        assert_ne!(session_version, first_version);
+        let worker = &mut snapshot.workers[0];
+        worker.id = gang_types::WorkerId::try_new(format!(
+            "{}6c5e4f3a-9b1d-4e2a-8f7c-000000000002",
+            victim.instance.worker_name()
+        ))?;
+        worker.placement.instance_bound = Some(true);
+        worker.placement.role_only_expires = None;
+        worker.last_seen = clock.wall();
+        let new_worker = worker.id.clone();
+        reapply_cordon(&mut control, &scheduler, &victim, snapshot).await?;
+        let record = leader
+            .status(&repository, &victim)
+            .await?
+            .ok_or("missing admission")?;
+        assert!(matches!(record.value.state, State::Serving { .. }));
+        let approval = WorkerRetirementApproval {
+            instance: Ec2InstanceArn::try_from(
+                format!(
+                    "arn:aws:ec2:us-east-1:123456789012:instance/{}",
+                    victim.instance
+                )
+                .as_str(),
+            )?,
+            incarnation: victim.launched_at,
+            epoch: lease.epoch,
+            path: WorkerRetirementPath::Legacy,
+            session_version,
+            evacuation: None,
+        };
+        scheduler.set_retirement_approval(new_worker, approval.clone());
+        assert_managed_convergence(
+            control,
+            &ports,
+            &leader,
+            &fleets,
+            &victim,
+            approval,
+            TerminationMode::ScaleIn,
+        )
+        .await
+    }
+
+    async fn assert_role_only_waits(
+        control: &mut ManagedLoop<'_>,
+        ports: &ManagedPorts<'_>,
+        hub: &crate::hub::StateHub,
+        certificate_lifetime: Duration,
+    ) -> TestResult {
+        use gang_wire::RolloutStallReason;
+
+        for (advance, reason) in [
+            (Duration::ZERO, None),
+            (
+                certificate_lifetime.saturating_sub(Duration::from_secs(1)),
+                None,
+            ),
+            (Duration::from_secs(1), None),
+            (
+                crate::rollout::CERTIFICATE_RECONNECT_GRACE.saturating_sub(Duration::from_secs(1)),
+                None,
+            ),
+            (
+                Duration::from_secs(1),
+                Some(RolloutStallReason::UnboundWorker),
+            ),
+        ] {
+            ports.clock.advance(advance);
+            assert!(matches!(
+                control.pass().await,
+                PassOutcome::Completed { failed: 0, .. }
+            ));
+            let state = crate::control_tests::served(hub);
+            let stall = state.fleets[0]
+                .rollout
+                .as_ref()
+                .ok_or("missing rollout")?
+                .stalled
+                .as_ref();
+            assert_eq!(stall.map(|entry| &entry.reason), reason.as_ref());
+            assert!(ports.provisioner.termination_calls().is_empty());
+        }
+        Ok(())
+    }
+
+    async fn reapply_cordon(
+        control: &mut ManagedLoop<'_>,
+        scheduler: &FakeScheduler,
+        victim: &FleetIncarnation,
+        mut snapshot: SchedulerSnapshot,
+    ) -> TestResult {
+        snapshot.workers[0].draining = false;
+        scheduler.set_snapshot(snapshot.clone());
+        let prior = scheduler.draining_calls().len();
+        assert!(matches!(
+            control.pass().await,
+            PassOutcome::Completed { failed: 0, .. }
+        ));
+        assert_eq!(
+            &scheduler.draining_calls()[prior..],
+            &[(victim.fleet.clone(), victim.instance.clone(), true)]
+        );
+        snapshot.workers[0].draining = true;
+        scheduler.set_snapshot(snapshot);
+        Ok(())
+    }
 
     async fn assert_managed_convergence(
         mut control: ManagedLoop<'_>,
@@ -1031,12 +1190,12 @@ mod tests {
                 provisioner.set_supply(&victim.fleet, supply.clone());
                 scheduler.set_snapshot(observed.clone());
             }
-            if observed
+            if let Some(worker) = observed
                 .workers
                 .iter()
-                .any(|worker| victim.instance.hosts(&worker.id) && worker.draining)
+                .find(|worker| victim.instance.hosts(&worker.id) && worker.draining)
             {
-                scheduler.set_retirement_approval(worker_on(&victim.instance)?, approval.clone());
+                scheduler.set_retirement_approval(worker.id.clone(), approval.clone());
             }
             clock.advance(gang_types::health::CLIENT_REROUTE_BOUND);
         }
@@ -1595,12 +1754,7 @@ mod tests {
     async fn inherited_idle_stale_cordon_alarms_at_the_drain_bound_on_both_fleets() -> TestResult {
         use gang_reconciler::{FleetPass, HostedSnapshot, RolloutStall};
         use gang_spi::{FleetInstance, InstanceCordon, InstanceGeneration, SchedulerSnapshot};
-        for (cap, physical, unbound, busy) in [
-            (4, 4, false, false),
-            (12, 13, false, false),
-            (12, 13, true, false),
-            (12, 13, true, true),
-        ] {
+        for (cap, physical) in [(4, 4), (12, 13)] {
             let repository = FakeRepository::default();
             let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(200_000)));
             let (leader, _, _keeper) = term(&repository, &clock, "leader").await?;
@@ -1616,9 +1770,9 @@ mod tests {
             for index in 0..physical {
                 let id = InstanceId::try_new(format!("i-worker-{index}"))?;
                 let mut worker = rollout_worker(&fleet.policy.name, &id, clock.wall())?;
-                worker.running_actions = u32::from(index != 0 || busy);
+                worker.running_actions = u32::from(index != 0);
                 worker.draining = index == 0;
-                worker.placement.instance_bound = Some(index != 0 || !unbound);
+                worker.placement.instance_bound = Some(true);
                 snapshot.workers.push(worker);
                 fleet.supply.instances.push(FleetInstance {
                     id,
@@ -1659,13 +1813,8 @@ mod tests {
                         clock.wall(),
                     )
                     .await?;
-                let expected = (elapsed == Duration::from_secs(1)).then(|| {
-                    if unbound && !busy {
-                        RolloutStall::Unbound(instance.clone())
-                    } else {
-                        RolloutStall::Drain(instance.clone())
-                    }
-                });
+                let expected = (elapsed == Duration::from_secs(1))
+                    .then(|| RolloutStall::Drain(instance.clone()));
                 assert_eq!(
                     fleet.rollout.as_ref().ok_or("missing rollout")?.stalled,
                     expected
