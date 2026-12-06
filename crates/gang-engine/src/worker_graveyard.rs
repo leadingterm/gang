@@ -23,12 +23,12 @@ use std::time::{Duration, Instant};
 
 use gang_cas::EvictedTree;
 use gang_clock::Clock;
-use gang_os::cgroup::{Removal, kill, remove_empty, scope_tasks};
+use gang_os::cgroup::{Removal, SampleDetail, kill, remove_empty, scope_tasks};
 use gang_os::fs::{PRIVATE_DIR, ensure_private_dir, remove_dir_optional};
 use gang_spi::{ActionMemoryPool, CgroupCleanup};
 use gang_types::{AttemptId, NonZeroDuration};
-use opentelemetry::global;
 use opentelemetry::metrics::Meter;
+use opentelemetry::{KeyValue, global};
 use parking_lot::{Condvar, Mutex};
 use rustix::fs::{Mode, OFlags, fchmod, openat};
 use tokio::sync::Notify;
@@ -199,23 +199,24 @@ async fn drain_scope(
     poll: NonZeroDuration,
     clock: &dyn Clock,
 ) -> Result<(), ScopeDrainError> {
-    let deadline = clock.monotonic() + timeout;
+    let started = clock.monotonic();
+    let deadline = started + timeout;
     let mut stragglers = false;
     loop {
         if scope.reclaim().map_err(ScopeDrainError::Reclaim)? != Removal::Busy {
             if stragglers {
-                meter
-                    .u64_counter("gang.worker.action.stragglers_killed")
-                    .with_description("Action scopes whose tasks outlived cgroup.kill and exited within removal_timeout")
-                    .build()
-                    .add(1, &[]);
+                record_straggler_drain(
+                    meter,
+                    "drained",
+                    clock.monotonic().saturating_duration_since(started),
+                );
             }
             return Ok(());
         }
         if !mem::replace(&mut stragglers, true) {
             tracing::info!(
                 cgroup = %scope.path().display(),
-                snapshot = ?scope_tasks(scope.path()),
+                snapshot = ?scope_tasks(scope.path(), SampleDetail::Tasks),
                 "killed action cgroup still has tasks; waiting for them to exit"
             );
         }
@@ -224,8 +225,13 @@ async fn drain_scope(
             tracing::warn!(
                 cgroup = %scope.path().display(),
                 timeout = ?timeout,
-                snapshot = ?scope_tasks(scope.path()),
+                snapshot = ?scope_tasks(scope.path(), SampleDetail::TasksWithStacks),
                 "action cgroup still populated at removal deadline"
+            );
+            record_straggler_drain(
+                meter,
+                "timed_out",
+                clock.monotonic().saturating_duration_since(started),
             );
             return Err(ScopeDrainError::Busy {
                 scope: scope.path().to_path_buf(),
@@ -234,6 +240,29 @@ async fn drain_scope(
         }
         clock.sleep(remaining.min(poll.get())).await;
     }
+}
+
+/// Records a scope that needed more than the immediate check to empty. `drained` scopes also
+/// count as stragglers killed, and `timed_out` ones are the retried infrastructure failures.
+fn record_straggler_drain(meter: &Meter, outcome: &'static str, waited: Duration) {
+    if outcome == "drained" {
+        meter
+            .u64_counter("gang.worker.action.stragglers_killed")
+            .with_description(
+                "Action scopes whose tasks outlived cgroup.kill and exited within removal_timeout",
+            )
+            .build()
+            .add(1, &[]);
+    }
+    meter
+        .f64_histogram("gang.worker.action.scope_drain")
+        .with_unit("s")
+        .with_description("Wait for a killed action scope that was not empty at the first check")
+        .with_boundaries(vec![
+            0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0,
+        ])
+        .build()
+        .record(waited.as_secs_f64(), &[KeyValue::new("outcome", outcome)]);
 }
 
 #[derive(Default)]
@@ -841,9 +870,16 @@ mod tests {
         }
     }
 
-    /// Every counter value the provider exports, by instrument name.
+    /// Every counter value and drain histogram the provider exports.
     #[derive(Clone, Default)]
-    struct Counters(Arc<Mutex<HashMap<String, u64>>>);
+    struct Counters(Arc<Mutex<Exported>>);
+
+    #[derive(Default)]
+    struct Exported {
+        counters: HashMap<String, u64>,
+        /// `(outcome, observations, seconds)` of `gang.worker.action.scope_drain`.
+        drains: Vec<(String, u64, f64)>,
+    }
 
     impl Counters {
         fn meter(&self) -> (SdkMeterProvider, Meter) {
@@ -859,17 +895,39 @@ mod tests {
         }
 
         fn value(&self, name: &str) -> u64 {
-            self.0.lock().get(name).copied().unwrap_or(0)
+            self.0.lock().counters.get(name).copied().unwrap_or(0)
+        }
+
+        fn drains(&self) -> Vec<(String, u64, f64)> {
+            self.0.lock().drains.clone()
         }
     }
 
     impl PushMetricExporter for Counters {
         fn export(&self, metrics: &ResourceMetrics) -> impl Future<Output = OTelSdkResult> + Send {
-            let mut values = self.0.lock();
+            let mut exported = self.0.lock();
             for metric in metrics.scope_metrics().flat_map(ScopeMetrics::metrics) {
-                if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
-                    let total: u64 = sum.data_points().map(SumDataPoint::value).sum();
-                    values.insert(metric.name().to_owned(), total);
+                match metric.data() {
+                    AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                        let total: u64 = sum.data_points().map(SumDataPoint::value).sum();
+                        exported.counters.insert(metric.name().to_owned(), total);
+                    }
+                    AggregatedMetrics::F64(MetricData::Histogram(histogram))
+                        if metric.name() == "gang.worker.action.scope_drain" =>
+                    {
+                        exported.drains = histogram
+                            .data_points()
+                            .map(|point| {
+                                let outcome = point
+                                    .attributes()
+                                    .find(|attribute| attribute.key.as_str() == "outcome")
+                                    .map(|attribute| attribute.value.to_string())
+                                    .unwrap_or_default();
+                                (outcome, point.count(), point.sum())
+                            })
+                            .collect();
+                    }
+                    _ => {}
                 }
             }
             std::future::ready(Ok(()))
@@ -928,6 +986,15 @@ mod tests {
         assert!(matches!(drained, Some(Ok(()))), "drain failed: {drained:?}");
         provider.force_flush()?;
         assert_eq!(counters.value("gang.worker.action.stragglers_killed"), 1);
+        let [(outcome, observations, seconds)] = counters
+            .drains()
+            .try_into()
+            .map_err(|drains| format!("expected one drain series, got {drains:?}"))?;
+        assert_eq!((outcome.as_str(), observations), ("drained", 1));
+        assert!(
+            (1.4..=1.6).contains(&seconds),
+            "a 1.5s teardown was recorded as {seconds}s"
+        );
         Ok(())
     }
 
@@ -947,6 +1014,10 @@ mod tests {
         assert!(matches!(drained, Some(Ok(()))));
         provider.force_flush()?;
         assert_eq!(counters.value("gang.worker.action.stragglers_killed"), 0);
+        assert!(
+            counters.drains().is_empty(),
+            "a scope the kill emptied at once is not a slow drain"
+        );
         Ok(())
     }
 
@@ -977,6 +1048,15 @@ mod tests {
             counters.value("gang.worker.action.stragglers_killed"),
             0,
             "a scope that never emptied was not killed in time"
+        );
+        let [(outcome, observations, seconds)] = counters
+            .drains()
+            .try_into()
+            .map_err(|drains| format!("expected one drain series, got {drains:?}"))?;
+        assert_eq!((outcome.as_str(), observations), ("timed_out", 1));
+        assert!(
+            (BOUND.as_secs_f64()..BOUND.as_secs_f64() + 0.02).contains(&seconds),
+            "the timed-out drain waited {seconds}s of a {BOUND:?} bound"
         );
         Ok(())
     }
@@ -1081,6 +1161,11 @@ mod tests {
         let scope = TempDir::new()?;
         let pid = std::process::id();
         fs::write(scope.path().join("cgroup.threads"), format!("{pid}\n"))?;
+        fs::write(scope.path().join("cgroup.procs"), format!("{pid}\n"))?;
+        fs::write(
+            scope.path().join("cgroup.events"),
+            "populated 1\nfrozen 0\n",
+        )?;
         let clock = gang_clock::TestClock::default();
         let meter = global::meter("gang.worker.action");
         let warnings = DrainWarnings::default();
@@ -1112,6 +1197,9 @@ mod tests {
             .get("snapshot")
             .ok_or("busy warning has no task snapshot")?;
         assert!(snapshot.contains("partial:"), "{snapshot}");
+        for field in ["procs: Some(1)", "populated: Some(true)"] {
+            assert!(snapshot.contains(field), "missing {field} in {snapshot}");
+        }
         #[cfg(target_os = "linux")]
         for field in [
             format!("pid: {pid}"),
@@ -1119,6 +1207,7 @@ mod tests {
             "comm:".into(),
             "state:".into(),
             "wchan:".into(),
+            "stack: Some(".into(),
         ] {
             assert!(snapshot.contains(&field), "missing {field} in {snapshot}");
         }
