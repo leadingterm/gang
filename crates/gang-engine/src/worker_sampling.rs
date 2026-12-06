@@ -2411,15 +2411,8 @@ mod tests {
                 (second * 1_000, cpu_ms)
             })
             .collect();
-        let peak = peak_window_after(&readings).expect("peak window");
-        assert!(
-            peak <= 2_000,
-            "burst must be diluted over the window, got {peak}"
-        );
-        assert!(
-            peak >= 1_900,
-            "burst still contributes its share, got {peak}"
-        );
+        // Any 10 s window holding the burst second burns 15500 + 9 * 500 ms of CPU.
+        assert_eq!(peak_window_after(&readings), Some(2_000));
     }
 
     #[test]

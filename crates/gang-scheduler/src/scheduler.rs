@@ -4760,9 +4760,9 @@ mod tests {
         (sched, worker)
     }
 
-    /// 3000m sustained with 20% headroom, within the 9.5% error of the geometric bucket midpoint.
-    const COLD_LEARNED_MILLICORES: std::ops::RangeInclusive<u64> =
-        (3_600 * 905 / 1_000)..=(3_600 * 1_095 / 1_000);
+    /// 3000m sustained with 20% headroom. The 3000m bucket midpoint (3084m) exceeds the exact
+    /// maximum, so the exact-max cap makes the result exact.
+    const COLD_LEARNED_MILLICORES: u64 = 3_600;
 
     /// Runs one attempt of `request` to completion with a 500m lifetime average and a 3000m
     /// sustained window, returning the CPU reserved for it.
@@ -4771,6 +4771,26 @@ mod tests {
         worker: WorkerKey,
         request: AdmissionRequest,
         at: u64,
+    ) -> u64 {
+        let usage = AttemptUsage {
+            cpu_time: Some(Duration::from_secs(5)),
+            wall_time: Duration::from_secs(10),
+            sustained_cpu_millicores: Some(3_000),
+            peak_memory: Some(Bytes::gib(1)),
+            peak_disk: Some(Bytes::gib(1)),
+            oom_kills: 0,
+        };
+        run_cold_attempt_with(sched, worker, request, at, usage)
+    }
+
+    /// Runs one attempt of `request` to completion reporting `usage`, returning the CPU reserved
+    /// for it.
+    fn run_cold_attempt_with(
+        sched: &mut Scheduler,
+        worker: WorkerKey,
+        request: AdmissionRequest,
+        at: u64,
+        usage: AttemptUsage,
     ) -> u64 {
         let mut out = Effects::new();
         sched.execute(now(at), request, &mut out).expect("execute");
@@ -4794,14 +4814,7 @@ mod tests {
             worker,
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: attempt_id.clone(),
-                usage: AttemptUsage {
-                    cpu_time: Some(Duration::from_secs(5)),
-                    wall_time: Duration::from_secs(10),
-                    sustained_cpu_millicores: Some(3_000),
-                    peak_memory: Some(Bytes::gib(1)),
-                    peak_disk: Some(Bytes::gib(1)),
-                    oom_kills: 0,
-                },
+                usage,
                 kill: None,
                 side_channel_memory_failure: false,
                 deadline_exceeded: false,
@@ -4840,10 +4853,53 @@ mod tests {
             "no history and no floor reserves cold_start"
         );
         for later in &reserved[1..] {
-            assert!(
-                COLD_LEARNED_MILLICORES.contains(later),
-                "learned from one completed attempt, got {later}: {reserved:?}"
+            assert_eq!(
+                *later, COLD_LEARNED_MILLICORES,
+                "learned from one completed attempt: {reserved:?}"
             );
+        }
+    }
+
+    /// Production evidence: `//bazel/check:workspace_source_test` runs 6-10 s with a one-second
+    /// 15-core start burst and carried a learned reservation of 13,984m on a 15-core worker.
+    #[test]
+    fn short_attempt_with_a_start_burst_learns_its_whole_run_average() {
+        // 13 s of CPU over 8 s of wall time is a 1625m whole-run average; with 20% headroom the
+        // learned reservation is 1950m, within the 9.5% geometric bucket midpoint error.
+        let expected = 1_625 * 120 / 100;
+        let tolerance = expected * 95 / 1_000;
+        // The worker reports no sustained peak for an attempt shorter than the window, and a
+        // legacy v0.4.10 report (field 6 only) parses to the same absent value (see
+        // `legacy_report_carries_only_the_lifetime_average_into_learning`).
+        let (mut sched, worker) = cold_history_scheduler();
+        let reserved: Vec<u64> = (0..5_u64)
+            .map(|attempt| {
+                let mut request = exec_req(
+                    &format!("operations/workspace-source-{attempt}"),
+                    format!("workspace-source-{attempt}").as_bytes(),
+                    100,
+                );
+                request.target = Some(
+                    TargetLabel::try_new("//bazel/check:workspace_source_test").expect("target"),
+                );
+                request.mnemonic = Some(Mnemonic::try_new("TestRunner").expect("mnemonic"));
+                let usage = AttemptUsage {
+                    cpu_time: Some(Duration::from_secs(13)),
+                    wall_time: Duration::from_secs(8),
+                    sustained_cpu_millicores: None,
+                    peak_memory: Some(Bytes::gib(1)),
+                    peak_disk: Some(Bytes::gib(1)),
+                    oom_kills: 0,
+                };
+                run_cold_attempt_with(&mut sched, worker, request, 10 + attempt * 10, usage)
+            })
+            .collect();
+        for later in &reserved[1..] {
+            assert!(
+                later.abs_diff(expected) <= tolerance,
+                "expected about {expected}m, got {later}m: {reserved:?}"
+            );
+            assert!(*later < 5_000, "far below 5000m, got {later}m");
         }
     }
 
@@ -4876,9 +4932,9 @@ mod tests {
             "command probation keeps the key cold through its first completion: {reserved:?}"
         );
         for later in &reserved[2..] {
-            assert!(
-                COLD_LEARNED_MILLICORES.contains(later),
-                "learned after the second completed attempt, got {later}: {reserved:?}"
+            assert_eq!(
+                *later, COLD_LEARNED_MILLICORES,
+                "learned after the second completed attempt: {reserved:?}"
             );
         }
     }

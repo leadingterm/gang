@@ -1774,6 +1774,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_report_carries_only_the_lifetime_average_into_learning() {
+        // A v0.4.10 worker: field 6 holds an instant-rise 15-core burst, field 7 is absent, and
+        // the 8 s attempt burned 13 s of CPU.
+        #[allow(deprecated)]
+        let usage = proto::ResourceUsage {
+            cpu_time: Some(prost_types::Duration {
+                seconds: 13,
+                nanos: 0,
+            }),
+            peak_window_cpu_millicores: Some(15_000),
+            sustained_cpu_millicores: None,
+            ..Default::default()
+        };
+        let id = AttemptId::from_random_bytes([26; 16]);
+        let (executed, _) = parse_executed_frame(proto::Executed {
+            attempt: id.as_str().to_owned(),
+            usage: Some(usage),
+            ..Default::default()
+        })
+        .expect("executed");
+        assert_eq!(executed.usage.cpu_time, Some(Duration::from_secs(13)));
+        assert_eq!(
+            executed.usage.sustained_cpu_millicores, None,
+            "field 6 must not appear in the parsed usage"
+        );
+    }
+
+    #[test]
     fn timeout_kills_are_reported_to_the_scheduler() {
         for reason in [
             proto::KillReason::Timeout,
