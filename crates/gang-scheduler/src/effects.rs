@@ -115,6 +115,8 @@ pub enum Effect {
         deadline_wall: Timestamp,
         /// Headroom backfill classification, if any.
         backfill: Option<crate::BackfillKind>,
+        /// Which part of the placement scan found the assignment.
+        segment: crate::ScanSegment,
     },
     /// Ask a worker to terminate an attempt.
     KillWorker {

@@ -659,6 +659,11 @@ impl Scheduler {
         &self.queue
     }
 
+    /// Makes the oldest queued ticks that are not known exact again. It walks the queue.
+    pub fn repair_pending_oldest(&mut self) {
+        self.queue.repair_pending_oldest(&self.operations);
+    }
+
     /// Returns the connected worker registry.
     #[must_use]
     pub const fn workers(&self) -> &WorkerRegistry {
@@ -2174,6 +2179,7 @@ impl Scheduler {
             deadline: attempt_deadline,
             deadline_wall,
             backfill: assignment.backfill,
+            segment: assignment.segment,
         });
         true
     }

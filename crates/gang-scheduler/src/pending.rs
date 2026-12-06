@@ -1,3 +1,4 @@
+use gang_clock::Tick;
 use gang_spi::PendingReason;
 
 use crate::operations::{Operation, Operations};
@@ -25,7 +26,7 @@ impl Block {
         )
     }
 
-    const LABELS: [&'static str; 6] = [
+    pub(crate) const LABELS: [&'static str; 6] = [
         "no_fitting_worker",
         "disk",
         "cpu_saturation",
@@ -34,7 +35,7 @@ impl Block {
         "beyond_scan_limit",
     ];
 
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::NoFittingWorker => 0,
             Self::Disk => 1,
@@ -67,7 +68,28 @@ impl Block {
     }
 }
 
+/// When the oldest action queued for one tier and pending reason was queued.
+///
+/// It is either exact or unknown, never a value that has stopped being true: when the action
+/// that defined it leaves, the cell is [`Unknown`](Self::Unknown) until a walk of the queue
+/// repairs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OldestQueued {
+    /// No action is queued.
+    #[default]
+    Empty,
+    /// The oldest was queued at this tick.
+    Since(Tick),
+    /// Actions are queued, but when the oldest was is not tracked.
+    Unknown,
+}
+
+/// The number of tiers times the number of pending reasons: the cells of
+/// [`OperationQueue::pending_cells`](crate::OperationQueue::pending_cells).
+pub const PENDING_CELLS: usize = PriorityTier::DISPATCH_ORDER.len() * Block::LABELS.len();
+
 type Counts = [[u64; Block::LABELS.len()]; PriorityTier::DISPATCH_ORDER.len()];
+type Oldest = [[OldestQueued; Block::LABELS.len()]; PriorityTier::DISPATCH_ORDER.len()];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScanStamp {
@@ -91,6 +113,7 @@ struct PendingScan {
 pub(crate) struct Pending {
     scans: Vec<PendingScan>,
     counts: Counts,
+    oldest: Oldest,
     pub(crate) revision: u64,
 }
 
@@ -99,6 +122,7 @@ impl Pending {
         Self {
             scans: vec![PendingScan::default(); fleets],
             counts: Counts::default(),
+            oldest: Oldest::default(),
             revision: 0,
         }
     }
@@ -109,11 +133,22 @@ impl Pending {
         };
         scan.epoch = scan.epoch.wrapping_add(1);
         let mut changed = false;
-        for (totals, counts) in self.counts.iter_mut().zip(std::mem::take(&mut scan.counts)) {
+        for ((totals, oldest), counts) in self
+            .counts
+            .iter_mut()
+            .zip(self.oldest.iter_mut())
+            .zip(std::mem::take(&mut scan.counts))
+        {
             for (index, count) in counts.into_iter().enumerate() {
                 if count != 0 {
                     totals[index] -= count;
                     totals[Block::BeyondScanLimit.index()] += count;
+                    oldest[index] = if totals[index] == 0 {
+                        OldestQueued::Empty
+                    } else {
+                        OldestQueued::Unknown
+                    };
+                    oldest[Block::BeyondScanLimit.index()] = OldestQueued::Unknown;
                     changed = true;
                 }
             }
@@ -151,8 +186,12 @@ impl Pending {
         }
         let tier = PriorityTier::from_priority(op.priority).dispatch_index();
         let previous_reason = previous.map(|block| self.reason(block));
+        let moved = previous_reason.map(Block::index) != block.map(Block::index);
         if let Some(reason) = previous_reason {
             self.counts[tier][reason.index()] -= 1;
+            if moved {
+                self.leave(tier, reason.index(), op.queued_at.tick);
+            }
         }
         if let Some(stamp) = previous.and_then(|block| block.scan)
             && self.scans[stamp.fleet].epoch == stamp.epoch
@@ -162,23 +201,86 @@ impl Pending {
         }
         if let Some(reason) = block {
             self.counts[tier][reason.index()] += 1;
+            if moved {
+                self.join(tier, reason.index(), op.queued_at.tick);
+            }
             if let Some(stamp) = stamp {
                 self.scans[stamp.fleet].counts[tier][reason.index()] += 1;
             }
         }
-        if previous_reason.map(Block::index) != block.map(Block::index) {
+        if moved {
             self.revision = self.revision.wrapping_add(1);
         }
     }
 
-    pub(crate) fn counts(&self) -> impl Iterator<Item = (PriorityTier, &'static str, u64)> + '_ {
+    fn join(&mut self, tier: usize, reason: usize, queued_at: Tick) {
+        let cell = &mut self.oldest[tier][reason];
+        *cell = match *cell {
+            OldestQueued::Empty => OldestQueued::Since(queued_at),
+            OldestQueued::Since(oldest) => OldestQueued::Since(oldest.min(queued_at)),
+            OldestQueued::Unknown => OldestQueued::Unknown,
+        };
+    }
+
+    fn leave(&mut self, tier: usize, reason: usize, queued_at: Tick) {
+        let empty = self.counts[tier][reason] == 0;
+        let cell = &mut self.oldest[tier][reason];
+        *cell = match *cell {
+            _ if empty => OldestQueued::Empty,
+            OldestQueued::Since(oldest) if queued_at <= oldest => OldestQueued::Unknown,
+            known => known,
+        };
+    }
+
+    /// Whether any cell needs [`repair`](Self::repair).
+    pub(crate) fn has_unknown(&self) -> bool {
+        self.oldest
+            .iter()
+            .flatten()
+            .any(|cell| *cell == OldestQueued::Unknown)
+    }
+
+    /// Makes every unknown cell exact again from `queued`, which walks the whole queue.
+    pub(crate) fn repair<'a>(&mut self, queued: impl Iterator<Item = &'a Operation>) {
+        let mut found = Oldest::default();
+        for op in queued {
+            let Some(block) = self.get(op) else {
+                continue;
+            };
+            let tier = PriorityTier::from_priority(op.priority).dispatch_index();
+            let queued_at = op.queued_at.tick;
+            let cell = &mut found[tier][block.index()];
+            *cell = match *cell {
+                OldestQueued::Since(oldest) => OldestQueued::Since(oldest.min(queued_at)),
+                _ => OldestQueued::Since(queued_at),
+            };
+        }
+        let mut repaired = false;
+        for (cells, found) in self.oldest.iter_mut().zip(found) {
+            for (cell, found) in cells.iter_mut().zip(found) {
+                if *cell == OldestQueued::Unknown {
+                    *cell = found;
+                    repaired = true;
+                }
+            }
+        }
+        if repaired {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Every tier and reason with how many actions are queued and when the oldest was.
+    pub(crate) fn cells(
+        &self,
+    ) -> impl Iterator<Item = (PriorityTier, &'static str, u64, OldestQueued)> + '_ {
         PriorityTier::DISPATCH_ORDER
             .into_iter()
             .flat_map(move |tier| {
+                let index = tier.dispatch_index();
                 Block::LABELS
                     .into_iter()
-                    .zip(self.counts[tier.dispatch_index()])
-                    .map(move |(reason, count)| (tier, reason, count))
+                    .zip(self.counts[index].into_iter().zip(self.oldest[index]))
+                    .map(move |(reason, (count, oldest))| (tier, reason, count, oldest))
             })
     }
 }

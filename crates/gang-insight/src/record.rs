@@ -120,9 +120,6 @@ impl Record {
             },
             Observation::Executed(executed) => {
                 let times = &executed.times;
-                if let Some(phase) = times.queued {
-                    self.history.interval(phase.start, phase.end, at, true);
-                }
                 if let Some(phase) = times.executing {
                     self.history.interval(phase.start, phase.end, at, false);
                 }
@@ -159,6 +156,10 @@ impl Record {
                     }
                     self.build.slowest.insert(pos, action);
                 }
+            }
+            Observation::Queued(queued) => {
+                self.history
+                    .interval(queued.wait.start, queued.wait.end, at, true);
             }
             Observation::Call(_) => {}
         }
@@ -229,10 +230,12 @@ fn fold_usage(usage: &mut Usage, observation: &Observation) {
                 usage.executions.failed += 1;
             }
             let t = &executed.times;
-            usage.action_time.queued += phase_duration(t.queued);
             usage.action_time.input_fetch += phase_duration(t.input_fetch);
             usage.action_time.executing += phase_duration(t.executing);
             usage.action_time.output_upload += phase_duration(t.output_upload);
+        }
+        Observation::Queued(queued) => {
+            usage.action_time.queued += queued.wait.duration();
         }
     }
 }
@@ -285,7 +288,7 @@ mod tests {
             record.observe(
                 at,
                 &Observation::Executed(Executed {
-                    origin: origin.clone(),
+                    origin: Arc::new(origin.clone()),
                     digest: i.to_string(),
                     worker: None,
                     exit_code: 0,

@@ -207,6 +207,16 @@ pub enum OperationStage {
     Cancelled,
 }
 
+/// How the wait in the queue that began at an operation's latest queue entry stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueWait {
+    /// No worker has taken the operation since it entered the queue: it is waiting, or it ended
+    /// while it waited.
+    Waiting,
+    /// A worker took the operation.
+    Dispatched,
+}
+
 impl OperationStage {
     /// Returns `true` when the operation has reached a terminal stage.
     #[must_use]
@@ -355,6 +365,8 @@ pub struct Operation {
     pub queued_since: Now,
     /// Instant of the latest queue entry: admission, then every requeue. Measures queue wait.
     pub queued_at: Now,
+    /// Whether the wait that began at [`queued_at`](Self::queued_at) ended in a dispatch.
+    pub queue_wait: QueueWait,
     /// Consumed retry and escalation step counters.
     pub retry_counts: RetryCounts,
     /// Memory the operation's last memory escalation step reserved; zero until one does. A
@@ -603,6 +615,7 @@ impl Operations {
             client_less_since,
             queued_since: now,
             queued_at: now,
+            queue_wait: QueueWait::Waiting,
             retry_counts: RetryCounts::default(),
             escalated_memory: Bytes::new(0),
             escalated_disk: Bytes::new(0),
@@ -769,6 +782,7 @@ impl Operations {
         queue.dequeue(key, op.candidates, op.priority, op.seq);
         queue.clear_block(op);
         op.stage = OperationStage::Running;
+        op.queue_wait = QueueWait::Dispatched;
         self.unindex_pin(key);
         true
     }
@@ -807,6 +821,7 @@ impl Operations {
         queue.clear_block(op);
         op.stage = OperationStage::Queued;
         op.queued_at = now;
+        op.queue_wait = QueueWait::Waiting;
         queue.enqueue(key, op.candidates, op.priority, op.seq);
         if op.environment.is_some() {
             self.requeued_pins.push(key);
@@ -1074,7 +1089,8 @@ mod tests {
             ]
         );
         let counts: Vec<_> = queue
-            .pending_counts()
+            .pending_cells()
+            .map(|(tier, reason, count, _)| (tier, reason, count))
             .filter(|(_, _, count)| *count > 0)
             .collect();
         assert_eq!(
@@ -1089,7 +1105,7 @@ mod tests {
             assert!(ops.mark_running(entry.key, &mut queue));
             assert_eq!(queue.pending_block(ops.get(entry.key).unwrap()), None);
         }
-        assert!(queue.pending_counts().all(|(_, _, count)| count == 0));
+        assert!(queue.pending_cells().all(|(_, _, count, _)| count == 0));
     }
 
     #[test]

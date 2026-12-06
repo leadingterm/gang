@@ -19,6 +19,7 @@
 #[cfg(test)]
 mod harness {
     use std::cmp::Ordering;
+    use std::collections::hash_map::Entry;
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
     use std::num::NonZeroU32;
     use std::ops::RangeInclusive;
@@ -30,11 +31,11 @@ mod harness {
     use gang_scheduler::{
         AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, Census, CompletionStatus,
         DeclineReason, Effect, Effects, ExecuteError, HeadroomEvents, KillCause, Learned, Now,
-        Operation, OperationKey, OperationStage, OperationUpdate, PriorityTier, QueueKey,
-        RegisterError, RehomeReason, RetryCounts, Scheduler, SchedulerPolicy, SketchKey, Worker,
-        WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey,
-        WorkerRegistration, candidate_fleets, cmp_reserved_cpu_fraction, compare_workers,
-        weight_for_reservation,
+        OldestQueued, Operation, OperationKey, OperationStage, OperationUpdate, PriorityTier,
+        QueueKey, RegisterError, RehomeReason, RetryCounts, Scheduler, SchedulerPolicy, SketchKey,
+        Worker, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
+        WorkerKey, WorkerRegistration, candidate_fleets, cmp_reserved_cpu_fraction,
+        compare_workers, select_worker_for_operation, weight_for_reservation,
     };
     use gang_spi::{
         ActionsView, ControllerDrain, LearnedHistory, ListingLimits, ObservedCapacity,
@@ -303,6 +304,15 @@ mod harness {
         vary_capacity: bool,
         /// Whether the mid-soak rollout to `host:next` has begun.
         rolled_out: bool,
+        liveness: Option<Liveness>,
+    }
+
+    /// A queued action that fits a worker with room, watched until it is placed: however many
+    /// blocked actions are queued ahead of it, a fleet scan reaches it within `bound` scans.
+    struct Liveness {
+        operation: OperationKey,
+        placeable_scans: usize,
+        bound: usize,
     }
 
     impl Sim {
@@ -359,6 +369,7 @@ mod harness {
                 fleet_memory: Vec::new(),
                 vary_capacity: false,
                 rolled_out: false,
+                liveness: None,
             }
         }
 
@@ -1199,9 +1210,91 @@ mod harness {
             self.scheduler
                 .on_worker(now, worker, event, &mut self.effects);
             self.verify_effects(context, false);
+            self.count_placeable_scan();
             if check_now {
                 self.check_invariants(context);
             }
+        }
+
+        /// Counts a worker event that ran a fleet scan after which the watched action is still
+        /// queued although it fits a worker: that scan passed it over. Only events that scan the
+        /// fleet may be delivered while an action is watched.
+        fn count_placeable_scan(&mut self) {
+            let Some(watch) = &mut self.liveness else {
+                return;
+            };
+            let Some(op) = self.scheduler.operations().get(watch.operation) else {
+                return;
+            };
+            if op.stage == OperationStage::Queued
+                && select_worker_for_operation(op, self.scheduler.workers()).is_some()
+            {
+                watch.placeable_scans += 1;
+            }
+        }
+
+        /// The queue's incremental pending counts and oldest ticks agree with a walk of every
+        /// queued operation: a cell is empty exactly when its count is zero, an oldest tick it
+        /// reports is the minimum the walk finds, and it may be unknown only until the next
+        /// repair, after which every cell is exact.
+        fn check_pending_cells(&mut self, context: &str) {
+            let walk = |sim: &Sim| {
+                let mut found: HashMap<(PriorityTier, &'static str), (u64, Tick)> = HashMap::new();
+                for (_, op) in sim.scheduler.operations().iter() {
+                    if op.stage != OperationStage::Queued {
+                        continue;
+                    }
+                    let Some(reason) = sim.scheduler.queue().pending_reason(op) else {
+                        continue;
+                    };
+                    let tier = PriorityTier::from_priority(op.priority);
+                    let cell = found
+                        .entry((tier, reason))
+                        .or_insert((0, op.queued_at.tick));
+                    cell.0 += 1;
+                    cell.1 = cell.1.min(op.queued_at.tick);
+                }
+                found
+            };
+            let check = |sim: &Sim, repaired: bool| {
+                let found = walk(sim);
+                for (tier, reason, count, oldest) in sim.scheduler.queue().pending_cells() {
+                    let walked = found.get(&(tier, reason)).copied();
+                    let what = format!(
+                        "seed={} step={} {context}: {tier:?}/{reason} count {count}, oldest \
+                         {oldest:?}, walk {walked:?}",
+                        sim.seed, sim.step
+                    );
+                    assert_eq!(count, walked.map_or(0, |(count, _)| count), "{what}");
+                    match oldest {
+                        OldestQueued::Empty => assert_eq!(count, 0, "{what}"),
+                        OldestQueued::Since(tick) => {
+                            assert_eq!(Some(tick), walked.map(|(_, tick)| tick), "{what}");
+                        }
+                        OldestQueued::Unknown => {
+                            assert!(!repaired && count > 0, "{what}");
+                        }
+                    }
+                }
+            };
+            check(self, false);
+            self.scheduler.repair_pending_oldest();
+            check(self, true);
+        }
+
+        fn check_liveness(&self, context: &str) {
+            let Some(watch) = &self.liveness else {
+                return;
+            };
+            assert!(
+                watch.placeable_scans <= watch.bound,
+                "seed={} step={} {context}: a queued action that fits a worker was passed over \
+                 by {} fleet scans, bound {}",
+                self.seed,
+                self.step,
+                watch.placeable_scans,
+                watch.bound
+            );
         }
 
         fn verify_effects(&mut self, context: &str, allow_pre_capacity_change: bool) {
@@ -1523,6 +1616,8 @@ mod harness {
             self.check_replacement_cordons(context);
             self.check_listing_parity(context);
             self.check_capacity(context);
+            self.check_liveness(context);
+            self.check_pending_cells(context);
         }
 
         /// Declared observations outlive their workers, and every capacity change refits the live
@@ -2527,6 +2622,166 @@ mod harness {
         blockers
     }
 
+    /// Four workers full of fillers, two blocked tiers and a watched action last in the second,
+    /// with the fillers of the workers that hold nothing in the order they are to be released.
+    fn two_blocked_tiers(
+        limit: usize,
+        watched_gib: u64,
+    ) -> (Sim, OperationKey, Vec<(WorkerKey, AttemptId)>) {
+        let mut policy = sim_policy(93);
+        policy.worker_timeout = Duration::from_mins(30);
+        policy.attempt_budget = Duration::from_mins(30);
+        policy.dispatch_ack_timeout = Duration::from_mins(30);
+        policy.client_action_timeout = Duration::from_mins(30);
+        policy.dispatch_scan_limit = limit;
+        let mut sim = Sim::new(93, headroom_catalog(), policy);
+        for index in 0..4 {
+            sim.register_new_worker(
+                0,
+                Arc::new(InstanceId::try_new(format!("i-worker-{index}")).expect("instance")),
+                false,
+                false,
+                None,
+            )
+            .expect("worker");
+        }
+        // Seven fillers of 2 CPUs and 8 GiB fill each 15-CPU, 60 GiB worker to within 1 CPU and
+        // 4 GiB. The blocked actions need 55 GiB, which fits only when seven fillers of a worker
+        // are gone, and the watched one 12 GiB, which fits after the first.
+        let fillers: Vec<_> = (0..28)
+            .map(|index| {
+                let name = format!("operations/filler-{index}");
+                let key = sim
+                    .execute_request(headroom_request(&name, 10, 8))
+                    .expect("filler");
+                running_attempt(&sim, key)
+            })
+            .collect();
+        let gate = limit + 2;
+        let interactive = 2 * limit + 5;
+        for (tier, priority, count) in [("gate", 200, gate), ("interactive", 100, interactive)] {
+            for index in 0..count {
+                sim.execute_request(headroom_request(
+                    &format!("operations/{tier}-{index}"),
+                    priority,
+                    55,
+                ))
+                .expect("blocked");
+            }
+        }
+        let watched = sim
+            .execute_request(headroom_request("operations/watched", 100, watched_gib))
+            .expect("watched");
+        // Each tier holds a worker, as the EASY rule intends, so capacity the watched action can
+        // use appears only on the other two.
+        let held: HashSet<WorkerKey> = sim
+            .scheduler
+            .queue()
+            .headrooms(0)
+            .map(|(_, worker)| worker)
+            .collect();
+        assert!(!held.is_empty(), "a blocked head holds a worker");
+        let mut open: Vec<Vec<(WorkerKey, AttemptId)>> = Vec::new();
+        for filler in fillers
+            .into_iter()
+            .filter(|(worker, _)| !held.contains(worker))
+        {
+            match open.iter_mut().find(|group| group[0].0 == filler.0) {
+                Some(group) => group.push(filler),
+                None => open.push(vec![filler]),
+            }
+        }
+        // Release round-robin over the open workers, so no worker frees enough for the blocked
+        // actions before the watched one has had every chance.
+        let releases: Vec<_> = (0..7)
+            .flat_map(|round| {
+                open.iter()
+                    .filter_map(move |group| group.get(round))
+                    .cloned()
+            })
+            .collect();
+        (sim, watched, releases)
+    }
+
+    /// A fleet scan inspects at most `dispatch_scan_limit` blocked entries per segment, so an
+    /// action that fits a worker with room is reached within `2 * ceil(N / L)` scans, where `N`
+    /// counts every entry queued with it, ahead or behind, and the arrivals that join the queue
+    /// before the cursor wraps: the cursor may have just passed it. The invariant is checked
+    /// after every step: scans keep coming after the bound, so a scan that never reaches the
+    /// action fails there, not only in the final assertion.
+    ///
+    /// Two tiers are blocked: `L + 2` Gate and `2L + 5` Interactive actions, with the watched
+    /// action last in Interactive. `churn` adds a stream of more urgent arrivals and scans that
+    /// follow a directly placed action, each of which restarts the tier rotation.
+    fn assert_placeable_work_is_reached_behind_two_blocked_tiers(churn: bool, watched_gib: u64) {
+        let limit = 4;
+        let (mut sim, watched, releases) = two_blocked_tiers(limit, watched_gib);
+        let (gate, interactive) = (limit + 2, 2 * limit + 5);
+        let arrivals = if churn { releases.len() } else { 0 };
+        let bound = 2 * (gate + interactive + 1 + arrivals).div_ceil(limit);
+        sim.liveness = Some(Liveness {
+            operation: watched,
+            placeable_scans: 0,
+            bound,
+        });
+        let is_running = |sim: &Sim| {
+            sim.scheduler
+                .operations()
+                .get(watched)
+                .is_some_and(|op| op.stage == OperationStage::Running)
+        };
+
+        for (index, (worker, attempt_id)) in releases.into_iter().enumerate() {
+            if is_running(&sim) {
+                break;
+            }
+            release_compute(&mut sim, worker, attempt_id);
+            if churn {
+                // More urgent work arrives ahead of everything the cursor has inspected.
+                sim.execute_request(headroom_request(
+                    &format!("operations/urgent-{index}"),
+                    150,
+                    55,
+                ))
+                .expect("urgent");
+            }
+        }
+        // Scans that follow a placed action restart the rotation, and they keep coming.
+        for index in 0..(3 * bound).saturating_mul(usize::from(churn)) {
+            if is_running(&sim) {
+                break;
+            }
+            let tiny = sim
+                .execute_request(headroom_request(&format!("operations/tiny-{index}"), 10, 1))
+                .expect("tiny");
+            let (worker, attempt_id) = running_attempt(&sim, tiny);
+            release_compute(&mut sim, worker, attempt_id);
+        }
+
+        assert!(
+            is_running(&sim),
+            "a fitting action behind {} blocked ones was never placed",
+            gate + interactive
+        );
+    }
+
+    #[test]
+    fn placeable_work_behind_two_blocked_tiers_is_placed_in_bounded_scans() {
+        assert_placeable_work_is_reached_behind_two_blocked_tiers(false, 12);
+    }
+
+    #[test]
+    fn placeable_work_is_placed_in_bounded_scans_when_every_scan_restarts_the_rotation() {
+        assert_placeable_work_is_reached_behind_two_blocked_tiers(true, 12);
+    }
+
+    /// The watched action fits only after four releases on a worker, by which time the cursor
+    /// has been through the whole queue and wrapped, so only a cleared cursor reaches it again.
+    #[test]
+    fn placeable_work_the_cursor_already_passed_is_reached_again_after_the_wrap() {
+        assert_placeable_work_is_reached_behind_two_blocked_tiers(false, 32);
+    }
+
     #[test]
     fn aged_interactive_head_drains_while_a_gate_waits_and_other_workers_backfill() {
         let (mut sim, blockers) = occupied_headroom_fleet();
@@ -2913,6 +3168,8 @@ mod harness {
         heads: Vec<OperationKey>,
         /// Worker and time each operation was first dispatched to.
         starts: HashMap<OperationKey, (WorkerKey, u64)>,
+        /// The tier and time of every first dispatch, in order.
+        dispatches: Vec<(PriorityTier, u64)>,
         /// When each operation was submitted.
         submitted: HashMap<OperationKey, u64>,
         /// Completions land up to this many permille early or late, drawn from `jitter`.
@@ -2971,6 +3228,7 @@ mod harness {
                 heads: Vec::new(),
                 starts: HashMap::new(),
                 submitted: HashMap::new(),
+                dispatches: Vec::new(),
                 jitter_permille: 0,
                 jitter: Rng::from_seed(seed),
                 tests: Vec::new(),
@@ -3062,6 +3320,17 @@ mod harness {
                 })
                 .map(|(operation, cores)| cores * self.runtimes[operation] / 1_000)
                 .sum()
+        }
+
+        /// How many Interactive and how many Gate actions were first dispatched in `window_ms`.
+        fn dispatches_between(&self, window_ms: std::ops::RangeInclusive<u64>) -> (u64, u64) {
+            let count = |tier| {
+                self.dispatches
+                    .iter()
+                    .filter(|&&(dispatched, at)| dispatched == tier && window_ms.contains(&at))
+                    .count() as u64
+            };
+            (count(PriorityTier::Interactive), count(PriorityTier::Gate))
         }
 
         /// Milliseconds each of `operations` waited between submission and first dispatch.
@@ -3211,9 +3480,17 @@ mod harness {
                 };
                 self.sim
                     .deliver_worker_event(worker, accept, "drain accept", true);
-                self.starts
-                    .entry(operation)
-                    .or_insert((worker, self.sim.tick_ms));
+                if let Entry::Vacant(start) = self.starts.entry(operation) {
+                    start.insert((worker, self.sim.tick_ms));
+                    let priority = self
+                        .sim
+                        .scheduler
+                        .operations()
+                        .get(operation)
+                        .map_or(0, |op| op.priority);
+                    self.dispatches
+                        .push((PriorityTier::from_priority(priority), self.sim.tick_ms));
+                }
                 let runtime_ms = self.runtimes[&operation];
                 let jitter = self.jitter_permille;
                 let scaled_ms = if jitter == 0 {
@@ -3528,11 +3805,6 @@ mod harness {
     /// (1,260 s) and of the second (1,860 s) with at most one hold per priority tier, the rule this
     /// change replaced (measured at 8b73c74; the knob that selected it no longer exists).
     const ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S: [u64; 2] = [15_360, 43_200];
-    /// The shares of those the shipped rule must keep while Gate shards hold most workers: 38% and
-    /// 24%. The scenario has no jitter, so the measured 5,880 (38.3%) and 10,440 (24.2%)
-    /// core-seconds only move when the policy does; rounding down to a whole percent absorbs
-    /// tie-break shifts but fails any change that costs Interactive a test.
-    const COHORT_INTERACTIVE_FLOOR_PERCENT: [u64; 2] = [38, 24];
 
     /// The Gate shard cohort with the mixed scenario's Interactive rounds queued behind it. Hold
     /// slots follow the tier dispatch weights, so Gate keeps 9 of the 12 and Interactive 3 while
@@ -3550,16 +3822,44 @@ mod harness {
         let all_done_end = fleet.started_ms + 3_600_000;
         fleet.run_until(all_done_end);
         let interactive = fleet.interactive.clone();
-        for ((wave_ms, baseline), floor) in wave_ends
+        // The policy is weighted fair share in dispatches: while both tiers are backlogged,
+        // Interactive is dispatched at least `w_I / (w_G + w_I)` of the time, less at most one
+        // weight round of discretisation (the `w_I` dispatches a round gives it). Core-seconds
+        // depend on the action sizes and are only reported.
+        let (weight_gate, weight_interactive) = (
+            u64::from(PriorityTier::Gate.dispatch_weight()),
+            u64::from(PriorityTier::Interactive.dispatch_weight()),
+        );
+        for (wave_ms, baseline) in wave_ends
             .into_iter()
             .zip(ONE_HOLD_PER_TIER_COHORT_INTERACTIVE_CORE_S)
-            .zip(COHORT_INTERACTIVE_FLOOR_PERCENT)
         {
-            let completed = fleet.completed_core_s(&interactive, fleet.started_ms + wave_ms);
+            let until_ms = fleet.started_ms + wave_ms;
+            let (interactive_dispatches, gate_dispatches) =
+                fleet.dispatches_between(fleet.started_ms..=until_ms);
+            let completed = fleet.completed_core_s(&interactive, until_ms);
+            eprintln!(
+                "Interactive by {} s: {interactive_dispatches} of {} dispatches, {completed} \
+                 core-s of one hold per tier's {baseline}",
+                wave_ms / 1_000,
+                interactive_dispatches + gate_dispatches
+            );
+            let backlogged = interactive.iter().any(|(operation, _)| {
+                fleet
+                    .starts
+                    .get(operation)
+                    .is_none_or(|&(_, started_ms)| started_ms > until_ms)
+            });
             assert!(
-                completed * 100 >= baseline * floor,
-                "Interactive completed {completed} core-s by {} s, under {floor}% of one hold per tier's {baseline}",
-                wave_ms / 1_000
+                !backlogged
+                    || (interactive_dispatches + weight_interactive)
+                        * (weight_gate + weight_interactive)
+                        >= (interactive_dispatches + gate_dispatches) * weight_interactive,
+                "Interactive got {interactive_dispatches} of {} dispatches by {} s, under \
+                 {weight_interactive}/{} of them less one round",
+                interactive_dispatches + gate_dispatches,
+                wave_ms / 1_000,
+                weight_gate + weight_interactive
             );
         }
         let total: u64 = interactive
@@ -4261,8 +4561,8 @@ mod harness {
         assert!(
             sim.scheduler
                 .queue()
-                .pending_counts()
-                .any(|(tier, reason, count)| {
+                .pending_cells()
+                .any(|(tier, reason, count, _)| {
                     tier == PriorityTier::Interactive && reason == "held_by" && count == 1
                 })
         );

@@ -68,11 +68,13 @@ pub use ledger::{LedgerError, WorkerLedger, cmp_reserved_cpu_fraction, ledger_ca
 pub use listing::{fill_actions, project_actions};
 pub use operations::{
     AdmitError, AdmitOutcome, ClientLessExpiry, DedupKey, NewOperation, Now, Operation,
-    OperationKey, OperationStage, Operations, RetryCounts, UnwatchResult, canonical_platform_key,
+    OperationKey, OperationStage, Operations, QueueWait, RetryCounts, UnwatchResult,
+    canonical_platform_key,
 };
+pub use pending::{OldestQueued, PENDING_CELLS};
 pub use placement::{
-    PlacedAssignment, compare_workers, is_eligible, place_operation, scan_queue_for_worker,
-    select_worker_for_operation,
+    PlacedAssignment, ScanSegment, compare_workers, is_eligible, place_operation,
+    scan_queue_for_worker, select_worker_for_operation,
 };
 pub use pressure::{
     DISK_EMERGENCY_FLOOR_PERCENT, DiskPressureMonitor, DiskSample, GRAVEYARD_CREDIT_CAP_PERCENT,

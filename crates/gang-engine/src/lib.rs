@@ -16,6 +16,7 @@ mod gate;
 mod handoff;
 mod memory;
 mod observer;
+mod pending_gauges;
 #[cfg(test)]
 mod probe;
 mod queue_metrics;
