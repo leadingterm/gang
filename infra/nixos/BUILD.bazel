@@ -10,6 +10,7 @@ filegroup(
         "action-rootfs/debs-aarch64.nix",
         "action-rootfs/debs-x86_64.nix",
         "action-rootfs/default.nix",
+        "action-rootfs/identity.nix",
         "vfs-linux-vm.nix",
         "vfs-space.nix",
     ],

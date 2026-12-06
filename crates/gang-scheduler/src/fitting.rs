@@ -111,6 +111,7 @@ pub fn normalized_cpu_millicores(
 pub fn validate_properties<'a>(
     catalog: &FleetCatalog,
     properties: impl IntoIterator<Item = (&'a str, &'a str)>,
+    serving: FleetSet,
 ) -> Result<ValidatedProperties, Refusal> {
     let mut normalized: BTreeMap<String, String> = BTreeMap::new();
     for (key, value) in properties {
@@ -126,7 +127,7 @@ pub fn validate_properties<'a>(
         normalized
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str())),
-    )?;
+    )? & serving;
     if candidates.is_empty() {
         return Err(Refusal::Combination);
     }
@@ -180,7 +181,7 @@ pub fn validate_properties<'a>(
     let selectors = normalized
         .into_iter()
         .filter(|(key, _)| {
-            !property::HARMLESS_PROPERTIES.contains(&key.as_str())
+            !property::is_unmatched(key)
                 && !matches!(
                     key.as_str(),
                     property::CPU_COUNT
@@ -672,6 +673,7 @@ mod tests {
                 (property::NETWORK, "not-requested"),
                 (property::CPU_COUNT, "2"),
             ],
+            cat.all_fleets(),
         )
         .expect("valid");
         assert_eq!(validated.candidates.len(), 2);
@@ -684,18 +686,19 @@ mod tests {
         assert!(!validated.selectors.contains_key(property::NETWORK));
 
         // Requesting network restricts candidates to `x86-net`.
-        let net = validate_properties(&cat, [(property::NETWORK, "requested")]).expect("net");
+        let net = validate_properties(&cat, [(property::NETWORK, "requested")], cat.all_fleets())
+            .expect("net");
         assert_eq!(net.candidates.iter().collect::<Vec<_>>(), vec![1]);
 
         // Unknown key is refused.
         assert!(matches!(
-            validate_properties(&cat, [("bogus_key", "1")]),
+            validate_properties(&cat, [("bogus_key", "1")], cat.all_fleets()),
             Err(Refusal::Unknown { .. })
         ));
 
         // Over-ceiling request is refused.
         assert!(matches!(
-            validate_properties(&cat, [(property::CPU_COUNT, "9")]),
+            validate_properties(&cat, [(property::CPU_COUNT, "9")], cat.all_fleets()),
             Err(Refusal::Incompatible {
                 key: property::CPU_COUNT,
                 ..
@@ -928,7 +931,8 @@ mod tests {
         let catalog =
             FleetCatalog::try_new(vec![fleet("small", Isa::X86_64, 8, 16, 100, None, false)])
                 .expect("catalog");
-        let validated = validate_properties(&catalog, std::iter::empty()).expect("admitted");
+        let validated = validate_properties(&catalog, std::iter::empty(), catalog.all_fleets())
+            .expect("admitted");
         let bounds = LearnedBounds::for_candidates(&catalog, &validated);
         for target in ["//pkg:new", "//other:new"] {
             // The bucket midpoint of the four 9000m samples, not the sample itself; the 80000m

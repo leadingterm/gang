@@ -135,6 +135,7 @@ pub(crate) fn sample_parameters(
         large_fleet: LARGE_FLEET.to_owned(),
         large_memory_kb: PLACEMENT_LARGE_MEMORY.as_u64() / 1024,
         requested_sandbox: Sandbox::Noop,
+        noop_environment: crate::template::NOOP_ENVIRONMENT.to_owned(),
         glibc_tool: invocation.action_tools.glibc_tool.clone(),
     }
 }

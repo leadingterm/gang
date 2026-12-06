@@ -14,7 +14,7 @@ use gang_reapi::build::bazel::remote::execution::v2::capabilities_client::Capabi
 use gang_reapi::build::bazel::remote::execution::v2::content_addressable_storage_client::ContentAddressableStorageClient;
 use gang_reapi::build::bazel::remote::execution::v2::execution_client::ExecutionClient;
 use gang_reapi::build::bazel::remote::execution::v2::{
-    ActionResult, BatchReadBlobsRequest, BatchUpdateBlobsRequest, ExecuteRequest,
+    Action, ActionResult, BatchReadBlobsRequest, BatchUpdateBlobsRequest, Command, ExecuteRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetCapabilitiesRequest,
     UpdateActionResultRequest, batch_update_blobs_request,
 };
@@ -30,6 +30,7 @@ use gang_spi::{
 use gang_testkit::{MemoryActionStore, MemoryContentStore, TestResult, TestSigner};
 use gang_types::{Digest, Identity, Principal, ProviderName, Url};
 use parking_lot::Mutex;
+use prost::Message as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tonic::transport::Endpoint;
@@ -279,10 +280,34 @@ async fn assert_cache_proxy_cas_and_ac(
         .into_inner();
     assert_eq!(read.responses[0].data, payload);
     assert_cache_proxy_bytestream(channel.clone(), &digest, &payload, token).await?;
+    // A client may write a result only for an action it has uploaded, which proves it unpinned.
+    let command = Command::default().encode_to_vec();
+    let command_digest = gang_reapi::to_proto(&Digest::from_bytes(&command))?;
+    let action = Action {
+        command_digest: Some(command_digest.clone()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let action_digest = gang_reapi::to_proto(&Digest::from_bytes(&action))?;
+    cas.batch_update_blobs(authorized(
+        BatchUpdateBlobsRequest {
+            requests: [(command_digest, command), (action_digest.clone(), action)]
+                .into_iter()
+                .map(|(digest, data)| batch_update_blobs_request::Request {
+                    digest: Some(digest),
+                    data: data.into(),
+                    compressor: 0,
+                })
+                .collect(),
+            ..Default::default()
+        },
+        token,
+    )?)
+    .await?;
     let mut ac = ActionCacheClient::new(channel);
     ac.update_action_result(authorized(
         UpdateActionResultRequest {
-            action_digest: Some(digest.clone()),
+            action_digest: Some(action_digest.clone()),
             action_result: Some(ActionResult {
                 exit_code: 19,
                 ..Default::default()
@@ -295,7 +320,7 @@ async fn assert_cache_proxy_cas_and_ac(
     assert_eq!(
         ac.get_action_result(authorized(
             GetActionResultRequest {
-                action_digest: Some(digest),
+                action_digest: Some(action_digest),
                 ..Default::default()
             },
             token

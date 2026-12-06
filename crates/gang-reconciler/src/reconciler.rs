@@ -34,6 +34,8 @@ struct Candidate {
     worker: usize,
     instance: usize,
     release_first: bool,
+    /// The instance runs another rootfs than the fleet's: it goes before one that does not.
+    stale: bool,
 }
 
 /// All connections contribute to physical occupancy, including partially applied cordons.
@@ -47,6 +49,23 @@ struct Hosted {
     rollout_ready: bool,
     busy: bool,
     running: u32,
+    rootfs: Rootfs,
+}
+
+/// Which rootfs the workers of an instance run, relative to the fleet's configured identity.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Rootfs {
+    /// No worker is connected.
+    #[default]
+    Unknown,
+    /// A worker reports the fleet's identity.
+    Current,
+    /// No connected worker reports the fleet's identity and one reports another: no action
+    /// pinned to the fleet's identity can run here, and the instance is due for replacement.
+    Stale,
+    /// Every connected worker reports no identity. Dispatch gives it no pinned work either, but
+    /// nothing says it runs another rootfs, so it is not replaced for that.
+    Unreported,
 }
 
 impl Hosted {
@@ -107,6 +126,9 @@ enum DrainKind {
     Surplus,
     Replacement,
     Irreversible,
+    /// An idle instance on another rootfs, drained to make room for the fleet's: it is never
+    /// resumed, or the pinned work it was drained for would never get supply.
+    Rootfs,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +151,8 @@ struct Serving {
     rollout_ready: bool,
     standby: bool,
     instance_bound: Option<bool>,
+    /// The rootfs of the instance's workers, relative to the fleet's.
+    rootfs: Rootfs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +220,10 @@ pub struct Reconciler {
     running_reservations: Vec<crate::Demand>,
     planner: WorkPlanner,
     capacities: Vec<Capacity>,
+    /// Whether queued work pinned to the fleet's rootfs is waiting, by fleet.
+    pinned: Vec<bool>,
+    /// The queued work pinned to the fleet's rootfs, by fleet: only workers reporting it can run it.
+    pinned_demand: Vec<crate::Demand>,
     census: Vec<FleetCensus>,
     readiness: Vec<Option<Duration>>,
     orphan_plan: Plan,
@@ -236,9 +264,87 @@ impl Reconciler {
                     instances: Vec::with_capacity(p.instances.max().get() as usize),
                 })
                 .collect(),
+            pinned: vec![false; fleets.len()],
+            pinned_demand: vec![crate::Demand::default(); fleets.len()],
             census: (0..fleets.len()).map(|_| FleetCensus::default()).collect(),
             readiness: vec![None; fleets.len()],
             orphan_plan: Plan::new(),
+        }
+    }
+
+    /// Whether `action` is pinned to a rootfs that none of its candidate fleets launches: it waits
+    /// for workers of that rootfs that are already connected, which no scale-out can add.
+    fn awaits_connected_rootfs(fleets: &[FleetPass], action: &gang_spi::QueuedDemand) -> bool {
+        action.environment.as_ref().is_some_and(|pin| {
+            action.candidates.into_iter().all(|fleet| {
+                fleets
+                    .get(fleet)
+                    .is_none_or(|pass| *pin != pass.policy.action_environment)
+            })
+        })
+    }
+
+    /// Attributes each queued action to the fleet that serves it first, charging that fleet's
+    /// demand.
+    fn attribute_queue(
+        &mut self,
+        fleets: &mut [FleetPass],
+        snapshot: &gang_spi::SchedulerSnapshot,
+    ) {
+        for action in &snapshot.queued {
+            if Self::awaits_connected_rootfs(fleets, action) {
+                // It runs on the workers of its own rootfs that are connected; no launch adds
+                // one, so it charges no demand, but the projection queues it on its fleet.
+                self.planner
+                    .attribute(action.candidates.into_iter().next(), action.candidates);
+                continue;
+            }
+            for index in action.candidates {
+                if let Some(fleet) = fleets.get_mut(index) {
+                    fleet.outlook.candidates = fleet.outlook.candidates.saturating_add(1);
+                }
+            }
+            let chosen = place(action.candidates, action.resources, |index| {
+                fleets.get(index).map(|fleet| {
+                    let limit = if fleet.supply.launch_failure.is_some() {
+                        let capacity = &self.capacities[index];
+                        capacity.reliable.saturating_add(capacity.draining())
+                    } else {
+                        fleet.policy.instances.max().get()
+                    };
+                    (&fleet.policy, fleet.outlook.demand, limit)
+                })
+            });
+            self.planner.attribute(chosen, action.candidates);
+            if let Some((index, fleet)) =
+                chosen.and_then(|index| Some((index, fleets.get_mut(index)?)))
+            {
+                fleet.outlook.demand.add_queued(action.resources);
+                fleet.outlook.queued = fleet.outlook.queued.saturating_add(1);
+                if action.environment.as_ref() == Some(&fleet.policy.action_environment) {
+                    self.pinned_demand[index].add_queued(action.resources);
+                }
+            }
+        }
+    }
+
+    /// Records which fleets have queued work pinned to the rootfs they are configured with: the
+    /// work only workers reporting that identity can run. Work pinned to another identity is
+    /// waiting for the workers of that identity already connected; no launch can serve it.
+    fn note_pinned(&mut self, fleets: &[FleetPass], snapshot: &gang_spi::SchedulerSnapshot) {
+        self.pinned.fill(false);
+        self.pinned_demand.fill(crate::Demand::default());
+        for action in &snapshot.queued {
+            let Some(pin) = &action.environment else {
+                continue;
+            };
+            for fleet in action.candidates {
+                if let (Some(pinned), Some(pass)) = (self.pinned.get_mut(fleet), fleets.get(fleet))
+                    && *pin == pass.policy.action_environment
+                {
+                    *pinned = true;
+                }
+            }
         }
     }
 
@@ -297,32 +403,11 @@ impl Reconciler {
                 .past_boot_grace
                 .resize(fleet.supply.instances.len(), false);
         }
+        self.note_pinned(fleets, snapshot);
         self.charge_running(fleets, hosted);
         let mut orphan_plan = std::mem::take(&mut self.orphan_plan);
         self.classify_all(fleets, &pass, &mut orphan_plan);
-        for action in &snapshot.queued {
-            for index in action.candidates {
-                if let Some(fleet) = fleets.get_mut(index) {
-                    fleet.outlook.candidates = fleet.outlook.candidates.saturating_add(1);
-                }
-            }
-            let chosen = place(action.candidates, action.resources, |index| {
-                fleets.get(index).map(|fleet| {
-                    let limit = if fleet.supply.launch_failure.is_some() {
-                        let capacity = &self.capacities[index];
-                        capacity.reliable.saturating_add(capacity.draining())
-                    } else {
-                        fleet.policy.instances.max().get()
-                    };
-                    (&fleet.policy, fleet.outlook.demand, limit)
-                })
-            });
-            self.planner.attribute(chosen, action.candidates);
-            if let Some(fleet) = chosen.and_then(|index| fleets.get_mut(index)) {
-                fleet.outlook.demand.add_queued(action.resources);
-                fleet.outlook.queued = fleet.outlook.queued.saturating_add(1);
-            }
-        }
+        self.attribute_queue(fleets, snapshot);
         self.planner
             .plan(fleets, hosted, time, &self.capacities, &self.readiness);
         let mut orphans = orphan_plan.steps.drain(..);
@@ -512,6 +597,14 @@ impl Reconciler {
         for index in pass.hosted.workers_on(&view.policy.name, &instance.id) {
             let seen = self.observations.observe_worker(&workers[index], pass.now);
             hosted.add(index, seen, workers);
+            hosted.rootfs = match (hosted.rootfs, &workers[index].environment) {
+                (Rootfs::Current, _) => Rootfs::Current,
+                (_, Some(reported)) if *reported == view.policy.action_environment => {
+                    Rootfs::Current
+                }
+                (_, Some(_)) | (Rootfs::Stale, None) => Rootfs::Stale,
+                (_, None) => Rootfs::Unreported,
+            };
         }
         hosted
     }
@@ -588,6 +681,7 @@ impl Reconciler {
                 instance_bound: pass.hosted.snapshot().workers[worker]
                     .placement
                     .instance_bound,
+                rootfs: hosted.rootfs,
             });
             return Standing::Retained;
         }
@@ -645,6 +739,7 @@ impl Reconciler {
             instance_bound: pass.hosted.snapshot().workers[worker]
                 .placement
                 .instance_bound,
+            rootfs: hosted.rootfs,
         });
         if !hosted.busy
             && hosted.running == 0
@@ -656,6 +751,7 @@ impl Reconciler {
                 worker,
                 instance: position,
                 release_first: instance.release_first,
+                stale: hosted.rootfs == Rootfs::Stale,
             });
         }
     }
@@ -720,6 +816,8 @@ impl Reconciler {
             DrainKind::Replacement
         } else if !self.observations.can_resume(&workers[target].id) {
             DrainKind::Irreversible
+        } else if owned && self.pinned[view.index] && hosted.rootfs == Rootfs::Stale {
+            DrainKind::Rootfs
         } else if owned {
             DrainKind::Surplus
         } else {
@@ -775,6 +873,10 @@ impl Reconciler {
             view.supply.desired.saturating_sub(terminated)
         };
         let to = self.purchase_target_after_drains(pass, view, planned, from, plan);
+        let to = to.max(
+            from.saturating_add(self.pinned_deficit(view))
+                .min(view.policy.instances.max().get()),
+        );
         if view.supply.abandoned > 0 && resumed == 0 {
             plan.steps.push(PlanStep {
                 fleet: index,
@@ -798,6 +900,10 @@ impl Reconciler {
             return;
         }
         if resumed > 0 {
+            self.observations.reset_dwell(index);
+            return;
+        }
+        if self.retire_idle_off_rootfs(pass, view, plan) {
             self.observations.reset_dwell(index);
             return;
         }
@@ -839,6 +945,63 @@ impl Reconciler {
             return;
         }
         self.cordon(pass, view, plan);
+    }
+
+    /// How many more instances the queued work pinned to the fleet's rootfs needs because the
+    /// supply the demand rules count cannot run it: the instances a connected worker shows to run
+    /// another rootfs, or none, that the pinned demand is not already covered without.
+    ///
+    /// Those instances still serve unpinned work, so the demand rules count them as supply; this
+    /// is the only purchase pinning adds. Instances that run the rootfs or will once they boot
+    /// need nothing here, so pinned work is bought for exactly as unpinned work is, at the bounded
+    /// pace the demand rules set.
+    fn pinned_deficit(&self, view: &FleetView<'_>) -> u32 {
+        let census = &self.census[view.index];
+        let other: u32 = self.serving[census.serving.clone()]
+            .iter()
+            .filter(|worker| {
+                !worker.standby && matches!(worker.rootfs, Rootfs::Stale | Rootfs::Unreported)
+            })
+            .count()
+            .saturating_into();
+        let covered = view.supply.desired.saturating_sub(other);
+        self.pinned_demand[view.index]
+            .instances(view.policy)
+            .saturating_sub(covered)
+            .min(other)
+    }
+
+    /// Drains idle workers on another rootfs than the fleet's while work pinned to the fleet's
+    /// rootfs lacks supply. At the instance cap that is a swap, not a surge: the drained
+    /// instance ends, then the fleet launches the current rootfs in its place, so it needs no
+    /// rollout budget (`max_cordons` may be zero). Busy workers are replaced by the rollout.
+    fn retire_idle_off_rootfs(
+        &mut self,
+        pass: &Pass<'_>,
+        view: &FleetView<'_>,
+        plan: &mut Plan,
+    ) -> bool {
+        let deficit: usize = self.pinned_deficit(view).saturating_into();
+        let workers = &pass.hosted.snapshot().workers;
+        let mut started = false;
+        for worker in self.serving[self.census[view.index].serving.clone()]
+            .iter()
+            .filter(|worker| {
+                worker.rootfs == Rootfs::Stale && !worker.standby && worker.running == 0
+            })
+            .take(deficit)
+        {
+            plan.steps.push(PlanStep {
+                fleet: view.index,
+                action: Action::StartDrain {
+                    worker: workers[worker.worker].id.clone(),
+                    reason: DrainReason::VersionSkew,
+                    summary: None,
+                },
+            });
+            started = true;
+        }
+        started
     }
 
     fn roll_generation(&mut self, pass: &Pass<'_>, view: &FleetView<'_>, plan: &mut Plan) -> bool {
@@ -1284,8 +1447,9 @@ impl Reconciler {
         let workers = &pass.hosted.snapshot().workers;
         let candidates = &mut self.candidates[self.census[view.index].candidates.clone()];
         candidates.sort_unstable_by(|a, b| {
-            b.release_first
-                .cmp(&a.release_first)
+            b.stale
+                .cmp(&a.stale)
+                .then_with(|| b.release_first.cmp(&a.release_first))
                 .then_with(|| a.since.cmp(&b.since))
                 .then_with(|| workers[a.worker].id.cmp(&workers[b.worker].id))
         });
@@ -1340,6 +1504,9 @@ impl Reconciler {
                 continue;
             };
             let replace = victim.as_ref().is_none_or(|(held, previous)| {
+                if (candidate.rootfs == Rootfs::Stale) != (held.rootfs == Rootfs::Stale) {
+                    return candidate.rootfs == Rootfs::Stale;
+                }
                 victim_order(
                     (
                         summary.empty_after,
@@ -1612,6 +1779,7 @@ mod tests {
             let mut snapshot = fleet_capacity_snapshot(
                 &[(0, observed), (9, observed)],
                 vec![gang_spi::QueuedDemand {
+                    environment: None,
                     source: None,
                     candidates: FleetSet::prefix(1)?,
                     resources,

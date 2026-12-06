@@ -16,7 +16,8 @@ use gang_clock::{Tick, Timestamp};
 use gang_config::ActionsConfig;
 use gang_spi::{AttemptAttribution, AttemptOutcome, ExecutionTimes, Phase};
 use gang_types::{
-    ActionResources, AttemptId, Bytes, Digest, NonZeroBytes, OperationName, WorkerId,
+    ActionEnvironment, ActionResources, AttemptId, Bytes, Digest, NonZeroBytes, OperationName,
+    WorkerId,
 };
 
 use crate::admission::ActionProfile;
@@ -127,6 +128,16 @@ pub enum TerminalFailure {
     Escalation(EscalationFailure),
     /// An unretryable worker failure, or the last one after exhausting `max_job_retries`.
     Worker(Arc<WorkerFailure>),
+    /// The rootfs the action is pinned to is served by no fleet any more: the last worker that
+    /// reported it left while the fleets run another identity.
+    RootfsRetired {
+        /// Operation name.
+        operation: OperationName,
+        /// The pinned identity.
+        environment: ActionEnvironment,
+        /// The identities served now, sorted.
+        offered: Vec<String>,
+    },
     /// Worker disconnect / ack-timeout losses exhausted `max_worker_loss_retries`.
     WorkerLossExhausted {
         /// Operation name.
@@ -1971,6 +1982,7 @@ mod tests {
                 target: Some(TargetLabel::try_new("//pkg:target").expect("target")),
                 mnemonic: Some(Mnemonic::try_new("Rustc").expect("mnemonic")),
                 candidates: gang_types::FleetSet::try_from_indices([0]).expect("candidates"),
+                environment: None,
                 priority,
                 has_explicit_cpu_floor: false,
                 reservation,
@@ -3082,6 +3094,7 @@ mod tests {
                         target: None,
                         mnemonic: None,
                         candidates: gang_types::FleetSet::try_from_indices([0]).expect("c"),
+                        environment: None,
                         priority: 200,
                         has_explicit_cpu_floor: false,
                         reservation: res,

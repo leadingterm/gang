@@ -272,6 +272,13 @@ impl<P: PluginSet> Fleets<P> {
         &self.policies
     }
 
+    /// The name, instruction set and rootfs identity of every fleet, in preference order.
+    pub fn environments(&self) -> impl Iterator<Item = (&FleetName, Isa, &ActionEnvironment)> + '_ {
+        self.policies
+            .iter()
+            .map(|policy| (&policy.name, policy.isa, &policy.action_environment))
+    }
+
     /// The properties of every fleet, in preference order, matched by the scheduler.
     #[must_use]
     pub fn catalog(&self) -> &FleetCatalog {

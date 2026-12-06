@@ -80,7 +80,10 @@ pub use routes::{
     CALLBACK_PATH, DEVICE_APPROVED_PATH, DEVICE_PATH, ERROR_PATH, LOGIN_PATH, LOGOUT_PATH,
     RENEW_PATH, RouteId, UiRoute,
 };
-pub use server::{Authentication, DeviceLogin, Isa, NoAuthentication, Server, TokenAuthentication};
+pub use server::{
+    Authentication, DeviceLogin, FleetEnvironment, Isa, NoAuthentication, Server,
+    TokenAuthentication,
+};
 pub use session::{
     AuthenticateRequest, AuthenticateResponse, CookieNames, Credential, Session, SessionLogin,
 };

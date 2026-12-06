@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use gang_config::{FleetPolicy, ScalingConfig};
 use gang_spi::{FleetInstance, SchedulerSnapshot};
-use gang_types::{ActionResources, FleetSet, property::MILLICORES_PER_CORE};
+use gang_types::{ActionEnvironment, ActionResources, FleetSet, property::MILLICORES_PER_CORE};
 
 use crate::decision::{CordonDecision, ScaleDecision, metric};
 use crate::fleet::FleetPass;
@@ -49,9 +49,25 @@ pub(crate) struct InstanceView {
     pub resume_cap: CapacityVector,
 }
 
+/// Which rootfs identity an instance offers pinned actions, without copying the identity.
+///
+/// The variants rank from the least to the most useful, so an instance with several workers that
+/// are not draining offers the best of them. Draining workers take no new work and offer nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Offered {
+    /// Its worker reports no identity.
+    #[default]
+    Nothing,
+    /// The identity the snapshot's worker at this index reports.
+    Worker(usize),
+    /// The identity the fleet launches, which a booting instance will report.
+    Fleet,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct InstanceTimeline {
     view: InstanceView,
+    offered: Offered,
     ready_after: Duration,
     usable: bool,
     dispatch: Option<usize>,
@@ -161,6 +177,8 @@ impl ProjectionWork {
 #[derive(Debug)]
 struct DispatchInstance {
     fleet: usize,
+    /// The rootfs identity pinned actions must match to run here.
+    offered: Offered,
     ready_after: Duration,
     enabled: bool,
     capacity: Reservation,
@@ -168,6 +186,21 @@ struct DispatchInstance {
 }
 
 impl DispatchInstance {
+    /// The rootfs identity this instance runs pinned actions under.
+    fn offered<'a>(
+        &self,
+        snapshot: &'a SchedulerSnapshot,
+        fleets: &'a [FleetPass],
+    ) -> Option<&'a ActionEnvironment> {
+        match self.offered {
+            Offered::Nothing => None,
+            Offered::Fleet => fleets
+                .get(self.fleet)
+                .map(|fleet| &fleet.policy.action_environment),
+            Offered::Worker(index) => snapshot.workers.get(index)?.environment.as_ref(),
+        }
+    }
+
     fn event(&mut self, event: Event, work: &mut ProjectionWork) {
         let key = (event.at, event.reserve);
         let mut low = 0;
@@ -352,12 +385,14 @@ impl Dispatch {
         fleet: usize,
         ready_after: Duration,
         capacity: Reservation,
+        offered: Offered,
     ) -> usize {
         let index = self.active;
         self.work.add_instance();
         self.active += 1;
         if let Some(instance) = self.instances.get_mut(index) {
             instance.fleet = fleet;
+            instance.offered = offered;
             instance.ready_after = ready_after;
             instance.capacity = capacity;
             instance.enabled = true;
@@ -365,6 +400,7 @@ impl Dispatch {
         } else {
             self.instances.push(DispatchInstance {
                 fleet,
+                offered,
                 ready_after,
                 enabled: true,
                 capacity,
@@ -377,6 +413,7 @@ impl Dispatch {
     fn dispatch(
         &mut self,
         snapshot: &SchedulerSnapshot,
+        fleets: &[FleetPass],
         attribution: &[Option<usize>],
         matching: &[FleetSet],
         rates: &SourceRates,
@@ -402,7 +439,13 @@ impl Dispatch {
                 {
                     self.work.instance_probes += 1;
                 }
-                if !worker.enabled || !candidates.contains(worker.fleet) {
+                if !worker.enabled
+                    || !candidates.contains(worker.fleet)
+                    || action
+                        .environment
+                        .as_ref()
+                        .is_some_and(|pin| worker.offered(snapshot, fleets) != Some(pin))
+                {
                     continue;
                 }
                 if let Some(at) = worker.earliest_bounded(demand, duration, &mut self.work)
@@ -606,10 +649,27 @@ impl WorkPlanner {
             for (position, instance) in fleet.supply.instances.iter().enumerate() {
                 let mut connected = false;
                 let mut active = false;
+                let mut offered = Offered::Nothing;
                 for worker_index in hosted.workers_on(&fleet.policy.name, &instance.id) {
+                    let worker = &snapshot.workers[worker_index];
                     connected = true;
-                    active |= !snapshot.workers[worker_index].draining;
+                    active |= !worker.draining;
+                    if worker.draining {
+                        continue;
+                    }
+                    offered = offered.max(match &worker.environment {
+                        Some(identity) if *identity == fleet.policy.action_environment => {
+                            Offered::Fleet
+                        }
+                        Some(_) => Offered::Worker(worker_index),
+                        None => Offered::Nothing,
+                    });
                 }
+                if !connected {
+                    offered = Offered::Fleet;
+                }
+                // An instance on another rootfs still runs unpinned work, so it stays capacity;
+                // the reconciler adds supply for pinned work separately (`pinned_deficit`).
                 let usable = self.usable[position];
                 let serving = usable && active;
                 let cap = if usable && (!connected || active) {
@@ -628,6 +688,7 @@ impl WorkPlanner {
                     (instance.launched_at + boot).saturating_duration_since(time.wall)
                 };
                 self.instances[index].push(InstanceTimeline {
+                    offered,
                     view: InstanceView {
                         cap,
                         serving,
@@ -719,6 +780,7 @@ impl WorkPlanner {
                             Duration::ZERO
                         },
                         Reservation::capacity(&fleet.policy),
+                        record.offered,
                     );
                     record.dispatch = Some(dispatch_instance);
                     if resumable {
@@ -741,8 +803,12 @@ impl WorkPlanner {
                 }
             }
             for _ in 0..self.booting[index].saturating_sub(physical_booting) {
-                self.dispatch
-                    .add_instance(index, boot, Reservation::capacity(&fleet.policy));
+                self.dispatch.add_instance(
+                    index,
+                    boot,
+                    Reservation::capacity(&fleet.policy),
+                    Offered::Fleet,
+                );
             }
         }
     }
@@ -808,12 +874,14 @@ impl WorkPlanner {
                         index,
                         self.horizons[index].readiness,
                         Reservation::capacity(&fleet.policy),
+                        Offered::Fleet,
                     );
                 }
             }
         }
         self.dispatch.dispatch(
             hosted.snapshot(),
+            fleets,
             &self.attribution,
             &self.matching,
             &self.rates,
@@ -915,6 +983,7 @@ mod tests {
 
     fn queued(candidates: &[usize], expected: Option<Duration>) -> QueuedDemand {
         QueuedDemand {
+            environment: None,
             source: None,
             candidates: FleetSet::try_from_indices(candidates.iter().copied())
                 .expect("valid fleets"),
@@ -1123,7 +1192,7 @@ mod tests {
         let capacity = Reservation::capacity(&p);
         assert_eq!(capacity.cpu, u128::from(u32::MAX) * 1000);
         let mut dispatch = Dispatch::new(std::slice::from_ref(&p));
-        let index = dispatch.add_instance(0, Duration::ZERO, capacity);
+        let index = dispatch.add_instance(0, Duration::ZERO, capacity, Offered::Nothing);
         let over = Reservation {
             cpu: capacity.cpu + 1,
             ..Reservation::default()
@@ -1182,6 +1251,7 @@ mod tests {
         };
         let mut worker = DispatchInstance {
             fleet: 0,
+            offered: Offered::Nothing,
             ready_after: Duration::ZERO,
             enabled: true,
             capacity,
@@ -1231,7 +1301,7 @@ mod tests {
         let p = policy("workers");
         let mut dispatch = Dispatch::new(std::slice::from_ref(&p));
         let capacity = Reservation::capacity(&p);
-        let instance = dispatch.add_instance(0, Duration::ZERO, capacity);
+        let instance = dispatch.add_instance(0, Duration::ZERO, capacity, Offered::Nothing);
         let cpu = Reservation {
             cpu: capacity.cpu,
             ..Reservation::default()
@@ -1272,7 +1342,7 @@ mod tests {
         let p = policy("workers");
         let mut dispatch = Dispatch::new(std::slice::from_ref(&p));
         let capacity = Reservation::capacity(&p);
-        let instance = dispatch.add_instance(0, Duration::ZERO, capacity);
+        let instance = dispatch.add_instance(0, Duration::ZERO, capacity, Offered::Nothing);
         let worker = &mut dispatch.instances[instance];
         let full_cpu = Reservation {
             cpu: capacity.cpu,

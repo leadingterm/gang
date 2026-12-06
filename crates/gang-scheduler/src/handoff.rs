@@ -374,7 +374,7 @@ mod tests {
         // Every connected worker is marked controller-draining.
         for key in [beta_idle, beta_gen1, beta_gen2, alpha_busy, alpha_expired] {
             let w = workers.get(key).expect("worker");
-            assert!(w.drain.is_draining());
+            assert!(w.drain().is_draining());
             assert!(!w.is_available_for_dispatch());
         }
         assert_eq!(effects.drain_workers.len(), 5);

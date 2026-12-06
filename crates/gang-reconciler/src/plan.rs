@@ -158,7 +158,8 @@ pub enum DrainReason {
     IdleTimeout,
     /// N−1 capacity held the load waterline for a full dwell.
     Utilization,
-    /// A rollout no longer needs the surplus instance it launched.
+    /// A rollout no longer needs the surplus instance it launched, or an idle instance runs a
+    /// rootfs that no queued pinned work can use.
     VersionSkew,
 }
 

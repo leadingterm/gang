@@ -22,7 +22,7 @@ use gang_reapi::build::bazel::remote::execution::v2::{
     Action, ActionResult, BatchUpdateBlobsRequest, Command, Digest, Directory, ExecuteRequest,
     ExecuteResponse, ExecutedActionMetadata, ExecutionPolicy, FileNode, FindMissingBlobsRequest,
     GetActionResultRequest, GetCapabilitiesRequest, Platform, RequestMetadata, ServerCapabilities,
-    ToolDetails, batch_update_blobs_request, command, platform,
+    ToolDetails, UpdateActionResultRequest, batch_update_blobs_request, command, platform,
 };
 #[cfg(unix)]
 use gang_reapi::build::bazel::remote::execution::v2::{BatchReadBlobsRequest, Tree};
@@ -1591,10 +1591,12 @@ fn build_action_platforms(
         properties: properties
             .iter()
             .copied()
-            .chain(std::iter::once((
-                gang_types::property::ACTION_ENVIRONMENT,
-                "host:test",
-            )))
+            .chain(
+                (!properties
+                    .iter()
+                    .any(|(name, _)| *name == gang_types::property::ACTION_ENVIRONMENT))
+                .then_some((gang_types::property::ACTION_ENVIRONMENT, "host:test")),
+            )
             .map(|(name, value)| platform::Property {
                 name: name.into(),
                 value: value.into(),
@@ -1892,6 +1894,147 @@ async fn an_action_runs_and_its_result_is_cached() -> TestResult {
         .await?
         .into_inner();
     assert_eq!(missing.missing_blob_digests.len(), 0);
+    Ok(())
+}
+
+/// A result of a rootfs-pinned action comes only from a worker of that rootfs: a client may not
+/// write it, and a request whose action and command disagree on the pin is refused, so a pin can
+/// not be dropped on the way to the scheduler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_results_come_only_from_workers_and_the_pin_cannot_be_dropped() -> TestResult {
+    let scratch = tempfile::tempdir()?;
+    let mut harness = Harness::start().await?;
+    harness.add_worker(WorkerPaths::new(scratch.path(), "worker"), default_fleet()?)?;
+    let channel = public_channel(harness.public_port).await?;
+    let pinned = build_action(&[("ISA", "x86-64")])?;
+    let pinned_digest = pinned.digest.clone();
+    upload_blobs(&channel, pinned.blobs).await?;
+    assert_eq!(
+        run_action(&channel, &pinned_digest)
+            .await?
+            .result
+            .ok_or("no result")?
+            .exit_code,
+        0
+    );
+    assert_eq!(cached_result(&channel, &pinned_digest).await?.exit_code, 0);
+
+    let forged = ActionCacheClient::new(channel.clone())
+        .update_action_result(UpdateActionResultRequest {
+            action_digest: Some(pinned_digest.clone()),
+            action_result: Some(ActionResult::default()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("a client must not write the result of a pinned action");
+    assert_eq!(forged.code(), Code::PermissionDenied);
+
+    let dropped = build_action_platforms(
+        Some(&[
+            ("ISA", "x86-64"),
+            (gang_types::property::ACTION_ENVIRONMENT, "host:other"),
+        ]),
+        &[("ISA", "x86-64")],
+        &[],
+    )?;
+    let dropped_digest = dropped.digest.clone();
+    upload_blobs(&channel, dropped.blobs).await?;
+    let status = ExecutionClient::new(channel)
+        .execute(ExecuteRequest {
+            instance_name: String::new(),
+            skip_cache_lookup: true,
+            action_digest: Some(dropped_digest),
+            ..Default::default()
+        })
+        .await
+        .expect_err("an action and a command that disagree on the pin are refused");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    Ok(())
+}
+
+/// A pin on a rootfs nothing serves is refused with a precondition naming what is served and
+/// the fix, never queued; the previous release's legacy label is no pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_nothing_serves_is_a_precondition_and_the_legacy_label_is_no_pin() -> TestResult {
+    let scratch = tempfile::tempdir()?;
+    let mut harness = Harness::start().await?;
+    harness.add_worker(WorkerPaths::new(scratch.path(), "worker"), default_fleet()?)?;
+    let channel = public_channel(harness.public_port).await?;
+    let retired = build_action(&[
+        ("ISA", "x86-64"),
+        (gang_types::property::ACTION_ENVIRONMENT, "host:retired"),
+    ])?;
+    let retired_digest = retired.digest.clone();
+    upload_blobs(&channel, retired.blobs).await?;
+    let status = ExecutionClient::new(channel.clone())
+        .execute(ExecuteRequest {
+            instance_name: String::new(),
+            skip_cache_lookup: true,
+            action_digest: Some(retired_digest),
+            ..Default::default()
+        })
+        .await
+        .expect_err("a retired rootfs is refused");
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(
+        status.message().contains("gang setup"),
+        "{}",
+        status.message()
+    );
+    let detail = gang_reapi::google::rpc::Status::decode(status.details())?;
+    assert!(
+        detail
+            .details
+            .iter()
+            .any(|any| any.type_url
+                == <gang_reapi::google::rpc::ErrorInfo as prost::Name>::type_url()),
+        "the refusal carries an ErrorInfo"
+    );
+
+    let legacy = build_action(&[
+        ("ISA", "x86-64"),
+        (
+            gang_types::property::ACTION_ENVIRONMENT,
+            gang_types::property::LEGACY_ACTION_ENVIRONMENT,
+        ),
+    ])?;
+    let legacy_digest = legacy.digest.clone();
+    upload_blobs(&channel, legacy.blobs).await?;
+    assert_eq!(
+        run_action(&channel, &legacy_digest)
+            .await?
+            .result
+            .ok_or("no result")?
+            .exit_code,
+        0,
+        "the previous release's clients keep working"
+    );
+    assert_eq!(
+        cached_result(&channel, &legacy_digest).await?.exit_code,
+        0,
+        "the legacy label keys an ordinary cacheable action"
+    );
+    ActionCacheClient::new(channel.clone())
+        .update_action_result(UpdateActionResultRequest {
+            action_digest: Some(legacy_digest.clone()),
+            action_result: Some(ActionResult::default()),
+            ..Default::default()
+        })
+        .await
+        .expect("the legacy label is unpinned, so a client may upload its result as in v0.4.10");
+    let replay = ExecutionClient::new(channel)
+        .execute(ExecuteRequest {
+            instance_name: String::new(),
+            skip_cache_lookup: false,
+            action_digest: Some(legacy_digest),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert!(
+        await_response(replay).await?.cached_result,
+        "an unpinned action is answered from the cache without running"
+    );
     Ok(())
 }
 
@@ -2547,7 +2690,7 @@ fn spoofed_platform_cases() -> [PlatformCase<'static>; 4] {
                 ("network", "requested"),
                 ("gang_action_environment", "identity-roots-v1"),
             ]),
-            &[],
+            &[("gang_action_environment", "identity-roots-v1")],
             "2",
             "requested",
         ),

@@ -11,7 +11,7 @@ use futures::future::{Map, Shared};
 use futures::{FutureExt, StreamExt};
 use gang_clock::Clock;
 use gang_config::{
-    DashboardConfig, EndpointTrust, Fleets, LeadershipConfig, WorkerLifecycleConfig,
+    DashboardConfig, EndpointTrust, Fleets, LeadershipConfig, PluginSet, WorkerLifecycleConfig,
 };
 use gang_mtls::SubjectName;
 use gang_reconciler::{PassTime, SourceProfiles};
@@ -25,6 +25,7 @@ use gang_spi::{
 use gang_state::CacheBaseline;
 use gang_tls::{Alpn, ClientAuth, RevocationSet};
 use gang_types::{CaPin, Isa, NonZeroDuration, Url};
+use gang_wire::FleetEnvironment;
 use tokio::sync::oneshot;
 
 use crate::api::{Api, ApiParts};
@@ -67,10 +68,11 @@ impl From<&ServerSettings> for HealthLimits {
     }
 }
 
-/// Builds the advertised resource from the public endpoint.
+/// Builds the advertised resource from the public endpoint and every fleet's rootfs identity.
 fn server_info<K: Stack>(
     core: &Core<K>,
     isa: Isa,
+    action_environments: Vec<FleetEnvironment>,
     trust: EndpointTrust,
 ) -> Result<gang_wire::Server<serde_json::Value>, ServerError> {
     wire_server(
@@ -80,15 +82,25 @@ fn server_info<K: Stack>(
         core.host.security.certificate(),
         core.clients.scheme(),
         &core.host.providers,
+        action_environments,
     )
 }
 /// Prepares the advertised server and its revoked certificates.
-async fn initial_server_info<K: Stack>(
+async fn initial_server_info<K: Stack, P: PluginSet>(
     core: &Core<K>,
+    fleets: &Fleets<P>,
     isa: Isa,
     trust: EndpointTrust,
 ) -> Result<(gang_wire::Server<serde_json::Value>, RevocationSet), ServerError> {
-    let info = server_info(core, isa, trust)?;
+    let action_environments = fleets
+        .environments()
+        .map(|(name, fleet_isa, environment)| FleetEnvironment {
+            fleet: format!("fleets/{}", name.as_str()),
+            isa: fleet_isa.into(),
+            action_environment: environment.clone(),
+        })
+        .collect();
+    let info = server_info(core, isa, action_environments, trust)?;
     let certificates = revoked_certificates(core).await?;
     Ok((info, certificates))
 }
@@ -1105,7 +1117,8 @@ impl<D: Deployment> Server<D> {
             parts.clients,
             parts.workers,
         );
-        let initial = initial_server_info(&core, settings.default_isa, endpoint_trust);
+        let initial =
+            initial_server_info(&core, &parts.fleets, settings.default_isa, endpoint_trust);
         let (info, revoked_certificates) = initial.await?;
         let readiness = Readiness::default();
         let (builds, observation_sink, observations) = BuildsCell::channel(&settings.builds);
