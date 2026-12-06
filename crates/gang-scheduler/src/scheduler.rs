@@ -14,8 +14,8 @@ use std::time::Duration;
 use gang_clock::{Tick, Timestamp};
 use gang_config::{ActionsConfig, ScalingConfig};
 use gang_spi::{
-    ActionsView, ControllerDrain, FleetResourceCapacity, LearnedHistory, ListingLimits,
-    SchedulerSnapshot, WorkerCacheStats,
+    ActionsView, ControllerDrain, LearnedHistory, ListingLimits, SchedulerSnapshot,
+    WorkerCacheStats,
 };
 use gang_types::{
     ActionResources, AttemptId, Bytes, FleetCatalog, FleetCountError, FleetName, InstanceId,
@@ -31,7 +31,7 @@ use crate::attempts::{
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport, PublishEvent,
 };
 use crate::backfill::{Backfill, BackfillKind, BackfillLease, BackfillStop, Release};
-use crate::capacity::{CapacityCatalog, CapacityError};
+use crate::capacity::CapacityCatalog;
 use crate::cordons::{Census, CordonError, CordonRegistry};
 use crate::escalation::KillCause;
 use crate::fitting::ClientFloors;
@@ -436,7 +436,7 @@ impl Scheduler {
         &self.policy
     }
 
-    /// Returns the capacity catalog reflecting local and peer observations.
+    /// Returns the capacity catalog reflecting connected workers' observations.
     #[must_use]
     pub const fn capacity(&self) -> &CapacityCatalog {
         &self.capacity
@@ -1143,23 +1143,6 @@ impl Scheduler {
         records: &[LearnedHistory],
     ) -> Result<(), SketchError> {
         self.learned.restore(now, records)
-    }
-
-    /// Replaces peer-local physical capacity observations, returning `true` if effective catalog
-    /// capacity changed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CapacityError`] if any observation names an unknown fleet or is below `1 KiB`.
-    pub fn set_peer_capacity_observations(
-        &mut self,
-        observations: impl IntoIterator<Item = FleetResourceCapacity>,
-    ) -> Result<bool, CapacityError> {
-        let changed = self.capacity.set_peer_observations(observations)?;
-        if changed {
-            self.sync_learned_memory_ceiling();
-        }
-        Ok(changed)
     }
 
     /// Recomputes local observed fleet physical capacities from connected workers, returning `true`
@@ -2983,35 +2966,17 @@ mod tests {
 
     #[test]
     fn fleet_shrink_clamps_lookup_and_export_without_new_observation() {
-        for peer in [false, true] {
-            let cat =
-                FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
-            let mut sched = make_scheduler(&cat, default_policy());
-            let (key, second) = seed_memory_history(&mut sched);
-            if peer {
-                assert!(
-                    sched
-                        .set_peer_capacity_observations([FleetResourceCapacity {
-                            fleet: 0,
-                            capacity: gang_types::Resources {
-                                vcpus: 16,
-                                memory: Bytes::gib(4),
-                                disk: Bytes::gib(100)
-                            },
-                        }])
-                        .expect("peer capacity")
-                );
-            } else {
-                sched
-                    .register(
-                        now(second),
-                        worker_reg("small", "i-smaller", 1, 16_000, 4, 100),
-                        &mut Effects::new(),
-                    )
-                    .expect("smaller worker");
-            }
-            assert_memory_history_ceiling(&mut sched, &key, second);
-        }
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let (key, second) = seed_memory_history(&mut sched);
+        sched
+            .register(
+                now(second),
+                worker_reg("small", "i-smaller", 1, 16_000, 4, 100),
+                &mut Effects::new(),
+            )
+            .expect("smaller worker");
+        assert_memory_history_ceiling(&mut sched, &key, second);
     }
 
     #[test]

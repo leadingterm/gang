@@ -1,9 +1,9 @@
 //! Observed physical fleet capacity facts and effective per-action resource ceilings (`§5.3`).
 //!
 //! Connected workers advertise their physical capacity, and that observation owns the fleet's
-//! capacity whether it is below or above the configured estimate. Local and peer-local
-//! observations combine by dimension minimum. The configured estimate in [`FleetCatalog`] is the
-//! prelaunch fallback for a fleet nobody has observed. Configured per-action ceilings stay
+//! capacity whether it is below or above the configured estimate. Workers of one fleet combine by
+//! dimension minimum. The configured estimate in [`FleetCatalog`] is the prelaunch fallback for a
+//! fleet nobody has observed. Configured per-action ceilings stay
 //! independent of observed capacity.
 
 use gang_spi::FleetResourceCapacity;
@@ -102,7 +102,6 @@ pub struct CapacityCatalog {
     current: FleetCatalog,
     estimates_by_fleet: Vec<Resources>,
     local: Vec<Option<Resources>>,
-    peer: Vec<Option<Resources>>,
     effective: Vec<Resources>,
     revision: u64,
 }
@@ -120,7 +119,6 @@ impl CapacityCatalog {
             estimates,
             estimates_by_fleet,
             local: vec![None; count],
-            peer: vec![None; count],
             effective,
             revision: 0,
         }
@@ -232,47 +230,7 @@ impl CapacityCatalog {
         self.rebuild()
     }
 
-    /// Replaces peer physical observations, combining duplicate fleets by dimension minimum.
-    ///
-    /// # Errors
-    /// Returns an error for an unknown fleet or an invalid resource capacity.
-    pub fn set_peer_observations(
-        &mut self,
-        observations: impl IntoIterator<Item = FleetResourceCapacity>,
-    ) -> Result<bool, CapacityError> {
-        let next = self.collect_observations(observations)?;
-        if self.peer == next {
-            return Ok(false);
-        }
-        self.peer = next;
-        self.rebuild()
-    }
-
-    /// Clears peer observations, returning whether the effective catalog changed.
-    pub fn clear_peer_observations(&mut self) -> bool {
-        if self.peer.iter().all(Option::is_none) {
-            return false;
-        }
-        self.peer.fill(None);
-        self.rebuild().unwrap_or(false)
-    }
-
-    /// Writes the local physical capacities, excluding peer observations; a fleet without a local
-    /// worker reports its configured estimate.
-    pub fn local_fleet_capacity(&self, into: &mut Vec<FleetResourceCapacity>) {
-        into.clear();
-        for (fleet, (&estimate, &local)) in
-            self.estimates_by_fleet.iter().zip(&self.local).enumerate()
-        {
-            into.push(FleetResourceCapacity {
-                fleet,
-                capacity: local.unwrap_or(estimate),
-            });
-        }
-    }
-
-    /// Writes the effective physical capacities: local and peer observations combined by
-    /// minimum, else the configured estimate.
+    /// Writes the effective physical capacities: local observations, else the configured estimate.
     pub fn fleet_capacity(&self, into: &mut Vec<FleetResourceCapacity>) {
         into.clear();
         into.extend(
@@ -316,11 +274,7 @@ impl CapacityCatalog {
     fn rebuild(&mut self) -> Result<bool, CapacityError> {
         let mut effective = Vec::with_capacity(self.estimates.len());
         for (index, &estimate) in self.estimates_by_fleet.iter().enumerate() {
-            effective.push(match (self.local[index], self.peer[index]) {
-                (Some(local), Some(peer)) => minimum(local, peer),
-                (Some(observed), None) | (None, Some(observed)) => observed,
-                (None, None) => estimate,
-            });
+            effective.push(self.local[index].unwrap_or(estimate));
         }
         if effective == self.effective {
             return Ok(false);
@@ -460,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn local_and_peer_observations_lower_and_recover_to_the_estimate_keeping_ceilings() {
+    fn local_observations_lower_and_recover_to_the_estimate_keeping_ceilings() {
         let mut cap = CapacityCatalog::new(two_fleets());
         assert_eq!(cap.revision(), 0);
         let alpha = cap.fleet(0).expect("alpha");
@@ -482,43 +436,12 @@ mod tests {
         // Policy ceiling remains 4 GiB independent of observed physical memory.
         assert_eq!(alpha.memory_ceiling_kb, 4 * 1024 * 1024);
 
-        // Peer lowers beta below its estimate; local_fleet_capacity omits peer facts.
-        assert!(
-            cap.set_peer_observations([FleetResourceCapacity {
-                fleet: 1,
-                capacity: Resources {
-                    vcpus: 16,
-                    memory: Bytes::gib(24),
-                    disk: Bytes::gib(100)
-                },
-            }])
-            .expect("peer obs")
-        );
-        assert_eq!(
-            cap.fleet(1).expect("beta").physical_memory_kb,
-            24 * 1024 * 1024
-        );
-        let mut local_only = Vec::new();
-        cap.local_fleet_capacity(&mut local_only);
-        assert_eq!(
-            local_only[1].capacity.memory,
-            Bytes::gib(32),
-            "local rows omit peer facts"
-        );
-
         // Disconnecting w1 restores alpha to its configured estimate.
         workers.disconnect(w1);
         assert!(cap.refresh_local(&workers));
         assert_eq!(
             cap.fleet(0).expect("alpha").physical_memory_kb,
             63 * 1024 * 1024
-        );
-
-        // Clearing peer facts restores beta to its configured estimate.
-        assert!(cap.clear_peer_observations());
-        assert_eq!(
-            cap.fleet(1).expect("beta").physical_memory_kb,
-            32 * 1024 * 1024
         );
     }
 
@@ -545,8 +468,6 @@ mod tests {
             Bytes::gib(32),
             "no observation"
         );
-        cap.local_fleet_capacity(&mut observed);
-        assert_eq!(observed[0].capacity, advertised);
         let alpha = cap.fleet(0).expect("alpha");
         assert_eq!(alpha.physical_memory_kb, advertised.memory.get() / 1024);
         assert_eq!(
@@ -555,25 +476,7 @@ mod tests {
             "the configured action ceiling stays independent of observed capacity"
         );
 
-        // Peers still combine conservatively with the local observation.
-        let peer = Resources {
-            memory: Bytes::gib(70),
-            ..advertised
-        };
-        assert!(
-            cap.set_peer_observations([FleetResourceCapacity {
-                fleet: 0,
-                capacity: peer,
-            }])
-            .expect("peer")
-        );
-        cap.fleet_capacity(&mut observed);
-        assert_eq!(observed[0].capacity, peer);
-        cap.local_fleet_capacity(&mut observed);
-        assert_eq!(observed[0].capacity, advertised, "local rows omit peers");
-
         // Losing every observation falls back to the configured estimate.
-        assert!(cap.clear_peer_observations());
         assert!(cap.set_local_observations([]).expect("clear local"));
         cap.fleet_capacity(&mut observed);
         assert_eq!(observed[0].capacity.memory, Bytes::gib(63));
@@ -637,7 +540,7 @@ mod tests {
             Err(CapacityError::UnknownFleet { fleet: 9, count: 2 })
         ));
         assert!(matches!(
-            cap.set_peer_observations([FleetResourceCapacity {
+            cap.set_local_observations([FleetResourceCapacity {
                 fleet: 0,
                 capacity: Resources {
                     vcpus: 16,
@@ -648,8 +551,9 @@ mod tests {
             Err(CapacityError::BelowOneKib { fleet: 0, .. })
         ));
     }
+
     #[test]
-    fn all_dimensions_use_minimum_and_recover_after_peer_disconnect() {
+    fn all_dimensions_use_minimum_and_recover_to_the_estimate() {
         let mut catalog = CapacityCatalog::new(two_fleets());
         let entry = |vcpus, memory, disk| FleetResourceCapacity {
             fleet: 0,
@@ -661,13 +565,8 @@ mod tests {
         };
         assert!(
             catalog
-                .set_local_observations([entry(12, 48, 80)])
+                .set_local_observations([entry(12, 48, 80), entry(8, 60, 50), entry(10, 40, 70)])
                 .expect("local")
-        );
-        assert!(
-            catalog
-                .set_peer_observations([entry(8, 60, 50), entry(10, 40, 70)])
-                .expect("peer")
         );
         let mut observed = Vec::new();
         catalog.fleet_capacity(&mut observed);
@@ -680,25 +579,7 @@ mod tests {
             }
         );
         let current = catalog.fleet(0).expect("fleet");
-        assert_eq!(
-            (
-                current.physical_vcpus,
-                current.physical_memory_kb,
-                current.physical_disk_kb
-            ),
-            (8, 40 * 1024 * 1024, 50 * 1024 * 1024)
-        );
         assert_eq!(current.memory_ceiling_kb, 4 * 1024 * 1024);
-        assert!(catalog.clear_peer_observations());
-        catalog.fleet_capacity(&mut observed);
-        assert_eq!(
-            observed[0].capacity,
-            Resources {
-                vcpus: 12,
-                memory: Bytes::gib(48),
-                disk: Bytes::gib(80)
-            }
-        );
         assert!(catalog.set_local_observations([]).expect("clear local"));
         catalog.fleet_capacity(&mut observed);
         assert_eq!(

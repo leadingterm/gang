@@ -26,17 +26,16 @@ use gang_reapi::google::rpc::Code as RpcCode;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
 use gang_scheduler::{
-    AdmissionError, AdmissionRequest, AdmitError, CapacityError, Census, CompletedObservation,
-    CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError,
-    KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason, Scheduler,
-    SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
+    AdmissionError, AdmissionRequest, AdmitError, Census, CompletedObservation, CompletionStatus,
+    CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError, KillReason, Now,
+    OperationKey, OperationUpdate, RegisterError, RehomeReason, Scheduler, SketchError,
+    WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
-    ExecutionTimes, Fence, FleetResourceCapacity, InputHydration, LearnedHistory, LeaseEpoch,
-    ListingLimits, Observation, ObservationSink, OperationAttribution, Origin, Phase, PortError,
-    RecordVersion, Rejection, SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval,
-    WorkerRetirementPath,
+    ExecutionTimes, Fence, InputHydration, LearnedHistory, LeaseEpoch, ListingLimits, Observation,
+    ObservationSink, OperationAttribution, Origin, Phase, PortError, RecordVersion, Rejection,
+    SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval, WorkerRetirementPath,
 };
 use gang_types::{
     ActionResources, AttemptId, Bytes, CpuWeight, Digest, Ec2InstanceArn, Identity, InstanceId,
@@ -479,13 +478,6 @@ pub enum ControlMsg {
         records: Vec<LearnedHistory>,
         /// Reply channel reporting success or [`SketchError`].
         reply: oneshot::Sender<Result<(), SketchError>>,
-    },
-    /// Replace peer-local physical capacity observations.
-    SetPeerCapacity {
-        /// Peer observations by fleet index.
-        observations: Vec<FleetResourceCapacity>,
-        /// Reply channel reporting whether effective capacity changed or [`CapacityError`].
-        reply: oneshot::Sender<Result<bool, CapacityError>>,
     },
     /// Recompute local observed fleet physical capacities from connected workers.
     RefreshLocalCapacity {
@@ -1082,13 +1074,6 @@ impl<C: Clock> ControllerActor<C> {
                 reply,
             } => {
                 let res = self.scheduler.restore_learned_history(wall, &records);
-                let _ = reply.send(res);
-            }
-            ControlMsg::SetPeerCapacity {
-                observations,
-                reply,
-            } => {
-                let res = self.scheduler.set_peer_capacity_observations(observations);
                 let _ = reply.send(res);
             }
             ControlMsg::RefreshLocalCapacity { reply } => {
