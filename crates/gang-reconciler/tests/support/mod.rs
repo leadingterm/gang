@@ -157,15 +157,43 @@ impl Harness {
         self.queue_candidates_sized(candidates, count, ActionResources::default());
     }
 
+    /// Queues `count` actions with no resource requests on the fleet at index `fleet`, each
+    /// pinned to the worker rootfs `environment`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `fleet` is out of range or `environment` is not a valid identity.
+    pub fn queue_pinned(&mut self, fleet: usize, count: usize, environment: &str) -> TestResult {
+        let candidates = FleetSet::try_from_indices([fleet])?;
+        self.queue_demand(
+            candidates,
+            count,
+            ActionResources::default(),
+            Some(&environment.parse()?),
+        );
+        Ok(())
+    }
+
     fn queue_candidates_sized(
         &mut self,
         candidates: FleetSet,
         count: usize,
         resources: ActionResources,
     ) {
+        self.queue_demand(candidates, count, resources, None);
+    }
+
+    fn queue_demand(
+        &mut self,
+        candidates: FleetSet,
+        count: usize,
+        resources: ActionResources,
+        environment: Option<&gang_types::ActionEnvironment>,
+    ) {
         let queued_since = self.clock.wall();
         for _ in 0..count {
             self.snapshot.queued.push(QueuedDemand {
+                environment: environment.cloned(),
                 source: None,
                 candidates,
                 resources,

@@ -1568,6 +1568,7 @@ mod tests {
         use gang_types::{ActionResources, FleetSet};
 
         let queued = QueuedDemand {
+            environment: None,
             source: None,
             candidates: FleetSet::prefix(1)?,
             resources: ActionResources::default(),

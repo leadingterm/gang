@@ -36,6 +36,8 @@ Development and pull-request checks use `fastbuild`. The merge queue uses `--con
 
 For native Darwin targets or offline debugging, use `--config=local` instead, not together with `--config=gang`. The local configuration selects the devShell's pinned action tools and Apple's toolchain where needed.
 
+Gang's own `--config=gang` builds are pinned by running `gang setup` (or `gang bazelrc`) against the server first. Unpinned builds work, and `gang doctor` fails them until `gang setup` runs.
+
 Every Bazel configuration caps the client-side server's JVM heap at 3 GiB and shuts it down after 60 seconds idle. Agents run Bazel under `nice -n 15`.
 
 ```sh
@@ -157,7 +159,7 @@ time_zone = "Europe/Paris"
 
 ## Action capabilities
 
-Actions have no network grant by default. Unknown platform properties (except the harmless `supports-workers` marker), network requests without an eligible fleet grant, and requests exceeding action ceilings are rejected at admission. Workers register their rootfs identity as `gang_action_environment`; a request that carries it runs only on workers with exactly that identity, and `gang setup` pins it for you. To grant public egress, extend an existing `bwrap` fleet in `gang.toml`:
+Actions have no network grant by default. Unknown platform properties (except the harmless `supports-workers` marker and `gang_action_environment`, the rootfs pin), network requests without an eligible fleet grant, and requests exceeding action ceilings are rejected at admission. Workers register their rootfs identity as `gang_action_environment`; a request that carries it runs only on workers with exactly that identity, and `gang setup` pins it for you. To grant public egress, extend an existing `bwrap` fleet in `gang.toml`:
 
 ```toml
 [fleets.actions]
@@ -182,7 +184,7 @@ The resource ceilings are optional per-action request ceilings, not total worker
 exec_properties = {"ISA": "x86-64", "network": "requested"}
 ```
 
-Explicit execution properties override the defaults `gang bazelrc` renders, so build them from the pinned identity and keep the ISA of your selected execution platform: `exec_properties = dict(EXEC_PROPERTIES, ISA = "x86-64", network = "requested")` with `load("@gang_env//:defs.bzl", "EXEC_PROPERTIES")`.
+`gang setup` pins the default platforms. A workspace with explicit `exec_properties` must add `gang_action_environment` itself, read from the `GANG_ACTION_ENVIRONMENT` repository environment through a repository rule: copy `bazel/action_environment/repository.bzl` from Gang's repository. Merge it into the platform and keep the ISA of your selected execution platform: `exec_properties = dict(EXEC_PROPERTIES, ISA = "x86-64", network = "requested")`.
 
 The `requires-network` tag alone does not transmit that remote request. See the [specification](docs/SPECIFICATION.md#34-sandboxes-gang-noop-gang-bwrap) for the complete policy, resolver and sandbox contract.
 
@@ -192,7 +194,7 @@ A build fails with `Action ... is missing from CAS`, or uploads go to a cache ot
 
 The usual cause is a `~/.bazelrc`, an imported rc file, or a `--config` that sets `--remote_cache` or `--remote_executor`. Those flags override the workspace's committed Gang flags. Remove them from that file or config.
 
-A build fails with `gang_action_environment <id> matches no eligible fleet`. Gang's worker rootfs changed since `gang setup` last ran. Run `gang setup` again; `gang doctor` names a stale or missing pin. Until then, actions without the pin still run, but nothing separates their cached results by rootfs.
+A build fails with `gang_action_environment <id> matches no fleet`, a `FAILED_PRECONDITION` that names the identities served now. Gang's worker rootfs changed since `gang setup` last ran. Run `gang setup` again; `gang doctor` names a stale or missing pin. Until then, actions without the pin still run, but nothing separates their cached results by rootfs.
 
 ## License
 

@@ -88,6 +88,7 @@ fn parameters() -> SampleParameters {
         large_fleet: "local-large".to_owned(),
         large_memory_kb: 16_777_216,
         requested_sandbox: Sandbox::Noop,
+        noop_environment: "host:e2e".to_owned(),
         glibc_tool: None,
     }
 }
@@ -275,6 +276,10 @@ fn config_bzl_defines_the_action_environment() {
         "{config}"
     );
     assert!(config.contains("ACTION_IPC = False\n"), "{config}");
+    assert!(
+        config.contains("NOOP_ENVIRONMENT = \"host:e2e\"\n"),
+        "{config}"
+    );
     assert!(
         config.contains("HOST_ACTION_PATH = \"/usr/bin:/bin\"\n"),
         "{config}"

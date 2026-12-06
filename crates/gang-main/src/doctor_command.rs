@@ -160,6 +160,7 @@ const fn activity(check: Check) -> Option<&'static str> {
         | Check::TlsCertificate
         | Check::CredentialHelper
         | Check::Clock
+        | Check::ActionEnvironment
         | Check::RemoteHeaders => None,
     }
 }
@@ -496,15 +497,15 @@ mod tests {
         assert_eq!(
             stdout.text(),
             text_of(&[
-                "    ok  server             https://gang.example.com answers",
-                "    ok  tls                trusted by the system roots",
-                "    ok  bazel              Bazel 8.7.0 reported its effective flags",
-                "    ok  remote_executor    grpcs://gang.example.com:443",
-                "    ok  remote_cache       grpcs://gang.example.com:443",
-                "    ok  tls_certificate    none needed; the system roots apply",
-                "    ok  credential_helper  gang.example.com=gang",
-                "    ok  credentials        gang get returns a token",
-                "    ok  clock              within 1s of the server",
+                "    ok  server              https://gang.example.com answers",
+                "    ok  tls                 trusted by the system roots",
+                "    ok  bazel               Bazel 8.7.0 reported its effective flags",
+                "    ok  remote_executor     grpcs://gang.example.com:443",
+                "    ok  remote_cache        grpcs://gang.example.com:443",
+                "    ok  tls_certificate     none needed; the system roots apply",
+                "    ok  credential_helper   gang.example.com=gang",
+                "    ok  credentials         gang get returns a token",
+                "    ok  clock               within 1s of the server",
             ])
         );
         assert_eq!(stderr.text(), "");
@@ -517,17 +518,17 @@ mod tests {
         assert_eq!(
             stdout.text(),
             text_of(&[
-                "    ok  server             https://gang.example.com answers",
-                "    ok  tls                trusted by the system roots",
-                "    ok  bazel              Bazel 8.7.0 reported its effective flags",
-                "    ok  remote_executor    grpcs://gang.example.com:443",
-                "  fail  remote_cache       grpcs://cache.corp.example.com from ~/.bazelrc",
+                "    ok  server              https://gang.example.com answers",
+                "    ok  tls                 trusted by the system roots",
+                "    ok  bazel               Bazel 8.7.0 reported its effective flags",
+                "    ok  remote_executor     grpcs://gang.example.com:443",
+                "  fail  remote_cache        grpcs://cache.corp.example.com from ~/.bazelrc",
                 "   fix  remove --remote_cache from ~/.bazelrc; actions upload elsewhere and fail with \"missing from CAS\"",
-                "    ok  tls_certificate    none needed; the system roots apply",
-                "    ok  credential_helper  gang.example.com=gang",
-                "  fail  credentials        not logged in",
+                "    ok  tls_certificate     none needed; the system roots apply",
+                "    ok  credential_helper   gang.example.com=gang",
+                "  fail  credentials         not logged in",
                 "   fix  gang login --server https://gang.example.com",
-                "  warn  clock              41s ahead of the server",
+                "  warn  clock               41s ahead of the server",
                 "   fix  sync this machine's clock; tokens are refused beyond the skew limit",
             ])
         );
@@ -541,16 +542,16 @@ mod tests {
         assert_eq!(
             stdout.text(),
             text_of(&[
-                "  fail  server             cannot reach https://gang.example.com",
+                "  fail  server              cannot reach https://gang.example.com",
                 "   fix  check --server; for a farm on this machine, run gang local up",
-                "  skip  tls                needs the server",
-                "    ok  bazel              Bazel 8.7.0 reported its effective flags",
-                "  skip  remote_executor    needs the server",
-                "  skip  remote_cache       needs the server",
-                "  skip  tls_certificate    needs the server",
-                "  skip  credential_helper  needs the server",
-                "  skip  credentials        needs the server",
-                "  skip  clock              needs the server",
+                "  skip  tls                 needs the server",
+                "    ok  bazel               Bazel 8.7.0 reported its effective flags",
+                "  skip  remote_executor     needs the server",
+                "  skip  remote_cache        needs the server",
+                "  skip  tls_certificate     needs the server",
+                "  skip  credential_helper   needs the server",
+                "  skip  credentials         needs the server",
+                "  skip  clock               needs the server",
             ])
         );
     }
@@ -563,11 +564,11 @@ mod tests {
         assert_eq!(
             stdout.text(),
             text_of(&[
-                "  fail  remote_cache       grpcs://cache.corp.example.com from ~/.bazelrc",
+                "  fail  remote_cache        grpcs://cache.corp.example.com from ~/.bazelrc",
                 "   fix  remove --remote_cache from ~/.bazelrc; actions upload elsewhere and fail with \"missing from CAS\"",
-                "  fail  credentials        not logged in",
+                "  fail  credentials         not logged in",
                 "   fix  gang login --server https://gang.example.com",
-                "  warn  clock              41s ahead of the server",
+                "  warn  clock               41s ahead of the server",
                 "   fix  sync this machine's clock; tokens are refused beyond the skew limit",
             ])
         );
@@ -648,7 +649,7 @@ mod tests {
         stream.observe(Event::Finished(&server));
         assert_eq!(
             stdout.text(),
-            text_of(&["    ok  server             answers"])
+            text_of(&["    ok  server              answers"])
         );
 
         stream.observe(Event::Started(Check::Bazel));
@@ -657,8 +658,8 @@ mod tests {
         assert_eq!(
             stdout.text(),
             text_of(&[
-                "    ok  server             answers",
-                "  fail  bazel              cannot run",
+                "    ok  server              answers",
+                "  fail  bazel               cannot run",
                 "   fix  install Bazel",
             ])
         );
@@ -669,7 +670,7 @@ mod tests {
 
     #[test]
     fn the_subject_column_is_the_longest_check_name_plus_two() {
-        assert_eq!(subject_width(), "credential_helper".len() + 2);
+        assert_eq!(subject_width(), "action_environment".len() + 2);
     }
 
     #[test]
@@ -690,7 +691,7 @@ mod tests {
     fn the_wait_label_pads_the_check_name_to_the_subject_column() {
         assert_eq!(
             wait_label(Check::Server).as_deref(),
-            Some("server             asking the server")
+            Some("server              asking the server")
         );
         assert_eq!(wait_label(Check::Tls), None);
     }

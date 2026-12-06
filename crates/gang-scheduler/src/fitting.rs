@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 
 use gang_config::{ColdStartTuning, DiskMinReservation, MinReservation};
 use gang_types::{
-    ActionEnvironment, ActionResources, Bytes, FleetCatalog, FleetSet, NetworkRequest, Refusal,
-    property,
+    ActionResources, Bytes, FleetCatalog, FleetSet, NetworkRequest, Refusal, property,
 };
 
 use crate::sketch::{ResourceSketch, SketchKey};
@@ -64,9 +63,6 @@ pub struct ValidatedProperties {
     pub selectors: BTreeMap<String, String>,
     /// Original client numeric resource floors.
     pub floors: ClientFloors,
-    /// The worker rootfs identity the request pins, if any; the catalog has already matched it
-    /// exactly against the candidate fleets.
-    pub environment: Option<ActionEnvironment>,
 }
 
 /// Result of fitting learned/cold-start reservations to the admitted fleet set and current
@@ -115,6 +111,7 @@ pub fn normalized_cpu_millicores(
 pub fn validate_properties<'a>(
     catalog: &FleetCatalog,
     properties: impl IntoIterator<Item = (&'a str, &'a str)>,
+    serving: FleetSet,
 ) -> Result<ValidatedProperties, Refusal> {
     let mut normalized: BTreeMap<String, String> = BTreeMap::new();
     for (key, value) in properties {
@@ -130,7 +127,7 @@ pub fn validate_properties<'a>(
         normalized
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str())),
-    )?;
+    )? & serving;
     if candidates.is_empty() {
         return Err(Refusal::Combination);
     }
@@ -181,9 +178,6 @@ pub fn validate_properties<'a>(
         return Err(Refusal::Combination);
     }
 
-    let environment = normalized
-        .get(property::ACTION_ENVIRONMENT)
-        .and_then(|identity| identity.parse().ok());
     let selectors = normalized
         .into_iter()
         .filter(|(key, _)| {
@@ -202,7 +196,6 @@ pub fn validate_properties<'a>(
         candidates: valid_candidates,
         selectors,
         floors,
-        environment,
     })
 }
 
@@ -676,10 +669,11 @@ mod tests {
             [
                 (property::ISA, "x86-64"),
                 (property::SUPPORTS_WORKERS, "1"),
-                (property::ACTION_ENVIRONMENT, "host:test"),
+                (property::ACTION_ENVIRONMENT, "host:legacy"),
                 (property::NETWORK, "not-requested"),
                 (property::CPU_COUNT, "2"),
             ],
+            cat.all_fleets(),
         )
         .expect("valid");
         assert_eq!(validated.candidates.len(), 2);
@@ -689,36 +683,22 @@ mod tests {
             Some("x86-64")
         );
         assert!(!validated.selectors.contains_key(property::SUPPORTS_WORKERS));
-        assert_eq!(
-            validated
-                .selectors
-                .get(property::ACTION_ENVIRONMENT)
-                .map(String::as_str),
-            Some("host:test"),
-            "a pin is an exact selector"
-        );
-        assert!(matches!(
-            validate_properties(&cat, [(property::ACTION_ENVIRONMENT, "host:legacy")]),
-            Err(Refusal::Incompatible {
-                key: property::ACTION_ENVIRONMENT,
-                ..
-            })
-        ));
         assert!(!validated.selectors.contains_key(property::NETWORK));
 
         // Requesting network restricts candidates to `x86-net`.
-        let net = validate_properties(&cat, [(property::NETWORK, "requested")]).expect("net");
+        let net = validate_properties(&cat, [(property::NETWORK, "requested")], cat.all_fleets())
+            .expect("net");
         assert_eq!(net.candidates.iter().collect::<Vec<_>>(), vec![1]);
 
         // Unknown key is refused.
         assert!(matches!(
-            validate_properties(&cat, [("bogus_key", "1")]),
+            validate_properties(&cat, [("bogus_key", "1")], cat.all_fleets()),
             Err(Refusal::Unknown { .. })
         ));
 
         // Over-ceiling request is refused.
         assert!(matches!(
-            validate_properties(&cat, [(property::CPU_COUNT, "9")]),
+            validate_properties(&cat, [(property::CPU_COUNT, "9")], cat.all_fleets()),
             Err(Refusal::Incompatible {
                 key: property::CPU_COUNT,
                 ..
@@ -951,7 +931,8 @@ mod tests {
         let catalog =
             FleetCatalog::try_new(vec![fleet("small", Isa::X86_64, 8, 16, 100, None, false)])
                 .expect("catalog");
-        let validated = validate_properties(&catalog, std::iter::empty()).expect("admitted");
+        let validated = validate_properties(&catalog, std::iter::empty(), catalog.all_fleets())
+            .expect("admitted");
         let bounds = LearnedBounds::for_candidates(&catalog, &validated);
         for target in ["//pkg:new", "//other:new"] {
             assert_eq!(sketch.sibling_cpu(target, "Tlc", 11), Some(9_000));

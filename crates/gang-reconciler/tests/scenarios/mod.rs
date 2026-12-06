@@ -1076,6 +1076,153 @@ fn mismatched_and_unknown_workers_supply_capacity_without_early_draining() -> Te
 }
 
 #[test]
+fn pinned_demand_scales_out_instead_of_queueing_behind_workers_on_another_rootfs() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(0, NonZeroU32::new(4).unwrap())?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "old-first", secs(60))?;
+    serve(&mut h, "old-second", secs(60))?;
+    for worker in &mut h.snapshot.workers {
+        worker.environment = Some("host:old".parse()?);
+    }
+    h.queue_pinned(X86, 1, "host:test")?;
+    let steps = h.run();
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { .. })),
+        "pinned work cannot run on either old worker: {steps:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn idle_workers_on_another_rootfs_are_swapped_for_pinned_work_at_the_cap() -> TestResult {
+    for max_cordons in [1_u16, 0] {
+        let mut policy = policy()?;
+        policy.instances = InstanceBounds::try_new(0, NonZeroU32::new(2).unwrap())?;
+        let mut scaling = settings(50)?;
+        scaling.max_cordons = max_cordons;
+        let mut h = Harness::with_scaling(vec![policy], scaling);
+        h.settle_term()?;
+        serve(&mut h, "old-first", secs(60))?;
+        serve(&mut h, "old-second", secs(60))?;
+        for worker in &mut h.snapshot.workers {
+            worker.environment = Some("host:old".parse()?);
+        }
+        h.queue_pinned(X86, 1, "host:test")?;
+        let steps = h.run();
+        assert!(
+            steps.iter().any(|step| matches!(
+                step.action,
+                Action::StartDrain {
+                    reason: DrainReason::VersionSkew,
+                    ..
+                }
+            )),
+            "max_cordons {max_cordons}: an idle old worker must be retired at the cap: {steps:?}"
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step.action, Action::ScaleOut { .. })),
+            "max_cordons {max_cordons}: the cap leaves no room to surge"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn expected_wait_never_places_pinned_work_on_a_worker_of_another_rootfs() -> TestResult {
+    for (pin, waits) in [("host:test", true), ("host:old", false)] {
+        let mut policy = policy()?;
+        policy.instances = InstanceBounds::try_new(1, NonZeroU32::MIN)?;
+        let mut h = Harness::with_policy(policy);
+        h.settle_term()?;
+        serve(&mut h, "old", secs(60))?;
+        h.snapshot.workers[0].environment = Some("host:old".parse()?);
+        h.queue_pinned(X86, 1, pin)?;
+        h.run();
+        let wait = h.outlook(X86)?.expected_wait;
+        assert_eq!(
+            wait != Some(Duration::ZERO),
+            waits,
+            "pin {pin}: the old worker is free, but only its own rootfs may use it ({wait:?})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn busy_workers_on_another_rootfs_are_not_retired_for_pinned_work() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(0, NonZeroU32::new(1).unwrap())?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "old", secs(60))?;
+    h.set_running("old", 1)?;
+    h.snapshot.workers[0].environment = Some("host:old".parse()?);
+    h.queue_pinned(X86, 1, "host:test")?;
+    assert!(
+        !h.run().iter().any(|step| matches!(
+            step.action,
+            Action::StartDrain { .. } | Action::Terminate { .. }
+        )),
+        "running work is never cut off for pinned work"
+    );
+    Ok(())
+}
+
+#[test]
+fn work_pinned_to_an_old_rootfs_waits_for_its_workers_instead_of_scaling_out() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(0, NonZeroU32::new(4).unwrap())?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "old", secs(60))?;
+    h.set_running("old", 1)?;
+    h.snapshot.workers[0].environment = Some("host:old".parse()?);
+    h.queue_pinned(X86, 3, "host:old")?;
+    assert!(
+        !h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { .. })),
+        "no launch can run the old rootfs"
+    );
+    Ok(())
+}
+
+#[test]
+fn unpinned_demand_and_current_rootfs_workers_still_supply_capacity() -> TestResult {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(0, NonZeroU32::new(4).unwrap())?;
+    // Unpinned work runs on a worker of another rootfs, so that worker is supply for it.
+    let mut h = Harness::with_policy(policy.clone());
+    h.settle_term()?;
+    serve(&mut h, "old", secs(60))?;
+    h.snapshot.workers[0].environment = Some("host:old".parse()?);
+    h.queue(X86, 1)?;
+    assert!(
+        !h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { .. }))
+    );
+    // Pinned work runs on a worker that reports the fleet's rootfs.
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    serve(&mut h, "current", secs(60))?;
+    h.snapshot.workers[0].environment = Some("host:test".parse()?);
+    h.queue_pinned(X86, 1, "host:test")?;
+    assert!(
+        !h.run()
+            .iter()
+            .any(|step| matches!(step.action, Action::ScaleOut { .. }))
+    );
+    Ok(())
+}
+
+#[test]
 fn stale_busy_instance_is_replaced_at_max_without_duplicate_purchase() -> TestResult {
     let mut policy = policy()?;
     policy.instances = InstanceBounds::try_new(2, NonZeroU32::new(2).unwrap())?;

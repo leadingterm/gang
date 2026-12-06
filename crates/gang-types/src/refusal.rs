@@ -53,6 +53,14 @@ pub enum Refusal {
         /// Distinct fleet values, sorted in ascending order.
         offered: Vec<String>,
     },
+    /// A request pins a worker rootfs that no eligible fleet runs: the client's pin is stale or
+    /// not Gang's.
+    Environment {
+        /// The pinned identity.
+        requested: String,
+        /// The distinct identities the fleets serve now, sorted in ascending order.
+        offered: Vec<String>,
+    },
     /// Every key holds on some fleet, but no single fleet holds them all.
     Combination,
 }
@@ -108,6 +116,12 @@ impl Display for Refusal {
                 }
                 f.write_str(")")
             }
+            Self::Environment { requested, offered } => write!(
+                f,
+                "{} {requested} matches no fleet (fleets run {}); run `gang setup` to pin the current rootfs, or update the checked-in pin",
+                crate::property::ACTION_ENVIRONMENT,
+                offered.join(", ")
+            ),
             Self::Combination => f.write_str("no single fleet accepts every requested property"),
         }
     }

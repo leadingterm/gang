@@ -1,5 +1,5 @@
 load("@gang_env//:defs.bzl", "EXEC_PROPERTIES")
-load(":config.bzl", "CPU_COUNT", "ISA", "LARGE_FLEET", "LARGE_MEMORY_KB", "MEMORY_KB", "REQUESTED_SANDBOX", "SIGNAL_COMMAND")
+load(":config.bzl", "CPU_COUNT", "ISA", "LARGE_FLEET", "LARGE_MEMORY_KB", "MEMORY_KB", "NOOP_ENVIRONMENT", "REQUESTED_SANDBOX", "SIGNAL_COMMAND")
 load(":rules.bzl", "environment_witness", "input_root_probe", "probe", "rate_held", "rate_stream")
 
 environment_witness(
@@ -88,7 +88,7 @@ probe(
     name = "sandbox_requested",
     host = True,
     script = NAMESPACES,
-    exec_properties = dict(EXEC_PROPERTIES, ISA = ISA, sandbox = REQUESTED_SANDBOX, gang_action_environment = "host:e2e"),
+    exec_properties = dict(EXEC_PROPERTIES, ISA = ISA, sandbox = REQUESTED_SANDBOX, gang_action_environment = NOOP_ENVIRONMENT),
 )
 
 # Built together while the harness holds every pass until both are queued (crates/gang-e2e/src/fleets.rs), so

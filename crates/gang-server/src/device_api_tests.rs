@@ -48,6 +48,7 @@ impl Fixture {
             None,
             Scheme::Token,
             &harness.core.host.providers,
+            Vec::new(),
         )
         .expect("server info builds");
         let mounted = harness.routes.device();

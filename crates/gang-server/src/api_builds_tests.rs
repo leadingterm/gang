@@ -53,6 +53,7 @@ fn fixture(permission: Permission) -> (Api<TlsDeployment>, BuildsCell) {
         None,
         Scheme::Token,
         &harness.core.host.providers,
+        Vec::new(),
     )
     .expect("server info");
     let builds = BuildsCell::new(&BuildsConfig::default());

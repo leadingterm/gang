@@ -69,6 +69,7 @@ pub fn fill_snapshot(
             queued_since: op.queued_since.wall,
             priority: op.priority,
             expected: expected_duration(op, durations, now.wall),
+            environment: op.environment.clone(),
         });
     }
 

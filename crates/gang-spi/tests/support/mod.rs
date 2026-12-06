@@ -605,6 +605,7 @@ impl SchedulerPort for Stub {
         into.fleet_capacity.clear();
         let candidates = FleetSet::prefix(1).map_err(PortError::backend)?;
         into.queued.push(QueuedDemand {
+            environment: None,
             source: None,
             candidates,
             resources: ActionResources::default(),

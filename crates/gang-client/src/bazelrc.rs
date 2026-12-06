@@ -85,7 +85,7 @@ pub fn render(
         "build --remote_default_exec_properties={}",
         quote(&format!("{}={}", property::ISA, info.default_isa))
     ));
-    if let Some(environment) = &info.action_environment {
+    if let Some(environment) = info.default_action_environment() {
         lines.push(format!(
             "common --repo_env=GANG_ACTION_ENVIRONMENT={}",
             quote(environment.as_str())
@@ -94,6 +94,8 @@ pub fn render(
             "build --remote_default_exec_properties={}",
             quote(&format!("{}={environment}", property::ACTION_ENVIRONMENT))
         ));
+        // A pinned action's cached result may only come from a worker of this rootfs.
+        lines.push("build --noremote_upload_local_results".to_owned());
     }
     if info.ca_certificate.is_some() {
         lines.push(format!("build --tls_certificate={}", quote(certificate)));
@@ -139,7 +141,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use gang_types::{CertificatePem, Url};
-    use gang_wire::{Isa, NoAuthentication, TokenAuthentication, name};
+    use gang_wire::{FleetEnvironment, Isa, NoAuthentication, TokenAuthentication, name};
 
     use super::*;
 
@@ -153,7 +155,7 @@ mod tests {
             ca_certificate: ca_certificate
                 .map(|text| CertificatePem::try_new(text).expect("valid certificate")),
             default_isa: Isa::X86_64,
-            action_environment: None,
+            action_environments: Vec::new(),
             version: None,
             authentication,
         }
@@ -166,10 +168,26 @@ mod tests {
         })
     }
 
-    #[test]
-    fn both_writers_render_the_action_environment_pins() {
+    fn server_with_fleets(fleets: Vec<FleetEnvironment>) -> Server<Value> {
         let mut server = info(Authentication::None(NoAuthentication {}), None);
-        server.action_environment = Some("host:alternate".parse().expect("valid test environment"));
+        server.action_environments = fleets;
+        server
+    }
+
+    fn fleet(isa: Isa, environment: &str) -> FleetEnvironment {
+        FleetEnvironment {
+            fleet: format!("workers-{}", isa.as_str()),
+            isa,
+            action_environment: environment.parse().expect("valid test environment"),
+        }
+    }
+
+    #[test]
+    fn both_writers_render_the_default_fleets_action_environment_pins() {
+        let server = server_with_fleets(vec![
+            fleet(Isa::Aarch64, "host:arm"),
+            fleet(Isa::X86_64, "host:alternate"),
+        ]);
         for writer in [BazelrcWriter::Setup, BazelrcWriter::Bazelrc] {
             let rc = render(&server, "gang.example.test", "gang", CA_FILE_NAME, writer);
             let pins: Vec<&str> = rc
@@ -177,6 +195,7 @@ mod tests {
                 .filter(|line| {
                     line.contains("GANG_ACTION_ENVIRONMENT")
                         || line.contains("gang_action_environment")
+                        || line.contains("noremote_upload_local_results")
                 })
                 .collect();
             assert_eq!(
@@ -184,18 +203,20 @@ mod tests {
                 [
                     "common --repo_env=GANG_ACTION_ENVIRONMENT=host:alternate",
                     "build --remote_default_exec_properties=gang_action_environment=host:alternate",
+                    "build --noremote_upload_local_results",
                 ]
             );
         }
     }
 
     #[test]
-    fn neither_writer_renders_action_environment_pins_without_one() {
-        let server = info(Authentication::None(NoAuthentication {}), None);
+    fn neither_writer_renders_action_environment_pins_without_a_default_fleet() {
+        let server = server_with_fleets(vec![fleet(Isa::Aarch64, "host:arm")]);
         for writer in [BazelrcWriter::Setup, BazelrcWriter::Bazelrc] {
             let rc = render(&server, "gang.example.test", "gang", CA_FILE_NAME, writer);
             assert!(!rc.contains("--repo_env="));
             assert!(!rc.contains("gang_action_environment"));
+            assert!(!rc.contains("noremote_upload_local_results"));
         }
     }
 

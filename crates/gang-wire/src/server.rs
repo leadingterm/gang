@@ -42,17 +42,40 @@ pub struct Server<Login> {
     ///
     /// The client writes it into the Bazel default execution properties as `ISA=<default_isa>`.
     pub default_isa: Isa,
-    /// The action environment clients pin on their remote actions: the worker rootfs content digest
-    /// (or a `host:` assertion). The client writes it into Bazel's default execution properties and
-    /// the `GANG_ACTION_ENVIRONMENT` repository environment so it becomes part of every action key.
-    /// Omitted by servers without executors and by servers that predate it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action_environment: Option<gang_types::ActionEnvironment>,
+    /// The rootfs identity each fleet runs, in fleet preference order. A client pins the entry of its
+    /// instruction set ([`Server::default_action_environment`]) on its remote actions, so that the
+    /// digest becomes part of every action key. Omitted by servers without executors and by servers
+    /// that predate it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_environments: Vec<FleetEnvironment>,
     /// Version of the Gang server, for display; omitted by servers that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// How the client surface authenticates its callers.
     pub authentication: Authentication<Login>,
+}
+
+impl<L> Server<L> {
+    /// The action environment of the first fleet whose instruction set is [`Server::default_isa`].
+    #[must_use]
+    pub fn default_action_environment(&self) -> Option<&gang_types::ActionEnvironment> {
+        self.action_environments
+            .iter()
+            .find(|entry| entry.isa == self.default_isa)
+            .map(|entry| &entry.action_environment)
+    }
+}
+
+/// The rootfs identity one fleet runs.
+#[derive(gang_macros::Known, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetEnvironment {
+    /// The fleet's name.
+    pub fleet: String,
+    /// The instruction set the fleet's workers run.
+    pub isa: Isa,
+    /// The action environment of the fleet's workers.
+    pub action_environment: gang_types::ActionEnvironment,
 }
 
 /// Authentication the client surface requires: exactly one member key is present.
@@ -260,16 +283,28 @@ mod tests {
     }
 
     #[test]
-    fn action_environment_round_trips_when_present() {
+    fn action_environments_round_trip_in_fleet_order() {
         let mut value = server_value(&json!({"none": {}}));
-        value["actionEnvironment"] = json!("host:test");
+        value["actionEnvironments"] = json!([
+            {
+                "fleet": "workers-x86-64",
+                "isa": "x86-64",
+                "actionEnvironment": "host:test"
+            },
+            {
+                "fleet": "workers-aarch64",
+                "isa": "aarch64",
+                "actionEnvironment": "host:arm"
+            }
+        ]);
         let server: Server<Value> = serde_json::from_value(value.clone()).expect("server parses");
         assert_eq!(
             server
-                .action_environment
-                .as_ref()
-                .map(gang_types::ActionEnvironment::as_str),
-            Some("host:test")
+                .action_environments
+                .iter()
+                .map(|entry| entry.fleet.as_str())
+                .collect::<Vec<_>>(),
+            ["workers-x86-64", "workers-aarch64"]
         );
         assert_eq!(
             serde_json::to_value(server).expect("server serializes"),
@@ -278,12 +313,62 @@ mod tests {
     }
 
     #[test]
-    fn absent_action_environment_is_omitted() {
-        let value = server_value(&json!({"none": {}}));
-        let server: Server<Value> = serde_json::from_value(value.clone()).expect("server parses");
-        assert_eq!(server.action_environment, None);
-        let serialized = serde_json::to_value(server).expect("server serializes");
-        assert!(serialized.get("actionEnvironment").is_none());
-        assert_eq!(serialized, value);
+    fn absent_or_empty_action_environments_parse_empty_and_are_omitted() {
+        let absent = server_value(&json!({"none": {}}));
+        let mut empty = absent.clone();
+        empty["actionEnvironments"] = json!([]);
+        for value in [absent, empty] {
+            let server: Server<Value> =
+                serde_json::from_value(value.clone()).expect("server parses");
+            assert!(server.action_environments.is_empty());
+            let serialized = serde_json::to_value(server).expect("server serializes");
+            assert!(serialized.get("actionEnvironments").is_none());
+        }
+    }
+
+    #[test]
+    fn default_action_environment_is_the_first_entry_of_the_default_isa() {
+        let entry = |fleet: &str, isa: Isa, environment: &str| FleetEnvironment {
+            fleet: fleet.to_owned(),
+            isa,
+            action_environment: environment.parse().expect("valid environment"),
+        };
+        let mut server: Server<Value> =
+            serde_json::from_value(server_value(&json!({"none": {}}))).expect("server parses");
+        server.action_environments = vec![
+            entry("arm-first", Isa::Aarch64, "host:arm"),
+            entry("x86-first", Isa::X86_64, "host:first"),
+            entry("x86-second", Isa::X86_64, "host:second"),
+        ];
+        assert_eq!(
+            server
+                .default_action_environment()
+                .map(gang_types::ActionEnvironment::as_str),
+            Some("host:first")
+        );
+
+        server.default_isa = Isa::Aarch64;
+        assert_eq!(
+            server
+                .default_action_environment()
+                .map(gang_types::ActionEnvironment::as_str),
+            Some("host:arm")
+        );
+
+        server.action_environments.clear();
+        assert_eq!(server.default_action_environment(), None);
+    }
+
+    #[test]
+    fn default_action_environment_is_none_when_no_fleet_runs_the_default_isa() {
+        let mut server: Server<Value> =
+            serde_json::from_value(server_value(&json!({"none": {}}))).expect("server parses");
+        server.action_environments = vec![FleetEnvironment {
+            fleet: "arm".to_owned(),
+            isa: Isa::Aarch64,
+            action_environment: "host:arm".parse().expect("valid environment"),
+        }];
+        assert_eq!(server.default_isa, Isa::X86_64);
+        assert_eq!(server.default_action_environment(), None);
     }
 }

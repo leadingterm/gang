@@ -18,17 +18,19 @@ use gang_spi::{
     SchedulerSnapshot, WorkerCacheStats,
 };
 use gang_types::{
-    ActionResources, AttemptId, Bytes, FleetCatalog, FleetCountError, FleetName, InstanceId,
-    OperationName,
+    ActionEnvironment, ActionResources, AttemptId, Bytes, FleetCatalog, FleetCountError, FleetName,
+    InstanceId, OperationName,
 };
 use thiserror::Error;
 
 use crate::admission::{
-    ActionProfile, AdmissionError, AdmissionOutcome, AdmissionRequest, admit_action,
+    ActionProfile, AdmissionContext, AdmissionError, AdmissionOutcome, AdmissionRequest,
+    admit_action,
 };
 use crate::attempts::{
     AcceptOutcome, AttemptKey, AttemptUsage, Attempts, CompletedOutcome, CompletedReport,
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport, PublishEvent,
+    TerminalFailure,
 };
 use crate::backfill::{Backfill, BackfillKind, BackfillLease, BackfillStop, Release};
 use crate::capacity::{CapacityCatalog, CapacityError};
@@ -38,9 +40,10 @@ use crate::fitting::ClientFloors;
 use crate::handoff::{ControllerHandOff, HandOffEffects, HandOffError};
 use crate::learned::Learned;
 use crate::listing::fill_actions;
-use crate::operations::{Now, OperationKey, Operations};
+use crate::operations::{Now, OperationKey, OperationStage, Operations};
 use crate::placement::{PlacedAssignment, ScanTarget, place_with_backfill, scan_queue};
 use crate::queue::OperationQueue;
+use crate::servable::Servable;
 use crate::sketch::SketchError;
 use crate::snapshot::fill_snapshot;
 use crate::timers::{TimerQueue, TimerSubject, on_timer as sweep_timers};
@@ -269,8 +272,7 @@ impl Scheduler {
             let Some(op) = self.operations.get(operation) else {
                 continue;
             };
-            if op.stage != crate::operations::OperationStage::Queued || completed == Some(operation)
-            {
+            if op.stage != OperationStage::Queued || completed == Some(operation) {
                 continue;
             }
             let desired = ActionResources {
@@ -494,11 +496,15 @@ impl Scheduler {
         if !self.handoff.allows_dispatch() {
             return Err(ExecuteError::HandingOff);
         }
+        let context = AdmissionContext {
+            actions: &self.policy.actions,
+            capacity: &self.capacity,
+            workers: &self.workers,
+        };
         let outcome = admit_action(
             request,
             now,
-            &self.policy.actions,
-            &self.capacity,
+            &context,
             self.learned.histories_mut().resource_mut(),
             &mut self.operations,
             &mut self.queue,
@@ -818,6 +824,32 @@ impl Scheduler {
         }
         Self::report_backfill_requeues(loss.preempted, loss.wasted_cpu, out);
         self.place_requeued(loss.requeued, now, out);
+        self.fail_unservable(out);
+    }
+
+    /// Fails every queued action pinned to a rootfs no fleet serves any more, so it never waits
+    /// for a worker that cannot come.
+    fn fail_unservable(&mut self, out: &mut Effects) {
+        let servable = Servable::new(self.capacity.current(), &self.workers);
+        let unservable: Vec<(OperationKey, OperationName, ActionEnvironment)> = self
+            .operations
+            .iter()
+            .filter(|(_, op)| op.stage == OperationStage::Queued)
+            .filter_map(|(key, op)| Some((key, op.name.clone(), op.environment.clone()?)))
+            .filter(|(_, _, pin)| servable.fleets_serving(pin).is_empty())
+            .collect();
+        for (key, operation, environment) in unservable {
+            self.operations.complete(key, &mut self.queue);
+            let failed = PublishEvent::Failed {
+                operation: key,
+                failure: TerminalFailure::RootfsRetired {
+                    operation,
+                    environment,
+                },
+            };
+            self.cleanup_terminal_publish(&failed);
+            self.push_publish(failed, out);
+        }
     }
 
     /// Fires all timers due at `now.tick` (ack timeouts, attempt deadlines, worker keepalive
@@ -1872,7 +1904,7 @@ mod tests {
 
     use gang_types::{
         BuildId, CpuWeight, Digest, FleetActionPolicy, FleetProperties, Isa, Mnemonic,
-        NonZeroBytes, Resources, SourceId, TargetLabel, property,
+        NonZeroBytes, Refusal, Resources, SourceId, TargetLabel, property,
     };
 
     use super::*;
@@ -1961,6 +1993,154 @@ mod tests {
             environment: Some("host:test".parse().expect("env")),
             uuid_bytes: [seed; 16],
         }
+    }
+
+    fn pinned_req(name: &str, pin: &str) -> AdmissionRequest {
+        let mut request = exec_req(name, name.as_bytes(), 100);
+        request
+            .platform_properties
+            .insert(property::ACTION_ENVIRONMENT.to_owned(), pin.to_owned());
+        request
+    }
+
+    fn worker_on_rootfs(
+        fleet: &str,
+        instance: &str,
+        seed: u8,
+        environment: &str,
+    ) -> WorkerRegistration {
+        let mut registration = worker_reg(fleet, instance, seed, 8_000, 16, 20);
+        registration.environment = Some(environment.parse().expect("identity"));
+        registration
+    }
+
+    /// Fleets whose configured identity is `host:test`: a rollout has left `old` on `host:old`.
+    fn rollout_scheduler() -> (Scheduler, WorkerKey, WorkerKey) {
+        let catalog = two_fleet_catalog();
+        let mut scheduler = make_scheduler(&catalog, default_policy());
+        let mut effects = Effects::new();
+        let old = scheduler
+            .register(
+                now(0),
+                worker_on_rootfs("small", "old", 1, "host:old"),
+                &mut effects,
+            )
+            .expect("old");
+        let current = scheduler
+            .register(
+                now(0),
+                worker_on_rootfs("small", "current", 2, "host:test"),
+                &mut effects,
+            )
+            .expect("current");
+        (scheduler, old, current)
+    }
+
+    #[test]
+    fn pinned_actions_reach_only_the_worker_that_reports_their_rootfs() {
+        let (mut scheduler, old, current) = rollout_scheduler();
+        for (name, pin, expected) in [
+            ("operations/a", "host:test", current),
+            ("operations/b", "host:old", old),
+        ] {
+            let mut effects = Effects::new();
+            scheduler
+                .execute(now(1), pinned_req(name, pin), &mut effects)
+                .expect("admitted");
+            assert_eq!(
+                extract_assign(&effects).expect("assigned").0,
+                expected,
+                "{pin}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pin_is_refused_once_no_worker_reports_it_and_no_fleet_runs_it() {
+        let (mut scheduler, old, _) = rollout_scheduler();
+        let mut effects = Effects::new();
+        scheduler
+            .execute(
+                now(1),
+                pinned_req("operations/served", "host:old"),
+                &mut effects,
+            )
+            .expect("an old rootfs is served while a worker reports it");
+        scheduler.on_worker_lost(now(2), old, &mut effects);
+        let refused = scheduler
+            .execute(
+                now(3),
+                pinned_req("operations/late", "host:old"),
+                &mut effects,
+            )
+            .expect_err("nothing serves host:old any more");
+        assert!(
+            matches!(
+                refused,
+                ExecuteError::Admission(AdmissionError::Refused(Refusal::Environment { .. }))
+            ),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_queued_action_fails_when_the_last_worker_of_its_rootfs_leaves() {
+        let catalog = two_fleet_catalog();
+        let mut scheduler = make_scheduler(&catalog, default_policy());
+        let mut effects = Effects::new();
+        let mut busy = worker_on_rootfs("small", "old", 1, "host:old");
+        busy.max_inflight = Some(NonZeroU32::MIN);
+        let old = scheduler.register(now(0), busy, &mut effects).expect("old");
+        scheduler
+            .execute(
+                now(1),
+                pinned_req("operations/running", "host:old"),
+                &mut effects,
+            )
+            .expect("running");
+        let queued = scheduler
+            .execute(
+                now(2),
+                pinned_req("operations/queued", "host:old"),
+                &mut effects,
+            )
+            .expect("queued behind the busy worker");
+        let mut effects = Effects::new();
+        scheduler.on_worker_lost(now(3), old, &mut effects);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::NotifyWatchers {
+                    operation,
+                    event: OperationUpdate::Failed(TerminalFailure::RootfsRetired { .. }),
+                } if *operation == queued
+            )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn the_legacy_label_is_no_pin_and_a_malformed_pin_is_refused() {
+        let (mut scheduler, _, _) = rollout_scheduler();
+        let mut effects = Effects::new();
+        scheduler
+            .execute(
+                now(1),
+                pinned_req("operations/legacy", property::LEGACY_ACTION_ENVIRONMENT),
+                &mut effects,
+            )
+            .expect("the previous release's label keeps working");
+        let refused = scheduler
+            .execute(
+                now(2),
+                pinned_req("operations/bad", "nonsense"),
+                &mut effects,
+            )
+            .expect_err("malformed");
+        assert!(matches!(
+            refused,
+            ExecuteError::Admission(AdmissionError::Refused(Refusal::Environment { .. }))
+        ));
     }
 
     #[test]

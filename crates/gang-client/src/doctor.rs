@@ -15,8 +15,8 @@ use crate::conflicts::find_conflicts;
 use crate::doctor_checks::{
     Endpoint, Gang, action_environment, bazel_failed, bazel_reported, clock, credential_helper,
     credentials, credentials_not_needed, credentials_unsupported, helper_for, needs_bazel,
-    needs_helper, needs_server, remote_endpoint, remote_headers, server_failed, server_reached,
-    tls_certificate, tls_trusted,
+    needs_gang_executor, needs_helper, needs_server, remote_endpoint, remote_headers,
+    server_failed, server_reached, tls_certificate, tls_trusted,
 };
 use crate::doctor_report::{Check, Finding, Report, Status};
 use crate::server_probe::ServerProbe;
@@ -32,9 +32,10 @@ pub enum Event<'e> {
 }
 
 /// The rows whose inputs are Bazel's effective options, in report order.
-const BAZEL_ROWS: [Check; 5] = [
+const BAZEL_ROWS: [Check; 6] = [
     Check::RemoteExecutor,
     Check::RemoteCache,
+    Check::ActionEnvironment,
     Check::RemoteHeaders,
     Check::TlsCertificate,
     Check::CredentialHelper,
@@ -169,11 +170,6 @@ impl<'a, B: BazelProbe, S: ServerProbe, K: Clock> Doctor<'a, B, S, K> {
                 let executor =
                     remote_endpoint(&gang, &options, Endpoint::Executor, false, &conflicts);
                 let executor_is_gang = executor.status == Status::Ok;
-                let executor = if executor_is_gang {
-                    action_environment(&gang, &options).unwrap_or(executor)
-                } else {
-                    executor
-                };
                 let cache = remote_endpoint(
                     &gang,
                     &options,
@@ -181,9 +177,15 @@ impl<'a, B: BazelProbe, S: ServerProbe, K: Clock> Doctor<'a, B, S, K> {
                     executor_is_gang,
                     &conflicts,
                 );
+                let pin = if executor_is_gang {
+                    action_environment(&gang, &options)
+                } else {
+                    needs_gang_executor(Check::ActionEnvironment)
+                };
                 for finding in [
                     executor,
                     cache,
+                    pin,
                     remote_headers(&options, &self.owned_rc, &conflicts),
                     tls_certificate(&gang, &options),
                     credential_helper(&gang, &options),
@@ -463,6 +465,7 @@ mod tests {
                 (Check::Bazel, Status::Ok),
                 (Check::RemoteExecutor, Status::Ok),
                 (Check::RemoteCache, Status::Ok),
+                (Check::ActionEnvironment, Status::Ok),
                 (Check::RemoteHeaders, Status::Ok),
                 (Check::TlsCertificate, Status::Ok),
                 (Check::CredentialHelper, Status::Ok),
@@ -608,6 +611,7 @@ mod tests {
                 (Check::Bazel, Status::Ok),
                 (Check::RemoteExecutor, Status::Skip),
                 (Check::RemoteCache, Status::Skip),
+                (Check::ActionEnvironment, Status::Skip),
                 (Check::RemoteHeaders, Status::Skip),
                 (Check::TlsCertificate, Status::Skip),
                 (Check::CredentialHelper, Status::Skip),
@@ -635,6 +639,7 @@ mod tests {
                 (Check::Bazel, Status::Fail),
                 (Check::RemoteExecutor, Status::Skip),
                 (Check::RemoteCache, Status::Skip),
+                (Check::ActionEnvironment, Status::Skip),
                 (Check::RemoteHeaders, Status::Skip),
                 (Check::TlsCertificate, Status::Skip),
                 (Check::CredentialHelper, Status::Skip),
@@ -730,6 +735,7 @@ mod tests {
                 Seen::Finished(Check::Bazel, Status::Ok),
                 Seen::Finished(Check::RemoteExecutor, Status::Ok),
                 Seen::Finished(Check::RemoteCache, Status::Ok),
+                Seen::Finished(Check::ActionEnvironment, Status::Ok),
                 Seen::Finished(Check::RemoteHeaders, Status::Ok),
                 Seen::Finished(Check::TlsCertificate, Status::Ok),
                 Seen::Finished(Check::CredentialHelper, Status::Ok),
@@ -765,6 +771,7 @@ mod tests {
                 Seen::Finished(Check::Bazel, Status::Ok),
                 Seen::Finished(Check::RemoteExecutor, Status::Skip),
                 Seen::Finished(Check::RemoteCache, Status::Skip),
+                Seen::Finished(Check::ActionEnvironment, Status::Skip),
                 Seen::Finished(Check::RemoteHeaders, Status::Skip),
                 Seen::Finished(Check::TlsCertificate, Status::Skip),
                 Seen::Finished(Check::CredentialHelper, Status::Skip),
@@ -793,6 +800,7 @@ mod tests {
                 Seen::Finished(Check::Bazel, Status::Fail),
                 Seen::Finished(Check::RemoteExecutor, Status::Skip),
                 Seen::Finished(Check::RemoteCache, Status::Skip),
+                Seen::Finished(Check::ActionEnvironment, Status::Skip),
                 Seen::Finished(Check::RemoteHeaders, Status::Skip),
                 Seen::Finished(Check::TlsCertificate, Status::Skip),
                 Seen::Finished(Check::CredentialHelper, Status::Skip),

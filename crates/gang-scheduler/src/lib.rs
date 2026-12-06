@@ -30,13 +30,15 @@ mod qos;
 mod queue;
 mod rates;
 mod scheduler;
+mod servable;
 mod sketch;
 mod snapshot;
 mod timers;
 mod workers;
 
 pub use admission::{
-    ActionProfile, AdmissionError, AdmissionOutcome, AdmissionRequest, admit_action,
+    ActionProfile, AdmissionContext, AdmissionError, AdmissionOutcome, AdmissionRequest,
+    admit_action,
 };
 pub use attempts::{
     AcceptOutcome, AckTimeoutOutcome, Attempt, AttemptDeadlineOutcome, AttemptKey, AttemptPhase,
@@ -88,6 +90,7 @@ pub use scheduler::{
     ExecuteError, PolicyError, RegisterError, Scheduler, SchedulerPolicy, WorkerCompleted,
     WorkerEvent, WorkerExecuted,
 };
+pub use servable::Servable;
 pub use sketch::{
     Budget, DEFAULT_HEADROOM_PERCENT, DEFAULT_MEMORY_BUDGET_BYTES, DEFAULT_WINDOW_DAYS,
     ENTRY_BYTES, Entry, Family, HIST_BUCKETS, Half, HintRow, Hist, Observation,

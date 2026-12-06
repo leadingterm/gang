@@ -915,6 +915,7 @@ mod tests {
 
     fn queued(candidates: &[usize], expected: Option<Duration>) -> QueuedDemand {
         QueuedDemand {
+            environment: None,
             source: None,
             candidates: FleetSet::try_from_indices(candidates.iter().copied())
                 .expect("valid fleets"),
