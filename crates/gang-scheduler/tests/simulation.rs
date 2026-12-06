@@ -39,8 +39,8 @@ mod harness {
         SchedulerSnapshot,
     };
     use gang_types::{
-        ActionResources, AttemptId, BuildId, Bytes, Capability, CpuWeight, Digest,
-        FleetActionPolicy, FleetCatalog, FleetName, FleetProperties, FleetSet, InstanceId,
+        ActionEnvironment, ActionResources, AttemptId, BuildId, Bytes, Capability, CpuWeight,
+        Digest, FleetActionPolicy, FleetCatalog, FleetName, FleetProperties, FleetSet, InstanceId,
         InstanceType, Isa, Mnemonic, NonZeroBytes, OperationName, Resources, SourceId, TargetLabel,
         WorkerId, property,
     };
@@ -214,6 +214,7 @@ mod harness {
         gate_running: u32,
         last_assigned_seq: u64,
         held_head: Option<QueueKey>,
+        environment: Option<ActionEnvironment>,
     }
 
     #[derive(Debug, Default)]
@@ -236,6 +237,7 @@ mod harness {
         retain_drains: usize,
         backward_wall_jumps: usize,
         capacity_refits: usize,
+        pinned_admits: usize,
     }
 
     impl SimMetrics {
@@ -258,6 +260,7 @@ mod harness {
             self.retain_drains += other.retain_drains;
             self.backward_wall_jumps += other.backward_wall_jumps;
             self.capacity_refits += other.capacity_refits;
+            self.pinned_admits += other.pinned_admits;
         }
     }
 
@@ -293,8 +296,11 @@ mod harness {
         observed_rows: Vec<ObservedCapacity>,
         /// Each fleet's usable memory and whether an observation sets it, at the last check.
         fleet_memory: Vec<(u64, bool)>,
-        /// Whether registrations report instance types and varied usable memory.
+        /// Whether registrations report instance types, varied usable memory and a mix of rootfs
+        /// identities, and requests pin rootfs identities.
         vary_capacity: bool,
+        /// Whether the mid-soak rollout to `host:next` has begun.
+        rolled_out: bool,
     }
 
     impl Sim {
@@ -350,6 +356,7 @@ mod harness {
                 observed_rows: Vec::new(),
                 fleet_memory: Vec::new(),
                 vary_capacity: false,
+                rolled_out: false,
             }
         }
 
@@ -395,6 +402,7 @@ mod harness {
                             .queue()
                             .headrooms(worker.fleet)
                             .find_map(|(head, held)| (held == key).then_some(head)),
+                        environment: worker.environment().cloned(),
                     },
                 );
             }
@@ -494,9 +502,33 @@ mod harness {
                 },
                 max_inflight,
                 single_use,
-                environment: Some("host:sim".parse().expect("valid env")),
+                environment: Some(self.worker_rootfs()),
                 uuid_bytes: self.rng.uuid_bytes(),
             }
+        }
+
+        /// The rootfs a new worker reports: the fleets' configured `host:sim`, or with varied
+        /// capacity also a lingering `host:old`, and `host:next` once the rollout has begun.
+        fn worker_rootfs(&mut self) -> ActionEnvironment {
+            let identity = match (self.vary_capacity, self.rolled_out, self.rng.range(4)) {
+                (true, false, 0) | (true, true, 1) => "host:old",
+                (true, true, 2 | 3) => "host:next",
+                _ => "host:sim",
+            };
+            identity.parse().expect("valid env")
+        }
+
+        /// The rootfs a request pins, if any: one in three with varied capacity, sometimes to an
+        /// identity no fleet serves any more, which admission refuses.
+        fn request_pin(&mut self) -> Option<&'static str> {
+            if !self.vary_capacity || !self.rng.chance(1, 3) {
+                return None;
+            }
+            Some(match (self.rolled_out, self.rng.range(4)) {
+                (_, 0) => "host:old",
+                (true, 1 | 2) => "host:next",
+                _ => "host:sim",
+            })
         }
 
         fn register_new_worker(
@@ -587,6 +619,9 @@ mod harness {
             if self.rng.chance(1, 5) {
                 props.insert(property::CPU_COUNT.to_owned(), "2".to_owned());
             }
+            if let Some(pin) = self.request_pin() {
+                props.insert(property::ACTION_ENVIRONMENT.to_owned(), pin.to_owned());
+            }
 
             let target_id = self.rng.range(6);
             let target = Some(
@@ -649,6 +684,9 @@ mod harness {
                     if let Some(op) = self.scheduler.operations().get(op_key) {
                         self.op_initial_seq.insert(op_key, op.seq);
                         self.op_max_priority.insert(op_key, op.priority);
+                        if op.environment.is_some() {
+                            self.metrics.pinned_admits += 1;
+                        }
                     }
                 } else {
                     self.metrics.dedups += 1;
@@ -723,6 +761,7 @@ mod harness {
             let entry = QueueKey::new(op.priority, op.seq, op_key);
             let expected = expected_best_worker(
                 &self.pre_workers,
+                op.environment.as_ref(),
                 op.candidates,
                 op.reservation,
                 entry,
@@ -1918,15 +1957,25 @@ mod harness {
                     .set_draining(now, &fleet, &inst, false, &mut self.effects);
                 self.verify_effects("quiesce_uncordon", true);
             }
+            // One drain worker per fleet and rootfs identity, so every pinned action can finish.
+            let identities: &[&str] = if self.vary_capacity {
+                &["host:sim", "host:old", "host:next"]
+            } else {
+                &["host:sim"]
+            };
             let mut drain_workers = Vec::new();
             for fleet_idx in 0..self.catalog.len() {
-                self.next_inst_seq += 1;
-                let inst = Arc::new(
-                    InstanceId::try_new(format!("i-drain-f{fleet_idx}-{}", self.next_inst_seq))
-                        .expect("valid instance"),
-                );
-                if let Ok(wk) = self.register_new_worker(fleet_idx, inst, false, false, None) {
-                    drain_workers.push(wk);
+                for identity in identities {
+                    self.next_inst_seq += 1;
+                    let inst = Arc::new(
+                        InstanceId::try_new(format!("i-drain-f{fleet_idx}-{}", self.next_inst_seq))
+                            .expect("valid instance"),
+                    );
+                    let mut reg = self.make_worker_reg(fleet_idx, inst, false, false, None);
+                    reg.environment = Some(identity.parse().expect("valid env"));
+                    if let Ok(wk) = self.register_worker(reg) {
+                        drain_workers.push(wk);
+                    }
                 }
             }
             drain_workers
@@ -2092,6 +2141,7 @@ mod harness {
 
     fn expected_best_worker(
         pre: &HashMap<WorkerKey, WorkerPreState>,
+        pin: Option<&ActionEnvironment>,
         candidates: FleetSet,
         reservation: ActionResources,
         entry: QueueKey,
@@ -2100,7 +2150,10 @@ mod harness {
         for fleet in candidates {
             let mut best: Option<(WorkerKey, &WorkerPreState, bool)> = None;
             for (&key, state) in pre {
-                if state.fleet != fleet || !state.available {
+                if state.fleet != fleet
+                    || !state.available
+                    || pin.is_some_and(|pin| state.environment.as_ref() != Some(pin))
+                {
                     continue;
                 }
                 let other = held(fleet, key).filter(|&head| head != entry);
@@ -3491,6 +3544,11 @@ mod harness {
             "capacity_refits={}",
             totals.capacity_refits
         );
+        assert!(
+            totals.pinned_admits > 200,
+            "pinned_admits={}",
+            totals.pinned_admits
+        );
     }
 
     #[derive(Clone, Copy)]
@@ -3522,7 +3580,8 @@ mod harness {
                     .expect("initial register");
             }
         }
-        for _ in 0..500 {
+        for step in 0..500 {
+            sim.rolled_out = step >= 250;
             sim.step_random();
         }
         sim.run_to_quiescence();
