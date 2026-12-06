@@ -28,11 +28,11 @@ mod harness {
     use gang_config::{ActionsConfig, ScalingConfig, WholeKib};
     use gang_scheduler::{
         AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, Census, CompletionStatus,
-        DeclineReason, Effect, Effects, ExecuteError, KillCause, Learned, Now, OperationKey,
-        OperationStage, OperationUpdate, PriorityTier, QueueKey, RegisterError, RehomeReason,
-        RetryCounts, Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted, WorkerEvent,
-        WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey, WorkerRegistration,
-        cmp_reserved_cpu_fraction, weight_for_reservation,
+        DeclineReason, Effect, Effects, ExecuteError, HeadroomEvents, KillCause, Learned, Now,
+        OperationKey, OperationStage, OperationUpdate, PriorityTier, QueueKey, RegisterError,
+        RehomeReason, RetryCounts, Scheduler, SchedulerPolicy, SketchKey, WorkerCompleted,
+        WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey,
+        WorkerRegistration, cmp_reserved_cpu_fraction, weight_for_reservation,
     };
     use gang_spi::{
         ActionsView, ControllerDrain, LearnedHistory, ListingLimits, SchedulerSnapshot,
@@ -256,6 +256,8 @@ mod harness {
         dedup_pool: Vec<DedupTemplate>,
         instances: Vec<(usize, Arc<InstanceId>)>,
         metrics: SimMetrics,
+        headroom: [HeadroomEvents; PriorityTier::DISPATCH_ORDER.len()],
+        step_releases: [u64; PriorityTier::DISPATCH_ORDER.len()],
     }
 
     impl Sim {
@@ -304,6 +306,8 @@ mod harness {
                 dedup_pool: Vec::new(),
                 instances,
                 metrics: SimMetrics::default(),
+                headroom: [HeadroomEvents::default(); PriorityTier::DISPATCH_ORDER.len()],
+                step_releases: [0; PriorityTier::DISPATCH_ORDER.len()],
             }
         }
 
@@ -330,6 +334,7 @@ mod harness {
         }
 
         fn capture_pre_workers(&mut self) {
+            self.drain_headroom_events();
             self.pre_workers.clear();
             for (key, worker) in self.scheduler.workers().workers_sorted() {
                 self.pre_workers.insert(
@@ -351,6 +356,28 @@ mod harness {
                     },
                 );
             }
+        }
+
+        /// Folds the scheduler's headroom counters into the run totals and returns, per tier, the
+        /// holds released since the last drain for a reason that frees their worker.
+        fn drain_headroom_events(&mut self) -> [u64; PriorityTier::DISPATCH_ORDER.len()] {
+            let mut released = [0; PriorityTier::DISPATCH_ORDER.len()];
+            for (tier, events) in self.scheduler.take_headroom_events() {
+                let index = tier.dispatch_index();
+                let total = &mut self.headroom[index];
+                total.started += events.started;
+                total.dispatched += events.dispatched;
+                total.removed += events.removed;
+                total.ineligible += events.ineligible;
+                total.capacity += events.capacity;
+                total.displaced += events.displaced;
+                released[index] = events.dispatched
+                    + events.removed
+                    + events.ineligible
+                    + events.capacity
+                    + events.displaced;
+            }
+            released
         }
 
         fn make_worker_reg(
@@ -901,6 +928,10 @@ mod harness {
                 return;
             }
             let worker = workers[self.rng.range(workers.len())];
+            self.lose_worker(worker);
+        }
+
+        fn lose_worker(&mut self, worker: WorkerKey) {
             self.worker_lowered_mem.remove(&worker);
             self.metrics.worker_losses += 1;
             self.capture_pre_workers();
@@ -1066,6 +1097,7 @@ mod harness {
         }
 
         fn verify_effects(&mut self, context: &str, allow_pre_capacity_change: bool) {
+            self.step_releases = self.drain_headroom_events();
             let effects_snapshot: Vec<Effect> = self.effects.as_slice().to_vec();
             for effect in effects_snapshot {
                 match effect {
@@ -1134,6 +1166,29 @@ mod harness {
                     | Effect::BackfillWastedCpu(_)
                     | Effect::BackfillHeadStarted { .. } => {}
                 }
+            }
+            self.verify_hold_releases(context);
+        }
+
+        /// A hold present before this step may only vanish through a release counted under a
+        /// reason that frees its worker.
+        fn verify_hold_releases(&self, context: &str) {
+            for (&worker, before) in &self.pre_workers {
+                let Some(head) = before.held_head else {
+                    continue;
+                };
+                let kept = self
+                    .scheduler
+                    .queue()
+                    .headrooms(before.fleet)
+                    .any(|hold| hold == (head, worker));
+                let tier = PriorityTier::from_priority(head.priority.0);
+                assert!(
+                    kept || self.step_releases[tier.dispatch_index()] > 0,
+                    "seed={} step={} ({context}): the hold of {head:?} on {worker:?} vanished without a release",
+                    self.seed,
+                    self.step
+                );
             }
         }
 
@@ -1221,6 +1276,11 @@ mod harness {
             );
         }
 
+        /// Judges an assignment to a worker held before this step, so a hold released and retaken
+        /// inside one scan cannot hide a refill. The holder and higher tiers pass, a speculative
+        /// fill must end inside its shadow, and a singleton hold yields to lower tiers. Any other
+        /// refill needs this step to have released a hold of the holder's tier for a reason that
+        /// frees its worker.
         fn verify_held_assignment(
             &self,
             worker: WorkerKey,
@@ -1233,20 +1293,27 @@ mod harness {
             let Some(before) = self.pre_workers.get(&worker) else {
                 return;
             };
-            let Some(head) = before.held_head.filter(|&head| {
-                self.scheduler
-                    .queue()
-                    .headrooms(before.fleet)
-                    .any(|hold| hold == (head, worker))
-            }) else {
+            let Some(head) = before.held_head else {
                 return;
             };
+            let tier = PriorityTier::from_priority(priority);
+            let held_tier = PriorityTier::from_priority(head.priority.0);
+            let speculative = matches!(
+                backfill,
+                Some(gang_scheduler::BackfillKind::Speculative { shadow, .. })
+                    if self.now().tick < shadow && shadow < deadline
+            );
+            if operation == head.key || tier > held_tier || speculative {
+                return;
+            }
+            // Tier credit is not observable here. A step only lowers a fleet's drainable count
+            // after its placement decisions, so every singleton yield sees at most one.
+            if tier < held_tier && self.scheduler.workers().drainable_workers(before.fleet) <= 1 {
+                return;
+            }
             assert!(
-                operation == head.key
-                    || PriorityTier::from_priority(priority)
-                        > PriorityTier::from_priority(head.priority.0)
-                    || matches!(backfill, Some(gang_scheduler::BackfillKind::Speculative { shadow, .. }) if self.now().tick < shadow && shadow < deadline),
-                "seed={} step={} ({context}): {operation:?} refilled {worker:?} through {head:?}",
+                self.step_releases[held_tier.dispatch_index()] > 0,
+                "seed={} step={} ({context}): {operation:?} refilled {worker:?} held by {head:?} before the step",
                 self.seed,
                 self.step
             );
@@ -2025,18 +2092,33 @@ mod harness {
         .expect("catalog")
     }
 
-    fn occupied_headroom_fleet() -> (Sim, Vec<(WorkerKey, AttemptId)>) {
-        let catalog = headroom_catalog();
-        let mut policy = sim_policy(92);
+    fn headroom_policy(seed: u64) -> SchedulerPolicy {
+        let mut policy = sim_policy(seed);
         policy.worker_timeout = Duration::from_mins(5);
         policy.attempt_budget = Duration::from_mins(5);
         policy.dispatch_ack_timeout = Duration::from_mins(5);
         policy.client_action_timeout = Duration::from_mins(5);
-        let mut sim = Sim::new(92, catalog, policy);
-        for index in 0..3 {
+        policy
+    }
+
+    fn occupied_headroom_fleet() -> (Sim, Vec<(WorkerKey, AttemptId)>) {
+        let mut sim = Sim::new(92, headroom_catalog(), headroom_policy(92));
+        let blockers = occupy_headroom_workers(&mut sim, "i-aged", 3);
+        (sim, blockers)
+    }
+
+    /// Registers `count` workers and runs a 32 GiB Background blocker on each.
+    fn occupy_headroom_workers(
+        sim: &mut Sim,
+        instance_prefix: &str,
+        count: usize,
+    ) -> Vec<(WorkerKey, AttemptId)> {
+        for index in 0..count {
             sim.register_new_worker(
                 0,
-                Arc::new(InstanceId::try_new(format!("i-aged-{index}")).expect("instance")),
+                Arc::new(
+                    InstanceId::try_new(format!("{instance_prefix}-{index}")).expect("instance"),
+                ),
                 false,
                 false,
                 None,
@@ -2044,7 +2126,7 @@ mod harness {
             .expect("worker");
         }
         let mut blockers = Vec::new();
-        for index in 0..3 {
+        for index in 0..count {
             let name = format!("operations/blocker-{index}");
             let key = sim
                 .execute_request(headroom_request(&name, 10, 32))
@@ -2055,7 +2137,7 @@ mod harness {
                 .expect("blocker attempt");
             blockers.push((attempt.worker, attempt.id.clone()));
         }
-        (sim, blockers)
+        blockers
     }
 
     #[test]
@@ -2121,11 +2203,7 @@ mod harness {
             OperationStage::Running,
             "equal-tier refill starved the interactive head while a gate held the other worker"
         );
-        let (_, events) = sim
-            .scheduler
-            .take_headroom_events()
-            .find(|(tier, _)| *tier == gang_scheduler::PriorityTier::Interactive)
-            .expect("interactive events");
+        let events = sim.headroom[PriorityTier::Interactive.dispatch_index()];
         assert_eq!((events.started, events.dispatched), (1, 1));
         sim.run_to_quiescence();
     }
@@ -2970,6 +3048,68 @@ mod harness {
                 .is_some(),
             "gate arrivals prevented the pinned head dispatching when its original blocker cleared at 8s"
         );
+        sim.run_to_quiescence();
+    }
+
+    #[test]
+    fn losing_the_unheld_worker_never_hands_the_held_worker_to_a_requeued_peer() {
+        let mut sim = Sim::new(93, headroom_catalog(), headroom_policy(93));
+        let blockers = occupy_headroom_workers(&mut sim, "i-f0", 2);
+        let head = sim
+            .execute_request(headroom_request("operations/head", 100, 60))
+            .expect("head");
+        let (_, pinned) = sim.scheduler.queue().headroom(0).expect("eager hold");
+        let (other, _) = blockers
+            .into_iter()
+            .find(|(worker, _)| *worker != pinned)
+            .expect("unheld worker");
+        let mut peers = Vec::new();
+        for index in 0..2 {
+            let name = format!("operations/peer-{index}");
+            peers.push(
+                sim.execute_request(headroom_request(&name, 100, 8))
+                    .expect("peer"),
+            );
+        }
+        let background = sim
+            .execute_request(headroom_request("operations/background", 10, 20))
+            .expect("background waits: the head keeps its credit and the other worker is full");
+        peers.push(
+            sim.execute_request(headroom_request("operations/peer-2", 100, 8))
+                .expect("the last peer spends the head's credit"),
+        );
+        for &peer in &peers {
+            assert_eq!(running_attempt(&sim, peer).0, other);
+        }
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(background)
+                .is_none()
+        );
+
+        sim.lose_worker(other);
+
+        assert_eq!(
+            running_attempt(&sim, background).0,
+            pinned,
+            "the hold yields to credited Background work once its worker is the fleet's only one"
+        );
+        for &peer in &peers {
+            assert!(
+                sim.scheduler
+                    .attempts()
+                    .active_for_operation(peer)
+                    .is_none(),
+                "a requeued peer took the worker its tier's head holds"
+            );
+        }
+        let hold = sim
+            .scheduler
+            .queue()
+            .headroom(0)
+            .map(|(entry, worker)| (entry.key, worker));
+        assert_eq!(hold, Some((head, pinned)));
         sim.run_to_quiescence();
     }
 

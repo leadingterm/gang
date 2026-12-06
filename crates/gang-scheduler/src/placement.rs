@@ -228,7 +228,8 @@ fn other_head(
 /// Whether `head`'s hold on a worker in `fleet` lets `entry` use that worker.
 ///
 /// Higher tiers always pass. While the holder has spent its tier credit, a singleton fleet's
-/// hold yields to lower tiers that still have credit. Same-tier work never passes.
+/// hold yields to lower tiers that still have credit. Same-tier work never passes. A yield never
+/// releases the hold: every placement is checked against it again.
 fn hold_admits(
     queue: &OperationQueue,
     workers: &WorkerRegistry,
@@ -487,7 +488,9 @@ pub(crate) fn place_with_backfill(
                 return None;
             }
         };
-    commit_operation(op_key, worker_key, fill, operations, queue, workers)
+    let mut assignment = commit_operation(op_key, worker_key, operations, queue, workers)?;
+    assignment.backfill = fill;
+    Some(assignment)
 }
 
 fn resolve_backfill(
@@ -518,7 +521,6 @@ fn resolve_backfill(
 fn commit_operation(
     op_key: OperationKey,
     worker_key: WorkerKey,
-    backfill: Option<BackfillKind>,
     operations: &mut Operations,
     queue: &mut OperationQueue,
     workers: &mut WorkerRegistry,
@@ -539,11 +541,6 @@ fn commit_operation(
             now.saturating_duration_since(shadow),
         )
     });
-    // Ordinary work below the holder's tier reaches a held worker only through a singleton yield;
-    // placing it releases the yielded hold.
-    let yielded = other_head(queue, entry, worker_key, fleet).filter(|head| {
-        head.tier() > tier && !matches!(backfill, Some(BackfillKind::Speculative { .. }))
-    });
 
     if workers
         .commit_assignment(worker_key, reservation, tier, guaranteed)
@@ -552,9 +549,6 @@ fn commit_operation(
         return None;
     }
     queue.record_dispatch(fleet, priority);
-    if let Some(head) = yielded {
-        queue.clear_headroom(fleet, head.tier(), HeadroomRelease::Yielded);
-    }
     queue.fulfill_headroom(entry, candidates);
     operations.mark_running(op_key, queue);
     let assign_seq = workers.get(worker_key)?.last_assigned_seq;
@@ -567,7 +561,7 @@ fn commit_operation(
         cpu_weight,
         guaranteed,
         assign_seq,
-        backfill,
+        backfill: None,
         backfill_head_timing,
     })
 }
@@ -713,9 +707,7 @@ pub(crate) fn scan_queue(
             target = ScanTarget::Fleet(fleet);
             continue;
         }
-        if let Some(assignment) =
-            commit_operation(head.key, worker, None, operations, queue, workers)
-        {
+        if let Some(assignment) = commit_operation(head.key, worker, operations, queue, workers) {
             out.push(assignment);
         }
     }
@@ -751,9 +743,10 @@ pub(crate) fn scan_queue(
                 continue;
             }
         };
-        if let Some(assignment) =
-            commit_operation(entry.key, worker_key, fill, operations, queue, workers)
+        if let Some(mut assignment) =
+            commit_operation(entry.key, worker_key, operations, queue, workers)
         {
+            assignment.backfill = fill;
             out.push(assignment);
         }
         if target.is_full(workers) {
@@ -1610,6 +1603,7 @@ mod tests {
         workers: WorkerRegistry,
         worker: WorkerKey,
         head: OperationKey,
+        peer: OperationKey,
     }
 
     impl HeldSingleton {
@@ -1675,6 +1669,7 @@ mod tests {
                 workers,
                 worker,
                 head,
+                peer,
             };
             assert_eq!(fleet.hold(), Some((head, worker)));
             fleet
@@ -1740,6 +1735,39 @@ mod tests {
             "Gate passes the hold; the credit it refreshes belongs to the holder, not its peer"
         );
         assert_eq!(fleet.hold(), Some((fleet.head, fleet.worker)));
+    }
+
+    #[test]
+    fn singleton_hold_stays_through_a_lower_tier_yield() {
+        let mut fleet = HeldSingleton::new(0);
+        let background = fleet.admit("operations/background", 0);
+        fleet.spend_holder_credit();
+        assert!(
+            fleet.queue.allows_dispatch_on_fleet(0, 0),
+            "Background keeps its credit"
+        );
+
+        assert_eq!(
+            fleet.scan(),
+            [background],
+            "the hold yields to credited Background work, never to the holder's peer"
+        );
+        assert_eq!(fleet.hold(), Some((fleet.head, fleet.worker)));
+        assert!(
+            fleet.queue.allows_dispatch_on_fleet(0, 100),
+            "the yield completed the credit round"
+        );
+        assert!(
+            fleet.scan().is_empty(),
+            "with fresh credits the peer still cannot take the worker the head holds"
+        );
+        assert_eq!(fleet.hold(), Some((fleet.head, fleet.worker)));
+        for queued in [fleet.head, fleet.peer] {
+            assert_eq!(
+                fleet.operations.get(queued).expect("queued").stage,
+                OperationStage::Queued
+            );
+        }
     }
 
     #[test]
