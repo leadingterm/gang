@@ -442,11 +442,7 @@ mod tests {
         assert_eq!(snap.source_rates.len(), 1);
         assert_eq!(snap.cordons.len(), 1);
         assert_eq!(snap.cordons[0].instance.as_ref(), &inst_z);
-        assert_eq!(
-            snap.observed_capacity.len(),
-            1,
-            "only observed types are reported"
-        );
+        assert_eq!(snap.observed_capacity.len(), 1);
         assert_eq!(snap.observed_capacity[0].fleet, 0);
         assert_eq!(snap.observed_capacity[0].capacity.memory, Bytes::gib(30));
         assert_eq!(snap.workers.len(), 2);
