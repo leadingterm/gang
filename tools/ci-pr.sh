@@ -25,7 +25,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 python3 tools/ci_pr_targets.py "$1" "$2" > "$scratch/manifest.json"
 # Parse data, never shell code; validate the entire manifest before invoking Bazel.
-python3 - "$scratch/manifest.json" "$scratch/lint" "$scratch/unit" "$scratch/build" <<'PY'
+python3 - "$scratch/manifest.json" "$scratch/lint" "$scratch/tests" "$scratch/build" <<'PY'
 import json
 import re
 import sys
@@ -43,13 +43,13 @@ def object_without_duplicates(pairs):
 
 with open(sys.argv[1], encoding="utf-8") as stream:
     manifest = json.load(stream, object_pairs_hook=object_without_duplicates)
-if not isinstance(manifest, dict) or set(manifest) != {"lint", "unit", "build_binary"}:
-    raise ValueError("manifest must contain lint, unit and build_binary")
-if not isinstance(manifest["build_binary"], bool) or (manifest["unit"] and not manifest["build_binary"]):
+if not isinstance(manifest, dict) or set(manifest) != {"lint", "tests", "build_binary"}:
+    raise ValueError("manifest must contain lint, tests and build_binary")
+if not isinstance(manifest["build_binary"], bool):
     raise ValueError("invalid build_binary")
 Path(sys.argv[4]).write_text("1" if manifest["build_binary"] else "0", encoding="utf-8")
 label_pattern = re.compile(r"(?:@@?[A-Za-z0-9._+~-]+)?//([A-Za-z0-9._+/-]*):([A-Za-z0-9._+@=-]+(?:/[A-Za-z0-9._+@=-]+)*)")
-for key in ("lint", "unit"):
+for key in ("lint", "tests"):
     labels = manifest[key]
     if not isinstance(labels, list) or (key == "lint" and not labels):
         raise ValueError(f"invalid {key} list")
@@ -71,7 +71,7 @@ if [[ $phase == binary ]]; then
   fi
   exit 0
 fi
-LC_ALL=C sort -u "$scratch/lint" "$scratch/unit" > "$scratch/selected"
+LC_ALL=C sort -u "$scratch/lint" "$scratch/tests" > "$scratch/selected"
 selection="$scratch/selected"
 if [[ $phase == checks-[1-4] ]]; then
   tools/ci-targets.sh "${phase#checks-}" 4 < "$selection" > "$scratch/shard"
@@ -79,7 +79,8 @@ if [[ $phase == checks-[1-4] ]]; then
 fi
 while IFS= read -r label; do
   case $label in
-    //bazel/opentofu/runner:* | //crates/gang-e2e:*) [[ $phase == checks-fixtures ]] || continue ;;
+    # The OpenTofu toolchain seed is installed only in the fixtures phase.
+    //bazel/opentofu/runner:* | //crates/gang-e2e:* | //infra/*) [[ $phase == checks-fixtures ]] || continue ;;
     # Move the costly compiles observed in run 47466836801 without reshuffling unrelated labels.
     //bazel/architecture:workspace_architecture_unit_test | \
     //crates/gang-cgroup:gang_cgroup_unit_test | \
