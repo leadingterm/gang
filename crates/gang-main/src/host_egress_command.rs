@@ -16,21 +16,21 @@ pub(crate) fn run(args: &PrepareActionEgressArgs) -> Result<ExitCode> {
     // Invalidate any previous grant before inventory or configuration checks can fail.
     gang_bwrap::host_egress::install_host_egress(None, &[], &args.cgroup, &args.nft)
         .map_err(MainError::HostEgress)?;
-    let config = LoadedConfig::load(&args.config)?.config;
-    if let Some(policy) = &config.execution.egress {
+    let view = LoadedConfig::load(&args.config)?.config.into_worker_view();
+    if let Some(policy) = &view.execution.egress {
         validate_host_addresses(&args.ip, policy).map_err(MainError::HostEgress)?;
     }
-    let mut endpoints: Vec<_> = config.endpoint.into_iter().collect();
-    if let Some(worker) = config.worker_endpoint {
+    let mut endpoints: Vec<_> = view.endpoint.into_iter().collect();
+    if let Some(worker) = view.worker_endpoint {
         endpoints.push(worker);
-    } else if config.execution.egress.is_some() {
+    } else if view.execution.egress.is_some() {
         return Err(MainError::HostEgress(io::Error::new(
             io::ErrorKind::InvalidInput,
             "worker_endpoint is required",
         )));
     }
     gang_bwrap::host_egress::install_host_egress(
-        config.execution.egress.as_ref(),
+        view.execution.egress.as_ref(),
         &endpoints,
         &args.cgroup,
         &args.nft,

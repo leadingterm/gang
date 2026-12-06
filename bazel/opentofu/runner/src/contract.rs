@@ -264,9 +264,11 @@ enum Relation {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum StateRef {
+    /// `key` selects one entry of an object-valued output, such as a per-fleet map.
     Output {
         run: String,
         name: String,
+        key: Option<String>,
     },
     Resource {
         run: String,
@@ -554,11 +556,17 @@ fn state_value<'a>(
         .ok_or_else(|| evidence("missing referenced state"))?;
     let root = root_module(state)?;
     let value = match reference {
-        StateRef::Output { name, .. } => state
-            .get("values")
-            .and_then(|v| v.get("outputs"))
-            .and_then(|v| v.get(name))
-            .and_then(|v| v.get("value")),
+        StateRef::Output { name, key, .. } => {
+            let output = state
+                .get("values")
+                .and_then(|v| v.get("outputs"))
+                .and_then(|v| v.get(name))
+                .and_then(|v| v.get("value"));
+            match key {
+                None => output,
+                Some(key) => output.and_then(|map| map.get(key)),
+            }
+        }
         StateRef::Resource {
             address, attribute, ..
         } => {
@@ -1304,6 +1312,36 @@ mod tests {
         "root_module":{"resources":[
             {"address":"aws_ssm_parameter.config_generation","mode":"managed","type":"aws_ssm_parameter","values":{"value":value}}
         ]}}}})
+    }
+
+    #[test]
+    fn output_key_selects_one_entry_of_a_map_output() {
+        let mut states = BTreeMap::new();
+        states.insert(
+            "a".to_owned(),
+            serde_json::json!({"format_version":"1.0","values":{
+                "outputs":{"workers":{"value":{"fleet-a":"/x/generations/1:1","fleet-b":"/x/generations/2:1"}}},
+                "root_module":{"resources":[]}}}),
+        );
+        let keyed = |key: &str| StateRef::Output {
+            run: "a".into(),
+            name: "workers".into(),
+            key: Some(key.into()),
+        };
+        assert_eq!(
+            state_value(&states, &keyed("fleet-a")).expect("present key"),
+            "/x/generations/1:1"
+        );
+        assert!(state_value(&states, &keyed("missing")).is_err());
+        let whole = StateRef::Output {
+            run: "a".into(),
+            name: "workers".into(),
+            key: None,
+        };
+        assert!(
+            state_value(&states, &whole).is_err(),
+            "a map output is not a string value"
+        );
     }
 
     fn state_expectations() -> Expectations {

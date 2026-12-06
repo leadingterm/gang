@@ -8,6 +8,14 @@ workspace_rust_library(
         "//crates/vfs-store:vfs_store",
     ],
     proc_macro_deps = ["//crates/gang-macros:gang_macros"],
+    test_data = glob(
+        [
+            "Cargo.toml",
+            "src/**/*.rs",
+            "tests/fixtures/**",
+        ],
+        allow_empty = True,
+    ) + ["//infra/terraform/modules/deployment:config-readers.json"],  # keep
     test_env = select({
         "@platforms//os:linux": {
             "GANG_BIN": "$(rootpath :gang)",

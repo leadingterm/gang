@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gang_clock::Timestamp;
-use gang_config::{FleetMember, Fleets, SANDBOX_FILE_NAME, SandboxFile};
+use gang_config::{SANDBOX_FILE_NAME, SandboxFile};
 use gang_spi::{
     ActionMemoryPool, GUARD_LINK_NAME, InstanceIdentity, PreemptionNotice, StoreAccess,
 };
@@ -20,7 +20,7 @@ use gang_worker::{Layout, ServerCaError, WorkerError, WorkerSettings};
 use tokio::task::JoinHandle;
 
 use crate::support::{
-    Behaviour, FakeEnroller, GIB, Harness, RecordedSpec, RecordedTls, ServerCaAnswer,
+    Behaviour, FakeEnroller, GIB, Harness, RecordedSpec, RecordedTls, ServerCaAnswer, only_fleet,
 };
 
 /// The single spec the scheduler recorded; fails the test when there is not exactly one.
@@ -119,18 +119,12 @@ async fn plain_mode_records_the_identity_fleet_and_layout() {
 async fn wrong_image_is_rejected_before_enrollment_and_registration() {
     let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
     let mut settings = harness.settings();
-    let fleet_name = FleetName::try_new("example-fleet").expect("valid fleet");
-    let fleet = settings.fleets.by_name(&fleet_name).expect("fleet exists");
-    let mut policy = fleet.policy.clone();
-    policy.action_environment = "1111111111111111111111111111111111111111111111111111111111111111"
-        .parse()
-        .expect("valid E1 identity");
-    settings.fleets = Fleets::try_new(vec![FleetMember {
-        policy,
-        sandbox: fleet.sandbox,
-        options: fleet.options.clone(),
-    }])
-    .expect("valid fleet");
+    settings.fleets = only_fleet("example-fleet", |member| {
+        member.policy.action_environment =
+            "1111111111111111111111111111111111111111111111111111111111111111"
+                .parse()
+                .expect("valid E1 identity");
+    });
     let error = gang_worker::run(
         harness.parts(true),
         settings,
@@ -265,19 +259,14 @@ async fn selected_network_grant_projects_policy_and_effective_endpoints() {
     let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
     harness.scheduler.set_behaviour(Behaviour::Finish);
     let mut settings = harness.settings();
-    let name = FleetName::try_new("example-fleet").expect("test fleet name is valid");
-    let fleet = settings.fleets.by_name(&name).expect("fleet exists");
-    let mut policy = fleet.policy.clone();
-    policy
-        .actions
-        .grants
-        .insert(gang_types::Capability::Network);
-    settings.fleets = Fleets::try_new(vec![FleetMember {
-        policy,
-        sandbox: SandboxKey::Boxed,
-        options: fleet.options.clone(),
-    }])
-    .expect("test fleet is valid");
+    settings.fleets = only_fleet("example-fleet", |member| {
+        member.sandbox = SandboxKey::Boxed;
+        member
+            .policy
+            .actions
+            .grants
+            .insert(gang_types::Capability::Network);
+    });
     let endpoints = vec![
         "https://controller.example:443"
             .parse()
@@ -399,17 +388,10 @@ async fn measured_pool_smaller_than_estimate_enrolls_and_preserves_action_ceilin
     let harness = Harness::new(Isa::X86_64, WorkerLifetime::LongLived);
     harness.scheduler.set_behaviour(Behaviour::Finish);
     let mut settings = harness.settings();
-    let fleet_name = FleetName::try_new("example-fleet").expect("valid fleet");
-    let fleet = settings.fleets.by_name(&fleet_name).expect("fleet exists");
-    let mut policy = fleet.policy.clone();
-    policy.memory_per_instance = NonZeroBytes::gib(64);
-    policy.actions.resources.memory = Some(NonZeroBytes::gib(4));
-    settings.fleets = Fleets::try_new(vec![FleetMember {
-        policy,
-        sandbox: fleet.sandbox,
-        options: fleet.options.clone(),
-    }])
-    .expect("valid fleet");
+    settings.fleets = only_fleet("example-fleet", |member| {
+        member.policy.memory_per_instance = NonZeroBytes::gib(64);
+        member.policy.actions.resources.memory = Some(NonZeroBytes::gib(4));
+    });
     std::sync::Arc::make_mut(&mut settings.actions)
         .memory
         .reserve = NonZeroBytes::gib(1);
@@ -1216,7 +1198,6 @@ async fn a_scratch_volume_below_the_fleet_disk_stops_the_worker_before_it_enroll
         .fleets
         .by_name(&fleet)
         .expect("the fleet is configured")
-        .policy
         .disk_per_instance
         .get();
     let error = gang_worker::run(
@@ -1264,16 +1245,9 @@ async fn stale_work_is_reclaimed_before_capacity_check() {
     fs::write(&cached, sentinel).expect("cached sentinel can be written");
 
     let mut settings = harness.settings();
-    let fleet_name = FleetName::try_new("example-fleet").expect("test fleet name is valid");
-    let fleet = settings.fleets.by_name(&fleet_name).expect("fleet exists");
-    let mut policy = fleet.policy.clone();
-    policy.disk_per_instance = NonZeroBytes::gib(1);
-    settings.fleets = Fleets::try_new(vec![FleetMember {
-        policy,
-        sandbox: fleet.sandbox,
-        options: fleet.options.clone(),
-    }])
-    .expect("test fleet is valid");
+    settings.fleets = only_fleet("example-fleet", |member| {
+        member.policy.disk_per_instance = NonZeroBytes::gib(1);
+    });
 
     gang_worker::run(
         harness.parts(true),

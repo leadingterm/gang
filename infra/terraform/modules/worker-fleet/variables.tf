@@ -63,6 +63,7 @@ variable "fleets" {
     - `capacity`: `spot` or `on-demand`. Spot fleets buy interruptible capacity; on-demand fleets buy only on-demand capacity.
     - `spot_allocation_strategy`: Spot allocation strategy, default `price-capacity-optimized`. With `capacity-optimized-prioritized`, Spot prioritizes capacity first and uses instance type order on a best-effort basis.
     - `ami_id`: the worker AMI for this fleet.
+    - `config_parameter_reference`: the pinned worker configuration generation this fleet's launch template boots from, an absolute SSM parameter path with a positive numeric version selector.
     - `instance_types`: instance types, one mixed-instances override each. List order is the on-demand priority: the first type is tried first. Spot uses the order only with `capacity-optimized-prioritized`, after capacity considerations. Types must be distinct. Unless `scratch_volume_gib` is set, every type must have Nitro instance-store SSD (NVMe). Each group's subnets must offer every type.
     - `minimum_availability_zones`: minimum number of supplied subnet zones offering every instance type, a positive integer defaulting to 2. The plan fails if fewer qualify.
     - `max_instances`: the ASG maximum size.
@@ -83,8 +84,14 @@ variable "fleets" {
     root_volume_gib            = optional(number, 30)
     warm_pool_size             = optional(number, 0)
     fallback                   = optional(object({}), null)
+    config_parameter_reference = string
   }))
   nullable = false
+
+  validation {
+    condition     = alltrue([for fleet in var.fleets : can(regex("^/([A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+:[0-9]*[1-9][0-9]*$", fleet.config_parameter_reference)) && length(split(":", fleet.config_parameter_reference)[0]) <= 1011])
+    error_message = "Each fleet config_parameter_reference must be an absolute SSM path of at most 1011 characters followed by a positive numeric :version."
+  }
 
   validation {
     condition     = length(var.fleets) > 0
@@ -185,17 +192,6 @@ variable "workload_token_max_seconds" {
   validation {
     condition     = var.workload_token_max_seconds >= 60 && var.workload_token_max_seconds <= 3600
     error_message = "workload_token_max_seconds must be between 60 and 3600."
-  }
-}
-
-variable "config_parameter_reference" {
-  description = "Absolute SSM configuration parameter path with a positive numeric version selector."
-  type        = string
-  nullable    = false
-
-  validation {
-    condition     = can(regex("^/([A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+:[0-9]*[1-9][0-9]*$", var.config_parameter_reference)) && length(split(":", var.config_parameter_reference)[0]) <= 1011
-    error_message = "config_parameter_reference must be an absolute SSM path of at most 1011 characters followed by a positive numeric :version."
   }
 }
 

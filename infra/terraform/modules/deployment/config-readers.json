@@ -1,0 +1,27 @@
+{
+  "worker_reads": [
+    "actions",
+    "authentication.workers",
+    "cache",
+    "endpoint",
+    "execution",
+    "fleets.action_environment",
+    "fleets.actions",
+    "fleets.disk_per_instance",
+    "fleets.isa",
+    "fleets.memory_per_instance",
+    "fleets.name",
+    "fleets.options.capacity",
+    "fleets.options.machine_class",
+    "fleets.sandbox",
+    "fleets.vcpus_per_instance",
+    "limits",
+    "metrics",
+    "provisioner",
+    "sandbox",
+    "server.ca_pin",
+    "signer",
+    "worker",
+    "worker_endpoint"
+  ]
+}
