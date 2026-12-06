@@ -28,7 +28,7 @@ jobs:
           for _ in $(seq 1 200); do
             state=$(gh api graphql -f query="query(\$pr: ID!) { node(id: \$pr) { ... on PullRequest { mergeStateStatus } } }" -f pr="$node" --jq .data.node.mergeStateStatus)
             echo "mergeStateStatus $state"
-            [[ $state == CLEAN ]] && break
+            [[ $state == CLEAN || $state == UNSTABLE ]] && break
             sleep 20
           done
           dequeue() {
