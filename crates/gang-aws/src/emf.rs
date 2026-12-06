@@ -454,7 +454,6 @@ fn is_dimension_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
@@ -730,25 +729,30 @@ mod tests {
     }
 
     #[test]
-    fn observable_counter_exports_running_total_as_gauge() {
+    fn counter_with_reason_exports_each_intervals_refusals_per_reason() {
         let lines = Lines::default();
         let provider = provider(&lines);
-        let total = Arc::new(AtomicU64::new(0));
-        let observed = Arc::clone(&total);
-        let _counter = provider
+        let refusals = provider
             .meter("gang.test")
-            .u64_observable_counter("gang.test.reservation_failures")
-            .with_callback(move |observer| observer.observe(observed.load(Ordering::SeqCst), &[]))
+            .u64_counter("gang.test.reservation_failures")
             .build();
-        total.store(3, Ordering::SeqCst);
+        refusals.add(1, &[KeyValue::new("reason", "oversized")]);
+        refusals.add(1, &[KeyValue::new("reason", "oversized")]);
         provider.force_flush().unwrap();
-        total.store(7, Ordering::SeqCst);
+        refusals.add(1, &[KeyValue::new("reason", "resident_full")]);
+        provider.force_flush().unwrap();
         provider.force_flush().unwrap();
         let records = read_records(&lines);
         assert_no_drops(&records);
         assert_eq!(records.len(), 2);
-        for (record, value) in records.iter().zip([3, 7]) {
-            assert_eq!(record["aggregation"], "gauge");
+        let expected = [("oversized", 2), ("resident_full", 1)];
+        for (record, (reason, value)) in records.iter().zip(expected) {
+            assert_eq!(record["aggregation"], "counter");
+            assert_eq!(
+                record["_aws"]["CloudWatchMetrics"][0]["Dimensions"],
+                json!([["reason"]])
+            );
+            assert_eq!(record["reason"], reason);
             assert_eq!(record["gang.test.reservation_failures"], value);
         }
     }

@@ -37,6 +37,7 @@ use gang_types::{
 };
 use gang_types::{NonZeroBytes, NonZeroDuration};
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::Meter;
 use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::sync::{Notify, mpsc};
@@ -356,32 +357,22 @@ impl TelemetrySource for WorkerTelemetry {
     }
 }
 
-pub(crate) fn register_admission_metrics() -> ResidentAdmissionMetrics {
-    let store = ResidentAdmissionMetrics::default();
-    let meter = opentelemetry::global::meter("gang.worker.cas");
+/// Exports refusals as a synchronous counter, so each interval carries only that interval's
+/// refusals, and the in-flight reservation as an observable gauge.
+pub(crate) fn register_admission_metrics(meter: &Meter) -> ResidentAdmissionMetrics {
+    let refusals = meter
+        .u64_counter("gang.worker.cas.reservation_failures")
+        .with_description("Resident cache or scratch reservations refused")
+        .build();
+    let store = ResidentAdmissionMetrics::with_refusal_observer(move |refusal| {
+        refusals.add(1, &[KeyValue::new("reason", refusal.as_str())]);
+    });
     let gauge = store.clone();
     meter
         .u64_observable_gauge("gang.worker.cas.reserved_bytes")
         .with_description("Resident cache bytes reserved for in-flight publications")
         .with_unit("By")
         .with_callback(move |observer| observer.observe(gauge.sample().reserved_bytes, &[]))
-        .build();
-    let failures = store.clone();
-    meter
-        .u64_observable_counter("gang.worker.cas.reservation_failures")
-        .with_description("Resident cache or scratch reservations refused")
-        .with_callback(move |observer| {
-            let stats = failures.sample();
-            for (reason, count) in [
-                ("oversized", stats.oversized),
-                ("resident_full", stats.resident_full),
-                ("key_reserved", stats.key_reserved),
-                ("scratch_full", stats.scratch_full),
-                ("upload_scratch_full", stats.upload_scratch_full),
-            ] {
-                observer.observe(count, &[KeyValue::new("reason", reason)]);
-            }
-        })
         .build();
     store
 }
@@ -4683,5 +4674,91 @@ pub(crate) mod tests {
             ),
             cap
         );
+    }
+
+    /// Refusal points exported per collection for `gang.worker.cas.reservation_failures`.
+    #[derive(Clone, Default)]
+    struct RefusalExports(Arc<Mutex<Vec<Vec<(Vec<KeyValue>, u64)>>>>);
+
+    impl opentelemetry_sdk::metrics::exporter::PushMetricExporter for RefusalExports {
+        async fn export(
+            &self,
+            metrics: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+        ) -> opentelemetry_sdk::error::OTelSdkResult {
+            use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ScopeMetrics};
+
+            let mut points = Vec::new();
+            for metric in metrics.scope_metrics().flat_map(ScopeMetrics::metrics) {
+                if metric.name() != "gang.worker.cas.reservation_failures" {
+                    continue;
+                }
+                let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                    panic!("reservation refusals are a u64 sum");
+                };
+                assert!(sum.is_monotonic());
+                assert_eq!(
+                    sum.temporality(),
+                    opentelemetry_sdk::metrics::Temporality::Delta
+                );
+                points.extend(
+                    sum.data_points()
+                        .map(|point| (point.attributes().cloned().collect(), point.value())),
+                );
+            }
+            self.0.lock().push(points);
+            Ok(())
+        }
+
+        fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+            Ok(())
+        }
+
+        fn temporality(&self) -> opentelemetry_sdk::metrics::Temporality {
+            opentelemetry_sdk::metrics::Temporality::LowMemory
+        }
+    }
+
+    #[tokio::test]
+    async fn reservation_refusal_exports_one_counter_increment_with_its_reason() -> TestResult {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exports = RefusalExports::default();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(
+                opentelemetry_sdk::metrics::PeriodicReader::builder(exports.clone())
+                    .with_interval(Duration::from_hours(1))
+                    .build(),
+            )
+            .build();
+        let metrics = register_admission_metrics(&provider.meter("gang.worker.cas"));
+        let dir = TempDir::new()?;
+        let cas = DiskCas::open_with_admission_metrics(
+            dir.path().join("cas"),
+            4,
+            ScratchLedger::new(dir.path().to_path_buf()),
+            metrics,
+        )
+        .await?;
+        let blob = b"larger-than-the-resident-budget";
+        let outcome = cas
+            .write_with_mode(
+                Digest::from_bytes(blob),
+                BlobStream::from_bytes(Bytes::from_static(blob)),
+                false,
+            )
+            .await?;
+        assert_eq!(outcome, gang_cas::WriteOutcome::Bypassed);
+        provider.force_flush()?;
+        provider.force_flush()?;
+        assert_eq!(
+            *exports.0.lock(),
+            [vec![(vec![KeyValue::new("reason", "oversized")], 1)], vec![]],
+            "one refusal exports one increment in its interval and nothing afterwards"
+        );
+        Ok(())
     }
 }
