@@ -11,13 +11,17 @@ exports_files(
 )
 
 exports_files(
-    ["memory.json"],
+    [
+        "memory.json",
+        "tests/actions.gang.toml",
+    ],
     visibility = ["//crates/gang-main:__pkg__"],
 )
 
 opentofu_module_tests(
     expectations = {"tests/config_generations.tftest.hcl": "tests/config_generations.expectations.json"},
     deps = [
+        "tests/actions.gang.toml",
         "//:Cargo.toml",
         "//infra/terraform/modules/controller:sources",
         "//infra/terraform/modules/instance-role:sources",

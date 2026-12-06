@@ -24,6 +24,13 @@ const PLAINTEXT_CONFIG: &str = "gang.local.plaintext.toml";
 /// The one checked-in file that must run with TLS terminated by Gang.
 const TLS_CONFIG: &str = "gang.local.toml";
 
+/// The checked-in file the example deployment renders, `[actions]` section included.
+const AWS_CONFIG: &str = "gang.aws.toml";
+
+/// The runfiles variable naming the `[actions]` block that the deployment module renders for
+/// its `cpu_and_headroom_settings_render_the_checked_in_actions_block` contract test.
+const RENDERED_ACTIONS_VAR: &str = "GANG_RENDERED_ACTIONS";
+
 /// Every checked-in config file, sorted.
 fn checked_in_configs() -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let listed = std::env::var(CONFIGS_VAR)
@@ -633,6 +640,51 @@ fn terraform_memory_json_renders_the_declared_defaults() -> Result<(), Box<dyn E
     assert_eq!(
         rendered, expected,
         "memory.json must render these constants"
+    );
+    Ok(())
+}
+
+#[test]
+fn deployment_rendered_actions_load_with_their_values() -> Result<(), Box<dyn Error>> {
+    let rendered = std::env::var(RENDERED_ACTIONS_VAR)
+        .map_err(|_| format!("{RENDERED_ACTIONS_VAR} must be set by the Bazel test_env"))?;
+    let actions = std::fs::read_to_string(std::env::current_dir()?.join(rendered))?;
+    let aws_config = checked_in_configs()?
+        .into_iter()
+        .find(|path| file_name(path) == AWS_CONFIG)
+        .ok_or("missing gang.aws.toml")?;
+    let text = std::fs::read_to_string(aws_config)?;
+    // The example deployment renders a bare `[actions]` section; with the tested settings the
+    // module renders the block in its place, up to the same blank line before the next table.
+    let bare_actions = "[actions]\n\n";
+    assert_eq!(
+        text.matches(bare_actions).count(),
+        1,
+        "{AWS_CONFIG} renders one bare [actions]"
+    );
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("gang.toml");
+    std::fs::write(&path, text.replacen(bare_actions, &actions, 1))?;
+
+    let loaded = LoadedConfig::load(&path)?;
+    let cpu = &loaded.config.actions.cpu;
+    assert_eq!(
+        (cpu.headroom_percent, cpu.max_reclaimed_cpu_ratio.get()),
+        (20, 2)
+    );
+    let headroom = &loaded.config.actions.headroom;
+    let seconds = |duration: gang_types::NonZeroDuration| duration.get().as_secs();
+    assert_eq!(
+        (
+            seconds(headroom.wait),
+            headroom.max_backfill_preemptions.get(),
+            headroom.min_backfill_samples.get(),
+            seconds(headroom.backfill_cleanup_grace),
+            seconds(headroom.overdue_horizon),
+            headroom.large_fraction.get(),
+            headroom.max_holds_per_tier.get(),
+        ),
+        (45, 2, 8, 20, 90, 60, 3)
     );
     Ok(())
 }

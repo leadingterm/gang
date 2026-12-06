@@ -383,6 +383,8 @@ The [lazy input tree design](VFS.md) specifies the proposed read-only lower view
   | `[actions.headroom] min_backfill_samples` | `5` | Minimum completed observations for the exact target and mnemonic before its duration p99 can qualify for speculation. |
   | `[actions.headroom] backfill_cleanup_grace` | `15s` | Time to acknowledge speculative cleanup in addition to `[actions] kill_grace`. |
   | `[actions.headroom] overdue_horizon` | `60s` | Nonzero time a running attempt past its learned mean and every learned tail bound is still expected to run, when ranking which worker a hold pins. It never fixes a backfill shadow. |
+  | `[actions.headroom] large_fraction` | `50` | Whole percentage from 1 to 100 of a worker's CPU, memory or disk above which a blocked head may hold beside its tier's first hold: two such heads cannot share a worker. |
+  | `[actions.headroom] max_holds_per_tier` | `4` | Nonzero holds one priority tier may keep in a fleet, its first included. Each idles up to one worker while it drains; the fleet hold limit still caps all tiers. |
   | `[actions.cpu] headroom_percent` | 15 | Physical CPU withheld from reclaimed capacity; less than 100. |
   | `saturate_utilization_percent` | 85 | Smoothed CPU utilization that latches saturation. |
   | `clear_utilization_percent` | 75 | Utilization at or below which saturation may clear; no greater than the saturation watermark. |
