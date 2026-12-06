@@ -146,6 +146,10 @@
           }
           // lib.optionalAttrs (file == "controller-container.nix") {
             controllerImage = self.packages.${system}.controller-oci;
+          }
+          // lib.optionalAttrs (file == "action-rootfs-identity.nix") {
+            rootfs = self.packages.${system}.action-rootfs;
+            identity = ./infra/nixos/action-rootfs/identity;
           })))
       tests
       // {
