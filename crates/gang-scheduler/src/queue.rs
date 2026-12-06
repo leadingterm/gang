@@ -32,6 +32,9 @@ struct FleetQueue {
     pinned: Vec<(WorkerKey, QueueKey)>,
     /// Per tier, when its first unheld aging candidate reaches `[actions.headroom] wait`.
     age_check_at: [Option<Tick>; PriorityTier::DISPATCH_ORDER.len()],
+    /// Whether a hold left or a holder's reservation changed since the holds were last
+    /// re-planned.
+    replan: bool,
 }
 
 impl Default for FleetQueue {
@@ -44,6 +47,7 @@ impl Default for FleetQueue {
             holds: Vec::new(),
             pinned: Vec::new(),
             age_check_at: [None; PriorityTier::DISPATCH_ORDER.len()],
+            replan: false,
         }
     }
 }
@@ -622,6 +626,7 @@ impl OperationQueue {
         };
         let hold = index.holds.remove(position);
         index.unpin(hold.worker);
+        index.replan = true;
         if hold.shadow.is_some() {
             self.released_backfills.push(hold.worker);
         }
@@ -728,6 +733,7 @@ impl OperationQueue {
             let Ok(position) = index.holds.binary_search_by_key(&head, |hold| hold.head) else {
                 continue;
             };
+            index.replan = true;
             if let Some(hold) = index.holds.get_mut(position)
                 && hold.shadow.take().is_some()
             {
@@ -774,6 +780,22 @@ impl OperationQueue {
             .filter_map(|hold| hold.drain)
             .map(|drain| drain + grace);
         aging.chain(drains).min()
+    }
+
+    /// Whether `fleet`'s holds are due a re-plan, clearing the request: a hold left or a holder's
+    /// reservation changed since the last one, or a held worker overran its projected drain by
+    /// the overdue horizon. Capacity released on the fleet's workers is the registry's to report.
+    pub(crate) fn take_replan(&mut self, fleet: usize) -> bool {
+        let grace = self.headroom_tuning.overdue_horizon.get();
+        let now = self.headroom_now;
+        let Some(index) = self.by_fleet.get_mut(fleet) else {
+            return false;
+        };
+        let overdue = index
+            .holds
+            .iter()
+            .any(|hold| hold.drain.is_some_and(|drain| drain + grace <= now));
+        mem::take(&mut index.replan) || overdue
     }
 
     pub(crate) fn take_headroom_events(

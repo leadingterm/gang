@@ -597,8 +597,11 @@ fn start_headroom(
     true
 }
 
-/// Re-plans every hold once per scheduling step, oldest head first, the way conservative
-/// backfill re-plans its reservations each cycle.
+/// Re-plans every hold, oldest head first, the way conservative backfill re-plans its
+/// reservations. A scan runs it only when something could let a head start sooner: capacity
+/// released on the fleet, a worker that came, left or changed eligibility, a hold that left, a
+/// holder whose reservation changed, or a held worker past its projected drain by the overdue
+/// horizon.
 ///
 /// A head that cannot start on its pin moves where [`PinCandidate::precedes`] allows: to a free
 /// worker, to one a younger hold of its tier pins, or, for a Gate head with dispatch credit, to
@@ -647,8 +650,7 @@ fn replan_holds(
         )
         .filter(|pin| pin.precedes(own));
         let Some(pin) = sooner else {
-            let now = queue.placement_tick();
-            queue.set_headroom_drain(fleet, head, own.map(|fit| fit.at).filter(|&at| at > now));
+            queue.set_headroom_drain(fleet, head, own.map(|fit| fit.at));
             continue;
         };
         let drain = pin.fit.map(|fit| fit.at);
@@ -1070,7 +1072,10 @@ pub(crate) fn scan_queue(
     };
     queue.begin_scan(fleet);
     protect_aged_heads(fleet, queue, operations, workers, backfill.as_deref_mut());
-    replan_holds(fleet, queue, operations, workers, backfill.as_deref_mut());
+    // Both marks are consumed: one re-plan answers every event since the last.
+    if workers.take_released(fleet) | queue.take_replan(fleet) {
+        replan_holds(fleet, queue, operations, workers, backfill.as_deref_mut());
+    }
     let mut target = target;
     let mut after = None;
     while let Some((head, worker)) = queue.next_headroom(fleet, after) {
@@ -1645,8 +1650,8 @@ mod tests {
             )
         }
 
-        /// Runs a fleet scan at `self.at`, with backfill, so holds are re-planned.
-        fn scan(&mut self) -> Vec<PlacedAssignment> {
+        /// Runs a scan of `target` at `self.at`, with backfill.
+        fn scan(&mut self, target: ScanTarget) -> Vec<PlacedAssignment> {
             self.queue.advance_headroom(self.at.tick);
             let mut schedules = ReleaseSchedules::default();
             let mut backfill = Backfill::new(
@@ -1659,7 +1664,7 @@ mod tests {
             );
             let mut out = Vec::new();
             scan_queue(
-                ScanTarget::Fleet(0),
+                target,
                 64,
                 &mut self.ops,
                 &mut self.queue,
@@ -1941,7 +1946,7 @@ mod tests {
         );
         let _ = fleet.workers.on_keepalive(keys[1], now(230), None, None);
         fleet.at = now(230);
-        assert!(fleet.scan().is_empty());
+        assert!(fleet.scan(ScanTarget::Fleet(0)).is_empty());
         assert_eq!(
             fleet.queue.held_by(0, head),
             Some(keys[0]),
@@ -1973,7 +1978,7 @@ mod tests {
             );
             // At 190 s the 60 s attempt on `keys[0]` is a guess; `keys[1]` drains firmly at 202 s.
             fleet.at = now(190);
-            assert!(fleet.scan().is_empty());
+            assert!(fleet.scan(ScanTarget::Fleet(0)).is_empty());
             let spare = spare_cpu == 16_000;
             assert_eq!(
                 [older, younger].map(|entry| fleet.queue.held_by(0, entry)),
@@ -2013,6 +2018,49 @@ mod tests {
         );
     }
 
+    /// A worker-driven scan with no event since the last re-plan leaves the holds where they are;
+    /// capacity released on the fleet re-plans them.
+    #[test]
+    fn a_worker_scan_without_an_event_does_not_replan() {
+        let (mut fleet, keys) = PinFleet::new(3);
+        fleet.run(keys[0], resources(8_000, 1, 1), 100);
+        fleet.run(keys[1], resources(8_000, 1, 1), 900);
+        for _ in 0..2 {
+            fleet.run(keys[2], resources(4_000, 1, 1), 400);
+        }
+        let (head, pinned) = fleet.hold(200, resources(6_000, 1, 1));
+        assert_eq!(pinned, keys[0]);
+        fleet.at = now(3);
+        assert!(fleet.scan(ScanTarget::Fleet(0)).is_empty());
+        // A pin on a later drain that only a re-plan would correct.
+        fleet
+            .queue
+            .move_headroom(0, head, keys[1], Some(now(902).tick));
+        fleet.at = now(4);
+        assert!(fleet.scan(ScanTarget::Worker(keys[2])).is_empty());
+        assert_eq!(
+            fleet.queue.held_by(0, head),
+            Some(keys[1]),
+            "nothing happened since the last re-plan"
+        );
+        fleet
+            .workers
+            .on_attempt_aborted(
+                keys[2],
+                resources(4_000, 1, 1),
+                qos::PriorityTier::Background,
+                false,
+                0,
+            )
+            .unwrap();
+        assert!(fleet.scan(ScanTarget::Worker(keys[2])).is_empty());
+        assert_eq!(
+            fleet.queue.held_by(0, head),
+            Some(keys[0]),
+            "released capacity re-plans the holds"
+        );
+    }
+
     /// A Gate head displaces a lower tier's hold in re-planning only with dispatch credit, like
     /// any new Gate hold.
     #[test]
@@ -2034,7 +2082,7 @@ mod tests {
                 }
             }
             fleet.at = now(190);
-            assert!(fleet.scan().is_empty());
+            assert!(fleet.scan(ScanTarget::Fleet(0)).is_empty());
             let expected = if credited {
                 [Some(keys[1]), Some(keys[0])]
             } else {
