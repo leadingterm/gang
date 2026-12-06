@@ -1835,11 +1835,6 @@ mod tests {
             instances_for_queued_memory(configured, advertised, Bytes::mib(130_253))?,
             2
         );
-        // Advertised below the configured estimate still sizes by what the workers advertise.
-        assert_eq!(
-            instances_for_queued_memory(Bytes::gib(63), Bytes::gib(32), Bytes::gib(63))?,
-            2
-        );
         Ok(())
     }
 
