@@ -13,7 +13,7 @@ pub struct ExecutionConfig {
     pub input_trees: InputTrees,
     /// Public egress policy, required by fleets that grant network access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[worker_reads(nested)]
+    #[worker_reads(nested, presence)]
     pub egress: Option<gang_types::PublicEgressPolicy>,
 }
 
@@ -32,7 +32,8 @@ pub enum InputTrees {
 
 #[cfg(test)]
 mod tests {
-    use gang_types::{WorkerReads, worker_paths};
+    use gang_types::{WorkerReads, worker_paths, worker_present_paths};
+
     use super::{ExecutionConfig, InputTrees};
 
     #[test]
@@ -46,10 +47,16 @@ mod tests {
                 "execution.egress.dns_servers",
                 "execution.egress.protected_networks",
                 "execution.egress.setup_timeout",
-                "execution.input_links",
                 "execution.input_trees",
             ]
         );
+    }
+
+    #[test]
+    fn an_egress_table_is_read_by_its_presence() {
+        let mut present = Vec::new();
+        worker_present_paths("execution", ExecutionConfig::FIELDS, &mut present);
+        assert_eq!(present, ["execution.egress"]);
     }
 
     #[test]

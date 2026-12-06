@@ -23,9 +23,8 @@ pub type WholeSeconds = BoundedDuration<NANOS_PER_SECOND, 1, { u64::MAX / NANOS_
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct SiblingHistoryTuning(SiblingHistoryLimits);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-#[worker_reads(controller = "read only by the scheduler's sibling CPU index (gang-scheduler/src/sketch.rs:953)")]
 struct SiblingHistoryLimits {
     max_bytes: NonZeroBytes,
     max_cohorts: NonZeroUsize,
@@ -93,7 +92,9 @@ impl<'de> Deserialize<'de> for SiblingHistoryTuning {
 /// Aging policy for blocked queue heads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
-#[worker_reads(controller = "read only by the scheduler's queue headroom holds (gang-scheduler/src/queue.rs:709)")]
+#[worker_reads(
+    controller = "read only by the scheduler's queue headroom holds (gang-scheduler/src/queue.rs:709)"
+)]
 pub struct HeadroomTuning {
     /// Minimum queue age for per-tier protection.
     pub wait: NonZeroDuration,
@@ -126,38 +127,60 @@ pub struct ActionsConfig {
     pub environment: EnvironmentName,
     /// Percentage added to the selected CPU statistic and memory/disk peaks for learning,
     /// and to measured peaks for resource escalation. Default: 20.
-    #[worker_reads(controller = "read only by the scheduler's learned reservations (gang-scheduler/src/learned.rs:39)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's learned reservations (gang-scheduler/src/learned.rs:39)"
+    )]
     pub reservation_headroom_percent: HeadroomPercent,
     /// Percentile (1–100) of completed attempts' lifetime-average CPU used for reservations.
     /// Default: 50 (median).
-    #[worker_reads(controller = "read only by the scheduler's CPU sketch (gang-scheduler/src/sketch.rs:1171)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's CPU sketch (gang-scheduler/src/sketch.rs:1171)"
+    )]
     pub cpu_reservation_percentile: Percent,
     /// History retention, in whole days, at least one day. Default: `7d`.
-    #[worker_reads(controller = "read only by the scheduler's duration history (gang-scheduler/src/learned.rs:47)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's duration history (gang-scheduler/src/learned.rs:47)"
+    )]
     pub history_window: HistoryWindow,
     /// Maximum target/mnemonic duration-cache keys, at least one. Default: 65536.
-    #[worker_reads(controller = "read only by the scheduler's duration history (gang-scheduler/src/learned.rs:47)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's duration history (gang-scheduler/src/learned.rs:47)"
+    )]
     pub history_keys: NonZeroUsize,
     /// Total resource sketch memory budget, including the sibling index. Default: `512MiB`.
-    #[worker_reads(controller = "read only by the scheduler's resource sketches (gang-scheduler/src/sketch.rs:952)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's resource sketches (gang-scheduler/src/sketch.rs:952)"
+    )]
     pub history_memory_budget: HistoryMemoryBudget,
     /// Memory and sampling limits for sibling CPU estimates.
-    #[worker_reads(nested)]
+    #[worker_reads(
+        controller = "read only by the scheduler's sibling CPU index (gang-scheduler/src/sketch.rs:953)"
+    )]
     pub history_siblings: SiblingHistoryTuning,
     /// History flush interval, nonzero whole milliseconds. Default: `30s`.
-    #[worker_reads(controller = "read only by the server's history flush (gang-server/src/server.rs:631)")]
+    #[worker_reads(
+        controller = "read only by the server's history flush (gang-server/src/server.rs:631)"
+    )]
     pub history_flush_interval: NonZeroDuration,
     /// Completed-operation retention, in whole seconds, subject to the memory budget. Default: `1h`.
-    #[worker_reads(controller = "read only by the engine's operation retention (gang-engine/src/actor.rs:823)")]
+    #[worker_reads(
+        controller = "read only by the engine's operation retention (gang-engine/src/actor.rs:823)"
+    )]
     pub retain_completed_for: WholeSeconds,
     /// Byte ceiling for terminal operation results and diagnostics. Default: `384MiB`.
-    #[worker_reads(controller = "read only by the engine's operation retention (gang-engine/src/actor.rs:822)")]
+    #[worker_reads(
+        controller = "read only by the engine's operation retention (gang-engine/src/actor.rs:822)"
+    )]
     pub retained_operations_memory_budget: NonZeroBytes,
     /// Retryable worker completion failures allowed to requeue, at least one. Default: 3.
-    #[worker_reads(controller = "read only by the engine's job retry limit (gang-engine/src/actor.rs:1832)")]
+    #[worker_reads(
+        controller = "read only by the engine's job retry limit (gang-engine/src/actor.rs:1832)"
+    )]
     pub max_job_retries: NonZeroU32,
     /// Worker-loss retries, at least one. Default: 10.
-    #[worker_reads(controller = "read only by the scheduler's worker-loss requeue (gang-scheduler/src/scheduler.rs:803)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's worker-loss requeue (gang-scheduler/src/scheduler.rs:803)"
+    )]
     pub max_worker_loss_retries: NonZeroU32,
     /// Action execution timeout in whole seconds, at least one second. Default: `20m`.
     #[worker_reads(worker)]
@@ -219,8 +242,8 @@ impl Default for ActionsConfig {
 
 #[cfg(test)]
 mod tests {
-    use gang_types::worker_paths;
     use super::*;
+    use gang_types::worker_paths;
 
     #[test]
     fn worker_reads_pin_the_actions_classification() {

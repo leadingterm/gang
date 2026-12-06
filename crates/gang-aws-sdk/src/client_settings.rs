@@ -9,23 +9,18 @@ use thiserror::Error;
 
 /// Bounds and retries for each AWS SDK client. Every key has a default, and an empty table
 /// selects all of them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ClientSettingsDoc")]
 pub struct ClientSettings {
     /// Bound on each AWS operation. Defaults to 10 seconds.
-    #[worker_reads(worker)]
     pub request_timeout: NonZeroDuration,
     /// Attempts per AWS operation, including the first. Defaults to 3.
-    #[worker_reads(worker)]
     pub max_attempts: NonZeroU32,
     /// Bound on establishing each connection. Defaults to 3100 milliseconds.
-    #[worker_reads(worker)]
     pub connect_timeout: NonZeroDuration,
     /// Base delay of the exponential backoff between attempts of one operation. Defaults to one second.
-    #[worker_reads(worker)]
     pub retry_initial_backoff: NonZeroDuration,
     /// Ceiling of that backoff. Never less than `retry_initial_backoff`. Defaults to 20 seconds.
-    #[worker_reads(worker)]
     pub retry_max_backoff: NonZeroDuration,
 }
 
@@ -53,19 +48,30 @@ pub enum ClientSettingsError {
 }
 
 /// The wire form of [`ClientSettings`], checked by its conversion. Keys are as in the config.
-#[derive(Deserialize)]
+#[derive(Deserialize, gang_types::WorkerReads)]
 #[serde(default, deny_unknown_fields)]
 struct ClientSettingsDoc {
     /// Bound on each AWS operation.
+    #[worker_reads(worker)]
     request_timeout: NonZeroDuration,
     /// Attempts per AWS operation, including the first.
+    #[worker_reads(worker)]
     max_attempts: NonZeroU32,
     /// Bound on establishing each connection.
+    #[worker_reads(worker)]
     connect_timeout: NonZeroDuration,
     /// Base delay of the exponential backoff.
+    #[worker_reads(worker)]
     retry_initial_backoff: NonZeroDuration,
     /// Ceiling of the exponential backoff.
+    #[worker_reads(worker)]
     retry_max_backoff: NonZeroDuration,
+}
+
+/// The keys serde reads are those of the wire form, so that is where they are classified.
+impl gang_types::WorkerReads for ClientSettings {
+    const FIELDS: &'static [gang_types::WorkerField] =
+        <ClientSettingsDoc as gang_types::WorkerReads>::FIELDS;
 }
 
 impl Default for ClientSettingsDoc {

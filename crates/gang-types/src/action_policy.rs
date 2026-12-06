@@ -249,8 +249,8 @@ impl PublicEgressPolicy {
 
 #[cfg(test)]
 mod tests {
-    use crate::worker_paths;
     use super::*;
+    use crate::worker_paths;
 
     #[test]
     fn worker_reads_pin_the_egress_classification() {

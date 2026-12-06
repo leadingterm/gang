@@ -15,7 +15,14 @@ pub enum ReadKind {
         why: &'static str,
     },
     /// The key's value is a section with its own classification.
-    Nested(&'static [WorkerField]),
+    Nested {
+        /// The classified keys of the section.
+        fields: &'static [WorkerField],
+        /// Whether the section's mere presence changes the worker, even when it renders no
+        /// worker-read key: selecting a plugin is a read, and so is enabling an optional policy
+        /// table.
+        presence: bool,
+    },
 }
 
 /// One key of a section and what the worker does with it.
@@ -31,8 +38,9 @@ pub struct WorkerField {
 /// `#[derive(WorkerReads)]`.
 ///
 /// Every field carries exactly one of `#[worker_reads(worker)]`,
-/// `#[worker_reads(controller = "why")]` and `#[worker_reads(nested)]`. A struct-level
-/// `#[worker_reads(controller = "why")]` classifies every field as controller-only. The key is
+/// `#[worker_reads(controller = "why")]`, `#[worker_reads(nested)]` and
+/// `#[worker_reads(nested, presence)]` (a section whose presence alone changes the worker). A
+/// struct-level `#[worker_reads(controller = "why")]` classifies every field as controller-only. The key is
 /// the field's `#[serde(rename = "..")]`, else its name.
 ///
 /// ```
@@ -73,15 +81,34 @@ impl<T: WorkerReads> WorkerReads for Option<T> {
 /// declaration order. An empty `prefix` names the configuration root.
 pub fn worker_paths(prefix: &str, fields: &[WorkerField], out: &mut Vec<String>) {
     for field in fields {
-        let path = if prefix.is_empty() {
-            field.key.to_owned()
-        } else {
-            format!("{prefix}.{}", field.key)
-        };
+        let path = child_path(prefix, field.key);
         match field.kind {
             ReadKind::Worker => out.push(path),
             ReadKind::Controller { .. } => {}
-            ReadKind::Nested(nested) => worker_paths(&path, nested, out),
+            ReadKind::Nested { fields, .. } => worker_paths(&path, fields, out),
         }
+    }
+}
+
+/// Appends the dotted paths of the sections of `fields` under `prefix` whose presence alone
+/// changes the worker, in declaration order, parents before their children.
+pub fn worker_present_paths(prefix: &str, fields: &[WorkerField], out: &mut Vec<String>) {
+    for field in fields {
+        let ReadKind::Nested { fields, presence } = field.kind else {
+            continue;
+        };
+        let path = child_path(prefix, field.key);
+        if presence {
+            out.push(path.clone());
+        }
+        worker_present_paths(&path, fields, out);
+    }
+}
+
+fn child_path(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{prefix}.{key}")
     }
 }

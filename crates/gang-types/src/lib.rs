@@ -131,5 +131,5 @@ pub use secret::{AccessToken, ClientSecret, DeviceSecret, LoginSession, Proof, R
 pub use source::SourceId;
 pub use string_enum::UnknownVariantError;
 pub use url::Url;
-pub use worker_reads::{ReadKind, WorkerField, WorkerReads, worker_paths};
+pub use worker_reads::{ReadKind, WorkerField, WorkerReads, worker_paths, worker_present_paths};
 pub use workload_token_settings::WorkloadTokenSettings;

@@ -116,7 +116,9 @@ pub struct CpuTuning {
     #[worker_reads(worker)]
     pub inflight_report_delta_percent: Percent,
     /// Maximum ratio of reserved to physical CPU when reclaiming. Default: 4.
-    #[worker_reads(controller = "read only by the scheduler's reclamation ceiling (gang-scheduler/src/workers.rs:480)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's reclamation ceiling (gang-scheduler/src/workers.rs:480)"
+    )]
     pub max_reclaimed_cpu_ratio: NonZeroU32,
 }
 
@@ -165,10 +167,14 @@ pub struct MemoryTuning {
     #[worker_reads(worker)]
     pub sample_interval: NonZeroDuration,
     /// Memory-kill reservation multiplier in percent, greater than 100. Default: 200.
-    #[worker_reads(controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:231)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:231)"
+    )]
     pub escalation_percent: EscalationPercent,
     /// Maximum memory resource requeues, at least one. Default: 8.
-    #[worker_reads(controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:230)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:230)"
+    )]
     pub max_steps: NonZeroU32,
     /// Percentage above reservation for the soft-mode ceiling. Default: 20.
     #[worker_reads(worker)]
@@ -208,7 +214,9 @@ pub struct DiskTuning {
     pub enforcement: DiskEnforcement,
     /// Minimum nonzero reservation, whole KiB and at least 1 MiB; must fit every fleet.
     /// Default: `1GiB`.
-    #[worker_reads(controller = "read only by the scheduler's disk admission (gang-scheduler/src/admission.rs:165)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's disk admission (gang-scheduler/src/admission.rs:165)"
+    )]
     pub min_reservation: DiskMinReservation,
     /// Pressure-mode free-space percentage threshold, 1 through 100. Default: 5.
     #[worker_reads(worker)]
@@ -223,10 +231,14 @@ pub struct DiskTuning {
     #[worker_reads(worker)]
     pub sample_interval: NonZeroDuration,
     /// Disk-kill reservation multiplier in percent, greater than 100. Default: 200.
-    #[worker_reads(controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:237)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:237)"
+    )]
     pub escalation_percent: EscalationPercent,
     /// Maximum disk resource requeues, at least one. Default: 8.
-    #[worker_reads(controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:236)")]
+    #[worker_reads(
+        controller = "read only by the scheduler's escalation (gang-scheduler/src/escalation.rs:236)"
+    )]
     pub max_steps: NonZeroU32,
     /// Percentage above reservation for the soft-mode ceiling. Default: 20.
     #[worker_reads(worker)]
@@ -255,7 +267,9 @@ impl Default for DiskTuning {
 /// Initial reservation before an action family has been measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields, default)]
-#[worker_reads(controller = "read only by the scheduler's cold-start reservation (gang-scheduler/src/fitting.rs:319)")]
+#[worker_reads(
+    controller = "read only by the scheduler's cold-start reservation (gang-scheduler/src/fitting.rs:319)"
+)]
 pub struct ColdStartTuning {
     /// Whether to reserve resources for unmeasured actions. Default: true.
     pub enabled: bool,

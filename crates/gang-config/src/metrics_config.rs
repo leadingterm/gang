@@ -66,18 +66,15 @@ impl Default for MetricsConfig {
 mod tests {
     use std::time::Duration;
 
-    use gang_types::{WorkerReads, worker_paths};
     use super::MetricsConfig;
+    use gang_types::{WorkerReads, worker_paths};
 
     #[test]
     fn worker_reads_pin_the_metrics_classification() {
         let mut paths = Vec::new();
         worker_paths("metrics", MetricsConfig::FIELDS, &mut paths);
         paths.sort();
-        assert_eq!(
-            paths,
-            ["metrics.interval", "metrics.namespace"]
-        );
+        assert_eq!(paths, ["metrics.interval", "metrics.namespace"]);
     }
 
     #[test]

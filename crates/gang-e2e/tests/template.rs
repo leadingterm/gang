@@ -18,9 +18,10 @@ use gang_main::plugins::{
     CacheConfig, ClientAuthenticationConfig, DatabaseConfig, IdentityProviderConfig, LimitsConfig,
     Plugins, ProvisionerConfig, SandboxKey, SignerConfig, WorkerAuthenticationConfig,
 };
+use gang_testkit::Opaque;
 use gang_types::{
     AbsolutePathBuf, AuthenticationSettings, Bytes, CaPin, Capability, PermissionSet, ProviderName,
-    Url,
+    Url, WorkerField, WorkerReads,
 };
 use toml::Table;
 
@@ -1535,6 +1536,11 @@ struct OpaqueSandboxes {
     noop: Option<Table>,
 }
 
+// The rendered sections are opaque tables: this composition classifies no key.
+impl WorkerReads for OpaqueSandboxes {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
 impl SandboxSelection for OpaqueSandboxes {
     type Key = OpaqueSandboxKey;
 
@@ -1571,6 +1577,10 @@ struct OpaqueAuthentication {
     none: Option<Table>,
 }
 
+impl WorkerReads for OpaqueAuthentication {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
 impl AuthenticationSettings for OpaqueAuthentication {
     fn requires_tls(&self) -> bool {
         self.none.is_none()
@@ -1578,16 +1588,16 @@ impl AuthenticationSettings for OpaqueAuthentication {
 }
 
 impl PluginSet for OpaquePlugins {
-    type Provisioner = Table;
-    type Cache = Table;
-    type Signer = Table;
+    type Provisioner = Opaque;
+    type Cache = Opaque;
+    type Signer = Opaque;
     type Database = Table;
     type SandboxKey = OpaqueSandboxKey;
     type Sandbox = OpaqueSandboxes;
     type IdentityProvider = Table;
     type ClientAuthentication = OpaqueAuthentication;
     type WorkerAuthentication = OpaqueAuthentication;
-    type Limits = Table;
+    type Limits = Opaque;
     type FleetOptions = Table;
 
     fn fleet_options(
@@ -1598,10 +1608,6 @@ impl PluginSet for OpaquePlugins {
     }
 
     fn option_properties(_options: &Self::FleetOptions) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-
-    fn worker_reads() -> Vec<String> {
         Vec::new()
     }
 }

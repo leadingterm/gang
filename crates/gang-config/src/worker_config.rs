@@ -143,6 +143,7 @@ pub struct WorkerVfsConfig {
     pub helper_reap_timeout: NonZeroDuration,
     /// How long an attempt waits for its wrapper group or mount supervisor to exit before they are
     /// left to deferred retirement. Defaults to 150 milliseconds.
+    #[worker_reads(worker)]
     pub helper_reap_grace: NonZeroDuration,
 }
 
@@ -283,7 +284,9 @@ pub struct WorkerConfig {
     #[worker_reads(worker)]
     pub hash_concurrency: Option<NonZeroUsize>,
     /// Minimum blob size eligible for compression on upload. Defaults to 4 KiB.
-    #[worker_reads(controller = "dead: no code reads it, only parsing and the default (gang-config/src/worker_config.rs:248)")]
+    #[worker_reads(
+        controller = "dead: no code reads it, only parsing and the default (gang-config/src/worker_config.rs:248)"
+    )]
     pub compress_min_size: Bytes,
     /// In-memory decoded directory cache budget. Defaults to 64 MiB.
     #[worker_reads(worker)]
@@ -414,6 +417,7 @@ mod tests {
                 "worker.vfs.descriptors_per_lease",
                 "worker.vfs.guaranteed_leases",
                 "worker.vfs.handle_memory",
+                "worker.vfs.helper_reap_grace",
                 "worker.vfs.helper_reap_timeout",
                 "worker.vfs.lease_attempts",
                 "worker.vfs.lease_retry_base",

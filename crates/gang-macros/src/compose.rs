@@ -468,27 +468,28 @@ impl Composed {
         }
     }
 
-    /// One `worker_paths` call per plugin of a domain a worker reads: the worker-read leaves of
-    /// the plugin's configuration under `<section>.<plugin key>`.
-    fn worker_read_statements(&self) -> Vec<TokenStream> {
-        let Some(section) = self.domain.worker_section else {
-            return Vec::new();
-        };
-        self.keys()
-            .iter()
-            .zip(self.plugin_types())
-            .map(|(key, plugin)| {
-                let path = format!("{section}.{key}");
-                quote! {
-                    ::gang_spi::__private::gang_types::worker_paths(
-                        #path,
-                        <<#plugin as ::gang_spi::Plugin>::Config
-                            as ::gang_spi::__private::gang_types::WorkerReads>::FIELDS,
-                        &mut paths,
-                    );
-                }
-            })
-            .collect()
+    /// `WorkerReads` of the domain's configuration: one section per plugin key, each classified
+    /// by the plugin's own configuration. Selecting a plugin is itself a read, so every section
+    /// is presence-significant.
+    fn worker_reads_impl(&self) -> TokenStream {
+        let config = &self.config;
+        let (keys, types) = (self.keys(), self.plugin_types());
+        quote! {
+            impl ::gang_spi::__private::gang_types::WorkerReads for #config {
+                const FIELDS: &'static [::gang_spi::__private::gang_types::WorkerField] = &[
+                    #(
+                        ::gang_spi::__private::gang_types::WorkerField {
+                            key: #keys,
+                            kind: ::gang_spi::__private::gang_types::ReadKind::Nested {
+                                fields: <<#types as ::gang_spi::Plugin>::Config
+                                    as ::gang_spi::__private::gang_types::WorkerReads>::FIELDS,
+                                presence: true,
+                            },
+                        },
+                    )*
+                ];
+            }
+        }
     }
 
     /// The `PluginSet` associated types the domain fills: its key for an `AnyOf` domain, then its configuration.
@@ -514,11 +515,13 @@ impl Composed {
         let associated = self.associated_tokens();
         let delegations = self.delegations();
         let config_traits = self.config_trait_impls();
+        let worker_reads = self.worker_reads_impl();
         quote! {
             #dispatch
             #associated
             #delegations
             #config_traits
+            #worker_reads
         }
     }
 
@@ -829,7 +832,6 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let assignments = composed.iter().map(Composed::assignments);
     let fleet_items = composed.iter().map(Composed::fleet_options_items);
     let listings = composed.iter().map(Composed::options_listing);
-    let worker_reads = composed.iter().flat_map(Composed::worker_read_statements);
     Ok(quote! {
         #(#domains)*
 
@@ -840,12 +842,6 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         impl ::gang_config::PluginSet for Plugins {
             #(#assignments)*
             #(#fleet_items)*
-
-            fn worker_reads() -> ::std::vec::Vec<::std::string::String> {
-                let mut paths = ::std::vec::Vec::new();
-                #(#worker_reads)*
-                paths
-            }
         }
 
         #(#listings)*
@@ -900,21 +896,49 @@ mod tests {
     }
 
     #[test]
-    fn worker_reads_walk_the_worker_domains_only() {
+    fn every_domain_configuration_classifies_its_plugin_sections() {
         let output = expand(invocation(&quote! { a: P }))
             .expect("the invocation expands")
             .to_string();
-        for path in [
-            "\"provisioner.a\"",
-            "\"cache.store\"",
-            "\"signer.signer\"",
-            "\"sandbox.sandbox\"",
-            "\"authentication.workers.auth\"",
+        for config in [
+            "ProvisionerConfig",
+            "CacheConfig",
+            "SignerConfig",
+            "DatabaseConfig",
+            "SandboxConfig",
+            "IdentityProviderConfig",
+            "ClientAuthenticationConfig",
+            "WorkerAuthenticationConfig",
+            "LimitsConfig",
         ] {
-            assert!(output.contains(&format!("{path} ,")), "{path}: {output}");
+            let header = format!(":: gang_types :: WorkerReads for {config} {{");
+            assert!(output.contains(&header), "{config}: {output}");
         }
-        for path in ["\"database.", "\"identity", "\"authentication.clients", "\"limits."] {
-            assert!(!output.contains(path), "{path}: {output}");
+        assert!(
+            output.contains("presence : true"),
+            "selecting a plugin is a read: {output}"
+        );
+    }
+
+    #[test]
+    fn a_domain_section_names_the_key_and_the_plugin_configuration() {
+        let output = expand(invocation(&quote! { a: P, b: Q }))
+            .expect("the invocation expands")
+            .to_string();
+        let provisioner = output
+            .split(":: gang_types :: WorkerReads for ProvisionerConfig {")
+            .nth(1)
+            .and_then(|rest| rest.split(":: gang_types :: WorkerReads for ").next())
+            .expect("the provisioner configuration is classified");
+        for (key, plugin) in [("\"a\"", "P"), ("\"b\"", "Q")] {
+            assert!(
+                provisioner.contains(&format!("key : {key} ,")),
+                "{provisioner}"
+            );
+            assert!(
+                provisioner.contains(&format!("{plugin} as :: gang_spi :: Plugin > :: Config")),
+                "{provisioner}"
+            );
         }
     }
 
@@ -939,7 +963,6 @@ mod tests {
             sandbox_selection: false,
             ports: &[],
             config_traits: &[],
-            worker_section: None,
         };
         let composed = Composed::without_plugins(&DOMAIN);
         let output = composed.expand().to_string();

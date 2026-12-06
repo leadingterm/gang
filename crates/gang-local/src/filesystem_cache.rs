@@ -30,33 +30,39 @@ use crate::errors::LocalError;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Settings for the filesystem cache plugin, read from the `[cache.filesystem]` table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "FilesystemCacheDoc")]
 pub struct FilesystemCacheConfig {
     /// Absolute path to the directory holding the content store and the action cache. Created with
     /// mode `0700` on first use when missing; an existing directory must already be `0700` and
     /// owned by the current user, and is never changed.
-    #[worker_reads(worker)]
     pub path: AbsolutePathBuf,
     /// Share of the total capacity of the filesystem that holds `path` given to the content store
     /// as its eviction budget, in percent. Default `25`.
-    #[worker_reads(worker)]
     pub content_store_percent: Percent,
     /// Share of the total capacity of the filesystem that holds `path` given to the action cache
     /// as its eviction budget, in percent. Default `2`.
-    #[worker_reads(worker)]
     pub action_store_percent: Percent,
 }
 
 /// The shape of `[cache.filesystem]` as written, checked into [`FilesystemCacheConfig`].
-#[derive(Deserialize)]
+#[derive(Deserialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
 struct FilesystemCacheDoc {
+    #[worker_reads(worker)]
     path: AbsolutePathBuf,
     #[serde(default = "default_content_store_percent")]
+    #[worker_reads(worker)]
     content_store_percent: Percent,
     #[serde(default = "default_action_store_percent")]
+    #[worker_reads(worker)]
     action_store_percent: Percent,
+}
+
+/// The keys serde reads are those of the wire form, so that is where they are classified.
+impl gang_types::WorkerReads for FilesystemCacheConfig {
+    const FIELDS: &'static [gang_types::WorkerField] =
+        <FilesystemCacheDoc as gang_types::WorkerReads>::FIELDS;
 }
 
 /// The serde default of `content_store_percent`.

@@ -57,31 +57,43 @@ pub struct AwsConfig {
     pub client: ClientSettings,
     /// Budget for one fleet mutation dispatch, excluding preliminary observations. Default `5s`.
     #[serde(default = "default_mutation_deadline")]
-    #[worker_reads(controller = "read only by the fleet controller's mutation timing (gang-aws/src/plugin.rs:103)")]
+    #[worker_reads(
+        controller = "read only by the fleet controller's mutation timing (gang-aws/src/plugin.rs:103)"
+    )]
     pub mutation_deadline: NonZeroDuration,
     /// Best-effort grace before observing an unknown fleet mutation outcome. Default `2s`.
     #[serde(default = "default_mutation_grace")]
-    #[worker_reads(controller = "read only by the fleet controller's mutation timing (gang-aws/src/plugin.rs:103)")]
+    #[worker_reads(
+        controller = "read only by the fleet controller's mutation timing (gang-aws/src/plugin.rs:103)"
+    )]
     pub mutation_grace: NonZeroDuration,
     /// How long a healthy worker can bootstrap and a successor waits for a first registration.
     /// Default `90s`.
     #[serde(default = "default_registration_grace")]
-    #[worker_reads(controller = "read only by the server's worker registration check (gang-server/src/worker_lifecycle.rs:418)")]
+    #[worker_reads(
+        controller = "read only by the server's worker registration check (gang-server/src/worker_lifecycle.rs:418)"
+    )]
     pub registration_grace: NonZeroDuration,
     /// Minimum interval between Auto Scaling HTTP attempts, including SDK retries. Default
     /// `500ms`.
     #[serde(default = "default_autoscaling_request_interval")]
-    #[worker_reads(controller = "read only to pace the controller's autoscaling client (gang-aws/src/plugin.rs:85)")]
+    #[worker_reads(
+        controller = "read only to pace the controller's autoscaling client (gang-aws/src/plugin.rs:85)"
+    )]
     pub autoscaling_request_interval: NonZeroDuration,
     /// Interval between shared batched supply group snapshots. Mutations read fresh state.
     /// Default `1s`.
     #[serde(default = "default_supply_poll_interval")]
-    #[worker_reads(controller = "read only by the controller's supply observation (gang-aws/src/plugin.rs:102)")]
+    #[worker_reads(
+        controller = "read only by the controller's supply observation (gang-aws/src/plugin.rs:102)"
+    )]
     pub supply_poll_interval: NonZeroDuration,
     /// Minimum interval between eligible queue-less history polls, including failures. Default
     /// `60s`. Settled, unchanged groups with acknowledged history need no periodic poll.
     #[serde(default = "default_activity_poll_interval")]
-    #[worker_reads(controller = "read only by the controller's scaling-activity events loop (gang-aws/src/events.rs:179)")]
+    #[worker_reads(
+        controller = "read only by the controller's scaling-activity events loop (gang-aws/src/events.rs:179)"
+    )]
     pub activity_poll_interval: NonZeroDuration,
     /// Bound on each instance metadata (IMDS) request. Default `1s`. Must be greater than zero.
     #[serde(default = "default_imds_request_timeout")]
@@ -97,36 +109,48 @@ pub struct AwsConfig {
     /// Whether `SetDesiredCapacity` waits for the Auto Scaling group's cooldown. Default
     /// `ignore`, which applies the capacity change at once; `honor` waits for the cooldown.
     #[serde(default)]
-    #[worker_reads(controller = "read only by the controller's fleet capacity cooldown (gang-aws/src/plugin.rs:98)")]
+    #[worker_reads(
+        controller = "read only by the controller's fleet capacity cooldown (gang-aws/src/plugin.rs:98)"
+    )]
     pub set_capacity_cooldown: CooldownPolicy,
     /// Optional SQS queue carrying `EventBridge` infrastructure observations.
     #[serde(default)]
-    #[worker_reads(controller = "read only by the controller's events consumer (gang-aws/src/events.rs:175)")]
+    #[worker_reads(
+        controller = "read only by the controller's events consumer (gang-aws/src/events.rs:175)"
+    )]
     pub events_queue_url: Option<Url>,
     /// Maximum number of messages received at once, from 1 to 10.
     #[serde(
         default = "default_event_batch_limit",
         deserialize_with = "deserialize_event_batch_limit"
     )]
-    #[worker_reads(controller = "read only by the controller's events consumer (gang-aws/src/events.rs:176)")]
+    #[worker_reads(
+        controller = "read only by the controller's events consumer (gang-aws/src/events.rs:176)"
+    )]
     pub event_batch_limit: u8,
     /// How long received messages remain invisible, in whole seconds up to 12 hours.
     #[serde(
         default = "default_event_visibility_timeout",
         deserialize_with = "deserialize_event_visibility_timeout"
     )]
-    #[worker_reads(controller = "read only by the controller's events consumer (gang-aws/src/events.rs:177)")]
+    #[worker_reads(
+        controller = "read only by the controller's events consumer (gang-aws/src/events.rs:177)"
+    )]
     pub event_visibility_timeout: NonZeroDuration,
     /// Age of scaling activities considered for infrastructure observations.
     #[serde(default = "default_activity_history_window")]
-    #[worker_reads(controller = "read only by the controller's scaling-activity events loop (gang-aws/src/events.rs:178)")]
+    #[worker_reads(
+        controller = "read only by the controller's scaling-activity events loop (gang-aws/src/events.rs:178)"
+    )]
     pub activity_history_window: NonZeroDuration,
     /// Maximum scaling activities inspected per group, from 1 to 1000.
     #[serde(
         default = "default_activity_limit",
         deserialize_with = "deserialize_activity_limit"
     )]
-    #[worker_reads(controller = "read only by the controller's scaling-activity events loop (gang-aws/src/events.rs:180)")]
+    #[worker_reads(
+        controller = "read only by the controller's scaling-activity events loop (gang-aws/src/events.rs:180)"
+    )]
     pub activity_limit: u32,
 }
 
@@ -460,7 +484,9 @@ pub struct S3CacheConfig {
     /// How often the leader asks `CloudWatch` for the bucket's daily storage metrics. Defaults to
     /// `1h`. Must be at least `1h`. See [`UsageInterval`].
     #[serde(default)]
-    #[worker_reads(worker)]
+    #[worker_reads(
+        controller = "read only by the server's cache usage reporter (gang-aws/src/cloudwatch.rs:78)"
+    )]
     pub usage_interval: UsageInterval,
     /// Timeouts, attempts and retry backoff of each `CloudWatch` request. Defaults to 10 seconds
     /// per operation, 3 attempts, 3100 milliseconds to connect, and backoff from one to 20
@@ -527,15 +553,21 @@ pub struct S3Tuning {
     pub existence_ttl: NonZeroDuration,
     /// Controller small-blob payload capacity; zero disables it.
     #[serde(skip_serializing_if = "is_default_small_blob_cache_bytes")]
-    #[worker_reads(controller = "read only by the controller's content store constructor (gang-aws/src/s3_store.rs:615)")]
+    #[worker_reads(
+        controller = "read only by the controller's content store constructor (gang-aws/src/s3_store.rs:615)"
+    )]
     pub small_blob_cache_bytes: Bytes,
     /// Largest blob admitted to the controller cache.
     #[serde(skip_serializing_if = "is_default_small_blob_max_bytes")]
-    #[worker_reads(controller = "read only by the controller's content store constructor (gang-aws/src/s3_store.rs:616)")]
+    #[worker_reads(
+        controller = "read only by the controller's content store constructor (gang-aws/src/s3_store.rs:616)"
+    )]
     pub small_blob_max_bytes: Bytes,
     /// Persist the controller existence cache across restarts.
     #[serde(skip_serializing_if = "is_default_existence_snapshot")]
-    #[worker_reads(controller = "read only by the controller's warm_cache (gang-aws/src/s3_store.rs:187)")]
+    #[worker_reads(
+        controller = "read only by the controller's warm_cache (gang-aws/src/s3_store.rs:187)"
+    )]
     pub existence_snapshot: bool,
 }
 
@@ -1030,7 +1062,6 @@ mod worker_reads_tests {
                 "cache.s3.tuning.multipart_max_concurrent_uploads",
                 "cache.s3.tuning.refresh_concurrency",
                 "cache.s3.tuning.single_put_max",
-                "cache.s3.usage_interval",
             ],
         );
         assert_eq!(

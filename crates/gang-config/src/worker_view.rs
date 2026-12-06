@@ -4,7 +4,7 @@
 
 use gang_types::{
     ActionEnvironment, FleetActionPolicy, FleetName, FleetProperties, Isa, NonZeroBytes, Url,
-    WorkerReads, worker_paths,
+    WorkerReads, worker_paths, worker_present_paths,
 };
 
 use crate::actions::ActionsConfig;
@@ -119,11 +119,10 @@ impl<P: PluginSet> Fleets<P> {
 }
 
 /// Declares the worker's view of the configuration. Each row is a field, the `gang.toml` paths it
-/// is read whole through, optionally `walks "<section>"` (the field's type derives `WorkerReads`,
-/// so only its worker-read keys under `<section>` count), and the expression that reads it from
-/// the validated configuration, which is bound to `$config`. The plugin rows name no path: the
-/// composition lists their worker-read keys through `PluginSet::worker_reads`. Expands to the
-/// view, `reads()` and the move out of a validated configuration.
+/// is read whole through, optionally `walks "<section>"` (the field's type implements
+/// `WorkerReads`, so only its worker-read keys under `<section>` count), and the expression that
+/// reads it from the validated configuration, which is bound to `$config`. Expands to the view,
+/// `reads()`, `present()` and the move out of a validated configuration.
 macro_rules! worker_view {
     (
         $config:ident;
@@ -144,9 +143,8 @@ macro_rules! worker_view {
 
         impl<P: PluginSet> WorkerView<P> {
             /// The `gang.toml` keys a worker reads, sorted and without duplicates: the whole
-            /// keys, every fleet entry key under `fleets.`, the worker-read leaves of the
-            /// classified first-party sections and the plugin keys of
-            /// [`PluginSet::worker_reads`]. A classified section rolls workers only through its
+            /// keys, every fleet entry key under `fleets.` and the worker-read leaves of every
+            /// classified section. A classified section rolls workers only through its
             /// worker-read keys.
             #[must_use]
             pub fn reads() -> Vec<String> {
@@ -163,10 +161,23 @@ macro_rules! worker_view {
                 $($(
                     worker_paths($walk, <$ty as WorkerReads>::FIELDS, &mut reads);
                 )?)*
-                reads.extend(P::worker_reads());
                 reads.sort_unstable();
                 reads.dedup();
                 reads
+            }
+
+            /// The `gang.toml` tables whose presence alone changes a worker, sorted and without
+            /// duplicates: every plugin section of the worker domains, and the optional tables
+            /// that `WorkerReads` marks presence-significant.
+            #[must_use]
+            pub fn present() -> Vec<String> {
+                let mut present = Vec::new();
+                $($(
+                    worker_present_paths($walk, <$ty as WorkerReads>::FIELDS, &mut present);
+                )?)*
+                present.sort_unstable();
+                present.dedup();
+                present
             }
         }
 
@@ -200,17 +211,18 @@ worker_view! {
     /// The `[metrics]` section.
     metrics: MetricsConfig = [] walks "metrics" => config.metrics,
     /// The sandbox plugin sections.
-    sandbox: P::Sandbox = [] => config.sandbox,
+    sandbox: P::Sandbox = [] walks "sandbox" => config.sandbox,
     /// The limits plugin, when one is configured.
-    limits: Option<P::Limits> = [] => config.limits,
+    limits: Option<P::Limits> = [] walks "limits" => config.limits,
     /// The provisioner plugin.
-    provisioner: P::Provisioner = [] => config.provisioner,
+    provisioner: P::Provisioner = [] walks "provisioner" => config.provisioner,
     /// The cache plugin.
-    cache: P::Cache = [] => config.cache,
+    cache: P::Cache = [] walks "cache" => config.cache,
     /// The signer plugin.
-    signer: P::Signer = [] => config.signer,
+    signer: P::Signer = [] walks "signer" => config.signer,
     /// The worker authentication plugin.
     workers_authentication: P::WorkerAuthentication = []
+        walks "authentication.workers"
         => config.authentication.workers,
     /// The CA pin of the server.
     ca_pin: Option<CaPinSetting> = ["server.ca_pin"] => config.server.ca_pin,

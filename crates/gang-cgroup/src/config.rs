@@ -365,7 +365,6 @@ mod worker_reads_tests {
                 "limits.cgroup.cleanup.cordon_limit",
                 "limits.cgroup.cleanup.max_retries",
                 "limits.cgroup.cleanup.retry_interval",
-                "limits.cgroup.completion_drain_timeout",
                 "limits.cgroup.cpu_period",
                 "limits.cgroup.delegation",
                 "limits.cgroup.guardian_ready_timeout",

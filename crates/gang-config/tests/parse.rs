@@ -15,7 +15,7 @@ use gang_config::{
 use gang_types::{
     AbsolutePathBuf, AuthenticationSettings, Bytes, CaPin, ClientSecret, FleetActionPolicy,
     FleetCountError, FleetName, Isa, MAX_FLEETS, NonZeroBytes, NonZeroDuration, Percent,
-    Permission, PermissionSet, ProviderName, TrustDomain, Url,
+    Permission, PermissionSet, ProviderName, TrustDomain, Url, WorkerField, WorkerReads,
 };
 use serde::{Deserialize, Serialize};
 
@@ -245,6 +245,31 @@ enum WorkerAuthenticationConfig {
     None(NoneSection),
 }
 
+// The sections of this composition classify no key.
+impl WorkerReads for ProvisionerConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
+impl WorkerReads for CacheConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
+impl WorkerReads for SignerConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
+impl WorkerReads for LimitsConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
+impl WorkerReads for SandboxConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
+impl WorkerReads for WorkerAuthenticationConfig {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
 #[derive(Debug)]
 struct Plugins;
 
@@ -297,10 +322,6 @@ impl PluginSet for Plugins {
             FleetOptions::Aws(aws) => vec![("capacity", aws.capacity.clone())],
             FleetOptions::Local(_) => Vec::new(),
         }
-    }
-
-    fn worker_reads() -> Vec<String> {
-        Vec::new()
     }
 }
 

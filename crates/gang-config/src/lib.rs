@@ -9,7 +9,7 @@
 //!     ConfigError, FleetOptionsError, FleetOptionsTable, GangConfig,
 //!     PluginSet, SandboxSelection,
 //! };
-//! use gang_types::AuthenticationSettings;
+//! use gang_types::{AuthenticationSettings, WorkerField, WorkerReads};
 //! use serde::{Deserialize, Serialize};
 //!
 //! #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,6 +69,14 @@
 //!
 //! impl AuthenticationSettings for Backend {}
 //!
+//! impl WorkerReads for Backend {
+//!     const FIELDS: &'static [WorkerField] = &[];
+//! }
+//!
+//! impl WorkerReads for Sandboxes {
+//!     const FIELDS: &'static [WorkerField] = &[];
+//! }
+//!
 //! #[derive(Debug)]
 //! struct Plugins;
 //!
@@ -90,10 +98,6 @@
 //!     }
 //!
 //!     fn option_properties(_: &()) -> Vec<(&'static str, String)> {
-//!         Vec::new()
-//!     }
-//!
-//!     fn worker_reads() -> Vec<String> {
 //!         Vec::new()
 //!     }
 //! }

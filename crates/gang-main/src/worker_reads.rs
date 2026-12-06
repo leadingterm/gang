@@ -274,7 +274,10 @@ fn config_readers_json_pins_the_worker_view() -> Result<(), Box<dyn Error>> {
         );
     }
     worker_reads.sort_unstable();
-    let expected = serde_json::json!({ "worker_reads": worker_reads });
+    let expected = serde_json::json!({
+        "worker_reads": worker_reads,
+        "worker_present": WorkerView::<Plugins>::present(),
+    });
     assert_eq!(
         actual,
         expected,
@@ -331,4 +334,39 @@ fn reads_are_sorted_leaves_that_classification_decides() {
             "{whole_section} is classified key by key, never read whole"
         );
     }
+}
+
+#[test]
+fn selecting_a_worker_plugin_and_enabling_an_egress_table_are_reads() {
+    let present = WorkerView::<Plugins>::present();
+    let mut sorted = present.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(present, sorted, "present() is sorted and deduplicated");
+    for table in [
+        "provisioner.aws",
+        "provisioner.local",
+        "cache.s3",
+        "cache.filesystem",
+        "signer.kms",
+        "signer.file",
+        "sandbox.bwrap",
+        "sandbox.noop",
+        "limits.cgroup",
+        "authentication.workers.mtls",
+        "authentication.workers.none",
+        "sandbox.bwrap.egress",
+        "execution.egress",
+    ] {
+        assert!(present.iter().any(|path| path == table), "{table}");
+    }
+    for controller_domain in ["database", "identity", "authentication.clients"] {
+        assert!(
+            !present
+                .iter()
+                .any(|path| path.starts_with(controller_domain)),
+            "{controller_domain} is read only by the controller"
+        );
+    }
+    assert_eq!(present.len(), 13, "{present:?}");
 }

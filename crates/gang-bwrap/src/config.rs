@@ -15,7 +15,7 @@ pub struct BwrapConfig {
     pub root: AbsolutePathBuf,
     /// Programs needed for isolated public egress, or none when egress is unavailable.
     #[serde(default)]
-    #[worker_reads(nested)]
+    #[worker_reads(nested, presence)]
     pub egress: Option<EgressPrograms>,
     /// The bubblewrap program, resolved through the worker's PATH. Default: `bwrap`.
     #[serde(default = "default_program")]
@@ -183,7 +183,7 @@ mod tests {
 
 #[cfg(test)]
 mod worker_reads_tests {
-    use gang_types::{WorkerField, WorkerReads, worker_paths};
+    use gang_types::{WorkerField, WorkerReads, worker_paths, worker_present_paths};
 
     use super::BwrapConfig;
 
@@ -204,5 +204,12 @@ mod worker_reads_tests {
                 "sandbox.bwrap.root",
             ],
         );
+    }
+
+    #[test]
+    fn an_egress_table_is_read_by_its_presence() {
+        let mut present = Vec::new();
+        worker_present_paths("sandbox.bwrap", BwrapConfig::FIELDS, &mut present);
+        assert_eq!(present, ["sandbox.bwrap.egress"]);
     }
 }

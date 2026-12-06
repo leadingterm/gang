@@ -24,13 +24,17 @@ pub struct LocalConfig {
     /// Absolute path of the launch configuration shared by controllers of this generation.
     /// Defaults to the controller's configuration file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[worker_reads(controller = "read only by the controller's worker launch (gang-local/src/plugin.rs:114)")]
+    #[worker_reads(
+        controller = "read only by the controller's worker launch (gang-local/src/plugin.rs:114)"
+    )]
     pub worker_config: Option<AbsolutePathBuf>,
     /// How long the fleet waits before it launches replacements after a worker died within this
     /// long of its launch; stops a worker that crashes at start from being relaunched on every
     /// pass. Default `30s`.
     #[serde(default = "default_relaunch_backoff")]
-    #[worker_reads(controller = "read only by the local fleet's relaunch policy (gang-local/src/fleet.rs:401)")]
+    #[worker_reads(
+        controller = "read only by the local fleet's relaunch policy (gang-local/src/fleet.rs:401)"
+    )]
     pub relaunch_backoff: NonZeroDuration,
     /// Argv prefix prepended to the worker command line, so that each worker can run under a wrapper,
     /// for example `["systemd-run", "--user", "--scope", "-p", "Delegate=yes", "--"]`, which gives each
@@ -40,12 +44,16 @@ pub struct LocalConfig {
     /// standard input) rather than fork it. On hosts without cgroups, cgroup reaping is inapplicable.
     /// Default empty: the worker is run directly.
     #[serde(default)]
-    #[worker_reads(controller = "read only by the controller's worker launch (gang-local/src/plugin.rs:119)")]
+    #[worker_reads(
+        controller = "read only by the controller's worker launch (gang-local/src/plugin.rs:119)"
+    )]
     pub worker_launcher: WorkerLauncher,
     /// How long a worker that was sent SIGTERM may keep running before the fleet kills its process
     /// group with SIGKILL. Default `10s`.
     #[serde(default = "default_terminate_grace")]
-    #[worker_reads(controller = "read only by the local fleet's termination grace (gang-local/src/fleet.rs:415)")]
+    #[worker_reads(
+        controller = "read only by the local fleet's termination grace (gang-local/src/fleet.rs:415)"
+    )]
     pub terminate_grace: NonZeroDuration,
 }
 
