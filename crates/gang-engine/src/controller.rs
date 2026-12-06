@@ -15,8 +15,8 @@ use gang_scheduler::{
     WorkerRegistration,
 };
 use gang_spi::{
-    ActionsView, ControllerDrain, FleetResourceCapacity, FleetSupply, LearnedHistory,
-    ListingLimits, PortError, RetirementSupport, SchedulerSnapshot, WorkerAdmission,
+    ActionsView, ControllerDrain, FleetSupply, LearnedHistory, ListingLimits, PortError,
+    RetirementSupport, SchedulerSnapshot, WorkerAdmission,
 };
 use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration, OperationName, WorkerId};
 use parking_lot::Mutex;
@@ -769,28 +769,6 @@ impl ControllerHandle {
             .map_err(|_| PortError::unavailable(ControllerClosed))?
             .map_err(PortError::backend)?;
         Ok(())
-    }
-
-    /// Replaces peer-local physical capacity observations.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Unavailable`] if the actor has stopped or enqueueing times out, or
-    /// [`PortError::Backend`] if an observation is invalid.
-    pub async fn set_peer_capacity_observations(
-        &self,
-        observations: Vec<FleetResourceCapacity>,
-    ) -> Result<bool, PortError> {
-        let permit = self.reserve_control().await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        permit.send(ControlMsg::SetPeerCapacity {
-            observations,
-            reply: reply_tx,
-        });
-        reply_rx
-            .await
-            .map_err(|_| PortError::unavailable(ControllerClosed))?
-            .map_err(PortError::backend)
     }
 
     /// Recomputes local observed fleet physical capacities from connected workers.

@@ -741,7 +741,6 @@ mod harness {
                 74..=77 => self.action_watch_unwatch_cancel(),
                 78..=82 => self.action_cordon_or_retain(),
                 83..=85 => self.action_going_away(),
-                86..=87 => self.action_peer_memory(),
                 _ => self.action_timer_sweep(),
             }
         }
@@ -1069,35 +1068,6 @@ mod harness {
             }
             self.verify_effects("going_away", false);
             self.check_invariants("going_away");
-        }
-
-        fn action_peer_memory(&mut self) {
-            let fleet = self.rng.range(self.catalog.len());
-            let est_kb = self.catalog.fleets()[fleet]
-                .capacity(property::MEMORY_KB)
-                .unwrap_or(8 * 1024 * 1024);
-            let pct = self.rng.range_u64(80, 100);
-            let cap = NonZeroBytes::new(Bytes::kib((est_kb * pct) / 100)).expect("nonzero");
-            self.scheduler
-                .set_peer_capacity_observations([gang_spi::FleetResourceCapacity {
-                    fleet,
-                    capacity: gang_types::Resources {
-                        vcpus: u32::try_from(
-                            self.catalog.fleets()[fleet]
-                                .capacity(property::CPU_COUNT)
-                                .unwrap_or(1),
-                        )
-                        .expect("vcpus"),
-                        memory: cap.get(),
-                        disk: Bytes::kib(
-                            self.catalog.fleets()[fleet]
-                                .capacity(property::DISK_KB)
-                                .unwrap_or(1),
-                        ),
-                    },
-                }])
-                .expect("valid peer observation");
-            self.check_invariants("peer_memory");
         }
 
         fn action_timer_sweep(&mut self) {
