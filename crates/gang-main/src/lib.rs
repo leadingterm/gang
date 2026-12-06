@@ -80,6 +80,7 @@ mod setup_preview;
 mod setup_signin;
 mod signer_pin;
 mod terminal_console;
+mod user_timeout;
 #[cfg(target_os = "linux")]
 mod vfs_command;
 mod worker_command;

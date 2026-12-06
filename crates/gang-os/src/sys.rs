@@ -338,3 +338,90 @@ pub(crate) fn contains_signal(set: &libc::sigset_t, signal: libc::c_int) -> bool
     // SAFETY: set points to a live initialized signal set; signal is passed by value.
     unsafe { libc::sigismember(ptr::from_ref(set), signal) == 1 }
 }
+
+/// Bounds how long `socket` may leave transmitted data unacknowledged, or buffered data
+/// untransmitted behind a zero window, before the kernel aborts the connection
+/// (`TCP_USER_TIMEOUT`). This is what ends a connection whose peer stopped reading.
+///
+/// # Errors
+///
+/// Returns an error if the kernel rejects the option, or if `timeout` is not a whole number of
+/// milliseconds between 1 and `i32::MAX` (about 24.8 days): the kernel reads 0 as "the system
+/// default" and rejects a value that is negative as a signed `int`.
+#[cfg(target_os = "linux")]
+pub fn set_tcp_user_timeout(
+    socket: &impl std::os::fd::AsFd,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    let millis = u32::try_from(timeout.as_millis())
+        .ok()
+        .filter(|millis| (1..=i32::MAX.unsigned_abs()).contains(millis))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a TCP user timeout must be between 1 ms and i32::MAX ms",
+            )
+        })?;
+    rustix::net::sockopt::set_tcp_user_timeout(socket, millis).map_err(io::Error::from)
+}
+
+/// Other platforms have no `TCP_USER_TIMEOUT`: a connection whose peer stopped reading stays open
+/// until the peer's TCP connection ends.
+///
+/// # Errors
+///
+/// Never fails.
+#[cfg(not(target_os = "linux"))]
+pub fn set_tcp_user_timeout(
+    _socket: &impl std::os::fd::AsFd,
+    _timeout: std::time::Duration,
+) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod user_timeout_tests {
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    use gang_testkit::TestResult;
+
+    use super::set_tcp_user_timeout;
+
+    fn socket() -> TestResult<TcpStream> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        Ok(TcpStream::connect(listener.local_addr()?)?)
+    }
+
+    #[test]
+    fn the_kernel_receives_the_timeout_in_milliseconds() -> TestResult {
+        let socket = socket()?;
+        set_tcp_user_timeout(&socket, Duration::from_millis(1))?;
+        assert_eq!(rustix::net::sockopt::tcp_user_timeout(&socket)?, 1);
+        let largest = Duration::from_millis(i32::MAX.unsigned_abs().into());
+        set_tcp_user_timeout(&socket, largest)?;
+        assert_eq!(
+            rustix::net::sockopt::tcp_user_timeout(&socket)?,
+            i32::MAX.unsigned_abs()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_timeout_the_kernel_would_read_as_default_or_reject_is_refused() -> TestResult {
+        let socket = socket()?;
+        for timeout in [
+            Duration::ZERO,
+            Duration::from_micros(999),
+            Duration::from_millis(u64::from(i32::MAX.unsigned_abs()) + 1),
+        ] {
+            let error = set_tcp_user_timeout(&socket, timeout).expect_err("out of range");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{timeout:?}"
+            );
+        }
+        Ok(())
+    }
+}
