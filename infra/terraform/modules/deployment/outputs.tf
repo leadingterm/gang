@@ -18,9 +18,9 @@ output "config_parameter_reference" {
   value       = "${aws_ssm_parameter.config_generation.name}:1"
 }
 
-output "worker_config_parameter_reference" {
-  description = "Version-pinned configuration reference that worker launch templates pin: the generation in effect when worker-read configuration last changed. Equals config_parameter_reference until a controller-only change."
-  value       = "${terraform_data.worker_generation.output}:1"
+output "worker_config_parameter_references" {
+  description = "Version-pinned configuration reference per fleet name, which that fleet's worker launch template pins: the generation in effect when the configuration that fleet reads last changed. Equals config_parameter_reference until a controller-only change."
+  value       = { for name, generation in terraform_data.worker_generation : name => "${generation.output}:1" }
 }
 
 output "endpoint" {

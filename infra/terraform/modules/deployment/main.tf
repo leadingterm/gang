@@ -218,14 +218,30 @@ locals {
   # Blank, comment and continuation lines belong to the path of the nearest line above that has one.
   line_paths = [for i in range(local.line_count) : try(local.own_paths[max([for j, own in local.own_paths : j if own != null && j <= i]...)], "")]
 
-  worker_lines = [for i in range(local.line_count) : local.config_lines[i] if anytrue([for read in local.worker_reads : local.line_paths[i] == read || startswith(local.line_paths[i], "${read}.")])]
-  worker_toml  = join("\n", local.worker_lines)
+  worker_read = [for i in range(local.line_count) : anytrue([for read in local.worker_reads : local.line_paths[i] == read || startswith(local.line_paths[i], "${read}.")])]
+  in_fleets   = [for i in range(local.line_count) : local.line_paths[i] == "fleets" || startswith(local.line_paths[i], "fleets.")]
+
+  # `[[fleets]]` opens the block of var.fleets[k]: gang.toml.tftpl renders the blocks in that order.
+  fleet_ordinals = [for i in range(local.line_count) : length([for j in range(i + 1) : j if local.header_paths[j] == "fleets"]) - 1]
+
+  shared_worker_toml = join("\n", [for i in range(local.line_count) : local.config_lines[i] if local.worker_read[i] && !local.in_fleets[i]])
+  fleet_worker_toml = [for k in range(length(var.fleets)) : join("\n", [
+    for i in range(local.line_count) : local.config_lines[i] if local.worker_read[i] && local.in_fleets[i] && local.fleet_ordinals[i] == k
+  ])]
 }
 
-# The worker generation is a pointer to the controller generation in effect when worker-read bytes last
-# changed. Release is part of the digest so a worker never boots a generation written by another release.
+# Each fleet's worker generation is a pointer to the controller generation in effect when the bytes that fleet
+# reads last changed: the shared worker-read lines plus its own block. Release is part of the digest so a worker
+# never boots a generation written by another release.
+locals {
+  worker_generation_triggers = { for k, fleet in var.fleets : fleet.name => sha256(join("\n", [
+    local.module_release_tag, local.shared_worker_toml, local.fleet_worker_toml[k],
+  ])) }
+}
+
 resource "terraform_data" "worker_generation" {
-  triggers_replace = sha256(join("\n", [local.module_release_tag, local.worker_toml]))
+  for_each         = local.worker_generation_triggers
+  triggers_replace = each.value
   input            = aws_ssm_parameter.config_generation.name
 
   lifecycle {
@@ -349,7 +365,6 @@ module "worker_fleet" {
   ca_key_arn                              = module.storage.ca_key_arn
   workload_token_audience                 = var.workload_token_audience
   fleet_tag_key                           = var.fleet_tag_key
-  config_parameter_reference              = "${terraform_data.worker_generation.output}:1"
   config_parameter_arns                   = local.config_parameter_arns
   logs                                    = var.worker_logs
   tags                                    = var.tags
@@ -369,6 +384,7 @@ module "worker_fleet" {
       root_volume_gib            = fleet.root_volume_gib
       scratch_volume_gib         = fleet.scratch_volume_gib
       warm_pool_size             = fleet.warm_pool_size
+      config_parameter_reference = "${terraform_data.worker_generation[fleet.name].output}:1"
       fallback                   = fleet.fallback == null ? null : {}
     }
   ]

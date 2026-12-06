@@ -395,27 +395,26 @@ run "classifiesWorkerReads" {
     extra_config_toml = "[scaling]\nmax_cordons = 1\nallowed = [\n  \"a\",\n]\n[worker]\nretained = 1\n[ unparseable\n"
   }
   assert {
-    condition     = !strcontains(local.worker_toml, "[scaling]") && !strcontains(local.worker_toml, "max_cordons") && !strcontains(local.worker_toml, "allowed")
-    error_message = "A controller-only table must stay out of the worker preimage."
+    condition     = !strcontains(local.shared_worker_toml, "[scaling]") && !strcontains(local.shared_worker_toml, "max_cordons") && !strcontains(local.shared_worker_toml, "allowed") && !strcontains(local.shared_worker_toml, "\"a\",")
+    error_message = "A controller-only table or a multi-line value under one must stay out of the shared preimage."
   }
   assert {
-    condition     = !strcontains(local.worker_toml, "\"a\",")
-    error_message = "A multi-line value under a controller-only key must be dropped whole."
+    condition     = strcontains(local.shared_worker_toml, "[provisioner.aws]") && strcontains(local.shared_worker_toml, "ca_pin = \"signer\"") && strcontains(local.shared_worker_toml, "\nendpoint = ") && strcontains(local.shared_worker_toml, "[worker]\nretained = 1\n[ unparseable")
+    error_message = "Shared worker-read tables, server.ca_pin, the endpoint key and an inherited unparseable line must be in the shared preimage."
   }
   assert {
-    condition     = strcontains(local.worker_toml, "[fleets.options]") && strcontains(local.worker_toml, "[provisioner.aws]") && strcontains(local.worker_toml, "ca_pin = \"signer\"") && strcontains(local.worker_toml, "\nendpoint = ")
-    error_message = "Worker-read tables, server.ca_pin and the endpoint key must be in the worker preimage."
+    condition     = !strcontains(local.shared_worker_toml, "poll_interval") && !strcontains(local.shared_worker_toml, "[server]") && !strcontains(local.shared_worker_toml, "trust_domain") && !strcontains(local.shared_worker_toml, "gang-worker-")
+    error_message = "Preamble keys, ancestor-only headers and fleet blocks must stay out of the shared preimage."
   }
   assert {
-    condition     = !strcontains(local.worker_toml, "poll_interval") && !strcontains(local.worker_toml, "[server]") && !strcontains(local.worker_toml, "trust_domain")
-    error_message = "Preamble keys outside the worker reads and ancestor-only headers must stay out of the preimage."
+    condition     = strcontains(local.fleet_worker_toml[0], "name = \"gang-worker-x86-64\"") && !strcontains(local.fleet_worker_toml[0], "gang-worker-aarch64") && strcontains(local.fleet_worker_toml[0], "capacity = \"spot\"") && !strcontains(local.fleet_worker_toml[0], "max_instances")
+    error_message = "Fleet 0 preimage must hold var.fleets[0]'s worker-read lines only."
   }
   assert {
-    condition     = strcontains(local.worker_toml, "[worker]\nretained = 1\n[ unparseable")
-    error_message = "An unparseable [-led line must inherit the path of the line above it."
+    condition     = strcontains(local.fleet_worker_toml[1], "name = \"gang-worker-aarch64\"") && !strcontains(local.fleet_worker_toml[1], "gang-worker-x86-64") && !strcontains(local.fleet_worker_toml[1], "max_instances") && !strcontains(local.fleet_worker_toml[1], "fallback")
+    error_message = "Fleet ordinal 1 must map to var.fleets[1] so reordering the template cannot desynchronize the preimages."
   }
 }
-
 run "planCacheAdmission" {
   command = plan
   variables {
@@ -423,7 +422,6 @@ run "planCacheAdmission" {
     extra_config_toml = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
   }
 }
-
 run "applyCacheAdmission" {
   command = apply
   variables {
@@ -431,42 +429,198 @@ run "applyCacheAdmission" {
     extra_config_toml = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
   }
   assert {
-    condition     = output.worker_config_parameter_reference != output.config_parameter_reference
-    error_message = "A controller-only change must leave the worker pin on the older generation."
+    condition     = alltrue([for name, ref in output.worker_config_parameter_references : ref != output.config_parameter_reference])
+    error_message = "A controller-only change must leave every fleet's worker pin on the generation it already had."
   }
 }
-
+run "planMaxInstances" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+run "applyMaxInstances" {
+  command = apply
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+  assert {
+    condition     = alltrue([for name, ref in output.worker_config_parameter_references : ref != output.config_parameter_reference])
+    error_message = "A max_instances change is controller-only: no fleet's worker pin may move."
+  }
+}
+run "planFleetVcpus" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+run "applyFleetVcpus" {
+  command = apply
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+  assert {
+    condition     = output.worker_config_parameter_references["gang-worker-x86-64"] == output.config_parameter_reference && output.worker_config_parameter_references["gang-worker-aarch64"] != output.config_parameter_reference
+    error_message = "A worker-read change to one fleet must re-pin only that fleet."
+  }
+}
 run "planWorkerRead" {
   command = plan
   variables {
     gang_settings       = { poll_interval = "3s" }
     extra_config_toml   = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
     scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
   }
 }
-
 run "applyWorkerRead" {
   command = apply
   variables {
     gang_settings       = { poll_interval = "3s" }
     extra_config_toml   = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
     scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
   }
   assert {
-    condition     = output.worker_config_parameter_reference == output.config_parameter_reference
-    error_message = "A worker-read change must pin the workers to the generation it just published."
+    condition     = alltrue([for name, ref in output.worker_config_parameter_references : ref == output.config_parameter_reference])
+    error_message = "A shared worker-read change must re-pin every fleet to the new generation."
   }
 }
-
 run "planRollbackA" {
   command = plan
 }
-
 run "applyRollbackA" {
   command = apply
   assert {
     condition     = aws_ssm_parameter.config_generation.value == output.gang_toml && aws_ssm_parameter.config_generation.name == output.config_parameter_name && startswith(output.config_parameter_name, "${local.config_parameter_name}/generations/") && output.config_parameter_reference == "${output.config_parameter_name}:1" && aws_ssm_parameter.config_generation.overwrite == false
     error_message = "Rollback must publish its rendered bytes at an immutable pinned generation."
+  }
+  assert {
+    condition     = alltrue([for name, ref in output.worker_config_parameter_references : ref == output.config_parameter_reference])
+    error_message = "A rolled-back worker-read configuration must be a new immutable generation for every fleet."
   }
   assert {
     condition     = alltrue([for fleet in var.fleets : local.node_action_environments[fleet.name] == data.aws_ami.image["072320588884/${local.isa_architectures[fleet.isa]}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"].tags["ec2:SharedTag/ActionEnvironment"]]) && alltrue([for fleet in var.fleets : length(regexall("action_environment = \"${local.node_action_environments[fleet.name]}\"", output.gang_toml)) == 1]) && strcontains(output.gang_toml, "root = \"/etc/gang/action-rootfs\"")

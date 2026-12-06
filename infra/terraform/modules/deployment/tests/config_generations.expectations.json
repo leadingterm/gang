@@ -11,130 +11,325 @@
   ],
   "plans": {
     "planUnchanged": {
-      "aws_ssm_parameter.config_generation": ["no-op"],
-      "terraform_data.worker_generation": ["no-op"],
-      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": ["no-op"],
-      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": ["no-op"]
+      "aws_ssm_parameter.config_generation": [
+        "no-op"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ]
     },
     "planB": {
-      "aws_ssm_parameter.config_generation": ["forget", "create"],
-      "module.controller.aws_ecs_task_definition.controller[0]": ["update"],
-      "terraform_data.worker_generation": ["no-op"],
-      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": ["no-op"],
-      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": ["no-op"],
-      "module.worker_fleet.aws_autoscaling_group.this[\"gang-worker-x86-64\"]": ["no-op"],
-      "module.worker_fleet.aws_autoscaling_group.this[\"gang-worker-aarch64\"]": ["no-op"]
+      "aws_ssm_parameter.config_generation": [
+        "forget",
+        "create"
+      ],
+      "module.controller.aws_ecs_task_definition.controller[0]": [
+        "update"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_autoscaling_group.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_autoscaling_group.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ]
     },
     "planCacheAdmission": {
-      "aws_ssm_parameter.config_generation": ["forget", "create"],
-      "module.controller.aws_ecs_task_definition.controller[0]": ["update"],
-      "terraform_data.worker_generation": ["no-op"],
-      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": ["no-op"],
-      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": ["no-op"],
-      "module.worker_fleet.aws_autoscaling_group.this[\"gang-worker-x86-64\"]": ["no-op"],
-      "module.worker_fleet.aws_autoscaling_group.this[\"gang-worker-aarch64\"]": ["no-op"]
+      "aws_ssm_parameter.config_generation": [
+        "forget",
+        "create"
+      ],
+      "module.controller.aws_ecs_task_definition.controller[0]": [
+        "update"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_autoscaling_group.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_autoscaling_group.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ]
+    },
+    "planMaxInstances": {
+      "aws_ssm_parameter.config_generation": [
+        "forget",
+        "create"
+      ],
+      "module.controller.aws_ecs_task_definition.controller[0]": [
+        "update"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_autoscaling_group.this[\"gang-worker-x86-64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_autoscaling_group.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ]
+    },
+    "planFleetVcpus": {
+      "aws_ssm_parameter.config_generation": [
+        "forget",
+        "create"
+      ],
+      "module.controller.aws_ecs_task_definition.controller[0]": [
+        "update"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "delete",
+        "create"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "update"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "no-op"
+      ]
     },
     "planWorkerRead": {
-      "aws_ssm_parameter.config_generation": ["forget", "create"],
-      "module.controller.aws_ecs_task_definition.controller[0]": ["update"],
-      "terraform_data.worker_generation": ["delete", "create"],
-      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": ["update"],
-      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": ["update"]
+      "aws_ssm_parameter.config_generation": [
+        "forget",
+        "create"
+      ],
+      "module.controller.aws_ecs_task_definition.controller[0]": [
+        "update"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "delete",
+        "create"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "update"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "update"
+      ]
     },
     "planRollbackA": {
-      "aws_ssm_parameter.config_generation": ["forget", "create"],
-      "module.controller.aws_ecs_task_definition.controller[0]": ["update"],
-      "terraform_data.worker_generation": ["delete", "create"],
-      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": ["update"],
-      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": ["update"]
+      "aws_ssm_parameter.config_generation": [
+        "forget",
+        "create"
+      ],
+      "module.controller.aws_ecs_task_definition.controller[0]": [
+        "update"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-x86-64\"]": [
+        "delete",
+        "create"
+      ],
+      "terraform_data.worker_generation[\"gang-worker-aarch64\"]": [
+        "delete",
+        "create"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-x86-64\"]": [
+        "update"
+      ],
+      "module.worker_fleet.aws_launch_template.this[\"gang-worker-aarch64\"]": [
+        "update"
+      ]
     }
   },
   "state_checks": [
     {
       "relation": "equal",
-      "left": {"kind": "output", "run": "applyA", "name": "gang_toml"},
-      "right": {"kind": "output", "run": "applyRollbackA", "name": "gang_toml"}
+      "left": {
+        "kind": "output",
+        "run": "applyA",
+        "name": "gang_toml"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyRollbackA",
+        "name": "gang_toml"
+      }
     },
     {
       "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyA", "name": "gang_toml"},
-      "right": {"kind": "output", "run": "applyB", "name": "gang_toml"}
+      "left": {
+        "kind": "output",
+        "run": "applyA",
+        "name": "gang_toml"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyB",
+        "name": "gang_toml"
+      }
     },
     {
       "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyA", "name": "config_parameter_name"},
-      "right": {"kind": "output", "run": "applyB", "name": "config_parameter_name"}
+      "left": {
+        "kind": "output",
+        "run": "applyA",
+        "name": "config_parameter_name"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyB",
+        "name": "config_parameter_name"
+      }
     },
     {
       "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyA", "name": "config_parameter_name"},
-      "right": {"kind": "output", "run": "applyRollbackA", "name": "config_parameter_name"}
+      "left": {
+        "kind": "output",
+        "run": "applyA",
+        "name": "config_parameter_name"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyRollbackA",
+        "name": "config_parameter_name"
+      }
     },
     {
       "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyB", "name": "config_parameter_name"},
-      "right": {"kind": "output", "run": "applyRollbackA", "name": "config_parameter_name"}
+      "left": {
+        "kind": "output",
+        "run": "applyB",
+        "name": "config_parameter_name"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyRollbackA",
+        "name": "config_parameter_name"
+      }
     },
     {
       "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyA", "name": "config_parameter_reference"},
-      "right": {"kind": "output", "run": "applyB", "name": "config_parameter_reference"}
+      "left": {
+        "kind": "output",
+        "run": "applyA",
+        "name": "config_parameter_reference"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyB",
+        "name": "config_parameter_reference"
+      }
     },
     {
       "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyA", "name": "config_parameter_reference"},
-      "right": {"kind": "output", "run": "applyRollbackA", "name": "config_parameter_reference"}
+      "left": {
+        "kind": "output",
+        "run": "applyA",
+        "name": "config_parameter_reference"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyRollbackA",
+        "name": "config_parameter_reference"
+      }
     },
     {
       "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyB", "name": "config_parameter_reference"},
-      "right": {"kind": "output", "run": "applyRollbackA", "name": "config_parameter_reference"}
+      "left": {
+        "kind": "output",
+        "run": "applyB",
+        "name": "config_parameter_reference"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyRollbackA",
+        "name": "config_parameter_reference"
+      }
     },
     {
       "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyA", "name": "controller_config_digest"},
-      "right": {"kind": "output", "run": "applyB", "name": "controller_config_digest"}
+      "left": {
+        "kind": "output",
+        "run": "applyA",
+        "name": "controller_config_digest"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyB",
+        "name": "controller_config_digest"
+      }
     },
     {
       "relation": "equal",
-      "left": {"kind": "output", "run": "applyA", "name": "controller_config_digest"},
-      "right": {"kind": "output", "run": "applyRollbackA", "name": "controller_config_digest"}
-    },
-    {
-      "relation": "equal",
-      "left": {"kind": "output", "run": "applyA", "name": "worker_config_parameter_reference"},
-      "right": {"kind": "output", "run": "applyB", "name": "worker_config_parameter_reference"}
-    },
-    {
-      "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyB", "name": "config_parameter_reference"},
-      "right": {"kind": "output", "run": "applyCacheAdmission", "name": "config_parameter_reference"}
-    },
-    {
-      "relation": "equal",
-      "left": {"kind": "output", "run": "applyB", "name": "worker_config_parameter_reference"},
-      "right": {"kind": "output", "run": "applyCacheAdmission", "name": "worker_config_parameter_reference"}
+      "left": {
+        "kind": "output",
+        "run": "applyA",
+        "name": "controller_config_digest"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyRollbackA",
+        "name": "controller_config_digest"
+      }
     },
     {
       "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyA", "name": "worker_config_parameter_reference"},
-      "right": {"kind": "output", "run": "applyWorkerRead", "name": "worker_config_parameter_reference"}
+      "left": {
+        "kind": "output",
+        "run": "applyB",
+        "name": "config_parameter_reference"
+      },
+      "right": {
+        "kind": "output",
+        "run": "applyCacheAdmission",
+        "name": "config_parameter_reference"
+      }
     },
-    {
-      "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyCacheAdmission", "name": "worker_config_parameter_reference"},
-      "right": {"kind": "output", "run": "applyWorkerRead", "name": "worker_config_parameter_reference"}
-    },
-    {
-      "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyA", "name": "worker_config_parameter_reference"},
-      "right": {"kind": "output", "run": "applyRollbackA", "name": "worker_config_parameter_reference"}
-    },
-    {
-      "relation": "not_equal",
-      "left": {"kind": "output", "run": "applyWorkerRead", "name": "worker_config_parameter_reference"},
-      "right": {"kind": "output", "run": "applyRollbackA", "name": "worker_config_parameter_reference"}
-    }
+    {"relation": "equal", "left": {"kind": "output", "run": "applyA", "name": "worker_config_parameter_references", "key": "gang-worker-x86-64"}, "right": {"kind": "output", "run": "applyMaxInstances", "name": "worker_config_parameter_references", "key": "gang-worker-x86-64"}},
+    {"relation": "equal", "left": {"kind": "output", "run": "applyA", "name": "worker_config_parameter_references", "key": "gang-worker-aarch64"}, "right": {"kind": "output", "run": "applyMaxInstances", "name": "worker_config_parameter_references", "key": "gang-worker-aarch64"}},
+    {"relation": "not_equal", "left": {"kind": "output", "run": "applyA", "name": "worker_config_parameter_references", "key": "gang-worker-x86-64"}, "right": {"kind": "output", "run": "applyFleetVcpus", "name": "worker_config_parameter_references", "key": "gang-worker-x86-64"}},
+    {"relation": "equal", "left": {"kind": "output", "run": "applyA", "name": "worker_config_parameter_references", "key": "gang-worker-aarch64"}, "right": {"kind": "output", "run": "applyFleetVcpus", "name": "worker_config_parameter_references", "key": "gang-worker-aarch64"}},
+    {"relation": "not_equal", "left": {"kind": "output", "run": "applyA", "name": "worker_config_parameter_references", "key": "gang-worker-x86-64"}, "right": {"kind": "output", "run": "applyWorkerRead", "name": "worker_config_parameter_references", "key": "gang-worker-x86-64"}},
+    {"relation": "not_equal", "left": {"kind": "output", "run": "applyA", "name": "worker_config_parameter_references", "key": "gang-worker-aarch64"}, "right": {"kind": "output", "run": "applyWorkerRead", "name": "worker_config_parameter_references", "key": "gang-worker-aarch64"}},
+    {"relation": "equal", "left": {"kind": "output", "run": "applyB", "name": "worker_config_parameter_references", "key": "gang-worker-x86-64"}, "right": {"kind": "output", "run": "applyCacheAdmission", "name": "worker_config_parameter_references", "key": "gang-worker-x86-64"}},
+    {"relation": "equal", "left": {"kind": "output", "run": "applyB", "name": "worker_config_parameter_references", "key": "gang-worker-aarch64"}, "right": {"kind": "output", "run": "applyCacheAdmission", "name": "worker_config_parameter_references", "key": "gang-worker-aarch64"}},
+    {"relation": "not_equal", "left": {"kind": "output", "run": "applyWorkerRead", "name": "worker_config_parameter_references", "key": "gang-worker-x86-64"}, "right": {"kind": "output", "run": "applyRollbackA", "name": "worker_config_parameter_references", "key": "gang-worker-x86-64"}}
   ],
   "retention": {
     "run": "applyRollbackA",
