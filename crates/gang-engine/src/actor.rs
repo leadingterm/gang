@@ -840,7 +840,9 @@ impl<C: Clock> ControllerActor<C> {
             headroom_age: meter
                 .f64_gauge("gang.scheduler.headroom.age")
                 .with_unit("s")
-                .with_description("Time a worker has been held for a queue head")
+                .with_description(
+                    "Age of the oldest worker hold for a queue head by fleet and priority tier",
+                )
                 .build(),
             pending_actions: meter
                 .u64_gauge("gang.scheduler.pending.actions")
@@ -1860,16 +1862,19 @@ impl<C: Clock> ControllerActor<C> {
             .enumerate()
         {
             for tier in gang_scheduler::PriorityTier::DISPATCH_ORDER {
-                let age = self.scheduler.queue().headroom_age(index, tier, now);
-                let held = age.is_some();
-                active |= held;
+                let mut held = 0_u64;
+                let mut oldest = Duration::ZERO;
+                for age in self.scheduler.queue().headroom_ages(index, tier, now) {
+                    held += 1;
+                    oldest = oldest.max(age);
+                }
+                active |= held != 0;
                 let labels = [
                     KeyValue::new("fleet", fleet.name().to_owned()),
                     KeyValue::new("tier", tier.as_str()),
                 ];
-                self.headroom_workers.record(u64::from(held), &labels);
-                self.headroom_age
-                    .record(age.unwrap_or_default().as_secs_f64(), &labels);
+                self.headroom_workers.record(held, &labels);
+                self.headroom_age.record(oldest.as_secs_f64(), &labels);
             }
         }
         self.next_headroom_sample = active.then(|| now + HEADROOM_SAMPLE_INTERVAL);

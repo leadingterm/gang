@@ -149,7 +149,9 @@ impl Entry {
         Some(Duration::from_millis(mean))
     }
 
-    fn p99(&self, min_samples: NonZeroU32) -> Option<Duration> {
+    /// Upper bound of the bucket holding the nearest-rank `percent` quantile, once at least
+    /// `min_samples` samples exist.
+    fn quantile(&self, percent: u64, min_samples: NonZeroU32) -> Option<Duration> {
         let count: u64 = self
             .current
             .histogram
@@ -160,7 +162,7 @@ impl Entry {
         if count < u64::from(min_samples.get()) {
             return None;
         }
-        let rank = (99 * count).div_ceil(100);
+        let rank = (percent * count).div_ceil(100);
         let mut seen = 0_u64;
         for (index, (&current, &previous)) in self
             .current
@@ -180,6 +182,37 @@ impl Entry {
         }
         None
     }
+
+    fn runtime(&self, elapsed: Duration, overdue_horizon: Duration) -> Option<Runtime> {
+        let mean = self.expected()?;
+        if mean > elapsed {
+            return Some(Runtime {
+                total: mean,
+                late: false,
+            });
+        }
+        let tail = LATE_PERCENTILES
+            .into_iter()
+            .filter_map(|percent| self.quantile(percent, NonZeroU32::MIN))
+            .find(|&bound| bound > elapsed && bound != Duration::MAX);
+        Some(Runtime {
+            total: tail.unwrap_or_else(|| elapsed.saturating_add(overdue_horizon)),
+            late: true,
+        })
+    }
+}
+
+/// Quantiles, ascending, whose bucket bounds estimate an attempt that outlived its mean.
+const LATE_PERCENTILES: [u64; 3] = [50, 90, 99];
+
+/// Expected total runtime of an attempt that has already run for some time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Runtime {
+    /// Expected runtime from start, always longer than the elapsed time.
+    pub total: Duration,
+    /// Whether the attempt has outlived its learned mean, so `total` is a tail bound or an
+    /// overdue guess rather than the mean.
+    pub late: bool,
 }
 
 /// Bounded two-half-window execution duration estimator keyed by `(mnemonic, target)` and
@@ -267,23 +300,59 @@ impl ActionDurations {
     ///
     /// Performs zero allocations on hit, fallback, or miss.
     pub fn expected(&mut self, target: &str, mnemonic: &str, now: Timestamp) -> Option<Duration> {
+        self.read_with_fallback(target, mnemonic, now, Entry::expected)
+    }
+
+    /// Expected total runtime of a running attempt that has run for `elapsed`, from the same
+    /// history as [`Self::expected`].
+    ///
+    /// Before the learned mean it is the mean. Past it, it is the smallest p50, p90 or p99 bucket
+    /// bound beyond `elapsed`, or `elapsed + overdue_horizon` once all are behind it. `None` only
+    /// without duration history. Performs no allocations.
+    pub(crate) fn runtime(
+        &mut self,
+        target: &str,
+        mnemonic: &str,
+        elapsed: Duration,
+        overdue_horizon: Duration,
+        now: Timestamp,
+    ) -> Option<Runtime> {
+        self.read_with_fallback(target, mnemonic, now, |entry| {
+            entry.runtime(elapsed, overdue_horizon)
+        })
+    }
+
+    /// Reads the exact `(target, mnemonic)` entry, falling back to `mnemonic` when that yields
+    /// nothing.
+    fn read_with_fallback<T>(
+        &mut self,
+        target: &str,
+        mnemonic: &str,
+        now: Timestamp,
+        read: impl Fn(&Entry) -> Option<T>,
+    ) -> Option<T> {
         if mnemonic.is_empty() {
             return None;
         }
         let period = now.as_unix_millis() / self.half_window_ms;
         if !target.is_empty()
-            && let Some(duration) = self.expected_key(KeyParts::Target { mnemonic, target }, period)
+            && let Some(value) = self.read_key(KeyParts::Target { mnemonic, target }, period, &read)
         {
-            return Some(duration);
+            return Some(value);
         }
-        self.expected_key(KeyParts::Mnemonic(mnemonic), period)
+        self.read_key(KeyParts::Mnemonic(mnemonic), period, &read)
     }
 
-    fn expected_key(&mut self, parts: KeyParts<'_>, period: u64) -> Option<Duration> {
+    fn read_key<T>(
+        &mut self,
+        parts: KeyParts<'_>,
+        period: u64,
+        read: impl Fn(&Entry) -> Option<T>,
+    ) -> Option<T> {
         let query: &dyn KeyView = &parts;
         let entry = self.entries.get_mut(query)?;
         entry.settle(period);
-        entry.expected()
+        read(entry)
     }
 
     /// Returns a conservative p99 bucket bound from sufficient exact target samples.
@@ -300,11 +369,9 @@ impl ActionDurations {
             return None;
         }
         let period = now.as_unix_millis() / self.half_window_ms;
-        let parts = KeyParts::Target { mnemonic, target };
-        let query: &dyn KeyView = &parts;
-        let entry = self.entries.get_mut(query)?;
-        entry.settle(period);
-        entry.p99(min_samples)
+        self.read_key(KeyParts::Target { mnemonic, target }, period, |entry| {
+            entry.quantile(99, min_samples)
+        })
     }
 
     /// Appends live duration records into `into`, oldest (`LRU`) first.
@@ -860,6 +927,53 @@ mod tests {
     }
 
     #[test]
+    fn late_runtime_steps_through_tail_bounds_then_the_overdue_horizon() {
+        let mut h = history(4);
+        for _ in 0..4 {
+            h.record("a", "m", 1_000, at(0));
+        }
+        h.record("a", "m", 10_000, at(0));
+        let horizon = Duration::from_mins(1);
+        let runtime = |h: &mut ActionDurations, elapsed_ms| {
+            h.runtime("a", "m", Duration::from_millis(elapsed_ms), horizon, at(0))
+                .map(|runtime| (runtime.total.as_millis(), runtime.late))
+        };
+        assert_eq!(
+            runtime(&mut h, 0),
+            Some((2_800, false)),
+            "the mean before it passes"
+        );
+        assert_eq!(
+            runtime(&mut h, 2_800),
+            Some((16_383, true)),
+            "past the mean and the p50 bound (1,023 ms), the p90 bound"
+        );
+        assert_eq!(
+            runtime(&mut h, 16_383),
+            Some((76_383, true)),
+            "past every tail bound, the overdue horizon"
+        );
+        assert_eq!(
+            h.runtime("b", "other", Duration::ZERO, horizon, at(0)),
+            None,
+            "no history"
+        );
+        h.record("a", "huge", 1_u64 << 31, at(0));
+        assert_eq!(
+            h.runtime(
+                "a",
+                "huge",
+                Duration::from_millis(1_u64 << 31),
+                horizon,
+                at(0)
+            )
+            .map(|runtime| runtime.total),
+            Some(Duration::from_millis(1_u64 << 31) + horizon),
+            "an unbounded top bucket is no bound"
+        );
+    }
+
+    #[test]
     fn percentile_requires_enough_unexpired_exact_samples() {
         let mut h = history(4);
         let minimum = NonZeroU32::new(5).unwrap();
@@ -937,7 +1051,7 @@ mod tests {
             decode_stored_duration(missing.as_bytes())
                 .expect("older readers ignore histogram")
                 .entry
-                .p99(NonZeroU32::MIN)
+                .quantile(99, NonZeroU32::MIN)
                 .is_none()
         );
     }
