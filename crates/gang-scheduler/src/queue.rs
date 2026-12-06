@@ -720,6 +720,22 @@ impl OperationQueue {
         }
     }
 
+    /// Forgets the backfill shadow of `head`'s holds after its reservation changed, so the next
+    /// grant projects one for the new reservation; their workers' leases are re-bounded when the
+    /// released backfills are flushed.
+    pub(crate) fn reproject_backfill(&mut self, head: QueueKey) {
+        for index in &mut self.by_fleet {
+            let Ok(position) = index.holds.binary_search_by_key(&head, |hold| hold.head) else {
+                continue;
+            };
+            if let Some(hold) = index.holds.get_mut(position)
+                && hold.shadow.take().is_some()
+            {
+                self.released_backfills.push(hold.worker);
+            }
+        }
+    }
+
     pub(crate) fn record_inherited_backfill(
         &mut self,
         fleet: usize,

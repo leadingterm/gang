@@ -45,7 +45,7 @@ use crate::learned::Learned;
 use crate::listing::fill_actions;
 use crate::operations::{Now, OperationKey, OperationStage, Operations};
 use crate::placement::{PlacedAssignment, ScanTarget, place_with_backfill, scan_queue};
-use crate::queue::OperationQueue;
+use crate::queue::{OperationQueue, QueueKey};
 use crate::servable::Servable;
 use crate::sketch::{Inflight, MemoryDemand, SketchError};
 use crate::snapshot::fill_snapshot;
@@ -531,10 +531,15 @@ impl Scheduler {
         opened
     }
 
+    /// Applies a refit. A held head whose reservation changed loses the backfill shadow projected
+    /// for the old one; the post-refit dispatch projects a new one and bounds the leases on its
+    /// worker by it, so a smaller head is not delayed past its new fit by leases granted earlier.
     fn apply_live_fit(&mut self, operation: OperationKey, fit: crate::fitting::FittedPlan) {
         if let Some(op) = self.operations.get_mut(operation) {
             if op.reservation != fit.reservation {
                 self.queue.clear_block(op);
+                self.queue
+                    .reproject_backfill(QueueKey::new(op.priority, op.seq, operation));
             }
             op.reservation = fit.reservation;
             op.cpu_weight =
@@ -3854,6 +3859,225 @@ mod tests {
                 .memory,
             Bytes::gib(128),
             "a refit from history keeps the operation's own escalation"
+        );
+    }
+
+    /// Admits `name` at `second` for `target`, reserving `memory_gib` when given.
+    fn admit_target(
+        sched: &mut Scheduler,
+        second: u64,
+        name: &str,
+        target: &str,
+        priority: i32,
+        memory_gib: Option<u64>,
+    ) -> OperationKey {
+        let mut request = exec_req(name, name.as_bytes(), priority);
+        request.target = Some(TargetLabel::try_new(target).expect("target"));
+        if let Some(memory_gib) = memory_gib {
+            request.platform_properties.insert(
+                property::MEMORY_KB.to_owned(),
+                (memory_gib * 1024 * 1024).to_string(),
+            );
+        }
+        sched
+            .execute(now(second), request, &mut Effects::new())
+            .expect("admitted")
+    }
+
+    /// Learns `runtime_secs` for `target`, from enough samples to back speculation.
+    fn learn_runtime(sched: &mut Scheduler, second: u64, target: &str, runtime_secs: u64) {
+        let samples = sched.policy().actions.headroom.min_backfill_samples.get();
+        let durations = sched.learned.histories_mut().durations_mut();
+        for _ in 0..samples {
+            durations.record(target, "Rustc", runtime_secs * 1_000, now(second).wall);
+        }
+    }
+
+    /// Replaces the `//app:history` memory history with `peak_gib` peaks and runs the refit and
+    /// the post-refit dispatch it opens, as a release of a kill floor does.
+    fn refit_history_to(
+        sched: &mut Scheduler,
+        key: &crate::sketch::SketchKey,
+        second: u64,
+        peak_gib: u64,
+    ) {
+        let sketch = sched.learned.histories_mut().resource_mut();
+        sketch.clear();
+        assert!(sketch.observe(
+            key.clone(),
+            &crate::sketch::Observation {
+                peak_memory_kb: peak_gib * 1024 * 1024,
+                now_s: second,
+                ..crate::sketch::Observation::default()
+            },
+        ));
+        let opened = sched.refit_siblings_of(key, now(second), None);
+        sched.dispatch_fleets(opened, now(second), &mut Effects::new());
+    }
+
+    #[test]
+    fn a_refit_reprojects_the_held_head_shadow_and_its_leases() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let (key, second) = seed_memory_history(&mut sched, 100);
+        register_memory_worker(&mut sched, "small", 1, 128);
+        for (target, runtime_secs) in [("//app:long", 100), ("//app:short", 20), ("//app:fill", 50)]
+        {
+            learn_runtime(&mut sched, second, target, runtime_secs);
+        }
+        for (name, target) in [
+            ("operations/long", "//app:long"),
+            ("operations/short", "//app:short"),
+        ] {
+            admit_target(&mut sched, second, name, target, 100, Some(32));
+        }
+        let head = admit_target(
+            &mut sched,
+            second,
+            "operations/head",
+            "//app:history",
+            100,
+            None,
+        );
+        let op = sched.operations().get(head).expect("head");
+        assert_eq!(
+            op.reservation.memory,
+            Bytes::gib(120),
+            "needs both blockers gone"
+        );
+        let entry = QueueKey::new(op.priority, op.seq, head);
+        let fill = admit_target(
+            &mut sched,
+            second,
+            "operations/fill",
+            "//app:fill",
+            10,
+            Some(16),
+        );
+        let lease = |sched: &Scheduler| {
+            let attempts = sched.attempts();
+            attempts
+                .get(attempts.active_for_operation(fill).expect("fill runs"))
+                .and_then(crate::Attempt::backfill_lease)
+                .map(|lease| lease.shadow)
+        };
+        let at = |secs: u64| Some(now(second).tick + Duration::from_secs(secs));
+        assert_eq!(sched.queue().backfill_shadow(0, entry), at(100));
+        assert_eq!(lease(&sched), at(100));
+
+        // At 60 GiB the head fits once the 20 s blocker ends, beside the fill.
+        refit_history_to(&mut sched, &key, second, 50);
+        assert_eq!(
+            sched
+                .operations()
+                .get(head)
+                .expect("head")
+                .reservation
+                .memory,
+            Bytes::gib(60)
+        );
+        assert_eq!(
+            sched.queue().backfill_shadow(0, entry),
+            at(20),
+            "the shadow is projected again for the new reservation"
+        );
+        assert_eq!(
+            lease(&sched),
+            at(20),
+            "the fill's lease ends by the new shadow"
+        );
+    }
+
+    #[test]
+    fn a_raised_reservation_replans_the_hold_in_the_post_refit_dispatch() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let (key, second) = seed_memory_history(&mut sched, 40);
+        for (target, runtime_secs) in [
+            ("//app:soon", 50),
+            ("//app:late", 300),
+            ("//app:other", 100),
+        ] {
+            learn_runtime(&mut sched, second, target, runtime_secs);
+        }
+        register_memory_worker(&mut sched, "small", 1, 128);
+        admit_target(
+            &mut sched,
+            second,
+            "operations/soon",
+            "//app:soon",
+            100,
+            Some(64),
+        );
+        admit_target(
+            &mut sched,
+            second,
+            "operations/late",
+            "//app:late",
+            100,
+            Some(40),
+        );
+        register_memory_worker(&mut sched, "small", 2, 128);
+        admit_target(
+            &mut sched,
+            second,
+            "operations/other",
+            "//app:other",
+            100,
+            Some(100),
+        );
+        let workers = |sched: &Scheduler, name: &str| {
+            let (operation, _) = sched
+                .operations()
+                .iter()
+                .find(|(_, op)| op.name.as_str() == name)
+                .expect("operation");
+            let attempts = sched.attempts();
+            attempts
+                .get(attempts.active_for_operation(operation).expect("running"))
+                .expect("attempt")
+                .worker
+        };
+        let (first, second_worker) = (
+            workers(&sched, "operations/soon"),
+            workers(&sched, "operations/other"),
+        );
+        assert_eq!(workers(&sched, "operations/late"), first);
+        assert_ne!(first, second_worker);
+        let head = admit_target(
+            &mut sched,
+            second,
+            "operations/head",
+            "//app:history",
+            100,
+            None,
+        );
+        let pin = |sched: &Scheduler| {
+            sched
+                .queue()
+                .headrooms(0)
+                .find_map(|(holder, worker)| (holder.key == head).then_some(worker))
+        };
+        assert_eq!(
+            pin(&sched),
+            Some(first),
+            "48 GiB fit once the 50 s action ends"
+        );
+
+        refit_history_to(&mut sched, &key, second, 100);
+        assert_eq!(
+            sched
+                .operations()
+                .get(head)
+                .expect("head")
+                .reservation
+                .memory,
+            Bytes::gib(120)
+        );
+        assert_eq!(
+            pin(&sched),
+            Some(second_worker),
+            "at 120 GiB the first worker drains at 300 s, the second at 100 s"
         );
     }
 

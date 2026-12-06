@@ -19,6 +19,8 @@
   duration history counts as running until its deadline. Each scheduling pass projects a worker's
   releases once, whatever the number of held actions.
 - Revocable backfill considers every held worker whose drain leaves room, not only the first.
+- When a refit changes a held action's reservation, its backfill shadow is projected again and
+  the revocable leases on its worker end by the new one.
 
 ### Changed
 
