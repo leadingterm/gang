@@ -488,20 +488,17 @@ fn rootfs_rpc_status(
     RpcStatus {
         code: RpcCode::FailedPrecondition as i32,
         message: format!("{message}; {fix}"),
-        details: vec![pack_any(
-            "type.googleapis.com/google.rpc.ErrorInfo",
-            &ErrorInfo {
-                reason: "ROOTFS_NOT_SERVED".to_owned(),
-                domain: service_domain.unwrap_or("gang").to_owned(),
-                metadata: [
-                    ("requested".to_owned(), requested.to_owned()),
-                    ("served".to_owned(), offered.join(",")),
-                    ("fix".to_owned(), fix.to_owned()),
-                ]
-                .into_iter()
-                .collect(),
-            },
-        )],
+        details: vec![crate::any::pack(&ErrorInfo {
+            reason: "ROOTFS_NOT_SERVED".to_owned(),
+            domain: service_domain.unwrap_or("gang").to_owned(),
+            metadata: [
+                ("requested".to_owned(), requested.to_owned()),
+                ("served".to_owned(), offered.join(",")),
+                ("fix".to_owned(), fix.to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+        })],
     }
 }
 
