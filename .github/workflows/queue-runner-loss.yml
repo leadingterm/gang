@@ -24,7 +24,11 @@ permissions: {}
 
 jobs:
   locate:
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'merge_group' && github.event.workflow_run.conclusion == 'failure')
+    # Public repositories only, like the macos job: a private mirror's queue runs on other runners and reports elsewhere.
+    if: >-
+      !github.event.repository.private &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'merge_group' && github.event.workflow_run.conclusion == 'failure'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

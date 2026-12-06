@@ -114,6 +114,21 @@ class QueueRunnerLossTest(unittest.TestCase):
         self.assertEqual(self.run_tool(), 0)
         self.assertEqual(self.api.writes, [])
 
+    def test_a_forged_loss_next_to_an_exit_annotation_on_a_job_whose_steps_all_passed_stays_ejected(self):
+        # `::error::` in PR code can write both messages while every step still reports success.
+        self.api.jobs[0] = job(1, "linux-x86_64-shards (3)", "failure")
+        self.api.annotations[1] = [{"message": LOST}, {"message": EXIT_ONE}]
+        self.assertEqual(self.run_tool(), 0)
+        self.assertEqual(self.api.writes, [])
+
+    def test_the_comment_repeats_nothing_from_the_run_and_hedges(self):
+        self.api.jobs[0] = job(1, "**click** [here](https://evil.example) (3)", "cancelled")
+        self.assertEqual(self.run_tool(), 0)
+        body = self.api.writes[0][1]
+        self.assertNotIn("evil.example", body)
+        self.assertNotIn("click", body)
+        self.assertIn("out-of-memory", body)
+
     def test_a_failed_step_alone_makes_a_job_real_even_without_an_exit_annotation(self):
         self.api.jobs[0] = job(1, "linux-x86_64-shards (3)", "failure", step_conclusion="failure")
         self.api.annotations[1] = [{"message": LOST}]

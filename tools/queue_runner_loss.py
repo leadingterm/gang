@@ -192,12 +192,13 @@ def already_reported(api: GitHubApi, number: int, head: str) -> bool:
     return False
 
 
-def comment_body(api: GitHubApi, run_id: int, number: int, head: str, reason: str) -> str:
+def comment_body(api: GitHubApi, run_id: int, number: int, head: str) -> str:
+    """The comment carries no text from the run: job names come from a workflow file that the PR controls."""
     return (
         f"{marker(head)}\nThe merge-queue run [{run_id}](https://github.com/{api.repository}/actions/runs/{run_id}) "
-        f"ejected this PR because {reason}; the content it tested is unchanged. "
-        f"This is not a failure of the change. Enqueue it again with:\n\n"
-        f"```\ngh pr merge {number} --repo {api.repository} --auto\n```"
+        "ejected this PR, and its failures look like GitHub losing a runner rather than a fault in the change "
+        "(an out-of-memory kill can look the same, so read the run first). The content it tested is unchanged. "
+        f"If the run agrees, enqueue the PR again with:\n\n```\ngh pr merge {number} --repo {api.repository} --auto\n```"
     )
 
 
@@ -220,7 +221,7 @@ def report(api: GitHubApi, repo: str, run_id: int, run: QueueRun, reason: str, d
         return f"PR #{number} stays ejected: its content changed since run {run_id} tested it"
     if dry_run:
         return f"would comment on PR #{number} ({reason})"
-    api.request("POST", f"{base}/issues/{number}/comments", {"body": comment_body(api, run_id, number, head, reason)})
+    api.request("POST", f"{base}/issues/{number}/comments", {"body": comment_body(api, run_id, number, head)})
     return f"commented on PR #{number} ({reason})"
 
 
