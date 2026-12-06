@@ -3,7 +3,7 @@
 use crate::fleet_properties::Rule;
 use crate::{
     Capability, FleetCountError, FleetProperties, FleetSet, MatchKind, NetworkRequest, Refusal,
-    property,
+    Resources, property,
 };
 
 /// Every fleet's properties, in preference order.
@@ -189,6 +189,21 @@ impl FleetCatalog {
     #[must_use]
     pub fn fleets(&self) -> &[FleetProperties] {
         &self.fleets
+    }
+
+    /// Replaces the physical capacity of the fleet at index `fleet`, keeping its action ceilings,
+    /// and recompiles the resource limits requests are matched against. An index outside the
+    /// catalog changes nothing.
+    pub fn set_capacity(&mut self, fleet: usize, capacity: Resources) {
+        let Some(properties) = self.fleets.get_mut(fleet) else {
+            return;
+        };
+        properties.set_capacity(capacity);
+        for column in &mut self.columns {
+            if matches!(column.rule, ColumnRule::Minimum(_)) {
+                column.rule = minimum_rule(column.key, &self.fleets);
+            }
+        }
     }
 
     /// Returns the number of fleets.
@@ -458,6 +473,27 @@ mod tests {
             set(&[0, 1, 2])
         );
         assert!(catalog.fit(set(&[0, 1, 2]), &wrong).is_some());
+    }
+
+    #[test]
+    fn set_capacity_matches_a_catalog_compiled_from_the_new_capacity() {
+        const SIXTEEN_GIB_KB: &str = "16777216";
+        let mut fleets = catalog().fleets().to_vec();
+        let mut updated = catalog();
+        let sixteen_gib = request(&[(property::MEMORY_KB, SIXTEEN_GIB_KB)]);
+        assert_eq!(updated.accepting(&sixteen_gib), set(&[0, 1]));
+        let smaller = Resources {
+            vcpus: 8,
+            memory: Bytes::gib(8),
+            disk: Bytes::gib(200),
+        };
+        updated.set_capacity(0, smaller);
+        assert_eq!(updated.accepting(&sixteen_gib), set(&[1]));
+        fleets[0].set_capacity(smaller);
+        assert_eq!(updated, FleetCatalog::try_new(fleets).unwrap());
+        let unchanged = updated.clone();
+        updated.set_capacity(MAX_FLEETS, smaller);
+        assert_eq!(updated, unchanged);
     }
 
     #[test]

@@ -830,6 +830,7 @@ mod tests {
             WorkerRegistration {
                 effective_max_inflight: None,
                 instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+                instance_type: None,
                 fleet: FleetName::try_new(fleet).expect("fleet"),
                 gang_version: "0.3.9".to_owned(),
                 properties: BTreeMap::new(),
@@ -866,6 +867,7 @@ mod tests {
             WorkerRegistration {
                 effective_max_inflight: None,
                 instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+                instance_type: None,
                 fleet: FleetName::try_new(fleet).expect("fleet"),
                 gang_version: "0.3.9".to_owned(),
                 properties: BTreeMap::new(),
@@ -3285,6 +3287,7 @@ mod tests {
         let mut reg = WorkerRegistration {
             effective_max_inflight: None,
             instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
+            instance_type: None,
             fleet: FleetName::try_new("preferred").expect("fleet"),
             gang_version: "0.3.8".to_owned(),
             properties: BTreeMap::new(),

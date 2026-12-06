@@ -54,6 +54,7 @@ pub fn fleet_policy(name: &str) -> TestResult<FleetPolicy> {
         idle_timeout: Duration::from_secs(15),
         max_drain_wait: Duration::from_mins(1),
         boot_grace: Duration::from_secs(30),
+        instance_types: [].into(),
         actions: FleetActionPolicy::default(),
     })
 }
@@ -120,6 +121,7 @@ mod tests {
                 idle_timeout: Duration::from_secs(15),
                 max_drain_wait: Duration::from_mins(1),
                 boot_grace: Duration::from_secs(30),
+                instance_types: [].into(),
                 actions: FleetActionPolicy::default(),
             }
         );

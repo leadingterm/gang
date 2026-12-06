@@ -27,6 +27,7 @@ disk_per_instance = ${jsonencode(f.disk_per_instance)}
 idle_timeout = ${jsonencode(f.idle_timeout)}
 max_drain_wait = ${jsonencode(f.max_drain_wait)}
 boot_grace = ${jsonencode(f.boot_grace)}
+instance_types = ${jsonencode(f.instance_types)}
 %{ if length(f.actions.grants) > 0 }
 [fleets.actions]
 grants = ${jsonencode(sort(tolist(f.actions.grants)))}

@@ -419,14 +419,21 @@ fn ceil_percent(value: u64, percent: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::num::NonZeroU32;
+    use std::sync::Arc;
+    use std::time::Duration;
 
+    use gang_clock::{Tick, Timestamp};
     use gang_config::EscalationPercent;
     use gang_types::{
-        FleetActionPolicy, FleetCatalog, FleetName, FleetProperties, Isa, NonZeroBytes, Resources,
+        FleetActionPolicy, FleetCatalog, FleetName, FleetProperties, InstanceId, Isa, NonZeroBytes,
+        Resources,
     };
 
     use super::*;
+    use crate::operations::Now;
+    use crate::workers::{WorkerRegistration, WorkerRegistry};
 
     fn fleet_with_caps(
         name: &str,
@@ -466,15 +473,40 @@ mod tests {
         ])
         .expect("catalog");
         let mut cap = CapacityCatalog::new(cat);
-        cap.set_local_observations([gang_spi::FleetResourceCapacity {
-            fleet: 0,
-            capacity: gang_types::Resources {
-                vcpus: 16,
-                memory: Bytes::gib(60),
-                disk: Bytes::gib(100),
-            },
-        }])
-        .expect("observed memory");
+        let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
+        let observed = ActionResources {
+            cpu_millicores: 16_000,
+            memory: Bytes::gib(60),
+            disk: Bytes::gib(100),
+        };
+        workers
+            .register(
+                Now {
+                    tick: Tick::from_elapsed(Duration::from_secs(1)),
+                    wall: Timestamp::from_unix_millis(1_000),
+                },
+                "0.3.9",
+                false,
+                WorkerRegistration {
+                    effective_max_inflight: None,
+                    instance: Arc::new(InstanceId::try_new("i-60").expect("instance")),
+                    instance_type: None,
+                    fleet: FleetName::try_new("eligible").expect("fleet"),
+                    gang_version: "0.3.9".to_owned(),
+                    properties: BTreeMap::new(),
+                    capacity: observed,
+                    ceilings: observed,
+                    max_inflight: None,
+                    single_use: false,
+                    environment: None,
+                    uuid_bytes: [1; 16],
+                },
+            )
+            .expect("observed worker");
+        assert!(
+            cap.refresh_local(&workers),
+            "60 GiB lowers the 128 GiB estimate"
+        );
         let name = op_name();
         let actions = ActionsConfig::default();
         for cause in [KillCause::Oom, KillCause::MemoryPressure] {

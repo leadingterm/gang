@@ -44,6 +44,7 @@ fn fleet_member(name: &str, max_instances: u32) -> FleetMember<TestPlugins> {
         idle_timeout: Duration::from_secs(15),
         max_drain_wait: Duration::from_mins(1),
         boot_grace: Duration::from_secs(30),
+        instance_types: [].into(),
         actions: FleetActionPolicy::default(),
     };
     FleetMember {

@@ -913,8 +913,8 @@ impl SchedulerPort for FakeScheduler {
         into.source_rates.clone_from(&state.snapshot.source_rates);
         into.source_rates_at = state.snapshot.source_rates_at;
         into.cordons.clone_from(&state.snapshot.cordons);
-        into.fleet_capacity
-            .clone_from(&state.snapshot.fleet_capacity);
+        into.observed_capacity
+            .clone_from(&state.snapshot.observed_capacity);
         into.stores.clone_from(&state.snapshot.stores);
         into.workers.clone_from(&state.snapshot.workers);
         into.queued.clone_from(&state.snapshot.queued);
@@ -1438,6 +1438,7 @@ mod tests {
                 actions: Arc::new(gang_config::ActionsConfig::default()),
                 memory_pool: None,
                 instance: self.instance.clone(),
+                instance_type: gang_types::InstanceType::LOCAL,
                 properties: self.properties.clone(),
                 lifetime: WorkerLifetime::LongLived,
                 work_directory: PathBuf::from("/work"),
@@ -1539,8 +1540,9 @@ mod tests {
             })
             .collect::<TestResult<Vec<_>>>()?;
         Ok(SchedulerSnapshot {
-            fleet_capacity: vec![gang_spi::FleetResourceCapacity {
+            observed_capacity: vec![gang_spi::ObservedCapacity {
                 fleet: 0,
+                instance_type: Some(Arc::new(gang_types::InstanceType::LOCAL)),
                 capacity: gang_types::Resources {
                     vcpus: 8,
                     memory: Bytes::gib(8),
@@ -1669,14 +1671,14 @@ mod tests {
             snapshot.executing.capacity(),
             snapshot.source_rates.capacity(),
             snapshot.cordons.capacity(),
-            snapshot.fleet_capacity.capacity(),
+            snapshot.observed_capacity.capacity(),
         ]
     }
 
     #[tokio::test]
     async fn snapshot_sorts_workers_remaps_executions_and_reuses_buffers() -> TestResult {
         use gang_clock::{Clock, TestClock};
-        use gang_spi::{FleetResourceCapacity, InstanceCordon};
+        use gang_spi::{InstanceCordon, ObservedCapacity};
 
         let scheduler = FakeScheduler::new()?;
         let clock = TestClock::new(Timestamp::UNIX_EPOCH);
@@ -1684,7 +1686,7 @@ mod tests {
         let rates = frame.source_rates;
         let rates_at = frame.source_rates_at;
         let cordons = frame.cordons;
-        let fleet_capacity = frame.fleet_capacity;
+        let observed_capacity = frame.observed_capacity;
         let (queued, executions) = snapshot_demand_fixture()?;
         scheduler.set_snapshot(SchedulerSnapshot {
             workers: vec![snapshot_worker("z")?, snapshot_worker("a")?],
@@ -1693,7 +1695,7 @@ mod tests {
             source_rates: rates.iter().rev().copied().collect(),
             source_rates_at: rates_at,
             cordons: cordons.iter().rev().cloned().collect(),
-            fleet_capacity: fleet_capacity.clone(),
+            observed_capacity: observed_capacity.clone(),
             ..SchedulerSnapshot::default()
         });
         let mut into = SchedulerSnapshot {
@@ -1702,7 +1704,7 @@ mod tests {
             executing: Vec::with_capacity(8),
             source_rates: Vec::with_capacity(8),
             cordons: Vec::with_capacity(8),
-            fleet_capacity: Vec::with_capacity(8),
+            observed_capacity: Vec::with_capacity(8),
             ..SchedulerSnapshot::default()
         };
         into.workers.push(snapshot_worker("stale")?);
@@ -1716,8 +1718,9 @@ mod tests {
             instance: Arc::new(InstanceId::try_new("stale")?),
             replacing: false,
         });
-        into.fleet_capacity.push(FleetResourceCapacity {
+        into.observed_capacity.push(ObservedCapacity {
             fleet: 1,
+            instance_type: None,
             capacity: gang_types::Resources {
                 vcpus: 1,
                 memory: Bytes::gib(1),
@@ -1735,7 +1738,7 @@ mod tests {
         assert_eq!(into.source_rates, rates);
         assert_eq!(into.source_rates_at, rates_at);
         assert_eq!(into.cordons, cordons);
-        assert_eq!(into.fleet_capacity, fleet_capacity);
+        assert_eq!(into.observed_capacity, observed_capacity);
         assert!(Arc::ptr_eq(&into.cordons[0].instance, &cordons[0].instance));
         scheduler.snapshot(&mut into).await?;
         assert_eq!(
@@ -1746,14 +1749,14 @@ mod tests {
             into.cordons, cordons,
             "a repeated fill must not append intents"
         );
-        assert_eq!(into.fleet_capacity, fleet_capacity);
+        assert_eq!(into.observed_capacity, observed_capacity);
         assert_eq!(into.queued, vec![queued.clone()]);
         assert_eq!(snapshot_capacities(&into), capacities);
         scheduler.set_snapshot(SchedulerSnapshot::default());
         scheduler.snapshot(&mut into).await?;
         assert!(into.workers.is_empty() && into.queued.is_empty() && into.executing.is_empty());
         assert!(into.source_rates.is_empty() && into.cordons.is_empty());
-        assert!(into.fleet_capacity.is_empty());
+        assert!(into.observed_capacity.is_empty());
         assert_eq!(into.source_rates_at, Tick::ORIGIN);
         let mut expected = executions[1].clone();
         expected.worker = 0;

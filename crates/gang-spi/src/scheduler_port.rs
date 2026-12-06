@@ -14,8 +14,8 @@ use tokio::sync::oneshot;
 use gang_clock::{Clock, Tick, Timestamp};
 use gang_types::{
     ActionEnvironment, ActionResources, BuildId, Bytes, Ec2InstanceArn, FleetCatalog, FleetName,
-    FleetProperties, FleetSet, InstanceId, NonZeroDuration, OperationId, OperationName, Refusal,
-    Resources, SourceId, Url, WorkerId, WorkerLifetime,
+    FleetProperties, FleetSet, InstanceId, InstanceType, NonZeroDuration, OperationId,
+    OperationName, Refusal, Resources, SourceId, Url, WorkerId, WorkerLifetime,
 };
 
 use crate::{
@@ -303,12 +303,17 @@ pub struct LearnedHistory {
     pub expires_at: Timestamp,
 }
 
-/// Conservative physical resource capacity for one configured fleet.
+/// The usable physical capacity one instance type of one fleet last advertised.
+///
+/// Only observations are reported: a configured type without a row is unobserved, so its
+/// configured estimate applies (`gang_types::InstanceCapacities`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FleetResourceCapacity {
+pub struct ObservedCapacity {
     /// Index in the configured fleet catalog, matching queued demand candidates.
     pub fleet: usize,
-    /// Physical CPU, memory and disk, initially estimated and lowered by observations.
+    /// The instance type its workers reported; `None` for workers that report none.
+    pub instance_type: Option<Arc<InstanceType>>,
+    /// The type's last observed usable CPU, memory and disk.
     pub capacity: Resources,
 }
 
@@ -323,9 +328,10 @@ pub struct SchedulerSnapshot {
     pub source_rates_at: Tick,
     /// Controller-owned physical intents only, unique and sorted by `(fleet, instance)`.
     pub cordons: Vec<InstanceCordon>,
-    /// Current conservative physical capacity per configured fleet, initially estimated until observed.
-    /// This buffer is reused across snapshots.
-    pub fleet_capacity: Vec<FleetResourceCapacity>,
+    /// The last capacity each observed instance type advertised, sorted by `(fleet,
+    /// instance_type)`. Observations outlive their workers. This buffer is reused across
+    /// snapshots.
+    pub observed_capacity: Vec<ObservedCapacity>,
     /// The connected workers, with unique ids sorted by `WorkerId` ascending.
     pub workers: Vec<WorkerState>,
     /// The queued actions, highest priority first, then oldest.
@@ -942,6 +948,8 @@ pub struct WorkerSpec {
     /// The instance the worker runs on; the plugin names the worker with
     /// [`InstanceId::worker_name`].
     pub instance: InstanceId,
+    /// The provider instance type of `instance`, which the worker registers.
+    pub instance_type: InstanceType,
     /// The properties the worker registers: its fleet's.
     pub properties: FleetProperties,
     /// Whether the worker serves one action or remains available for more.

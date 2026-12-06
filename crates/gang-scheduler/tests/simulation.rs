@@ -420,6 +420,7 @@ mod harness {
             WorkerRegistration {
                 effective_max_inflight: None,
                 instance,
+                instance_type: None,
                 fleet: self.fleet_name(fleet_idx),
                 gang_version: if stale {
                     STALE_VERSION.to_owned()
@@ -3864,6 +3865,7 @@ mod harness {
             idle_timeout: Duration::from_mins(1),
             max_drain_wait: Duration::from_mins(1),
             boot_grace: Duration::from_secs(30),
+            instance_types: [].into(),
             actions: FleetActionPolicy::default(),
         };
         let scaling = Arc::new(ScalingConfig::default());

@@ -2031,8 +2031,8 @@ mod tests {
     use std::sync::Arc;
 
     use gang_types::{
-        BuildId, CpuWeight, Digest, FleetActionPolicy, FleetProperties, Isa, Mnemonic,
-        NonZeroBytes, Refusal, Resources, SourceId, TargetLabel, property,
+        BuildId, CpuWeight, Digest, FleetActionPolicy, FleetProperties, InstanceType, Isa,
+        Mnemonic, NonZeroBytes, Refusal, Resources, SourceId, TargetLabel, property,
     };
 
     use super::*;
@@ -2103,6 +2103,7 @@ mod tests {
         WorkerRegistration {
             effective_max_inflight: None,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+            instance_type: None,
             fleet: FleetName::try_new(fleet).expect("fleet"),
             gang_version: "0.3.9".to_owned(),
             properties: BTreeMap::new(),
@@ -3646,9 +3647,19 @@ mod tests {
         assert_eq!(exported.killed_peak_memory_kb, peak_kb);
     }
 
-    /// A worker of `fleet` advertising the 122.52 GiB the ARM fleet reported.
-    fn large_worker(fleet: &str, instance: &str, seed: u8) -> WorkerRegistration {
-        let mut registration = worker_reg(fleet, instance, seed, 8_000, 1, 100);
+    const R7GD: &str = "r7gd.4xlarge";
+
+    /// A homogeneous `r7gd.4xlarge` fleet whose configured estimate is `mem_gib`.
+    fn arm_catalog(mem_gib: u64) -> FleetCatalog {
+        let mut arm = fleet_props("arm", mem_gib, None);
+        arm.set_instance_types(Arc::new([InstanceType::try_new(R7GD).expect("type")]));
+        FleetCatalog::try_new(vec![arm]).expect("catalog")
+    }
+
+    /// An `r7gd.4xlarge` worker advertising the 122.52 GiB the ARM fleet reported.
+    fn large_worker(instance: &str, seed: u8) -> WorkerRegistration {
+        let mut registration = worker_reg("arm", instance, seed, 8_000, 1, 100);
+        registration.instance_type = Some(Arc::new(InstanceType::try_new(R7GD).expect("type")));
         registration.capacity.memory = Bytes::mib(125_460);
         registration.ceilings.memory = Bytes::mib(125_460);
         registration
@@ -3700,27 +3711,21 @@ mod tests {
 
     #[test]
     fn history_restored_at_the_estimate_fits_a_larger_advertised_worker() {
-        let large = FleetCatalog::try_new(vec![fleet_props("arm", 128, None)]).expect("catalog");
-        let mut source = make_scheduler(&large, default_policy());
+        let mut source = make_scheduler(&arm_catalog(128), default_policy());
         let (key, second) = seed_memory_history(&mut source, 100);
         let mut records = Vec::new();
         source.learned_history(now(second).wall, &mut records);
         // The controller restarts with the 63 GiB estimate before any worker registers.
-        let estimate = FleetCatalog::try_new(vec![fleet_props("arm", 63, None)]).expect("catalog");
-        let mut restored = make_scheduler(&estimate, default_policy());
+        let mut restored = make_scheduler(&arm_catalog(63), default_policy());
         restored
             .restore_learned_history(now(second).wall, &records)
             .expect("restore");
         restored
-            .register(
-                now(second),
-                large_worker("arm", "i-large", 1),
-                &mut Effects::new(),
-            )
+            .register(now(second), large_worker("i-large", 1), &mut Effects::new())
             .expect("large worker");
         let fitted = fit_history_action(&mut restored, second, "operations/after-restore");
         assert!(
-            fitted.memory >= Bytes::gib(120) || fitted.cpu_millicores == 8_000,
+            fitted.memory >= Bytes::gib(120),
             "a 100 GiB family must not be fitted from history clamped to the estimate: {fitted:?}"
         );
         assert_history_keeps_peak(&mut restored, &key, second, 100);
@@ -3728,22 +3733,18 @@ mod tests {
 
     #[test]
     fn losing_the_last_worker_keeps_history_and_the_fit() {
-        let estimate = FleetCatalog::try_new(vec![fleet_props("arm", 63, None)]).expect("catalog");
-        let mut sched = make_scheduler(&estimate, default_policy());
+        let mut sched = make_scheduler(&arm_catalog(63), default_policy());
         let mut out = Effects::new();
         let worker = sched
-            .register(now(1), large_worker("arm", "i-large", 1), &mut out)
+            .register(now(1), large_worker("i-large", 1), &mut out)
             .expect("large worker");
         let (key, second) = seed_memory_history(&mut sched, 100);
         let before = fit_history_action(&mut sched, second, "operations/before-loss");
-        assert!(
-            before.memory >= Bytes::gib(120) || before.cpu_millicores == 8_000,
-            "{before:?}"
-        );
+        assert!(before.memory >= Bytes::gib(120), "{before:?}");
 
         sched.on_worker_lost(now(second), worker, &mut out);
         sched
-            .register(now(second), large_worker("arm", "i-large", 2), &mut out)
+            .register(now(second), large_worker("i-large", 2), &mut out)
             .expect("reconnected worker");
         let after = fit_history_action(&mut sched, second, "operations/after-reconnect");
         assert_eq!(

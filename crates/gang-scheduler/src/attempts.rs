@@ -1913,6 +1913,7 @@ mod tests {
             WorkerRegistration {
                 effective_max_inflight: None,
                 instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+                instance_type: None,
                 fleet: FleetName::try_new("build-x86").expect("fleet"),
                 gang_version: "0.3.9".to_owned(),
                 properties: BTreeMap::new(),

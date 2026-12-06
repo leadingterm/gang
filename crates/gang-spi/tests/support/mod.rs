@@ -293,6 +293,7 @@ macro_rules! provisioner_plugin {
             async fn identity(&self) -> Result<InstanceIdentity, PortError> {
                 Ok(InstanceIdentity {
                     instance: instance(self.number)?,
+                    instance_type: gang_types::InstanceType::LOCAL,
                     fleet: FleetName::try_new("workers").map_err(PortError::backend)?,
                     isa: Isa::X86_64,
                 })
@@ -612,7 +613,7 @@ impl SchedulerPort for Stub {
         into.source_rates.clear();
         into.source_rates_at = Tick::ORIGIN;
         into.cordons.clear();
-        into.fleet_capacity.clear();
+        into.observed_capacity.clear();
         let candidates = FleetSet::prefix(1).map_err(PortError::backend)?;
         into.queued.push(QueuedDemand {
             environment: None,

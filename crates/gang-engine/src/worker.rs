@@ -33,7 +33,8 @@ use gang_spi::{
     Rejection, WorkerStores,
 };
 use gang_types::{
-    AttemptId, CpuWeight, Digest, FleetProperties, InstanceId, WorkerId, WorkerLifetime, property,
+    AttemptId, CpuWeight, Digest, FleetProperties, InstanceId, InstanceType, WorkerId,
+    WorkerLifetime, property,
 };
 use gang_types::{NonZeroBytes, NonZeroDuration};
 use opentelemetry::KeyValue;
@@ -91,6 +92,8 @@ pub struct WorkerRuntimeSpec {
     pub memory_pool: Option<ActionMemoryPool>,
     /// Physical instance hosting this worker.
     pub instance: InstanceId,
+    /// Provider machine type of `instance`, registered with the controller.
+    pub instance_type: InstanceType,
     /// Admitted fleet properties registered with the controller.
     pub properties: FleetProperties,
     /// Long-lived or single-use worker lifetime.
@@ -2040,6 +2043,7 @@ fn build_session_config(spec: &WorkerRuntimeSpec, max_inflight: u32) -> SessionC
         environment,
         retirement: spec.retirement_marker.is_some(),
         admission: None,
+        instance_type: spec.instance_type.as_str().to_owned(),
     };
 
     let connect_timeout = NonZeroDuration::try_new(spec.worker.connect_timeout.get())
@@ -2699,6 +2703,7 @@ pub(crate) mod tests {
             dedicated_tasks: 0,
             memory_pool: None,
             instance: InstanceId::try_new("inst-e5")?,
+            instance_type: gang_types::InstanceType::LOCAL,
             properties,
             lifetime,
             work_directory: root.join("work"),

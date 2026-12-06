@@ -13,7 +13,7 @@ use aws_smithy_runtime_api::client::result::SdkError;
 use gang_aws_sdk::{CallError, Retryability, classify};
 use gang_clock::{Rfc3339Error, Timestamp};
 use gang_spi::{ControllerHostIdentity, InstanceIdentity, PreemptionNotice};
-use gang_types::{FleetName, InstanceId, Isa, NonZeroDuration};
+use gang_types::{FleetName, InstanceId, InstanceType, Isa, NonZeroDuration};
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 
@@ -101,7 +101,8 @@ impl Metadata {
         }
     }
 
-    /// This node's instance id and instruction set. The first success is memoized.
+    /// This node's instance id, instance type, fleet and instruction set. The first success is
+    /// memoized.
     pub(crate) async fn identity(&self) -> Result<InstanceIdentity, AwsError> {
         self.identity
             .get_or_try_init(|| self.fetch_identity())
@@ -171,24 +172,27 @@ impl Metadata {
         Ok(self.identity_document().await?.0)
     }
 
-    /// Fetches and validates the worker identity document.
-    async fn identity_document(&self) -> Result<(InstanceId, String), AwsError> {
+    /// Fetches the worker identity document and validates its instance id.
+    async fn identity_document(&self) -> Result<(InstanceId, IdentityDocument), AwsError> {
         let body = self.imds.get(IDENTITY_PATH).await.map_err(imds_error)?;
-        let document: IdentityDocument = serde_json::from_str(body.as_ref())
+        let mut document: IdentityDocument = serde_json::from_str(body.as_ref())
             .map_err(|_| AwsError::malformed(IMDS_OPERATION, "instance identity document"))?;
-        let instance = InstanceId::try_new(document.instance_id)
+        let instance = InstanceId::try_new(std::mem::take(&mut document.instance_id))
             .map_err(|_| AwsError::malformed(IMDS_OPERATION, "instance id"))?;
-        Ok((instance, document.architecture))
+        Ok((instance, document))
     }
 
     /// Fetches and parses the identity document; the caller memoizes the result.
     async fn fetch_identity(&self) -> Result<InstanceIdentity, AwsError> {
-        let (instance, architecture) = self.identity_document().await?;
-        let isa = isa_of(&architecture)
+        let (instance, document) = self.identity_document().await?;
+        let isa = isa_of(&document.architecture)
             .ok_or_else(|| AwsError::malformed(IMDS_OPERATION, "supported architecture"))?;
+        let instance_type = InstanceType::try_new(document.instance_type)
+            .map_err(|_| AwsError::malformed(IMDS_OPERATION, "instance type"))?;
         let fleet = self.fetch_fleet().await?;
         Ok(InstanceIdentity {
             instance,
+            instance_type,
             fleet,
             isa,
         })
@@ -226,6 +230,7 @@ impl Metadata {
 struct IdentityDocument {
     instance_id: String,
     architecture: String,
+    instance_type: String,
 }
 
 /// Fields used to identify a controller on a standalone EC2 instance.
@@ -312,11 +317,12 @@ mod tests {
     use crate::names::FleetTagKey;
 
     const INSTANCE_ID: &str = "i-0123456789abcdef0";
+    const INSTANCE_TYPE: &str = "r8id.4xlarge";
     const TERMINATE_AT_MILLIS: u64 = 1_767_225_600_000;
 
     fn identity_document(architecture: &str) -> String {
         format!(
-            r#"{{"instanceId":"{INSTANCE_ID}","architecture":"{architecture}","region":"us-east-1"}}"#
+            r#"{{"instanceId":"{INSTANCE_ID}","architecture":"{architecture}","instanceType":"{INSTANCE_TYPE}","region":"us-east-1"}}"#
         )
     }
 
@@ -363,6 +369,10 @@ mod tests {
         seed_identity(&fake, "x86_64");
         let identity = metadata(&fake)?.identity().await?;
         assert_eq!(identity.instance, InstanceId::try_new(INSTANCE_ID)?);
+        assert_eq!(
+            identity.instance_type,
+            InstanceType::try_new(INSTANCE_TYPE)?
+        );
         assert_eq!(identity.fleet, FleetName::try_new(FLEET)?);
         assert_eq!(identity.isa, Isa::X86_64);
         Ok(())
@@ -403,6 +413,7 @@ mod tests {
             let mut document = serde_json::json!({
                 "instanceId": INSTANCE_ID,
                 "architecture": "x86_64",
+                "instanceType": INSTANCE_TYPE,
             });
             if let Some(pending) = pending {
                 document["pendingTime"] = pending;
@@ -444,6 +455,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_instance_type_is_malformed() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeAws::start().await?;
+        seed_identity(&fake, "x86_64");
+        fake.state().identity_document =
+            Some(identity_document("x86_64").replace(INSTANCE_TYPE, "r8id 4xlarge"));
+        let result = metadata(&fake)?.identity().await;
+        assert!(matches!(
+            result,
+            Err(AwsError::MalformedResponse {
+                what: "instance type",
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn malformed_identity_document_is_rejected_by_both_reads()
     -> Result<(), Box<dyn std::error::Error>> {
         let fake = FakeAws::start().await?;
@@ -451,7 +479,7 @@ mod tests {
         for (body, expected) in [
             ("{", "instance identity document"),
             (
-                r#"{"instanceId":"invalid/id","architecture":"x86_64"}"#,
+                r#"{"instanceId":"invalid/id","architecture":"x86_64","instanceType":"m8id.4xlarge"}"#,
                 "instance id",
             ),
         ] {

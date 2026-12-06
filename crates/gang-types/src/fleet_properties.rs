@@ -1,10 +1,11 @@
 //! The properties one fleet registers with the scheduler, and the rule its requests match by.
 
 use std::fmt::Display;
+use std::sync::Arc;
 
 use crate::{
-    ActionEnvironment, Capability, FleetActionPolicy, FleetName, Isa, NetworkRequest, NonZeroBytes,
-    Resources, property,
+    ActionEnvironment, Capability, FleetActionPolicy, FleetName, InstanceType, Isa, NetworkRequest,
+    NonZeroBytes, Resources, property,
 };
 
 /// How a request value matches a fleet's value for one key.
@@ -46,6 +47,7 @@ pub struct FleetProperties {
     entries: Vec<Entry>,
     option_count: usize,
     actions: FleetActionPolicy,
+    instance_types: Arc<[InstanceType]>,
 }
 
 impl FleetProperties {
@@ -139,7 +141,20 @@ impl FleetProperties {
             entries,
             option_count,
             actions: actions.clone(),
+            instance_types: Arc::default(),
         }
+    }
+
+    /// The instance types the fleet may launch; empty when they are not declared. Not a matching
+    /// property: they only bound the per-instance capacity the fleet is sized by.
+    #[must_use]
+    pub fn instance_types(&self) -> &Arc<[InstanceType]> {
+        &self.instance_types
+    }
+
+    /// Declares the instance types the fleet may launch.
+    pub fn set_instance_types(&mut self, instance_types: Arc<[InstanceType]>) {
+        self.instance_types = instance_types;
     }
 
     /// The sandbox the fleet's workers run actions in.

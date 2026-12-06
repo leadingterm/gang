@@ -2630,6 +2630,7 @@ mod tests {
         WorkerRegistration {
             effective_max_inflight: None,
             instance: Arc::new(instance),
+            instance_type: None,
             fleet: FleetName::try_new("small").expect("fleet"),
             gang_version: actor.scheduler.policy().expected_gang_version.clone(),
             properties: BTreeMap::new(),
