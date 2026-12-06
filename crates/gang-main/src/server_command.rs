@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gang_clock::SystemClock;
 use gang_config::{
@@ -30,6 +31,7 @@ use crate::plugins::{
     Cache, ClientAuthentication, Database, IdentityProvider, Plugins, Provisioner, Signer,
     WorkerAuthentication,
 };
+use crate::user_timeout::UserTimeoutListener;
 
 /// The configuration section of one identity provider plugin.
 type ProviderConfig = <Plugins as PluginSet>::IdentityProvider;
@@ -57,7 +59,7 @@ impl gang_server::Deployment for GangDeployment {
     type Provisioner = Arc<Provisioner>;
     type Cache = Cache;
     type Scheduler = Engine;
-    type Listener = TcpListener;
+    type Listener = UserTimeoutListener;
 }
 
 /// Generates an identifier unique to this controller process.
@@ -168,10 +170,11 @@ async fn serve_prepared(
     let context = PluginContext { config_path: &path };
     let login = dashboard_login(&config.dashboard).await?;
 
-    let (health, health_address) = bind_health(config.health_listen).await?;
+    let user_timeout = server.http2.keepalive_timeout.get();
+    let (health, health_address) = bind_health(config.health_listen, user_timeout).await?;
 
     let (listeners, public_address, worker_address) =
-        bind_listeners(config.listen, config.worker_listen).await?;
+        bind_listeners(config.listen, config.worker_listen, user_timeout).await?;
     let endpoint =
         resolve_public_endpoint(config.endpoint, server.transport.kind(), public_address)?;
     let derived_worker_endpoint = server.transport.kind().worker_url(worker_address)?;
@@ -267,9 +270,11 @@ async fn serve_proxy(
     };
     let listener = bind(ListenerRole::Public, config.listen).await?;
     let address = listener.local_addr().map_err(MainError::LocalAddress)?;
+    let user_timeout = config.server.http2.keepalive_timeout.get();
+    let listener = UserTimeoutListener::new(listener, user_timeout);
     let endpoint =
         resolve_public_endpoint(config.endpoint, config.server.transport.kind(), address)?;
-    let (health, health_address) = bind_health(config.health_listen).await?;
+    let (health, health_address) = bind_health(config.health_listen, user_timeout).await?;
     let cache = crate::plugins::server_cache(
         config.cache,
         &context,
@@ -351,17 +356,17 @@ fn resolve_public_endpoint(
 
 async fn bind_health(
     address: Option<SocketAddr>,
-) -> Result<(Option<TcpListener>, Option<SocketAddr>)> {
-    let listener = match address {
-        Some(address) => Some(bind(ListenerRole::Health, address).await?),
-        None => None,
+    user_timeout: Duration,
+) -> Result<(Option<UserTimeoutListener>, Option<SocketAddr>)> {
+    let Some(address) = address else {
+        return Ok((None, None));
     };
-    let bound = listener
-        .as_ref()
-        .map(TcpListener::local_addr)
-        .transpose()
-        .map_err(MainError::LocalAddress)?;
-    Ok((listener, bound))
+    let listener = bind(ListenerRole::Health, address).await?;
+    let bound = listener.local_addr().map_err(MainError::LocalAddress)?;
+    Ok((
+        Some(UserTimeoutListener::new(listener, user_timeout)),
+        Some(bound),
+    ))
 }
 
 fn server_announcements(
@@ -380,12 +385,17 @@ fn server_announcements(
 async fn bind_listeners(
     listen: SocketAddr,
     worker_listen: SocketAddr,
-) -> Result<(Listeners<TcpListener>, SocketAddr, SocketAddr)> {
+    user_timeout: Duration,
+) -> Result<(Listeners<UserTimeoutListener>, SocketAddr, SocketAddr)> {
     let public = bind(ListenerRole::Public, listen).await?;
     let public_address = public.local_addr().map_err(MainError::LocalAddress)?;
     let worker = bind(ListenerRole::Worker, worker_listen).await?;
     let worker_address = worker.local_addr().map_err(MainError::LocalAddress)?;
-    Ok((Listeners { public, worker }, public_address, worker_address))
+    let listeners = Listeners {
+        public: UserTimeoutListener::new(public, user_timeout),
+        worker: UserTimeoutListener::new(worker, user_timeout),
+    };
+    Ok((listeners, public_address, worker_address))
 }
 
 /// Runs `server`, printing `announcements` once the controller is ready.
@@ -814,7 +824,8 @@ mod tests {
     #[tokio::test]
     async fn public_and_worker_listeners_report_os_chosen_ports() -> TestResult {
         let address = SocketAddr::from(([127, 0, 0, 1], 0));
-        let (_listeners, public_address, worker_address) = bind_listeners(address, address).await?;
+        let (_listeners, public_address, worker_address) =
+            bind_listeners(address, address, Duration::from_secs(20)).await?;
         assert_ne!(public_address.port(), 0);
         assert_ne!(worker_address.port(), 0);
         assert_ne!(public_address, worker_address);

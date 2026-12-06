@@ -58,6 +58,10 @@ pub struct Http2Config {
     pub stream_idle_timeout: WholeSeconds,
     /// Interval of HTTP/2 keepalive pings sent to clients. Default: `30s`.
     pub keepalive_interval: NonZeroDuration,
+    /// How long a keepalive ping may go unanswered before the connection closes, and how long the
+    /// kernel lets a connection's data stay unacknowledged or blocked behind a zero window before it
+    /// aborts the connection (`TCP_USER_TIMEOUT`, Linux). Default: `20s`.
+    pub keepalive_timeout: NonZeroDuration,
     /// Time allowed to send an HTTP/1.1 request head. Default: `30s`.
     pub header_read_timeout: NonZeroDuration,
 }
@@ -74,6 +78,7 @@ impl Default for Http2Config {
             receive_window: ReceiveWindow::from_units(16 * 1024 * 1024),
             stream_idle_timeout: WholeSeconds::from_units(10),
             keepalive_interval: NonZeroDuration::from_secs(30),
+            keepalive_timeout: NonZeroDuration::from_secs(20),
             header_read_timeout: NonZeroDuration::from_secs(30),
         }
     }
@@ -105,6 +110,7 @@ impl Http2Config {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::time::Duration;
 
     use gang_types::{Fix as _, NonZeroBytes};
 
@@ -169,6 +175,18 @@ mod tests {
             .expect("2GiB is a valid budget");
         assert_eq!(parsed.transport_memory_budget, NonZeroBytes::gib(2));
         assert!(toml::from_str::<Http2Config>("transport_memory_budget = '0B'").is_err());
+    }
+
+    #[test]
+    fn the_keepalive_timeout_defaults_to_twenty_seconds_and_must_be_nonzero() {
+        assert_eq!(
+            Http2Config::default().keepalive_timeout.get(),
+            Duration::from_secs(20)
+        );
+        let configured = toml::from_str::<Http2Config>("keepalive_timeout = '3s'")
+            .expect("a keepalive timeout parses");
+        assert_eq!(configured.keepalive_timeout.get(), Duration::from_secs(3));
+        assert!(toml::from_str::<Http2Config>("keepalive_timeout = '0s'").is_err());
     }
 
     #[test]
