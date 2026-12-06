@@ -106,6 +106,7 @@ key_id = ${jsonencode(ca_key_alias)}
 
 [server.http2]
 max_connections = ${http2_max_connections}
+transport_memory_budget = ${jsonencode(http2_transport_memory_budget)}
 
 %{ if database_engine == "dynamodb" ~}
 [database.dynamodb]

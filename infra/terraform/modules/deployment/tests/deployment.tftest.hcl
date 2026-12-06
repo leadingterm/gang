@@ -484,6 +484,14 @@ run "network_grant_requires_egress" {
   expect_failures = [terraform_data.input_checks]
 }
 
+run "rejects_an_empty_fleet_list" {
+  command = plan
+  variables {
+    fleets = []
+  }
+  expect_failures = [var.fleets]
+}
+
 run "rejects_unknown_capability" {
   command = plan
   variables {
@@ -991,6 +999,58 @@ run "rejects_fractional_http2_max_connections" {
   }
 
   expect_failures = [var.http2_max_connections]
+}
+
+run "default_http2_transport_memory_budget" {
+  command = plan
+
+  assert {
+    condition     = can(regex("(?s)\\[server\\.http2\\][^\\[]*transport_memory_budget = \"1GiB\"\n", output.gang_toml))
+    error_message = "The default HTTP/2 transport memory budget must render as 1GiB under [server.http2]."
+  }
+}
+
+run "custom_http2_transport_memory_budget" {
+  command = plan
+
+  variables {
+    http2_transport_memory_budget = "2GiB"
+  }
+
+  assert {
+    condition     = can(regex("(?s)\\[server\\.http2\\][^\\[]*transport_memory_budget = \"2GiB\"\n", output.gang_toml))
+    error_message = "A custom HTTP/2 transport memory budget must render under [server.http2]."
+  }
+}
+
+run "rejects_zero_http2_transport_memory_budget" {
+  command = plan
+
+  variables {
+    http2_transport_memory_budget = "0B"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
+}
+
+run "rejects_spaced_http2_transport_memory_budget" {
+  command = plan
+
+  variables {
+    http2_transport_memory_budget = "1 GiB"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
+}
+
+run "rejects_unitless_http2_transport_memory_budget" {
+  command = plan
+
+  variables {
+    http2_transport_memory_budget = "abc"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
 }
 
 run "rejects_bare_top_level_extra_config" {
@@ -2169,4 +2229,54 @@ run "invalid_release_tag" {
   command = plan
   variables { release_tag = "../bad" }
   expect_failures = [var.release_tag]
+}
+
+# The default fleets have two fleets of max_instances 4, so with http2_max_connections = 1 the
+# listeners can hold 1 + 6 * (8 + 2 cordons) = 61 connections of 65535 B: 3997635 B. Without the
+# cordons it would be 49 connections, 3211215 B; without the worker term, 65535 B.
+run "rejects_a_transport_budget_that_omits_the_worker_connections" {
+  command = plan
+
+  variables {
+    http2_max_connections         = 1
+    http2_transport_memory_budget = "65535B"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
+}
+
+run "rejects_a_transport_budget_that_omits_the_cordons" {
+  command = plan
+
+  variables {
+    http2_max_connections         = 1
+    http2_transport_memory_budget = "3600000B"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
+}
+
+run "accepts_the_exact_transport_budget_the_listeners_need" {
+  command = plan
+
+  variables {
+    http2_max_connections         = 1
+    http2_transport_memory_budget = "3997635B"
+  }
+
+  assert {
+    condition     = can(regex("(?s)\\[server\\.http2\\][^\\[]*transport_memory_budget = \"3997635B\"\n", output.gang_toml))
+    error_message = "The exact budget must render."
+  }
+}
+
+run "rejects_one_byte_less_than_the_transport_budget_the_listeners_need" {
+  command = plan
+
+  variables {
+    http2_max_connections         = 1
+    http2_transport_memory_budget = "3997634B"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
 }
