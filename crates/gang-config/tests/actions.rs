@@ -408,6 +408,36 @@ fn cpu_policy_rejects_invalid_watermarks() {
 }
 
 #[test]
+fn sustained_window_must_span_two_to_six_hundred_sample_intervals() {
+    let parse = |fields: &str| {
+        let text = format!("{CONFIG}\n[actions.cpu]\n{fields}\n");
+        text.parse::<gang_config::GangConfig<Plugins>>()
+    };
+    for fields in [
+        "sustained_window = \"1s\"",
+        "sustained_window = \"1999ms\"",
+        "sustained_window = \"601s\"",
+        "sample_interval = \"10s\"\nsustained_window = \"10s\"",
+    ] {
+        assert!(
+            matches!(
+                parse(fields),
+                Err(gang_config::ConfigError::SustainedWindowSamples { .. })
+            ),
+            "accepted {fields}"
+        );
+    }
+    for fields in [
+        "",
+        "sustained_window = \"2s\"",
+        "sustained_window = \"600s\"",
+        "sample_interval = \"250ms\"\nsustained_window = \"500ms\"",
+    ] {
+        assert!(parse(fields).is_ok(), "rejected {fields}");
+    }
+}
+
+#[test]
 fn fleet_resource_validation_names_the_fleet_setting_and_values() {
     for (section, key, value, capacity) in [
         (

@@ -22,6 +22,19 @@ pub enum ConfigError {
     #[error("invalid actions.cpu watermarks: {0}")]
     #[fix("adjust the CPU headroom and saturation watermarks")]
     InvalidCpuWatermarks(&'static str),
+    /// The sustained CPU window spans too few or too many samples.
+    #[error(
+        "actions.cpu.sustained_window {window:?} must span {min} to {max} samples of actions.cpu.sample_interval {sample_interval:?}",
+        min = crate::CpuTuning::MIN_WINDOW_SAMPLES,
+        max = crate::CpuTuning::MAX_WINDOW_SAMPLES,
+    )]
+    #[fix("adjust actions.cpu.sustained_window or actions.cpu.sample_interval")]
+    SustainedWindowSamples {
+        /// Configured trailing window.
+        window: Duration,
+        /// Configured CPU sampling interval.
+        sample_interval: Duration,
+    },
     /// The `gang.toml` text is not valid TOML or does not match the configuration schema;
     /// unknown backends and unknown fields are reported here with the accepted keys.
     #[error("invalid gang.toml")]
@@ -504,6 +517,10 @@ mod tests {
             ConfigError::StopTimeoutTooShort {
                 stop_timeout: Duration::from_mins(1),
                 attempt_budget: Duration::from_mins(1),
+            },
+            ConfigError::SustainedWindowSamples {
+                window: Duration::from_secs(1),
+                sample_interval: Duration::from_secs(1),
             },
             ConfigError::HandoverOutlastsCli {
                 window: Duration::from_secs(15),

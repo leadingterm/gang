@@ -103,13 +103,32 @@ pub struct CpuTuning {
     pub decay_window: NonZeroDuration,
     /// CPU sampling interval. Default: 1 second.
     pub sample_interval: NonZeroDuration,
-    /// Trailing window over which an attempt's mean CPU burn is learned as sustained use.
-    /// Default: 10 seconds.
+    /// Trailing window over which an attempt's mean CPU burn is learned as sustained use; it
+    /// spans [`Self::MIN_WINDOW_SAMPLES`] to [`Self::MAX_WINDOW_SAMPLES`] sample intervals, since
+    /// each attempt preallocates one slot per interval. Default: 10 seconds.
     pub sustained_window: NonZeroDuration,
     /// Minimum proportional increase for reporting live attempt usage. Default: 25.
     pub inflight_report_delta_percent: Percent,
     /// Maximum ratio of reserved to physical CPU when reclaiming. Default: 4.
     pub max_reclaimed_cpu_ratio: NonZeroU32,
+}
+
+impl CpuTuning {
+    /// Fewest sample intervals a sustained window may span: one interval is a single instant.
+    pub const MIN_WINDOW_SAMPLES: u32 = 2;
+    /// Most sample intervals a sustained window may span, bounding per-attempt memory.
+    pub const MAX_WINDOW_SAMPLES: u32 = 600;
+
+    /// Whether `sustained_window` spans [`Self::MIN_WINDOW_SAMPLES`] to
+    /// [`Self::MAX_WINDOW_SAMPLES`] sample intervals.
+    #[must_use]
+    pub fn sustained_window_in_range(&self) -> bool {
+        let window = self.sustained_window.get().as_nanos();
+        let interval = self.sample_interval.get().as_nanos();
+        let fewest = interval * u128::from(Self::MIN_WINDOW_SAMPLES);
+        let most = interval * u128::from(Self::MAX_WINDOW_SAMPLES);
+        (fewest..=most).contains(&window)
+    }
 }
 
 impl Default for CpuTuning {
