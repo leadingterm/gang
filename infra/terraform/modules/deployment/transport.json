@@ -1,4 +1,4 @@
 {
   "worker_connections_per_instance": 6,
-  "minimum_connection_charge_bytes": 131071
+  "minimum_window_bytes": 65535
 }

@@ -2220,27 +2220,52 @@ run "invalid_release_tag" {
   expect_failures = [var.release_tag]
 }
 
-run "rejects_http2_transport_memory_budget_below_the_listeners_minimum_charge" {
+# The default fleets have two fleets of max_instances 4, so with http2_max_connections = 1 the
+# listeners can hold 1 + 6 * (8 + 2 cordons) = 61 connections of 65535 B: 3997635 B. Without the
+# cordons it would be 49 connections, 3211215 B; without the worker term, 65535 B.
+run "rejects_a_transport_budget_that_omits_the_worker_connections" {
   command = plan
 
   variables {
-    http2_max_connections         = 4096
-    http2_transport_memory_budget = "256MiB"
+    http2_max_connections         = 1
+    http2_transport_memory_budget = "65535B"
   }
 
   expect_failures = [var.http2_transport_memory_budget]
 }
 
-run "accepts_an_http2_transport_memory_budget_that_funds_every_minimum_charge" {
+run "rejects_a_transport_budget_that_omits_the_cordons" {
   command = plan
 
   variables {
     http2_max_connections         = 1
-    http2_transport_memory_budget = "1GiB"
+    http2_transport_memory_budget = "3600000B"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
+}
+
+run "accepts_the_exact_transport_budget_the_listeners_need" {
+  command = plan
+
+  variables {
+    http2_max_connections         = 1
+    http2_transport_memory_budget = "3997635B"
   }
 
   assert {
-    condition     = can(regex("(?s)\\[server\\.http2\\][^\\[]*transport_memory_budget = \"1GiB\"\n", output.gang_toml))
-    error_message = "A budget that funds every connection's minimum charge must render."
+    condition     = can(regex("(?s)\\[server\\.http2\\][^\\[]*transport_memory_budget = \"3997635B\"\n", output.gang_toml))
+    error_message = "The exact budget must render."
   }
+}
+
+run "rejects_one_byte_less_than_the_transport_budget_the_listeners_need" {
+  command = plan
+
+  variables {
+    http2_max_connections         = 1
+    http2_transport_memory_budget = "3997634B"
+  }
+
+  expect_failures = [var.http2_transport_memory_budget]
 }

@@ -1875,7 +1875,7 @@ mod tests {
         let http2 = Http2Config {
             transport_memory_budget: NonZeroBytes::new(GangBytes::new(
                 u64::try_from(Http2Config::default().max_connections.get())?
-                    * gang_config::MIN_CONNECTION_CHARGE,
+                    * gang_config::MIN_RECEIVE_WINDOW,
             ))
             .ok_or("nonzero budget")?,
             ..Http2Config::default()
@@ -1896,9 +1896,9 @@ mod tests {
     #[test]
     fn terraform_transport_json_renders_the_constants() {
         let expected = format!(
-            "{{\n  \"worker_connections_per_instance\": {},\n  \"minimum_connection_charge_bytes\": {}\n}}\n",
+            "{{\n  \"worker_connections_per_instance\": {},\n  \"minimum_window_bytes\": {}\n}}\n",
             WORKER_GENERATIONS * WORKER_CONNECTIONS,
-            gang_config::MIN_CONNECTION_CHARGE,
+            gang_config::MIN_RECEIVE_WINDOW,
         );
         assert_eq!(
             include_str!("../../../infra/terraform/modules/deployment/transport.json"),

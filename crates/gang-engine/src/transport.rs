@@ -1,52 +1,44 @@
-//! The live ledger of the transport memory both controller listeners charge to their connections.
+//! The live ledger of the receive windows both controller listeners grant to their connections.
 //!
-//! hyper fixes a connection's buffers when it starts, so the ledger decides them at accept time.
-//! A connection is charged for the bytes its peer can make the controller hold: the receive window
-//! of unread request data, and the send buffers of its concurrent streams. Few connections get
-//! the whole cap; grants shrink as the budget fills, down to a minimum charge that every
-//! connection the listeners can hold keeps in reserve. A grant is fixed for the life of its
-//! connection and returned to the ledger when the connection is torn down, so the held bytes of
-//! open connections stay within `transport_memory_budget`; a connection being torn down can hold
-//! data until its tasks see the close.
+//! hyper fixes a connection's windows when it starts, so the ledger decides them at accept time.
+//! A connection is charged its receive window, the unread request bytes its peer can make the
+//! controller hold. Few connections get the whole cap; grants shrink as the budget fills, down to
+//! the minimum window that every connection the listeners can hold keeps in reserve. A grant is
+//! fixed for the life of its connection and returned to the ledger when the connection is torn
+//! down, so the windows of open connections stay within `transport_memory_budget`; a connection
+//! being torn down can hold data until its tasks see the close.
+//!
+//! What the controller sends is not charged here. A connection's send side is bounded per stream by
+//! the application: a send buffer of `STREAM_SEND_BUFFER` plus the body chunks hyper holds.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use gang_config::{
-    Http2BudgetError, Http2Config, MIN_CONNECTION_CHARGE, MIN_CONNECTION_STREAMS,
-    MIN_RECEIVE_WINDOW, STREAM_SEND_BUFFER,
-};
+use gang_config::{Http2BudgetError, Http2Config, MIN_RECEIVE_WINDOW};
 use gang_types::SaturatingInto;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram, Meter};
 use parking_lot::Mutex;
 
-use crate::refusals::Cause;
 use crate::serve::Listener;
 
-/// A grant is the minimum charge plus this fraction of the spare budget (spare is what the open
-/// grants and the minimum charges of the connections not yet open leave). At 1/32, with the
-/// default 1 GiB and 4696 connections to hold, the first connection is charged 13.8 MiB (a 12.2
-/// MiB window and 100 streams), the 40th 4.1 MiB and the 200th 0.15 MiB. A smaller fraction would
-/// shrink windows before real load; a larger one would let the earliest connections hold most of
-/// the budget.
+/// A grant is the minimum window plus this fraction of the spare budget (spare is what the open
+/// grants and the minimum windows of the connections not yet open leave). At 1/32, with the
+/// default 1 GiB and 4696 connections to hold, the first 14 connections get the 16 MiB cap and the
+/// 100th 1.1 MiB. A smaller fraction would shrink windows before real load; a larger one would let
+/// the earliest connections hold most of the budget.
 const HEADROOM_DIVISOR: u64 = 32;
 
 /// hyper's default `max_buf_size` for an HTTP/1.1 connection, 8 KiB plus 100 chunks of 4 KiB:
 /// the most an HTTP/1.1 connection of a large grant buffers.
 const HTTP1_BUFFER: u64 = 8192 + 4096 * 100;
 
-/// Receive-window and send-buffer bytes charged to open connections, and how many hold a grant.
+/// Receive-window bytes granted to open connections, and how many hold a grant.
 #[derive(Debug, Default)]
 struct Accounts {
-    charged: u64,
+    granted: u64,
     open: u64,
 }
-
-/// The budget cannot grant even the minimum charge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the transport budget cannot fund another connection")]
-pub(crate) struct Exhausted;
 
 /// The ledger both listeners of a controller draw on.
 struct Ledger {
@@ -54,9 +46,7 @@ struct Ledger {
     total: u64,
     /// `receive_window`, the largest window of one connection.
     window_cap: u64,
-    /// `max_concurrent_streams`, the most streams of one connection.
-    streams_cap: u64,
-    /// Connections the listeners can hold at once; each keeps the minimum charge in reserve until
+    /// Connections the listeners can hold at once; each keeps the minimum window in reserve until
     /// it opens.
     connections: u64,
     accounts: Arc<Mutex<Accounts>>,
@@ -80,133 +70,94 @@ impl Ledger {
         meter
             .u64_observable_gauge("gang.http2.transport.granted")
             .with_unit("By")
-            .with_callback(move |observer| observer.observe(observed.lock().charged, &[]))
+            .with_callback(move |observer| {
+                let granted = observed.lock().granted;
+                observer.observe(granted, &[]);
+            })
             .build();
         Ok(Self {
             total,
             window_cap: tuning.receive_window.as_units(),
-            streams_cap: u64::from(tuning.max_concurrent_streams.get()),
             connections: u64::try_from(connections.get()).unwrap_or(u64::MAX),
             accounts,
         })
     }
 
-    /// The most a connection is ever charged: the window cap and the streams cap's send buffers,
-    /// above the minimum charge.
-    fn largest_extra(&self) -> u64 {
-        let streams = self.streams_cap.saturating_sub(self.minimum_streams());
-        (self.window_cap - MIN_RECEIVE_WINDOW) + streams * STREAM_SEND_BUFFER
-    }
-
-    fn minimum_streams(&self) -> u64 {
-        MIN_CONNECTION_STREAMS.min(self.streams_cap)
-    }
-
-    /// Charges one new connection, to be returned when the grant is dropped.
-    fn grant(self: &Arc<Self>) -> Result<Grant, Exhausted> {
+    /// Grants one new connection its window, to be returned when the grant is dropped.
+    ///
+    /// Each listener opens at most its own limit of connections (`ListenerBudget::grant`), and the
+    /// ledger reserves the minimum window for every connection the listeners can still open, so
+    /// the spare budget is never negative.
+    fn grant(self: &Arc<Self>) -> Grant {
         let mut accounts = self.accounts.lock();
         let unopened = self
             .connections
             .saturating_sub(accounts.open.saturating_add(1));
         let reserved = accounts
-            .charged
-            .saturating_add(unopened.saturating_mul(MIN_CONNECTION_CHARGE));
+            .granted
+            .saturating_add(unopened.saturating_mul(MIN_RECEIVE_WINDOW));
         let spare = self
             .total
             .saturating_sub(reserved)
-            .checked_sub(MIN_CONNECTION_CHARGE)
-            .ok_or(Exhausted)?;
-        let extra = (spare / HEADROOM_DIVISOR).min(self.largest_extra());
-        let split = Split::of(
-            extra,
-            self.window_cap,
-            self.streams_cap,
-            self.minimum_streams(),
-        );
-        accounts.charged += split.charge();
+            .saturating_sub(MIN_RECEIVE_WINDOW);
+        let extra = (spare / HEADROOM_DIVISOR).min(self.window_cap - MIN_RECEIVE_WINDOW);
+        let window = MIN_RECEIVE_WINDOW + extra;
+        accounts.granted += window;
         accounts.open += 1;
-        Ok(Grant {
-            split,
-            ledger: Arc::clone(self),
-        })
-    }
-}
-
-/// How the extra bytes above the minimum charge are divided: half buy streams until the cap, and
-/// the rest widens the receive window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Split {
-    window: u64,
-    streams: u64,
-}
-
-impl Split {
-    fn of(extra: u64, window_cap: u64, streams_cap: u64, minimum_streams: u64) -> Self {
-        let more_streams = (streams_cap - minimum_streams).min(extra / (2 * STREAM_SEND_BUFFER));
-        let window =
-            (MIN_RECEIVE_WINDOW + extra - more_streams * STREAM_SEND_BUFFER).min(window_cap);
-        Self {
+        Grant {
             window,
-            streams: minimum_streams + more_streams,
+            ledger: Arc::clone(self),
+            open: None,
         }
     }
-
-    fn charge(self) -> u64 {
-        self.window + self.streams * STREAM_SEND_BUFFER
-    }
 }
 
-/// The charge of one connection; returns its bytes to the ledger on drop.
+/// The window of one connection; returns its bytes to the ledger, and its place to its listener,
+/// on drop.
 pub(crate) struct Grant {
-    split: Split,
+    window: u64,
     ledger: Arc<Ledger>,
+    open: Option<Arc<Mutex<usize>>>,
 }
 
 impl Grant {
     /// The connection and stream receive window, in the range HTTP/2 allows.
     pub(crate) fn window(&self) -> u32 {
-        self.split.window.saturating_into()
-    }
-
-    /// The most concurrent streams the connection runs.
-    pub(crate) fn streams(&self) -> u32 {
-        self.split.streams.saturating_into()
+        self.window.saturating_into()
     }
 
     /// The send buffer of each stream, the same for every connection.
     pub(crate) fn send_buffer() -> usize {
-        STREAM_SEND_BUFFER.saturating_into()
+        gang_config::STREAM_SEND_BUFFER.saturating_into()
     }
 
     /// The most an HTTP/1.1 connection buffers for reading and, separately, for writing: half its
-    /// charge, at most hyper's default. Never below hyper's minimum of 8192.
+    /// window, at most hyper's default. Never below hyper's minimum of 8192.
     pub(crate) fn http1_buffer(&self) -> usize {
-        (self.split.charge() / 2)
-            .min(HTTP1_BUFFER)
-            .saturating_into()
-    }
-
-    /// The bytes this connection is charged.
-    #[cfg(test)]
-    pub(crate) fn charge(&self) -> u64 {
-        self.split.charge()
+        (self.window / 2).min(HTTP1_BUFFER).saturating_into()
     }
 }
 
 impl Drop for Grant {
     fn drop(&mut self) {
         let mut accounts = self.ledger.accounts.lock();
-        accounts.charged = accounts.charged.saturating_sub(self.split.charge());
+        accounts.granted = accounts.granted.saturating_sub(self.window);
         accounts.open = accounts.open.saturating_sub(1);
+        drop(accounts);
+        if let Some(open) = &self.open {
+            let mut open = open.lock();
+            *open = open.saturating_sub(1);
+        }
     }
 }
 
-/// One listener's share of the ledger: it grants connections their charge, and carries the
-/// listener's connection limit, so that the ledger and the listener cannot disagree on it.
+/// One listener's share of the ledger: it grants connections their windows, and enforces the
+/// listener's own connection limit, so that the ledger's reserve cannot be exceeded.
 pub(crate) struct ListenerBudget {
     ledger: Arc<Ledger>,
     listener: Listener,
     max_connections: NonZeroUsize,
+    open: Arc<Mutex<usize>>,
     refused: Counter<u64>,
     windows: Histogram<u64>,
     attributes: [KeyValue; 1],
@@ -218,7 +169,7 @@ impl ListenerBudget {
     ///
     /// # Errors
     ///
-    /// [`Http2BudgetError::TooSmall`] if the budget cannot fund the minimum charge of every
+    /// [`Http2BudgetError::TooSmall`] if the budget cannot fund the minimum window of every
     /// connection the two listeners can hold.
     pub(crate) fn controller(
         tuning: &Http2Config,
@@ -241,7 +192,7 @@ impl ListenerBudget {
     ///
     /// # Errors
     ///
-    /// [`Http2BudgetError::TooSmall`] if the budget cannot fund the minimum charge of every
+    /// [`Http2BudgetError::TooSmall`] if the budget cannot fund the minimum window of every
     /// connection the listener can hold.
     pub(crate) fn alone(
         tuning: &Http2Config,
@@ -263,6 +214,7 @@ impl ListenerBudget {
             ledger: Arc::clone(ledger),
             listener,
             max_connections,
+            open: Arc::new(Mutex::new(0)),
             refused: meter.u64_counter("gang.http2.connections.refused").build(),
             windows: meter
                 .u64_histogram("gang.http2.receive_window")
@@ -283,47 +235,45 @@ impl ListenerBudget {
         self.max_connections
     }
 
-    /// Charges one new connection.
-    ///
-    /// The unopened connections' minimum charges are in reserve, so this fails only if more
-    /// connections open than the listeners' limits allow.
-    ///
-    /// # Errors
-    ///
-    /// [`Exhausted`] if less than the minimum charge is left.
-    pub(crate) fn grant(&self) -> Result<Grant, Exhausted> {
-        let grant = self.ledger.grant()?;
-        self.windows
-            .record(u64::from(grant.window()), &self.attributes);
-        Ok(grant)
+    /// Grants one new connection its window, or `None` when the listener already holds its
+    /// limit.
+    pub(crate) fn grant(&self) -> Option<Grant> {
+        {
+            let mut open = self.open.lock();
+            if *open >= self.max_connections.get() {
+                return None;
+            }
+            *open += 1;
+        }
+        let mut grant = self.ledger.grant();
+        grant.open = Some(Arc::clone(&self.open));
+        self.windows.record(grant.window, &self.attributes);
+        Some(grant)
     }
 
-    /// Counts a refused connection.
-    pub(crate) fn refused(&self, cause: Cause) {
-        let attributes = [
-            self.attributes[0].clone(),
-            KeyValue::new("reason", cause.label()),
-        ];
+    /// Counts a connection refused at the listener's limit.
+    pub(crate) fn refused(&self) {
+        let attributes = [self.attributes[0].clone(), KeyValue::new("reason", "limit")];
         self.refused.add(1, &attributes);
     }
 
-    /// Bytes charged to open connections.
+    /// Bytes granted to open connections.
     #[cfg(test)]
-    pub(crate) fn charged(&self) -> u64 {
-        self.ledger.accounts.lock().charged
+    pub(crate) fn granted(&self) -> u64 {
+        self.ledger.accounts.lock().granted
     }
 }
 
-/// Histogram boundaries from the minimum window to `cap`, doubling.
+/// Histogram boundaries from the minimum window up, doubling while at most half of `cap`, so the
+/// last bucket is the one above the final boundary and spans at least half the range up to `cap`.
 fn window_buckets(cap: u64) -> Vec<f64> {
     let as_float = |bytes: u64| f64::from(u32::try_from(bytes).unwrap_or(u32::MAX));
     let mut bounds = Vec::new();
     let mut bound = MIN_RECEIVE_WINDOW;
-    while bound < cap {
+    while bound <= cap / 2 {
         bounds.push(as_float(bound));
         bound = bound.saturating_mul(2);
     }
-    bounds.push(as_float(cap));
     bounds
 }
 
@@ -335,7 +285,6 @@ mod tests {
     use crate::probe::Probe;
 
     const MIB: u64 = 1024 * 1024;
-    const STREAM_BUFFER: u64 = STREAM_SEND_BUFFER;
 
     fn tuning(budget: u64) -> Http2Config {
         Http2Config {
@@ -353,47 +302,17 @@ mod tests {
             connections,
             &Probe::new().meter(),
         )
-        .expect("budget funds the minimum charges")
+        .expect("budget funds the minimum windows")
     }
 
     #[test]
-    fn a_connection_among_few_gets_the_largest_useful_charge() {
+    fn a_connection_among_few_gets_the_receive_window_cap() {
         let budget = alone(1024 * MIB, 16);
         let grant = budget.grant().expect("first connection");
-        let defaults = Http2Config::default();
         assert_eq!(
             u64::from(grant.window()),
-            defaults.receive_window.as_units()
+            Http2Config::default().receive_window.as_units()
         );
-        assert_eq!(grant.streams(), defaults.max_concurrent_streams.get());
-    }
-
-    #[test]
-    fn the_minimum_charge_runs_the_minimum_streams_with_the_minimum_window() {
-        let split = Split::of(0, 16 * MIB, 100, MIN_CONNECTION_STREAMS);
-        assert_eq!(split.window, MIN_RECEIVE_WINDOW);
-        assert_eq!(split.streams, MIN_CONNECTION_STREAMS);
-        assert_eq!(split.charge(), MIN_CONNECTION_CHARGE);
-    }
-
-    #[test]
-    fn extra_bytes_buy_streams_until_the_cap_and_then_widen_the_window() {
-        let cap = 16 * MIB;
-        let more = Split::of(100 * STREAM_BUFFER, cap, 100, MIN_CONNECTION_STREAMS);
-        assert_eq!(more.streams, MIN_CONNECTION_STREAMS + 50);
-        assert_eq!(
-            more.window,
-            MIN_RECEIVE_WINDOW + 100 * STREAM_BUFFER - 50 * STREAM_BUFFER
-        );
-        let most = Split::of(u64::MAX / 4, cap, 100, MIN_CONNECTION_STREAMS);
-        assert_eq!(most.streams, 100);
-        assert_eq!(most.window, cap);
-    }
-
-    #[test]
-    fn a_stream_cap_below_the_minimum_runs_that_many_streams() {
-        let split = Split::of(10 * MIB, 16 * MIB, 2, 2);
-        assert_eq!(split.streams, 2);
     }
 
     #[test]
@@ -404,20 +323,24 @@ mod tests {
         let grants: Vec<Grant> = (0..CONNECTIONS)
             .map(|_| budget.grant().expect("every connection keeps its minimum"))
             .collect();
-        let charges: Vec<u64> = grants.iter().map(Grant::charge).collect();
+        let windows: Vec<u64> = grants.iter().map(|grant| grant.window).collect();
         assert!(
-            charges.windows(2).all(|pair| pair[0] >= pair[1]),
-            "{charges:?}"
+            windows.windows(2).all(|pair| pair[0] >= pair[1]),
+            "{windows:?}"
         );
-        assert!(charges[0] > 15 * MIB, "first charge {}", charges[0]);
-        assert!(charges[CONNECTIONS - 1] < charges[0] / 10, "{charges:?}");
-        let sum = charges.iter().sum::<u64>();
-        assert!(sum <= total, "charged {sum} of {total}");
-        assert_eq!(budget.charged(), sum);
+        assert!(windows[0] > 15 * MIB, "first window {}", windows[0]);
+        assert!(
+            windows[CONNECTIONS - 1] < windows[0] / 10,
+            "last window {}",
+            windows[CONNECTIONS - 1]
+        );
+        let sum = windows.iter().sum::<u64>();
+        assert!(sum <= total, "granted {sum} of {total}");
+        assert_eq!(budget.granted(), sum);
     }
 
     #[test]
-    fn forty_live_connections_of_the_default_budget_keep_large_windows() {
+    fn the_default_budget_gives_live_connections_large_windows() {
         let (public, _worker) = ListenerBudget::controller(
             &Http2Config::default(),
             NonZeroUsize::new(4096).expect("nonzero"),
@@ -425,67 +348,101 @@ mod tests {
             &Probe::new().meter(),
         )
         .expect("the defaults fit");
-        let grants: Vec<Grant> = (0..40).map(|_| public.grant().expect("grant")).collect();
-        let smallest = grants.iter().map(|grant| u64::from(grant.window())).min();
-        assert!(
-            smallest.is_some_and(|window| window >= 2 * MIB),
-            "smallest of forty windows: {smallest:?}"
-        );
+        let grants: Vec<Grant> = (0..100).map(|_| public.grant().expect("grant")).collect();
+        let window = |index: usize| grants[index].window;
+        assert_eq!(window(0), 16 * MIB);
+        assert!(window(39) > 7 * MIB, "40th window {}", window(39));
+        assert!(window(99) > MIB, "100th window {}", window(99));
     }
 
     #[test]
     fn closing_connections_returns_their_budget() {
         let budget = alone(512 * MIB, 256);
         let held: Vec<Grant> = (0..256).map(|_| budget.grant().expect("grant")).collect();
-        let last = held.last().map(|grant| u64::from(grant.window()));
-        assert!(
-            last.is_some_and(|window| window < MIB),
-            "last window {last:?}"
-        );
+        let last = held.last().map(|grant| grant.window);
+        assert!(last.is_some_and(|window| window < MIB), "last {last:?}");
         drop(held);
-        assert_eq!(budget.charged(), 0);
+        assert_eq!(budget.granted(), 0);
         let grant = budget.grant().expect("budget is free again");
-        assert!(grant.charge() > 15 * MIB, "charge {}", grant.charge());
+        assert!(grant.window > 15 * MIB, "window {}", grant.window);
     }
 
     #[test]
-    fn a_connection_beyond_the_listeners_limit_is_exhausted_and_a_closed_one_makes_room() {
-        let budget = alone(2 * MIN_CONNECTION_CHARGE, 2);
+    fn a_listener_grants_no_more_connections_than_its_limit_and_a_closed_one_makes_room() {
+        let budget = alone(2 * MIN_RECEIVE_WINDOW, 2);
         let first = budget.grant().expect("first minimum");
         let second = budget.grant().expect("second minimum");
-        assert_eq!(first.charge(), MIN_CONNECTION_CHARGE);
-        assert_eq!(second.charge(), MIN_CONNECTION_CHARGE);
-        assert_eq!(budget.grant().err(), Some(Exhausted));
+        assert_eq!(first.window, MIN_RECEIVE_WINDOW);
+        assert_eq!(second.window, MIN_RECEIVE_WINDOW);
+        assert!(
+            budget.grant().is_none(),
+            "a third connection exceeds the limit"
+        );
         drop(first);
-        let third = budget.grant().expect("the freed minimum");
-        assert_eq!(third.charge(), MIN_CONNECTION_CHARGE);
+        let third = budget.grant().expect("the freed place");
+        assert_eq!(third.window, MIN_RECEIVE_WINDOW);
     }
 
     #[test]
-    fn every_connection_the_listener_can_hold_keeps_its_minimum_charge() {
+    fn every_connection_the_listener_can_hold_keeps_its_minimum_window() {
         const CONNECTIONS: usize = 400;
-        let budget = alone(CONNECTIONS as u64 * MIN_CONNECTION_CHARGE, CONNECTIONS);
+        let budget = alone(CONNECTIONS as u64 * MIN_RECEIVE_WINDOW, CONNECTIONS);
         let grants: Vec<Grant> = (0..CONNECTIONS)
             .map(|_| budget.grant().expect("every connection keeps its minimum"))
             .collect();
         assert!(
             grants
                 .iter()
-                .all(|grant| grant.charge() == MIN_CONNECTION_CHARGE),
-            "a connection took the minimum charge of one not yet open"
+                .all(|grant| grant.window == MIN_RECEIVE_WINDOW),
+            "a connection took the minimum window of one not yet open"
+        );
+    }
+
+    #[test]
+    fn one_listener_cannot_take_the_other_listeners_minimum_windows() {
+        let tight = 100 * MIN_RECEIVE_WINDOW + MIB;
+        let (public, worker) = ListenerBudget::controller(
+            &tuning(tight),
+            NonZeroUsize::new(60).expect("nonzero"),
+            NonZeroUsize::new(40).expect("nonzero"),
+            &Probe::new().meter(),
+        )
+        .expect("fits");
+        let public_grants: Vec<Grant> = (0..60).map(|_| public.grant().expect("public")).collect();
+        let worker_grants: Vec<Grant> = (0..40).map(|_| worker.grant().expect("worker")).collect();
+        assert_eq!(public.granted(), worker.granted());
+        let granted: u64 = public_grants
+            .iter()
+            .chain(&worker_grants)
+            .map(|grant| grant.window)
+            .sum();
+        assert!(granted <= tight, "granted {granted} of {tight}");
+        assert!(
+            worker_grants
+                .iter()
+                .all(|grant| grant.window >= MIN_RECEIVE_WINDOW)
         );
     }
 
     #[test]
     fn a_budget_that_cannot_fund_every_connection_is_rejected_at_construction() {
-        let tuning = tuning(MIN_CONNECTION_CHARGE * 4 - 1);
         let rejected = ListenerBudget::alone(
-            &tuning,
+            &tuning(MIN_RECEIVE_WINDOW * 4 - 1),
             Listener::Worker,
             NonZeroUsize::new(4).expect("nonzero"),
             &Probe::new().meter(),
         );
         assert!(matches!(rejected, Err(Http2BudgetError::TooSmall { .. })));
+    }
+
+    #[test]
+    fn http1_buffers_are_half_the_window_up_to_hypers_default() {
+        let budget = alone(1024 * MIB, 16);
+        let large = budget.grant().expect("grant");
+        assert_eq!(large.http1_buffer(), 417_792);
+        let tight = alone(MIN_RECEIVE_WINDOW, 1);
+        let minimum = tight.grant().expect("grant");
+        assert_eq!(minimum.http1_buffer(), 32_767);
     }
 
     #[test]
@@ -507,7 +464,7 @@ mod tests {
             );
             assert_eq!(
                 probe.gauge("gang.http2.transport.granted"),
-                Some(grant.charge())
+                Some(grant.window)
             );
         }
         drop(grant);
@@ -525,14 +482,11 @@ mod tests {
             &probe.meter(),
         )
         .expect("fits");
-        budget.refused(Cause::Memory);
-        budget.refused(Cause::Limit(budget.max_connections()));
-        budget.refused(Cause::Limit(budget.max_connections()));
+        budget.refused();
+        budget.refused();
         probe.collect();
-        let memory = [("listener", "worker"), ("reason", "memory")];
-        let limit = [("listener", "worker"), ("reason", "limit")];
-        assert_eq!(probe.counter("gang.http2.connections.refused", &memory), 1);
-        assert_eq!(probe.counter("gang.http2.connections.refused", &limit), 2);
+        let labels = [("listener", "worker"), ("reason", "limit")];
+        assert_eq!(probe.counter("gang.http2.connections.refused", &labels), 2);
     }
 
     #[test]
@@ -554,11 +508,15 @@ mod tests {
     }
 
     #[test]
-    fn window_buckets_run_from_the_minimum_window_to_the_cap() {
+    fn window_buckets_double_from_the_minimum_window_and_leave_the_top_half_to_the_last_bucket() {
         let buckets = window_buckets(16 * MIB);
         assert_eq!(buckets.first(), Some(&65_535.0));
-        assert_eq!(buckets.last(), Some(&16_777_216.0));
-        assert!(buckets.windows(2).all(|pair| pair[0] < pair[1]));
-        assert_eq!(window_buckets(MIN_RECEIVE_WINDOW), vec![65_535.0]);
+        assert_eq!(buckets.last(), Some(&8_388_480.0));
+        assert!(
+            buckets
+                .windows(2)
+                .all(|pair| (pair[1] / pair[0] - 2.0).abs() < 1e-9)
+        );
+        assert!(window_buckets(MIN_RECEIVE_WINDOW).is_empty());
     }
 }
