@@ -17,7 +17,7 @@ use gang_types::ActionResources;
 
 use crate::backfill::{Backfill, BackfillKind};
 use crate::ledger::WorkerLedger;
-use crate::operations::{Operation, OperationKey, OperationStage, Operations};
+use crate::operations::{Now, Operation, OperationKey, OperationStage, Operations};
 use crate::pending::Block;
 use crate::qos;
 use crate::queue::{HeadroomRelease, OperationQueue, QueueKey};
@@ -34,6 +34,8 @@ pub struct PlacedAssignment {
     pub reservation: ActionResources,
     /// Priority of the operation at dispatch time.
     pub priority: i32,
+    /// Queue entry of the operation this assignment consumes; a later requeue does not change it.
+    pub queued_at: Now,
     /// Out-of-band `cgroup` v2 `cpu.weight` for this attempt.
     pub cpu_weight: gang_types::CpuWeight,
     /// Whether this attempt's CPU reservation is protected from reclamation.
@@ -519,6 +521,7 @@ fn commit_operation(
     let op = operations.get(op_key)?;
     let reservation = op.reservation;
     let priority = op.priority;
+    let queued_at = op.queued_at;
     let cpu_weight = op.cpu_weight;
     let tier = qos::classify(priority);
     let guaranteed = protects_cpu(op);
@@ -549,6 +552,7 @@ fn commit_operation(
         worker: worker_key,
         reservation,
         priority,
+        queued_at,
         cpu_weight,
         guaranteed,
         assign_seq,
@@ -763,7 +767,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::operations::{AdmitOutcome, NewOperation, Now, canonical_platform_key};
+    use crate::operations::{AdmitOutcome, NewOperation, canonical_platform_key};
     use crate::workers::WorkerRegistration;
 
     fn now(secs: u64) -> Now {
