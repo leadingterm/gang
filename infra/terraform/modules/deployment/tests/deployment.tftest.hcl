@@ -1194,6 +1194,21 @@ run "fallback_fleet_gets_an_on_demand_twin" {
   }
 
   assert {
+    condition = alltrue([
+      for fleet in ["gang-worker-x86-64", "gang-worker-aarch64"] :
+      output.worker_rollout_alarms["${fleet}/generation_unknown"].name == "gang-${fleet}-worker-rollout-generation_unknown" &&
+      output.worker_rollout_alarms["${fleet}/generation_unknown"].arn == aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].arn &&
+      aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].metric_name == "gang.control.worker.rollout_generation_known" &&
+      jsonencode(aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].dimensions) == jsonencode({ fleet = fleet }) &&
+      aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].statistic == "Maximum" &&
+      aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].comparison_operator == "LessThanThreshold" &&
+      aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].threshold == 1 &&
+      aws_cloudwatch_metric_alarm.worker_rollout_generation[fleet].treat_missing_data == "breaching"
+    ])
+    error_message = "Each fleet needs a routable alarm for a rollout generation that stays unknown."
+  }
+
+  assert {
     condition     = toset(jsondecode(aws_cloudwatch_event_rule.fleet[0].event_pattern).detail.AutoScalingGroupName) == toset(output.asg_names)
     error_message = "The fleet rule must include exactly the managed primary and fallback ASGs."
   }

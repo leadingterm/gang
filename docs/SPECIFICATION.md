@@ -1201,7 +1201,7 @@ When `health_listen` is configured, every controller binds the plaintext health 
   - The limits plugin is prepared when configured.
   - The worker's declared `disk_per_instance` is the ledger value the scheduler packs against; the worker verifies at start that its scratch volume can hold it (see Disk limits), and the disk guard checks real free space per action.
 - **Fast CAS admission.** A cold resident fetch reserves logical bytes before issuing its upstream GET. Indexed bytes plus outstanding reservations cannot exceed each store’s budget. Verified publication converts a reservation to residency; cancellation, failure or purge releases it. Purge revokes matching reservations before poisoning flights, and an older transfer cannot publish or release a replacement’s reservation. Concurrent readers of a key on one worker share one GET whether the backing becomes resident or transient. An eager reader can promote a verified transient on the same inode once logical capacity is available, without another GET. Direct streams read verified leases; private eager copies charge the attempt until retirement. If scratch has no room, the store first evicts unpinned objects and then wakes on capacity changes until `[worker] scratch_wait` (default `100ms`) on the worker’s injected clock. An expired wait returns a retryable worker storage failure without issuing the GET. Uploads do not wait for scratch.
-  OpenTelemetry observes `gang.worker.cas.reserved_bytes` as the sum of reservations across live stores, and `gang.worker.cas.reservation_failures` as a cumulative counter with reason `oversized`, `resident_full` (pins or reservations), `key_reserved` (same-key reservation), `scratch_full` (fetch refusal), or `upload_scratch_full` (immediate upload refusal).
+  OpenTelemetry observes `gang.worker.cas.reserved_bytes` as the sum of reservations across live stores, and counts each refusal once, when it happens, in the counter `gang.worker.cas.reservation_refusals` (read with `Sum`) with reason `oversized`, `resident_full` (pins or reservations), `key_reserved` (same-key reservation), `scratch_full` (fetch refusal), or `upload_scratch_full` (immediate upload refusal).
 - **Generations.** The worker runs in generations until it ends:
   - With identity providers configured, each generation obtains the proof from the provisioner's workload credential and enrolls through the `Enroller`. The real enroller calls `POST /v1/certificates`, pinned to `[server] ca_pin`; the answer carries the certificate and `caCertificate`, the certificate of its authority, which the worker trusts for the worker listener. `[worker] enrollment_request_timeout` (default `10s`) and `enrollment_max_response_size` (default `1MiB`) bound the worker's server requests and responses, including the server-only CA fetch. It writes the certificate, the key (mode `0600`), and the CA atomically into `identity/<generation>/`, then runs the embedded worker with those files. First-enrollment refusals `429` and `503` are transient: retry after `Retry-After` when provided, otherwise after `[worker] enrollment_retry_interval`, only while the retry can start by `[worker] enrollment_deadline`. Any other first-enrollment failure ends the worker. A certificate issued already expired is refused (`WorkerError::ExpiredCertificate`).
   - Under `[authentication.workers.none]`, no enrollment takes place: a `grpc` worker endpoint uses plain gRPC, and `grpcs` uses server-only TLS. With `[server] ca_pin` set, the public `endpoint` is required and the worker verifies the server with the CA published by `GET /v1/server`; the server must advertise its CA (`ServerCaError::Missing` otherwise). Only an unpinned worker falls back to system roots. The CA is fetched, and a `ca_pin = "signer"` pin read from the signer's public key, only once the node serves (see Parked). Under `endpoint_trust = "system"` the server advertises no CA, so this combination is rejected at parse.
@@ -1222,9 +1222,11 @@ collects once more after a graceful service exit. A forced process kill does not
 module sets it to `Gang/<deployment>` and exposes the interval as `gang_settings.metrics_interval`.
 Use distinct namespaces for deployments in the same AWS account and region.
 Each series is written as a raw CloudWatch Embedded Metric Format (EMF) JSON line to stderr,
-independently of `GANG_LOG`. Monotonic delta sums and histograms report changes since the
-preceding collection (or since process start for the first sample). Gauges report the last
-value observed in the interval; non-monotonic and cumulative sums are also gauge samples.
+independently of `GANG_LOG`. Counters and histograms report changes since the preceding
+collection (or since process start for the first sample) and are exported as CloudWatch
+`counter` and `histogram` aggregations. Gauges and up-down counters are level samples: each is
+re-exported every collection with its last value, including one that was recorded once or only
+on change, until the process exits.
 Cache admission gauges sample both pools and the shared byte budget on every collection.
 An absent headroom gauge sample is missing data, not zero.
 
@@ -1235,6 +1237,7 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.scheduler.headroom.holds` | Counter | Count | `tier`, `result` | Headroom hold transitions, by priority tier and transition outcome. |
 | `gang.scheduler.headroom.held_workers` | Gauge | Count | `fleet`, `tier` | Workers pinned to a queue head; zero or one per fleet and tier. |
 | `gang.scheduler.headroom.age` | Gauge | Seconds | `fleet`, `tier` | Age of a fleet and tier's active hold, or zero when none is held. |
+| `gang.scheduler.backfill.assignments` | Counter | Count | `kind` | Backfill assignments: `extra` or `speculative`. |
 | `gang.cache.admission.permit_limit` | Gauge | Count | `class` | Serving slots in the `unary` or `streaming` cache pool. |
 | `gang.cache.admission.waiters` | Gauge | Count | `class` | Queued requests waiting for a serving slot. |
 | `gang.cache.admission.permits_in_use` | Gauge | Count | `class` | Requests holding a serving slot. |
@@ -1252,17 +1255,27 @@ An absent headroom gauge sample is missing data, not zero.
 | `gang.control.worker.retirements` | Counter | Count | `reason` | Committed voluntary retirements by approval path (`ack` or `legacy`). |
 | `gang.control.worker.losses` | Counter | Count | `reason` | Committed replacements for `provider_dead`, `spot_interruption`, or `never_registered`. |
 | `gang.control.worker.stranded_capacity` | Counter | Instance-seconds | `reason` | Time sampled between fresh observations of still-attached `provider_dead` or `never_registered` members after replacement is authorized. Missing observations and term changes are not extrapolated. |
-| `gang.control.worker.rollout_stalled` | Gauge | Count | `fleet`, `reason` | One for each reported stall: `drain_stalled`, `unbound_worker`, `removal_stalled`, `rollout_deadline`, or `surge_disabled`; zero when evaluated but clear. Unknown generation leaves `rollout_deadline` and `surge_disabled` samples absent; their CloudWatch alarms treat missing data as unknown (`INSUFFICIENT_DATA` without recent observations), not healthy. Per-instance stalls remain observable; the EMF `instance` property identifies the member. The module exports alarm names and ARNs in `worker_rollout_alarms`; the calling deployment owns notifications. |
+| `gang.control.worker.rollout_stalled` | Gauge | Count | `fleet`, `reason` | For `drain_stalled`, `unbound_worker`, and `removal_stalled`, the number of the fleet's instances currently stalled for that reason; for `rollout_deadline` and `surge_disabled`, one while the fleet's rollout is stalled for that reason. Zero when evaluated but clear; each alarm fires on a value above zero. There is one series per fleet and reason. The controller logs a reason's stalled instance IDs whenever they change, and when they clear. `rollout_deadline` and `surge_disabled` are evaluated only while the fleet's generation is known; their values are meaningful only while `gang.control.worker.rollout_generation_known` is one, and that metric is the unknown-generation signal. The module exports alarm names and ARNs in `worker_rollout_alarms`; the calling deployment owns notifications. |
+| `gang.control.worker.rollout_generation_known` | Gauge | Count | `fleet` | One when the pass evaluated the fleet's target generation, zero when it was unknown (no target generation or a member of undeterminable generation) or the pass failed before evaluating the fleet. Recorded for every fleet on every rollout pass. The `generation_unknown` alarm fires when it stays zero for a whole minute, and treats missing data as breaching so a controller that stops reporting alarms instead of sitting at `INSUFFICIENT_DATA`. |
 | `gang.control.worker.lifecycle_decode_failures` | Counter | Count | — | Undecodable worker lifecycle records encountered while scanning committed retirements. |
 | `gang.control.worker.unbound_sessions` | Counter | Count | — | Admitted sessions without a certificate-bound instance; they may serve but cannot approve retirement. |
 | `gang.control.worker.identity_mismatches` | Counter | Count | `reason` | Invalid certificate instance proof during registration (`register`) or identity disagreement with authoritative fleet inventory (`provider`). |
 | `gang.leadership.renewal_misses` | Counter | Count | `reason` | Renewal intervals exhausted without renewing the lease, after bounded retries. |
 | `gang.leadership.renewal_miss_streak` | Gauge | Count | — | Consecutive missed renewal intervals; resets on renewal or when a new term starts. |
 
-The exporter accepts bounded dimensions only (configured fleet names and fixed
-enumerations); it does not export series with per-worker or per-operation IDs. If the SDK
-combines series at its cardinality limit, the combined series has only `overflow=true`.
-The exporter counts rejected series and warns once per instrument per process.
+Dimensions are an allowlist of bounded label keys declared once in the exporter: `action`,
+`class`, `fleet`, `helper`, `kind`, `outcome`, `reason`, `resource`, `result`, `role`, and
+`tier`. Each is a fixed enumeration or a configured fleet name, so no series carries a
+per-worker, per-instance or per-operation dimension; adding a key is a reviewed change. Every
+other label, including `instance` and identity keys such as `worker` or `operation`, is written
+as an EMF property: it is searchable in Logs Insights, is not a dimension, and never causes its
+series to be dropped. A dimension value must be a non-empty string of at most 1024 bytes, and a
+property value must render as such text; otherwise the series is dropped. A label named like a
+key the record writes itself (`_aws`, `aggregation`, `overflow`, `Timestamp`, or the metric's
+name) is skipped, with a warning once per instrument per process, and the series is kept. If
+the SDK combines series at its cardinality limit, the combined series has only `overflow=true`.
+The exporter counts rejected series (`gang.metrics.export.dropped`) and warns once per
+instrument per process.
 A histogram exports one metric, with an ADOT-compatible `Values`/`Counts` value set and
 `Min`, `Max`, `Sum`, and `Count`. The values are occupied bucket upper bounds clamped to
 the observed range (the observed maximum for the overflow bucket). Cache hold bounds are 1, 5, 10, 25, 50,
