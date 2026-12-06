@@ -1,6 +1,6 @@
 ### Fixed
 
-- Bound the HTTP/2 receive windows of the controller's listeners by `[server.http2] transport_memory_budget` (default `1GiB`). Each connection is granted its window when it is accepted, from a budget shared by the public and worker listeners, and returns it when it closes; few connections get the 16 MiB `receive_window` cap and windows shrink only as connections accumulate. Each stream's send buffer is 16 KiB, and a keepalive timeout closes a peer that stops reading. Refusals are counted with `reason="limit"`, and `gang.http2.receive_window`, `gang.http2.transport.granted` and `gang.http2.transport.budget` report the grants.
+- Bound the HTTP/2 receive windows of the controller's listeners by `[server.http2] transport_memory_budget` (default `1GiB`). Each connection is granted its window when it is accepted, from a budget shared by the public and worker listeners, and returns it when it closes; few connections get the 16 MiB `receive_window` cap and windows shrink only as connections accumulate. Each stream's send buffer is 16 KiB, which bounds what a peer that stops reading can make the controller queue per stream; hyper's keepalive does not close such a peer (see the TCP user timeout change). Refusals are counted with `reason="limit"`, and `gang.http2.receive_window`, `gang.http2.transport.granted` and `gang.http2.transport.budget` report the grants.
 
 ### Upgrade notes
 

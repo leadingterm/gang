@@ -88,7 +88,7 @@ impl Ledger {
     /// Each listener opens at most its own limit of connections (`ListenerBudget::grant`), and the
     /// ledger reserves the minimum window for every connection the listeners can still open, so
     /// the spare budget is never negative.
-    fn grant(self: &Arc<Self>) -> Grant {
+    fn grant(self: &Arc<Self>, listener_open: Arc<Mutex<usize>>) -> Grant {
         let mut accounts = self.accounts.lock();
         let unopened = self
             .connections
@@ -107,7 +107,7 @@ impl Ledger {
         Grant {
             window,
             ledger: Arc::clone(self),
-            open: None,
+            listener_open,
         }
     }
 }
@@ -117,7 +117,7 @@ impl Ledger {
 pub(crate) struct Grant {
     window: u64,
     ledger: Arc<Ledger>,
-    open: Option<Arc<Mutex<usize>>>,
+    listener_open: Arc<Mutex<usize>>,
 }
 
 impl Grant {
@@ -144,10 +144,8 @@ impl Drop for Grant {
         accounts.granted = accounts.granted.saturating_sub(self.window);
         accounts.open = accounts.open.saturating_sub(1);
         drop(accounts);
-        if let Some(open) = &self.open {
-            let mut open = open.lock();
-            *open = open.saturating_sub(1);
-        }
+        let mut open = self.listener_open.lock();
+        *open = open.saturating_sub(1);
     }
 }
 
@@ -245,8 +243,7 @@ impl ListenerBudget {
             }
             *open += 1;
         }
-        let mut grant = self.ledger.grant();
-        grant.open = Some(Arc::clone(&self.open));
+        let grant = self.ledger.grant(Arc::clone(&self.open));
         self.windows.record(grant.window, &self.attributes);
         Some(grant)
     }

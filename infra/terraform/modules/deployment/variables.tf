@@ -665,7 +665,7 @@ variable "http2_transport_memory_budget" {
   # fleet, the default scaling.max_cordons. Rejecting it here saves a failed rollout.
   validation {
     condition = !can(regex("^[1-9][0-9]*(B|KiB|MiB|GiB|TiB)$", var.http2_transport_memory_budget)) || (
-      (var.http2_max_connections + jsondecode(file("${path.module}/transport.json")).worker_connections_per_instance * (sum(concat([0], [for fleet in var.fleets : fleet.max_instances])) + length(var.fleets))) *
+      (var.http2_max_connections + jsondecode(file("${path.module}/transport.json")).worker_connections_per_instance * (sum([for fleet in var.fleets : fleet.max_instances]) + length(var.fleets))) *
       jsondecode(file("${path.module}/transport.json")).minimum_window_bytes <=
       tonumber(regex("^[0-9]+", var.http2_transport_memory_budget)) *
       { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }[regex("[A-Za-z]+$", var.http2_transport_memory_budget)]
