@@ -1,14 +1,17 @@
 //! Catalog admission validation, `ADR-14` fleet fitting, configured minima enforcement, and
 //! authoritative physical-memory fitting (`§5.3`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use gang_config::{ColdStartTuning, DiskMinReservation, MinReservation};
 use gang_types::{
-    ActionResources, Bytes, FleetCatalog, FleetSet, NetworkRequest, Refusal, property,
+    ActionResources, Bytes, Fix, FleetCatalog, FleetSet, NetworkRequest, Refusal, property,
 };
+use thiserror::Error;
 
-use crate::sketch::{ResourceSketch, SketchKey};
+use crate::capacity::CapacityCatalog;
+use crate::sketch::{MemoryDemand, ResourceSketch, SketchKey};
 
 /// Immutable original client resource floors extracted at admission time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -88,53 +91,83 @@ pub struct FittedPlan {
 pub(crate) struct LearnedReservation {
     /// Reservation before fitting: measured demand plus headroom, or cold-start defaults.
     pub(crate) resources: ActionResources,
-    /// Measured memory demand in `KiB` before headroom; zero when unmeasured.
-    pub(crate) memory_peak_kb: u64,
+    /// Measured memory demand before headroom; zero when unmeasured.
+    pub(crate) memory_demand: MemoryDemand,
 }
 
-/// A measured memory demand that no candidate fleet can hold (ADR-69).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MemoryShortfall {
-    /// Catalog index of the candidate fleet with the most usable memory per instance.
-    pub(crate) fleet: usize,
-    /// That fleet's usable memory per instance in `KiB`.
-    pub(crate) usable_kb: u64,
+/// An action family whose measured memory demand no candidate fleet can hold (ADR-70).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "action {family} needs {demand} of memory; fleet {fleet}, its largest candidate, has {usable} usable per instance"
+)]
+pub struct MemoryExceedsFleets {
+    /// The action family whose history measured the demand.
+    pub family: SketchKey,
+    /// Measured memory demand before reservation headroom.
+    pub demand: MemoryDemand,
+    /// Observed usable memory per instance of the largest candidate fleet.
+    pub usable: Bytes,
+    /// Name of that fleet.
+    pub fleet: String,
 }
 
-/// Narrows `candidates` to the fleets whose usable memory per instance holds a measured
-/// `memory_peak_kb` (ADR-69). A reservation is never clamped onto a worker its measured demand is
-/// known not to fit.
+impl Fix for MemoryExceedsFleets {
+    fn fix(&self) -> Option<Cow<'static, str>> {
+        Some(Cow::Owned(format!(
+            "raise the instance size of fleet {} or reduce the action's memory",
+            self.fleet
+        )))
+    }
+}
+
+/// Narrows `candidates` to the fleets whose usable memory per instance holds a measured memory
+/// `demand` (ADR-70). When none does, the candidates stay as they are while any of them is still
+/// sized by its configured estimate, which may be low: only observed sizes refuse an action.
 ///
 /// # Errors
 ///
-/// Returns the [`MemoryShortfall`] of the largest candidate when no candidate holds the demand.
+/// Returns [`MemoryExceedsFleets`] for `family`, naming the largest candidate, when every
+/// candidate is sized from observation and none holds the demand.
 pub(crate) fn fleets_holding(
-    catalog: &FleetCatalog,
+    capacity: &CapacityCatalog,
     candidates: FleetSet,
-    memory_peak_kb: u64,
-) -> Result<FleetSet, MemoryShortfall> {
+    demand: MemoryDemand,
+    family: &SketchKey,
+) -> Result<FleetSet, MemoryExceedsFleets> {
     let mut holding = FleetSet::EMPTY;
-    let mut largest = MemoryShortfall {
-        fleet: 0,
-        usable_kb: 0,
-    };
+    let mut largest: Option<(usize, u64)> = None;
     for fleet in candidates {
-        let usable_kb = catalog
+        let usable_kb = capacity
+            .current()
             .fleets()
             .get(fleet)
             .and_then(|properties| properties.capacity(property::MEMORY_KB))
             .unwrap_or(0);
-        if usable_kb >= memory_peak_kb {
+        if demand.fits(usable_kb) {
             holding.insert(fleet);
         }
-        if usable_kb > largest.usable_kb {
-            largest = MemoryShortfall { fleet, usable_kb };
+        if largest.is_none_or(|(_, largest_kb)| usable_kb > largest_kb) {
+            largest = Some((fleet, usable_kb));
         }
     }
-    if holding.is_empty() {
-        return Err(largest);
+    if !holding.is_empty() {
+        return Ok(holding);
     }
-    Ok(holding)
+    let observed = capacity.memory_observed();
+    if candidates.iter().any(|fleet| !observed.contains(fleet)) {
+        return Ok(candidates);
+    }
+    let (fleet, usable_kb) = largest.unwrap_or_default();
+    Err(MemoryExceedsFleets {
+        family: family.clone(),
+        demand,
+        usable: Bytes::kib(usable_kb),
+        fleet: capacity
+            .current()
+            .fleets()
+            .get(fleet)
+            .map_or_else(String::new, |properties| properties.name().to_owned()),
+    })
 }
 
 /// Computes the millicore reservation implied by an explicit `cpu_count` and optional
@@ -341,7 +374,7 @@ pub(crate) fn lookup_bounded_history(
     };
     let mut cpu = 0;
     let mut memory_kb = 0;
-    let mut memory_peak_kb = 0;
+    let mut memory_demand = MemoryDemand::default();
     let mut disk_kb = 0;
     let mut has_exact_history = false;
     for key in exact_keys.into_iter().flatten() {
@@ -357,7 +390,7 @@ pub(crate) fn lookup_bounded_history(
             memory_kb = shaped
                 .memory_kb
                 .min(bounds.memory_ceiling_kb.unwrap_or(u64::MAX));
-            memory_peak_kb = shaped.memory_peak_kb;
+            memory_demand = shaped.memory_demand;
         }
         if disk_kb == 0 {
             disk_kb = shaped.disk_kb;
@@ -398,7 +431,7 @@ pub(crate) fn lookup_bounded_history(
                 cold_start.disk.as_units(),
             )),
         },
-        memory_peak_kb,
+        memory_demand,
     }
 }
 
@@ -799,8 +832,11 @@ mod tests {
         );
         assert_eq!(learned.resources.memory, Bytes::gib(4));
         assert_eq!(
-            learned.memory_peak_kb,
-            64 * 1024 * 1024,
+            learned.memory_demand,
+            MemoryDemand {
+                kb: 64 * 1024 * 1024,
+                killed: true,
+            },
             "the measured demand is not bounded by the ceiling"
         );
         let retained = sketch.lookup(&key, second_half).expect("retained history");
@@ -1232,34 +1268,6 @@ mod tests {
         assert_eq!(capped_plan.reservation.disk, Bytes::gib(1));
         assert_eq!(capped_plan.reservation.cpu_millicores, 1_500);
         assert_eq!(capped_plan.cpu_before_memory_fit, 1_500);
-    }
-
-    #[test]
-    fn only_fleets_whose_usable_memory_holds_the_measured_demand_remain() {
-        let cat = FleetCatalog::try_new(vec![
-            fleet("large", Isa::X86_64, 16, 128, 100, None, false),
-            fleet("small", Isa::X86_64, 16, 64, 100, Some(4), false),
-        ])
-        .expect("catalog");
-        let both = cat.admit(std::iter::empty()).expect("admitted");
-        let gib = |count: u64| count * 1024 * 1024;
-        assert_eq!(fleets_holding(&cat, both, 0), Ok(both), "unmeasured");
-        assert_eq!(
-            fleets_holding(&cat, both, gib(64)),
-            Ok(both),
-            "a policy ceiling below the demand does not exclude a fleet that holds it"
-        );
-        assert_eq!(
-            fleets_holding(&cat, both, gib(100)),
-            Ok(FleetSet::try_from_indices([0]).expect("large"))
-        );
-        assert_eq!(
-            fleets_holding(&cat, both, gib(129)),
-            Err(MemoryShortfall {
-                fleet: 0,
-                usable_kb: gib(128),
-            })
-        );
     }
 
     #[test]

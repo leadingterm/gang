@@ -7,8 +7,8 @@ use std::time::Duration;
 use gang_clock::Timestamp;
 use gang_config::HistoryWindow;
 use gang_scheduler::{
-    ActionDurations, Budget, Histories, Observation, Policy, ResourceSketch, Shaped, SketchKey,
-    history_id,
+    ActionDurations, Budget, Histories, MemoryDemand, Observation, Policy, ResourceSketch, Shaped,
+    SketchKey, history_id,
 };
 use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind};
 use gang_types::Percent;
@@ -139,7 +139,10 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         Shaped {
             cpu_count: 653,
             memory_kb: 48_000,
-            memory_peak_kb: 40_000,
+            memory_demand: MemoryDemand {
+                kb: 40_000,
+                killed: true,
+            },
             disk_kb: 2_458,
             class: None,
         }
@@ -154,7 +157,10 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         Shaped {
             cpu_count: 1_800,
             memory_kb: 26_865,
-            memory_peak_kb: 22_387,
+            memory_demand: MemoryDemand {
+                kb: 22_387,
+                killed: false,
+            },
             disk_kb: 1_844,
             class: None,
         }

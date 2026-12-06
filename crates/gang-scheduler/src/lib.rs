@@ -58,8 +58,8 @@ pub use escalation::{
     KillResource, classify_kill, evaluate_escalation,
 };
 pub use fitting::{
-    ClientFloors, FittedPlan, ValidatedProperties, fit_reservation, lookup_learned_or_cold_start,
-    normalized_cpu_millicores, validate_properties,
+    ClientFloors, FittedPlan, MemoryExceedsFleets, ValidatedProperties, fit_reservation,
+    lookup_learned_or_cold_start, normalized_cpu_millicores, validate_properties,
 };
 pub use handoff::{ControllerHandOff, HandOffEffects, HandOffError, RehomeDirective, RehomeReason};
 pub use history::{Histories, history_id, resource_key};
@@ -94,8 +94,8 @@ pub use servable::Servable;
 pub use sketch::{
     Budget, CPU_HIST_BUCKETS, CpuHist, DEFAULT_HEADROOM_PERCENT, DEFAULT_MEMORY_BUDGET_BYTES,
     DEFAULT_WINDOW_DAYS, ENTRY_BYTES, Entry, Family, HIST_BUCKETS, Half, HintRow, Hist,
-    Observation, PROBATION_ENTRY_BYTES, Policy, RESOURCE_GENERATION, ResourceSketch, SHARDS,
-    Shaped, SizeClass, SketchError, SketchKey, Snapshot, Stats,
+    MemoryDemand, Observation, PROBATION_ENTRY_BYTES, Policy, RESOURCE_GENERATION, ResourceSketch,
+    SHARDS, Shaped, SizeClass, SketchError, SketchKey, Snapshot, Stats,
 };
 pub use snapshot::{fill_snapshot, project_snapshot};
 pub use timers::{DueTimer, TimerEffects, TimerKind, TimerQueue, TimerSubject, on_timer};

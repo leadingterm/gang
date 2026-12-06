@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gang_config::{ActionsConfig, SiblingHistoryTuning};
-use gang_types::Percent;
+use gang_types::{Bytes, Percent};
 
 /// Buckets of the log2 histograms: bucket `0` for values under `1000`, bucket `i` for
 /// `1000 * 2^(i - 1) <= v < 1000 * 2^i`.
@@ -821,9 +821,8 @@ pub struct Shaped {
     pub cpu_count: u64,
     /// Memory reservation in `KiB`.
     pub memory_kb: u64,
-    /// Measured memory demand in `KiB` before reservation headroom: the largest of the capped
-    /// p95 peak, the kill floor peak and the live peak.
-    pub memory_peak_kb: u64,
+    /// Measured memory demand before reservation headroom.
+    pub memory_demand: MemoryDemand,
     /// Disk reservation in `KiB`.
     pub disk_kb: u64,
     /// Optional matched size class name.
@@ -835,6 +834,40 @@ impl Shaped {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.cpu_count == 0 && self.memory_kb == 0 && self.disk_kb == 0
+    }
+}
+
+/// Measured memory demand of an action family before reservation headroom.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryDemand {
+    /// The largest of the capped p95 peak, the kill floor peak and the live peak, in `KiB`.
+    pub kb: u64,
+    /// Whether the kill floor sets [`Self::kb`]: the family was killed there, so it needs more.
+    pub killed: bool,
+}
+
+impl MemoryDemand {
+    /// Whether `usable_kb` of memory per instance holds this demand. A kill peak is a lower
+    /// bound, so it fits only strictly below the usable memory.
+    #[must_use]
+    pub const fn fits(self, usable_kb: u64) -> bool {
+        if self.killed {
+            self.kb < usable_kb
+        } else {
+            self.kb <= usable_kb
+        }
+    }
+}
+
+/// `100GiB`, or `more than 100GiB` for a kill peak.
+impl fmt::Display for MemoryDemand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let size = Bytes::kib(self.kb);
+        if self.killed {
+            write!(formatter, "more than {size}")
+        } else {
+            write!(formatter, "{size}")
+        }
     }
 }
 
@@ -1740,10 +1773,13 @@ fn smallest_dominating_class(
 
 fn shape(policy: &Policy, entry: &Entry) -> Shaped {
     let headroom = policy.headroom_percent;
-    let memory_peak_kb = percentile_capped(entry.memory_p95_upper(), entry.max_memory_kb())
-        .max(entry.killed_peak_memory_kb)
+    let measured_kb = percentile_capped(entry.memory_p95_upper(), entry.max_memory_kb())
         .max(entry.live_memory_kb);
-    let mut memory_kb = with_headroom(memory_peak_kb, headroom);
+    let measured_demand = MemoryDemand {
+        kb: measured_kb.max(entry.killed_peak_memory_kb),
+        killed: entry.killed_peak_memory_kb > 0 && entry.killed_peak_memory_kb >= measured_kb,
+    };
+    let mut memory_kb = with_headroom(measured_demand.kb, headroom);
     let mut cpu = with_headroom(
         entry.completed_cpu_at(entry.period, policy.cpu_reservation_percentile),
         headroom,
@@ -1802,10 +1838,10 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
     Shaped {
         cpu_count: if policy.reserve_cpu { cpu } else { 0 },
         memory_kb: if policy.reserve_memory { memory_kb } else { 0 },
-        memory_peak_kb: if policy.reserve_memory {
-            memory_peak_kb
+        memory_demand: if policy.reserve_memory {
+            measured_demand
         } else {
-            0
+            MemoryDemand::default()
         },
         disk_kb: if policy.reserve_disk { disk_kb } else { 0 },
         class,
@@ -2082,6 +2118,27 @@ fn encode_entry(out: &mut Vec<u8>, key: &SketchKey, entry: &Entry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kill_peak_fits_only_strictly_below_the_usable_memory() {
+        let measured = MemoryDemand {
+            kb: 60,
+            killed: false,
+        };
+        assert!(
+            measured.fits(60),
+            "a measured peak equal to the capacity ran there"
+        );
+        assert!(!measured.fits(59));
+        let killed = MemoryDemand {
+            kb: 60,
+            killed: true,
+        };
+        assert!(!killed.fits(60), "killed at the capacity: it needs more");
+        assert!(killed.fits(61));
+        assert_eq!(killed.to_string(), "more than 60KiB");
+        assert_eq!(measured.to_string(), "60KiB");
+    }
 
     fn policy(headroom_percent: u64, percentile: u8, classes: Vec<SizeClass>) -> Policy {
         Policy {

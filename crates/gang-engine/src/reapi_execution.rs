@@ -32,7 +32,8 @@ use gang_reapi::google::longrunning::{
 use gang_reapi::google::rpc::{Code as RpcCode, ErrorInfo, Status as RpcStatus};
 use gang_reapi::to_proto;
 use gang_scheduler::{
-    AdmissionError, AdmissionRequest, ExecuteError, OperationUpdate, TerminalFailure, WorkerFailure,
+    AdmissionError, AdmissionRequest, ExecuteError, MemoryExceedsFleets, OperationUpdate,
+    TerminalFailure, WorkerFailure,
 };
 use gang_spi::{ActionStore, Authenticated, BlobStream, ByteRange, ContentStore, Origin};
 use gang_types::{
@@ -547,7 +548,7 @@ fn map_execute_error(error: &ControllerExecuteError, service_domain: Option<&str
             Status::invalid_argument(error.to_string())
         }
         ControllerExecuteError::Execute(ExecuteError::Admission(
-            refusal @ AdmissionError::MemoryExceedsFleets { .. },
+            AdmissionError::MemoryExceedsFleets(refusal),
         )) => Status::failed_precondition(with_fix(refusal)),
         ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Registry(
             reg_err,
@@ -559,7 +560,7 @@ fn map_execute_error(error: &ControllerExecuteError, service_domain: Option<&str
 }
 
 /// The error message followed by its operator fix, on one line.
-fn with_fix(error: &AdmissionError) -> String {
+fn with_fix(error: &MemoryExceedsFleets) -> String {
     match error.fix() {
         Some(fix) => format!("{error}; {fix}"),
         None => error.to_string(),
@@ -597,6 +598,9 @@ fn terminal_failure_status(failure: &TerminalFailure, service_domain: Option<&st
                 (environment.as_str(), offered),
                 service_domain,
             );
+        }
+        TerminalFailure::MemoryExceedsFleets(refusal) => {
+            (RpcCode::FailedPrecondition, with_fix(refusal))
         }
         TerminalFailure::WorkerLossExhausted { operation, losses } => (
             RpcCode::Unavailable,
@@ -1071,24 +1075,38 @@ impl Operations for OperationsService {
 mod tests {
     #[test]
     fn memory_above_every_fleet_is_a_failed_precondition_with_its_fix() {
-        use gang_scheduler::{AdmissionError, ExecuteError, SketchKey};
+        use gang_scheduler::{
+            AdmissionError, ExecuteError, MemoryDemand, MemoryExceedsFleets, SketchKey,
+        };
         use gang_types::Bytes;
 
-        let error = super::ControllerExecuteError::Execute(ExecuteError::Admission(
-            AdmissionError::MemoryExceedsFleets {
-                family: SketchKey::for_attempt(Some("//app:link"), Some("CppLink"), ""),
-                peak: Bytes::gib(100),
-                usable: Bytes::gib(62),
-                fleet: "x86".to_owned(),
+        let refusal = MemoryExceedsFleets {
+            family: SketchKey::for_attempt(Some("//app:link"), Some("CppLink"), ""),
+            demand: MemoryDemand {
+                kb: 100 * 1024 * 1024,
+                killed: false,
             },
+            usable: Bytes::gib(62),
+            fleet: "x86".to_owned(),
+        };
+        let expected = "action //app:link (CppLink) needs 100GiB of memory; fleet x86, its largest \
+                        candidate, has 62GiB usable per instance; raise the instance size of fleet \
+                        x86 or reduce the action's memory";
+        let error = super::ControllerExecuteError::Execute(ExecuteError::Admission(
+            AdmissionError::MemoryExceedsFleets(refusal.clone()),
         ));
         let status = super::map_execute_error(&error);
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.message(), expected);
+
+        let failed = super::terminal_failure_status(
+            &gang_scheduler::TerminalFailure::MemoryExceedsFleets(refusal),
+            None,
+        );
+        assert_eq!(failed.code, tonic::Code::FailedPrecondition as i32);
         assert_eq!(
-            status.message(),
-            "action //app:link (CppLink) was measured at 100GiB of memory, above the 62GiB usable \
-             per instance of fleet x86, its largest candidate; raise the instance size of fleet \
-             x86 or reduce the action's memory"
+            failed.message, expected,
+            "a queued refit fails with the admission text"
         );
     }
 

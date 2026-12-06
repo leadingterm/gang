@@ -6,23 +6,22 @@
 //! 2. Compute `QoS` CPU weight and optional gate-tier audit marker.
 //! 3. Look up learned resource reservations from [`ResourceSketch`] (or cold-start defaults).
 //! 4. Narrow the admitted fleets to those whose usable memory holds the measured demand, refusing
-//!    the action when none does (ADR-69), and fit reservations to them.
+//!    the action when none does (ADR-70), and fit reservations to them.
 //! 5. Deduplicate (with priority promotion) or insert into [`Operations`] and [`OperationQueue`].
 
 use std::collections::BTreeMap;
 
 use gang_config::ActionsConfig;
 use gang_types::{
-    ActionEnvironment, ActionPin, ActionResources, BuildId, Bytes, CpuWeight, Digest, FleetCatalog,
+    ActionEnvironment, ActionPin, ActionResources, BuildId, CpuWeight, Digest, FleetCatalog,
     Mnemonic, OperationName, Refusal, SourceId, TargetLabel, property,
 };
 use thiserror::Error;
 
 use crate::capacity::CapacityCatalog;
 use crate::fitting::{
-    ClientFloors, LearnedBounds, ValidatedProperties, fit_reservation, fleets_holding,
-    lookup_bounded_history,
-    validate_properties,
+    ClientFloors, LearnedBounds, MemoryExceedsFleets, ValidatedProperties, fit_reservation,
+    fleets_holding, lookup_bounded_history, validate_properties,
 };
 use crate::operations::{
     AdmitError, AdmitOutcome, NewOperation, Now, OperationKey, Operations, canonical_platform_key,
@@ -130,22 +129,12 @@ pub enum AdmissionError {
     /// No declared fleet accepts the client's original platform properties or floors.
     #[error("no fleet accepts this action: {0}")]
     Refused(Refusal),
-    /// The action family's measured memory demand exceeds the usable memory per instance of
-    /// every candidate fleet (ADR-69), so no worker can run it without being OOM-killed.
-    #[error(
-        "action {family} was measured at {peak} of memory, above the {usable} usable per instance of fleet {fleet}, its largest candidate"
-    )]
-    #[fix("raise the instance size of fleet {fleet} or reduce the action's memory")]
-    MemoryExceedsFleets {
-        /// The action family whose history measured the demand.
-        family: SketchKey,
-        /// Measured memory demand before reservation headroom.
-        peak: Bytes,
-        /// Usable memory per instance of the largest candidate fleet.
-        usable: Bytes,
-        /// Name of that fleet.
-        fleet: String,
-    },
+    /// The action family's measured memory demand exceeds the observed usable memory per
+    /// instance of every candidate fleet (ADR-70), so no worker can run it without being
+    /// OOM-killed.
+    #[error(transparent)]
+    #[fix(source)]
+    MemoryExceedsFleets(MemoryExceedsFleets),
     /// Registry insertion failed due to duplicate operation name or slab exhaustion.
     #[error(transparent)]
     Registry(#[from] AdmitError),
@@ -193,16 +182,13 @@ pub fn admit_action(
         LearnedBounds::for_candidates(catalog, &validated),
     );
 
-    let candidates = fleets_holding(catalog, validated.candidates, learned.memory_peak_kb)
-        .map_err(|shortfall| AdmissionError::MemoryExceedsFleets {
-            family: history_key.clone(),
-            peak: Bytes::kib(learned.memory_peak_kb),
-            usable: Bytes::kib(shortfall.usable_kb),
-            fleet: catalog
-                .fleets()
-                .get(shortfall.fleet)
-                .map_or_else(String::new, |fleet| fleet.name().to_owned()),
-        })?;
+    let candidates = fleets_holding(
+        capacity,
+        validated.candidates,
+        learned.memory_demand,
+        &history_key,
+    )
+    .map_err(AdmissionError::MemoryExceedsFleets)?;
 
     let fit = fit_reservation(
         catalog,
