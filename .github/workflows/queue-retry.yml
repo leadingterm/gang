@@ -1,0 +1,77 @@
+name: Queue retry
+
+# A merge-queue run that failed only because GitHub lost a runner ejected its PR for no fault of the
+# change. Re-enqueue that PR once per head commit, and only when its content is exactly what the
+# failed run tested. Real failures, timeouts and download errors stay ejected. The workflow runs
+# trusted default-branch code and reads PR content only through git objects, never executing it.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Failed merge-queue CI run to classify
+        required: true
+      dry-run:
+        description: Report the decision without commenting or re-enqueuing
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  locate:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'merge_group' && github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      pr: ${{ steps.pr.outputs.pr }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: pr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run-id }}
+        run: python3 tools/queue_retry.py --run-id "$RUN_ID" --print-pr | tee -a "$GITHUB_OUTPUT"
+
+  retry:
+    needs: locate
+    # One retry decision per PR at a time, so two failed runs cannot both enqueue it.
+    concurrency:
+      group: queue-retry-pr-${{ needs.locate.outputs.pr }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      # Commenting, and enqueuing, which GitHub authorizes as a merge.
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Re-enqueue after a lost runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run-id }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+        run: |
+          args=(--run-id "$RUN_ID")
+          if [[ $DRY_RUN == true ]]; then args+=(--dry-run); fi
+          python3 tools/queue_retry.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
