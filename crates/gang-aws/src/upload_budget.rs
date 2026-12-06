@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt as _};
-use gang_cas::{MAX_CHUNK_SIZE, zstd_bound};
+use gang_cas::{MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, zstd_bound};
 use gang_spi::PortError;
 use gang_types::NonZeroBytes;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::S3Tuning;
 use crate::errors::AwsError;
+use crate::s3_chunks::MAX_MANIFEST;
 
 /// Bytes one budget permit stands for. A multipart part reaches 5 GiB, beyond the `u32` permit
 /// count of one semaphore acquisition, so the budget is counted in units.
@@ -19,6 +20,28 @@ const BUDGET_UNIT: u64 = 1024;
 /// `BytesMut` doubles its capacity when it grows, so a buffer built by appending holds up to twice
 /// its length.
 const GROWTH_FACTOR: u64 = 2;
+
+/// What the libzstd context of a one-shot compression of up to a few MiB holds (level
+/// `DEFAULT_ZSTD_LEVEL`): hash and chain tables and block buffers. Pinned by a test against the
+/// context's own size.
+pub(crate) const ONE_SHOT_ZSTD_CONTEXT: u64 = 2 * 1024 * 1024;
+
+/// What a streaming compressor holds for the life of its stream: the context, its window and its
+/// input and output blocks. Pinned by a test against the context's own size.
+pub(crate) const STREAM_ZSTD_CONTEXT: u64 = 4 * 1024 * 1024;
+
+/// Bytes of one manifest entry on the wire (`s3_chunks`): a digest and its size.
+const MANIFEST_ENTRY_WIRE_BYTES: u64 = 36;
+
+/// Bytes of a `Digest` in the manifest vector, which doubles as it grows.
+const MANIFEST_VEC_ENTRY_BYTES: u64 = 2 * 40;
+
+/// Bytes of one `HashSet<Digest>` bucket: a digest and a control byte.
+const UNIQUE_SET_BUCKET_BYTES: u64 = 40 + 1;
+
+/// Bytes of one bucket of the chunk freshness map: a digest, two optional timestamps and a
+/// control byte.
+const FRESHNESS_MAP_BUCKET_BYTES: u64 = 40 + 2 * 16 + 1;
 
 /// The bytes an upload holds in buffers it allocates, across all uploads at once. Every path takes
 /// what it holds from here before it allocates, and waits when the budget is spent, so the budget
@@ -40,15 +63,12 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    /// Returns everything above `bytes` to the budget, so a reservation made for the largest
-    /// thing an upload might hold becomes the share of what it ends up holding. Does nothing when
-    /// the reservation is not larger.
-    pub(crate) fn shrink_to(&mut self, bytes: u64) {
-        let wanted = usize::try_from(bytes.div_ceil(BUDGET_UNIT)).unwrap_or(usize::MAX);
-        let excess = self.permit.num_permits().saturating_sub(wanted);
-        if excess > 0 {
-            drop(self.permit.split(excess));
-        }
+    /// Takes `bytes` out of this reservation as a reservation of their own, so that what an upload
+    /// keeps holding is released apart from what it needs only for a while. `None` when the
+    /// reservation is smaller.
+    pub(crate) fn take(&mut self, bytes: u64) -> Option<Self> {
+        let units = usize::try_from(bytes.div_ceil(BUDGET_UNIT)).unwrap_or(usize::MAX);
+        self.permit.split(units).map(|permit| Self { permit })
     }
 }
 
@@ -181,10 +201,14 @@ impl UploadSizes {
         }
     }
 
-    /// The zstd copy an upload of `len` bytes holds beside the bytes themselves: its allocation,
-    /// which zstd sizes to the worst case up front.
+    /// The zstd copy and context an upload of `len` bytes holds beside the bytes themselves: the
+    /// frame buffer, which zstd sizes to the worst case up front, and the context.
     fn encoded(self, len: u64) -> u64 {
-        if self.compressed { zstd_bound(len) } else { 0 }
+        if self.compressed {
+            zstd_bound(len).saturating_add(ONE_SHOT_ZSTD_CONTEXT)
+        } else {
+            0
+        }
     }
 
     /// A blob uploaded in one request: its bytes, and the compressed copy made before the
@@ -193,9 +217,32 @@ impl UploadSizes {
         len.saturating_add(self.encoded(len))
     }
 
+    /// What a blob of `len` bytes written as chunks keeps besides its buffers: the manifest, the
+    /// set of chunks seen, the map of their freshness and the encoded manifest. A blob has at most
+    /// one chunk per `MIN_CHUNK_SIZE`, and a manifest at most `MAX_MANIFEST` bytes of entries.
+    fn chunk_bookkeeping(len: u64) -> u64 {
+        let entries = len
+            .div_ceil(MIN_CHUNK_SIZE as u64)
+            .saturating_add(1)
+            .min(MAX_MANIFEST as u64 / MANIFEST_ENTRY_WIRE_BYTES);
+        // hashbrown allocates the next power of two of eight sevenths of the entries.
+        let buckets = (entries.saturating_mul(8) / 7)
+            .checked_next_power_of_two()
+            .unwrap_or(u64::MAX);
+        let manifest = entries
+            .saturating_mul(MANIFEST_ENTRY_WIRE_BYTES)
+            .saturating_add(20);
+        entries
+            .saturating_mul(MANIFEST_VEC_ENTRY_BYTES)
+            .saturating_add(buckets.saturating_mul(UNIQUE_SET_BUCKET_BYTES))
+            .saturating_add(buckets.saturating_mul(FRESHNESS_MAP_BUCKET_BYTES))
+            .saturating_add(manifest)
+    }
+
     /// A blob of `len` bytes written through content-defined chunks: the chunker's buffer, the
-    /// chunks awaiting upload, and their compressed copies. Chunks are disjoint pieces of the
-    /// blob, so what is pending never exceeds the blob or `concurrency` maximal chunks.
+    /// chunks awaiting upload with their compressed copies and contexts, and the bookkeeping of
+    /// the manifest. Chunks are disjoint pieces of the blob, so what is pending never exceeds the
+    /// blob or `concurrency` maximal chunks.
     pub(crate) fn chunked(self, len: u64) -> u64 {
         let chunk = MAX_CHUNK_SIZE as u64;
         // The last chunk is queued without waiting for a slot, so one more than `concurrency`.
@@ -206,28 +253,29 @@ impl UploadSizes {
         chunker
             .saturating_add(GROWTH_FACTOR.saturating_mul(pending))
             .saturating_add(copies)
+            .saturating_add(Self::chunk_bookkeeping(len))
     }
 
-    /// A blob that is sampled, then compressed into multipart parts. While the sample is
-    /// compressed the upload holds its buffer, `plain_part` bytes so that it can become the first
-    /// part, and the compressed frame as it is collected, which grows by doubling, and the first
-    /// compressed part of `encoded_part` bytes. The reservation becomes the first part's share
-    /// of the budget.
-    pub(crate) fn sampled(self, plain_part: u64, encoded_part: u64) -> u64 {
-        plain_part
-            .saturating_add(encoded_part)
-            .saturating_add(GROWTH_FACTOR.saturating_mul(self.single_put_max))
+    /// A blob that is sampled, then compressed into multipart parts, while the first of its
+    /// compressed bytes are made: the first part's buffer of `encoded_part` bytes, the streaming
+    /// compressor, which lives as long as the upload, and the sample, a buffer of `plain_part`
+    /// bytes that the compressor reads and whose compressed output, at most its bound, is the
+    /// first chunk the upload copies into parts. The reservation becomes the first part's share
+    /// of the budget, the compressor's share, which is kept, and the rest, which is released
+    /// once the first chunk is copied.
+    pub(crate) fn sampled(plain_part: u64, encoded_part: u64) -> u64 {
+        encoded_part
+            .saturating_add(STREAM_ZSTD_CONTEXT)
+            .saturating_add(plain_part)
+            .saturating_add(zstd_bound(plain_part))
     }
 
-    /// The largest share any upload path asks for at once, whatever the blob: what `upload_buffer_bytes`
-    /// must at least fund.
-    pub(crate) fn largest(self, small_blob_max: u64) -> u64 {
-        let small = small_blob_max.min(self.single_put_max);
-        let small = self.single(small).saturating_add(small);
-        self.single(self.single_put_max)
-            .max(small)
-            .max(self.chunked(u64::MAX))
-            .max(self.sampled(self.single_put_max, self.single_put_max))
+    /// The largest share any upload path asks for at once, whatever the blob: what
+    /// `upload_buffer_bytes` must at least fund. A blob of the small-blob cache's size is a
+    /// single request, which sampled uploads exceed, and a single request never exceeds them.
+    pub(crate) fn largest(self) -> u64 {
+        self.chunked(u64::MAX)
+            .max(Self::sampled(self.single_put_max, self.single_put_max))
     }
 }
 
@@ -310,44 +358,109 @@ mod tests {
             compressed: false,
         };
         assert_eq!(sizes.single(MIB), MIB);
-        // 2 MiB chunker buffer grown by doubling, and 2 x 11 maximal chunks pending.
-        assert_eq!(sizes.chunked(u64::MAX), 2 * 2 * MIB + 2 * 11 * 2 * MIB);
+        // 2 MiB chunker buffer grown by doubling, and 2 x 11 maximal chunks pending, and the
+        // bookkeeping of a manifest of the most entries 4 MiB holds, worked out by hand: 116 508
+        // entries of 80 B in the vector, 262 144 buckets of 41 B in the set and 73 B in the map,
+        // and 116 508 x 36 + 20 B of encoded manifest.
+        let manifest = 9_320_640 + 10_747_904 + 19_136_512 + 4_194_308;
+        assert_eq!(
+            sizes.chunked(u64::MAX),
+            2 * 2 * MIB + 2 * 11 * 2 * MIB + manifest
+        );
+        // A 1 MiB blob holds its chunker, one chunk twice, and 9 entries in 16 buckets: 720 B,
+        // 656 B, 1 168 B and 344 B.
         assert_eq!(
             sizes.chunked(MIB),
-            2 * MIB + 2 * MIB,
-            "a 1 MiB blob holds 1 MiB chunks"
+            2 * MIB + 2 * MIB + 720 + 656 + 1_168 + 344
         );
         let compressed = UploadSizes {
             compressed: true,
             ..sizes
         };
-        assert!(
-            compressed.single(5 * MIB) > 10 * MIB,
-            "raw bytes and the zstd bound"
-        );
-        assert!(
-            compressed.single(5 * MIB) < 10 * MIB + MIB,
-            "the bound is within 1 MiB"
+        // 5 MiB, its zstd bound of 5 MiB + 20 KiB, and the 2 MiB one-shot context.
+        assert_eq!(
+            compressed.single(5 * MIB),
+            5 * MIB + (5 * MIB + 20 * 1024) + 2 * MIB
         );
         assert!(compressed.chunked(u64::MAX) > sizes.chunked(u64::MAX));
     }
 
     #[test]
     fn the_largest_share_is_the_largest_path() {
-        let sizes = UploadSizes {
-            single_put_max: 5 * MIB,
-            concurrency: 10,
-            compressed: true,
-        };
-        let largest = sizes.largest(256 * 1024);
-        for path in [
-            sizes.single(5 * MIB),
-            sizes.chunked(u64::MAX),
-            sizes.sampled(5 * MIB, 5 * MIB),
-        ] {
-            assert!(largest >= path, "{largest} < {path}");
+        for (single_put_max, concurrency) in
+            [(5 * MIB, 1), (5 * MIB, 10), (64 * MIB, 4), (1024 * MIB, 1)]
+        {
+            let sizes = UploadSizes {
+                single_put_max,
+                concurrency,
+                compressed: true,
+            };
+            let largest = sizes.largest();
+            // A small blob is at most one request of `single_put_max`, held with its copy.
+            for small in [1, 4096, 256 * 1024, single_put_max] {
+                let small = small.min(single_put_max);
+                for path in [
+                    sizes.single(single_put_max),
+                    sizes.single(small).saturating_add(small),
+                    sizes.chunked(u64::MAX),
+                    UploadSizes::sampled(single_put_max, single_put_max),
+                ] {
+                    assert!(largest >= path, "{largest} < {path} for {sizes:?}");
+                }
+            }
         }
-        let small = 256 * 1024;
-        assert!(largest >= small + sizes.single(small));
+    }
+
+    /// The contexts the sizes assume, against libzstd's own account of what a context holds after
+    /// it has compressed more than its window: one-shot, and streaming.
+    #[test]
+    fn the_zstd_contexts_are_within_what_the_sizes_assume() -> gang_testkit::TestResult {
+        use zstd::zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, zstd_sys::ZSTD_EndDirective};
+
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let input: Vec<u8> = (0..16 * 1024 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect();
+        let level = gang_cas::DEFAULT_ZSTD_LEVEL;
+        let failed = |code: usize| zstd::zstd_safe::get_error_name(code).to_owned();
+
+        let mut one_shot = CCtx::create();
+        one_shot
+            .set_parameter(CParameter::CompressionLevel(level))
+            .map_err(failed)?;
+        let mut out = vec![0_u8; usize::try_from(zstd_bound(input.len() as u64))?];
+        one_shot.compress2(&mut out, &input).map_err(failed)?;
+        assert!(
+            (one_shot.sizeof() as u64) <= ONE_SHOT_ZSTD_CONTEXT,
+            "a one-shot context holds {} B",
+            one_shot.sizeof()
+        );
+
+        let mut streaming = CCtx::create();
+        streaming
+            .set_parameter(CParameter::CompressionLevel(level))
+            .map_err(failed)?;
+        let mut input_buffer = InBuffer::around(&input);
+        while input_buffer.pos < input.len() {
+            let mut output = OutBuffer::around(&mut out[..64 * 1024]);
+            streaming
+                .compress_stream2(
+                    &mut output,
+                    &mut input_buffer,
+                    ZSTD_EndDirective::ZSTD_e_continue,
+                )
+                .map_err(failed)?;
+        }
+        assert!(
+            (streaming.sizeof() as u64) <= STREAM_ZSTD_CONTEXT,
+            "a streaming context holds {} B",
+            streaming.sizeof()
+        );
+        Ok(())
     }
 }

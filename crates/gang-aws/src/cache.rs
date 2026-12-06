@@ -266,13 +266,13 @@ mod tests {
             "tuning": {
                 "small_blob_cache_bytes": "0B",
                 "small_blob_max_bytes": "0B",
-                "upload_buffer_bytes": "128MiB",
+                "upload_buffer_bytes": "160MiB",
                 "existence_cache_entries": 1
             }
         }))?;
         assert_eq!(
             config.declared_memory().get(),
-            Bytes::mib(128).get() + 64 + 4 * 17
+            Bytes::mib(160).get() + 64 + 4 * 17
         );
         Ok(())
     }

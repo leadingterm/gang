@@ -8,8 +8,8 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use gang_types::{
-    Audience, BoundedDuration, Bytes, FleetName, MachineClass, NANOS_PER_SECOND, NonZeroDuration,
-    Percent, Url,
+    Audience, BoundedDuration, Bytes, FleetName, MachineClass, NANOS_PER_SECOND, NonZeroBytes,
+    NonZeroDuration, Percent, Url,
 };
 use serde::{Deserialize, Serialize};
 
@@ -494,7 +494,7 @@ pub struct S3Tuning {
     /// uploads and every path: the blob and its compressed copy of a single request, the
     /// chunker and the chunks awaiting upload, and the parts of a multipart upload under assembly
     /// or in flight. Uploads wait for it, so it bounds memory, not throughput per upload. Must
-    /// fund the largest share one upload asks for (about 70 MiB with the defaults), and for a
+    /// fund the largest share one upload asks for (about 134 MiB with the defaults), and for a
     /// multipart blob a part of its size. Defaults to 256 MiB.
     pub upload_buffer_bytes: NonZeroBytes,
     /// Maximum number of positive existence entries cached in memory. Defaults to `1_048_576`.
@@ -562,11 +562,21 @@ impl S3Tuning {
             return Err(S3TuningError::SmallBlobAboveSinglePut { small, single });
         }
         let budget = self.upload_buffer_bytes.as_u64();
-        let required = UploadSizes::new(self, true).largest(small);
+        let required = self.minimum_upload_buffer_bytes();
         if budget < required {
             return Err(S3TuningError::UploadBufferTooSmall { budget, required });
         }
         Ok(())
+    }
+}
+
+impl S3Tuning {
+    /// What `upload_buffer_bytes` must at least fund: the largest share any upload path asks for
+    /// at once with these settings, assuming zstd compression and chunking, which the tuning
+    /// alone does not say.
+    #[must_use]
+    pub fn minimum_upload_buffer_bytes(&self) -> u64 {
+        UploadSizes::new(self, true).largest()
     }
 }
 

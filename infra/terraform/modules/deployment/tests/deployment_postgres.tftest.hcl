@@ -282,14 +282,20 @@ run "the_declared_memory_follows_the_s3_cache_tuning_the_module_renders" {
     load_balancer    = {}
     nat_mode         = "per_az"
     s3_cache_tuning = {
-      max_retries             = 3
-      retry_delay             = "500ms"
-      retry_jitter_percent    = 20
-      head_concurrency        = 64
-      upload_buffer_bytes     = "512MiB"
-      small_blob_cache_bytes  = "0B"
-      existence_cache_entries = 1000
-      existence_snapshot      = false
+      max_retries                      = 3
+      retry_delay                      = "500ms"
+      retry_jitter_percent             = 20
+      multipart_max_concurrent_uploads = 10
+      min_remaining_lifetime           = "12h"
+      head_concurrency                 = 64
+      refresh_concurrency              = 65535
+      single_put_max                   = "5MiB"
+      upload_buffer_bytes              = "512MiB"
+      existence_cache_entries          = 1000
+      existence_ttl                    = "1h"
+      small_blob_cache_bytes           = "0B"
+      small_blob_max_bytes             = "5MiB"
+      existence_snapshot               = false
     }
   }
 
@@ -310,13 +316,14 @@ run "the_declared_memory_follows_the_s3_cache_tuning_the_module_renders" {
       "small_blob_cache_bytes = \"0B\"",
       "existence_cache_entries = 1000",
       "existence_snapshot = false",
+      "multipart_max_concurrent_uploads = 10",
+      "min_remaining_lifetime = \"12h\"",
+      "refresh_concurrency = 65535",
+      "single_put_max = \"5MiB\"",
+      "existence_ttl = \"1h\"",
+      "small_blob_max_bytes = \"5MiB\"",
     ] : strcontains(output.gang_toml, line)])
     error_message = "gang.toml must carry every S3 tuning key the plan counted."
-  }
-
-  assert {
-    condition     = !strcontains(output.gang_toml, "retry_buffer_per_request") && !strcontains(output.gang_toml, "single_put_max")
-    error_message = "Keys left null must not be written."
   }
 }
 
@@ -336,7 +343,7 @@ run "the_default_s3_tuning_writes_no_table" {
   }
 }
 
-run "rejects_s3_tuning_the_controller_would_refuse" {
+run "rejects_a_single_put_max_below_5mib" {
   command = plan
   variables {
     database         = { engine = "postgres", postgres = { rds = {} } }
@@ -344,9 +351,164 @@ run "rejects_s3_tuning_the_controller_would_refuse" {
     hostname         = "gang.example.com"
     load_balancer    = {}
     nat_mode         = "per_az"
-    s3_cache_tuning  = { single_put_max = "4MiB", retry_jitter_percent = 101, refresh_concurrency = 65536, upload_buffer_bytes = "0B" }
+    s3_cache_tuning  = { single_put_max = "4MiB" }
   }
   expect_failures = [var.s3_cache_tuning]
+}
+
+run "rejects_a_retry_jitter_above_100" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { retry_jitter_percent = 101 }
+  }
+  expect_failures = [var.s3_cache_tuning]
+}
+
+run "rejects_a_refresh_concurrency_above_65535" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { refresh_concurrency = 65536 }
+  }
+  expect_failures = [var.s3_cache_tuning]
+}
+
+run "rejects_a_zero_upload_buffer" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { upload_buffer_bytes = "0B" }
+  }
+  expect_failures = [var.s3_cache_tuning]
+}
+
+run "rejects_a_zero_retry_delay" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { retry_delay = "0s" }
+  }
+  expect_failures = [var.s3_cache_tuning]
+}
+
+run "rejects_zero_existence_cache_entries" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { existence_cache_entries = 0 }
+  }
+  expect_failures = [var.s3_cache_tuning]
+}
+
+run "rejects_more_existence_cache_entries_than_the_controller_takes" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { existence_cache_entries = 1099511627777 }
+  }
+  expect_failures = [var.s3_cache_tuning]
+}
+
+run "rejects_zero_head_concurrency" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { head_concurrency = 0 }
+  }
+  expect_failures = [var.s3_cache_tuning]
+}
+
+run "rejects_a_fractional_max_retries" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { max_retries = 1.5 }
+  }
+  expect_failures = [var.s3_cache_tuning]
+}
+
+run "rejects_an_upload_buffer_below_the_largest_upload" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { upload_buffer_bytes = "139958467B" }
+  }
+  expect_failures = [terraform_data.input_checks]
+}
+
+run "rejects_an_upload_concurrency_the_default_buffer_cannot_fund" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { multipart_max_concurrent_uploads = 64 }
+  }
+  expect_failures = [terraform_data.input_checks]
+}
+
+run "rejects_a_single_put_max_the_default_buffer_cannot_fund" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { single_put_max = "96MiB" }
+  }
+  expect_failures = [terraform_data.input_checks]
+}
+
+run "accepts_an_upload_buffer_that_exactly_funds_the_largest_upload" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { upload_buffer_bytes = "139958468B" }
+  }
 }
 
 run "rejects_a_small_blob_limit_above_the_single_request_limit" {

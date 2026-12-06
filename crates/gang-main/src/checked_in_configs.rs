@@ -7,7 +7,7 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-use gang_aws::S3CacheConfig;
+use gang_aws::{S3CacheConfig, S3Tuning};
 use gang_config::{ClientSecretSource, Document, Transport, WorkerView};
 use gang_types::{Bytes, ClientSecret, MemorySettings as _};
 
@@ -369,6 +369,66 @@ fn a_dropped_or_corrupted_secret_fails_the_round_trip() -> Result<(), Box<dyn Er
     Ok(())
 }
 
+/// The deployment module refuses at plan time an `upload_buffer_bytes` the controller would refuse
+/// at start, computing the largest upload from the constants in `memory.json`. That computation,
+/// ported here from the module, must agree with the controller's for tunings across the range.
+#[test]
+fn terraform_computes_the_largest_upload_as_the_controller_does() -> Result<(), Box<dyn Error>> {
+    let memory: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../infra/terraform/modules/deployment/memory.json"
+    ))?;
+    let limit = |key: &str| memory["upload"][key].as_u64().ok_or(format!("no {key}"));
+    let module = |single_put_max: u64, concurrency: u64| -> Result<u64, Box<dyn Error>> {
+        let chunk = limit("max_chunk_bytes")?;
+        let entries = limit("max_manifest_bytes")? / limit("manifest_entry_bytes")?;
+        let buckets = (entries * 8 / 7).next_power_of_two();
+        let queued = concurrency + 1;
+        let chunked = 2 * chunk
+            + 2 * queued * chunk
+            + queued * (chunk + chunk / 256 + limit("one_shot_zstd_context_bytes")?)
+            + entries * limit("manifest_vec_entry_bytes")?
+            + buckets * (limit("set_bucket_bytes")? + limit("map_bucket_bytes")?)
+            + entries * limit("manifest_entry_bytes")?
+            + 20;
+        let sampled =
+            3 * single_put_max + single_put_max / 256 + limit("stream_zstd_context_bytes")?;
+        Ok(chunked.max(sampled))
+    };
+    let defaults = S3Tuning::default();
+    assert_eq!(
+        (
+            memory["single_put_max"].as_u64(),
+            memory["multipart_max_concurrent_uploads"].as_u64()
+        ),
+        (
+            Some(defaults.single_put_max.as_u64()),
+            Some(u64::from(defaults.multipart_max_concurrent_uploads.get()))
+        ),
+        "memory.json must state the controller's defaults"
+    );
+    for (single_put_max, concurrency) in [
+        (5 << 20, 10),
+        (5 << 20, 1),
+        (5 << 20, 64),
+        (16 << 20, 10),
+        (512 << 20, 4),
+        (1 << 30, 100),
+    ] {
+        let tuning: S3Tuning = serde_json::from_value(serde_json::json!({
+            "single_put_max": format!("{single_put_max}B"),
+            "multipart_max_concurrent_uploads": concurrency,
+            "upload_buffer_bytes": "1TiB",
+            "small_blob_max_bytes": "0B",
+        }))?;
+        assert_eq!(
+            tuning.minimum_upload_buffer_bytes(),
+            module(single_put_max, concurrency)?,
+            "single_put_max {single_put_max}, concurrency {concurrency}"
+        );
+    }
+    Ok(())
+}
+
 /// The deployment module's plan-time check of the controller task's memory reads `memory.json`.
 /// It must state the Rust owner's defaults: the budgets the production example (`gang.aws.toml`)
 /// declares at startup (the module renders none of them but the transport budget and, when it sets
@@ -394,9 +454,9 @@ fn terraform_memory_json_renders_the_declared_defaults() -> Result<(), Box<dyn E
     let bytes_with = |entries: u32| -> Result<u64, Box<dyn Error>> {
         let config = s3(serde_json::json!({
             "small_blob_cache_bytes": "0B", "small_blob_max_bytes": "0B",
-            "upload_buffer_bytes": "128MiB", "existence_cache_entries": entries,
+            "upload_buffer_bytes": "160MiB", "existence_cache_entries": entries,
         }))?;
-        Ok(config.declared_memory().get() - Bytes::mib(128).get())
+        Ok(config.declared_memory().get() - Bytes::mib(160).get())
     };
     let (one, four) = (bytes_with(1)?, bytes_with(4)?);
     // one = node + 4 buckets; four = 4 nodes + 8 buckets.
@@ -409,13 +469,20 @@ fn terraform_memory_json_renders_the_declared_defaults() -> Result<(), Box<dyn E
         "small_blob_cache_bytes": defaults.small_blob_cache_bytes.get(),
         "upload_buffer_bytes": defaults.upload_buffer_bytes.get().get(),
         "existence_cache_entries": defaults.existence_cache_entries.get(),
+        "single_put_max": defaults.single_put_max.as_u64(),
+        "multipart_max_concurrent_uploads": defaults.multipart_max_concurrent_uploads.get(),
         "existence_node_bytes": node,
         "existence_bucket_bytes": bucket,
         "unbudgeted_memory_reserve": loaded.config.server.unbudgeted_memory_reserve.as_u64(),
     });
-    let rendered: serde_json::Value = serde_json::from_str(include_str!(
+    let mut rendered: serde_json::Value = serde_json::from_str(include_str!(
         "../../../infra/terraform/modules/deployment/memory.json"
     ))?;
+    // The constants of the largest-upload computation are pinned by their own test.
+    rendered
+        .as_object_mut()
+        .ok_or("memory.json is an object")?
+        .remove("upload");
     assert_eq!(
         rendered, expected,
         "memory.json must render these constants"

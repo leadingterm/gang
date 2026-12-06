@@ -7,5 +7,17 @@
   "existence_cache_entries": 1048576,
   "existence_node_bytes": 64,
   "existence_bucket_bytes": 17,
-  "unbudgeted_memory_reserve": 1610612736
+  "unbudgeted_memory_reserve": 1610612736,
+  "single_put_max": 5242880,
+  "multipart_max_concurrent_uploads": 10,
+  "upload": {
+    "one_shot_zstd_context_bytes": 2097152,
+    "stream_zstd_context_bytes": 4194304,
+    "max_chunk_bytes": 2097152,
+    "max_manifest_bytes": 4194304,
+    "manifest_entry_bytes": 36,
+    "manifest_vec_entry_bytes": 80,
+    "set_bucket_bytes": 41,
+    "map_bucket_bytes": 73
+  }
 }

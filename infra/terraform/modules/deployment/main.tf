@@ -27,6 +27,10 @@ resource "terraform_data" "input_checks" {
       error_message = "Controller secret parameters must not overlap the configuration generations subtree."
     }
     precondition {
+      condition     = local.upload_bytes >= local.required_upload_bytes
+      error_message = "s3_cache_tuning.upload_buffer_bytes must fund the largest upload the controller makes with this tuning (see memory.json), or the controller refuses to start: raise it or lower multipart_max_concurrent_uploads or single_put_max."
+    }
+    precondition {
       condition     = !local.network_granted || var.execution_egress != null
       error_message = "A network grant requires execution_egress."
     }
@@ -103,6 +107,7 @@ locals {
     var.http2_transport_memory_budget,
     var.s3_cache_tuning.small_blob_cache_bytes,
     var.s3_cache_tuning.upload_buffer_bytes,
+    var.s3_cache_tuning.single_put_max,
   ])) : text => tonumber(regex("^[0-9]+", text)) * local.byte_units[regex("[A-Za-z]+$", text)] }
   transport_budget = local.size_bytes[var.http2_transport_memory_budget]
   small_blob_bytes = var.s3_cache_tuning.small_blob_cache_bytes == null ? local.memory_defaults.small_blob_cache_bytes : local.size_bytes[var.s3_cache_tuning.small_blob_cache_bytes]
@@ -112,6 +117,27 @@ locals {
   existence_entries = coalesce(var.s3_cache_tuning.existence_cache_entries, local.memory_defaults.existence_cache_entries)
   existence_buckets = local.existence_entries < 4 ? 4 : local.existence_entries < 8 ? 8 : min([for e in range(3, 63) : pow(2, e) if pow(2, e) >= floor(local.existence_entries * 8 / 7)]...)
   existence_bytes   = local.existence_entries * local.memory_defaults.existence_node_bytes + local.existence_buckets * local.memory_defaults.existence_bucket_bytes
+  # The largest share one S3 upload asks for at once, as the controller computes it when it parses
+  # [cache.s3.tuning] (S3Tuning::minimum_upload_buffer_bytes): content-defined chunks, with the
+  # chunker, the chunks awaiting upload with their zstd copies and contexts, and the bookkeeping of
+  # a manifest of the most entries, or a sampled compressed upload, its sample, first part and
+  # streaming compressor. The constants are pinned to the Rust ones by tests.
+  upload_limits        = local.memory_defaults.upload
+  single_put_max       = var.s3_cache_tuning.single_put_max == null ? local.memory_defaults.single_put_max : local.size_bytes[var.s3_cache_tuning.single_put_max]
+  upload_queued_chunks = coalesce(var.s3_cache_tuning.multipart_max_concurrent_uploads, local.memory_defaults.multipart_max_concurrent_uploads) + 1
+  manifest_entries     = floor(local.upload_limits.max_manifest_bytes / local.upload_limits.manifest_entry_bytes)
+  manifest_buckets     = min([for e in range(3, 63) : pow(2, e) if pow(2, e) >= floor(local.manifest_entries * 8 / 7)]...)
+  chunk_bound          = local.upload_limits.max_chunk_bytes + floor(local.upload_limits.max_chunk_bytes / 256)
+  chunked_upload_bytes = (
+    2 * local.upload_limits.max_chunk_bytes +
+    2 * local.upload_queued_chunks * local.upload_limits.max_chunk_bytes +
+    local.upload_queued_chunks * (local.chunk_bound + local.upload_limits.one_shot_zstd_context_bytes) +
+    local.manifest_entries * local.upload_limits.manifest_vec_entry_bytes +
+    local.manifest_buckets * (local.upload_limits.set_bucket_bytes + local.upload_limits.map_bucket_bytes) +
+    local.manifest_entries * local.upload_limits.manifest_entry_bytes + 20
+  )
+  sampled_upload_bytes  = 2 * local.single_put_max + local.upload_limits.stream_zstd_context_bytes + local.single_put_max + floor(local.single_put_max / 256)
+  required_upload_bytes = max(local.chunked_upload_bytes, local.sampled_upload_bytes)
   declared_memory_bytes = sum([
     local.transport_budget,
     local.memory_defaults.max_inflight_blob_bytes,
