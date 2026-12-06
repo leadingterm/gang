@@ -3332,7 +3332,11 @@ mod harness {
         assert!(totals.cancels > 40);
         assert!(totals.worker_losses > 80);
         assert!(totals.cordons > 80);
-        assert!(totals.replacements > 10, "replacements={}", totals.replacements);
+        assert!(
+            totals.replacements > 10,
+            "replacements={}",
+            totals.replacements
+        );
         assert!(totals.retain_drains > 40);
         assert!(totals.backward_wall_jumps > 150);
     }
