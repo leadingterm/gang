@@ -44,6 +44,7 @@ struct Output<W> {
     writer: Option<W>,
     warned: HashSet<String>,
     skipped: HashSet<String>,
+    adjusted: HashSet<String>,
 }
 
 impl<W: Write + Send + 'static> EmfExporter<W> {
@@ -55,6 +56,7 @@ impl<W: Write + Send + 'static> EmfExporter<W> {
                 writer: Some(writer),
                 warned: HashSet::new(),
                 skipped: HashSet::new(),
+                adjusted: HashSet::new(),
             }),
         }
     }
@@ -67,12 +69,14 @@ impl<W: Write + Send + 'static> PushMetricExporter for EmfExporter<W> {
             writer,
             warned,
             skipped,
+            adjusted,
         } = &mut *output;
         let mut batch = Batch {
             namespace: &self.namespace,
             writer: writer.as_mut().ok_or(OTelSdkError::AlreadyShutdown)?,
             warned,
             skipped,
+            adjusted,
             line: Vec::new(),
             dropped: BTreeMap::new(),
         };
@@ -244,6 +248,7 @@ struct Batch<'a, W> {
     writer: &'a mut W,
     warned: &'a mut HashSet<String>,
     skipped: &'a mut HashSet<String>,
+    adjusted: &'a mut HashSet<String>,
     line: Vec<u8>,
     dropped: BTreeMap<DropReason, u64>,
 }
@@ -332,6 +337,12 @@ impl<W: Write> Batch<'_, W> {
             tracing::warn!(
                 metric = metric.name(),
                 "EMF skipped attributes named like reserved record keys"
+            );
+        }
+        if identity.adjusted_property && self.adjusted.insert(metric.name().into()) {
+            tracing::warn!(
+                metric = metric.name(),
+                "EMF skipped empty and truncated oversized attribute properties"
             );
         }
         let Some(value) = value else {
@@ -428,10 +439,12 @@ struct SeriesIdentity<'a> {
     dimensions: BTreeMap<&'a str, &'a str>,
     properties: BTreeMap<&'a str, Cow<'a, str>>,
     skipped_reserved: bool,
+    adjusted_property: bool,
 }
 
 /// Splits a series' attributes into declared dimensions and properties. Returns `None` when a
-/// dimension value is not bounded text, or a property value does not render as bounded text.
+/// dimension value is not bounded text, since it cannot be keyed. A property never invalidates
+/// the series: an empty one is skipped and an oversized one is truncated.
 fn series_identity<'a>(
     metric: &str,
     attributes: impl Iterator<Item = &'a KeyValue>,
@@ -453,17 +466,30 @@ fn series_identity<'a>(
             identity.dimensions.insert(key, value.as_str());
         } else {
             let value = attr.value.as_str();
-            if !is_bounded_text(&value) {
-                return None;
+            if value.trim().is_empty() {
+                identity.adjusted_property = true;
+            } else if value.len() > MAX_TEXT {
+                identity.adjusted_property = true;
+                let end = (0..=MAX_TEXT)
+                    .rev()
+                    .find(|&end| value.is_char_boundary(end))
+                    .unwrap_or_default();
+                identity
+                    .properties
+                    .insert(key, Cow::Owned(value[..end].to_owned()));
+            } else {
+                identity.properties.insert(key, value);
             }
-            identity.properties.insert(key, value);
         }
     }
     (identity.dimensions.len() <= MAX_DIMENSIONS).then_some(identity)
 }
 
+/// The longest dimension or property value, in bytes.
+const MAX_TEXT: usize = 1024;
+
 fn is_bounded_text(value: &str) -> bool {
-    !value.trim().is_empty() && value.len() <= 1024
+    !value.trim().is_empty() && value.len() <= MAX_TEXT
 }
 
 #[cfg(test)]
@@ -756,7 +782,7 @@ mod tests {
         let provider = provider(&lines);
         let refusals = provider
             .meter("gang.test")
-            .u64_counter("gang.test.reservation_failures")
+            .u64_counter("gang.test.reservation_refusals")
             .build();
         refusals.add(1, &[KeyValue::new("reason", "oversized")]);
         refusals.add(1, &[KeyValue::new("reason", "oversized")]);
@@ -775,7 +801,7 @@ mod tests {
                 json!([["reason"]])
             );
             assert_eq!(record["reason"], reason);
-            assert_eq!(record["gang.test.reservation_failures"], value);
+            assert_eq!(record["gang.test.reservation_refusals"], value);
         }
     }
 
@@ -873,6 +899,36 @@ mod tests {
         assert_eq!(dimensions(&records[0]), &json!([["reason"]]));
         assert_eq!(records[0]["custom_key"], "anything");
         assert_eq!(records[0]["attempt"], "3");
+        assert_eq!(records[0]["gang.test.custom"], 1);
+    }
+
+    #[test]
+    fn empty_property_is_skipped_and_oversized_property_is_truncated_on_a_char_boundary() {
+        let lines = Lines::default();
+        let provider = provider(&lines);
+        // 1023 ASCII bytes then a two-byte character straddling the 1024-byte limit.
+        let oversized = format!("{}é{}", "a".repeat(1023), "b".repeat(10));
+        provider
+            .meter("gang.test")
+            .u64_counter("gang.test.custom")
+            .build()
+            .add(
+                1,
+                &[
+                    KeyValue::new("reason", "budget"),
+                    KeyValue::new("blank", " "),
+                    KeyValue::new("long", oversized),
+                    KeyValue::new("kept", "yes"),
+                ],
+            );
+        provider.shutdown().unwrap();
+        let records = read_records(&lines);
+        assert_no_drops(&records);
+        assert_eq!(records.len(), 1);
+        assert_eq!(dimensions(&records[0]), &json!([["reason"]]));
+        assert!(records[0].get("blank").is_none());
+        assert_eq!(records[0]["long"], "a".repeat(1023));
+        assert_eq!(records[0]["kept"], "yes");
         assert_eq!(records[0]["gang.test.custom"], 1);
     }
 
