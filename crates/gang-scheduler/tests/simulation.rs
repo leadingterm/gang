@@ -373,11 +373,13 @@ mod harness {
                 total.ineligible += events.ineligible;
                 total.capacity += events.capacity;
                 total.displaced += events.displaced;
+                total.repinned += events.repinned;
                 released[index] = events.dispatched
                     + events.removed
                     + events.ineligible
                     + events.capacity
-                    + events.displaced;
+                    + events.displaced
+                    + events.repinned;
             }
             released
         }
@@ -2332,11 +2334,14 @@ mod harness {
         sim.advance_clock(110_000, false);
         sim.action_timer_sweep();
         assert_eq!(pinned(&sim), Some(held));
+        let ages: Vec<_> = sim
+            .scheduler
+            .queue()
+            .headroom_ages(0, PriorityTier::Interactive, sim.now().tick)
+            .collect();
         assert_eq!(
-            sim.scheduler
-                .queue()
-                .headroom_age(0, PriorityTier::Interactive, sim.now().tick),
-            Some(Duration::from_secs(230)),
+            ages,
+            [Duration::from_secs(230)],
             "the pinned hold retains its original age through partial drain"
         );
         let refill = sim
@@ -2381,13 +2386,14 @@ mod harness {
     }
 
     /// Minutes until each worker's last filler finishes. Placement ranking prefers worker 0,
-    /// which drains last; worker 7 drains first.
+    /// which drains last; workers 7, 3 and 9 drain first.
     const DRAIN_MINUTES: [u64; 13] = [22, 14, 19, 9, 16, 12, 20, 7, 17, 11, 21, 15, 18];
     const DRAIN_FILLERS: u64 = 5;
     const DRAIN_FILLER_CORES: u64 = 3;
-    const DRAIN_WORKER_MILLICORES: u64 = 15_000;
     const DRAIN_BACKLOG: usize = 300;
-    const DRAIN_BACKLOG_MS: u64 = 120_000;
+    const SHORT_BACKLOG_MS: u64 = 120_000;
+    const LONG_BACKLOG_MS: u64 = 1_800_000;
+    const HEAD_MILLICORES: u64 = 13_984;
 
     /// Filler `slot` (1-based) on `worker` ends at that share of the worker's drain time.
     fn filler_ms(worker: usize, slot: u64) -> u64 {
@@ -2396,6 +2402,25 @@ mod harness {
 
     fn filler_target(worker: usize, slot: u64) -> String {
         format!("//drain:fill-{worker}-{slot}")
+    }
+
+    /// Workers in the order their fillers drain.
+    fn drain_order() -> Vec<usize> {
+        let mut order: Vec<usize> = (0..DRAIN_MINUTES.len()).collect();
+        order.sort_by_key(|&worker| DRAIN_MINUTES[worker]);
+        order
+    }
+
+    /// Millicore-ms that `worker`'s fillers free before it drains, which no refill may use while
+    /// a hold pins it from the start.
+    fn released_before_drain(worker: usize) -> u128 {
+        let drain_ms = filler_ms(worker, DRAIN_FILLERS);
+        (1..DRAIN_FILLERS)
+            .map(|slot| {
+                let unused_ms = drain_ms - filler_ms(worker, slot);
+                u128::from(DRAIN_FILLER_CORES * 1_000 * unused_ms)
+            })
+            .sum()
     }
 
     fn origin_ms(tick: Tick) -> u64 {
@@ -2430,23 +2455,28 @@ mod harness {
         attempt_id: AttemptId,
     }
 
-    /// The `gang#97` shape: 13 saturated 15-core workers whose 3-core fillers end at learned,
-    /// staggered times, a Background backlog that refills every freed slot, and optionally a
-    /// Gate head reserving 13,984m. Every attempt is acknowledged in its dispatch step and
-    /// completes exactly at its learned runtime.
+    /// 15-core workers whose attempts are acknowledged in the step that dispatches them and
+    /// complete at a chosen runtime, with the free CPU each leaves idle while other work waits.
     struct DrainFleet {
         sim: Sim,
         workers: Vec<WorkerKey>,
-        head: Option<OperationKey>,
+        heads: Vec<OperationKey>,
+        /// Worker and time each head was dispatched to.
+        starts: HashMap<OperationKey, (WorkerKey, u64)>,
         runtimes: HashMap<OperationKey, u64>,
         finishes: Vec<Finish>,
-        /// Free millicore-milliseconds per worker, integrated while backlog waits.
-        idle: Vec<u128>,
+        /// Free millicore-ms per worker while one of `heads` pins it and other work waits.
+        held_idle: Vec<u128>,
+        /// Free millicore-ms on workers neither pinned for nor running one of `heads`, while
+        /// other work waits.
+        other_idle: u128,
         started_ms: u64,
     }
 
     impl DrainFleet {
-        fn new(with_head: bool) -> Self {
+        /// An empty fleet that learned each `(target, mnemonic, runtime_ms)` from enough
+        /// identical samples to grant speculation.
+        fn with_history(history: &[(String, &str, u64)]) -> Self {
             let catalog = headroom_catalog();
             let mut policy = sim_policy(97);
             policy.worker_timeout = Duration::from_hours(2);
@@ -2458,33 +2488,39 @@ mod harness {
                 Learned::new(&policy.actions, &policy.scaling, catalog.len()).expect("learned");
             let durations = learned.histories_mut().durations_mut();
             let wall = Timestamp::from_unix_millis(INITIAL_WALL_MS);
-            for _ in 0..samples {
-                durations.record("//drain:backlog", "Backlog", DRAIN_BACKLOG_MS, wall);
-                for worker in 0..DRAIN_MINUTES.len() {
-                    for slot in 1..=DRAIN_FILLERS {
-                        let target = filler_target(worker, slot);
-                        durations.record(&target, "Fill", filler_ms(worker, slot), wall);
-                    }
+            for (target, mnemonic, runtime_ms) in history {
+                for _ in 0..samples {
+                    durations.record(target, mnemonic, *runtime_ms, wall);
                 }
             }
             let sim = Sim::with_learned(97, catalog, policy, learned);
             let started_ms = sim.tick_ms;
-            let mut fleet = Self {
+            Self {
                 sim,
                 workers: Vec::new(),
-                head: None,
+                heads: Vec::new(),
+                starts: HashMap::new(),
                 runtimes: HashMap::new(),
                 finishes: Vec::new(),
-                idle: vec![0; DRAIN_MINUTES.len()],
+                held_idle: Vec::new(),
+                other_idle: 0,
                 started_ms,
-            };
+            }
+        }
+
+        /// The `gang#97` shape: 13 saturated 15-core workers whose 3-core fillers end at learned,
+        /// staggered times, `heads` Gate heads reserving 13,984m, then a Background backlog of
+        /// `backlog_ms` actions that refills every freed slot.
+        fn saturated(heads: usize, backlog_ms: u64) -> Self {
+            let mut history = vec![("//drain:backlog".to_owned(), "Backlog", backlog_ms)];
             for worker in 0..DRAIN_MINUTES.len() {
-                let instance = InstanceId::try_new(format!("i-fit-{worker}")).expect("instance");
-                let key = fleet
-                    .sim
-                    .register_new_worker(0, Arc::new(instance), false, false, None)
-                    .expect("worker");
-                fleet.workers.push(key);
+                for slot in 1..=DRAIN_FILLERS {
+                    history.push((filler_target(worker, slot), "Fill", filler_ms(worker, slot)));
+                }
+            }
+            let mut fleet = Self::with_history(&history);
+            for worker in 0..DRAIN_MINUTES.len() {
+                let key = fleet.add_worker();
                 for slot in 1..=DRAIN_FILLERS {
                     let request = drain_request(
                         &format!("operations/fill-{worker}-{slot}"),
@@ -2497,15 +2533,8 @@ mod harness {
                     assert_eq!(running_attempt(&fleet.sim, filler).0, key);
                 }
             }
-            if with_head {
-                let request = drain_request(
-                    "operations/head",
-                    "//drain:head",
-                    "Head",
-                    200,
-                    (property::CPU_MILLICORES, 13_984),
-                );
-                fleet.head = Some(fleet.submit(request, DRAIN_BACKLOG_MS));
+            for index in 0..heads {
+                fleet.submit_head(&format!("operations/head-{index}"));
             }
             for index in 0..DRAIN_BACKLOG {
                 let request = drain_request(
@@ -2515,9 +2544,37 @@ mod harness {
                     10,
                     (property::CPU_COUNT, DRAIN_FILLER_CORES),
                 );
-                fleet.submit(request, DRAIN_BACKLOG_MS);
+                fleet.submit(request, backlog_ms);
             }
             fleet
+        }
+
+        fn add_worker(&mut self) -> WorkerKey {
+            let instance =
+                InstanceId::try_new(format!("i-fit-{}", self.workers.len())).expect("instance");
+            let key = self
+                .sim
+                .register_new_worker(0, Arc::new(instance), false, false, None)
+                .expect("worker");
+            self.workers.push(key);
+            self.held_idle.push(0);
+            key
+        }
+
+        /// Queues a Gate head reserving 13,984m that runs for half an hour once started.
+        fn submit_head(&mut self, name: &str) -> OperationKey {
+            let request = drain_request(
+                name,
+                "//drain:head",
+                "Head",
+                200,
+                (property::CPU_MILLICORES, HEAD_MILLICORES),
+            );
+            let head = self.sim.execute_request(request).expect("admitted");
+            self.runtimes.insert(head, LONG_BACKLOG_MS);
+            self.heads.push(head);
+            self.accept_assignments();
+            head
         }
 
         fn submit(&mut self, request: AdmissionRequest, runtime_ms: u64) -> OperationKey {
@@ -2531,14 +2588,6 @@ mod harness {
         fn accept_assignments(&mut self) {
             let mut assigned = Vec::new();
             loop {
-                assert!(
-                    !self
-                        .sim
-                        .effects
-                        .iter()
-                        .any(|effect| matches!(effect, Effect::KillWorker { .. })),
-                    "exact runtimes never overrun a lease"
-                );
                 for effect in &self.sim.effects {
                     if let Effect::AssignWorker {
                         worker,
@@ -2558,6 +2607,9 @@ mod harness {
                 };
                 self.sim
                     .deliver_worker_event(worker, accept, "drain accept", true);
+                if self.heads.contains(&operation) {
+                    self.starts.insert(operation, (worker, self.sim.tick_ms));
+                }
                 self.finishes.push(Finish {
                     at_ms: self.sim.tick_ms + self.runtimes[&operation],
                     worker,
@@ -2566,7 +2618,7 @@ mod harness {
             }
         }
 
-        /// Plays completions and scheduler timers up to `until_ms`.
+        /// Plays completions, then scheduler timers due at the same instant, up to `until_ms`.
         fn run_until(&mut self, until_ms: u64) {
             loop {
                 let now_ms = self.sim.tick_ms;
@@ -2582,7 +2634,7 @@ mod harness {
                 let Some(at) = next else {
                     return;
                 };
-                if timer.is_some_and(|timer| timer <= at) {
+                if finish.is_none_or(|finish| finish > at) {
                     self.sim.action_timer_sweep();
                     self.accept_assignments();
                     continue;
@@ -2616,11 +2668,12 @@ mod harness {
             }
         }
 
-        /// Charges each worker's free CPU up to `to_ms` while backlog waits for capacity.
+        /// Charges each worker's free CPU up to `to_ms` while work other than the heads waits.
         fn integrate_idle(&mut self, to_ms: u64) {
             let elapsed = to_ms - self.sim.tick_ms;
             if self.backlog_waits() {
-                for (idle, &key) in self.idle.iter_mut().zip(&self.workers) {
+                for index in 0..self.workers.len() {
+                    let key = self.workers[index];
                     let ledger = &self
                         .sim
                         .scheduler
@@ -2629,41 +2682,73 @@ mod harness {
                         .expect("worker")
                         .ledger;
                     let free = ledger.capacity().cpu_millicores - ledger.reserved().cpu_millicores;
-                    *idle += u128::from(free) * u128::from(elapsed);
+                    let idle = u128::from(free) * u128::from(elapsed);
+                    if self.pins_for_head(key) {
+                        self.held_idle[index] += idle;
+                    } else if !self.runs_head(key) {
+                        self.other_idle += idle;
+                    }
                 }
             }
             self.sim.advance_clock(elapsed, false);
         }
 
-        fn backlog_waits(&self) -> bool {
-            let head_queued = self.head.is_some_and(|head| {
-                self.sim
-                    .scheduler
-                    .operations()
-                    .get(head)
-                    .is_some_and(|op| op.stage == OperationStage::Queued)
-            });
-            self.sim.scheduler.queue().len() > usize::from(head_queued)
+        fn pins_for_head(&self, worker: WorkerKey) -> bool {
+            self.sim
+                .scheduler
+                .queue()
+                .headrooms(0)
+                .any(|(head, pinned)| pinned == worker && self.heads.contains(&head.key))
         }
 
-        fn head_start_ms(&self) -> Option<u64> {
+        fn runs_head(&self, worker: WorkerKey) -> bool {
             let attempts = self.sim.scheduler.attempts();
-            let attempt = attempts.get(attempts.active_for_operation(self.head?)?)?;
-            Some(origin_ms(attempt.dispatched_at.tick))
+            self.heads.iter().any(|&head| {
+                attempts
+                    .active_for_operation(head)
+                    .and_then(|attempt| attempts.get(attempt))
+                    .is_some_and(|attempt| attempt.worker == worker)
+            })
+        }
+
+        fn backlog_waits(&self) -> bool {
+            let queued_heads = self
+                .heads
+                .iter()
+                .filter(|&&head| {
+                    self.sim
+                        .scheduler
+                        .operations()
+                        .get(head)
+                        .is_some_and(|op| op.stage == OperationStage::Queued)
+                })
+                .count();
+            self.sim.scheduler.queue().len() > queued_heads
+        }
+
+        fn pinned(&self, head: OperationKey) -> Option<WorkerKey> {
+            self.sim
+                .scheduler
+                .queue()
+                .headrooms(0)
+                .find_map(|(holder, worker)| (holder.key == head).then_some(worker))
+        }
+
+        /// The worker `head` started on and when.
+        fn head_start(&self, head: OperationKey) -> Option<(WorkerKey, u64)> {
+            self.starts.get(&head).copied()
         }
     }
 
     /// `gang#97`: a 13,984m head on 13 saturated 15-core workers pins the worker whose learned
-    /// attempts drain first, starts when that worker drains, and costs only that worker's
-    /// drain relative to the same fleet without the head.
+    /// attempts drain first, starts when that worker drains, and idles capacity only there.
     #[test]
     fn whole_worker_head_pins_the_earliest_projected_drain() {
-        let mut with_head = DrainFleet::new(true);
-        let earliest = (0..DRAIN_MINUTES.len())
-            .min_by_key(|&worker| DRAIN_MINUTES[worker])
-            .expect("workers");
-        let registry = with_head.sim.scheduler.workers();
-        let placement_first = with_head
+        let mut fleet = DrainFleet::saturated(1, SHORT_BACKLOG_MS);
+        let head = fleet.heads[0];
+        let earliest = drain_order()[0];
+        let registry = fleet.sim.scheduler.workers();
+        let placement_first = fleet
             .workers
             .iter()
             .copied()
@@ -2675,58 +2760,152 @@ mod harness {
             })
             .expect("workers");
         assert_ne!(
-            placement_first, with_head.workers[earliest],
+            placement_first, fleet.workers[earliest],
             "the scenario must separate placement rank from the earliest drain"
         );
-        let (holder, pinned) = with_head
-            .sim
-            .scheduler
-            .queue()
-            .headroom(0)
-            .expect("the head holds a worker on arrival");
-        assert_eq!(Some(holder.key), with_head.head);
         assert_eq!(
-            pinned, with_head.workers[earliest],
+            fleet.pinned(head),
+            Some(fleet.workers[earliest]),
             "the hold must pin worker {earliest}, the earliest projected fit"
         );
 
-        let drain_ms = filler_ms(earliest, DRAIN_FILLERS);
-        let projected_ms = with_head.started_ms + drain_ms;
-        with_head.run_until(projected_ms);
+        let projected_ms = fleet.started_ms + filler_ms(earliest, DRAIN_FILLERS);
+        fleet.run_until(projected_ms);
         // Zero tolerance: the harness acknowledges each assignment in its dispatch step and
         // completes it at exactly its learned runtime, which are the projection's inputs.
         assert_eq!(
-            with_head.head_start_ms(),
-            Some(projected_ms),
+            fleet.head_start(head),
+            Some((fleet.workers[earliest], projected_ms)),
             "the head starts when its pinned worker drains"
         );
-
-        let mut baseline = DrainFleet::new(false);
-        baseline.run_until(projected_ms);
-        assert!(with_head.backlog_waits() && baseline.backlog_waits());
-        for worker in (0..DRAIN_MINUTES.len()).filter(|&worker| worker != earliest) {
-            assert_eq!(
-                with_head.idle[worker], baseline.idle[worker],
-                "the hold cost capacity on unheld worker {worker}"
-            );
-        }
-        let lost = with_head.idle[earliest]
-            .checked_sub(baseline.idle[earliest])
-            .expect("the hold cannot add capacity");
-        // Without a hold the backlog refills each freed filler slot at once, so the most the hold
-        // can idle is those slots until the drain, at most one worker for the drain interval.
-        let released: u128 = (1..DRAIN_FILLERS)
-            .map(|slot| {
-                let unused_ms = drain_ms - filler_ms(earliest, slot);
-                u128::from(DRAIN_FILLER_CORES * 1_000 * unused_ms)
-            })
-            .sum();
-        let one_worker = u128::from(DRAIN_WORKER_MILLICORES * drain_ms);
-        assert!(
-            lost <= released && released <= one_worker,
-            "lost {lost} millicore-ms exceeds the released {released} or one worker {one_worker}"
+        assert!(fleet.backlog_waits());
+        assert_eq!(
+            fleet.other_idle, 0,
+            "the backlog refills every slot freed off the pinned worker"
         );
-        with_head.sim.run_to_quiescence();
+        // Without a hold the backlog refills each freed filler slot at once, so the hold idles at
+        // most those slots until the drain: less than one worker for the drain interval.
+        let lost = fleet.held_idle[earliest];
+        let released = released_before_drain(earliest);
+        assert!(
+            lost <= released,
+            "lost {lost} millicore-ms exceeds the {released} the pinned worker released"
+        );
+        fleet.sim.run_to_quiescence();
+    }
+
+    /// `gang#97` with several same-tier whole-worker heads: each holds its own worker, so the k-th
+    /// head starts at the k-th earliest drain instead of queueing behind earlier heads' drains,
+    /// and each hold idles only what its own worker frees before draining.
+    #[test]
+    fn same_tier_heads_each_drain_their_own_worker() {
+        let order = drain_order();
+        for heads in [2, 3] {
+            let mut fleet = DrainFleet::saturated(heads, LONG_BACKLOG_MS);
+            let last_ms = fleet.started_ms + filler_ms(order[heads - 1], DRAIN_FILLERS);
+            fleet.run_until(last_ms);
+            for (rank, &head) in fleet.heads.iter().enumerate() {
+                let worker = order[rank];
+                let drain_ms = fleet.started_ms + filler_ms(worker, DRAIN_FILLERS);
+                assert_eq!(
+                    fleet.head_start(head),
+                    Some((fleet.workers[worker], drain_ms)),
+                    "head {rank} of {heads} starts when worker {worker} drains"
+                );
+                let lost = fleet.held_idle[worker];
+                let released = released_before_drain(worker);
+                assert!(
+                    lost <= released,
+                    "head {rank} of {heads}: lost {lost} millicore-ms exceeds the {released} worker {worker} released"
+                );
+            }
+            assert!(fleet.backlog_waits());
+            assert_eq!(fleet.other_idle, 0, "{heads} heads idled unpinned workers");
+        }
+    }
+
+    /// A worker whose attempt outlived its learned mean still projects a drain, within the
+    /// overdue horizon, so it ranks ahead of a worker learned to drain later.
+    #[test]
+    fn late_attempt_keeps_its_worker_earliest() {
+        let history = [("b", 200_000), ("c", 300_000), ("a", 60_000)]
+            .map(|(name, runtime_ms)| (format!("//late:{name}"), "Block", runtime_ms));
+        let mut fleet = DrainFleet::with_history(&history);
+        // Assigned first, `b` ranks first for placement.
+        for (name, runtime_ms) in [("b", 200_000), ("c", 300_000), ("a", 80_000)] {
+            fleet.add_worker();
+            let request = drain_request(
+                &format!("operations/block-{name}"),
+                &format!("//late:{name}"),
+                "Block",
+                10,
+                (property::CPU_COUNT, 15),
+            );
+            fleet.submit(request, runtime_ms);
+        }
+        let a = fleet.workers[2];
+        fleet.run_until(fleet.started_ms + 70_000);
+        let head = fleet.submit_head("operations/head");
+        assert_eq!(
+            fleet.pinned(head),
+            Some(a),
+            "`a` is 10 s past its 60 s mean, expected by 130 s; `b` drains at 200 s"
+        );
+        fleet.run_until(fleet.started_ms + 80_000);
+        assert_eq!(fleet.head_start(head), Some((a, fleet.started_ms + 80_000)));
+        fleet.sim.run_to_quiescence();
+    }
+
+    /// A hold whose worker overruns its projected drain moves once to a worker now projected to
+    /// drain sooner, and never again.
+    #[test]
+    fn overrun_hold_repins_once() {
+        let history = [("a", 60_000), ("b", 120_000), ("c", 300_000)]
+            .map(|(name, runtime_ms)| (format!("//overrun:{name}"), "Block", runtime_ms));
+        let mut fleet = DrainFleet::with_history(&history);
+        // `a` and `b` overrun their learned runtimes; `c` does not.
+        for (name, runtime_ms) in [("a", 600_000), ("b", 400_000), ("c", 300_000)] {
+            fleet.add_worker();
+            let request = drain_request(
+                &format!("operations/block-{name}"),
+                &format!("//overrun:{name}"),
+                "Block",
+                10,
+                (property::CPU_COUNT, 15),
+            );
+            fleet.submit(request, runtime_ms);
+        }
+        let [a, b, c] = [0, 1, 2].map(|index| fleet.workers[index]);
+        let head = fleet.submit_head("operations/head");
+        assert_eq!(fleet.pinned(head), Some(a), "`a` is learned to drain first");
+
+        // At 60 s `a` is late: its p50 bound, 65.535 s, still beats `b`'s 120 s. Past every bound,
+        // `a` is expected 60 s later, at 125.535 s, so the hold moves to `b`.
+        fleet.run_until(fleet.started_ms + 65_534);
+        assert_eq!(fleet.pinned(head), Some(a));
+        fleet.run_until(fleet.started_ms + 65_535);
+        assert_eq!(
+            fleet.pinned(head),
+            Some(b),
+            "the overrun hold re-pins to `b`"
+        );
+        let repinned =
+            |fleet: &DrainFleet| fleet.sim.headroom[PriorityTier::Gate.dispatch_index()].repinned;
+        assert_eq!(repinned(&fleet), 1);
+
+        fleet.run_until(fleet.started_ms + 299_999);
+        assert_eq!(
+            (fleet.pinned(head), repinned(&fleet)),
+            (Some(b), 1),
+            "`b` overran too, but a hold re-pins only once"
+        );
+        fleet.run_until(fleet.started_ms + 300_000);
+        assert_eq!(
+            fleet.head_start(head),
+            Some((c, fleet.started_ms + 300_000)),
+            "the head still takes the first worker that frees"
+        );
+        fleet.sim.run_to_quiescence();
     }
 
     fn easy_fixture(learned_short_job: bool) -> (Sim, WorkerKey, OperationKey, AttemptId) {
@@ -2769,6 +2948,10 @@ mod harness {
             if learned_short_job {
                 durations.record("//easy:cell", "ShortBackfill", 2_000, wall);
             }
+        }
+        // Mean 1.6 s with a 4 s tail: once late, expected by its p90 bound of 4.095 s.
+        for runtime_ms in [1_000, 1_000, 1_000, 1_000, 4_000] {
+            durations.record("//easy:cell", "Quick", runtime_ms, wall);
         }
         let mut sim = Sim::with_learned(125, catalog, policy, learned);
         let worker = sim
@@ -2856,6 +3039,54 @@ mod harness {
             !sim.effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::BackfillPreemptions { .. }))
+        );
+    }
+
+    #[test]
+    fn a_late_blocker_grants_no_lease() {
+        let (mut sim, _, _, _) = easy_fixture(true);
+        sim.advance_clock(13_000, false);
+        let fill = submit_backfill(&mut sim, "operations/after-mean", "ShortBackfill", 100);
+        assert!(
+            sim.scheduler
+                .attempts()
+                .active_for_operation(fill)
+                .is_none(),
+            "the blocker outlived its 12 s mean, so the head's projected fit rests on a guess"
+        );
+        let (holder, _) = sim.scheduler.queue().headroom(0).expect("hold");
+        assert_eq!(sim.scheduler.queue().backfill_shadow(0, holder), None);
+    }
+
+    #[test]
+    fn a_late_successor_keeps_inherited_lease_deadlines() {
+        let (mut sim, worker, _, _) = easy_fixture_with_policy(true, 100, Duration::from_secs(20));
+        let quick = sim
+            .execute_request(backfill_request("operations/quick", "Quick", 200, 20))
+            .expect("Gate passes the Interactive hold");
+        assert_eq!(running_attempt(&sim, quick).0, worker);
+        let fill = submit_backfill(&mut sim, "operations/leased", "ShortBackfill", 10);
+        let old = lease(&sim, fill).expect("a lease up to the blocker's 12 s mean");
+        sim.advance_clock(2_000, false);
+        // The Gate head would fit once the quick attempt, now past its 1.6 s mean, ends at its
+        // 4.095 s p90 bound; only the blocker and the lease, both on time at 12 s, back a shadow.
+        let gate = sim
+            .execute_request(headroom_request("operations/late-successor", 200, 20))
+            .expect("Gate queues");
+        let (holder, pinned) = sim.scheduler.queue().headroom(0).expect("Gate hold");
+        assert_eq!((holder.key, pinned), (gate, worker));
+        assert_eq!(
+            lease(&sim, fill),
+            Some(gang_scheduler::BackfillLease {
+                holder: gate,
+                shadow: old.shadow,
+            }),
+            "a guess about the late attempt must not pull the inherited deadline in"
+        );
+        assert_eq!(
+            sim.scheduler.queue().backfill_shadow(0, holder),
+            Some(old.shadow),
+            "the shadow comes from the on-time blocker and lease alone"
         );
     }
 

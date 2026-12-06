@@ -60,6 +60,7 @@ impl BackfillStop {
 #[derive(Debug)]
 pub(crate) struct Release {
     at: Tick,
+    late: bool,
     resources: ActionResources,
     compute: bool,
 }
@@ -67,6 +68,8 @@ pub(crate) struct Release {
 pub(crate) struct Backfill<'a> {
     pub now: Now,
     pub budget: Duration,
+    /// `[actions.headroom] overdue_horizon`.
+    pub overdue_horizon: Duration,
     pub attempts: &'a Attempts,
     pub durations: &'a mut ActionDurations,
     pub releases: &'a mut Vec<Release>,
@@ -114,9 +117,10 @@ impl Backfill<'_> {
             return Err(blocked);
         };
         let earliest_finish = self.now.tick + tail;
-        let shadow = queue
-            .backfill_shadow(record.fleet, head)
-            .or_else(|| self.projected_start(operations, head, worker, record));
+        let shadow = queue.backfill_shadow(record.fleet, head).or_else(|| {
+            self.projected_start(operations, head, worker, record)
+                .and_then(ProjectedFit::shadow)
+        });
         let Some(shadow) = shadow
             .filter(|&shadow| earliest_finish < shadow && shadow < self.now.tick + self.budget)
         else {
@@ -132,21 +136,23 @@ impl Backfill<'_> {
         ))
     }
 
-    /// Projects when `head` fits `worker` from learned attempt durations and outstanding lease
-    /// deadlines, or `None` when an attempt the head waits for has no duration history.
+    /// Projects when `head` fits `worker`: attempts release at their learned runtime
+    /// ([`ActionDurations::runtime`]) and leases at their deadlines, against the head's CPU,
+    /// memory, disk and slot needs. `None` only when the head waits for an attempt with no
+    /// duration history.
     ///
-    /// This is the shadow of a hold's speculative leases and the ranking of its pin.
+    /// Its time ranks a hold's pin; its firm time is the shadow of the hold's speculative leases.
     pub(crate) fn projected_start(
         &mut self,
         operations: &Operations,
         head: QueueKey,
         worker_key: WorkerKey,
         worker: &Worker,
-    ) -> Option<Tick> {
+    ) -> Option<ProjectedFit> {
         let head = operations.get(head.key)?;
-        let mut reserved = worker.ledger.reserved();
+        let reserved = worker.ledger.reserved();
         let capacity = worker.ledger.capacity();
-        let mut inflight = worker.inflight_attempts;
+        let inflight = worker.inflight_attempts;
         let fits = |reserved: ActionResources, inflight| {
             worker.slot_ceiling().is_none_or(|limit| inflight < limit)
                 && head.reservation.cpu_millicores
@@ -157,32 +163,35 @@ impl Backfill<'_> {
                 && head.reservation.disk <= capacity.disk.saturating_sub(reserved.disk)
         };
         if fits(reserved, inflight) {
-            return Some(self.now.tick);
+            return Some(ProjectedFit {
+                at: self.now.tick,
+                firm: Some(self.now.tick),
+            });
         }
         self.releases.clear();
         for &key in self.attempts.worker_attempts(worker_key) {
             let Some(attempt) = self.attempts.get(key) else {
                 continue;
             };
-            let at = if let Some(lease) = attempt.backfill_lease() {
-                lease.shadow.max(self.now.tick)
+            let (at, late) = if let Some(lease) = attempt.backfill_lease() {
+                (lease.shadow.max(self.now.tick), false)
             } else if let Some(cleanup) = attempt.backfill_cleanup_deadline() {
-                cleanup.max(self.now.tick)
+                (cleanup.max(self.now.tick), false)
             } else {
                 let Some(op) = operations.get(attempt.operation) else {
                     continue;
                 };
-                let Some(expected) =
-                    self.durations
-                        .expected(target(op), mnemonic(op), self.now.wall)
-                else {
+                let started = attempt.accepted_at.unwrap_or(attempt.dispatched_at).tick;
+                let Some(runtime) = self.durations.runtime(
+                    target(op),
+                    mnemonic(op),
+                    self.now.tick.saturating_duration_since(started),
+                    self.overdue_horizon,
+                    self.now.wall,
+                ) else {
                     continue;
                 };
-                let at = attempt.accepted_at.unwrap_or(attempt.dispatched_at).tick + expected;
-                if at <= self.now.tick {
-                    continue;
-                }
-                at
+                (started + runtime.total, runtime.late)
             };
             let compute = attempt.phase != AttemptPhase::Executed;
             let resources = if compute {
@@ -195,23 +204,63 @@ impl Backfill<'_> {
             };
             self.releases.push(Release {
                 at,
+                late,
                 resources,
                 compute,
             });
         }
         self.releases.sort_unstable_by_key(|release| release.at);
+        // Every release projects the fit; late attempts never release in the firm projection.
+        let mut every = (reserved, inflight);
+        let mut firm = (reserved, inflight);
+        let mut at = None;
         for release in &*self.releases {
-            reserved.cpu_millicores = reserved
-                .cpu_millicores
-                .saturating_sub(release.resources.cpu_millicores);
-            reserved.memory = reserved.memory.saturating_sub(release.resources.memory);
-            reserved.disk = reserved.disk.saturating_sub(release.resources.disk);
-            inflight = inflight.saturating_sub(u32::from(release.compute));
-            if fits(reserved, inflight) {
-                return Some(release.at);
+            if at.is_none() {
+                release.free(&mut every.0, &mut every.1);
+                if fits(every.0, every.1) {
+                    at = Some(release.at);
+                }
+            }
+            if release.late {
+                continue;
+            }
+            release.free(&mut firm.0, &mut firm.1);
+            if fits(firm.0, firm.1) {
+                return Some(ProjectedFit {
+                    at: at.unwrap_or(release.at),
+                    firm: Some(release.at),
+                });
             }
         }
-        None
+        at.map(|at| ProjectedFit { at, firm: None })
+    }
+}
+
+impl Release {
+    fn free(&self, reserved: &mut ActionResources, inflight: &mut u32) {
+        reserved.cpu_millicores = reserved
+            .cpu_millicores
+            .saturating_sub(self.resources.cpu_millicores);
+        reserved.memory = reserved.memory.saturating_sub(self.resources.memory);
+        reserved.disk = reserved.disk.saturating_sub(self.resources.disk);
+        *inflight = inflight.saturating_sub(u32::from(self.compute));
+    }
+}
+
+/// When a head is projected to fit a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProjectedFit {
+    /// Projected fit time, never before now. It ranks pins.
+    pub at: Tick,
+    /// The fit when attempts that outlived their learned mean never release, so no guess about
+    /// an overdue attempt backs it; `None` when the head needs such an attempt's resources.
+    pub firm: Option<Tick>,
+}
+
+impl ProjectedFit {
+    /// The backfill shadow this fit can fix.
+    pub(crate) fn shadow(self) -> Option<Tick> {
+        self.firm
     }
 }
 
