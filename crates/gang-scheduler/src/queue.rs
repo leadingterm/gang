@@ -520,13 +520,6 @@ impl OperationQueue {
         self.hold(fleet, head).map(|hold| hold.worker)
     }
 
-    /// Holds of `tier` in `fleet`.
-    pub(crate) fn tier_hold_count(&self, fleet: usize, tier: PriorityTier) -> usize {
-        self.headrooms(fleet)
-            .filter(|(head, _)| head.tier() == tier)
-            .count()
-    }
-
     fn hold(&self, fleet: usize, head: QueueKey) -> Option<&HeadroomHold> {
         let holds = &self.by_fleet.get(fleet)?.holds;
         let position = holds.binary_search_by_key(&head, |hold| hold.head).ok()?;
@@ -604,16 +597,6 @@ impl OperationQueue {
 
     pub(crate) fn min_backfill_samples(&self) -> std::num::NonZeroU32 {
         self.headroom_tuning.min_backfill_samples
-    }
-
-    /// Share of a worker above which a head may hold beyond its tier's first hold.
-    pub(crate) fn large_fraction(&self) -> gang_types::Percent {
-        self.headroom_tuning.large_fraction
-    }
-
-    /// Holds one tier may keep in a fleet.
-    pub(crate) fn max_holds_per_tier(&self) -> usize {
-        usize::try_from(self.headroom_tuning.max_holds_per_tier.get()).unwrap_or(usize::MAX)
     }
 
     pub(crate) fn allows_backfill_credit(

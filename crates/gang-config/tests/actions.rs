@@ -52,11 +52,9 @@ fn backfill_headroom_settings_are_positive_and_defaulted() {
         defaults.headroom.overdue_horizon.get(),
         Duration::from_mins(1)
     );
-    assert_eq!(defaults.headroom.large_fraction.get(), 50);
-    assert_eq!(defaults.headroom.max_holds_per_tier.get(), 4);
 
     let configured: ActionsConfig =
-        toml::from_str("[headroom]\nmax_backfill_preemptions = 3\nmin_backfill_samples = 10\nbackfill_cleanup_grace = '7s'\noverdue_horizon = '90s'\nlarge_fraction = 75\nmax_holds_per_tier = 2")
+        toml::from_str("[headroom]\nmax_backfill_preemptions = 3\nmin_backfill_samples = 10\nbackfill_cleanup_grace = '7s'\noverdue_horizon = '90s'")
             .expect("configured headroom");
     assert_eq!(configured.headroom.max_backfill_preemptions.get(), 3);
     assert_eq!(configured.headroom.min_backfill_samples.get(), 10);
@@ -68,16 +66,11 @@ fn backfill_headroom_settings_are_positive_and_defaulted() {
         configured.headroom.overdue_horizon.get(),
         Duration::from_secs(90)
     );
-    assert_eq!(configured.headroom.large_fraction.get(), 75);
-    assert_eq!(configured.headroom.max_holds_per_tier.get(), 2);
     for text in [
         "[headroom]\nmax_backfill_preemptions = 0",
         "[headroom]\nmin_backfill_samples = 0",
         "[headroom]\nbackfill_cleanup_grace = '0s'",
         "[headroom]\noverdue_horizon = '0s'",
-        "[headroom]\nlarge_fraction = 0",
-        "[headroom]\nlarge_fraction = 101",
-        "[headroom]\nmax_holds_per_tier = 0",
         "[headroom]\nunknown = 1",
     ] {
         assert!(toml::from_str::<ActionsConfig>(text).is_err(), "{text}");

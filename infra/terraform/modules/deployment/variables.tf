@@ -549,8 +549,6 @@ variable "gang_settings" {
       min_backfill_samples     = optional(number)
       backfill_cleanup_grace   = optional(string)
       overdue_horizon          = optional(string)
-      large_fraction           = optional(number)
-      max_holds_per_tier       = optional(number)
     }))
     scaling = optional(object({
       capacity_mismatch_percent = optional(number)
@@ -615,10 +613,10 @@ variable "gang_settings" {
           { ms = 1, s = 1000, m = 60000, h = 3600000, d = 86400000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", tostring(value))[1]] <= 18446744073709551615,
           false
         ) :
-        try(floor(tonumber(value)) == tonumber(value) && tonumber(value) >= 1 && tonumber(value) <= (key == "large_fraction" ? 100 : 4294967295), false)
+        try(floor(tonumber(value)) == tonumber(value) && tonumber(value) >= 1 && tonumber(value) <= 4294967295, false)
       )
     ])
-    error_message = "gang_settings.headroom durations must be positive, such as 60s, large_fraction a whole percentage from 1 to 100, and counts positive u32s."
+    error_message = "gang_settings.headroom durations must be positive, such as 60s, and counts positive u32s."
   }
 
   validation {

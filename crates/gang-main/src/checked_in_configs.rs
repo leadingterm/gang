@@ -681,10 +681,8 @@ fn deployment_rendered_actions_load_with_their_values() -> Result<(), Box<dyn Er
             headroom.min_backfill_samples.get(),
             seconds(headroom.backfill_cleanup_grace),
             seconds(headroom.overdue_horizon),
-            headroom.large_fraction.get(),
-            headroom.max_holds_per_tier.get(),
         ),
-        (45, 2, 8, 20, 90, 60, 3)
+        (45, 2, 8, 20, 90)
     );
     Ok(())
 }

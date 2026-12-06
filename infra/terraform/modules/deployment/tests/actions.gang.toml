@@ -5,9 +5,7 @@ headroom_percent = 20
 max_reclaimed_cpu_ratio = 2
 [actions.headroom]
 backfill_cleanup_grace = "20s"
-large_fraction = 60
 max_backfill_preemptions = 2
-max_holds_per_tier = 3
 min_backfill_samples = 8
 overdue_horizon = "90s"
 wait = "45s"

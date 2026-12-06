@@ -112,21 +112,6 @@ pub struct HeadroomTuning {
     /// may end any moment ahead of workers learned to drain minutes later, without ranking it
     /// ahead of one learned to drain within the minute.
     pub overdue_horizon: NonZeroDuration,
-    /// Share of a worker's CPU, memory or disk above which a blocked head needs a drained worker
-    /// of its own and may take a hold beyond its tier's first. Default: 50.
-    ///
-    /// Two heads above half a worker in one dimension can never share a worker, and freed slack
-    /// on a busy worker reaches them only once most of that worker has drained, so each needs its
-    /// own drain. A head at or below half fits beside work of its own size and starts from slack
-    /// that ordinary completions free; extra holds for it would only keep same-tier work off
-    /// freed capacity.
-    pub large_fraction: Percent,
-    /// Holds one priority tier may keep in a fleet, its first included. Default: 4.
-    ///
-    /// Each hold can idle up to one worker while it drains, so this bounds a tier's drain cost at
-    /// four workers; a fifth large head waits at most one drain longer than with unbounded holds.
-    /// The fleet hold limit still caps all tiers together.
-    pub max_holds_per_tier: NonZeroU32,
 }
 
 impl Default for HeadroomTuning {
@@ -137,8 +122,6 @@ impl Default for HeadroomTuning {
             min_backfill_samples: NonZeroU32::MIN.saturating_add(4),
             backfill_cleanup_grace: NonZeroDuration::from_secs(15),
             overdue_horizon: NonZeroDuration::from_secs(60),
-            large_fraction: Percent::from_percent(50),
-            max_holds_per_tier: NonZeroU32::MIN.saturating_add(3),
         }
     }
 }

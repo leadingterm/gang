@@ -1063,8 +1063,6 @@ run "cpu_and_headroom_settings_render_the_checked_in_actions_block" {
         min_backfill_samples     = 8
         backfill_cleanup_grace   = "20s"
         overdue_horizon          = "90s"
-        large_fraction           = 60
-        max_holds_per_tier       = 3
       }
     }
   }
@@ -1073,16 +1071,6 @@ run "cpu_and_headroom_settings_render_the_checked_in_actions_block" {
     condition     = regex("(?s)(\\[actions\\]\\n.*?\\n)\\n\\[", output.gang_toml)[0] == file("${path.module}/tests/actions.gang.toml")
     error_message = "The rendered [actions] block must equal tests/actions.gang.toml, which gang-main loads with gang's own loader."
   }
-}
-
-run "rejects_headroom_large_fraction_above_100" {
-  command = plan
-
-  variables {
-    gang_settings = { headroom = { large_fraction = 101 } }
-  }
-
-  expect_failures = [var.gang_settings]
 }
 
 run "headroom_defaults_open_no_table" {

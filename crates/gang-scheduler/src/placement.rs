@@ -352,50 +352,19 @@ enum HoldRoom {
     Evict(QueueKey),
 }
 
-/// Whether a head of `tier` may start a hold in `fleet`: its tier is under
-/// `[actions.headroom] max_holds_per_tier`, and the fleet is under its hold limit or its lowest
-/// hold belongs to a lower tier.
+/// Whether a head of `tier` may start a hold in `fleet`: the fleet is under its hold limit, or
+/// its lowest hold belongs to a lower tier.
 fn hold_room(
     fleet: usize,
     tier: qos::PriorityTier,
     queue: &OperationQueue,
     workers: &WorkerRegistry,
 ) -> Option<HoldRoom> {
-    if queue.tier_hold_count(fleet, tier) >= queue.max_holds_per_tier() {
-        return None;
-    }
     if queue.headrooms(fleet).count() < fleet_hold_limit(fleet, workers) {
         return Some(HoldRoom::Free);
     }
     let (lowest, _) = queue.headrooms(fleet).last()?;
     (lowest.tier() < tier).then_some(HoldRoom::Evict(lowest))
-}
-
-/// Whether `op` exceeds `large_fraction` of `worker`'s CPU, memory or disk, so it needs a
-/// drained worker of its own rather than slack that completions free.
-fn needs_drain(op: &Operation, worker: &Worker, large_fraction: gang_types::Percent) -> bool {
-    let capacity = worker.ledger.capacity();
-    let exceeds = |need: u64, whole: u64| {
-        u128::from(need) * 100 > u128::from(whole) * u128::from(large_fraction.get())
-    };
-    exceeds(op.reservation.cpu_millicores, capacity.cpu_millicores)
-        || exceeds(op.reservation.memory.get(), capacity.memory.get())
-        || exceeds(op.reservation.disk.get(), capacity.disk.get())
-}
-
-/// Whether a head of a tier that already holds a worker may add another hold for `op`.
-fn may_hold_beside(
-    fleet: usize,
-    op: &Operation,
-    queue: &OperationQueue,
-    workers: &WorkerRegistry,
-) -> bool {
-    let large_fraction = queue.large_fraction();
-    workers
-        .fleet_workers(fleet)
-        .iter()
-        .filter_map(|&key| workers.get(key))
-        .any(|worker| can_start_drain(worker, op) && needs_drain(op, worker, large_fraction))
 }
 
 /// A worker `head` could drain, with the facts that rank it as a pin.
@@ -470,10 +439,9 @@ fn pin_worker<'a>(
 
 /// Starts `head`'s hold on the worker it is projected to fit first.
 ///
-/// The first hold of a tier takes any eligible head. A further hold of that tier, up to
-/// `[actions.headroom] max_holds_per_tier`, only takes a head that needs a drained worker
-/// ([`needs_drain`]). A fleet keeps at most [`fleet_hold_limit`] holds; at that limit a head
-/// takes the place of the lowest hold only when that hold belongs to a lower tier.
+/// Every blocked head may hold one worker. A fleet keeps at most [`fleet_hold_limit`] holds; at
+/// that limit a head takes the place of the lowest hold only when that hold belongs to a lower
+/// tier.
 fn start_headroom(
     fleet: usize,
     head: QueueKey,
@@ -487,16 +455,9 @@ fn start_headroom(
     {
         return false;
     }
-    let Some(op) = operations.get(head.key) else {
-        return false;
-    };
     let Some(room) = hold_room(fleet, head.tier(), queue, workers) else {
         return false;
     };
-    let beside = queue.tier_hold_count(fleet, head.tier()) > 0;
-    if beside && !may_hold_beside(fleet, op, queue, workers) {
-        return false;
-    }
     let evictable = match room {
         HoldRoom::Free => None,
         HoldRoom::Evict(lowest) => Some(lowest),
@@ -506,9 +467,6 @@ fn start_headroom(
     ) else {
         return false;
     };
-    if beside && !needs_drain(op, pin.worker, queue.large_fraction()) {
-        return false;
-    }
     if let Some(displaced) = pin.occupied.or(evictable) {
         queue.clear_headroom(fleet, displaced, HeadroomRelease::Displaced);
     }
@@ -624,20 +582,15 @@ fn protect_aged_head(
         let _ = queue.can_age_head(fleet, tier, None);
         return;
     }
-    let beside = queue.tier_hold_count(fleet, tier) > 0;
     let head = queue.aging_candidates(fleet, tier).find_map(|head| {
         let op = operations.get(head.key)?;
         (queue.allows_dispatch_on_fleet(fleet, head.priority.0)
             && !already_held(queue, head, op)
-            && if beside {
-                may_hold_beside(fleet, op, queue, workers)
-            } else {
-                workers
-                    .fleet_workers(fleet)
-                    .iter()
-                    .filter_map(|&key| workers.get(key))
-                    .any(|worker| can_start_drain(worker, op))
-            })
+            && workers
+                .fleet_workers(fleet)
+                .iter()
+                .filter_map(|&key| workers.get(key))
+                .any(|worker| can_start_drain(worker, op)))
         .then_some((head, op))
     });
     if !queue.can_age_head(fleet, tier, head.map(|(_, op)| op.queued_since.tick)) {
@@ -1527,42 +1480,30 @@ mod tests {
     }
 
     #[test]
-    fn only_heads_that_need_a_drain_hold_beside_their_tier() {
+    fn every_aged_head_holds_up_to_the_fleet_limit() {
         let (mut fleet, keys) = PinFleet::new(4);
         for (worker, runtime) in keys.iter().zip([100, 200, 300, 400]) {
             fleet.run(*worker, resources(8_000, 1, 1), runtime);
         }
         let (_, first) = fleet.hold(100, resources(6_000, 1, 1));
-        assert_eq!(first, keys[0], "the tier's first hold takes any head");
+        assert_eq!(first, keys[0]);
         let small = fleet.admit(100, resources(1_000, 1, 1));
         let large = fleet.admit(100, resources(6_000, 1, 1));
-        fleet.at = now(31);
-        assert!(fleet.place(large).is_none());
-        assert_eq!(
-            fleet.queue.held_by(0, small),
-            None,
-            "an eighth of a worker needs no drain of its own"
-        );
-        assert_eq!(
-            fleet.queue.held_by(0, large),
-            Some(keys[1]),
-            "three quarters of a worker does, beside the tier's first hold"
-        );
-
-        fleet.queue.set_headroom_tuning(
-            gang_config::HeadroomTuning {
-                max_holds_per_tier: NonZeroU32::new(2).unwrap(),
-                ..gang_config::HeadroomTuning::default()
-            },
-            256,
-            Duration::ZERO,
-        );
         let capped = fleet.admit(100, resources(6_000, 1, 1));
-        assert!(fleet.place(capped).is_none());
+        fleet.at = now(31);
+        // Each placement ages one more head of the tier, in queue order.
+        for entry in [small, large, capped] {
+            assert!(fleet.place(entry).is_none());
+        }
+        assert_eq!(
+            [small, large].map(|entry| fleet.queue.held_by(0, entry)),
+            [Some(keys[1]), Some(keys[2])],
+            "same-tier heads of any size hold their own workers, earliest drain first"
+        );
         assert_eq!(
             fleet.queue.held_by(0, capped),
             None,
-            "the tier already keeps max_holds_per_tier holds"
+            "a four-worker fleet keeps one worker unheld"
         );
     }
 

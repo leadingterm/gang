@@ -25,7 +25,7 @@ mod harness {
     use std::time::Duration;
 
     use gang_clock::{Tick, Timestamp};
-    use gang_config::{ActionsConfig, HeadroomTuning, ScalingConfig, WholeKib};
+    use gang_config::{ActionsConfig, ScalingConfig, WholeKib};
     use gang_scheduler::{
         AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, Census, CompletionStatus,
         DeclineReason, Effect, Effects, ExecuteError, HeadroomEvents, KillCause, Learned, Now,
@@ -2742,14 +2742,8 @@ mod harness {
         /// An empty fleet that learned each `(target, mnemonic, runtime_ms)` from enough
         /// identical samples to grant speculation.
         fn with_history(history: &[(String, &str, u64)]) -> Self {
-            Self::with_tuning(history, HeadroomTuning::default())
-        }
-
-        /// [`Self::with_history`] with `headroom` as its `[actions.headroom]` settings.
-        fn with_tuning(history: &[(String, &str, u64)], headroom: HeadroomTuning) -> Self {
             let catalog = headroom_catalog();
             let mut policy = sim_policy(97);
-            policy.actions.headroom = headroom;
             policy.worker_timeout = Duration::from_hours(2);
             policy.attempt_budget = Duration::from_hours(1);
             policy.dispatch_ack_timeout = Duration::from_mins(5);
@@ -2807,12 +2801,12 @@ mod harness {
         /// Mixed sizes on the saturated fleet: three Gate heads reserving 13,984m, then an
         /// Interactive backlog of rounds of six 1-core compiles, one 4-core link and one 8-core
         /// test.
-        fn mixed(headroom: HeadroomTuning) -> Self {
+        fn mixed() -> Self {
             let mut history = filler_history();
             history.push(("//mixed:compile".to_owned(), "Compile", COMPILE_MS));
             history.push(("//mixed:link".to_owned(), "Link", LINK_MS));
             history.push(("//mixed:test".to_owned(), "Test", TEST_MS));
-            let mut fleet = Self::with_tuning(&history, headroom);
+            let mut fleet = Self::with_history(&history);
             fleet.fill_workers();
             for index in 0..MIXED_HEADS {
                 fleet.submit_head(&format!("operations/head-{index}"));
@@ -3154,37 +3148,37 @@ mod harness {
         }
     }
 
+    /// Fleet idle CPU, in core-seconds, and Gate head starts, in seconds, that this workload
+    /// measured with at most one hold per priority tier, the rule this change replaced (the knob
+    /// that selected it no longer exists).
+    const ONE_HOLD_PER_TIER_IDLE_CORE_S: u128 = 69_633;
+    const ONE_HOLD_PER_TIER_STARTS_S: [u64; MIXED_HEADS] = [420, 540, 660];
+
     /// Mixed sizes on 13 saturated 15-core workers: three 13,984m Gate heads, then rounds of six
-    /// 1-core compiles, one 4-core link and one 8-core test. Beside each tier's first hold, only
-    /// heads over `large_fraction` of a worker hold, at most `max_holds_per_tier`. Against one
-    /// hold per tier, that costs at most 5% more idle CPU while work waits (measured 4.5%) and
-    /// starts no Gate head later.
+    /// 1-core compiles, one 4-core link and one 8-core test. Every aged head may hold, up to the
+    /// fleet hold limit; against one hold per tier that costs at most 5% more idle CPU while work
+    /// waits and starts no Gate head later.
     #[test]
     fn mixed_sizes_cost_little_idle_and_no_head_delay() {
-        let run = |headroom| {
-            let mut fleet = DrainFleet::mixed(headroom);
-            fleet.run_until(fleet.started_ms + 3 * 3_600_000);
-            assert!(fleet.sim.scheduler.queue().is_empty(), "all work started");
-            let starts: Vec<u64> = fleet
-                .heads
-                .iter()
-                .map(|&head| fleet.head_start(head).expect("head started").1)
-                .collect();
-            (fleet.fleet_idle, starts)
-        };
-        let (single_idle, single_starts) = run(HeadroomTuning {
-            max_holds_per_tier: NonZeroU32::MIN,
-            ..HeadroomTuning::default()
-        });
-        let (idle, starts) = run(HeadroomTuning::default());
+        let mut fleet = DrainFleet::mixed();
+        fleet.run_until(fleet.started_ms + 3 * 3_600_000);
+        assert!(fleet.sim.scheduler.queue().is_empty(), "all work started");
+        let idle_core_s = fleet.fleet_idle / 1_000_000;
         assert!(
-            idle * 100 <= single_idle * 105,
-            "idle {idle} millicore-ms exceeds one hold per tier's {single_idle} by over 5%"
+            idle_core_s * 100 <= ONE_HOLD_PER_TIER_IDLE_CORE_S * 105,
+            "idle {idle_core_s} core-s exceeds one hold per tier's {ONE_HOLD_PER_TIER_IDLE_CORE_S} by over 5%"
         );
-        for (rank, (start, single)) in starts.iter().zip(&single_starts).enumerate() {
+        for (rank, (&head, baseline_s)) in fleet
+            .heads
+            .iter()
+            .zip(ONE_HOLD_PER_TIER_STARTS_S)
+            .enumerate()
+        {
+            let (_, dispatched_ms) = fleet.head_start(head).expect("head started");
+            let elapsed_s = (dispatched_ms - fleet.started_ms) / 1_000;
             assert!(
-                start <= single,
-                "Gate head {rank} started at {start} ms, after {single} ms with one hold per tier"
+                elapsed_s <= baseline_s,
+                "Gate head {rank} started at {elapsed_s} s, after {baseline_s} s with one hold per tier"
             );
         }
     }
