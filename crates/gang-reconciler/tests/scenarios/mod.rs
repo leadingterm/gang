@@ -1097,6 +1097,51 @@ fn pinned_demand_scales_out_instead_of_queueing_behind_workers_on_another_rootfs
     Ok(())
 }
 
+/// The purchases of one pass: fleet, from, to and cause of each scale-out.
+type Purchases = Vec<(usize, u32, u32, NeedCause)>;
+
+/// The purchases of a fleet whose queued demand is `pin`-ned or not, then of the same fleet after
+/// the instances it bought are launched and still booting.
+fn purchases_while_booting(pin: Option<&str>) -> TestResult<Vec<Purchases>> {
+    let mut policy = policy()?;
+    policy.instances = InstanceBounds::try_new(0, NonZeroU32::MIN.saturating_add(7))?;
+    let mut h = Harness::with_policy(policy);
+    h.settle_term()?;
+    match pin {
+        Some(pin) => h.queue_pinned(X86, 3, pin)?,
+        None => h.queue(X86, 3)?,
+    }
+    let mut passes = vec![purchases(&h.run())];
+    let bought = passes[0].iter().map(|(_, _, to, _)| *to).max().unwrap_or(0);
+    for index in 0..bought {
+        h.launch(
+            X86,
+            &format!("booting-{index}"),
+            InstanceLifecycle::Pending,
+            secs(1),
+        )?;
+    }
+    for _ in 0..3 {
+        passes.push(purchases(&h.run()));
+    }
+    Ok(passes)
+}
+
+#[test]
+fn pinned_demand_is_bought_for_as_unpinned_demand_is_while_instances_boot() -> TestResult {
+    let unpinned = purchases_while_booting(None)?;
+    assert!(
+        !unpinned[0].is_empty(),
+        "the demand buys instances: {unpinned:?}"
+    );
+    assert_eq!(
+        purchases_while_booting(Some("host:test"))?,
+        unpinned,
+        "instances still booting the fleet's rootfs supply pinned work as they supply unpinned"
+    );
+    Ok(())
+}
+
 #[test]
 fn idle_workers_on_another_rootfs_are_swapped_for_pinned_work_at_the_cap() -> TestResult {
     for max_cordons in [1_u16, 0] {

@@ -76,13 +76,16 @@ pub enum Call {
         /// The server.
         server: Url,
     },
-    /// `gang doctor --server <server> --bazel <fake Bazel> -- --remote_executor=<executor>`.
-    /// Only the executor flag is forwarded; no client action-environment identity is needed.
+    /// `gang doctor --server <server> --bazel <fake Bazel> -- --remote_executor=<executor>
+    /// <pin flags>`. The pin flags are the rootfs pin the server's `gang bazelrc` writes, so the
+    /// fake Bazel reports the workspace as `gang setup` leaves it.
     Doctor {
         /// The server.
         server: Url,
         /// The value the fake Bazel reports for `--remote_executor`.
         executor: String,
+        /// The rootfs pin options of the bazelrc, each as one Bazel argument.
+        pins: Vec<String>,
     },
     /// `gang worker --config <the pinned configuration>`, with each endpoint flag given verbatim
     /// when `Some`.
@@ -343,6 +346,19 @@ pub(crate) fn executor(rc: &str) -> Option<String> {
         .filter_map(|word| word.strip_prefix("--remote_executor="))
         .next_back()
         .map(str::to_owned)
+}
+
+/// The options of `rc` that pin the rootfs, as Bazel arguments: the repository environment and the
+/// default execution property, unquoted as Bazel reads them.
+pub(crate) fn pin_flags(rc: &str) -> Vec<String> {
+    rc.lines()
+        .flat_map(str::split_whitespace)
+        .map(|word| word.replace('"', ""))
+        .filter(|word| {
+            word.starts_with("--repo_env=GANG_ACTION_ENVIRONMENT=")
+                || word.starts_with("--remote_default_exec_properties=gang_action_environment=")
+        })
+        .collect()
 }
 
 /// The argument after the first `flag`, or the text after `flag=` in an argument of that form.
@@ -705,9 +721,11 @@ fn served<T: Terminal>(
         || outcome(&rc),
     ));
 
+    let pins = pin_flags(&rc.stdout);
     let mismatch = terminal.run(&Call::Doctor {
         server: server.clone(),
         executor: MISMATCHED_EXECUTOR.to_owned(),
+        pins: pins.clone(),
     })?;
     checks.push(Check::expect(
         names::cli::DOCTOR_MISMATCH_FAILS,
@@ -720,6 +738,7 @@ fn served<T: Terminal>(
             let matched = terminal.run(&Call::Doctor {
                 server: server.clone(),
                 executor,
+                pins,
             })?;
             checks.push(Check::expect(
                 names::cli::DOCTOR_MATCH_PASSES,
@@ -807,6 +826,22 @@ mod tests {
             "  fail  remote_executor_x  y",
             "remote_executor"
         ));
+    }
+
+    #[test]
+    fn pin_flags_are_the_rootfs_options_of_the_bazelrc_unquoted() {
+        let rc = "common --repo_env=GANG_ACTION_ENVIRONMENT=host:e2e\n\
+                  build --remote_default_exec_properties=ISA=x86-64\n\
+                  build --remote_default_exec_properties=\"gang_action_environment=host:e2e\"\n\
+                  build --noremote_upload_local_results\n";
+        assert_eq!(
+            pin_flags(rc),
+            [
+                "--repo_env=GANG_ACTION_ENVIRONMENT=host:e2e",
+                "--remote_default_exec_properties=gang_action_environment=host:e2e",
+            ]
+        );
+        assert!(pin_flags("build --remote_executor=grpc://a\n").is_empty());
     }
 
     #[test]

@@ -947,20 +947,28 @@ impl Reconciler {
         self.cordon(pass, view, plan);
     }
 
-    /// How many more instances must run the fleet's rootfs for the queued work pinned to it: the
-    /// pinned demand less the instances that run it or are being launched. Instances on another
-    /// rootfs still serve unpinned work, so they stay supply for everything else.
+    /// How many more instances the queued work pinned to the fleet's rootfs needs because the
+    /// supply the demand rules count cannot run it: the instances a connected worker shows to run
+    /// another rootfs, or none, that the pinned demand is not already covered without.
+    ///
+    /// Those instances still serve unpinned work, so the demand rules count them as supply; this
+    /// is the only purchase pinning adds. Instances that run the rootfs or will once they boot
+    /// need nothing here, so pinned work is bought for exactly as unpinned work is, at the bounded
+    /// pace the demand rules set.
     fn pinned_deficit(&self, view: &FleetView<'_>) -> u32 {
         let census = &self.census[view.index];
-        let current: u32 = self.serving[census.serving.clone()]
+        let other: u32 = self.serving[census.serving.clone()]
             .iter()
-            .filter(|worker| worker.rootfs == Rootfs::Current && !worker.standby)
+            .filter(|worker| {
+                !worker.standby && matches!(worker.rootfs, Rootfs::Stale | Rootfs::Unreported)
+            })
             .count()
             .saturating_into();
-        let unborn = view.supply.desired.saturating_sub(census.census.live);
+        let covered = view.supply.desired.saturating_sub(other);
         self.pinned_demand[view.index]
             .instances(view.policy)
-            .saturating_sub(current.saturating_add(unborn))
+            .saturating_sub(covered)
+            .min(other)
     }
 
     /// Drains idle workers on another rootfs than the fleet's while work pinned to the fleet's

@@ -344,7 +344,11 @@ impl Terminal for LocalTerminal {
             Call::Bazelrc { server } => {
                 command.args(["bazelrc", "--server"]).arg(server.as_str());
             }
-            Call::Doctor { server, executor } => {
+            Call::Doctor {
+                server,
+                executor,
+                pins,
+            } => {
                 let bazel =
                     std::env::current_exe().map_err(E2eError::io("locating the harness binary"))?;
                 command
@@ -354,6 +358,7 @@ impl Terminal for LocalTerminal {
                     .arg(bazel)
                     .arg("--")
                     .arg(format!("--remote_executor={executor}"))
+                    .args(pins)
                     .env(FAKE_BAZEL_ENV, "1");
             }
             Call::Worker {
