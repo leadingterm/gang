@@ -9,10 +9,12 @@
 //!   preserving `(Reverse(priority), seq, OperationKey)` within each tier. Worker-driven scans
 //!   use the same order and skip budget as fleet-wide scans.
 //! - **Headroom:** an aged tier head can drain one worker while other workers continue backfill.
-//!   The first feasible fair candidate may also take an eager hold.
+//!   The first feasible fair candidate may also take an eager hold. A hold pins the worker the
+//!   backfill shadow projection says the head fits first.
 
 use std::cmp::Ordering;
 
+use gang_clock::Tick;
 use gang_types::ActionResources;
 
 use crate::backfill::{Backfill, BackfillKind};
@@ -265,9 +267,11 @@ fn protects_cpu(op: &Operation) -> bool {
 fn hold_headroom(
     entry: QueueKey,
     op: &Operation,
+    operations: &Operations,
     queue: &mut OperationQueue,
     workers: &WorkerRegistry,
     scanned_fleet: Option<usize>,
+    mut projection: Option<&mut Backfill<'_>>,
 ) -> bool {
     if select_worker_for_operation(op, workers).is_some() {
         return false;
@@ -296,7 +300,14 @@ fn hold_headroom(
         }
         if (entry.tier().is_gate() || queue.headroom(fleet).is_none())
             && (is_scanned || queue.is_eager_head(fleet, entry))
-            && start_headroom(fleet, entry, op, queue, workers)
+            && start_headroom(
+                fleet,
+                entry,
+                operations,
+                queue,
+                workers,
+                projection.as_deref_mut(),
+            )
         {
             return feasible_on_scanned;
         }
@@ -322,12 +333,74 @@ fn fleet_hold_limit(fleet: usize, workers: &WorkerRegistry) -> usize {
     workers.drainable_workers(fleet).saturating_sub(1).max(1)
 }
 
-fn start_headroom(
+/// A worker `head` could drain, with the facts that rank it as a pin.
+#[derive(Clone, Copy)]
+struct PinCandidate<'a> {
+    key: WorkerKey,
+    worker: &'a Worker,
+    /// Tier of the hold already on this worker; only a Gate head can displace it.
+    occupied: Option<qos::PriorityTier>,
+    /// When the head would fit, from the backfill shadow projection; unknown without history.
+    fit: Option<Tick>,
+}
+
+impl PinCandidate<'_> {
+    /// Unheld workers first, then the earliest projected fit with unknown fits last, then
+    /// placement rank.
+    fn rank(&self, other: &Self) -> Ordering {
+        self.occupied
+            .is_some()
+            .cmp(&other.occupied.is_some())
+            .then_with(|| self.fit.is_none().cmp(&other.fit.is_none()))
+            .then_with(|| self.fit.cmp(&other.fit))
+            .then_with(|| compare_workers(self.worker, other.worker))
+    }
+}
+
+/// Picks the worker `head` drains: the one its projection says it fits first.
+fn pin_worker<'a>(
     fleet: usize,
     head: QueueKey,
     op: &Operation,
+    operations: &Operations,
+    queue: &OperationQueue,
+    workers: &'a WorkerRegistry,
+    mut projection: Option<&mut Backfill<'_>>,
+) -> Option<PinCandidate<'a>> {
+    let mut best: Option<PinCandidate<'a>> = None;
+    for &key in workers.fleet_workers(fleet) {
+        let Some(worker) = workers.get(key) else {
+            continue;
+        };
+        let occupied = queue
+            .headrooms(fleet)
+            .find_map(|(held, pinned)| (pinned == key).then(|| held.tier()));
+        if !can_start_drain(worker, op) || (occupied.is_some() && !head.tier().is_gate()) {
+            continue;
+        }
+        let fit = projection
+            .as_deref_mut()
+            .and_then(|backfill| backfill.projected_start(operations, head, key, worker));
+        let candidate = PinCandidate {
+            key,
+            worker,
+            occupied,
+            fit,
+        };
+        if best.is_none_or(|current| candidate.rank(&current).is_lt()) {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+fn start_headroom(
+    fleet: usize,
+    head: QueueKey,
+    operations: &Operations,
     queue: &mut OperationQueue,
     workers: &WorkerRegistry,
+    projection: Option<&mut Backfill<'_>>,
 ) -> bool {
     let tier = head.tier();
     if !queue.can_hold_headroom(fleet, tier)
@@ -340,26 +413,15 @@ fn start_headroom(
     if capped && !tier.is_gate() {
         return false;
     }
-    let occupied = |key| {
-        queue
-            .headrooms(fleet)
-            .find_map(|(held, worker)| (worker == key).then(|| held.tier()))
+    let Some(op) = operations.get(head.key) else {
+        return false;
     };
-    let best = workers
-        .fleet_workers(fleet)
-        .iter()
-        .copied()
-        .filter_map(|key| workers.get(key).map(|worker| (key, worker, occupied(key))))
-        .filter(|(_, worker, held)| {
-            can_start_drain(worker, op) && (held.is_none() || tier.is_gate())
-        })
-        .min_by(|(_, left, left_held), (_, right, right_held)| {
-            left_held
-                .is_some()
-                .cmp(&right_held.is_some())
-                .then_with(|| compare_workers(left, right))
-        });
-    let Some((key, _, occupied_tier)) = best else {
+    let Some(PinCandidate {
+        key,
+        occupied: occupied_tier,
+        ..
+    }) = pin_worker(fleet, head, op, operations, queue, workers, projection)
+    else {
         return false;
     };
     let displaced = occupied_tier.or_else(|| {
@@ -408,9 +470,17 @@ fn protect_aged_heads(
     queue: &mut OperationQueue,
     operations: &Operations,
     workers: &WorkerRegistry,
+    mut projection: Option<&mut Backfill<'_>>,
 ) {
     for tier in qos::PriorityTier::DISPATCH_ORDER {
-        protect_aged_head(fleet, tier, queue, operations, workers);
+        protect_aged_head(
+            fleet,
+            tier,
+            queue,
+            operations,
+            workers,
+            projection.as_deref_mut(),
+        );
     }
 }
 
@@ -420,6 +490,7 @@ fn protect_aged_head(
     queue: &mut OperationQueue,
     operations: &Operations,
     workers: &WorkerRegistry,
+    projection: Option<&mut Backfill<'_>>,
 ) {
     let head = queue
         .can_hold_headroom(fleet, tier)
@@ -444,7 +515,7 @@ fn protect_aged_head(
         return;
     };
     if select_worker_for_operation(op, workers).is_none() {
-        start_headroom(fleet, head, op, queue, workers);
+        start_headroom(fleet, head, operations, queue, workers, projection);
     }
 }
 
@@ -466,28 +537,35 @@ pub(crate) fn place_with_backfill(
     operations: &mut Operations,
     queue: &mut OperationQueue,
     workers: &mut WorkerRegistry,
-    backfill: Option<&mut Backfill<'_>>,
+    mut backfill: Option<&mut Backfill<'_>>,
 ) -> Option<PlacedAssignment> {
     refresh_headroom(queue, operations, workers);
     let op = operations.get(op_key)?;
     let entry = QueueKey::new(op.priority, op.seq, op_key);
     for fleet in op.candidates {
-        protect_aged_heads(fleet, queue, operations, workers);
+        protect_aged_heads(fleet, queue, operations, workers, backfill.as_deref_mut());
     }
     let selection = select_worker(op, workers, Some((queue, entry)));
-    let (worker_key, fill) =
-        match resolve_backfill(selection, op, operations, queue, workers, backfill) {
-            Ok(worker) => worker,
-            Err(reason) => {
-                let _ = hold_headroom(entry, op, queue, workers, None);
-                let fleet = match reason {
-                    Block::HeldBy { worker, .. } => workers.get(worker).map(|worker| worker.fleet),
-                    _ => None,
-                };
-                queue.record_block(operations, entry, fleet, reason);
-                return None;
-            }
-        };
+    let resolved = resolve_backfill(
+        selection,
+        op,
+        operations,
+        queue,
+        workers,
+        backfill.as_deref_mut(),
+    );
+    let (worker_key, fill) = match resolved {
+        Ok(worker) => worker,
+        Err(reason) => {
+            let _ = hold_headroom(entry, op, operations, queue, workers, None, backfill);
+            let fleet = match reason {
+                Block::HeldBy { worker, .. } => workers.get(worker).map(|worker| worker.fleet),
+                _ => None,
+            };
+            queue.record_block(operations, entry, fleet, reason);
+            return None;
+        }
+    };
     let mut assignment = commit_operation(op_key, worker_key, operations, queue, workers)?;
     assignment.backfill = fill;
     Some(assignment)
@@ -684,7 +762,7 @@ pub(crate) fn scan_queue(
         return;
     };
     queue.begin_scan(fleet);
-    protect_aged_heads(fleet, queue, operations, workers);
+    protect_aged_heads(fleet, queue, operations, workers, backfill.as_deref_mut());
     let mut target = target;
     for tier in qos::PriorityTier::DISPATCH_ORDER {
         let Some((head, worker)) = queue.tier_hold(fleet, tier) else {
@@ -731,7 +809,17 @@ pub(crate) fn scan_queue(
             Ok(worker) => worker,
             Err(reason) => {
                 let seen = &mut saw_feasible[usize::from(entry.tier().is_gate())];
-                if !*seen && hold_headroom(entry, op, queue, workers, Some(fleet)) {
+                if !*seen
+                    && hold_headroom(
+                        entry,
+                        op,
+                        operations,
+                        queue,
+                        workers,
+                        Some(fleet),
+                        backfill.as_deref_mut(),
+                    )
+                {
                     *seen = true;
                 }
                 queue.record_block(operations, entry, Some(fleet), reason);
@@ -939,6 +1027,86 @@ mod tests {
         assert_eq!(
             backfill.try_place(blocked, ops.get(fill).unwrap(), &ops, &mut queue, &workers),
             Err(blocked)
+        );
+    }
+
+    #[test]
+    fn hold_pins_the_earliest_projected_fit() {
+        let catalog = FleetCatalog::try_new(vec![fleet_props("pool")]).unwrap();
+        let mut workers = WorkerRegistry::from_catalog(&catalog).unwrap();
+        for seed in 1..=4 {
+            register_worker(&mut workers, "pool", &format!("i-{seed}"), seed, 8_000, 32);
+        }
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(catalog.len()).unwrap();
+        let mut attempts = crate::Attempts::new();
+        let mut durations = crate::ActionDurations::new(
+            std::num::NonZeroUsize::new(8).unwrap(),
+            gang_config::ActionsConfig::default().history_window,
+        );
+        let now = now(2);
+        // Placement rank follows assignment order: least recently assigned ranks first.
+        let fills = [
+            ("Unknown", None),
+            ("Fill", Some(300)),
+            ("Fill", Some(100)),
+            ("Fill", Some(100)),
+        ];
+        let mut by_rank = Vec::new();
+        for (index, (mnemonic, runtime_secs)) in fills.into_iter().enumerate() {
+            let name = format!("operations/fill-{index}");
+            let fill = admit_op(&mut ops, &mut queue, &name, &[0], 100, 6_000, 4);
+            let target = format!("//pin:fill-{index}");
+            if let Some(secs) = runtime_secs {
+                durations.record(&target, mnemonic, secs * 1_000, now.wall);
+            }
+            let op = ops.get_mut(fill).unwrap();
+            op.target = Some(gang_types::TargetLabel::try_new(target).unwrap());
+            op.mnemonic = Some(gang_types::Mnemonic::try_new(mnemonic).unwrap());
+            let placed = place_operation(fill, &mut ops, &mut queue, &mut workers).unwrap();
+            let id = gang_types::AttemptId::from_random_bytes([u8::try_from(index).unwrap(); 16]);
+            attempts
+                .dispatch(
+                    placed,
+                    id,
+                    now,
+                    Duration::from_mins(1),
+                    Duration::from_mins(10),
+                )
+                .unwrap();
+            by_rank.push(placed.worker);
+        }
+        let head = admit_op(&mut ops, &mut queue, "operations/head", &[0], 200, 6_000, 4);
+        let op = ops.get(head).unwrap();
+        let entry = QueueKey::new(op.priority, op.seq, head);
+        let unprojected = pin_worker(0, entry, op, &ops, &queue, &workers, None);
+        assert_eq!(
+            unprojected.map(|candidate| candidate.key),
+            Some(by_rank[0]),
+            "without a projection the pin follows placement rank"
+        );
+
+        let mut backfill = Backfill {
+            now,
+            budget: Duration::from_mins(10),
+            attempts: &attempts,
+            durations: &mut durations,
+            releases: &mut Vec::new(),
+        };
+        assert!(
+            place_with_backfill(
+                head,
+                &mut ops,
+                &mut queue,
+                &mut workers,
+                Some(&mut backfill)
+            )
+            .is_none()
+        );
+        assert_eq!(
+            queue.headroom(0),
+            Some((entry, by_rank[2])),
+            "the earliest fit wins, unknown fits rank last and equal fits keep placement rank"
         );
     }
 
