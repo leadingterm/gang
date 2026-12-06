@@ -114,7 +114,8 @@ impl Phase {
 /// Execution phases, when the worker reported both endpoints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExecutionTimes {
-    /// From queuing until the worker started.
+    /// From queuing until the worker started. Shown on slow actions; the build's queued time
+    /// comes from [`Queued`].
     pub queued: Option<Phase>,
     /// Input fetching.
     pub input_fetch: Option<Phase>,
@@ -143,6 +144,46 @@ pub struct Executed {
     pub times: ExecutionTimes,
 }
 
+/// How a wait in the queue ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueEnd {
+    /// A worker took the action.
+    Dispatched,
+    /// The client cancelled it, or every client stopped waiting for it.
+    Cancelled,
+    /// It failed terminally while queued, for example by losing its workers.
+    Failed,
+}
+
+impl QueueEnd {
+    /// The outcome as a log label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dispatched => "dispatched",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// An action's wait in the queue, reported when the wait ends.
+///
+/// An action that is cancelled before any worker takes it has no [`Executed`] record, so this is
+/// the only place its queue time can come from. An action queued again after a lost worker reports
+/// each wait separately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    /// The first submitter's origin.
+    pub origin: Origin,
+    /// The action digest, `<hash>/<size>`.
+    pub digest: String,
+    /// From entering the queue until the wait ended.
+    pub wait: Phase,
+    /// How the wait ended.
+    pub end: QueueEnd,
+}
+
 /// One thing a build did that the controller saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
@@ -150,6 +191,8 @@ pub enum Observation {
     Call(Call),
     /// A completed worker action.
     Executed(Executed),
+    /// An action's wait in the queue.
+    Queued(Queued),
 }
 
 impl Observation {
@@ -159,6 +202,7 @@ impl Observation {
         match self {
             Self::Call(call) => &call.origin,
             Self::Executed(executed) => &executed.origin,
+            Self::Queued(queued) => &queued.origin,
         }
     }
 }

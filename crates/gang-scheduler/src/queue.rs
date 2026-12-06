@@ -12,7 +12,7 @@ use gang_config::HeadroomTuning;
 use gang_types::{FleetCountError, FleetSet, MAX_FLEETS};
 
 use crate::operations::{Operation, OperationKey, Operations};
-use crate::pending::{Block, Pending};
+use crate::pending::{Block, Pending, PendingSnapshot};
 use crate::qos::PriorityTier;
 use crate::workers::WorkerKey;
 
@@ -25,8 +25,18 @@ struct FleetQueue {
     // Ephemeral inspection offset into `ordered_tiers()`, advanced only on scan-budget
     // exhaustion so blocked credited tiers cannot starve runnable exhausted tiers.
     scan_offset: usize,
+    // Last entry the resume segment of a fleet scan inspected per tier. The next resume segment
+    // continues after it, so entries behind a long run of blocked heads are still inspected. It
+    // is cleared when a scan reaches the end of the queue and rewound when an entry arrives
+    // ahead of it.
+    resume: ScanCursor,
     headroom: [HeadroomSlot; PriorityTier::DISPATCH_ORDER.len()],
 }
+
+/// Where a placement scan of one fleet stopped, per priority tier.
+pub(crate) type ScanCursor = [Option<QueueKey>; PriorityTier::DISPATCH_ORDER.len()];
+
+pub(crate) const NO_CURSOR: ScanCursor = [None; PriorityTier::DISPATCH_ORDER.len()];
 
 impl Default for FleetQueue {
     fn default() -> Self {
@@ -35,6 +45,7 @@ impl Default for FleetQueue {
             next_tier: 0,
             remaining: PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight),
             scan_offset: 0,
+            resume: NO_CURSOR,
             headroom: [HeadroomSlot::default(); PriorityTier::DISPATCH_ORDER.len()],
         }
     }
@@ -46,7 +57,13 @@ impl FleetQueue {
     }
 
     fn insert(&mut self, entry: QueueKey) {
-        self.tiers[PriorityTier::from_priority(entry.priority.0).dispatch_index()].insert(entry);
+        let tier = PriorityTier::from_priority(entry.priority.0).dispatch_index();
+        if self.resume[tier].is_some_and(|cursor| entry < cursor) {
+            // The new entry is ahead of the cursor: rewind to just before it, so the next
+            // continuation inspects it without discarding the progress made behind it.
+            self.resume[tier] = self.tiers[tier].range(..entry).next_back().copied();
+        }
+        self.tiers[tier].insert(entry);
     }
 
     fn remove(&mut self, entry: &QueueKey) {
@@ -60,6 +77,7 @@ impl FleetQueue {
             self.next_tier = 0;
             self.remaining = PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight);
             self.scan_offset = 0;
+            self.resume = NO_CURSOR;
         } else if tier == self.next_tier && self.tiers[tier].is_empty() {
             self.advance();
         }
@@ -470,6 +488,17 @@ impl OperationQueue {
         self.pending.counts()
     }
 
+    /// Counts the queued operations by tier and last placement reason, with the oldest entry of
+    /// each.
+    #[must_use]
+    pub fn pending_snapshot(&self, operations: &Operations) -> PendingSnapshot {
+        self.pending.snapshot(
+            self.global
+                .iter()
+                .filter_map(|entry| operations.get(entry.key)),
+        )
+    }
+
     /// Changes whenever a queued-action count by pending reason or tier changes.
     #[must_use]
     pub fn pending_count_revision(&self) -> u64 {
@@ -772,6 +801,20 @@ impl OperationQueue {
         slot.check_at = None;
         let events = &mut self.headroom_events[tier];
         events.started = events.started.saturating_add(1);
+    }
+
+    /// Where the resume segment of the next scan of `fleet` continues, per tier.
+    pub(crate) fn scan_cursor(&self, fleet: usize) -> ScanCursor {
+        self.by_fleet
+            .get(fleet)
+            .map_or(NO_CURSOR, |index| index.resume)
+    }
+
+    /// Records where the resume segment of a scan of `fleet` stopped, or clears the cursor.
+    pub(crate) fn set_scan_cursor(&mut self, fleet: usize, cursor: ScanCursor) {
+        if let Some(index) = self.by_fleet.get_mut(fleet) {
+            index.resume = cursor;
+        }
     }
 
     /// Starts the next scan after the tier that exhausted the inspection budget.

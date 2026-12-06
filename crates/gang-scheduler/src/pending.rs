@@ -1,3 +1,4 @@
+use gang_clock::Tick;
 use gang_spi::PendingReason;
 
 use crate::operations::{Operation, Operations};
@@ -16,7 +17,7 @@ pub(crate) enum Block {
 }
 
 impl Block {
-    const LABELS: [&'static str; 6] = [
+    pub(crate) const LABELS: [&'static str; 6] = [
         "no_fitting_worker",
         "disk",
         "cpu_saturation",
@@ -25,7 +26,7 @@ impl Block {
         "beyond_scan_limit",
     ];
 
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::NoFittingWorker => 0,
             Self::Disk => 1,
@@ -55,6 +56,37 @@ impl Block {
             },
             Self::BeyondScanLimit => PendingReason::BeyondScanLimit,
         })
+    }
+}
+
+/// Queued operations by priority tier and pending reason, with when the oldest of each queued.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingSnapshot {
+    counts: Counts,
+    oldest: [[Option<Tick>; Block::LABELS.len()]; PriorityTier::DISPATCH_ORDER.len()],
+}
+
+impl PendingSnapshot {
+    /// Every tier and reason with its queued count and the tick the oldest of them queued at.
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = (PriorityTier, &'static str, u64, Option<Tick>)> + '_ {
+        PriorityTier::DISPATCH_ORDER
+            .into_iter()
+            .flat_map(move |tier| {
+                let index = tier.dispatch_index();
+                Block::LABELS
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(reason, label)| {
+                        (
+                            tier,
+                            label,
+                            self.counts[index][reason],
+                            self.oldest[index][reason],
+                        )
+                    })
+            })
     }
 }
 
@@ -160,6 +192,27 @@ impl Pending {
         if previous_reason.map(Block::index) != block.map(Block::index) {
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    /// Counts `queued` by tier and reason as `get` reports them now, remembering when the oldest
+    /// of each was queued.
+    pub(crate) fn snapshot<'a>(
+        &self,
+        queued: impl Iterator<Item = &'a Operation>,
+    ) -> PendingSnapshot {
+        let mut snapshot = PendingSnapshot::default();
+        for op in queued {
+            let Some(block) = self.get(op) else {
+                continue;
+            };
+            let tier = PriorityTier::from_priority(op.priority).dispatch_index();
+            let reason = block.index();
+            snapshot.counts[tier][reason] += 1;
+            let oldest = &mut snapshot.oldest[tier][reason];
+            let queued_at = op.queued_since.tick;
+            *oldest = Some(oldest.map_or(queued_at, |tick| tick.min(queued_at)));
+        }
+        snapshot
     }
 
     pub(crate) fn counts(&self) -> impl Iterator<Item = (PriorityTier, &'static str, u64)> + '_ {

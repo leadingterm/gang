@@ -15,6 +15,7 @@ mod gate;
 mod handoff;
 mod legacy_worker;
 mod observer;
+mod pending_gauges;
 mod reapi_ac;
 mod reapi_bytestream;
 mod reapi_capabilities;

@@ -20,8 +20,30 @@ use crate::ledger::WorkerLedger;
 use crate::operations::{Operation, OperationKey, OperationStage, Operations};
 use crate::pending::Block;
 use crate::qos;
-use crate::queue::{HeadroomRelease, OperationQueue, QueueKey};
+use crate::queue::{HeadroomRelease, NO_CURSOR, OperationQueue, QueueKey, ScanCursor};
 use crate::workers::{Worker, WorkerKey, WorkerRegistry};
+
+/// Which part of a placement scan found an assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanSegment {
+    /// The head of the queue: the segment that installs headroom holds, and the only one for
+    /// operation- and worker-driven placement.
+    Head,
+    /// The continuation after the head segment ran out of budget, which only gets capacity the
+    /// head segment could not use.
+    Resume,
+}
+
+impl ScanSegment {
+    /// The segment as a log and metric label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Head => "head",
+            Self::Resume => "resume",
+        }
+    }
+}
 
 /// A committed assignment emitted by operation-driven or worker-driven placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +64,8 @@ pub struct PlacedAssignment {
     pub assign_seq: u64,
     /// Whether this assignment filled capacity while a headroom hold was active.
     pub backfill: Option<BackfillKind>,
+    /// Which part of the queue scan found it.
+    pub segment: ScanSegment,
     pub(crate) backfill_head_timing: Option<(std::time::Duration, std::time::Duration)>,
 }
 
@@ -553,6 +577,7 @@ fn commit_operation(
         guaranteed,
         assign_seq,
         backfill: None,
+        segment: ScanSegment::Head,
         backfill_head_timing,
     })
 }
@@ -670,7 +695,7 @@ pub(crate) fn scan_queue(
     queue: &mut OperationQueue,
     workers: &mut WorkerRegistry,
     out: &mut Vec<PlacedAssignment>,
-    mut backfill: Option<&mut Backfill<'_>>,
+    backfill: Option<&mut Backfill<'_>>,
 ) {
     out.clear();
     refresh_headroom(queue, operations, workers);
@@ -679,6 +704,7 @@ pub(crate) fn scan_queue(
     };
     queue.begin_scan(fleet);
     protect_aged_heads(fleet, queue, operations, workers);
+    let fleet_scan = matches!(target, ScanTarget::Fleet(_));
     let mut target = target;
     for tier in qos::PriorityTier::DISPATCH_ORDER {
         let Some((head, worker)) = queue.tier_hold(fleet, tier) else {
@@ -705,48 +731,131 @@ pub(crate) fn scan_queue(
             out.push(assignment);
         }
     }
-    let mut skipped = 0_usize;
-    let mut saw_feasible = [false; 2];
-    let mut previous = [None; qos::PriorityTier::DISPATCH_ORDER.len()];
-    while let Some(entry) = queue.fleet_next_for_dispatch(fleet, &previous) {
-        previous[qos::PriorityTier::from_priority(entry.priority.0).dispatch_index()] = Some(entry);
-        let Some(op) = operations.get(entry.key) else {
-            continue;
-        };
-        let selection = target.select_worker(op, workers, queue, entry);
-        let (worker_key, fill) = match resolve_backfill(
-            selection,
-            op,
-            operations,
-            queue,
-            workers,
-            backfill.as_deref_mut(),
-        ) {
-            Ok(worker) => worker,
-            Err(reason) => {
-                let seen = &mut saw_feasible[usize::from(entry.tier().is_gate())];
-                if !*seen && hold_headroom(entry, op, queue, workers, Some(fleet)) {
-                    *seen = true;
-                }
-                queue.record_block(operations, entry, Some(fleet), reason);
-                skipped = skipped.saturating_add(1);
-                if skipped >= scan_limit {
-                    queue.yield_scan(fleet, entry.priority.0);
-                    break;
-                }
-                continue;
+    // The head segment inspects at most `scan_limit` blocked entries from the head of every tier.
+    // Only when it runs out of budget does a fleet scan continue, with a budget of its own, from
+    // where the previous continuation stopped. Placeable work behind a long run of blocked
+    // entries is therefore reached in bounded time, yet it only gets capacity the head segment
+    // could not use, and the work per scan is at most twice the limit.
+    let resumable = fleet_scan;
+    let mut scan = Scan {
+        target,
+        fleet,
+        limit: scan_limit,
+        operations,
+        queue,
+        workers,
+        out,
+        backfill,
+        saw_feasible: [false; 2],
+    };
+    let mut head_end = NO_CURSOR;
+    let cursor = match scan.segment(ScanSegment::Head, &mut head_end) {
+        SegmentEnd::Exhausted if resumable => {
+            let mut resume = resume_start(scan.queue.scan_cursor(fleet), head_end);
+            match scan.segment(ScanSegment::Resume, &mut resume) {
+                SegmentEnd::Exhausted | SegmentEnd::Full => Some(resume),
+                SegmentEnd::End => Some(NO_CURSOR),
             }
-        };
-        if let Some(mut assignment) =
-            commit_operation(entry.key, worker_key, operations, queue, workers)
-        {
-            assignment.backfill = fill;
-            out.push(assignment);
         }
-        if target.is_full(workers) {
-            break;
-        }
+        SegmentEnd::Exhausted | SegmentEnd::Full => None,
+        SegmentEnd::End => Some(NO_CURSOR),
+    };
+    if let (true, Some(cursor)) = (resumable, cursor) {
+        scan.queue.set_scan_cursor(fleet, cursor);
     }
+}
+
+/// How one segment of a placement scan ended.
+enum SegmentEnd {
+    /// It inspected `scan_limit` blocked entries.
+    Exhausted,
+    /// The scan target has no room left.
+    Full,
+    /// It reached the end of the queue.
+    End,
+}
+
+/// One placement scan of a fleet, split into segments that share its state.
+struct Scan<'a, 'b> {
+    target: ScanTarget,
+    fleet: usize,
+    limit: usize,
+    operations: &'a mut Operations,
+    queue: &'a mut OperationQueue,
+    workers: &'a mut WorkerRegistry,
+    out: &'a mut Vec<PlacedAssignment>,
+    backfill: Option<&'a mut Backfill<'b>>,
+    saw_feasible: [bool; 2],
+}
+
+impl Scan<'_, '_> {
+    /// Places entries from after `previous` until the budget runs out, the target is full or the
+    /// queue ends, leaving `previous` at the last entry inspected.
+    fn segment(&mut self, segment: ScanSegment, previous: &mut ScanCursor) -> SegmentEnd {
+        let mut skipped = 0_usize;
+        while let Some(entry) = self.queue.fleet_next_for_dispatch(self.fleet, previous) {
+            previous[qos::PriorityTier::from_priority(entry.priority.0).dispatch_index()] =
+                Some(entry);
+            let Some(op) = self.operations.get(entry.key) else {
+                continue;
+            };
+            let selection = self
+                .target
+                .select_worker(op, self.workers, self.queue, entry);
+            let (worker_key, fill) = match resolve_backfill(
+                selection,
+                op,
+                self.operations,
+                self.queue,
+                self.workers,
+                self.backfill.as_deref_mut(),
+            ) {
+                Ok(worker) => worker,
+                Err(reason) => {
+                    if segment == ScanSegment::Head {
+                        // A hold belongs to the first feasible blocked entry of its tier, which
+                        // only the head segment can identify.
+                        let seen = &mut self.saw_feasible[usize::from(entry.tier().is_gate())];
+                        if !*seen
+                            && hold_headroom(entry, op, self.queue, self.workers, Some(self.fleet))
+                        {
+                            *seen = true;
+                        }
+                    }
+                    self.queue
+                        .record_block(self.operations, entry, Some(self.fleet), reason);
+                    skipped = skipped.saturating_add(1);
+                    if skipped >= self.limit {
+                        if segment == ScanSegment::Head {
+                            self.queue.yield_scan(self.fleet, entry.priority.0);
+                        }
+                        return SegmentEnd::Exhausted;
+                    }
+                    continue;
+                }
+            };
+            if let Some(mut assignment) = commit_operation(
+                entry.key,
+                worker_key,
+                self.operations,
+                self.queue,
+                self.workers,
+            ) {
+                assignment.backfill = fill;
+                assignment.segment = segment;
+                self.out.push(assignment);
+            }
+            if self.target.is_full(self.workers) {
+                return SegmentEnd::Full;
+            }
+        }
+        SegmentEnd::End
+    }
+}
+
+/// Where the resume segment starts: after both the previous continuation and the head segment.
+fn resume_start(cursor: ScanCursor, head_end: ScanCursor) -> ScanCursor {
+    std::array::from_fn(|tier| cursor[tier].max(head_end[tier]))
 }
 
 #[cfg(test)]
@@ -841,6 +950,29 @@ mod tests {
         cpu_millicores: u64,
         mem_gib: u64,
     ) -> OperationKey {
+        admit_op_at(
+            ops,
+            queue,
+            name,
+            candidates,
+            priority,
+            cpu_millicores,
+            mem_gib,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_op_at(
+        ops: &mut Operations,
+        queue: &mut OperationQueue,
+        name: &str,
+        candidates: &[usize],
+        priority: i32,
+        cpu_millicores: u64,
+        mem_gib: u64,
+        at_secs: u64,
+    ) -> OperationKey {
         let AdmitOutcome::Inserted { key, .. } = ops.admit(
             NewOperation {
                 name: OperationName::try_new(name).expect("op name"),
@@ -864,7 +996,7 @@ mod tests {
                 learned_reservation: None,
                 initial_watchers: 1,
             },
-            now(1),
+            now(at_secs),
             queue,
         ) else {
             panic!("expected insert");
@@ -985,6 +1117,18 @@ mod tests {
             );
             assert!(out.is_empty(), "fleet must start saturated");
             stream
+        }
+
+        fn enqueue_sized(&mut self, name: &str, priority: i32, millicores: u64) -> OperationKey {
+            admit_op(
+                &mut self.operations,
+                &mut self.queue,
+                &format!("operations/{name}"),
+                &[0],
+                priority,
+                millicores,
+                1,
+            )
         }
 
         fn enqueue(&mut self, priority: i32) -> OperationKey {
@@ -1753,7 +1897,7 @@ mod tests {
                         &mut out,
                     );
                 }
-                if round == 0 && scan < 2 {
+                if round == 0 && scan < 2 && !fleet_scan {
                     assert!(
                         out.is_empty(),
                         "each blocked prefix must exhaust its scan budget"
@@ -1799,7 +1943,7 @@ mod tests {
     }
 
     #[test]
-    fn fleet_scan_preserves_preferred_fleet_after_earlier_fleet_yields() {
+    fn fleet_scan_places_behind_oversized_gate_ops_on_the_preferred_fleet() {
         let cat = two_fleet_catalog();
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
         let preferred = register_worker(&mut workers, "preferred", "w-pref", 1, 1_000, 1);
@@ -1828,16 +1972,16 @@ mod tests {
         );
         let mut out = Vec::new();
         scan_queue_for_fleet(0, 2, &mut operations, &mut queue, &mut workers, &mut out);
-        assert!(
-            out.is_empty(),
-            "fleet 0 exhausts its budget on oversized Gate ops"
+        assert_eq!(
+            out.len(),
+            1,
+            "fleet 0's head segment exhausts its budget on oversized Gate ops, and its resume segment places the background action"
         );
-        scan_queue_for_fleet(1, 2, &mut operations, &mut queue, &mut workers, &mut out);
-        assert_eq!(out.len(), 1);
         assert_eq!(out[0].operation, background);
+        assert_eq!(out[0].segment, ScanSegment::Resume);
         assert_eq!(
             out[0].worker, preferred,
-            "fleet 1 scan must still honor preferred fleet 0 idle capacity"
+            "the preferred fleet's idle capacity is used before the fallback fleet's"
         );
     }
 
@@ -1920,6 +2064,304 @@ mod tests {
             queue.headroom(0).expect("hold preserved").0.key,
             interactive,
             "direct admission behind oversized prefix must stay O(1) and not steal the hold"
+        );
+    }
+
+    /// Two workers with 1,500 m free each, `blocked` interactive actions that fit neither, and a
+    /// small action queued behind them.
+    fn blocked_prefix(blocked: usize) -> (TierStream, Vec<OperationKey>, OperationKey) {
+        let catalog = two_fleet_catalog();
+        let mut stream = TierStream {
+            operations: Operations::new(),
+            queue: OperationQueue::new(catalog.len()).expect("queue"),
+            workers: WorkerRegistry::from_catalog(&catalog).expect("workers"),
+            running: Vec::new(),
+            serial: 0,
+        };
+        for seed in 1..=2 {
+            register_worker(
+                &mut stream.workers,
+                "preferred",
+                &format!("open-{seed}"),
+                seed,
+                4_000,
+                32,
+            );
+            let occupier = stream.enqueue_sized(&format!("occupier-{seed}"), 100, 2_500);
+            assert!(
+                place_operation(
+                    occupier,
+                    &mut stream.operations,
+                    &mut stream.queue,
+                    &mut stream.workers
+                )
+                .is_some()
+            );
+        }
+        let blocked = (0..blocked)
+            .map(|index| stream.enqueue_sized(&format!("blocked-{index}"), 100, 3_000))
+            .collect();
+        let small = stream.enqueue_sized("small", 100, 1_000);
+        (stream, blocked, small)
+    }
+
+    fn fleet_scan(stream: &mut TierStream, limit: usize) -> Vec<PlacedAssignment> {
+        let mut out = Vec::new();
+        scan_queue_for_fleet(
+            0,
+            limit,
+            &mut stream.operations,
+            &mut stream.queue,
+            &mut stream.workers,
+            &mut out,
+        );
+        out
+    }
+
+    #[test]
+    fn placeable_work_behind_a_blocked_prefix_is_reached_within_bounded_scans() {
+        let (mut stream, _, small) = blocked_prefix(6);
+        let mut scans = 0;
+        let mut placed = Vec::new();
+        while placed.is_empty() && scans < 8 {
+            scans += 1;
+            placed = fleet_scan(&mut stream, 2);
+        }
+        assert_eq!(
+            placed.first().map(|assignment| assignment.operation),
+            Some(small),
+            "six blocked heads and a scan budget of two must not hide placeable work for ever"
+        );
+        assert_eq!(placed[0].segment, ScanSegment::Resume);
+        assert!(scans <= 3, "placeable work was reached after {scans} scans");
+    }
+
+    #[test]
+    fn the_resume_segment_only_gets_capacity_the_head_segment_could_not_use() {
+        let catalog = two_fleet_catalog();
+        let mut stream = TierStream {
+            operations: Operations::new(),
+            queue: OperationQueue::new(catalog.len()).expect("queue"),
+            workers: WorkerRegistry::from_catalog(&catalog).expect("workers"),
+            running: Vec::new(),
+            serial: 0,
+        };
+        register_worker(&mut stream.workers, "preferred", "only", 1, 4_000, 32);
+        let occupier = stream.enqueue_sized("occupier", 100, 2_500);
+        assert!(
+            place_operation(
+                occupier,
+                &mut stream.operations,
+                &mut stream.queue,
+                &mut stream.workers
+            )
+            .is_some()
+        );
+        // 1,500 m are free: room for one 1,000 m action, with two candidates for it.
+        let older = stream.enqueue_sized("older-fit", 100, 1_000);
+        for index in 0..3 {
+            stream.enqueue_sized(&format!("blocked-{index}"), 100, 3_000);
+        }
+        let deeper = stream.enqueue_sized("deeper-fit", 100, 1_000);
+
+        let placed = fleet_scan(&mut stream, 2);
+
+        assert_eq!(
+            placed
+                .iter()
+                .map(|assignment| assignment.operation)
+                .collect::<Vec<_>>(),
+            [older],
+            "the older action that fits takes the room; the deeper one reachable by the resume \
+             segment must not"
+        );
+        assert!(
+            stream
+                .operations
+                .get(deeper)
+                .is_some_and(|op| op.stage == OperationStage::Queued)
+        );
+    }
+
+    fn hold_candidate_behind_unplaceable_heads() -> (TierStream, OperationKey) {
+        let catalog = two_fleet_catalog();
+        let mut stream = TierStream {
+            operations: Operations::new(),
+            queue: OperationQueue::new(catalog.len()).expect("queue"),
+            workers: WorkerRegistry::from_catalog(&catalog).expect("workers"),
+            running: Vec::new(),
+            serial: 0,
+        };
+        register_worker(&mut stream.workers, "preferred", "only", 1, 4_000, 32);
+        let occupier = stream.enqueue_sized("occupier", 100, 2_500);
+        assert!(
+            place_operation(
+                occupier,
+                &mut stream.operations,
+                &mut stream.queue,
+                &mut stream.workers
+            )
+            .is_some()
+        );
+        // Two actions no worker could ever run, then one that fits an empty worker and so could
+        // be held for.
+        for index in 0..2 {
+            stream.enqueue_sized(&format!("never-fits-{index}"), 100, 10_000);
+        }
+        let candidate = stream.enqueue_sized("would-hold", 100, 3_000);
+        (stream, candidate)
+    }
+
+    #[test]
+    fn the_resume_segment_never_installs_a_headroom_hold() {
+        let (mut stream, candidate) = hold_candidate_behind_unplaceable_heads();
+
+        assert!(fleet_scan(&mut stream, 2).is_empty());
+
+        assert!(
+            stream
+                .operations
+                .get(candidate)
+                .is_some_and(|op| stream.queue.pending_block(op).is_some()),
+            "the resume segment inspected the action behind the head's budget"
+        );
+        assert!(
+            stream.queue.headroom(0).is_none(),
+            "only the head segment may pick the first feasible blocked action of a tier for a hold"
+        );
+
+        let (mut control, candidate) = hold_candidate_behind_unplaceable_heads();
+        assert!(fleet_scan(&mut control, 8).is_empty());
+        assert_eq!(
+            control.queue.headroom(0).map(|(head, _)| head.key),
+            Some(candidate),
+            "the same action is held for when the head segment reaches it"
+        );
+    }
+
+    #[test]
+    fn head_entries_keep_their_pending_reason_across_scans() {
+        let (mut stream, blocked, _) = blocked_prefix(6);
+        let reason = |stream: &TierStream, key: OperationKey| {
+            stream
+                .operations
+                .get(key)
+                .and_then(|op| stream.queue.pending_block(op))
+        };
+
+        fleet_scan(&mut stream, 2);
+        let first = [reason(&stream, blocked[0]), reason(&stream, blocked[1])];
+        fleet_scan(&mut stream, 2);
+        let second = [reason(&stream, blocked[0]), reason(&stream, blocked[1])];
+
+        assert_eq!(first, second, "the head is inspected by every scan");
+        assert!(
+            first
+                .iter()
+                .all(|reason| !matches!(reason, Some(Block::BeyondScanLimit) | None)),
+            "head entries carry the reason they were last blocked for, not beyond_scan_limit: {first:?}"
+        );
+        assert_eq!(
+            reason(&stream, blocked[2]),
+            Some(Block::BeyondScanLimit),
+            "an entry that neither segment inspected this scan is beyond the scan limit"
+        );
+    }
+
+    #[test]
+    fn worker_scans_leave_the_fleet_cursor_alone() {
+        let (mut stream, _, small) = blocked_prefix(6);
+        fleet_scan(&mut stream, 2);
+        let cursor = stream.queue.scan_cursor(0);
+        assert!(cursor.iter().any(Option::is_some));
+
+        let worker = stream.workers.fleet_workers(0)[0];
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            scan_queue_for_worker(
+                worker,
+                2,
+                &mut stream.operations,
+                &mut stream.queue,
+                &mut stream.workers,
+                &mut out,
+            );
+        }
+
+        assert_eq!(stream.queue.scan_cursor(0), cursor);
+        assert!(
+            stream
+                .operations
+                .get(small)
+                .is_some_and(|op| op.stage == OperationStage::Queued),
+            "a worker scan has no resume segment, so it cannot reach the small action"
+        );
+    }
+
+    #[test]
+    fn pending_snapshot_reports_the_oldest_entry_by_tier_and_reason() {
+        let (mut stream, _, _) = blocked_prefix(0);
+        let mut aged = Vec::new();
+        for (index, at) in [(0, 30), (1, 1), (2, 10)] {
+            aged.push((
+                admit_op_at(
+                    &mut stream.operations,
+                    &mut stream.queue,
+                    &format!("operations/aged-{index}"),
+                    &[0],
+                    100,
+                    3_000,
+                    1,
+                    at,
+                ),
+                at,
+            ));
+        }
+        fleet_scan(&mut stream, 8);
+
+        let snapshot = stream.queue.pending_snapshot(&stream.operations);
+
+        let mut expected: std::collections::BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        for (key, at) in &aged {
+            let op = stream.operations.get(*key).expect("queued");
+            let block = stream.queue.pending_block(op).expect("blocked by the scan");
+            let entry = expected
+                .entry(Block::LABELS[block.index()])
+                .or_insert((0, *at));
+            *entry = (entry.0 + 1, entry.1.min(*at));
+        }
+        let observed: std::collections::BTreeMap<&str, (u64, Option<Tick>)> = snapshot
+            .iter()
+            .filter(|(_, _, count, _)| *count > 0)
+            .inspect(|(tier, ..)| assert_eq!(tier.as_str(), "interactive"))
+            .map(|(_, reason, count, oldest)| (reason, (count, oldest)))
+            .collect();
+        assert_eq!(
+            observed,
+            expected
+                .into_iter()
+                .map(|(reason, (count, at))| (reason, (count, Some(now(at).tick))))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            "per tier and reason: how many are queued and when the oldest of them was admitted"
+        );
+        assert!(
+            observed.values().any(|(count, _)| *count > 0),
+            "the scan blocked the aged actions"
+        );
+    }
+
+    #[test]
+    fn more_urgent_arrival_is_inspected_by_the_next_scan() {
+        let (mut stream, _, _) = blocked_prefix(6);
+        assert!(fleet_scan(&mut stream, 2).is_empty());
+        let urgent = stream.enqueue_sized("urgent", 150, 1_000);
+
+        let placed = fleet_scan(&mut stream, 2);
+
+        assert_eq!(
+            placed.first().map(|assignment| assignment.operation),
+            Some(urgent),
+            "an entry ahead of the cursor is inspected by the next scan"
         );
     }
 
