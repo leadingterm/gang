@@ -51,9 +51,6 @@ capacity = "spot"
 [actions]
 
 
-[execution]
-input_links = "break"
-
 [provisioner.aws]
 region = "eu-north-1"
 scratch_mount_point = "/mnt/nvme"

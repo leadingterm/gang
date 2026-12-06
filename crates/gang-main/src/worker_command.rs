@@ -38,7 +38,7 @@ impl WorkerDeployment for GangWorker {
 /// Runs `gang worker` with the configuration and endpoint flags in `args` until shutdown.
 pub(crate) fn run(args: WorkerArgs, out: &Output) -> Result<ExitCode> {
     logging::init(out.stderr_ansi())?;
-    let mut loaded = LoadedConfig::load_for_startup(&args.config)?;
+    let mut loaded = LoadedConfig::load(&args.config)?;
     if loaded.config.execution.input_trees == InputTrees::Lazy {
         loaded
             .config

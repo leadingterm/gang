@@ -75,10 +75,7 @@ ${key} = ${jsonencode(value)}
 %{ endfor ~}
 %{ endif ~}
 
-[execution]
-input_links = ${jsonencode(gang_settings.input_links)}
 %{ if network_granted ~}
-
 [execution.egress]
 protected_networks = ${jsonencode(protected_networks)}
 dns_servers = ${jsonencode(execution_egress.dns_servers)}
