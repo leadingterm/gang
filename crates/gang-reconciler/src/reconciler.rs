@@ -1773,6 +1773,76 @@ mod tests {
         Ok(())
     }
 
+    /// Instances implied by `memory` of queued demand once `advertised` capacity is observed
+    /// for a fleet whose configured estimate is `configured`.
+    fn instances_for_queued_memory(
+        configured: gang_types::Bytes,
+        advertised: gang_types::Bytes,
+        memory: gang_types::Bytes,
+    ) -> TestResult<u32> {
+        use gang_types::{ActionResources, FleetSet, Resources};
+
+        let (_, mut fleets, mut hosted) = fixture(0, false, false)?;
+        fleets[0].policy.vcpus_per_instance = gang_types::nonzero_u32(16);
+        fleets[0].policy.memory_per_instance = NonZeroBytes::new(configured).unwrap();
+        fleets[0].policy.disk_per_instance = NonZeroBytes::gib(500);
+        fleets[0].policy.instances =
+            gang_config::InstanceBounds::try_new(0, gang_types::nonzero_u32(8))?;
+        let policies = [fleets[0].policy.clone()];
+        let scaling = Arc::new(ScalingConfig::default());
+        let profiles = SourceProfiles::new(&scaling, gang_config::HistoryWindow::from_units(1));
+        let mut reconciler = Reconciler::new(&policies, scaling, profiles);
+        let mut snapshot = fleet_capacity_snapshot(
+            &[(
+                0,
+                Resources {
+                    vcpus: 16,
+                    memory: advertised,
+                    disk: gang_types::Bytes::gib(500),
+                },
+            )],
+            vec![gang_spi::QueuedDemand {
+                source: None,
+                candidates: FleetSet::prefix(1)?,
+                resources: ActionResources {
+                    memory,
+                    ..ActionResources::default()
+                },
+                queued_since: Timestamp::default(),
+                priority: 0,
+                expected: None,
+            }],
+        );
+        hosted.replace(&mut snapshot);
+        reconciler.reconcile(&mut fleets, &hosted, time(0), &mut Plan::new());
+        Ok(fleets[0].outlook.demand.instances(&fleets[0].policy))
+    }
+
+    #[test]
+    fn demand_is_sized_by_advertised_capacity_above_or_below_the_configured_estimate() -> TestResult
+    {
+        use gang_types::Bytes;
+
+        let configured = Bytes::gib(63);
+        let advertised = Bytes::mib(125_460); // 122.52 GiB
+        // One advertised instance covers 68.29 GiB; the configured estimate would buy two.
+        assert_eq!(
+            instances_for_queued_memory(configured, advertised, Bytes::mib(69_929))?,
+            1
+        );
+        // 127.20 GiB needs two advertised instances (245.05 GiB), not three configured ones.
+        assert_eq!(
+            instances_for_queued_memory(configured, advertised, Bytes::mib(130_253))?,
+            2
+        );
+        // Advertised below the configured estimate still sizes by what the workers advertise.
+        assert_eq!(
+            instances_for_queued_memory(Bytes::gib(63), Bytes::gib(32), Bytes::gib(63))?,
+            2
+        );
+        Ok(())
+    }
+
     #[test]
     fn unowned_refresh_gap_is_transient_then_terminates_and_replaces_once() -> TestResult {
         let (mut reconciler, mut fleets, hosted) = fixture(1, true, false)?;
