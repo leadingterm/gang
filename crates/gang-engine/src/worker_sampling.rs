@@ -28,6 +28,7 @@ use gang_config::MemoryEnforcement;
 use gang_config::MemoryTuning;
 use gang_os::cgroup::smallest_memory_limit;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
+use gang_scheduler::CpuHist;
 use gang_scheduler::DiskPressureMonitor;
 use gang_scheduler::DiskSample;
 use gang_scheduler::MemoryPressureMonitor;
@@ -41,6 +42,7 @@ use gang_scheduler::pick_pressure_victim;
 use gang_scheduler::reclaimable_bytes;
 use gang_scheduler::soft_ceiling;
 use gang_types::AttemptId;
+use gang_types::Percent;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -66,9 +68,11 @@ const CPU_PRESSURE_FILE: &str = "cpu.pressure";
 pub struct AttemptUsage {
     /// Cumulative `CPU` time consumed by the attempt, when measured.
     pub cpu_time: Option<Duration>,
-    /// Maximum mean CPU burn in millicores over any full trailing `[actions.cpu] sustained_window`
-    /// of the attempt; `None` until the attempt has run for at least one window.
-    pub sustained_cpu_millicores: Option<u64>,
+    /// The `[actions.cpu] window_quantile` quantile of the attempt's mean CPU burn in millicores
+    /// over each full trailing `[actions.cpu] sustained_window`, so the load the attempt spent
+    /// most of its time at rather than its peak; `None` until the attempt has run for at least
+    /// one window.
+    pub window_quantile_cpu_millicores: Option<u64>,
     /// Peak memory observed in the attempt's `cgroup` or side-channel report, in bytes.
     pub peak_memory_bytes: Option<u64>,
     /// Peak action work-directory disk usage observed for the attempt, in bytes.
@@ -120,11 +124,9 @@ impl AttemptUsage {
         if let Some(cpu) = other.cpu_time {
             self.record_cpu_time(cpu);
         }
-        if let Some(peak) = other.sustained_cpu_millicores {
-            self.sustained_cpu_millicores = Some(
-                self.sustained_cpu_millicores
-                    .map_or(peak, |previous| previous.max(peak)),
-            );
+        // A quantile is not monotone: the newer reading replaces the older one.
+        if other.window_quantile_cpu_millicores.is_some() {
+            self.window_quantile_cpu_millicores = other.window_quantile_cpu_millicores;
         }
         if let Some(mem) = other.peak_memory_bytes {
             if other.working_set_observed {
@@ -145,7 +147,7 @@ impl AttemptUsage {
     pub fn to_proto(&self) -> proto::ResourceUsage {
         proto::ResourceUsage {
             cpu_time: self.cpu_time.map(duration_to_proto),
-            sustained_cpu_millicores: self.sustained_cpu_millicores,
+            window_quantile_cpu_millicores: self.window_quantile_cpu_millicores,
             peak_memory_bytes: self.peak_memory_bytes,
             peak_disk_bytes: self.peak_disk_bytes,
             oom_kills: self.oom_kills,
@@ -787,14 +789,19 @@ struct TrackedAttempt {
     kill: KillTrigger,
 }
 
-/// Bounded trailing window of cumulative `CPU` readings for one attempt.
+/// Bounded trailing window of cumulative `CPU` readings for one attempt, and the distribution of
+/// the mean burn over every full window so far.
 ///
 /// Holds the newest reading and the latest one at or before `window` ago, so the mean burn over
-/// the trailing window is available without per-sample allocation.
+/// the trailing window is available without per-sample allocation. Each sample interval that
+/// ends a full window adds that mean to a fixed [`CpuHist`], so the histogram weighs every
+/// window by the time the attempt spent at that load.
 #[derive(Debug)]
 struct CpuWindow {
     window: Duration,
     samples: VecDeque<(Tick, Duration)>,
+    means: CpuHist,
+    peak_mean: u64,
 }
 
 impl CpuWindow {
@@ -806,12 +813,14 @@ impl CpuWindow {
         Self {
             window,
             samples: VecDeque::with_capacity(capacity),
+            means: CpuHist::default(),
+            peak_mean: 0,
         }
     }
 
-    /// Records a cumulative reading and returns the mean burn in millicores over the trailing
-    /// window, or `None` while the readings span less than the full window.
-    fn record(&mut self, now: Tick, cpu: Duration) -> Option<u64> {
+    /// Records a cumulative reading and, once the readings span a full window, folds the mean
+    /// burn in millicores over the trailing window into the distribution.
+    fn record(&mut self, now: Tick, cpu: Duration) {
         if self.samples.len() == self.samples.capacity() {
             self.samples.pop_front();
         }
@@ -821,15 +830,30 @@ impl CpuWindow {
         {
             self.samples.pop_front();
         }
-        let &(start, base) = self.samples.front()?;
+        let Some(&(start, base)) = self.samples.front() else {
+            return;
+        };
         let elapsed = now.saturating_duration_since(start).as_micros();
         if elapsed < self.window.as_micros() {
-            return None;
+            return;
         }
-        let consumed = cpu.checked_sub(base)?;
-        Some(
-            u64::try_from(consumed.as_micros().saturating_mul(1_000) / elapsed).unwrap_or(u64::MAX),
-        )
+        let Some(consumed) = cpu.checked_sub(base) else {
+            return;
+        };
+        let mean =
+            u64::try_from(consumed.as_micros().saturating_mul(1_000) / elapsed).unwrap_or(u64::MAX);
+        self.means.add(mean);
+        self.peak_mean = self.peak_mean.max(mean);
+    }
+
+    /// The `quantile` of the window means recorded so far, never above the largest of them, or
+    /// `None` while no full window has elapsed.
+    fn quantile(&self, quantile: Percent) -> Option<u64> {
+        (self.means.total() > 0).then(|| {
+            self.means
+                .percentile_midpoint_with(&CpuHist::default(), quantile)
+                .min(self.peak_mean)
+        })
     }
 
     #[cfg(test)]
@@ -946,9 +970,10 @@ impl SamplingRegistry {
         let percent = u64::from(state.cpu_policy.inflight_report_delta_percent.get());
         let mut updates = Vec::new();
         for attempt in &mut state.attempts {
-            let sustained_cpu_millicores = attempt.usage.sustained_cpu_millicores.unwrap_or(0);
+            let window_quantile_cpu_millicores =
+                attempt.usage.window_quantile_cpu_millicores.unwrap_or(0);
             let cpu_delta =
-                sustained_cpu_millicores.saturating_sub(attempt.last_reported_cpu_millicores);
+                window_quantile_cpu_millicores.saturating_sub(attempt.last_reported_cpu_millicores);
             let memory_delta = attempt
                 .last_working_set_bytes
                 .saturating_sub(attempt.last_reported_memory_bytes);
@@ -965,12 +990,12 @@ impl SamplingRegistry {
             }
             updates.push(proto::AttemptUsageUpdate {
                 attempt: attempt.attempt.as_str().to_owned(),
-                observed_cpu_millicores: sustained_cpu_millicores,
+                observed_cpu_millicores: window_quantile_cpu_millicores,
                 working_set_memory_bytes: attempt.last_working_set_bytes,
             });
             attempt.last_reported_cpu_millicores = attempt
                 .last_reported_cpu_millicores
-                .max(sustained_cpu_millicores);
+                .max(window_quantile_cpu_millicores);
             attempt.last_reported_memory_bytes = attempt
                 .last_reported_memory_bytes
                 .max(attempt.last_working_set_bytes);
@@ -1456,9 +1481,9 @@ impl<P: SampleProbe> WorkerSampler<P> {
             }
             let Some(cpu) = sample.cpu_time else { continue };
             entry.usage.record_cpu_time(cpu);
-            if let Some(window_mean) = entry.cpu_window.record(now, cpu) {
-                let peak = &mut entry.usage.sustained_cpu_millicores;
-                *peak = Some(peak.map_or(window_mean, |previous| previous.max(window_mean)));
+            entry.cpu_window.record(now, cpu);
+            if let Some(quantile) = entry.cpu_window.quantile(self.config.cpu.window_quantile) {
+                entry.usage.window_quantile_cpu_millicores = Some(quantile);
             }
             let Some((previous_at, previous)) = entry.cpu_previous.replace((now, cpu)) else {
                 continue;
@@ -2356,7 +2381,7 @@ mod tests {
     }
 
     /// Runs one attempt through `(ms, cumulative cpu ms)` readings and returns its final usage.
-    fn peak_window_after(readings: &[(u64, u64)]) -> Option<u64> {
+    fn window_quantile_after(readings: &[(u64, u64)]) -> Option<u64> {
         let probe = FakeProbe::default();
         let mut sampler = WorkerSampler::new(base_config(), probe.clone());
         let registry = sampler.registry();
@@ -2383,11 +2408,11 @@ mod tests {
             );
             sampler.sample_cpu(t(ms));
         }
-        guard.finish().sustained_cpu_millicores
+        guard.finish().window_quantile_cpu_millicores
     }
 
     #[test]
-    fn peak_window_dilutes_a_one_second_burst_inside_a_long_attempt() {
+    fn window_quantile_dilutes_a_one_second_burst_inside_a_long_attempt() {
         // 500m for 60 s with a 15-core burst during the 30th second.
         let mut cpu_ms = 0;
         let readings: Vec<(u64, u64)> = (0..=60)
@@ -2403,16 +2428,16 @@ mod tests {
             })
             .collect();
         // Any 10 s window holding the burst second burns 15500 + 9 * 500 ms of CPU.
-        assert_eq!(peak_window_after(&readings), Some(2_000));
+        assert_eq!(window_quantile_after(&readings), Some(2_000));
     }
 
     #[test]
-    fn peak_window_reports_sustained_use_after_a_quiet_start() {
+    fn window_quantile_reports_sustained_use_after_a_quiet_start() {
         // Idle for 5 s, then 8 cores for 15 s.
         let readings: Vec<(u64, u64)> = (0..=20_u64)
             .map(|second| (second * 1_000, second.saturating_sub(5) * 8_000))
             .collect();
-        let peak = peak_window_after(&readings).expect("peak window");
+        let peak = window_quantile_after(&readings).expect("peak window");
         assert!(
             (7_600..=8_400).contains(&peak),
             "sustained 8 cores must report about 8000, got {peak}"
@@ -2420,15 +2445,57 @@ mod tests {
     }
 
     #[test]
-    fn peak_window_is_absent_for_an_attempt_shorter_than_the_window() {
+    fn window_quantile_is_absent_for_an_attempt_shorter_than_the_window() {
         // The final second burned 3 cores, but the run's whole-run mean is 2 cores and the
-        // scheduler learns that mean: no peak window exists before one full window has elapsed.
-        let peak = peak_window_after(&[(0, 0), (1_000, 3_000), (2_000, 4_000)]);
+        // scheduler learns that mean: no window mean exists before one full window has elapsed.
+        let peak = window_quantile_after(&[(0, 0), (1_000, 3_000), (2_000, 4_000)]);
         assert_eq!(peak, None);
     }
 
+    /// A 1010 s attempt that burns `baseline_cores` except for one `burst_seconds` run at 12 cores
+    /// starting at second 100. It has 1001 full 10 s windows, and the burst alters
+    /// `burst_seconds + 9` of them.
+    fn bursty_quantile(baseline_cores: u64, burst_seconds: u64) -> Option<u64> {
+        let mut cpu_ms = 0;
+        let readings: Vec<(u64, u64)> = (0..=1_010_u64)
+            .map(|second| {
+                let burst = (101..101 + burst_seconds).contains(&second);
+                cpu_ms += if second == 0 {
+                    0
+                } else if burst {
+                    12_000
+                } else {
+                    baseline_cores * 1_000
+                };
+                (second * 1_000, cpu_ms)
+            })
+            .collect();
+        window_quantile_after(&readings)
+    }
+
     #[test]
-    fn peak_window_ignores_a_burst_at_the_start_of_the_attempt() {
+    fn a_burst_in_four_percent_of_windows_learns_the_baseline() {
+        // 31 burst seconds alter 40 of 1001 windows (4.0%), below the 5% the quantile leaves out.
+        let learned = bursty_quantile(2, 31).expect("window quantile");
+        assert!(
+            (2_000..=2_400).contains(&learned),
+            "a 2-core baseline must be learned, got {learned}"
+        );
+    }
+
+    #[test]
+    fn a_steady_profile_learns_its_load() {
+        assert_eq!(bursty_quantile(8, 0), Some(8_000));
+    }
+
+    #[test]
+    fn a_burst_in_ten_percent_of_windows_learns_the_burst() {
+        // 91 burst seconds alter 100 of 1001 windows and fill 82 completely (8.2%), above 5%.
+        assert_eq!(bursty_quantile(2, 91), Some(12_000));
+    }
+
+    #[test]
+    fn window_quantile_ignores_a_burst_at_the_start_of_the_attempt() {
         // 15 cores in the first second, then 500m: the burst is diluted once the window fills.
         let readings: Vec<(u64, u64)> = (0..=60_u64)
             .map(|second| {
@@ -2442,12 +2509,12 @@ mod tests {
                 )
             })
             .collect();
-        let peak = peak_window_after(&readings).expect("peak window");
+        let peak = window_quantile_after(&readings).expect("peak window");
         assert!(peak <= 2_000, "start burst must be diluted, got {peak}");
     }
 
     #[test]
-    fn peak_window_stays_bounded_over_a_one_hour_attempt() {
+    fn window_quantile_stays_bounded_over_a_one_hour_attempt() {
         let probe = FakeProbe::default();
         let mut sampler = WorkerSampler::new(base_config(), probe.clone());
         let registry = sampler.registry();

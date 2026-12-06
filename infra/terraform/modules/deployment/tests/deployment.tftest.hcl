@@ -1018,6 +1018,29 @@ run "cpu_sustained_window_renders_verbatim" {
   }
 }
 
+run "cpu_window_quantile_renders_verbatim" {
+  command = plan
+
+  variables {
+    gang_settings = { cpu = { window_quantile = 90 } }
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "[actions.cpu]\nwindow_quantile = 90")
+    error_message = "A configured CPU window quantile must render in [actions.cpu]."
+  }
+}
+
+run "rejects_cpu_window_quantile_above_one_hundred" {
+  command = plan
+
+  variables {
+    gang_settings = { cpu = { window_quantile = 101 } }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
 run "rejects_zero_cpu_sustained_window" {
   command = plan
 

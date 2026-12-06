@@ -540,6 +540,7 @@ variable "gang_settings" {
       decay_window                  = optional(string)
       sample_interval               = optional(string)
       sustained_window              = optional(string)
+      window_quantile               = optional(number)
       inflight_report_delta_percent = optional(number)
       max_reclaimed_cpu_ratio       = optional(number)
     }))

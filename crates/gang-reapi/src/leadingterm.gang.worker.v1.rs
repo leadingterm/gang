@@ -709,10 +709,12 @@ pub struct ResourceUsage {
     #[deprecated]
     #[prost(uint64, optional, tag = "6")]
     pub peak_window_cpu_millicores: ::core::option::Option<u64>,
-    /// Maximum mean CPU burn in millicores over any full trailing sustained window of the attempt;
-    /// present only for attempts that ran at least one window, when measured.
+    /// The configured quantile (`\[actions.cpu\] window_quantile`) of the attempt's mean CPU burn in
+    /// millicores over each full trailing sustained window, so the load the attempt spent most of
+    /// its time at rather than its peak; present only for attempts that ran at least one window,
+    /// when measured.
     #[prost(uint64, optional, tag = "7")]
-    pub sustained_cpu_millicores: ::core::option::Option<u64>,
+    pub window_quantile_cpu_millicores: ::core::option::Option<u64>,
 }
 impl ::prost::Name for ResourceUsage {
     const NAME: &'static str = "ResourceUsage";

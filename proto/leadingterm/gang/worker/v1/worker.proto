@@ -345,9 +345,11 @@ message ResourceUsage {
   // Written only by v0.4.10 and older workers (instant-rise peak); never read for learning.
   // The number is never reused.
   optional uint64 peak_window_cpu_millicores = 6 [deprecated = true];
-  // Maximum mean CPU burn in millicores over any full trailing sustained window of the attempt;
-  // present only for attempts that ran at least one window, when measured.
-  optional uint64 sustained_cpu_millicores = 7;
+  // The configured quantile (`[actions.cpu] window_quantile`) of the attempt's mean CPU burn in
+  // millicores over each full trailing sustained window, so the load the attempt spent most of
+  // its time at rather than its peak; present only for attempts that ran at least one window,
+  // when measured.
+  optional uint64 window_quantile_cpu_millicores = 7;
 }
 
 // Measurements from one worker's local fast store and slow store.
