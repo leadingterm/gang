@@ -9,7 +9,8 @@
 //!
 //! struct Echo;
 //!
-//! #[derive(Debug, Deserialize, Serialize)]
+//! #[derive(Debug, Deserialize, Serialize, gang_types::WorkerReads)]
+//! #[worker_reads(controller = "an example plugin: no worker runs it")]
 //! #[serde(deny_unknown_fields)]
 //! struct EchoConfig {}
 //!

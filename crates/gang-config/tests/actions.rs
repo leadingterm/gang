@@ -282,6 +282,9 @@ fn invalid_values_and_removed_fields_are_rejected() {
 #[serde(transparent)]
 struct Backend(toml::Table);
 impl gang_types::AuthenticationSettings for Backend {}
+impl gang_types::WorkerReads for Backend {
+    const FIELDS: &'static [gang_types::WorkerField] = &[];
+}
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -296,6 +299,9 @@ impl std::fmt::Display for SandboxKey {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Sandboxes {
     noop: Option<toml::Table>,
+}
+impl gang_types::WorkerReads for Sandboxes {
+    const FIELDS: &'static [gang_types::WorkerField] = &[];
 }
 impl gang_config::SandboxSelection for Sandboxes {
     type Key = SandboxKey;

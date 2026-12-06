@@ -28,8 +28,9 @@ validated_string!(
 );
 
 /// Settings for the `[database.dynamodb]` plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
+#[worker_reads(controller = "database; only the controller's state store opens it (gang-main/src/server_command.rs:194)")]
 pub struct DynamoDbConfig {
     /// The table containing shared state.
     pub table: TableName,
@@ -40,4 +41,23 @@ pub struct DynamoDbConfig {
     /// AWS request timeouts and retry settings.
     #[serde(default)]
     pub client: ClientSettings,
+}
+
+#[cfg(test)]
+mod worker_reads_tests {
+    use gang_types::{WorkerField, WorkerReads, worker_paths};
+
+    use super::DynamoDbConfig;
+
+    fn worker_leaves(prefix: &str, fields: &[WorkerField]) -> Vec<String> {
+        let mut paths = Vec::new();
+        worker_paths(prefix, fields, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn database_config_rolls_no_workers() {
+        assert!(worker_leaves("database.dynamodb", DynamoDbConfig::FIELDS).is_empty());
+    }
 }

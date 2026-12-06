@@ -468,6 +468,30 @@ impl Composed {
         }
     }
 
+    /// `WorkerReads` of the domain's configuration: one section per plugin key, each classified
+    /// by the plugin's own configuration. Selecting a plugin is itself a read, so every section
+    /// is presence-significant.
+    fn worker_reads_impl(&self) -> TokenStream {
+        let config = &self.config;
+        let (keys, types) = (self.keys(), self.plugin_types());
+        quote! {
+            impl ::gang_spi::__private::gang_types::WorkerReads for #config {
+                const FIELDS: &'static [::gang_spi::__private::gang_types::WorkerField] = &[
+                    #(
+                        ::gang_spi::__private::gang_types::WorkerField {
+                            key: #keys,
+                            kind: ::gang_spi::__private::gang_types::ReadKind::Nested {
+                                fields: <<#types as ::gang_spi::Plugin>::Config
+                                    as ::gang_spi::__private::gang_types::WorkerReads>::FIELDS,
+                                presence: true,
+                            },
+                        },
+                    )*
+                ];
+            }
+        }
+    }
+
     /// The `PluginSet` associated types the domain fills: its key for an `AnyOf` domain, then its configuration.
     fn assignments(&self) -> TokenStream {
         let associated = format_ident!("{}", self.domain.associated_type);
@@ -491,11 +515,13 @@ impl Composed {
         let associated = self.associated_tokens();
         let delegations = self.delegations();
         let config_traits = self.config_trait_impls();
+        let worker_reads = self.worker_reads_impl();
         quote! {
             #dispatch
             #associated
             #delegations
             #config_traits
+            #worker_reads
         }
     }
 
@@ -867,6 +893,53 @@ mod tests {
         }
         assert!(!output.contains("__private :: gang_config"), "{output}");
         assert!(!output.contains("type Scheduler ="), "{output}");
+    }
+
+    #[test]
+    fn every_domain_configuration_classifies_its_plugin_sections() {
+        let output = expand(invocation(&quote! { a: P }))
+            .expect("the invocation expands")
+            .to_string();
+        for config in [
+            "ProvisionerConfig",
+            "CacheConfig",
+            "SignerConfig",
+            "DatabaseConfig",
+            "SandboxConfig",
+            "IdentityProviderConfig",
+            "ClientAuthenticationConfig",
+            "WorkerAuthenticationConfig",
+            "LimitsConfig",
+        ] {
+            let header = format!(":: gang_types :: WorkerReads for {config} {{");
+            assert!(output.contains(&header), "{config}: {output}");
+        }
+        assert!(
+            output.contains("presence : true"),
+            "selecting a plugin is a read: {output}"
+        );
+    }
+
+    #[test]
+    fn a_domain_section_names_the_key_and_the_plugin_configuration() {
+        let output = expand(invocation(&quote! { a: P, b: Q }))
+            .expect("the invocation expands")
+            .to_string();
+        let provisioner = output
+            .split(":: gang_types :: WorkerReads for ProvisionerConfig {")
+            .nth(1)
+            .and_then(|rest| rest.split(":: gang_types :: WorkerReads for ").next())
+            .expect("the provisioner configuration is classified");
+        for (key, plugin) in [("\"a\"", "P"), ("\"b\"", "Q")] {
+            assert!(
+                provisioner.contains(&format!("key : {key} ,")),
+                "{provisioner}"
+            );
+            assert!(
+                provisioner.contains(&format!("{plugin} as :: gang_spi :: Plugin > :: Config")),
+                "{provisioner}"
+            );
+        }
     }
 
     #[test]

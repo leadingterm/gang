@@ -4,27 +4,37 @@ use std::net::SocketAddr;
 use thiserror::Error;
 
 /// Settings for the `Local` provisioner plugin, read from the `[provisioner.local]` table of the gang config.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct LocalConfig {
     /// Absolute path to the root of provisioner state: instance records, scratch dirs, logs, and the workload signing key.
+    #[worker_reads(worker)]
     pub state_dir: AbsolutePathBuf,
     /// Loopback listen address with a non-zero port. It is also the OIDC issuer `http://{mock_imds_listen}`.
+    #[worker_reads(worker)]
     pub mock_imds_listen: LoopbackAddr,
     /// Audience and lifetime of the workload JWTs minted by this provisioner.
     #[serde(default)]
+    #[worker_reads(worker)]
     pub workload_token: gang_types::WorkloadTokenSettings,
     /// Bound on each mock IMDS request made by a worker. Default `5s`.
     #[serde(default = "default_imds_request_timeout")]
+    #[worker_reads(worker)]
     pub imds_request_timeout: NonZeroDuration,
     /// Absolute path of the launch configuration shared by controllers of this generation.
     /// Defaults to the controller's configuration file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[worker_reads(
+        controller = "read only by the controller's worker launch (gang-local/src/plugin.rs:114)"
+    )]
     pub worker_config: Option<AbsolutePathBuf>,
     /// How long the fleet waits before it launches replacements after a worker died within this
     /// long of its launch; stops a worker that crashes at start from being relaunched on every
     /// pass. Default `30s`.
     #[serde(default = "default_relaunch_backoff")]
+    #[worker_reads(
+        controller = "read only by the local fleet's relaunch policy (gang-local/src/fleet.rs:401)"
+    )]
     pub relaunch_backoff: NonZeroDuration,
     /// Argv prefix prepended to the worker command line, so that each worker can run under a wrapper,
     /// for example `["systemd-run", "--user", "--scope", "-p", "Delegate=yes", "--"]`, which gives each
@@ -34,10 +44,16 @@ pub struct LocalConfig {
     /// standard input) rather than fork it. On hosts without cgroups, cgroup reaping is inapplicable.
     /// Default empty: the worker is run directly.
     #[serde(default)]
+    #[worker_reads(
+        controller = "read only by the controller's worker launch (gang-local/src/plugin.rs:119)"
+    )]
     pub worker_launcher: WorkerLauncher,
     /// How long a worker that was sent SIGTERM may keep running before the fleet kills its process
     /// group with SIGKILL. Default `10s`.
     #[serde(default = "default_terminate_grace")]
+    #[worker_reads(
+        controller = "read only by the local fleet's termination grace (gang-local/src/fleet.rs:415)"
+    )]
     pub terminate_grace: NonZeroDuration,
 }
 
@@ -320,5 +336,47 @@ mod tests {
         assert_eq!(parsed, config);
         assert_eq!(parsed.relaunch_backoff, NonZeroDuration::from_secs(30));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod worker_reads_tests {
+    use gang_types::{WorkerField, WorkerReads, worker_paths};
+
+    use crate::file_signer::FileSignerConfig;
+    use crate::filesystem_cache::FilesystemCacheConfig;
+
+    use super::LocalConfig;
+
+    fn worker_leaves(prefix: &str, fields: &[WorkerField]) -> Vec<String> {
+        let mut paths = Vec::new();
+        worker_paths(prefix, fields, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn local_plugin_sections_roll_workers_only_for_their_worker_keys() {
+        assert_eq!(
+            worker_leaves("provisioner.local", LocalConfig::FIELDS),
+            [
+                "provisioner.local.imds_request_timeout",
+                "provisioner.local.mock_imds_listen",
+                "provisioner.local.state_dir",
+                "provisioner.local.workload_token",
+            ],
+        );
+        assert_eq!(
+            worker_leaves("cache.filesystem", FilesystemCacheConfig::FIELDS),
+            [
+                "cache.filesystem.action_store_percent",
+                "cache.filesystem.content_store_percent",
+                "cache.filesystem.path",
+            ],
+        );
+        assert_eq!(
+            worker_leaves("signer.file", FileSignerConfig::FIELDS),
+            ["signer.file.key_file"],
+        );
     }
 }

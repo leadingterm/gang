@@ -392,19 +392,19 @@ run "classifiesWorkerReads" {
   command = plan
   variables {
     gang_settings     = { poll_interval = "3s" }
-    extra_config_toml = "[scaling]\nmax_cordons = 1\nallowed = [\"a\"]\n[worker]\nretained = 1\n"
+    extra_config_toml = "[scaling]\nmax_cordons = 1\nallowed = [\"a\"]\n[worker]\nupload_timeout = \"30s\"\nretained = 1\n"
   }
   assert {
-    condition     = !strcontains(local.shared_worker_toml, "[scaling]") && !strcontains(local.shared_worker_toml, "max_cordons") && !strcontains(local.shared_worker_toml, "allowed")
+    condition     = !strcontains(local.shared_worker_toml, "[scaling]") && !strcontains(local.shared_worker_toml, "max_cordons") && !strcontains(local.shared_worker_toml, "allowed") && !strcontains(local.shared_worker_toml, "[database")
     error_message = "A controller-only table must stay out of the shared preimage."
   }
   assert {
-    condition     = strcontains(local.shared_worker_toml, "[provisioner.aws]") && strcontains(local.shared_worker_toml, "ca_pin = \"signer\"") && strcontains(local.shared_worker_toml, "\nendpoint = ") && strcontains(local.shared_worker_toml, "[worker]\nretained = 1")
-    error_message = "Shared worker-read tables, server.ca_pin, the endpoint key and a worker table from extra_config_toml must be in the shared preimage."
+    condition     = strcontains(local.shared_worker_toml, "[provisioner.aws]") && strcontains(local.shared_worker_toml, "[server]\nca_pin = \"signer\"") && strcontains(local.shared_worker_toml, "\nendpoint = ") && strcontains(local.shared_worker_toml, "[worker]\nupload_timeout = \"30s\"")
+    error_message = "Worker-read keys must be hashed under their rendered tables, including a worker table opened by extra_config_toml."
   }
   assert {
-    condition     = !strcontains(local.shared_worker_toml, "poll_interval") && !strcontains(local.shared_worker_toml, "[server]") && !strcontains(local.shared_worker_toml, "trust_domain") && !strcontains(local.shared_worker_toml, "gang-worker-")
-    error_message = "Preamble keys, ancestor-only headers and fleet blocks must stay out of the shared preimage."
+    condition     = !strcontains(local.shared_worker_toml, "retained") && !strcontains(local.shared_worker_toml, "poll_interval") && !strcontains(local.shared_worker_toml, "trust_domain") && !strcontains(local.shared_worker_toml, "gang-worker-")
+    error_message = "A key absent from config-readers.json, controller keys and fleet blocks must stay out of the shared preimage."
   }
   assert {
     condition     = !strcontains(local.shared_worker_toml, "\n\n") && !strcontains(local.shared_worker_toml, "# Workers trust")
@@ -598,7 +598,7 @@ run "applyWorkerTable" {
   command = apply
   variables {
     gang_settings     = { poll_interval = "3s" }
-    extra_config_toml = "[worker]\nretained = 1\n"
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n"
     fleets = [
       {
         name               = "gang-worker-x86-64"
@@ -630,7 +630,7 @@ run "planAppendedControllerTable" {
   command = plan
   variables {
     gang_settings     = { poll_interval = "3s" }
-    extra_config_toml = "[worker]\nretained = 1\n\n[server.cache_admission]\nmax_unary_rpcs = 1024\n"
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n\n[server.cache_admission]\nmax_unary_rpcs = 1024\n"
     fleets = [
       {
         name               = "gang-worker-x86-64"
@@ -658,7 +658,7 @@ run "planCommentAfterWorkerKey" {
   command = plan
   variables {
     gang_settings     = { poll_interval = "3s" }
-    extra_config_toml = "[worker]\nretained = 1\n# operator note\n"
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n# operator note\n"
     fleets = [
       {
         name               = "gang-worker-x86-64"
@@ -686,7 +686,7 @@ run "planScheduledWindow" {
   command = plan
   variables {
     gang_settings     = { poll_interval = "3s" }
-    extra_config_toml = "[worker]\nretained = 1\n"
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n"
     fleets = [
       {
         name               = "gang-worker-x86-64"
@@ -715,7 +715,7 @@ run "planFallback" {
   command = plan
   variables {
     gang_settings     = { poll_interval = "3s" }
-    extra_config_toml = "[worker]\nretained = 1\n"
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n"
     fleets = [
       {
         name               = "gang-worker-x86-64"
@@ -740,11 +740,209 @@ run "planFallback" {
   }
 }
 
+run "planEventsQueueUrl" {
+  command = plan
+  variables {
+    gang_settings      = { poll_interval = "3s" }
+    aws_events_enabled = true
+    extra_config_toml  = "[worker]\nupload_timeout = \"30s\"\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "planControllerCpuKnob" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s", cpu = { max_reclaimed_cpu_ratio = 3 } }
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "planControllerActionsTable" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n[actions.headroom]\nwait = \"45s\"\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "planWorkerCpuKnob" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s", cpu = { headroom_percent = 10 } }
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "planSiblingMemoryTable" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[actions.memory]\nheadroom_percent = 10\n[actions.disk]\n"
+  }
+  assert {
+    condition     = strcontains(local.shared_worker_toml, "[actions.memory]\nheadroom_percent = 10") && !strcontains(local.shared_worker_toml, "[actions.disk]")
+    error_message = "A key under a table must be hashed with its own table header."
+  }
+}
+
+run "planSiblingDiskTable" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[actions.memory]\n[actions.disk]\nheadroom_percent = 10\n"
+  }
+  assert {
+    condition     = strcontains(local.shared_worker_toml, "[actions.disk]\nheadroom_percent = 10") && !strcontains(local.shared_worker_toml, "[actions.memory]")
+    error_message = "The same key under a sibling table must hash differently: the header of its own table must come with it."
+  }
+}
+
+run "planFleetBResources" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+        actions            = { resources = { cpu_count = 2 } }
+      },
+    ]
+  }
+  assert {
+    condition     = !strcontains(local.fleet_worker_toml[0], "[fleets.actions.resources]") && strcontains(local.fleet_worker_toml[1], "[fleets.actions.resources]") && strcontains(local.fleet_worker_toml[1], "cpu_count = 2")
+    error_message = "A fleet table must be hashed only in the fleet block that renders its keys."
+  }
+}
+
+run "planPresenceSandboxNoop" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n[sandbox.noop]\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
 run "planFleetVcpus" {
   command = plan
   variables {
     gang_settings     = { poll_interval = "3s" }
-    extra_config_toml = "[worker]\nretained = 1\n"
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n"
     fleets = [
       {
         name               = "gang-worker-x86-64"
@@ -772,7 +970,7 @@ run "applyFleetVcpus" {
   command = apply
   variables {
     gang_settings     = { poll_interval = "3s" }
-    extra_config_toml = "[worker]\nretained = 1\n"
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n"
     fleets = [
       {
         name               = "gang-worker-x86-64"
@@ -804,7 +1002,7 @@ run "planWorkerRead" {
   command = plan
   variables {
     gang_settings       = { poll_interval = "3s" }
-    extra_config_toml   = "[worker]\nretained = 1\n"
+    extra_config_toml   = "[worker]\nupload_timeout = \"30s\"\n"
     scratch_mount_point = "/mnt/scratch"
     fleets = [
       {
@@ -833,7 +1031,7 @@ run "applyWorkerRead" {
   command = apply
   variables {
     gang_settings       = { poll_interval = "3s" }
-    extra_config_toml   = "[worker]\nretained = 1\n"
+    extra_config_toml   = "[worker]\nupload_timeout = \"30s\"\n"
     scratch_mount_point = "/mnt/scratch"
     fleets = [
       {
@@ -859,6 +1057,180 @@ run "applyWorkerRead" {
   assert {
     condition     = alltrue([for name, ref in output.worker_config_parameter_references : ref == output.config_parameter_reference])
     error_message = "A shared worker-read change must re-pin every fleet to the new generation."
+  }
+}
+
+run "applySiblingMemoryTable" {
+  command = apply
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[actions.memory]\nheadroom_percent = 10\n[actions.disk]\n"
+    scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "planSiblingSwapped" {
+  command = plan
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[actions.memory]\n[actions.disk]\nheadroom_percent = 10\n"
+    scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "applyInlineVfs" {
+  command = apply
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[worker]\nupload_timeout = \"30s\"\nvfs = { max_leases = 1024 }\n"
+    scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "planInlineVfsChanged" {
+  command = plan
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[worker]\nupload_timeout = \"30s\"\nvfs = { max_leases = 2048 }\n"
+    scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "applyControllerInline" {
+  command = apply
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[worker]\nupload_timeout = \"30s\"\nvfs = { max_leases = 1024 }\n[identity.providers.dev.oidc]\nrequired_claims = { repository = \"x\" }\n"
+    scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "planControllerInlineChanged" {
+  command = plan
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[worker]\nupload_timeout = \"30s\"\nvfs = { max_leases = 1024 }\n[identity.providers.dev.oidc]\nrequired_claims = { repository = \"y\" }\n"
+    scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
   }
 }
 

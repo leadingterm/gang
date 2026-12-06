@@ -200,21 +200,135 @@ fn worker_reads_are_unique_paths() {
     );
 }
 
-#[test]
-fn worker_reads_name_keys_of_the_checked_in_configs() -> Result<(), Box<dyn Error>> {
+/// The sections whose keys `WorkerReads` classifies: a read under them is checked by the parser.
+const CLASSIFIED_SECTIONS: &[&str] = &[
+    "actions",
+    "execution",
+    "worker",
+    "metrics",
+    "provisioner",
+    "cache",
+    "signer",
+    "sandbox",
+    "limits",
+    "authentication.workers",
+];
+
+/// The sections with exactly one plugin: a probe replaces the selected plugin.
+const ONE_PLUGIN_SECTIONS: &[&str] = &["provisioner", "cache", "signer"];
+
+/// `base` with `path` set to a boolean, creating the tables on the way. A section with exactly one
+/// plugin keeps only the probed plugin.
+fn probed(base: &str, path: &str) -> Result<String, Box<dyn Error>> {
+    let mut root: toml::Table = toml::from_str(base)?;
+    let section = path.split('.').next().unwrap_or(path);
+    if ONE_PLUGIN_SECTIONS.contains(&section) {
+        root.remove(section);
+    }
+    if path.starts_with("authentication.workers.")
+        && let Some(toml::Value::Table(authentication)) = root.get_mut("authentication")
+    {
+        authentication.remove("workers");
+    }
+    let mut keys: Vec<&str> = path.split('.').collect();
+    let leaf = keys.pop().ok_or("a read names a key")?;
+    let mut table = &mut root;
+    for key in keys {
+        let entry = table
+            .entry(key)
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !entry.is_table() {
+            *entry = toml::Value::Table(toml::Table::new());
+        }
+        let toml::Value::Table(next) = entry else {
+            return Err("the probe walks tables".into());
+        };
+        table = next;
+    }
+    table.insert(leaf.to_owned(), toml::Value::Boolean(true));
+    Ok(toml::to_string(&root)?)
+}
+
+/// The reads that name no key of the configuration. A read under a classified section is a key
+/// when the parser, given a boolean there, fails on its type and not on an unknown field; any
+/// other read must be in a rendered checked-in config.
+fn unknown_reads(
+    reads: &[String],
+    base: &str,
+    documents: &[serde_json::Value],
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut unknown = Vec::new();
+    for read in reads {
+        let classified = CLASSIFIED_SECTIONS.iter().any(|section| {
+            read.strip_prefix(section)
+                .is_some_and(|rest| rest.starts_with('.'))
+        });
+        let real = if classified {
+            match Document::<Plugins>::parse(&probed(base, read)?) {
+                Ok(_) => true,
+                Err(error) => !gang_types::error_chain(&error)
+                    .to_string()
+                    .contains("unknown field"),
+            }
+        } else {
+            documents.iter().any(|document| has_path(document, read))
+        };
+        if !real {
+            unknown.push(read.clone());
+        }
+    }
+    Ok(unknown)
+}
+
+fn rendered_documents() -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
     let mut documents = Vec::new();
     for path in checked_in_configs()? {
         let document = Document::<Plugins>::parse(&std::fs::read_to_string(&path)?)?;
         documents.push(serde_json::to_value(&document)?);
     }
-    let reads = WorkerView::<Plugins>::reads();
-    let unmatched: Vec<&String> = reads
-        .iter()
-        .filter(|read| !documents.iter().any(|document| has_path(document, read)))
-        .collect();
+    Ok(documents)
+}
+
+#[test]
+fn worker_reads_name_keys_of_the_configuration() -> Result<(), Box<dyn Error>> {
+    let unknown = unknown_reads(
+        &WorkerView::<Plugins>::reads(),
+        &aws_text()?,
+        &rendered_documents()?,
+    )?;
     assert!(
-        unmatched.is_empty(),
-        "worker reads that no checked-in config has: {unmatched:?}"
+        unknown.is_empty(),
+        "worker reads that are no key of the configuration: {unknown:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mistyped_worker_read_is_unknown() -> Result<(), Box<dyn Error>> {
+    let reads: Vec<String> = [
+        "provisioner.aws.regoin",
+        "actions.cpu.headroom_percnt",
+        "limits.cgroup.max_pidz",
+        "sandbox.bwrap.egress.progam",
+        "worker.vfs.max_lease",
+        "fleets.isaa",
+        "provisioner.aws.region",
+        "actions.cpu.headroom_percent",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let unknown = unknown_reads(&reads, &aws_text()?, &rendered_documents()?)?;
+    assert_eq!(
+        unknown,
+        [
+            "provisioner.aws.regoin",
+            "actions.cpu.headroom_percnt",
+            "limits.cgroup.max_pidz",
+            "sandbox.bwrap.egress.progam",
+            "worker.vfs.max_lease",
+            "fleets.isaa",
+        ]
     );
     Ok(())
 }

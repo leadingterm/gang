@@ -8,7 +8,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{Bytes, NonZeroBytes, NonZeroDuration, Resources, property};
+use crate::{Bytes, NonZeroBytes, NonZeroDuration, Resources, WorkerReads, property};
 
 crate::string_enum! {
     /// A capability a fleet may grant to actions.
@@ -187,15 +187,18 @@ pub fn is_public_destination(address: IpAddr) -> bool {
 }
 
 /// Public egress configuration shared with trusted sandbox setup.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct PublicEgressPolicy {
     /// Deployment networks actions must never reach.
+    #[worker_reads(worker)]
     pub protected_networks: Box<[IpNet]>,
     /// Literal public DNS resolvers outside protected networks.
+    #[worker_reads(worker)]
     pub dns_servers: Box<[IpAddr]>,
     /// Deadline for setting up an action's network.
     #[serde(default = "default_setup_timeout")]
+    #[worker_reads(worker)]
     pub setup_timeout: NonZeroDuration,
 }
 
@@ -247,6 +250,22 @@ impl PublicEgressPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker_paths;
+
+    #[test]
+    fn worker_reads_pin_the_egress_classification() {
+        let mut paths = Vec::new();
+        worker_paths("egress", PublicEgressPolicy::FIELDS, &mut paths);
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "egress.dns_servers",
+                "egress.protected_networks",
+                "egress.setup_timeout",
+            ]
+        );
+    }
 
     fn instance() -> Resources {
         Resources {

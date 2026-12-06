@@ -12,6 +12,7 @@ mod names;
 mod port;
 mod port_failure;
 mod settings;
+mod worker_reads;
 
 /// Declares a capability port: a trait of `&self` methods, written with native `async fn`.
 ///
@@ -162,4 +163,25 @@ pub fn derive_known(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro_derive(PortFailure, attributes(failure))]
 pub fn derive_port_failure(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     expansion::finish(port_failure::expand(input.into()))
+}
+
+/// Derives `gang_types::WorkerReads` for a configuration section: which of its keys a worker
+/// reads. Named-field structs only.
+///
+/// Every field carries exactly one of `#[worker_reads(worker)]` (a code path in the worker
+/// process, or in a child it spawns, uses the value), `#[worker_reads(controller = "why")]` (the
+/// worker behaves identically for every value; `why` names the consumer) and
+/// `#[worker_reads(nested)]` (the field's type derives `WorkerReads` itself; `nested, presence`
+/// also marks a section whose presence alone changes the worker). A struct-level
+/// `#[worker_reads(controller = "why")]` classifies every field as controller-only. A missing or
+/// duplicate classification does not compile.
+///
+/// The key is the field's `#[serde(rename = "..")]`, else its name. `#[serde(flatten)]`,
+/// `#[serde(skip)]`, `#[serde(skip_serializing)]`, `#[serde(skip_deserializing)]`,
+/// `#[serde(alias)]` and, on the struct, `#[serde(rename_all)]`, `#[serde(try_from)]`,
+/// `#[serde(from)]` and `#[serde(into)]` do not compile, because they make the written key
+/// differ from the declared one.
+#[proc_macro_derive(WorkerReads, attributes(worker_reads))]
+pub fn derive_worker_reads(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    expansion::finish(worker_reads::expand(input.into()))
 }

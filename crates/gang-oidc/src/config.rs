@@ -155,8 +155,9 @@ const RESERVED_AUTHORIZATION_PARAMS: &[&str] = &[
 ];
 
 /// How Gang verifies identity tokens from one provider and, optionally, runs logins.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(try_from = "RawOidcConfig", into = "RawOidcConfig")]
+#[worker_reads(controller = "identity provider; only the controller's login and token verification build it (gang-main/src/server_command.rs:591)")]
 pub struct OidcConfig {
     /// The issuer identifier. Must match the `iss` claim of every token and the discovery
     /// document. `https`, or `http` only for a loopback host.
@@ -511,5 +512,24 @@ mod tests {
             .as_ref()
             .expect("secret is configured");
         assert!(secret.matches(reparsed_secret.expose()));
+    }
+}
+
+#[cfg(test)]
+mod worker_reads_tests {
+    use gang_types::{WorkerField, WorkerReads, worker_paths};
+
+    use super::OidcConfig;
+
+    fn worker_leaves(prefix: &str, fields: &[WorkerField]) -> Vec<String> {
+        let mut paths = Vec::new();
+        worker_paths(prefix, fields, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn identity_provider_config_rolls_no_workers() {
+        assert!(worker_leaves("identity_provider.oidc", OidcConfig::FIELDS).is_empty());
     }
 }

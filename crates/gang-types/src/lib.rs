@@ -13,6 +13,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+// The derive macros of this crate name it by path, also inside it.
+extern crate self as gang_types;
+
 #[macro_use]
 mod validated;
 
@@ -57,6 +60,7 @@ mod scaling_cause;
 mod secret;
 mod source;
 mod string_enum;
+mod worker_reads;
 mod workload_token_settings;
 
 pub mod announcement;
@@ -102,7 +106,7 @@ pub use fleet::{Fleet, WorkerLifetime};
 pub use fleet_catalog::{Fit, FleetCatalog};
 pub use fleet_properties::{FleetProperties, MatchKind};
 pub use fleet_set::{FleetSet, FleetSetIter, MAX_FLEETS};
-pub use gang_macros::Fix;
+pub use gang_macros::{Fix, WorkerReads};
 pub use headroom_percent::HeadroomPercent;
 pub use identity::{Ec2InstanceArn, Ec2InstanceArnError, Identity};
 pub use instance_lifecycle::InstanceLifecycle;
@@ -127,4 +131,5 @@ pub use secret::{AccessToken, ClientSecret, DeviceSecret, LoginSession, Proof, R
 pub use source::SourceId;
 pub use string_enum::UnknownVariantError;
 pub use url::Url;
+pub use worker_reads::{ReadKind, WorkerField, WorkerReads, worker_paths, worker_present_paths};
 pub use workload_token_settings::WorkloadTokenSettings;
