@@ -310,6 +310,9 @@ impl Scheduler {
             let Some(profile) = self.profiles.get(&operation) else {
                 continue;
             };
+            if desired == op.reservation && shaped.memory_demand == profile.memory_demand {
+                continue;
+            }
             let floors = ClientFloors {
                 cpu_millicores: if completed.is_some() {
                     profile.floors.cpu_millicores
