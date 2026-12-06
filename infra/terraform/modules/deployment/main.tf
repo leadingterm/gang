@@ -240,7 +240,14 @@ locals {
   # cannot place, so a line either has its own path or is a blank or comment line.
   line_paths = [for path in local.own_paths : path == null ? "" : path]
 
-  worker_read = [for path in local.line_paths : anytrue([for read in local.worker_reads : path == read || startswith(path, "${read}.")])]
+  worker_key_line = [for i in range(local.line_count) : local.key_names[i] != null && anytrue([for read in local.worker_reads : local.line_paths[i] == read || startswith(local.line_paths[i], "${read}.")])]
+
+  # A table header is hashed when a worker-read key is rendered under it at any depth, so moving a key between
+  # sibling tables changes the digest. Only rendered keys count: a table holding only controller keys stays out.
+  header_name = [for path in local.header_paths : path == null ? "" : path]
+  header_kept = [for i in range(local.line_count) : anytrue([for j in range(local.line_count) : local.worker_key_line[j] && startswith(local.line_paths[j], "${local.header_name[i]}.")])]
+
+  worker_read = [for i in range(local.line_count) : local.header_kept[i] || anytrue([for read in local.worker_reads : local.line_paths[i] == read || startswith(local.line_paths[i], "${read}.")])]
   in_fleets   = [for path in local.line_paths : path == "fleets" || startswith(path, "fleets.")]
 
   # `[[fleets]]` headers open the blocks of var.fleets in order: gang.toml.tftpl renders them that way.
