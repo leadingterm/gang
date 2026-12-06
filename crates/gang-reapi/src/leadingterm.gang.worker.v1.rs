@@ -384,13 +384,15 @@ impl ::prost::Name for TierCpuLoad {
         "type.googleapis.com/leadingterm.gang.worker.v1.TierCpuLoad".into()
     }
 }
-/// Live lower-bound measurements for an active attempt.
+/// Live measurements for an active attempt: a working-set lower bound and a current CPU
+/// estimate.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AttemptUsageUpdate {
     /// Attempt identifier.
     #[prost(string, tag = "1")]
     pub attempt: ::prost::alloc::string::String,
-    /// Smoothed CPU use in millicores.
+    /// The attempt's current CPU estimate in millicores, its window quantile, which a later report
+    /// may lower. Zero when this report carries no estimate.
     #[prost(uint64, tag = "2")]
     pub observed_cpu_millicores: u64,
     /// Current working-set memory in bytes.

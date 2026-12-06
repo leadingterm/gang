@@ -199,11 +199,13 @@ message TierCpuLoad {
   optional uint32 cpu_psi_percent = 4;
 }
 
-// Live lower-bound measurements for an active attempt.
+// Live measurements for an active attempt: a working-set lower bound and a current CPU
+// estimate.
 message AttemptUsageUpdate {
   // Attempt identifier.
   string attempt = 1;
-  // Smoothed CPU use in millicores.
+  // The attempt's current CPU estimate in millicores, its window quantile, which a later report
+  // may lower. Zero when this report carries no estimate.
   uint64 observed_cpu_millicores = 2;
   // Current working-set memory in bytes.
   uint64 working_set_memory_bytes = 3;

@@ -30,7 +30,7 @@ pub const CPU_HIST_BUCKETS: usize = 43;
 
 /// Generation of the resource-history sampler carried in resource snapshots and records; a
 /// mismatch discards the stored resource history. Duration history has its own generation.
-pub const RESOURCE_GENERATION: u32 = 3;
+pub const RESOURCE_GENERATION: u32 = 4;
 
 /// Fixed byte charge for an entry and its map/`Arc` bookkeeping.
 pub const ENTRY_BYTES: u64 = (size_of::<Entry>() + size_of::<SketchKey>() + 160 + 256) as u64;
@@ -731,13 +731,14 @@ impl Hist {
 pub struct Half {
     /// Peak memory samples in `KiB`.
     pub memory: Hist,
-    /// Sustained CPU samples in millicores (see [`Observation::cpu_millicores`]).
+    /// Learned CPU samples in millicores, one per completed attempt (see
+    /// [`Observation::cpu_millicores`]).
     pub cpu: CpuHist,
     /// Peak private disk samples in `KiB`.
     pub disk: Hist,
     /// Exact maximum memory peak in `KiB`.
     pub max_memory_kb: u64,
-    /// Exact maximum sustained CPU in millicores.
+    /// Exact maximum learned CPU in millicores.
     pub max_cpu_millicores: u64,
     /// Exact maximum disk peak in `KiB`.
     pub max_disk_kb: u64,
@@ -766,11 +767,12 @@ pub struct Entry {
     pub period: u64,
     /// Whether this entry came from a hints seed (replaced whole by the first real sample).
     pub seeded: bool,
-    /// Transient lower bound from active attempts; not persisted in sampler v1 snapshots.
+    /// The latest CPU estimate of an active attempt, replaced by each newer one; not persisted
+    /// in sampler v1 snapshots.
     pub live_cpu_millicores: u64,
     /// Transient working-set lower bound in KiB.
     pub live_memory_kb: u64,
-    /// Timestamp of the last live lower-bound observation.
+    /// Timestamp of the last live observation.
     pub live_seen_s: u64,
 }
 
@@ -779,8 +781,8 @@ pub struct Entry {
 pub struct Observation {
     /// Peak memory observed in `KiB`.
     pub peak_memory_kb: u64,
-    /// Sustained CPU millicores: the larger of the attempt's maximum full trailing-window mean
-    /// and its lifetime average, or `None` when the worker did not measure CPU. An unmeasured
+    /// Learned CPU millicores: the larger of the attempt's window quantile and its lifetime
+    /// average, or `None` when the worker did not measure CPU. An unmeasured
     /// attempt contributes no CPU sample.
     pub cpu_millicores: Option<u64>,
     /// Peak disk observed in `KiB`.
@@ -800,10 +802,10 @@ pub struct Observation {
 pub enum Inflight {
     /// The history could not keep the key.
     Dropped,
-    /// Recorded without raising the live peaks the shape is built from.
+    /// Recorded without changing the live values the shape is built from.
     Unchanged,
-    /// Recorded and raised a live peak, so the shape may have changed.
-    Raised,
+    /// Recorded and changed a live value, so the shape may have changed.
+    Changed,
 }
 
 /// A reservation shaped from an [`Entry`]. Zero indicates an unstated dimension.
@@ -869,7 +871,7 @@ pub struct SizeClass {
 pub struct Policy {
     /// Percentage headroom added on top of learned statistics and kill floors.
     pub headroom_percent: u64,
-    /// Percentile of sustained millicores used for CPU reservations.
+    /// Percentile of learned CPU millicores used for CPU reservations.
     pub cpu_reservation_percentile: Percent,
     /// Optional ascending size classes.
     pub classes: Vec<SizeClass>,
@@ -1182,8 +1184,12 @@ impl ResourceSketch {
         recorded
     }
 
-    /// Records a transient lower bound without counting a completed sample, reporting whether it
-    /// raised the live peaks the history's shape is built from.
+    /// Records a transient live observation without counting a completed sample, reporting
+    /// whether it changed the live values the history's shape is built from.
+    ///
+    /// Memory is a working-set lower bound and only grows. CPU is the attempt's current
+    /// estimate, so a newer reading replaces an older one, up or down; a report without CPU
+    /// leaves the last estimate.
     pub fn observe_inflight(
         &mut self,
         key: SketchKey,
@@ -1191,7 +1197,6 @@ impl ResourceSketch {
         memory_kb: Option<u64>,
         now_s: u64,
     ) -> Inflight {
-        let cpu_millicores = cpu_millicores.unwrap_or(0);
         let memory_kb = memory_kb.unwrap_or(0);
         let window_s = self.window_s();
         let family = key.family();
@@ -1200,8 +1205,11 @@ impl ResourceSketch {
         if let Some(entry) = map.get_mut(&key) {
             entry.settle(now_s, window_s);
             let before = (entry.live_cpu_millicores, entry.live_memory_kb);
-            if entry.current.cpu.total() == 0 && entry.previous.cpu.total() == 0 {
-                entry.live_cpu_millicores = entry.live_cpu_millicores.max(cpu_millicores);
+            if entry.current.cpu.total() == 0
+                && entry.previous.cpu.total() == 0
+                && let Some(cpu) = cpu_millicores
+            {
+                entry.live_cpu_millicores = cpu;
             }
             entry.live_memory_kb = entry.live_memory_kb.max(memory_kb);
             entry.live_seen_s = entry.live_seen_s.max(now_s);
@@ -1209,18 +1217,18 @@ impl ResourceSketch {
             return if before == (entry.live_cpu_millicores, entry.live_memory_kb) {
                 Inflight::Unchanged
             } else {
-                Inflight::Raised
+                Inflight::Changed
             };
         }
         let entry = Entry {
-            live_cpu_millicores: cpu_millicores,
+            live_cpu_millicores: cpu_millicores.unwrap_or(0),
             live_memory_kb: memory_kb,
             live_seen_s: now_s,
             last_seen_s: now_s,
             ..Entry::default()
         };
         if inner.insert(key, entry) {
-            Inflight::Raised
+            Inflight::Changed
         } else {
             Inflight::Dropped
         }
@@ -1584,7 +1592,7 @@ impl Entry {
         self.current.max_memory_kb.max(self.previous.max_memory_kb)
     }
 
-    /// Maximum sustained CPU in millicores across both half-windows.
+    /// Maximum learned CPU in millicores across both half-windows.
     #[must_use]
     pub fn max_cpu_millicores(&self) -> u64 {
         self.current
@@ -2173,6 +2181,41 @@ mod tests {
         assert_eq!(decoded, sketch.snapshot(10));
         assert!(decoded.entries.is_empty());
         assert!(sketch.lookup(&key, 111).is_none());
+    }
+
+    #[test]
+    fn inflight_cpu_is_the_latest_estimate_not_a_ratchet() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(100),
+            1,
+        );
+        let key = SketchKey::for_attempt(Some("//pkg:estimate"), Some("Rustc"), "");
+        assert_eq!(
+            sketch.observe_inflight(key.clone(), Some(12_000), None, 10),
+            Inflight::Changed
+        );
+        assert_eq!(
+            sketch.observe_inflight(key.clone(), Some(2_000), None, 11),
+            Inflight::Changed
+        );
+        let entry = sketch.lookup(&key, 11).expect("live entry");
+        assert_eq!(
+            sketch.shape(&entry).cpu_count,
+            2_400,
+            "2,000m plus headroom"
+        );
+        assert_eq!(
+            sketch.observe_inflight(key.clone(), None, Some(1_000), 12),
+            Inflight::Changed
+        );
+        let entry = sketch.lookup(&key, 12).expect("live entry");
+        assert_eq!(
+            sketch.shape(&entry).cpu_count,
+            2_400,
+            "a report without CPU keeps the last estimate"
+        );
     }
 
     #[test]

@@ -413,7 +413,7 @@ p95 of memory/disk peaks; killed floors; seeded entries; `RESOURCE_GENERATION`) 
 layout is kept: `[VERSION=1][window_secs u64 BE][Snapshot::encode()]`, key ids from
 `history_id(tag, parts)` with the `gang-learned-history-key-v1\0` domain. Golden fixtures
 (`history_golden.rs`) pin decode → encode → identical bytes, and identical reservations for a
-fixed query set. Snapshot version 4 and resource generation 3 carry the finer CPU histogram;
+fixed query set. Snapshot version 4 and resource generation 4 carry the finer CPU histogram, learned from a window quantile;
 earlier resource generations are discarded, not migrated. Duration records carry their own
 generation (`DURATION_GENERATION`, unchanged) and move unchanged. `Learned::byte_limit` keeps today's formula (sketch bound + 9 vs. the
 header-derived duration bound).

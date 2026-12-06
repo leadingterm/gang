@@ -1325,6 +1325,113 @@ mod tests {
         watch.changed().await.expect("completed update")
     }
 
+    /// A bursty attempt's usage as the worker measures it and sends it sizes the next attempt of
+    /// its key from the baseline it spent its time at. The 12-core burst fills 4% of its windows,
+    /// so a maximum would reserve it (14,400m, bounded by the worker's 8,000m ceiling).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bursty_attempt_sizes_the_next_one_from_its_baseline() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let (handle, task) = spawn_controller(
+            make_scheduler(test_policy()),
+            Arc::clone(&clock),
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            ControllerRuntime::new(),
+        );
+        let mut worker = handle
+            .register_worker(worker_reg("i-bursty", 3))
+            .await
+            .expect("register");
+
+        // The worker's side: 1,010 s at 2 cores with a 12-core burst for 31 s.
+        let mut window =
+            crate::worker_sampling::CpuWindow::new(Duration::from_secs(10), Duration::from_secs(1));
+        let mut cpu = Duration::ZERO;
+        for second in 0..=1_010_u64 {
+            if second > 0 {
+                cpu += Duration::from_millis(if (101..132).contains(&second) {
+                    12_000
+                } else {
+                    2_000
+                });
+            }
+            window.record(gang_clock::Tick::ORIGIN + Duration::from_secs(second), cpu);
+        }
+        let measured = AttemptUsage {
+            window_quantile_cpu_millicores: window.quantile(gang_types::Percent::from_percent(95)),
+            peak_memory: Some(Bytes::mib(256)),
+            peak_disk: Some(Bytes::mib(32)),
+            cpu_time: Some(cpu),
+            wall_time: Duration::from_secs(1_010),
+            oom_kills: 0,
+        };
+
+        let mut watch = handle
+            .execute(ExecuteSpec::new(exec_req(
+                "operations/burst-1",
+                b"burst-1",
+                100,
+            )))
+            .await
+            .expect("execute");
+        let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
+            panic!("expected Assign");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt id");
+        handle
+            .worker_event(
+                worker.key,
+                WorkerEvent::Accept {
+                    attempt_id: attempt_id.clone(),
+                },
+            )
+            .await
+            .expect("accept");
+        watch.changed().await.expect("executing");
+        let executed = WorkerExecuted {
+            attempt_id: attempt_id.clone(),
+            usage: measured,
+            kill: None,
+            side_channel_memory_failure: false,
+            deadline_exceeded: false,
+        };
+        handle
+            .worker_event(worker.key, WorkerEvent::Executed(executed))
+            .await
+            .expect("executed");
+        handle
+            .worker_event(
+                worker.key,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id,
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+            )
+            .await
+            .expect("completed");
+
+        let _next = handle
+            .execute(ExecuteSpec::new(exec_req(
+                "operations/burst-2",
+                b"burst-2",
+                100,
+            )))
+            .await
+            .expect("execute sibling");
+        let Some(WorkerOutbound::Assign(next)) = worker.outbound.recv().await else {
+            panic!("expected the sibling's Assign");
+        };
+        let reserved = next.reservation.expect("reservation").cpu_millicores;
+        assert!(
+            (2_400..=2_900).contains(&reserved),
+            "the baseline plus headroom, not the burst, must be reserved, got {reserved}m"
+        );
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn learned_slot_serves_live_retained_and_exit_race_fallback() {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(10_000)));

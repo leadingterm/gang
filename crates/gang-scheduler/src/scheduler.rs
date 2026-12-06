@@ -949,7 +949,7 @@ impl Scheduler {
                             (update.memory.get() > 0).then_some(update.memory.get().div_ceil(1024)),
                             now.wall.as_unix_millis() / 1000,
                         );
-                    if recorded == Inflight::Raised {
+                    if recorded == Inflight::Changed {
                         opened |= self.refit_siblings_of(&key, now, None);
                     }
                 }
@@ -3431,6 +3431,77 @@ mod tests {
                 .reservation,
             fresh,
             "a queued sibling follows the live history exactly as a fresh admission would"
+        );
+    }
+
+    #[test]
+    fn a_cold_keys_cpu_estimate_follows_the_latest_inflight_report() {
+        let catalog = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
+        let mut sched = make_scheduler(&catalog, default_policy());
+        let mut out = Effects::new();
+        let mut reg = worker_reg("small", "i-live", 1, 8_000, 16, 100);
+        reg.ceilings.cpu_millicores = 8_000;
+        reg.max_inflight = NonZeroU32::new(1);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        let operation = sched
+            .execute(
+                now(2),
+                exec_req("operations/first", b"first", 100),
+                &mut out,
+            )
+            .expect("first");
+        let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
+        let sibling = sched
+            .execute(
+                now(3),
+                exec_req("operations/sibling", b"sibling", 100),
+                &mut out,
+            )
+            .expect("sibling");
+        let key = sched
+            .profiles
+            .get(&operation)
+            .and_then(|profile| profile.history.key().cloned())
+            .expect("history key");
+        let mut queued_cpu = Vec::new();
+        for (time, cpu_millicores) in [(4, 6_000), (5, 2_000), (6, 0)] {
+            sched.on_worker(
+                now(time),
+                worker,
+                WorkerEvent::KeepAlive {
+                    cache: None,
+                    memory_capacity: None,
+                    load: None,
+                    inflight: vec![crate::attempts::AttemptUsageUpdate {
+                        attempt_id: attempt_id.clone(),
+                        cpu_millicores,
+                        memory: Bytes::new(512 * 1024 * 1024),
+                    }],
+                },
+                &mut out,
+            );
+            let fresh = fresh_reservation(&mut sched, time, &format!("operations/fresh-{time}"));
+            let queued = sched
+                .operations()
+                .get(sibling)
+                .expect("sibling")
+                .reservation;
+            assert_eq!(
+                queued, fresh,
+                "the queued sibling follows the estimate as a fresh admission would at {time}"
+            );
+            queued_cpu.push(queued.cpu_millicores);
+        }
+        assert!(
+            queued_cpu[0] > queued_cpu[1] && queued_cpu[1] == queued_cpu[2],
+            "the queued sibling's CPU follows a lowered estimate down and keeps it when a report \
+             carries none: {queued_cpu:?}"
+        );
+        let sketch = sched.learned.histories_mut().resource_mut();
+        let entry = sketch.lookup(&key, 6).expect("live entry");
+        assert_eq!(
+            entry.live_cpu_millicores, 2_000,
+            "a lower estimate replaces a higher one, and a report without one keeps it"
         );
     }
 

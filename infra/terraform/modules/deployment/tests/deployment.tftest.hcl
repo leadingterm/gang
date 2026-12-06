@@ -1031,6 +1031,16 @@ run "cpu_window_quantile_renders_verbatim" {
   }
 }
 
+run "rejects_cpu_window_quantile_zero" {
+  command = plan
+
+  variables {
+    gang_settings = { cpu = { window_quantile = 0 } }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
 run "rejects_cpu_window_quantile_above_one_hundred" {
   command = plan
 

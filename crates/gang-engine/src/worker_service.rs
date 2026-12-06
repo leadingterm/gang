@@ -1787,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn sampled_peak_cpu_reaches_scheduler_executed_report() {
+    fn window_quantile_cpu_reaches_scheduler_executed_report() {
         let mut usage = crate::worker_sampling::AttemptUsage::default();
         usage.window_quantile_cpu_millicores = Some(1_500);
         let id = AttemptId::from_random_bytes([24; 16]);

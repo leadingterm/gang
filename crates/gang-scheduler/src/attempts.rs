@@ -325,12 +325,14 @@ struct AttemptCpuReservation {
     assign_seq: u64,
 }
 
-/// Live lower-bound measurements for an active attempt.
+/// Live measurements for an active attempt: a working-set lower bound and a current CPU
+/// estimate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttemptUsageUpdate {
     /// Attempt identifier.
     pub attempt_id: AttemptId,
-    /// Observed CPU burn in millicores.
+    /// The attempt's current CPU estimate in millicores, which a later update may lower; zero
+    /// when the update carries none.
     pub cpu_millicores: u64,
     /// Observed working-set memory.
     pub memory: Bytes,
@@ -2890,15 +2892,6 @@ mod tests {
         // A window quantile below the lifetime average never lowers it.
         let (cpu, wall) = (Duration::from_secs(4), Duration::from_secs(4));
         assert_eq!(learned_cpu_millicores(cpu, wall, Some(500)), 1_200);
-    }
-
-    /// A 2-core baseline with 12-core bursts in 4% of windows averages 2.4 cores over its life and
-    /// reports a 2.2-core window quantile: the reservation follows the baseline (+20%), not the
-    /// 12-core burst that the maximum window would have reserved (14,400m).
-    #[test]
-    fn a_bursty_attempt_learns_its_baseline_not_its_burst() {
-        let (cpu, wall) = (Duration::from_secs(24), Duration::from_secs(10));
-        assert_eq!(learned_cpu_millicores(cpu, wall, Some(2_181)), 2_880);
     }
 
     #[test]
