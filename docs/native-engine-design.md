@@ -593,7 +593,7 @@ kill-outcome fix, native).
    SHA-256; build `Tree` messages for output directories.
 3. Insert outputs into `DiskCas` by reflink, else hardlink (§7.1 rules), recording the bytes that
    became shared with `DiskCas` (`cas_shared_bytes`); `find_missing` on the slow store; upload only
-   missing (batch small, ByteStream large, zstd when negotiated and above `compress_min_size`).
+   missing (batch small, ByteStream large, zstd when negotiated).
 4. `ActionStore::put` when cacheable (`do_not_cache` false, exit 0); send `Completed { result }`.
 5. **Graveyard:** `renameat(<work>/<attempt_id>, <work>/.graveyard/<attempt_id>)` (one syscall,
    same filesystem by construction) and enqueue to the unlink pool. The post-upload gap is the
@@ -837,7 +837,6 @@ defaults; unknown keys rejected):
 | `[cache.s3.tuning] existence_cache_entries` / `existence_ttl` | 1048576 / `1h` | §7.4 (`S3Tuning`, `gang-aws`) |
 | `[worker] download_concurrency` / `batch_blob_max` | 64 / `1MiB` | §6.3 |
 | `[worker] hash_concurrency` | `min(vCPUs, 4)` | §6.5, §3.4 |
-| `[worker] compress_min_size` | `4KiB` | §6.5 |
 | `[worker] directory_cache_budget` | `64MiB` | §6.3 |
 | `[worker] tree_cache_min_files` / `tree_cache_max_trees` / `tree_pin_percent` | 512 / 256 / 50 | §6.3, §7.1 |
 | `[worker] graveyard_workers` | 2 | §6.5 |

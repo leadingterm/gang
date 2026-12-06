@@ -3,7 +3,7 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
-use gang_types::{Bytes, NonZeroBytes, NonZeroDuration, Percent};
+use gang_types::{NonZeroBytes, NonZeroDuration, Percent};
 use serde::{Deserialize, Serialize};
 
 use crate::{OpenFileLimit, WholeSeconds};
@@ -43,9 +43,6 @@ const DEFAULT_BATCH_BLOB_MAX: NonZeroBytes = NonZeroBytes::mib(1);
 
 /// The upper bound on the default `hash_concurrency` (`min(vCPUs, 4)`).
 const MAX_DEFAULT_HASH_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(4).expect("4 is non-zero");
-
-/// The default minimum blob size eligible for compression on upload: 4 KiB.
-const DEFAULT_COMPRESS_MIN_SIZE: Bytes = Bytes::kib(4);
 
 /// The default in-memory directory cache budget on a worker: 64 MiB.
 const DEFAULT_DIRECTORY_CACHE_BUDGET: NonZeroBytes = NonZeroBytes::mib(64);
@@ -248,8 +245,6 @@ pub struct WorkerConfig {
     /// which resolves to `min(vCPUs, 4)` via [`Self::effective_hash_concurrency`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash_concurrency: Option<NonZeroUsize>,
-    /// Minimum blob size eligible for compression on upload. Defaults to 4 KiB.
-    pub compress_min_size: Bytes,
     /// In-memory decoded directory cache budget. Defaults to 64 MiB.
     pub directory_cache_budget: NonZeroBytes,
     /// Minimum file count for an input tree to enter the worker tree cache. Defaults to 512.
@@ -322,7 +317,6 @@ impl Default for WorkerConfig {
             max_input_tree_nodes: None,
             batch_blob_max: DEFAULT_BATCH_BLOB_MAX,
             hash_concurrency: None,
-            compress_min_size: DEFAULT_COMPRESS_MIN_SIZE,
             directory_cache_budget: DEFAULT_DIRECTORY_CACHE_BUDGET,
             tree_cache_min_files: DEFAULT_TREE_CACHE_MIN_FILES,
             tree_cache_max_trees: DEFAULT_TREE_CACHE_MAX_TREES,
@@ -336,7 +330,7 @@ impl Default for WorkerConfig {
 mod tests {
     use std::num::NonZeroUsize;
 
-    use gang_types::{Bytes, NonZeroBytes, Percent};
+    use gang_types::{NonZeroBytes, Percent};
 
     use super::WorkerConfig;
     use crate::WholeSeconds;
@@ -448,7 +442,6 @@ mod tests {
         );
         assert_eq!(default.batch_blob_max, NonZeroBytes::mib(1));
         assert_eq!(default.hash_concurrency, None);
-        assert_eq!(default.compress_min_size, Bytes::kib(4));
         assert_eq!(default.directory_cache_budget, NonZeroBytes::mib(64));
         assert_eq!(default.tree_cache_min_files.get(), 512);
         assert_eq!(default.tree_cache_max_trees.get(), 256);
@@ -461,7 +454,6 @@ download_concurrency = 16
 scratch_wait = '45ms'
 batch_blob_max = '512KiB'
 hash_concurrency = 6
-compress_min_size = '0B'
 directory_cache_budget = '128MiB'
 tree_cache_min_files = 1024
 tree_cache_max_trees = 128
@@ -479,7 +471,6 @@ graveyard_workers = 4
             custom.hash_concurrency,
             Some(NonZeroUsize::new(6).expect("6 is non-zero"))
         );
-        assert_eq!(custom.compress_min_size, Bytes::new(0));
         assert_eq!(custom.directory_cache_budget, NonZeroBytes::mib(128));
         assert_eq!(custom.tree_cache_min_files.get(), 1024);
         assert_eq!(custom.tree_cache_max_trees.get(), 128);
@@ -553,5 +544,10 @@ graveyard_workers = 4
                 "accepted {input}"
             );
         }
+    }
+
+    #[test]
+    fn the_removed_compress_min_size_key_is_rejected() {
+        assert!(toml::from_str::<WorkerConfig>("compress_min_size = '4KiB'").is_err());
     }
 }
