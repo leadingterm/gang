@@ -700,9 +700,15 @@ pub struct ResourceUsage {
     /// Whether periodic resource sampling observed the running attempt.
     #[prost(bool, tag = "5")]
     pub sampled: bool,
-    /// Peak smoothed interval CPU burn in millicores, when measured.
+    /// Written only by v0.4.10 and older workers (instant-rise peak); never read for learning.
+    /// The number is never reused.
+    #[deprecated]
     #[prost(uint64, optional, tag = "6")]
     pub peak_window_cpu_millicores: ::core::option::Option<u64>,
+    /// Maximum mean CPU burn in millicores over any full trailing sustained window of the attempt;
+    /// present only for attempts that ran at least one window, when measured.
+    #[prost(uint64, optional, tag = "7")]
+    pub sustained_cpu_millicores: ::core::option::Option<u64>,
 }
 impl ::prost::Name for ResourceUsage {
     const NAME: &'static str = "ResourceUsage";

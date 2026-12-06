@@ -931,7 +931,9 @@ mod tests {
         let validated = validate_properties(&catalog, std::iter::empty()).expect("admitted");
         let bounds = LearnedBounds::for_candidates(&catalog, &validated);
         for target in ["//pkg:new", "//other:new"] {
-            assert_eq!(sketch.sibling_cpu(target, "Tlc", 11), Some(9_000));
+            // The bucket midpoint of the four 9000m samples, not the sample itself; the 80000m
+            // outlier does not move it.
+            assert_eq!(sketch.sibling_cpu(target, "Tlc", 11), Some(8_723));
             let capped = lookup_bounded_history(
                 &mut sketch,
                 Some(target),

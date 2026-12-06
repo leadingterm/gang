@@ -545,6 +545,7 @@ variable "gang_settings" {
       clear_psi_percent             = optional(number)
       decay_window                  = optional(string)
       sample_interval               = optional(string)
+      sustained_window              = optional(string)
       inflight_report_delta_percent = optional(number)
       max_reclaimed_cpu_ratio       = optional(number)
     }))
@@ -573,7 +574,7 @@ variable "gang_settings" {
     condition = var.gang_settings.cpu == null ? true : alltrue([
       for key, value in var.gang_settings.cpu :
       value == null ? true : (
-        contains(["decay_window", "sample_interval"], key) ?
+        contains(["decay_window", "sample_interval", "sustained_window"], key) ?
         try(
           tonumber(regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", tostring(value))[0]) *
           { ms = 1, s = 1000, m = 60000, h = 3600000, d = 86400000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", tostring(value))[1]] <= 18446744073709551615,

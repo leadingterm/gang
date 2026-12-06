@@ -1,4 +1,5 @@
-//! Bounded log2 resource histograms, per-key `LRU` families, and v3 snapshot codec.
+//! Bounded resource histograms (log2 for memory and disk, `2^(1/4)` for `CPU`), per-key `LRU`
+//! families, and v4 snapshot codec.
 //!
 //! A pure, single-owner state machine for resource sampling.
 //! A sample counts for between half a window and a whole one (two half-window histograms per
@@ -19,8 +20,17 @@ use gang_types::Percent;
 /// `1000 * 2^(i - 1) <= v < 1000 * 2^i`.
 pub const HIST_BUCKETS: usize = 25;
 
-/// Sampler generation carried in snapshots and v1 persisted records.
-pub const SAMPLER_GENERATION: u32 = 2;
+/// Smallest `CPU` bucket edge in millicores; bucket `0` holds everything below it.
+const CPU_BASE_MILLICORES: u64 = 250;
+
+/// Buckets of the geometric `CPU` histogram: bucket `0` below [`CPU_BASE_MILLICORES`], then four
+/// buckets per octave through 256 cores (`250 * 2^10` millicores) and one more beyond it, then
+/// one saturating bucket.
+pub const CPU_HIST_BUCKETS: usize = 43;
+
+/// Generation of the resource-history sampler carried in resource snapshots and records; a
+/// mismatch discards the stored resource history. Duration history has its own generation.
+pub const RESOURCE_GENERATION: u32 = 3;
 
 /// Fixed byte charge for an entry and its map/`Arc` bookkeeping.
 pub const ENTRY_BYTES: u64 = (size_of::<Entry>() + size_of::<SketchKey>() + 160 + 256) as u64;
@@ -50,7 +60,7 @@ pub const DEFAULT_WINDOW_DAYS: u64 = 7;
 pub const DEFAULT_HEADROOM_PERCENT: u64 = 20;
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"NLHS";
-const SNAPSHOT_VERSION: u8 = 3;
+const SNAPSHOT_VERSION: u8 = 4;
 
 /// An `O(1)` bounded `LRU` map backed by an index-linked list and a `HashMap`.
 #[derive(Debug, Clone)]
@@ -335,7 +345,7 @@ pub enum SketchError {
         /// Version byte found in the header.
         version: u8,
     },
-    /// The sampler generation does not match [`SAMPLER_GENERATION`].
+    /// The sampler generation does not match [`RESOURCE_GENERATION`].
     #[error(
         "resource sketch snapshot: incompatible sampler generation {found} (expected {expected})"
     )]
@@ -357,7 +367,7 @@ pub enum SketchError {
     /// A string field is not valid UTF-8.
     #[error("resource sketch snapshot: invalid UTF-8 string")]
     InvalidUtf8,
-    /// A histogram declares more than [`HIST_BUCKETS`] entries.
+    /// A histogram declares more nonzero buckets than it has.
     #[error("resource sketch snapshot: invalid histogram count {count}")]
     InvalidHistogramCount {
         /// Nonzero bucket count declared.
@@ -586,6 +596,90 @@ impl Family {
     }
 }
 
+/// Index of the bucket holding the selected percentile across `a` and `b` combined, if any.
+fn percentile_bucket(a: &[u64], b: &[u64], percentile: Percent) -> Option<usize> {
+    let total: u128 = a.iter().chain(b).map(|&n| u128::from(n)).sum();
+    if total == 0 {
+        return None;
+    }
+    let target = (total * u128::from(percentile.get())).div_ceil(100);
+    let mut seen = 0_u128;
+    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+        seen += u128::from(x) + u128::from(y);
+        if seen >= target {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Upper edges of the finite `CPU` buckets: `250 * 2^(i / 4)` millicores for bucket `i`.
+const CPU_EDGES: [u64; CPU_HIST_BUCKETS - 1] = {
+    // 2^(r / 4) for r in 0..4, scaled by 1e9.
+    const QUARTER_STEPS: [u64; 4] = [1_000_000_000, 1_189_207_115, 1_414_213_562, 1_681_792_831];
+    let mut edges = [0_u64; CPU_HIST_BUCKETS - 1];
+    let mut i = 0;
+    while i < edges.len() {
+        edges[i] = ((CPU_BASE_MILLICORES * QUARTER_STEPS[i % 4]) << (i / 4)) / 1_000_000_000;
+        i += 1;
+    }
+    edges
+};
+
+/// A geometric `CPU` histogram: four buckets per octave, so a bucket's geometric midpoint is
+/// within 2^(1/8) - 1 (about 9.1%) of any sample it holds.
+///
+/// Bucket `0` holds values under `250` millicores, bucket `i` holds `[CPU_EDGES[i - 1],
+/// CPU_EDGES[i])`, and the last bucket saturates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuHist(pub [u64; CPU_HIST_BUCKETS]);
+
+impl CpuHist {
+    /// Returns the bucket index for `millicores`.
+    #[must_use]
+    pub fn bucket(millicores: u64) -> usize {
+        CPU_EDGES.partition_point(|&edge| edge <= millicores)
+    }
+
+    /// Records one observation into its bucket.
+    pub fn add(&mut self, millicores: u64) {
+        let bucket = &mut self.0[Self::bucket(millicores)];
+        *bucket = bucket.saturating_add(1);
+    }
+
+    /// Returns the total sample count across all buckets.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.0.iter().fold(0_u64, |sum, &n| sum.saturating_add(n))
+    }
+
+    /// Representative value of the selected percentile bucket across `self` and `other`
+    /// combined, or `0` when empty.
+    ///
+    /// A finite bucket `[lower, upper)` is represented by its geometric midpoint, the integer
+    /// square root of `lower * upper` (computed exactly in `u128`, rounded down, hence within
+    /// `[lower, upper)`), so the reservation headroom is the only systematic margin. Bucket `0`
+    /// has no positive lower bound and is represented by its upper edge; the saturating bucket
+    /// has no upper edge and is unbounded. Callers cap the result by the exact maximum.
+    #[must_use]
+    pub fn percentile_midpoint_with(&self, other: &Self, percentile: Percent) -> u64 {
+        percentile_bucket(&self.0, &other.0, percentile).map_or(0, |i| match i {
+            0 => CPU_EDGES[0],
+            i if i >= CPU_EDGES.len() => u64::MAX,
+            i => {
+                let product = u128::from(CPU_EDGES[i - 1]) * u128::from(CPU_EDGES[i]);
+                u64::try_from(product.isqrt()).unwrap_or(u64::MAX)
+            }
+        })
+    }
+}
+
+impl Default for CpuHist {
+    fn default() -> Self {
+        Self([0; CPU_HIST_BUCKETS])
+    }
+}
+
 /// A log2 histogram matching the rollup buckets (`0`: `< 1000`, `i`: `[1000*2^(i-1), 1000*2^i)`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Hist(pub [u64; HIST_BUCKETS]);
@@ -628,24 +722,7 @@ impl Hist {
     /// Upper bound of the selected percentile bucket across `self` and `other` combined.
     #[must_use]
     pub fn percentile_upper_with(&self, other: &Self, percentile: Percent) -> u64 {
-        let total: u128 = self
-            .0
-            .iter()
-            .chain(other.0.iter())
-            .map(|&n| u128::from(n))
-            .sum();
-        if total == 0 {
-            return 0;
-        }
-        let target = (total * u128::from(percentile.get())).div_ceil(100);
-        let mut seen = 0_u128;
-        for (i, (&a, &b)) in self.0.iter().zip(other.0.iter()).enumerate() {
-            seen += u128::from(a) + u128::from(b);
-            if seen >= target {
-                return 1000_u64 << i;
-            }
-        }
-        0
+        percentile_bucket(&self.0, &other.0, percentile).map_or(0, |i| 1000_u64 << i)
     }
 }
 
@@ -654,13 +731,13 @@ impl Hist {
 pub struct Half {
     /// Peak memory samples in `KiB`.
     pub memory: Hist,
-    /// Lifetime-average CPU samples in millicores (`cpu_time_ms * 1000 / wall_time_ms`).
-    pub cpu: Hist,
+    /// Sustained CPU samples in millicores (see [`Observation::cpu_millicores`]).
+    pub cpu: CpuHist,
     /// Peak private disk samples in `KiB`.
     pub disk: Hist,
     /// Exact maximum memory peak in `KiB`.
     pub max_memory_kb: u64,
-    /// Exact maximum lifetime-average CPU in millicores.
+    /// Exact maximum sustained CPU in millicores.
     pub max_cpu_millicores: u64,
     /// Exact maximum disk peak in `KiB`.
     pub max_disk_kb: u64,
@@ -702,7 +779,9 @@ pub struct Entry {
 pub struct Observation {
     /// Peak memory observed in `KiB`.
     pub peak_memory_kb: u64,
-    /// Lifetime-average CPU millicores, or `None` when no valid wall time was reported.
+    /// Sustained CPU millicores: the larger of the attempt's maximum full trailing-window mean
+    /// and its lifetime average, or `None` when the worker did not measure CPU. An unmeasured
+    /// attempt contributes no CPU sample.
     pub cpu_millicores: Option<u64>,
     /// Peak disk observed in `KiB`.
     pub peak_disk_kb: u64,
@@ -755,7 +834,7 @@ pub struct SizeClass {
 pub struct Policy {
     /// Percentage headroom added on top of learned statistics and kill floors.
     pub headroom_percent: u64,
-    /// Percentile of lifetime-average millicores used for CPU reservations.
+    /// Percentile of sustained millicores used for CPU reservations.
     pub cpu_reservation_percentile: Percent,
     /// Optional ascending size classes.
     pub classes: Vec<SizeClass>,
@@ -1365,7 +1444,7 @@ impl ResourceSketch {
             }
         }
         Snapshot {
-            sampler_generation: SAMPLER_GENERATION,
+            sampler_generation: RESOURCE_GENERATION,
             written_at_s: now_s,
             entries,
         }
@@ -1383,7 +1462,7 @@ impl ResourceSketch {
         let limit = self.snapshot_byte_limit();
         let mut bytes = Vec::with_capacity(usize::try_from(limit).unwrap_or(usize::MAX));
         let header = Snapshot {
-            sampler_generation: SAMPLER_GENERATION,
+            sampler_generation: RESOURCE_GENERATION,
             written_at_s: now_s,
             entries: Vec::new(),
         }
@@ -1425,12 +1504,12 @@ impl ResourceSketch {
     /// # Errors
     ///
     /// Returns [`SketchError::IncompatibleSampler`] if `snapshot.sampler_generation` does not
-    /// match [`SAMPLER_GENERATION`].
+    /// match [`RESOURCE_GENERATION`].
     pub fn load(&mut self, snapshot: Snapshot, now_s: u64) -> Result<usize, SketchError> {
-        if snapshot.sampler_generation != SAMPLER_GENERATION {
+        if snapshot.sampler_generation != RESOURCE_GENERATION {
             return Err(SketchError::IncompatibleSampler {
                 found: snapshot.sampler_generation,
-                expected: SAMPLER_GENERATION,
+                expected: RESOURCE_GENERATION,
             });
         }
         let cutoff = now_s.saturating_sub(self.window_s());
@@ -1497,14 +1576,16 @@ pub struct HintRow {
 
 impl Entry {
     fn completed_cpu_at(&self, period: u64, percentile: Percent) -> u64 {
-        let empty = Hist::default();
+        let empty = CpuHist::default();
         let (previous, max) = match period.saturating_sub(self.period) {
             0 => (&self.previous.cpu, self.max_cpu_millicores()),
             1 => (&empty, self.current.max_cpu_millicores),
             _ => return 0,
         };
         percentile_capped(
-            self.current.cpu.percentile_upper_with(previous, percentile),
+            self.current
+                .cpu
+                .percentile_midpoint_with(previous, percentile),
             max,
         )
     }
@@ -1536,7 +1617,7 @@ impl Entry {
         self.current.max_memory_kb.max(self.previous.max_memory_kb)
     }
 
-    /// Maximum lifetime-average CPU in millicores across both half-windows.
+    /// Maximum sustained CPU in millicores across both half-windows.
     #[must_use]
     pub fn max_cpu_millicores(&self) -> u64 {
         self.current
@@ -1554,12 +1635,6 @@ impl Entry {
     #[must_use]
     pub fn memory_p95_upper(&self) -> u64 {
         self.current.memory.p95_upper_with(&self.previous.memory)
-    }
-
-    /// 95th percentile CPU bucket upper bound across both half-windows.
-    #[must_use]
-    pub fn cpu_p95_upper(&self) -> u64 {
-        self.current.cpu.p95_upper_with(&self.previous.cpu)
     }
 
     /// 95th percentile disk bucket upper bound across both half-windows.
@@ -1844,10 +1919,10 @@ impl Snapshot {
     /// Returns [`SketchError`] if the header is invalid or the sampler generation mismatches.
     pub fn compatible_written_at(bytes: &[u8]) -> Result<u64, SketchError> {
         let (generation, written_at) = Self::read_header(&mut Reader { bytes, at: 0 })?;
-        if generation != SAMPLER_GENERATION {
+        if generation != RESOURCE_GENERATION {
             return Err(SketchError::IncompatibleSampler {
                 found: generation,
-                expected: SAMPLER_GENERATION,
+                expected: RESOURCE_GENERATION,
             });
         }
         Ok(written_at)
@@ -1927,10 +2002,10 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&s.as_bytes()[..len as usize]);
 }
 
-fn put_hist(out: &mut Vec<u8>, hist: &Hist) {
-    let nonzero = hist.0.iter().filter(|&&n| n > 0).count();
+fn put_hist(out: &mut Vec<u8>, counts: &[u64]) {
+    let nonzero = counts.iter().filter(|&&n| n > 0).count();
     out.push(u8::try_from(nonzero).unwrap_or(u8::MAX));
-    for (i, &n) in hist.0.iter().enumerate() {
+    for (i, &n) in counts.iter().enumerate() {
         if n > 0 {
             out.push(u8::try_from(i).unwrap_or(u8::MAX));
             out.extend_from_slice(&n.to_le_bytes());
@@ -1983,30 +2058,30 @@ impl<'a> Reader<'a> {
 
     fn half(&mut self) -> Result<Half, SketchError> {
         Ok(Half {
-            memory: self.hist()?,
-            cpu: self.hist()?,
-            disk: self.hist()?,
+            memory: Hist(self.hist()?),
+            cpu: CpuHist(self.hist()?),
+            disk: Hist(self.hist()?),
             max_memory_kb: self.u64()?,
             max_cpu_millicores: self.u64()?,
             max_disk_kb: self.u64()?,
         })
     }
 
-    fn hist(&mut self) -> Result<Hist, SketchError> {
+    fn hist<const BUCKETS: usize>(&mut self) -> Result<[u64; BUCKETS], SketchError> {
         let nonzero = usize::from(self.u8()?);
-        if nonzero > HIST_BUCKETS {
+        if nonzero > BUCKETS {
             return Err(SketchError::InvalidHistogramCount { count: nonzero });
         }
-        let mut hist = Hist::default();
+        let mut counts = [0_u64; BUCKETS];
         for _ in 0..nonzero {
             let i = usize::from(self.u8()?);
             let n = self.u64()?;
-            if i >= HIST_BUCKETS {
+            if i >= BUCKETS {
                 return Err(SketchError::InvalidHistogramBucket { bucket: i });
             }
-            hist.0[i] = n;
+            counts[i] = n;
         }
-        Ok(hist)
+        Ok(counts)
     }
 }
 
@@ -2034,8 +2109,8 @@ fn encode_entry(out: &mut Vec<u8>, key: &SketchKey, entry: &Entry) {
     }
     out.extend_from_slice(&entry.samples.to_le_bytes());
     for half in [&entry.current, &entry.previous] {
-        for hist in [&half.memory, &half.cpu, &half.disk] {
-            put_hist(out, hist);
+        for counts in [&half.memory.0[..], &half.cpu.0[..], &half.disk.0[..]] {
+            put_hist(out, counts);
         }
         for value in [
             half.max_memory_kb,
@@ -2250,6 +2325,154 @@ mod tests {
             1000
         );
         assert_eq!(h.p95_upper(), 16_000);
+    }
+
+    #[test]
+    fn cpu_bucket_midpoint_is_within_9_5_percent_of_every_sample() {
+        for millicores in 250..=256_000_u64 {
+            let bucket = CpuHist::bucket(millicores);
+            let mut hist = CpuHist::default();
+            hist.add(millicores);
+            let midpoint =
+                hist.percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50));
+            assert_eq!(hist.0[bucket], 1);
+            assert!(
+                (CPU_EDGES[bucket - 1]..CPU_EDGES[bucket]).contains(&midpoint),
+                "{midpoint} outside bucket {bucket} of sample {millicores}"
+            );
+            assert!(
+                u128::from(midpoint.abs_diff(millicores)) * 1_000 <= u128::from(millicores) * 95,
+                "{midpoint} more than 9.5% from sample {millicores}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_histogram_has_a_zero_bucket_and_saturates() {
+        assert_eq!(CpuHist::bucket(0), 0);
+        assert_eq!(CpuHist::bucket(249), 0);
+        assert_eq!(CpuHist::bucket(250), 1);
+        assert_eq!(CpuHist::bucket(u64::MAX), CPU_HIST_BUCKETS - 1);
+        let mut hist = CpuHist::default();
+        hist.add(100);
+        assert_eq!(
+            hist.percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50)),
+            250,
+            "the zero bucket has no positive lower bound and keeps its upper edge"
+        );
+        assert_eq!(
+            CpuHist::default()
+                .percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50)),
+            0
+        );
+        let mut saturated = CpuHist::default();
+        saturated.add(u64::MAX);
+        assert_eq!(
+            saturated.percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50)),
+            u64::MAX,
+            "the saturating bucket is unbounded and left to the exact-maximum cap"
+        );
+    }
+
+    #[test]
+    fn cpu_reservation_tracks_the_sample_within_one_bucket() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_secs(100),
+            1,
+        );
+        let key = SketchKey::for_attempt(Some("//pkg:five"), Some("Rustc"), "");
+        // The larger sample keeps the exact maximum from capping the median bucket midpoint.
+        for (millicores, now_s) in [(5_000, 10), (5_000, 11), (5_000, 12), (7_900, 13)] {
+            assert!(sketch.observe(
+                key.clone(),
+                &Observation {
+                    cpu_millicores: Some(millicores),
+                    now_s,
+                    ..Observation::default()
+                }
+            ));
+        }
+        let entry = sketch.lookup(&key, 13).expect("entry");
+        let reserved = sketch.shape(&entry).cpu_count;
+        // The median sample sits in one bucket; headroom is the only margin beyond its midpoint.
+        let bucket = CpuHist::bucket(5_000);
+        let (lower, upper) = (CPU_EDGES[bucket - 1], CPU_EDGES[bucket]);
+        assert!(
+            (with_headroom(lower, 20)..=with_headroom(upper, 20)).contains(&reserved),
+            "reservation {reserved} outside the median bucket [{lower}, {upper}) plus headroom"
+        );
+        assert!(
+            u128::from(reserved.abs_diff(6_000)) * 1_000 <= 6_000 * 95,
+            "reservation {reserved} more than 9.5% from 5000m plus headroom"
+        );
+    }
+
+    #[test]
+    fn snapshot_round_trips_the_cpu_histogram() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_hours(24),
+            1,
+        );
+        let key = SketchKey::for_attempt(Some("//pkg:rt"), Some("Rustc"), "");
+        for millicores in [100, 1_500, 5_000, 400_000] {
+            sketch.observe(
+                key.clone(),
+                &Observation {
+                    cpu_millicores: Some(millicores),
+                    now_s: 10,
+                    ..Observation::default()
+                },
+            );
+        }
+        let bytes = sketch.encode_snapshot(10);
+        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
+        let cpu = decoded.entries[0].1.current.cpu;
+        for millicores in [100, 1_500, 5_000, 400_000] {
+            assert_eq!(cpu.0[CpuHist::bucket(millicores)], 1, "{millicores}");
+        }
+        assert_eq!(decoded.encode(), bytes);
+    }
+
+    #[test]
+    fn previous_snapshot_and_sampler_generations_are_incompatible() {
+        let mut sketch = ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_hours(24),
+            1,
+        );
+        sketch.observe(
+            SketchKey::for_attempt(Some("//pkg:old"), Some("Rustc"), ""),
+            &Observation {
+                cpu_millicores: Some(1_000),
+                now_s: 10,
+                ..Observation::default()
+            },
+        );
+        let current = sketch.encode_snapshot(10);
+        let mut old_format = current.clone();
+        old_format[4] = 3;
+        assert_eq!(
+            Snapshot::decode(&old_format, usize::MAX),
+            Err(SketchError::UnsupportedVersion { version: 3 })
+        );
+        assert_eq!(
+            Snapshot::compatible_written_at(&old_format),
+            Err(SketchError::UnsupportedVersion { version: 3 })
+        );
+        let mut old_generation = current;
+        old_generation[5..9].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(
+            Snapshot::compatible_written_at(&old_generation),
+            Err(SketchError::IncompatibleSampler {
+                found: 2,
+                expected: RESOURCE_GENERATION
+            })
+        );
     }
 
     #[test]
