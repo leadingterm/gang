@@ -527,12 +527,12 @@ impl Worker {
         self.environment.as_ref()
     }
 
-    /// Whether the worker keeps its rootfs identity served: its protocol dispatches and it is not
-    /// being retired for good. Controller handoff, standby and pause are holds, not a loss of
+    /// Whether the worker keeps its rootfs identity served: it is not being retired for good.
+    /// Controller handoff, standby and pause are holds, not a loss of
     /// service, so the exact complement of [`DrainSources::is_retiring`] counts.
     #[must_use]
     pub const fn serves_work(&self) -> bool {
-        self.protocol.is_compatible() && !self.drain().is_retiring()
+        !self.drain().is_retiring()
     }
 
     /// Returns `true` when the worker's `gang_version` matches the controller's build.
@@ -562,7 +562,7 @@ impl Worker {
     /// Returns whether this worker can drain to an empty ledger for a headroom hold: it accepts
     /// assignments, and a single-use worker has neither started nor retired its action.
     pub(crate) fn can_drain(&self) -> bool {
-        !self.drain.blocks_assignment()
+        !self.drain().blocks_assignment()
             && (!self.is_single_use()
                 || (!self.is_single_use_exhausted() && self.inflight_attempts == 0))
     }

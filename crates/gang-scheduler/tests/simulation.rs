@@ -1659,9 +1659,9 @@ mod harness {
                     continue;
                 }
                 assert!(
-                    worker.drain.is_cordoned()
-                        && worker.drain.is_draining()
-                        && worker.drain.blocks_assignment()
+                    worker.drain().is_cordoned()
+                        && worker.drain().is_draining()
+                        && worker.drain().blocks_assignment()
                         && !worker.is_available_for_dispatch(),
                     "seed={} step={} ({context}): worker on replacing instance {:?} is dispatchable",
                     self.seed,
