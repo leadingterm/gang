@@ -365,7 +365,6 @@ mod tests {
             paused: false,
             draining,
             current_build: true,
-            protocol: gang_spi::WorkerProtocol::NativeV1,
             last_seen: Timestamp::default(),
         })
     }

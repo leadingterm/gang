@@ -17,19 +17,6 @@ use serde::ser::SerializeMap;
 use serde_json::Value;
 
 const TEST: &str = "tests/upgrade.tftest.hcl";
-const MIGRATION_TEST: &str = "tests/ecs_migration.tftest.hcl";
-const MIGRATION_RUNS: [&str; 10] = [
-    "baseline",
-    "bootstrap_plan",
-    "bootstrap_apply",
-    "bootstrap_converge",
-    "worker_plan",
-    "worker_apply",
-    "worker_converge",
-    "handoff_plan",
-    "handoff_apply",
-    "handoff_converge",
-];
 const RUNS: [&str; 5] = ["seed", "transition", "promote", "upgrade", "retention"];
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -104,30 +91,6 @@ struct Fixture {
     seed: SeedConfiguration,
 }
 
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum HandoffProtocol {
-    DrainBeforeRelease,
-    ReleaseBeforeDrain,
-}
-
-impl HandoffProtocol {
-    fn parse(value: &str) -> Result<Self> {
-        match value {
-            "drain_before_release" => Ok(Self::DrainBeforeRelease),
-            "release_before_drain" => Ok(Self::ReleaseBeforeDrain),
-            _ => Err("unknown handoff protocol".into()),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct FixtureDocument<'a> {
-    handoff_protocol: HandoffProtocol,
-    #[serde(flatten)]
-    fixture: &'a Fixture,
-}
-
 #[derive(Serialize)]
 struct SeedConfiguration {
     gang_toml: String,
@@ -166,9 +129,7 @@ pub fn upgrade_fixture(
     tofu: &Path,
     mirror: &Path,
     output: &Path,
-    handoff_protocol: &str,
 ) -> Result<()> {
-    let handoff_protocol = HandoffProtocol::parse(handoff_protocol)?;
     let source = fs::canonicalize(source)?;
     let test = fs::canonicalize(test)?;
     let tofu = fs::canonicalize(tofu)?;
@@ -176,7 +137,7 @@ pub fn upgrade_fixture(
     let work = tempfile::tempdir()?;
     crate::contract::stage(&source, work.path())?;
     let root = work.path().join("infra/terraform/modules/deployment");
-    let ecs = stage_upgrade_test(&root, &test, &work.path().join("Cargo.toml"))?;
+    stage_upgrade_test(&root, &test, &work.path().join("Cargo.toml"))?;
     let local = fs::read_to_string(work.path().join("configs/gang.local.toml"))?;
     let _: toml::Value = toml::from_str(&local)?;
     let command = || {
@@ -223,38 +184,11 @@ pub fn upgrade_fixture(
         .into());
     }
     let fixture = extract(&result.stdout, local)?;
-    if ecs {
-        let result = command()
-            .args([
-                "test",
-                "-json",
-                "-verbose",
-                "-filter=tests/ecs_migration.tftest.hcl",
-            ])
-            .output()?;
-        if !result.status.success() {
-            return Err(format!(
-                "tofu migration test failed: {}\n{}",
-                String::from_utf8_lossy(&result.stderr),
-                String::from_utf8_lossy(&result.stdout)
-            )
-            .into());
-        }
-        validate_migration_evidence(
-            &result.stdout,
-            &fixture.gang_toml,
-            has_migration_phases(&root)?,
-        )?;
-    }
-    let document = FixtureDocument {
-        handoff_protocol,
-        fixture: &fixture,
-    };
-    fs::write(output, serde_json::to_vec(&document)?)?;
+    fs::write(output, serde_json::to_vec(&fixture)?)?;
     Ok(())
 }
 
-fn stage_upgrade_test(root: &Path, test: &Path, manifest: &Path) -> Result<bool> {
+fn stage_upgrade_test(root: &Path, test: &Path, manifest: &Path) -> Result<()> {
     fs::create_dir_all(root.join("tests"))?;
     let mut test_content = fs::read_to_string(test)?;
     let variables = fs::read_to_string(root.join("variables.tf"))?;
@@ -326,9 +260,6 @@ override_resource {
 }"#,
         );
     }
-    if ecs {
-        stage_migration_test(root, &test_content, has_migration_phases(root)?)?;
-    }
     test_content = test_content
         .replace("# LAUNCH_TEMPLATE_DEFAULTS", "defaults = { id = \"lt-0123456789abcdef0\" }")
         .replace("# IMAGE_OVERRIDES", r#"override_data {
@@ -341,7 +272,7 @@ override_resource {
   }
 }"#);
     fs::write(root.join(TEST), &test_content)?;
-    Ok(ecs)
+    Ok(())
 }
 
 fn controller_ecs_inputs(manifest: &Path) -> Result<String> {
@@ -356,290 +287,6 @@ fn controller_ecs_inputs(manifest: &Path) -> Result<String> {
     Ok(format!(
         "release_tag = {release_tag}\n  controller_image_digest = \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  controller_stop_timeout_seconds = 2460"
     ))
-}
-
-// This isolated baseline is new-source infrastructure without ECS resources,
-// not a simulation of historical ASG state.
-fn has_migration_phases(root: &Path) -> Result<bool> {
-    Ok(fs::read_to_string(root.join("variables.tf"))?.contains("variable \"ecs_migration_phase\""))
-}
-
-fn stage_migration_test(root: &Path, content: &str, phased: bool) -> Result<()> {
-    let (prefix, _) = content
-        .split_once("run \"seed\" {")
-        .ok_or("missing seed run")?;
-    let image_overrides = r#"override_data {
-  target = data.aws_ami.image["072320588884/x86_64/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
-  values = { id = "ami-00000000000000002", name = "new-image", boot_mode = "uefi", tags = { "ec2:SharedTag/ImageSha256" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ec2:SharedTag/ActionEnvironment" = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }, deprecation_time = "" }
-}
-override_data {
-  target = data.aws_ami.image["072320588884/x86_64/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
-  values = { id = "ami-00000000000000001", name = "old-image", boot_mode = "uefi", tags = { "ec2:SharedTag/ImageSha256" = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "ec2:SharedTag/ActionEnvironment" = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }, deprecation_time = "" }
-}"#;
-    let prefix = prefix
-        .replace("# IMAGE_OVERRIDES", image_overrides)
-        .replace(
-            "# LAUNCH_TEMPLATE_DEFAULTS",
-            "defaults = { id = \"lt-0123456789abcdef0\", latest_version = 2, default_version = 2 }",
-        );
-    let runs = r#"
-run "baseline" {
-  command = apply
-  variables {
-    gang_settings = { poll_interval = "100ms" }
-    images = { x86_64 = { owner = "072320588884", sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }
-    ecs_migration_phase = "prepare_workers"
-  }
-  plan_options {
-    target = [module.network, module.storage, module.load_balancer, module.worker_fleet, module.controller.module.instance_role, aws_ssm_parameter.config_generation]
-  }
-  override_resource {
-    target = module.worker_fleet.aws_launch_template.this
-    values = { id = "lt-0123456789abcdef0", latest_version = 1, default_version = 1 }
-  }
-}
-run "bootstrap_plan" {
-  command = plan
-  plan_options { target = [module.controller.aws_ecr_repository.controller, aws_ssm_parameter.config_generation] }
-}
-run "bootstrap_apply" {
-  command = apply
-  plan_options { target = [module.controller.aws_ecr_repository.controller, aws_ssm_parameter.config_generation] }
-}
-run "bootstrap_converge" {
-  command = plan
-  plan_options { target = [module.controller.aws_ecr_repository.controller, aws_ssm_parameter.config_generation] }
-}
-run "worker_plan" {
-  command = plan
-  variables { ecs_migration_phase = "prepare_workers" }
-  plan_options { target = [module.worker_fleet.aws_launch_template.this, module.worker_fleet.aws_autoscaling_group.this, aws_ssm_parameter.config_generation] }
-}
-run "worker_apply" {
-  command = apply
-  variables { ecs_migration_phase = "prepare_workers" }
-  plan_options { target = [module.worker_fleet.aws_launch_template.this, module.worker_fleet.aws_autoscaling_group.this, aws_ssm_parameter.config_generation] }
-  override_resource {
-    target = module.worker_fleet.aws_launch_template.this
-    values = { id = "lt-0123456789abcdef0", latest_version = 2, default_version = 2 }
-  }
-}
-run "worker_converge" {
-  command = plan
-  variables { ecs_migration_phase = "prepare_workers" }
-  plan_options { target = [module.worker_fleet.aws_launch_template.this, module.worker_fleet.aws_autoscaling_group.this, aws_ssm_parameter.config_generation] }
-}
-run "handoff_plan" {
-  command = plan
-  variables { ecs_migration_phase = "handoff" }
-  plan_options { target = [module.controller.aws_ecs_service.controller, aws_ssm_parameter.config_generation] }
-}
-run "handoff_apply" {
-  command = apply
-  variables { ecs_migration_phase = "handoff" }
-  plan_options { target = [module.controller.aws_ecs_service.controller, aws_ssm_parameter.config_generation] }
-}
-run "handoff_converge" {
-  command = plan
-  variables { ecs_migration_phase = "handoff" }
-  plan_options { target = [module.controller.aws_ecs_service.controller, aws_ssm_parameter.config_generation] }
-}
-"#;
-    let runs = if phased {
-        runs.to_owned()
-    } else {
-        runs.lines()
-            .filter(|line| !line.contains("ecs_migration_phase"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    fs::write(root.join(MIGRATION_TEST), format!("{prefix}{runs}"))?;
-    Ok(())
-}
-
-fn validate_migration_evidence(stdout: &[u8], gang: &str, phased: bool) -> Result<()> {
-    let mut runs = [false; 10];
-    let mut payloads: [Option<Value>; 10] = std::array::from_fn(|_| None);
-    let mut abstract_seen = false;
-    let mut file_seen = false;
-    let mut summary_seen = false;
-    let mut forgotten = false;
-    for line in stdout
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let mut event: Value = serde_json::from_slice(line)?;
-        let kind = string(&event, "type")?.to_owned();
-        if forgotten && matches!(kind.as_str(), "test_run" | "test_plan" | "test_state") {
-            return Err("migration run evidence follows cleanup notice".into());
-        }
-        if kind == "diagnostic" {
-            let complete = runs.iter().all(|run| *run) && payloads.iter().all(Option::is_some);
-            migration_diagnostic(&event, &mut forgotten, complete)?;
-            continue;
-        }
-        if matches!(event["@level"].as_str(), Some("error" | "warn" | "warning")) {
-            return Err("unexpected migration warning or error".into());
-        }
-        match kind.as_str() {
-            "test_abstract" => {
-                if abstract_seen
-                    || event[&kind] != serde_json::json!({(MIGRATION_TEST): MIGRATION_RUNS})
-                {
-                    return Err("unexpected migration abstract".into());
-                }
-                abstract_seen = true;
-            }
-            "test_run" | "test_plan" | "test_state" => {
-                let index = MIGRATION_RUNS
-                    .iter()
-                    .position(|name| event["@testrun"] == *name)
-                    .ok_or("unexpected migration run")?;
-                if event["@testfile"] != MIGRATION_TEST {
-                    return Err("unexpected migration test file".into());
-                }
-                if kind == "test_run" {
-                    if runs[index]
-                        || event[&kind]["path"] != MIGRATION_TEST
-                        || event[&kind]["run"] != MIGRATION_RUNS[index]
-                        || event[&kind]["status"] != "pass"
-                    {
-                        return Err("invalid migration run".into());
-                    }
-                    runs[index] = true;
-                } else {
-                    let expected = if matches!(index, 0 | 2 | 5 | 8) {
-                        "test_state"
-                    } else {
-                        "test_plan"
-                    };
-                    if kind != expected || payloads[index].is_some() || !event[&kind].is_object() {
-                        return Err("invalid migration payload".into());
-                    }
-                    payloads[index] = Some(event[&kind].take());
-                }
-            }
-            "test_file" => {
-                if file_seen
-                    || event["@testfile"] != MIGRATION_TEST
-                    || event[&kind]["path"] != MIGRATION_TEST
-                    || event[&kind]["status"] != "pass"
-                {
-                    return Err("invalid migration file".into());
-                }
-                file_seen = true;
-            }
-            "test_summary" => {
-                let summary = &event[&kind];
-                if summary_seen
-                    || summary["status"] != "pass"
-                    || summary["passed"] != MIGRATION_RUNS.len()
-                    || summary["failed"] != 0
-                    || summary["errored"] != 0
-                    || summary["skipped"] != 0
-                {
-                    return Err("invalid migration summary".into());
-                }
-                summary_seen = true;
-            }
-            other if other.starts_with("test_") => return Err("unexpected migration event".into()),
-            _ => {}
-        }
-    }
-    if !abstract_seen
-        || !file_seen
-        || !summary_seen
-        || !forgotten
-        || !runs.into_iter().all(|run| run)
-        || !payloads.iter().all(Option::is_some)
-    {
-        return Err("incomplete migration evidence".into());
-    }
-    validate_migration_payloads(&payloads, gang, phased)
-}
-
-fn migration_diagnostic(event: &Value, forgotten: &mut bool, complete: bool) -> Result<()> {
-    if event["@testfile"] != MIGRATION_TEST {
-        return Err("unbound migration diagnostic".into());
-    }
-    let severity = event["diagnostic"]["severity"].as_str();
-    let summary = event["diagnostic"]["summary"].as_str();
-    if severity == Some("warning")
-        && MIGRATION_RUNS.contains(&event["@testrun"].as_str().unwrap_or(""))
-        && matches!(
-            summary,
-            Some("Resource targeting is in effect" | "Applied changes may be incomplete")
-        )
-    {
-        return Ok(());
-    }
-    if !*forgotten && complete && crate::contract::is_successful_forget_notice(event) {
-        *forgotten = true;
-        return Ok(());
-    }
-    Err(format!(
-        "unexpected migration diagnostic {}: {}",
-        severity.unwrap_or("unknown"),
-        summary.unwrap_or("unknown")
-    )
-    .into())
-}
-
-fn validate_migration_payloads(
-    payloads: &[Option<Value>; 10],
-    gang: &str,
-    phased: bool,
-) -> Result<()> {
-    let get = |index: usize| payloads[index].as_ref().ok_or("missing migration payload");
-    for index in [1, 3, 4, 6, 7, 9] {
-        validate_target_plan_phase(get(index)?, gang, matches!(index, 3 | 6 | 9), index == 4)?;
-    }
-    if !has_actions(
-        get(1)?,
-        "aws_ssm_parameter.config_generation",
-        &["forget", "create"],
-    )? || !has_actions(
-        get(1)?,
-        "terraform_data.config_generation",
-        &["delete", "create"],
-    )? || !has_actions(
-        get(1)?,
-        "module.controller.aws_ecr_repository.controller[0]",
-        &[if phased { "no-op" } else { "create" }],
-    )? || !has_actions(
-        get(7)?,
-        "module.controller.aws_ecs_service.controller[0]",
-        &["create"],
-    )? {
-        return Err("migration plans lack expected actions".into());
-    }
-    for index in [0, 2, 5, 8] {
-        let resources = state_resources(get(index)?)?;
-        let config = &resource(&resources, "aws_ssm_parameter.config_generation")?["values"];
-        if (index == 0 && string(config, "value")? == gang)
-            || (index != 0 && string(config, "value")? != gang)
-        {
-            return Err("migration applied incorrect configuration".into());
-        }
-        for address in [
-            "module.controller.aws_ecs_service.controller[0]",
-            "module.controller.aws_ecs_task_definition.controller[0]",
-            "module.controller.aws_autoscaling_group.capacity[0]",
-        ] {
-            let exists = resources.iter().any(|r| r["address"] == address);
-            if exists != (index == 8) {
-                return Err(format!("migration applied {address} in wrong phase").into());
-            }
-        }
-        let repository = resources
-            .iter()
-            .any(|r| r["address"] == "module.controller.aws_ecr_repository.controller[0]");
-        if repository != (phased || index != 0) {
-            return Err("migration repository exists in wrong phase".into());
-        }
-    }
-    validate_worker_transition(get(0)?, get(4)?, get(5)?)?;
-    Ok(())
 }
 
 fn selected_evidence(stdout: &[u8]) -> Result<Evidence> {
@@ -917,207 +564,6 @@ fn extract(stdout: &[u8], local_config: String) -> Result<Fixture> {
         configuration,
         seed,
     })
-}
-
-#[cfg(test)]
-fn validate_target_plan(plan: &Value, gang: &str, convergence: bool) -> Result<()> {
-    validate_target_plan_phase(plan, gang, convergence, false)
-}
-
-fn validate_target_plan_phase(
-    plan: &Value,
-    gang: &str,
-    convergence: bool,
-    worker_update: bool,
-) -> Result<()> {
-    let changes = plan["resource_changes"]
-        .as_array()
-        .ok_or("missing targeted resource changes")?;
-    let mut seen = std::collections::HashSet::new();
-    let mut config_seen = false;
-    for resource in changes {
-        let address = string(resource, "address")?;
-        if !seen.insert(address) {
-            return Err("duplicate targeted resource change".into());
-        }
-        let actions = resource["change"]["actions"]
-            .as_array()
-            .ok_or("missing targeted actions")?;
-        let is = |expected: &[&str]| {
-            actions.len() == expected.len()
-                && actions
-                    .iter()
-                    .zip(expected)
-                    .all(|(a, b)| a.as_str() == Some(*b))
-        };
-        let protected = address.starts_with("module.worker_fleet.")
-            || address.contains(".aws_lb_listener.")
-            || address.contains(".aws_lb_target_group.");
-        let worker_version_update = worker_update
-            && is(&["update"])
-            && (address.starts_with("module.worker_fleet.aws_launch_template.this[")
-                && worker_template_image_only(&resource["change"])?
-                || address.starts_with("module.worker_fleet.aws_autoscaling_group.this[")
-                    && worker_asg_version_only(&resource["change"])?);
-        let unchanged = is(&["no-op"]) || (resource["mode"] == "data" && is(&["read"]));
-        if protected && !(worker_version_update || unchanged) {
-            return Err(format!("targeted plan mutates protected resource {address}").into());
-        }
-        if convergence && !is(&["no-op"]) && !(resource["mode"] == "data" && is(&["read"])) {
-            return Err(format!("targeted plan did not converge for {address}").into());
-        }
-        if !(worker_version_update
-            || is(&["no-op"])
-            || is(&["create"])
-            || (resource["mode"] == "data" && is(&["read"]))
-            || (address == "terraform_data.config_generation" && is(&["delete", "create"]))
-            || (address == "aws_ssm_parameter.config_generation" && is(&["forget", "create"])))
-        {
-            return Err(format!("unsafe targeted action for {address}").into());
-        }
-        if address == "aws_ssm_parameter.config_generation" {
-            config_seen = true;
-            let change = &resource["change"];
-            if change["after"]["value"].as_str() != Some(gang)
-                || change["after_unknown"]
-                    .as_object()
-                    .is_none_or(|unknown| unknown.get("value").is_some_and(|value| value != false))
-            {
-                return Err(
-                    "targeted configuration value is unknown or differs from generated config"
-                        .into(),
-                );
-            }
-        }
-    }
-    if !config_seen {
-        return Err("targeted plan omits configuration generation".into());
-    }
-    Ok(())
-}
-
-fn worker_template_image_only(change: &Value) -> Result<bool> {
-    let mut before = change["before"].clone();
-    let mut after = change["after"].clone();
-    let old = string(&before, "image_id")?.to_owned();
-    let new = string(&after, "image_id")?;
-    if old.is_empty() || new.is_empty() || old == new {
-        return Ok(false);
-    }
-    for field in ["image_id", "user_data", "latest_version", "default_version"] {
-        before
-            .as_object_mut()
-            .ok_or("invalid old worker template")?
-            .remove(field);
-        after
-            .as_object_mut()
-            .ok_or("invalid new worker template")?
-            .remove(field);
-    }
-    Ok(before == after)
-}
-
-fn worker_asg_version_only(change: &Value) -> Result<bool> {
-    const VERSION: &str =
-        "/mixed_instances_policy/0/launch_template/0/launch_template_specification/0/version";
-    let mut before = change["before"].clone();
-    let mut after = change["after"].clone();
-    let old = before
-        .pointer(VERSION)
-        .and_then(Value::as_str)
-        .ok_or("missing old worker ASG version")?
-        .to_owned();
-    let new = after.pointer(VERSION).and_then(Value::as_str);
-    if new == Some(old.as_str()) {
-        return Ok(false);
-    }
-    *before
-        .pointer_mut(VERSION)
-        .ok_or("missing old worker ASG version")? = Value::Null;
-    *after
-        .pointer_mut(VERSION)
-        .ok_or("missing new worker ASG version")? = Value::Null;
-    Ok(before == after)
-}
-
-fn validate_worker_transition(baseline: &Value, plan: &Value, applied: &Value) -> Result<()> {
-    let old = state_resources(baseline)?;
-    let new = state_resources(applied)?;
-    let templates: Vec<_> = old
-        .iter()
-        .filter(|r| {
-            r["address"]
-                .as_str()
-                .is_some_and(|a| a.starts_with("module.worker_fleet.aws_launch_template.this["))
-        })
-        .collect();
-    let groups: Vec<_> = old
-        .iter()
-        .filter(|r| {
-            r["address"]
-                .as_str()
-                .is_some_and(|a| a.starts_with("module.worker_fleet.aws_autoscaling_group.this["))
-        })
-        .collect();
-    if templates.is_empty() || groups.is_empty() {
-        return Err("missing baseline worker templates or groups".into());
-    }
-    for template in templates {
-        let address = string(template, "address")?;
-        let before = &template["values"];
-        let after = &resource(&new, address)?["values"];
-        let old_image = string(before, "image_id")?;
-        let new_image = string(after, "image_id")?;
-        let old_version = before["latest_version"]
-            .as_i64()
-            .ok_or("missing old worker template version")?;
-        let new_version = after["latest_version"]
-            .as_i64()
-            .ok_or("missing new worker template version")?;
-        if string(before, "id")? != string(after, "id")?
-            || old_image.is_empty()
-            || new_image.is_empty()
-            || old_image == new_image
-            || new_version <= old_version
-            || !has_actions(plan, address, &["update"])?
-        {
-            return Err(
-                format!("worker template did not update its image in place: {address}").into(),
-            );
-        }
-    }
-    for group in groups {
-        let address = string(group, "address")?;
-        let after = &resource(&new, address)?["values"];
-        let before = &group["values"];
-        let old_specification = before
-            .pointer("/mixed_instances_policy/0/launch_template/0/launch_template_specification/0")
-            .ok_or("missing old worker ASG launch template")?;
-        let specification = after
-            .pointer("/mixed_instances_policy/0/launch_template/0/launch_template_specification/0")
-            .ok_or("missing worker ASG launch template")?;
-        let id = string(specification, "launch_template_id")?;
-        let version = string(specification, "version")?;
-        let template =
-            new.iter()
-                .find(|r| {
-                    r["address"].as_str().is_some_and(|a| {
-                        a.starts_with("module.worker_fleet.aws_launch_template.this[")
-                    }) && r["values"]["id"] == id
-                })
-                .ok_or("worker ASG does not reference an updated template")?;
-        let latest = template["values"]["latest_version"]
-            .as_i64()
-            .ok_or("missing worker template version")?;
-        if string(old_specification, "launch_template_id")? != id
-            || string(old_specification, "version")? == version
-            || version != latest.to_string()
-            || !has_actions(plan, address, &["update"])?
-        {
-            return Err(format!("worker ASG did not adopt the latest template: {address}").into());
-        }
-    }
-    Ok(())
 }
 
 fn state_resources(state: &Value) -> Result<Vec<&Value>> {
@@ -2045,7 +1491,7 @@ mod tests {
     const GANG: &str = "endpoint = \"https://gang.example.com\"\nworker_endpoint = \"grpcs://gang.example.com:9090\"";
 
     #[test]
-    fn ecs_upgrade_stages_the_source_release_for_both_suites() {
+    fn ecs_upgrade_stages_the_source_release() {
         let work = tempfile::tempdir().unwrap();
         let root = work.path().join("deployment");
         fs::create_dir(&root).unwrap();
@@ -2063,13 +1509,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(stage_upgrade_test(&root, &template, &manifest).unwrap());
-        for suite in [TEST, MIGRATION_TEST] {
-            let staged = fs::read_to_string(root.join(suite)).unwrap();
-            assert!(
-                staged.contains("release_tag = \"v0.3.9\"\n  controller_image_digest = \"sha256:")
-            );
-        }
+        stage_upgrade_test(&root, &template, &manifest).unwrap();
+        let staged = fs::read_to_string(root.join(TEST)).unwrap();
+        assert!(staged.contains("release_tag = \"v0.3.9\"\n  controller_image_digest = \"sha256:"));
     }
 
     fn plan(gang: &str) -> Value {
@@ -2191,25 +1633,6 @@ mod tests {
             "type":"diagnostic","@level":"error","@testfile":TEST,"@testrun":"promote",
             "diagnostic":{"severity":"error","summary":FORGOTTEN_SUMMARY,"detail":FORGOTTEN_DETAIL}
         })
-    }
-
-    #[test]
-    fn migration_cleanup_notice_requires_completed_runs_and_exact_success() {
-        let mut notice = forgotten_event();
-        notice["@testfile"] = json!(MIGRATION_TEST);
-        notice["@testrun"] = json!("baseline");
-        let mut forgotten = false;
-        assert!(migration_diagnostic(&notice, &mut forgotten, false).is_err());
-        assert!(!forgotten);
-        assert!(migration_diagnostic(&notice, &mut forgotten, true).is_ok());
-        assert!(forgotten);
-        assert!(migration_diagnostic(&notice, &mut forgotten, true).is_err());
-        let mut other = notice.clone();
-        other["@testfile"] = json!("tests/unrelated.tftest.hcl");
-        assert!(migration_diagnostic(&other, &mut false, true).is_err());
-        let mut failed = notice;
-        failed["diagnostic"]["detail"] = json!("cleanup failed");
-        assert!(migration_diagnostic(&failed, &mut false, true).is_err());
     }
 
     fn event_payload<'a>(events: &'a mut [Value], run: &str, kind: &str) -> &'a mut Value {
@@ -2355,156 +1778,6 @@ mod tests {
                     "resources":["arn:aws:ssm:eu-north-1:000000000000:parameter/gang/gang.toml/generations/*"]}]}}));
         }
         events
-    }
-
-    #[test]
-    fn targeted_plans_reject_mutations_and_require_convergence() {
-        let base = json!({"resource_changes":[{
-            "address":"aws_ssm_parameter.config_generation","mode":"managed",
-            "change":{"actions":["no-op"],"after":{"value":"config"},"after_unknown":{}}
-        }]});
-        assert!(validate_target_plan(&base, "config", true).is_ok());
-        for (address, actions) in [
-            (
-                "module.worker_fleet.aws_autoscaling_group.this",
-                json!(["create"]),
-            ),
-            (
-                "module.load_balancer[0].aws_lb_listener.this",
-                json!(["update"]),
-            ),
-            (
-                "module.controller.aws_ecs_task_definition.controller[0]",
-                json!(["delete", "create"]),
-            ),
-        ] {
-            let mut plan = base.clone();
-            plan["resource_changes"]
-                .as_array_mut()
-                .expect("changes")
-                .push(json!({"address":address,"mode":"managed","change":{"actions":actions}}));
-            assert!(validate_target_plan(&plan, "config", false).is_err());
-        }
-        let mut plan = base.clone();
-        plan["resource_changes"][0]["change"]["actions"] = json!(["forget", "create"]);
-        assert!(validate_target_plan(&plan, "config", false).is_ok());
-        assert!(validate_target_plan(&plan, "config", true).is_err());
-        plan["resource_changes"][0]["change"]["after_unknown"]["value"] = json!(true);
-        assert!(validate_target_plan(&plan, "config", false).is_err());
-    }
-
-    #[test]
-    fn handoff_allows_worker_version_update_without_capacity_changes() {
-        let plan = json!({"resource_changes":[
-            {"address":"aws_ssm_parameter.config_generation","mode":"managed",
-             "change":{"actions":["no-op"],"after":{"value":"config"},"after_unknown":{}}},
-            {"address":"module.worker_fleet.aws_launch_template.this[\"fleet\"]","mode":"managed",
-             "change":{"actions":["update"],"before":{"image_id":"ami-old"},"after":{"image_id":"ami-new"}}},
-            {"address":"module.worker_fleet.aws_autoscaling_group.this[\"fleet\"]","mode":"managed",
-             "change":{"actions":["update"],"before":{"min_size":0,"max_size":2,"desired_capacity":1,"mixed_instances_policy":[{"launch_template":[{"launch_template_specification":[{"launch_template_id":"lt-1","version":"1"}]}]}]},"after":{"min_size":0,"max_size":2,"desired_capacity":1,"mixed_instances_policy":[{"launch_template":[{"launch_template_specification":[{"launch_template_id":"lt-1","version":"2"}]}]}]}}}
-        ]});
-        assert!(validate_target_plan_phase(&plan, "config", false, true).is_ok());
-        assert!(validate_target_plan(&plan, "config", false).is_err());
-        for (field, value) in [
-            ("min_size", json!(1)),
-            ("max_size", json!(1)),
-            ("desired_capacity", json!(0)),
-        ] {
-            let mut unsafe_plan = plan.clone();
-            unsafe_plan["resource_changes"][2]["change"]["after"][field] = value;
-            assert!(validate_target_plan_phase(&unsafe_plan, "config", false, true).is_err());
-        }
-        let mut unsafe_template = plan.clone();
-        unsafe_template["resource_changes"][1]["change"]["after"]["vpc_security_group_ids"] =
-            json!(["sg-unexpected"]);
-        assert!(validate_target_plan_phase(&unsafe_template, "config", false, true).is_err());
-        let mut unsafe_plan = plan;
-        unsafe_plan["resource_changes"][2]["change"]["actions"] = json!(["delete", "create"]);
-        assert!(validate_target_plan_phase(&unsafe_plan, "config", false, true).is_err());
-    }
-
-    #[test]
-    fn fixture_document_requires_explicit_known_handoff_protocol() {
-        let fixture = extract(&stream(GANG), "local".into()).expect("historical fixture");
-        for name in ["drain_before_release", "release_before_drain"] {
-            let document = FixtureDocument {
-                handoff_protocol: HandoffProtocol::parse(name).expect("protocol"),
-                fixture: &fixture,
-            };
-            let json = serde_json::to_value(document).expect("document");
-            assert_eq!(json["handoff_protocol"], name);
-            assert!(json["controller"].is_object());
-        }
-        for invalid in ["", "asg", "DRAIN_BEFORE_RELEASE"] {
-            assert!(HandoffProtocol::parse(invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn migration_requires_applied_states_and_post_apply_convergence() {
-        let config = |value| {
-            json!({"address":"aws_ssm_parameter.config_generation",
-            "values":{"value":value}})
-        };
-        let ecr = json!({"address":"module.controller.aws_ecr_repository.controller[0]"});
-        let service = json!({"address":"module.controller.aws_ecs_service.controller[0]"});
-        let task = json!({"address":"module.controller.aws_ecs_task_definition.controller[0]"});
-        let asg = json!({"address":"module.controller.aws_autoscaling_group.capacity[0]"});
-        let state =
-            |resources: Vec<Value>| json!({"values":{"root_module":{"resources":resources}}});
-        let config_change = |actions| {
-            json!({"address":"aws_ssm_parameter.config_generation",
-            "mode":"managed","change":{"actions":actions,"after":{"value":"new"},"after_unknown":{}}})
-        };
-        let no_op = json!({"resource_changes":[config_change(json!(["no-op"]))]});
-        let bootstrap = json!({"resource_changes":[
-            config_change(json!(["forget","create"])),
-            {"address":"terraform_data.config_generation","change":{"actions":["delete","create"]}},
-            {"address":"module.controller.aws_ecr_repository.controller[0]","change":{"actions":["create"]}}
-        ]});
-        let handoff = json!({"resource_changes":[config_change(json!(["no-op"])),
-            {"address":"module.controller.aws_ecs_service.controller[0]","change":{"actions":["create"]}}
-        ]});
-        let template = |image: &str, version: i64| json!({"address":"module.worker_fleet.aws_launch_template.this[\"fleet\"]", "values":{"id":"lt-1", "image_id":image, "latest_version":version}});
-        let group = |version: &str| json!({"address":"module.worker_fleet.aws_autoscaling_group.this[\"fleet\"]", "values":{"mixed_instances_policy":[{"launch_template":[{"launch_template_specification":[{"launch_template_id":"lt-1", "version":version}]}]}]}});
-        let old_group = group("1");
-        let new_group = group("2");
-        let worker_plan = json!({"resource_changes":[config_change(json!(["no-op"])),
-            {"address":"module.worker_fleet.aws_launch_template.this[\"fleet\"]","mode":"managed","change":{"actions":["update"],"before":{"image_id":"ami-old"},"after":{"image_id":"ami-new"}}},
-            {"address":"module.worker_fleet.aws_autoscaling_group.this[\"fleet\"]","mode":"managed","change":{"actions":["update"],"before":old_group["values"],"after":new_group["values"]}}
-        ]});
-        let mut payloads = [
-            Some(state(vec![
-                config("old"),
-                template("ami-old", 1),
-                old_group,
-            ])),
-            Some(bootstrap),
-            Some(state(vec![config("new"), ecr.clone()])),
-            Some(no_op.clone()),
-            Some(worker_plan),
-            Some(state(vec![
-                config("new"),
-                ecr.clone(),
-                template("ami-new", 2),
-                new_group,
-            ])),
-            Some(no_op.clone()),
-            Some(handoff),
-            Some(state(vec![config("new"), ecr, service, task, asg])),
-            Some(no_op),
-        ];
-        assert!(validate_migration_payloads(&payloads, "new", false).is_ok());
-        let mut outdated = payloads.clone();
-        outdated[5].as_mut().expect("state")["values"]["root_module"]["resources"][3]["values"]["mixed_instances_policy"]
-            [0]["launch_template"][0]["launch_template_specification"][0]["version"] = json!("1");
-        assert!(validate_migration_payloads(&outdated, "new", false).is_err());
-        let mut unchanged = payloads.clone();
-        unchanged[5].as_mut().expect("state")["values"]["root_module"]["resources"][2]["values"]
-            ["image_id"] = json!("ami-old");
-        assert!(validate_migration_payloads(&unchanged, "new", false).is_err());
-        payloads[3] = payloads[1].clone();
-        assert!(validate_migration_payloads(&payloads, "new", false).is_err());
     }
 
     #[test]

@@ -286,7 +286,6 @@ mod tests {
                 false,
                 WorkerRegistration {
                     effective_max_inflight: None,
-                    protocol: gang_spi::WorkerProtocol::NativeV1,
                     instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
                     fleet: FleetName::try_new(fleet).expect("fleet"),
                     gang_version: "0.3.9".to_owned(),

@@ -797,7 +797,6 @@ fn parse_register_frame(
         .map_err(|err| Status::internal(format!("failed to read OS entropy: {err}")))?;
 
     Ok(WorkerRegistration {
-        protocol: gang_spi::WorkerProtocol::NativeV1,
         instance: Arc::new(instance),
         fleet,
         gang_version: reg.gang_version,

@@ -1,5 +1,5 @@
-//! Golden-fixture tests proving byte-for-byte parity with the `NativeLink` v1 learned-history
-//! wire format, `SHA-256` keys, and shaped resource/duration reservations.
+//! Golden-fixture tests pinning the v1 learned-history wire format, `SHA-256` keys, and shaped
+//! resource/duration reservations byte-for-byte.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;

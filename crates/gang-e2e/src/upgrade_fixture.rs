@@ -7,16 +7,8 @@ use serde::Deserialize;
 
 use crate::errors::{E2eError, Result};
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum HandoffProtocol {
-    DrainBeforeRelease,
-    ReleaseBeforeDrain,
-}
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReleaseFixture {
-    pub(crate) handoff_protocol: HandoffProtocol,
     pub(crate) gang_toml: String,
     pub(crate) local_config: String,
     pub(crate) public: FrontendPlan,
@@ -179,7 +171,6 @@ mod tests {
             "generations_retained": false
         });
         json!({
-            "handoff_protocol": "release_before_drain",
             "gang_toml": "rendered",
             "local_config": "local",
             "public": frontend,
@@ -195,34 +186,6 @@ mod tests {
                 "deregistration_delay_seconds": 300
             }
         })
-    }
-
-    #[test]
-    fn handoff_protocol_is_required_and_explicit() {
-        for (value, expected) in [
-            ("drain_before_release", HandoffProtocol::DrainBeforeRelease),
-            ("release_before_drain", HandoffProtocol::ReleaseBeforeDrain),
-        ] {
-            let mut input = fixture();
-            input["handoff_protocol"] = json!(value);
-            assert_eq!(
-                serde_json::from_value::<ReleaseFixture>(input)
-                    .expect("fixture")
-                    .handoff_protocol,
-                expected
-            );
-        }
-        let mut missing = fixture();
-        missing
-            .as_object_mut()
-            .expect("fixture")
-            .remove("handoff_protocol");
-        assert!(serde_json::from_value::<ReleaseFixture>(missing).is_err());
-        for value in [json!(null), json!("unknown")] {
-            let mut invalid = fixture();
-            invalid["handoff_protocol"] = value;
-            assert!(serde_json::from_value::<ReleaseFixture>(invalid).is_err());
-        }
     }
 
     #[test]

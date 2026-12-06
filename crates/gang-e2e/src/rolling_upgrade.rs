@@ -28,7 +28,7 @@ use crate::settings::{DeploymentInputs, ReleaseInput, Settings};
 use crate::system::{Probe, Variant};
 use crate::upgrade_credentials::ColdHelpers;
 use crate::upgrade_evidence::BuildEvidence;
-use crate::upgrade_fixture::{HandoffProtocol, ReleaseFixture};
+use crate::upgrade_fixture::ReleaseFixture;
 use crate::upgrade_probe::{
     Availability, DirectTarget, probe_authentication, probe_capabilities, probe_refusal,
 };
@@ -195,37 +195,9 @@ struct DrainWitness {
     elapsed: Duration,
     old_leader_before: bool,
     old_leader_after: bool,
-    evidence: Option<DrainEvidence>,
+    evidence: Option<HeldDrainWitness>,
     release_started: Option<Duration>,
     retired: bool,
-}
-
-#[derive(Debug)]
-enum DrainEvidence {
-    Held(HeldDrainWitness),
-    DrainFirst(DrainFirstWitness),
-}
-
-#[derive(Debug)]
-struct DrainFirstWitness {
-    before: HeldState,
-    before_release: HeldState,
-    controller_pid: u32,
-    release: Duration,
-    old_exit: Duration,
-    promotion: Duration,
-    authenticated: Duration,
-}
-
-impl DrainFirstWitness {
-    fn valid(&self) -> bool {
-        self.before.valid()
-            && self.before_release.valid()
-            && self.controller_pid != 0
-            && self.release <= self.old_exit
-            && self.old_exit <= self.promotion
-            && self.promotion <= self.authenticated
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -287,22 +259,9 @@ impl HeldDrainWitness {
     }
 }
 
-fn drain_credentials_ok(
-    drain: &DrainWitness,
-    protocol: HandoffProtocol,
-    gap_limit: Duration,
-) -> bool {
-    match (&drain.evidence, drain.release_started, protocol) {
-        (
-            Some(DrainEvidence::Held(witness)),
-            Some(release),
-            HandoffProtocol::ReleaseBeforeDrain,
-        ) => witness.valid(release, gap_limit),
-        (
-            Some(DrainEvidence::DrainFirst(witness)),
-            Some(release),
-            HandoffProtocol::DrainBeforeRelease,
-        ) => witness.release == release && witness.valid(),
+fn drain_credentials_ok(drain: &DrainWitness, gap_limit: Duration) -> bool {
+    match (&drain.evidence, drain.release_started) {
+        (Some(witness), Some(release)) => witness.valid(release, gap_limit),
         _ => false,
     }
 }
@@ -416,7 +375,7 @@ fn held_drain(
             elapsed: start.elapsed(),
             old_leader_before: false,
             old_leader_after: cluster.controller_is_leader(0)?,
-            evidence: Some(DrainEvidence::Held(credentials)),
+            evidence: Some(credentials),
             release_started: None,
             ..DrainWitness::default()
         },
@@ -476,72 +435,13 @@ fn confirm_promotion(
     }
 }
 
-enum Retirement {
-    Pending(Retiring),
-    Completed(std::process::ExitStatus),
-}
-
-fn drain_before_promotion<K: Fn(Option<&str>) -> Result<()>>(
-    cluster: &Cluster<'_>,
-    releases: &Releases<'_>,
-    context: &mut Handoff<'_>,
-    monitor: &RunningMonitor<'_>,
-    hold: &Hold<'_, K>,
-    next: usize,
-    retiring: &Retiring,
-) -> Result<(usize, Retirement, PromotionTiming, DrainWitness)> {
-    let (_, before_release) = context.observe_held(cluster)?;
-    let before = context.before_transition.ok_or_else(|| {
-        E2eError::system("original held witness before replacement launch missing")
-    })?;
-    let controller_pid = cluster.controller_pid(0)?;
-    context.client.assert_original_rc()?;
-    context.continuity_observed = true;
-    let release = context.applied.elapsed();
-    let start = Instant::now();
-    hold.release()?;
-    let status = cluster
-        .finish_retire_within(retiring, releases.candidate.controller.ecs_stop_timeout()?)?;
-    let old_exit = context.applied.elapsed();
-    let timing = confirm_promotion(cluster, next, context.client, start, None)?;
-    let startup = cluster.stack().settings().startup_timeout;
-    cluster.wait_for_controller_health_within(next, startup.saturating_sub(start.elapsed()))?;
-    let promotion = context.applied.elapsed();
-    monitor.mint_pair()?;
-    context.client.assert_warm_credentials(
-        cluster,
-        next,
-        startup.saturating_sub(start.elapsed()),
-    )?;
-    let authenticated = context.applied.elapsed();
-    let old_leader_after = cluster.controller_is_leader(0)?;
-    cluster.deregister_controller(0)?;
-    let witness = DrainWitness {
-        elapsed: start.elapsed(),
-        old_leader_before: true,
-        old_leader_after,
-        evidence: Some(DrainEvidence::DrainFirst(DrainFirstWitness {
-            before,
-            before_release,
-            controller_pid,
-            release,
-            old_exit,
-            promotion,
-            authenticated,
-        })),
-        release_started: Some(release),
-        retired: true,
-    };
-    Ok((next, Retirement::Completed(status), timing, witness))
-}
-
 fn handoff<K: Fn(Option<&str>) -> Result<()>>(
     cluster: &Cluster<'_>,
     releases: &Releases<'_>,
     context: &mut Handoff<'_>,
     monitor: &RunningMonitor<'_>,
     hold: &Hold<'_, K>,
-) -> Result<(usize, Retirement, PromotionTiming, DrainWitness)> {
+) -> Result<(usize, Retiring, PromotionTiming, DrainWitness)> {
     if !cluster.controller_is_leader(0)? {
         return Err(E2eError::system(
             "original controller lost leadership before deployment",
@@ -575,21 +475,6 @@ fn handoff<K: Fn(Option<&str>) -> Result<()>>(
     } else {
         None
     };
-    if releases.mode == Refresh::ReleaseUpgrade
-        && releases.old_fixture.handoff_protocol == HandoffProtocol::DrainBeforeRelease
-    {
-        return drain_before_promotion(
-            cluster,
-            releases,
-            context,
-            monitor,
-            hold,
-            next,
-            retiring
-                .as_ref()
-                .ok_or_else(|| E2eError::system("missing retiring controller"))?,
-        );
-    }
     let (mut witness, timing) = held_drain(cluster, monitor, next, context)?;
     witness.old_leader_before = true;
     witness.release_started = Some(context.applied.elapsed());
@@ -603,9 +488,7 @@ fn handoff<K: Fn(Option<&str>) -> Result<()>>(
     hold.release()?;
     Ok((
         next,
-        Retirement::Pending(
-            retiring.ok_or_else(|| E2eError::system("missing retiring controller"))?,
-        ),
+        retiring.ok_or_else(|| E2eError::system("missing retiring controller"))?,
         timing,
         witness,
     ))
@@ -718,7 +601,6 @@ struct VerdictInputs<'a> {
     elapsed: Duration,
     rollout: &'a RolloutWitness,
     mode: Refresh,
-    protocol: HandoffProtocol,
 }
 
 fn final_verdict(input: &VerdictInputs<'_>) -> Vec<Check> {
@@ -741,28 +623,17 @@ fn final_verdict(input: &VerdictInputs<'_>) -> Vec<Check> {
         && input.drain.retired
         && input.drain.old_leader_before
         && !input.drain.old_leader_after
-        && drain_credentials_ok(input.drain, input.protocol, input.gap_limit)
+        && drain_credentials_ok(input.drain, input.gap_limit)
         && input.timing.lease <= input.gap_limit
         && availability_ok(input.gap, input.gap_limit)
         && input.rollout.valid();
 
     let drain_receipt = match &input.drain.evidence {
-        Some(DrainEvidence::Held(witness)) => witness.receipt(),
-        Some(DrainEvidence::DrainFirst(witness)) => format!(
-            "drain-before-release witness: held before launch/release={:?}/{:?}, original controllerPID={}, held release={:?}, old exit observed={:?}, successor healthy={:?}, post-drain authentication={:?}",
-            witness.before,
-            witness.before_release,
-            witness.controller_pid,
-            witness.release,
-            witness.old_exit,
-            witness.promotion,
-            witness.authenticated
-        ),
+        Some(witness) => witness.receipt(),
         None => "handoff witness absent".to_owned(),
     };
     let metrics = format!(
-        "ECS handover; protocol={:?}; drain elapsed={:?}, old leader before/after={}/{}, versions={:?}->{:?}, initial exit={:?} post exit={:?}, failed actions={}/{}, successful actions={}/{}, attempts={attempts}, reexecutions={}, workers={workers:?}, frozen in-flight={:?}, rpc calls={}/{}, rpc failures={}/{}, rpc retries={}/{}, execute/wait correlations={}/{}, warmcold_mints={}, raw probe failures={}, repeated raw probes after failures={}, bounded raw max gap={:?} (sampled, not zero-error client evidence), lease takeover={:?}, client promotion={:?}, old exit={}, final leader={}, total={:?}, {drain_receipt}, release apply offset={:?}, refresh={:?}, old_task_retired={}, rollout={:?}",
-        input.protocol,
+        "ECS handover; drain elapsed={:?}, old leader before/after={}/{}, versions={:?}->{:?}, initial exit={:?} post exit={:?}, failed actions={}/{}, successful actions={}/{}, attempts={attempts}, reexecutions={}, workers={workers:?}, frozen in-flight={:?}, rpc calls={}/{}, rpc failures={}/{}, rpc retries={}/{}, execute/wait correlations={}/{}, warmcold_mints={}, raw probe failures={}, repeated raw probes after failures={}, bounded raw max gap={:?} (sampled, not zero-error client evidence), lease takeover={:?}, client promotion={:?}, old exit={}, final leader={}, total={:?}, {drain_receipt}, release apply offset={:?}, refresh={:?}, old_task_retired={}, rollout={:?}",
         input.drain.elapsed,
         input.drain.old_leader_before,
         input.drain.old_leader_after,
@@ -1194,15 +1065,7 @@ pub(crate) fn rolling_upgrade<'a>(
     variant: &Variant,
     issuer: &'a TestIssuer,
 ) -> Result<Vec<Check>> {
-    #[cfg(target_os = "linux")]
-    let retirement = if std::env::var("GANG_E2E_N1_RETIREMENT").as_deref() == Ok("1") {
-        crate::n1_retirement::qualify(invocation, variant, issuer)?
-    } else {
-        Vec::new()
-    };
     let mut checks = run_upgrade(invocation, variant, issuer, Refresh::ReleaseUpgrade)?;
-    #[cfg(target_os = "linux")]
-    checks.extend(retirement);
     checks.extend(run_upgrade(
         invocation,
         variant,
@@ -1451,13 +1314,10 @@ impl Upgrade<'_> {
         let promotion = match promotion {
             Ok((next, retiring, timing, mut witness)) => {
                 continuity_observed = false;
-                let status = match retiring {
-                    Retirement::Pending(retiring) => self.cluster.finish_retire_within(
-                        &retiring,
-                        self.releases.candidate.controller.ecs_stop_timeout()?,
-                    ),
-                    Retirement::Completed(status) => Ok(status),
-                };
+                let status = self.cluster.finish_retire_within(
+                    &retiring,
+                    self.releases.candidate.controller.ecs_stop_timeout()?,
+                );
                 status.map(|status| {
                     witness.retired = true;
                     (next, status, timing, witness)
@@ -1754,11 +1614,6 @@ impl Upgrade<'_> {
         let leader = self.cluster.controller_is_leader(promotion.index)?;
         Ok(final_verdict(&VerdictInputs {
             mode: self.releases.mode,
-            protocol: if self.releases.mode == Refresh::ReleaseUpgrade {
-                self.releases.old_fixture.handoff_protocol
-            } else {
-                HandoffProtocol::ReleaseBeforeDrain
-            },
             initial_outcome: &initial.outcome,
             initial_evidence: &initial.evidence,
             initial_attempts: &initial.attempts,
@@ -2051,12 +1906,11 @@ mod tests {
                     client: Duration::ZERO,
                 },
                 mode: Refresh::Candidate,
-                protocol: HandoffProtocol::ReleaseBeforeDrain,
                 drain: &self.drain,
                 status: std::process::ExitStatus::from_raw(0),
                 leader: true,
                 gap_limit: Duration::from_secs(4),
-                old_version: "0.3.5",
+                old_version: "0.4.10",
                 candidate_version: "candidate",
                 elapsed: Duration::ZERO,
                 rollout: &self.rollout,
@@ -2180,7 +2034,7 @@ mod tests {
             elapsed: Duration::from_secs(8),
             old_leader_before: true,
             retired: true,
-            evidence: Some(DrainEvidence::Held(HeldDrainWitness {
+            evidence: Some(HeldDrainWitness {
                 started: Duration::from_millis(100),
                 finished: Duration::from_millis(111),
                 deadline: Duration::from_millis(8090),
@@ -2190,94 +2044,23 @@ mod tests {
                 before: state,
                 after: state,
                 owner_rechecked: true,
-            })),
+            }),
             release_started: Some(Duration::from_secs(9)),
             ..DrainWitness::default()
         }
     }
 
     fn held_evidence(drain: &mut DrainWitness) -> &mut HeldDrainWitness {
-        match drain.evidence.as_mut().expect("held witness") {
-            DrainEvidence::Held(witness) => witness,
-            DrainEvidence::DrainFirst(_) => panic!("expected held witness"),
-        }
-    }
-
-    fn drain_first() -> DrainWitness {
-        let state = HeldState {
-            build_unfinished: true,
-            hold_unreleased: true,
-            old_live: true,
-        };
-        DrainWitness {
-            old_leader_before: true,
-            retired: true,
-            release_started: Some(Duration::from_secs(1)),
-            evidence: Some(DrainEvidence::DrainFirst(DrainFirstWitness {
-                before: state,
-                before_release: state,
-                controller_pid: 42,
-                release: Duration::from_secs(1),
-                old_exit: Duration::from_secs(2),
-                promotion: Duration::from_secs(3),
-                authenticated: Duration::from_secs(4),
-            })),
-            ..DrainWitness::default()
-        }
-    }
-
-    #[test]
-    fn drain_first_requires_ordered_real_witness_and_matching_protocol() {
-        let fixture = VerdictFixture::new();
-        let mut input = fixture.inputs();
-        let drain = drain_first();
-        input.protocol = HandoffProtocol::DrainBeforeRelease;
-        input.drain = &drain;
-        assert!(final_verdict(&input).iter().all(Check::is_passed));
-        input.protocol = HandoffProtocol::ReleaseBeforeDrain;
-        assert!(final_verdict(&input).iter().any(Check::is_failure));
-        let mutations: [fn(&mut DrainFirstWitness); 6] = [
-            |w| w.before.old_live = false,
-            |w| w.before_release.hold_unreleased = false,
-            |w| w.controller_pid = 0,
-            |w| w.old_exit = Duration::ZERO,
-            |w| w.promotion = w.release,
-            |w| w.authenticated = w.old_exit,
-        ];
-        for mutate in mutations {
-            let mut drain = drain_first();
-            let Some(DrainEvidence::DrainFirst(witness)) = &mut drain.evidence else {
-                panic!("expected drain-first witness");
-            };
-            mutate(witness);
-            assert!(!drain_credentials_ok(
-                &drain,
-                HandoffProtocol::DrainBeforeRelease,
-                Duration::from_secs(4),
-            ));
-        }
+        drain.evidence.as_mut().expect("held witness")
     }
 
     #[test]
     fn every_ordinary_plain_refresh_requires_a_prepared_drain_witness() {
         let mut drain = credential_drain();
         let gap = Duration::from_secs(4);
-        assert!(drain_credentials_ok(
-            &drain,
-            HandoffProtocol::ReleaseBeforeDrain,
-            gap
-        ));
-        assert!(!drain_credentials_ok(
-            &drain,
-            HandoffProtocol::DrainBeforeRelease,
-            gap
-        ));
+        assert!(drain_credentials_ok(&drain, gap));
         drain.evidence = None;
-        assert!(!drain_credentials_ok(
-            &drain,
-            HandoffProtocol::ReleaseBeforeDrain,
-            gap
-        ));
+        assert!(!drain_credentials_ok(&drain, gap));
     }
 
     #[test]
@@ -2294,11 +2077,7 @@ mod tests {
         for mutate in mutations {
             let mut drain = credential_drain();
             mutate(held_evidence(&mut drain));
-            assert!(!drain_credentials_ok(
-                &drain,
-                HandoffProtocol::ReleaseBeforeDrain,
-                Duration::from_secs(4)
-            ));
+            assert!(!drain_credentials_ok(&drain, Duration::from_secs(4)));
         }
     }
 
@@ -2316,11 +2095,7 @@ mod tests {
         for mutate in mutations {
             let mut drain = credential_drain();
             mutate(held_evidence(&mut drain));
-            assert!(!drain_credentials_ok(
-                &drain,
-                HandoffProtocol::ReleaseBeforeDrain,
-                Duration::from_secs(4)
-            ));
+            assert!(!drain_credentials_ok(&drain, Duration::from_secs(4)));
         }
     }
 
@@ -2329,23 +2104,11 @@ mod tests {
         let mut drain = credential_drain();
         let gap = Duration::from_secs(4);
         drain.elapsed = Duration::ZERO;
-        assert!(drain_credentials_ok(
-            &drain,
-            HandoffProtocol::ReleaseBeforeDrain,
-            gap
-        ));
+        assert!(drain_credentials_ok(&drain, gap));
         drain.release_started = None;
-        assert!(!drain_credentials_ok(
-            &drain,
-            HandoffProtocol::ReleaseBeforeDrain,
-            gap
-        ));
+        assert!(!drain_credentials_ok(&drain, gap));
         drain.release_started = Some(Duration::from_millis(111));
-        assert!(!drain_credentials_ok(
-            &drain,
-            HandoffProtocol::ReleaseBeforeDrain,
-            gap
-        ));
+        assert!(!drain_credentials_ok(&drain, gap));
         assert!(remaining_budget(Instant::now(), Duration::ZERO).is_err());
     }
 }

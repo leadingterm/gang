@@ -1,8 +1,8 @@
 //! Stable, bounded v1 learned-history codec and key hashing.
 //!
 //! Produces v1 persistence records (`[VERSION=1][window_secs u64 BE][Snapshot::encode()]`) and
-//! `SHA-256` keys (`gang-learned-history-key-v1\0`) byte-for-byte identical to the `NativeLink`
-//! adapter so restarts and handovers preserve learned state seamlessly.
+//! `SHA-256` keys (`gang-learned-history-key-v1\0`) that stay byte-for-byte stable so restarts and
+//! handovers preserve learned state.
 
 use std::num::NonZeroUsize;
 

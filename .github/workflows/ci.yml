@@ -226,11 +226,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/e2e"
           cp $(bazel cquery --output=files //crates/gang-e2e:bundle) "$RUNNER_TEMP/e2e/"
           files=$(jq -er '
-            if .v035 == {"binary":"gang-v035","fixture":"deployment-v035.json"} then
-              [.previous.binary, .previous.fixture, .n1.binary, .n1.fixture, .v035.binary, .v035.fixture, .candidate_fixture] |
-              if all(.[]; if type == "string" then test("^[A-Za-z0-9][A-Za-z0-9._-]*$") else false end)
-              then .[] else error("invalid upgrade bundle manifest") end
-            else error("invalid v035 upgrade pair") end
+            [.n1.binary, .n1.fixture, .candidate_fixture] |
+            if all(.[]; if type == "string" then test("^[A-Za-z0-9][A-Za-z0-9._-]*$") else false end)
+            then .[] else error("invalid upgrade bundle manifest") end
           ' "$RUNNER_TEMP/e2e/upgrade-inputs.json")
           readarray -t files <<< "$files"
           for file in "${files[@]}"; do
@@ -351,11 +349,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/e2e"
           cp $(bazel cquery --output=files //crates/gang-e2e:bundle) "$RUNNER_TEMP/e2e/"
           files=$(jq -er '
-            if .v035 == {"binary":"gang-v035","fixture":"deployment-v035.json"} then
-              [.previous.binary, .previous.fixture, .n1.binary, .n1.fixture, .v035.binary, .v035.fixture, .candidate_fixture] |
-              if all(.[]; if type == "string" then test("^[A-Za-z0-9][A-Za-z0-9._-]*$") else false end)
-              then .[] else error("invalid upgrade bundle manifest") end
-            else error("invalid v035 upgrade pair") end
+            [.n1.binary, .n1.fixture, .candidate_fixture] |
+            if all(.[]; if type == "string" then test("^[A-Za-z0-9][A-Za-z0-9._-]*$") else false end)
+            then .[] else error("invalid upgrade bundle manifest") end
           ' "$RUNNER_TEMP/e2e/upgrade-inputs.json")
           readarray -t files <<< "$files"
           for file in "${files[@]}"; do
@@ -466,7 +462,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        previous: [v035, n1]
+        previous: [n1]
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
@@ -476,7 +472,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/run-e2e
         with:
-          args: --previous-pair ${{ matrix.previous }} --gate 2 --scenario rolling-upgrade
+          args: --previous-pair ${{ matrix.previous }} --gate 2 --scenario n1-retirement
 
   release-validation:
     # macOS remains advisory and is not a release prerequisite.

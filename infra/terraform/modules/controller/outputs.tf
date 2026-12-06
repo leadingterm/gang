@@ -39,9 +39,8 @@ output "service_name" {
 }
 
 output "allows_worker_generation" {
-  description = "Normal applies must converge the controller before worker generations change. The targeted legacy worker preparation phase has no ECS service yet."
-  value = var.ecs_migration_phase == "prepare_workers" ? true : local.service_shape ? (
-    var.ecs_migration_phase == null &&
+  description = "Normal applies must converge the controller before worker generations change."
+  value = local.service_shape ? (
     aws_ecs_service.controller[0].task_definition == aws_ecs_task_definition.controller[0].arn
   ) : aws_volume_attachment.state[0].instance_id == aws_instance.this[0].id
 }

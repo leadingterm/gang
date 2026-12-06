@@ -113,8 +113,8 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
       | (if $id == "e2e-gate-1-shards" then "--gate 1" else "--gate 2 --additions" end) as $selection
       | require([.steps[]? | select(.uses == "./.github/actions/run-e2e") | .with.args] == [$selection + " --shard ${{ matrix.shard }}/${{ strategy.job-total }}"]; "incorrect E2E selection"))
   | $jobs[$upgrades]
-  | require(deps == ["linux-x86_64-bundle"] and .strategy == {"fail-fast":false,"matrix":{"previous":["v035","n1"]}}; "published upgrades must run both prior releases from the x86 bundle")
-  | require([.steps[]? | select(.uses == "./.github/actions/run-e2e") | .with.args] == ["--previous-pair ${{ matrix.previous }} --gate 2 --scenario rolling-upgrade"]; "published upgrades must run the rolling scenario with each selected pair")
+  | require(deps == ["linux-x86_64-bundle"] and .strategy == {"fail-fast":false,"matrix":{"previous":["n1"]}}; "published upgrades must run the N-1 release from the x86 bundle")
+  | require([.steps[]? | select(.uses == "./.github/actions/run-e2e") | .with.args] == ["--previous-pair ${{ matrix.previous }} --gate 2 --scenario n1-retirement"]; "published upgrades must run only the N-1 retirement scenario with each selected pair")
   | $jobs["linux-x86_64-shards"]
   | require(.strategy.matrix == {"shard":[1,2,3,4]}; "x86 must run four shards")
   | require([.steps[]? | select(.uses == "./.github/actions/save-bazel-cache") | select(.with.mode == "export" and .with.shard == "x86-${{ matrix.shard }}")] | length == 1; "x86 shards must export working sets")

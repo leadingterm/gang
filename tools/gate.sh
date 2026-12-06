@@ -28,7 +28,7 @@ selections=$(yq -o=json '.jobs' .github/workflows/ci.yml | jq -er '
   | .["e2e-published-upgrades"].strategy.matrix.previous as $previous
   | [($jobs | shards("e2e-gate-1-shards") | "--gate 1 --shard \(.)"),
      ($jobs | shards("e2e-gate-2-shards") | "--gate 2 --additions --shard \(.)"),
-     ($previous[] | "--previous-pair \(.) --gate 2 --scenario rolling-upgrade")]
+     ($previous[] | "--previous-pair \(.) --gate 2 --scenario n1-retirement")]
   | .[]
 ')
 if (($# == 1)); then
