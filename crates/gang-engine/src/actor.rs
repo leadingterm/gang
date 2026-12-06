@@ -39,8 +39,8 @@ use gang_spi::{
     WorkerRetirementPath,
 };
 use gang_types::{
-    ActionResources, AttemptId, Bytes, CpuWeight, Digest, Ec2InstanceArn, Identity, InstanceId,
-    NonZeroDuration, OperationId, OperationName, WorkerId,
+    ActionResources, AttemptId, Bytes, CpuWeight, Digest, Ec2InstanceArn, FleetProperties,
+    Identity, InstanceId, NonZeroDuration, OperationId, OperationName, WorkerId,
 };
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
@@ -618,6 +618,10 @@ struct OperationShellMeta {
     inline: Option<InlineActionPayload>,
     timeout: Option<Duration>,
     attribution: Option<OperationAttribution>,
+    /// Wall-clock start of the queue phase of the attempt being recorded. Effects are applied
+    /// after the scheduler has already requeued the operation, so the scheduler's `queued_at`
+    /// can be newer than the attempt's queue entry; this advances only when the matching
+    /// queue-entry notification is applied.
     last_queued_at: Timestamp,
 }
 
@@ -820,6 +824,15 @@ impl<C: Clock> ControllerActor<C> {
         inboxes: ActorInboxes,
     ) -> Self {
         let meter = opentelemetry::global::meter("gang.scheduler");
+        let queue_metrics = QueueMetrics::new(
+            &meter,
+            scheduler
+                .capacity()
+                .current()
+                .fleets()
+                .iter()
+                .map(FleetProperties::name),
+        );
         let actions = &scheduler.policy().actions;
         let terminal_operations = RetainedOperations::new(
             actions.retained_operations_memory_budget.get().as_usize(),
@@ -885,7 +898,7 @@ impl<C: Clock> ControllerActor<C> {
                 .with_unit("s")
                 .build(),
             next_headroom_sample: None,
-            queue_metrics: QueueMetrics::new(&meter),
+            queue_metrics,
             next_queue_sample: None,
             effect_scratch: Effects::with_capacity(64),
             terminal_cleanup: Vec::new(),
@@ -1941,16 +1954,16 @@ impl<C: Clock> ControllerActor<C> {
         operation: OperationKey,
         priority: i32,
     ) {
-        let (Some(worker), Some(meta)) = (
+        let (Some(worker), Some(operation)) = (
             self.scheduler.workers().get(worker),
-            self.op_meta.get(&operation),
+            self.scheduler.operations().get(operation),
         ) else {
             return;
         };
         self.queue_metrics.record_wait(
-            worker.fleet_name.as_str(),
+            worker.fleet,
             gang_scheduler::PriorityTier::from_priority(priority),
-            now.wall.saturating_duration_since(meta.last_queued_at),
+            now.tick.saturating_duration_since(operation.queued_at.tick),
         );
     }
 
@@ -3208,7 +3221,15 @@ mod tests {
     }
 
     fn probed(actor: &mut ControllerActor<TestClock>) -> Probe {
-        let (probe, metrics) = Probe::new();
+        let (probe, metrics) = Probe::new(
+            actor
+                .scheduler
+                .capacity()
+                .current()
+                .fleets()
+                .iter()
+                .map(FleetProperties::name),
+        );
         actor.queue_metrics = metrics;
         probe
     }
