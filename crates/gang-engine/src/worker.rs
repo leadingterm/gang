@@ -39,7 +39,6 @@ use gang_types::{NonZeroBytes, NonZeroDuration};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Meter;
 use parking_lot::Mutex;
-use prost::Message as _;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tonic::transport::Channel;
@@ -1819,6 +1818,8 @@ where
     A: ActionStore,
     K: Clock + Clone + 'static,
 {
+    use prost::Message as _;
+
     let drain_start = runtime.clock.monotonic();
     let finished = tokio::select! {
         biased;
