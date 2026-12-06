@@ -906,6 +906,39 @@ run "cpu_settings_render_only_overrides" {
   }
 }
 
+run "cpu_sustained_window_renders_verbatim" {
+  command = plan
+
+  variables {
+    gang_settings = { cpu = { sustained_window = "20s" } }
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "[actions.cpu]\nsustained_window = \"20s\"")
+    error_message = "A configured sustained CPU window must render in [actions.cpu]."
+  }
+}
+
+run "rejects_zero_cpu_sustained_window" {
+  command = plan
+
+  variables {
+    gang_settings = { cpu = { sustained_window = "0s" } }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
+run "rejects_malformed_cpu_sustained_window" {
+  command = plan
+
+  variables {
+    gang_settings = { cpu = { sustained_window = "ten seconds" } }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
 run "renders_gang_settings_override" {
   command = plan
 
