@@ -132,6 +132,10 @@ impl Backfill<'_> {
         ))
     }
 
+    /// Projects when `head` fits `worker` from learned attempt durations and outstanding lease
+    /// deadlines, or `None` when an attempt the head waits for has no duration history.
+    ///
+    /// This is the shadow of a hold's speculative leases and the ranking of its pin.
     pub(crate) fn projected_start(
         &mut self,
         operations: &Operations,
