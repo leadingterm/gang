@@ -20,7 +20,7 @@ use gang_spi::PortError;
 
 use crate::errors::AwsError;
 use crate::s3_store::{MultipartAbortGuard, S3Backend, complete_multipart};
-use crate::upload_budget::{Reservation, UploadBudget};
+use crate::upload_budget::{MAX_ETAG_BYTES, Reservation, UploadBudget};
 use gang_clock::Timestamp;
 
 /// A part's buffer, of the part's full size and zeroed (so it costs nothing until it is written),
@@ -384,9 +384,20 @@ async fn upload_part(
         .send()
         .await
         .map_err(|err| PortError::from(AwsError::from(call_error("UploadPart", err))))?;
+    let e_tag = output.e_tag();
+    if let Some(tag) = e_tag
+        && tag.len() > MAX_ETAG_BYTES
+    {
+        return Err(AwsError::OversizedEntityTag {
+            operation: "UploadPart",
+            length: tag.len(),
+            maximum: MAX_ETAG_BYTES,
+        }
+        .into());
+    }
     let part = CompletedPart::builder()
         .part_number(part_number)
-        .set_e_tag(output.e_tag().map(str::to_owned))
+        .set_e_tag(e_tag.map(str::to_owned))
         .build();
     Ok((part, share))
 }

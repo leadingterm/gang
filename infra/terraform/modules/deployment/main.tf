@@ -121,8 +121,9 @@ locals {
   # The largest share one S3 upload asks for at once, as the controller computes it when it parses
   # [cache.s3.tuning] (S3Tuning::minimum_upload_buffer_bytes): content-defined chunks, with the
   # chunker, the chunks awaiting upload with their zstd copies and contexts, and the bookkeeping of
-  # a manifest of the most entries, or a sampled compressed upload, its sample, first part and
-  # streaming compressor. The constants are pinned to the Rust ones by tests.
+  # a manifest of the most entries; or a blob in parts, with its sample, streaming compressor, two
+  # parts and the list of completed parts; or a small blob, with its collection buffer. The constants
+  # are pinned to the Rust ones by tests.
   upload_limits        = local.memory_defaults.upload
   single_put_max       = var.s3_cache_tuning.single_put_max == null ? local.memory_defaults.single_put_max : local.size_bytes[var.s3_cache_tuning.single_put_max]
   upload_queued_chunks = coalesce(var.s3_cache_tuning.multipart_max_concurrent_uploads, local.memory_defaults.multipart_max_concurrent_uploads) + 1

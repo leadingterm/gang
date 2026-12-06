@@ -1127,7 +1127,7 @@ impl S3ContentStore {
                 compressed: true,
                 part_size,
                 max_in_flight: self.max_parts_in_flight(),
-                max_parts: sizes.part_list(digest.size(), true).0,
+                max_parts: usize_from(sizes.sampled_parts(digest.size())),
                 whole_up_to: usize_from(sizes.single_put_max),
             },
             PartBuffer::new(first, part_size),
@@ -1172,7 +1172,7 @@ impl S3ContentStore {
                 compressed: false,
                 part_size,
                 max_in_flight: self.max_parts_in_flight(),
-                max_parts: sizes.part_list(digest.size(), true).0,
+                max_parts: usize_from(sizes.sampled_parts(digest.size())),
                 whole_up_to: 0,
             },
             PartBuffer::new(first, part_size),
@@ -1204,23 +1204,19 @@ impl S3ContentStore {
         body: BlobStream,
     ) -> Result<Option<Timestamp>, PortError> {
         let sizes = self.backend.sizes;
-        let [part, _, list] = sizes.multipart_shares(digest.size());
-        self.backend.uploads.fit(UploadSizes::total([part, list]))?;
+        let shares = sizes.multipart_shares(digest.size());
         let budget = &self.backend.uploads;
-        let (first, spare, _list_share) = if budget
-            .fit(UploadSizes::total(sizes.multipart_shares(digest.size())))
-            .is_ok()
-        {
-            let [first, second, list] = budget
-                .reserve_shares(sizes.multipart_shares(digest.size()))
-                .await?;
+        // Two parts when the budget holds them, else one: the list and the part being filled.
+        let (first, spare, _list_share) = if budget.fit(UploadSizes::total(shares)).is_ok() {
+            let [first, second, list] = budget.reserve_shares(shares).await?;
             (first, vec![second], list)
         } else {
+            let [part, _, list] = shares;
             let [first, list] = budget.reserve_shares([part, list]).await?;
             (first, Vec::new(), list)
         };
         let mut input = verify_identity_stream(digest, body.chunks).chunks;
-        let part_size = usize_from(part);
+        let part_size = usize_from(sizes.part_size(digest.size(), false));
         let mut sink = PartSink::new(
             Arc::clone(&self.backend),
             PartPlan {
@@ -1228,7 +1224,7 @@ impl S3ContentStore {
                 compressed: false,
                 part_size,
                 max_in_flight: self.max_parts_in_flight(),
-                max_parts: sizes.part_list(digest.size(), false).0,
+                max_parts: usize_from(sizes.parts(digest.size(), false)),
                 whole_up_to: 0,
             },
             PartBuffer::new(first, part_size),
@@ -2689,6 +2685,8 @@ mod tests {
         in_flight_parts: usize,
         max_concurrent_parts: usize,
         part_delay: Duration,
+        /// The length of the entity tag the fake returns for a part, when it is not its default.
+        part_etag_length: Option<usize>,
         /// What the fake keeps of the parts uploaded.
         part_retention: PartRetention,
         complete_multipart_requests: usize,
@@ -2737,6 +2735,7 @@ mod tests {
                 in_flight_parts: 0,
                 max_concurrent_parts: 0,
                 part_delay: Duration::ZERO,
+                part_etag_length: None,
                 part_retention: PartRetention::Keep,
                 complete_multipart_requests: 0,
                 abort_multipart_requests: 0,
@@ -3305,13 +3304,13 @@ mod tests {
             tokio::time::sleep(part_delay).await;
         }
         let response = store_put(&bucket, &key, &uri, &headers, &state, &body);
-        if is_part {
-            state.lock().in_flight_parts -= 1;
-        }
         let gate = state.lock().put_gate.clone();
         if let Some((started, release)) = gate {
             started.notify_one();
             release.notified().await;
+        }
+        if is_part {
+            state.lock().in_flight_parts -= 1;
         }
         response
     }
@@ -3348,7 +3347,11 @@ mod tests {
             };
             upload.parts.insert(part_number, kept);
             let mut headers = HeaderMap::new();
-            if let Ok(val) = HeaderValue::from_str(&format!("\"part-{part_number}\"")) {
+            let etag = match guard.part_etag_length {
+                Some(length) => format!("\"{}\"", "e".repeat(length.saturating_sub(2))),
+                None => format!("\"part-{part_number}\""),
+            };
+            if let Ok(val) = HeaderValue::from_str(&etag) {
                 headers.insert(header::ETAG, val);
             }
             return (StatusCode::OK, headers).into_response();
@@ -5517,9 +5520,10 @@ mod tests {
 
     const MIB_BYTES: u64 = 1024 * 1024;
 
-    /// What the list of `parts` completed parts is charged: 384 B each, in whole KiB.
+    /// What the list of `parts` completed parts is charged: 418 B each (a 272 B `CompletedPart`,
+    /// a 130 B entity tag at its longest and 16 B of allocator), in whole KiB.
     fn list_of(parts: u64) -> u64 {
-        (parts * 384).div_ceil(1024) * 1024
+        (parts * 418).div_ceil(1024) * 1024
     }
 
     /// A single request holds the blob and, when compressing, the zstd copy and context: the bound
@@ -5682,8 +5686,9 @@ mod tests {
 
     /// An upload's parts are charged when it starts, not when they are sent. Seven uploads each
     /// stall in the middle of their first part; the budget funds six uploads of two 5 MiB parts
-    /// and a list, so six hold it and the seventh waits, holding nothing. A charge taken only
-    /// when a part is sent would leave the whole budget free here.
+    /// and a list, so six hold it. The seventh is queued: the budget hands it the permits that
+    /// come free, but it holds no memory and does not start. A charge taken only when a part is
+    /// sent would leave the whole budget free here.
     #[tokio::test]
     async fn parts_take_their_budget_when_assembly_begins() -> TestResult {
         const UPLOADS: u8 = 7;
@@ -5703,8 +5708,8 @@ mod tests {
         }
         let mut all = Box::pin(futures::future::join_all(writes));
 
-        // The seventh waits at the budget, which hands it what is free as it comes, so only six
-        // uploads have begun.
+        // The seventh is queued, receiving the permits that are free, so the budget reads empty
+        // while only six uploads have begun.
         drive_until(&mut all, || {
             fake.state.lock().create_multipart_requests == 6
                 && content.backend.uploads.available() == 0
@@ -5820,6 +5825,11 @@ mod tests {
         drop(feed);
         tokio::time::timeout(Duration::from_mins(1), write).await??;
         assert_eq!(fake.state.lock().upload_part_requests, 5);
+        assert_eq!(
+            fake.state.lock().max_concurrent_parts,
+            3,
+            "the parts in flight reach the concurrency and no more"
+        );
         assert_eq!(content.backend.uploads.available(), idle);
         Ok(())
     }
@@ -5873,7 +5883,7 @@ mod tests {
         }
         assert!(
             (1..=8).contains(&over),
-            "found no frame {over} B over a part"
+            "no frame was found 1 to 8 B over a part: the closest is {over} B over"
         );
         let mut bytes = vec![0_u8; 5 * MIB_];
         bytes.extend_from_slice(&all_noise[..noise_len]);
@@ -5897,6 +5907,38 @@ mod tests {
             .collect()
             .await?;
         assert!(read_back == payload, "the blob must read back whole");
+        Ok(())
+    }
+
+    /// The list of completed parts is charged at the longest entity tag a part may have, and a
+    /// longer one is refused, so the charge is a bound on every endpoint: a tag of the longest
+    /// length is taken, one byte more is a retryable error and the upload is aborted.
+    #[tokio::test]
+    async fn an_entity_tag_longer_than_the_charged_maximum_is_refused() -> TestResult {
+        use crate::upload_budget::MAX_ETAG_BYTES;
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, clock, json!({"tuning": upload_tuning(json!({}))})).await?;
+        let content = cache.s3_content_store();
+        let payload = noise(12 * 1024 * 1024);
+        let digest = Digest::from_bytes(&payload);
+
+        fake.state.lock().part_etag_length = Some(MAX_ETAG_BYTES);
+        content
+            .write(digest, BlobStream::from_bytes(payload.clone()))
+            .await?;
+
+        fake.state.lock().part_etag_length = Some(MAX_ETAG_BYTES + 1);
+        let error = content
+            .write(digest, BlobStream::from_bytes(payload))
+            .await
+            .err()
+            .ok_or("an oversized entity tag must be refused")?;
+        assert!(
+            matches!(error, PortError::Unavailable(_)),
+            "retryable, as the error classification says: {error:?}"
+        );
+        assert_eq!(content.backend.uploads.available(), UPLOAD_BUDGET);
         Ok(())
     }
 

@@ -571,7 +571,7 @@ run "rejects_an_upload_buffer_one_byte_below_the_largest_sampled_upload" {
     hostname         = "gang.example.com"
     load_balancer    = {}
     nat_mode         = "per_az"
-    s3_cache_tuning  = { single_put_max = "64MiB", upload_buffer_bytes = "209885183B" }
+    s3_cache_tuning  = { single_put_max = "64MiB", upload_buffer_bytes = "210226175B" }
   }
   expect_failures = [terraform_data.input_checks]
 }
@@ -584,7 +584,35 @@ run "accepts_an_upload_buffer_that_exactly_funds_the_largest_sampled_upload" {
     hostname         = "gang.example.com"
     load_balancer    = {}
     nat_mode         = "per_az"
-    s3_cache_tuning  = { single_put_max = "64MiB", upload_buffer_bytes = "209885184B" }
+    s3_cache_tuning  = { single_put_max = "64MiB", upload_buffer_bytes = "210226176B" }
+  }
+}
+
+# `single_put_max` of 67108865 B is not a whole number of 1 KiB units: the module rounds the
+# sample's share, the compressed part and the list up, as the controller does. Without the rounding
+# the requirement would be 210225189 B, 4059 bytes below.
+run "rejects_an_upload_buffer_one_byte_below_an_unaligned_sampled_upload" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { single_put_max = "67108865B", upload_buffer_bytes = "210229247B" }
+  }
+  expect_failures = [terraform_data.input_checks]
+}
+
+run "accepts_an_upload_buffer_that_exactly_funds_an_unaligned_sampled_upload" {
+  command = plan
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_tuning  = { single_put_max = "67108865B", upload_buffer_bytes = "210229248B" }
   }
 }
 

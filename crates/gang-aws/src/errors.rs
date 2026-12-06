@@ -59,6 +59,18 @@ pub enum AwsError {
         /// The response content that is missing or unexpected.
         what: &'static str,
     },
+    /// A part's entity tag is longer than any endpoint documents, so the list of completed parts
+    /// could outgrow what it is charged.
+    #[error("{operation} returned an entity tag of {length} bytes, above the {maximum} accepted")]
+    #[failure(unavailable)]
+    OversizedEntityTag {
+        /// The AWS operation whose response carried it.
+        operation: &'static str,
+        /// The length of the entity tag.
+        length: usize,
+        /// The longest entity tag accepted.
+        maximum: usize,
+    },
     /// Publication requires a successful load or reconciliation of the snapshot version.
     #[error("existence snapshot version is unknown")]
     SnapshotVersionUnknown,

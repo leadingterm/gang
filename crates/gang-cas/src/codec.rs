@@ -287,7 +287,7 @@ impl ZstdCompressor {
     /// Returns [`PortError::Backend`] if the encoder fails.
     pub fn compress(&mut self, input: &mut &[u8], output: &mut [u8]) -> Result<usize, PortError> {
         let mut in_buf = InBuffer::around(input);
-        let mut out_buf = zstd::zstd_safe::OutBuffer::around(output);
+        let mut out_buf = OutBuffer::around(output);
         while in_buf.pos() < input.len() && out_buf.pos() < out_buf.capacity() {
             self.context
                 .compress_stream2(
@@ -310,7 +310,7 @@ impl ZstdCompressor {
     ///
     /// Returns [`PortError::Backend`] if the encoder fails.
     pub fn finish(&mut self, output: &mut [u8]) -> Result<(usize, bool), PortError> {
-        let mut out_buf = zstd::zstd_safe::OutBuffer::around(output);
+        let mut out_buf = OutBuffer::around(output);
         let mut nothing = InBuffer::around(&[]);
         let remaining = self
             .context

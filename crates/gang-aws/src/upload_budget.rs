@@ -46,9 +46,20 @@ const MANIFEST_VEC_ENTRY_BYTES: u64 = 40;
 /// Bytes of one `HashSet<Digest>` bucket: a digest and a control byte.
 const UNIQUE_SET_BUCKET_BYTES: u64 = 40 + 1;
 
+/// The longest entity tag of a part this controller takes. AWS returns 34 characters (a quoted MD5
+/// digest); S3-compatible servers return the same or a little more, and nothing documented
+/// returns more than a quoted SHA-512 hex digest, 130 characters. A longer one is a malformed
+/// response, which makes the charge below a bound on every endpoint.
+pub(crate) const MAX_ETAG_BYTES: usize = 130;
+
+/// What the allocator adds to a small allocation.
+const ALLOCATION_OVERHEAD_BYTES: usize = 16;
+
 /// What one entry of the list of completed parts holds: the `CompletedPart`, and the entity tag
-/// S3 returns. Pinned by a test against the size of a `CompletedPart`.
-pub(crate) const COMPLETED_PART_BYTES: u64 = 384;
+/// S3 returns, at its longest.
+pub(crate) const COMPLETED_PART_BYTES: u64 = (size_of::<aws_sdk_s3::types::CompletedPart>()
+    + MAX_ETAG_BYTES
+    + ALLOCATION_OVERHEAD_BYTES) as u64;
 
 /// Bytes of one bucket of the chunk freshness map: a digest, two optional timestamps and a
 /// control byte.
@@ -115,7 +126,7 @@ impl UploadBudget {
         &self,
         sizes: [u64; N],
     ) -> Result<[Reservation; N], PortError> {
-        let units = sizes.map(|bytes| bytes.div_ceil(BUDGET_UNIT));
+        let units = sizes.map(|bytes| whole_units(bytes) / BUDGET_UNIT);
         let total = units
             .iter()
             .fold(0_u64, |sum, each| sum.saturating_add(*each));
@@ -125,12 +136,7 @@ impl UploadBudget {
             .map_err(PortError::backend)?;
         let mut shares = Vec::with_capacity(N);
         for each in units {
-            let units = usize::try_from(each).unwrap_or(usize::MAX);
-            let share = if shares.len() + 1 == N {
-                permit.split(permit.num_permits())
-            } else {
-                permit.split(units)
-            };
+            let share = permit.split(usize::try_from(each).unwrap_or(usize::MAX));
             shares.push(Reservation {
                 _permit: share.ok_or_else(share_mismatch)?,
             });
@@ -301,22 +307,31 @@ impl UploadSizes {
         )
     }
 
-    /// The list of completed parts of an upload of `size` bytes, allocated for the most parts it
-    /// has: S3 takes at most `MAX_MULTIPART_PARTS`.
-    pub(crate) fn part_list(self, size: u64, compressed: bool) -> (usize, u64) {
+    /// The most parts an upload of `size` bytes has: S3 takes at most `MAX_MULTIPART_PARTS`.
+    pub(crate) fn parts(self, size: u64, compressed: bool) -> u64 {
         let part = self.part_size(size, compressed).max(1);
         let encoded = if compressed { zstd_bound(size) } else { size };
-        let parts = encoded.div_ceil(part).clamp(1, MAX_MULTIPART_PARTS);
-        (
-            usize::try_from(parts).unwrap_or(usize::MAX),
-            parts.saturating_mul(COMPLETED_PART_BYTES),
-        )
+        encoded.div_ceil(part).clamp(1, MAX_MULTIPART_PARTS)
+    }
+
+    /// The most parts a sampled upload of `size` bytes has, whether its sample compresses (its
+    /// parts are compressed, and fewer) or not (they are plain, and may be one more).
+    pub(crate) fn sampled_parts(self, size: u64) -> u64 {
+        self.parts(size, false).max(self.parts(size, true))
+    }
+
+    /// What the list of `parts` completed parts is charged.
+    pub(crate) const fn part_list(parts: u64) -> u64 {
+        parts.saturating_mul(COMPLETED_PART_BYTES)
     }
 
     /// The shares of a blob of `size` bytes uploaded in parts as it is: the part being filled,
     /// the part being sent, and the list of completed parts.
     pub(crate) fn multipart_shares(self, size: u64) -> [u64; 3] {
-        Self::multipart_shares_of(self.part_size(size, false), self.part_list(size, false).1)
+        Self::multipart_shares_of(
+            self.part_size(size, false),
+            Self::part_list(self.parts(size, false)),
+        )
     }
 
     fn multipart_shares_of(part: u64, list: u64) -> [u64; 3] {
@@ -332,9 +347,12 @@ impl UploadSizes {
     /// parts and the compressor will hold, because `single_put_max` is at least 5 MiB. The
     /// sample's share is released once it is compressed, and the rest is the upload's for good:
     /// the upload never waits for budget again. If the sample does not compress, the parts are
-    /// plain and no larger than these.
+    /// plain, no larger than these and possibly one more in number, which the list allows for.
     pub(crate) fn sampled_shares(self, size: u64) -> [u64; 5] {
-        self.sampled_shares_of(self.part_size(size, true), self.part_list(size, true).1)
+        self.sampled_shares_of(
+            self.part_size(size, true),
+            Self::part_list(self.sampled_parts(size)),
+        )
     }
 
     fn sampled_shares_of(self, part: u64, list: u64) -> [u64; 5] {
@@ -358,7 +376,7 @@ impl UploadSizes {
         // The blob of the most parts whose plain parts are `single_put_max`: its compressed parts
         // are what zstd can make of `10 000 x single_put_max` bytes at worst, divided by 10 000.
         let capped = self.single_put_max.saturating_mul(MAX_MULTIPART_PARTS);
-        let list = whole_units(MAX_MULTIPART_PARTS.saturating_mul(COMPLETED_PART_BYTES));
+        let list = whole_units(Self::part_list(MAX_MULTIPART_PARTS));
         self.chunked(u64::MAX)
             .max(Self::total(
                 self.sampled_shares_of(self.part_size(capped, true), list),
@@ -490,9 +508,9 @@ mod tests {
                 let part = sizes.part_size(size, compressed);
                 assert_eq!(part % BUDGET_UNIT, 0, "{size} {compressed}");
                 assert!(part > 5 * MIB, "at least `single_put_max`: {part}");
-                let (parts, list) = sizes.part_list(size, compressed);
+                let parts = sizes.parts(size, compressed);
                 assert!(parts <= 10_000, "{parts}");
-                assert_eq!(list, parts as u64 * COMPLETED_PART_BYTES);
+                assert_eq!(UploadSizes::part_list(parts), parts * COMPLETED_PART_BYTES);
             }
         }
         // 52 300 000 000 B compress to at most 52 504 296 875 B: 5 250 430 B a part, 5 128 units.
@@ -545,15 +563,40 @@ mod tests {
         }
     }
 
+    /// A blob whose plain parts are as many as S3 allows and whose compressed parts are fewer: the
+    /// sampled upload, which cannot know which it will be, sizes its list for the larger count.
     #[test]
-    fn a_completed_part_is_within_what_is_charged_for_it() {
-        // A `CompletedPart` is 272 B, and the entity tag S3 returns, 34 characters, is in an
-        // allocation of 48.
-        let held = size_of::<aws_sdk_s3::types::CompletedPart>() as u64 + 64;
+    fn the_list_of_a_sampled_upload_allows_for_plain_parts_too() {
+        let sizes = UploadSizes {
+            single_put_max: 5 * MIB,
+            concurrency: 10,
+            compressed: true,
+        };
+        let size = 52_439_040_000;
+        assert_eq!(sizes.parts(size, false), 10_000);
         assert!(
-            held <= COMPLETED_PART_BYTES,
-            "a completed part holds {held} B"
+            sizes.parts(size, true) < 10_000,
+            "{}",
+            sizes.parts(size, true)
         );
+        assert_eq!(sizes.sampled_parts(size), 10_000);
+        let [.., list] = sizes.sampled_shares(size);
+        assert_eq!(list, 10_000 * COMPLETED_PART_BYTES);
+    }
+
+    /// What a completed part is charged is derived from the types, with the entity tag at the
+    /// longest the controller takes.
+    #[test]
+    fn what_a_completed_part_is_charged_is_derived_from_its_parts() {
+        let derived = size_of::<aws_sdk_s3::types::CompletedPart>()
+            + MAX_ETAG_BYTES
+            + ALLOCATION_OVERHEAD_BYTES;
+        assert_eq!(
+            COMPLETED_PART_BYTES,
+            u64::try_from(derived).unwrap_or(u64::MAX)
+        );
+        // The entity tag of AWS, a quoted MD5 digest, is within it.
+        const { assert!(34 <= MAX_ETAG_BYTES) };
     }
 
     /// Values worked out by hand from the sizes of the structures, independent of the code.
