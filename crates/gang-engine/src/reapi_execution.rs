@@ -2290,6 +2290,379 @@ mod tests {
         h.task.await.expect("actor joined");
     }
 
+    type OperationStream = futures::stream::BoxStream<
+        'static,
+        Result<gang_reapi::google::longrunning::Operation, tonic::Status>,
+    >;
+
+    /// How an action that three streams watch ends.
+    #[derive(Clone, Copy, Debug)]
+    enum Ending {
+        Completed,
+        Cancelled,
+        DeadlineExceeded,
+    }
+
+    impl Ending {
+        /// The `google.rpc.Code` every stream must report.
+        fn code(self) -> RpcCode {
+            match self {
+                Self::Completed => RpcCode::Ok,
+                Self::Cancelled => RpcCode::Cancelled,
+                Self::DeadlineExceeded => RpcCode::DeadlineExceeded,
+            }
+        }
+    }
+
+    /// The code a finished operation carries, whether as an `ExecuteResponse` status or as an
+    /// operation error.
+    fn terminal_code(op: &gang_reapi::google::longrunning::Operation) -> i32 {
+        match op.result.as_ref().expect("a done operation has a result") {
+            operation::Result::Response(_) => decode_response(op).status.expect("status").code,
+            operation::Result::Error(status) => status.code,
+        }
+    }
+
+    /// Drains `stream` to its end under a hard deadline and returns what it yielded.
+    ///
+    /// The runtime clock is paused, so a stream that never ends fails here deterministically
+    /// instead of hanging.
+    async fn drain_to_end(
+        stream: &mut OperationStream,
+    ) -> Vec<gang_reapi::google::longrunning::Operation> {
+        let drained = tokio::time::timeout(Duration::from_hours(1), async {
+            let mut items = Vec::new();
+            while let Some(item) = stream.next().await {
+                items.push(item.expect("an ok operation"));
+            }
+            items
+        })
+        .await;
+        drained.expect("the stream must end after its terminal operation")
+    }
+
+    fn executed(attempt_id: &AttemptId, deadline_exceeded: bool) -> WorkerEvent {
+        WorkerEvent::Executed(WorkerExecuted {
+            attempt_id: attempt_id.clone(),
+            usage: AttemptUsage::default(),
+            kill: None,
+            side_channel_memory_failure: false,
+            deadline_exceeded,
+        })
+    }
+
+    /// Reports an accepted attempt executed and completed successfully.
+    async fn complete_ok(h: &TestHarness, worker: gang_scheduler::WorkerKey, attempt: &AttemptId) {
+        h.controller
+            .worker_event(worker, executed(attempt, false))
+            .await
+            .expect("executed");
+        h.controller
+            .worker_event_with_completion(
+                worker,
+                WorkerEvent::Completed(WorkerCompleted {
+                    attempt_id: attempt.clone(),
+                    status: CompletionStatus::Ok,
+                    execution_timestamps: None,
+                }),
+                CompletionPayload {
+                    result: Some(ActionResult::default()),
+                    exit_code: 0,
+                    error: false,
+                    ..CompletionPayload::default()
+                },
+            )
+            .await
+            .expect("completed");
+    }
+
+    /// Two `Execute` calls for one action join one operation, and a `WaitExecution` attaches to
+    /// it. However the operation ends, each of the three streams reports the same terminal
+    /// status as its last item and then ends.
+    async fn assert_every_stream_ends(ending: Ending) {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
+        let h = setup_service(&clock, None);
+        let mut worker = h
+            .controller
+            .register_worker(worker_reg("i-join", 11))
+            .await
+            .expect("register");
+        let (digest, _) =
+            store_action_and_command(&h.content, &["join"], "x86-64", Some(900), false);
+        let request = || {
+            Request::new(ExecuteRequest {
+                action_digest: Some(to_proto(&digest).expect("digest")),
+                ..Default::default()
+            })
+        };
+        let mut first = h
+            .execution
+            .execute(request())
+            .await
+            .expect("first")
+            .into_inner();
+        let name = first.next().await.expect("queued").expect("ok").name;
+        let mut second = h
+            .execution
+            .execute(request())
+            .await
+            .expect("second")
+            .into_inner();
+        let joined = second.next().await.expect("joined").expect("ok");
+        assert_eq!(joined.name, name, "the second Execute joins the operation");
+        let mut waiter = h
+            .execution
+            .wait_execution(Request::new(WaitExecutionRequest { name: name.clone() }))
+            .await
+            .expect("wait")
+            .into_inner();
+        waiter.next().await.expect("attached").expect("ok");
+
+        let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
+            panic!("expected Assign");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt");
+        h.controller
+            .worker_event(
+                worker.key,
+                WorkerEvent::Accept {
+                    attempt_id: attempt_id.clone(),
+                },
+            )
+            .await
+            .expect("accept");
+        match ending {
+            Ending::Completed => complete_ok(&h, worker.key, &attempt_id).await,
+            Ending::Cancelled => h
+                .operations
+                .cancel_operation(Request::new(CancelOperationRequest { name: name.clone() }))
+                .await
+                .map(|_| ())
+                .expect("cancel"),
+            Ending::DeadlineExceeded => h
+                .controller
+                .worker_event(worker.key, executed(&attempt_id, true))
+                .await
+                .expect("executed past its deadline"),
+        }
+
+        for (label, stream) in [
+            ("first Execute", &mut first),
+            ("joined Execute", &mut second),
+            ("WaitExecution", &mut waiter),
+        ] {
+            let items = drain_to_end(stream).await;
+            let last = items
+                .last()
+                .unwrap_or_else(|| panic!("{ending:?}: {label} ended without a terminal item"));
+            assert!(
+                last.done,
+                "{ending:?}: {label} must end on a done operation"
+            );
+            assert_eq!(
+                terminal_code(last),
+                ending.code() as i32,
+                "{ending:?}: {label} reported the wrong terminal status"
+            );
+            assert!(
+                items[..items.len() - 1].iter().all(|op| !op.done),
+                "{ending:?}: {label} reported a terminal status before the last item"
+            );
+        }
+
+        h.controller.shutdown().await.expect("shutdown");
+        h.task.await.expect("actor joined");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_stream_of_a_completed_operation_ends_with_its_result() {
+        assert_every_stream_ends(Ending::Completed).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_stream_of_a_cancelled_operation_ends_cancelled() {
+        assert_every_stream_ends(Ending::Cancelled).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_stream_of_a_timed_out_operation_ends_deadline_exceeded() {
+        assert_every_stream_ends(Ending::DeadlineExceeded).await;
+    }
+
+    /// One of two joined clients going away must not cancel the operation the other still waits
+    /// for, and the remaining client still receives the completion.
+    #[tokio::test(start_paused = true)]
+    async fn a_joined_client_that_leaves_does_not_strand_the_remaining_one() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
+        let h = setup_service(&clock, None);
+        let mut worker = h
+            .controller
+            .register_worker(worker_reg("i-leave", 12))
+            .await
+            .expect("register");
+        let (digest, _) = store_action_and_command(&h.content, &["leave"], "x86-64", None, false);
+        let request = || {
+            Request::new(ExecuteRequest {
+                action_digest: Some(to_proto(&digest).expect("digest")),
+                ..Default::default()
+            })
+        };
+        let mut leaver = h
+            .execution
+            .execute(request())
+            .await
+            .expect("leaver")
+            .into_inner();
+        leaver.next().await.expect("queued").expect("ok");
+        let mut stayer = h
+            .execution
+            .execute(request())
+            .await
+            .expect("stayer")
+            .into_inner();
+        stayer.next().await.expect("joined").expect("ok");
+        let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
+            panic!("expected Assign");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt");
+        h.controller
+            .worker_event(
+                worker.key,
+                WorkerEvent::Accept {
+                    attempt_id: attempt_id.clone(),
+                },
+            )
+            .await
+            .expect("accept");
+
+        drop(leaver);
+        let mut snap = SchedulerSnapshot::default();
+        h.controller
+            .snapshot(&mut snap)
+            .await
+            .expect("sync unwatch");
+        // Past `client_action_timeout` (8 s), within the worker's 10 s liveness window.
+        clock.advance(Duration::from_secs(9));
+        let mut snap = SchedulerSnapshot::default();
+        h.controller.snapshot(&mut snap).await.expect("sync timers");
+        assert!(
+            worker.outbound.try_recv().is_err(),
+            "the operation still has a watcher, so nothing kills it"
+        );
+
+        complete_ok(&h, worker.key, &attempt_id).await;
+        let items = drain_to_end(&mut stayer).await;
+        assert!(
+            items.last().is_some_and(|op| op.done),
+            "the remaining client must receive the completion, got {items:?}"
+        );
+
+        h.controller.shutdown().await.expect("shutdown");
+        h.task.await.expect("actor joined");
+    }
+
+    /// Once the controller forgets a finished operation, a `WaitExecution` for it fails with
+    /// `NOT_FOUND`, which tells the client to submit the action again, instead of staying open.
+    #[tokio::test(start_paused = true)]
+    async fn wait_execution_for_a_forgotten_operation_is_not_found() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
+        let h = setup_service(&clock, None);
+        let mut worker = h
+            .controller
+            .register_worker(worker_reg("i-forget", 13))
+            .await
+            .expect("register");
+        let (digest, _) = store_action_and_command(&h.content, &["forget"], "x86-64", None, false);
+        let mut stream = h
+            .execution
+            .execute(Request::new(ExecuteRequest {
+                action_digest: Some(to_proto(&digest).expect("digest")),
+                ..Default::default()
+            }))
+            .await
+            .expect("execute")
+            .into_inner();
+        let name = stream.next().await.expect("queued").expect("ok").name;
+        let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
+            panic!("expected Assign");
+        };
+        let attempt_id: AttemptId = assign.attempt.parse().expect("attempt");
+        h.controller
+            .worker_event(
+                worker.key,
+                WorkerEvent::Accept {
+                    attempt_id: attempt_id.clone(),
+                },
+            )
+            .await
+            .expect("accept");
+        complete_ok(&h, worker.key, &attempt_id).await;
+        let items = drain_to_end(&mut stream).await;
+        assert!(items.last().is_some_and(|op| op.done));
+
+        let wait = |name: &str| {
+            h.execution
+                .wait_execution(Request::new(WaitExecutionRequest {
+                    name: name.to_owned(),
+                }))
+        };
+        let mut retained = wait(&name).await.expect("still retained").into_inner();
+        let replay = drain_to_end(&mut retained).await;
+        assert!(replay.last().is_some_and(|op| op.done));
+
+        clock.advance(test_policy().actions.retain_completed_for.get() + Duration::from_secs(1));
+        let forgotten = wait(&name).await.err().expect("forgotten");
+        assert_eq!(forgotten.code(), Code::NotFound);
+
+        h.controller.shutdown().await.expect("shutdown");
+        h.task.await.expect("actor joined");
+    }
+
+    /// An operation that is still queued when the controller stops ends every open stream with
+    /// the retryable `UNAVAILABLE`, never silence.
+    #[tokio::test(start_paused = true)]
+    async fn controller_shutdown_ends_open_streams_unavailable() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
+        let h = setup_service(&clock, None);
+        let (digest, _) = store_action_and_command(&h.content, &["stop"], "x86-64", None, false);
+        let mut execute = h
+            .execution
+            .execute(Request::new(ExecuteRequest {
+                action_digest: Some(to_proto(&digest).expect("digest")),
+                ..Default::default()
+            }))
+            .await
+            .expect("execute")
+            .into_inner();
+        let name = execute.next().await.expect("queued").expect("ok").name;
+        let mut waiter = h
+            .execution
+            .wait_execution(Request::new(WaitExecutionRequest { name }))
+            .await
+            .expect("wait")
+            .into_inner();
+        waiter.next().await.expect("attached").expect("ok");
+
+        h.controller.shutdown().await.expect("shutdown");
+        h.task.await.expect("actor joined");
+
+        for (label, stream) in [("Execute", &mut execute), ("WaitExecution", &mut waiter)] {
+            let items = tokio::time::timeout(Duration::from_hours(1), async {
+                let mut items = Vec::new();
+                while let Some(item) = stream.next().await {
+                    items.push(item);
+                }
+                items
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{label} must end after the controller stops"));
+            let [Err(status)] = items.as_slice() else {
+                panic!("{label} must end with one UNAVAILABLE error, got {items:?}");
+            };
+            assert_eq!(status.code(), Code::Unavailable, "{label}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn dropping_client_stream_triggers_unwatch_and_client_less_expiry() {
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(1_000)));
