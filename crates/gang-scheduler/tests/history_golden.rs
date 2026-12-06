@@ -137,7 +137,7 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
     assert_eq!(
         median.resource().shape(&target_entry),
         Shaped {
-            cpu_count: 713,
+            cpu_count: 653,
             memory_kb: 48_000,
             disk_kb: 2_458,
             class: None,

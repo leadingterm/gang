@@ -626,8 +626,8 @@ const CPU_EDGES: [u64; CPU_HIST_BUCKETS - 1] = {
     edges
 };
 
-/// A geometric `CPU` histogram: four buckets per octave, so a bucket's upper edge exceeds any
-/// sample it holds by less than 19%.
+/// A geometric `CPU` histogram: four buckets per octave, so a bucket's geometric midpoint is
+/// within 2^(1/8) - 1 (about 9.1%) of any sample it holds.
 ///
 /// Bucket `0` holds values under `250` millicores, bucket `i` holds `[CPU_EDGES[i - 1],
 /// CPU_EDGES[i])`, and the last bucket saturates.
@@ -653,12 +653,24 @@ impl CpuHist {
         self.0.iter().fold(0_u64, |sum, &n| sum.saturating_add(n))
     }
 
-    /// Upper bound of the selected percentile bucket across `self` and `other` combined, or `0`
-    /// when empty. The saturating bucket is unbounded.
+    /// Representative value of the selected percentile bucket across `self` and `other`
+    /// combined, or `0` when empty.
+    ///
+    /// A finite bucket `[lower, upper)` is represented by its geometric midpoint, the integer
+    /// square root of `lower * upper` (computed exactly in `u128`, rounded down, hence within
+    /// `[lower, upper)`), so the reservation headroom is the only systematic margin. Bucket `0`
+    /// has no positive lower bound and is represented by its upper edge; the saturating bucket
+    /// has no upper edge and is unbounded. Callers cap the result by the exact maximum.
     #[must_use]
-    pub fn percentile_upper_with(&self, other: &Self, percentile: Percent) -> u64 {
-        percentile_bucket(&self.0, &other.0, percentile)
-            .map_or(0, |i| CPU_EDGES.get(i).copied().unwrap_or(u64::MAX))
+    pub fn percentile_midpoint_with(&self, other: &Self, percentile: Percent) -> u64 {
+        percentile_bucket(&self.0, &other.0, percentile).map_or(0, |i| match i {
+            0 => CPU_EDGES[0],
+            i if i >= CPU_EDGES.len() => u64::MAX,
+            i => {
+                let product = u128::from(CPU_EDGES[i - 1]) * u128::from(CPU_EDGES[i]);
+                u64::try_from(product.isqrt()).unwrap_or(u64::MAX)
+            }
+        })
     }
 }
 
@@ -767,8 +779,9 @@ pub struct Entry {
 pub struct Observation {
     /// Peak memory observed in `KiB`.
     pub peak_memory_kb: u64,
-    /// Sustained CPU millicores: the larger of the attempt's maximum trailing-window mean and its
-    /// lifetime average, or `None` when neither was measured.
+    /// Sustained CPU millicores: the larger of the attempt's maximum full trailing-window mean
+    /// and its lifetime average, or `None` when the worker did not measure CPU. An unmeasured
+    /// attempt contributes no CPU sample.
     pub cpu_millicores: Option<u64>,
     /// Peak disk observed in `KiB`.
     pub peak_disk_kb: u64,
@@ -1570,7 +1583,9 @@ impl Entry {
             _ => return 0,
         };
         percentile_capped(
-            self.current.cpu.percentile_upper_with(previous, percentile),
+            self.current
+                .cpu
+                .percentile_midpoint_with(previous, percentile),
             max,
         )
     }
@@ -2313,17 +2328,21 @@ mod tests {
     }
 
     #[test]
-    fn cpu_bucket_edge_is_within_twenty_percent_of_every_sample() {
+    fn cpu_bucket_midpoint_is_within_9_5_percent_of_every_sample() {
         for millicores in 250..=256_000_u64 {
             let bucket = CpuHist::bucket(millicores);
             let mut hist = CpuHist::default();
             hist.add(millicores);
-            let upper = hist.percentile_upper_with(&CpuHist::default(), Percent::from_percent(50));
+            let midpoint =
+                hist.percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50));
             assert_eq!(hist.0[bucket], 1);
-            assert!(upper >= millicores, "{upper} below sample {millicores}");
             assert!(
-                u128::from(upper) * 10 <= u128::from(millicores) * 12,
-                "{upper} more than 20% above sample {millicores}"
+                (CPU_EDGES[bucket - 1]..CPU_EDGES[bucket]).contains(&midpoint),
+                "{midpoint} outside bucket {bucket} of sample {millicores}"
+            );
+            assert!(
+                u128::from(midpoint.abs_diff(millicores)) * 1_000 <= u128::from(millicores) * 95,
+                "{midpoint} more than 9.5% from sample {millicores}"
             );
         }
     }
@@ -2337,13 +2356,21 @@ mod tests {
         let mut hist = CpuHist::default();
         hist.add(100);
         assert_eq!(
-            hist.percentile_upper_with(&CpuHist::default(), Percent::from_percent(50)),
-            250
+            hist.percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50)),
+            250,
+            "the zero bucket has no positive lower bound and keeps its upper edge"
         );
         assert_eq!(
             CpuHist::default()
-                .percentile_upper_with(&CpuHist::default(), Percent::from_percent(50)),
+                .percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50)),
             0
+        );
+        let mut saturated = CpuHist::default();
+        saturated.add(u64::MAX);
+        assert_eq!(
+            saturated.percentile_midpoint_with(&CpuHist::default(), Percent::from_percent(50)),
+            u64::MAX,
+            "the saturating bucket is unbounded and left to the exact-maximum cap"
         );
     }
 
@@ -2356,7 +2383,7 @@ mod tests {
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:five"), Some("Rustc"), "");
-        // The larger sample keeps the exact maximum from capping the median bucket edge.
+        // The larger sample keeps the exact maximum from capping the median bucket midpoint.
         for (millicores, now_s) in [(5_000, 10), (5_000, 11), (5_000, 12), (7_900, 13)] {
             assert!(sketch.observe(
                 key.clone(),
@@ -2369,13 +2396,16 @@ mod tests {
         }
         let entry = sketch.lookup(&key, 13).expect("entry");
         let reserved = sketch.shape(&entry).cpu_count;
+        // The median sample sits in one bucket; headroom is the only margin beyond its midpoint.
+        let bucket = CpuHist::bucket(5_000);
+        let (lower, upper) = (CPU_EDGES[bucket - 1], CPU_EDGES[bucket]);
         assert!(
-            reserved >= 6_000,
-            "headroom applies to at least the median sample: {reserved}"
+            (with_headroom(lower, 20)..=with_headroom(upper, 20)).contains(&reserved),
+            "reservation {reserved} outside the median bucket [{lower}, {upper}) plus headroom"
         );
         assert!(
-            reserved <= 7_140,
-            "log2 buckets reserved 9480m; 2^(1/4) buckets stay within 19% + headroom: {reserved}"
+            u128::from(reserved.abs_diff(6_000)) * 1_000 <= 6_000 * 95,
+            "reservation {reserved} more than 9.5% from 5000m plus headroom"
         );
     }
 
