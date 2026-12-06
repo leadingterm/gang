@@ -1660,7 +1660,7 @@ mod tests {
                 )
                 .expect("peer lost");
             assert!(
-                operations.requeue(peer, &mut queue),
+                operations.requeue(peer, now(0), &mut queue),
                 "the lost peer requeues ahead of the head"
             );
             let fleet = Self {
