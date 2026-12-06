@@ -8,6 +8,7 @@ mod actor;
 mod any;
 mod cache_frame;
 mod cache_limit;
+mod capacity_mismatch;
 mod config;
 mod controller;
 mod engine;

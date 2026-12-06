@@ -1,7 +1,7 @@
 ### Added
 
-- The controller reports a fleet whose instance types advertise different vCPU counts as 1 in the `gang.scheduler.fleet.capacity_mismatch{fleet}` gauge.
-  Such workers keep serving, and the minimum still sizes the fleet.
+- The controller reports a fleet whose instance types differ in vCPU count, or whose smallest observed usable memory is below `[scaling] capacity_mismatch_percent` (default 90) of the largest, as 1 in the `gang.scheduler.fleet.capacity_mismatch{fleet, resource}` gauge.
+  Such workers keep serving, and the minimum still sizes the fleet. The deployment module exposes the percentage as `gang_settings.scaling.capacity_mismatch_percent`.
 
 ### Changed
 
