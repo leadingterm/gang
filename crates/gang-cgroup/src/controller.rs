@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gang_clock::Clock;
+use gang_os::cgroup::smallest_memory_limit;
 use gang_spi::{
     ACTION_CGROUP_ROOT, ACTION_POOL_PREFIX, ActionLimits, ActionMemoryPool, ActionScope,
     ActionTaskScopes, ActionUsage,
@@ -232,7 +233,7 @@ impl<F: Cgroupfs + 'static, C: Clock> Controller<F, C> {
             .fs
             .meminfo()
             .map_err(CgroupError::io(Path::new(MEMINFO_FILE)))?;
-        let mut effective = meminfo
+        let physical = meminfo
             .lines()
             .find_map(|line| {
                 let mut fields = line.split_whitespace();
@@ -247,28 +248,14 @@ impl<F: Cgroupfs + 'static, C: Clock> Controller<F, C> {
                 what: MEMINFO_FILE,
                 content: meminfo,
             })?;
-        for ancestor in subtree.ancestors() {
-            let text = match self.fs.read(ancestor, MEMORY_MAX) {
-                Ok(text) => text,
-                Err(error)
-                    if ancestor.as_os_str().is_empty() && error.kind() == ErrorKind::NotFound =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(CgroupError::io(&ancestor.join(MEMORY_MAX))(error)),
-            };
-            if text.trim() != "max" {
-                let limit = text
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| CgroupError::Malformed {
-                        what: MEMORY_MAX,
-                        content: text,
-                    })?;
-                effective = effective.min(limit);
+        let limit = smallest_memory_limit(subtree.ancestors(), |level, file| {
+            match self.fs.read(level, file) {
+                Ok(text) => Ok(Some(text)),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
             }
-        }
-        Ok(effective)
+        })?;
+        Ok(limit.map_or(physical, |limit| physical.min(limit)))
     }
 
     /// Publishes and creates the action's scope, then applies `requested` to it. The

@@ -938,6 +938,13 @@ mod tests {
                 "WorkerAuthenticationConfig",
                 "Auth",
             ),
+            ("MemorySettings", "ProvisionerConfig", "A"),
+            ("MemorySettings", "CacheConfig", "Store"),
+            ("MemorySettings", "SignerConfig", "Signer"),
+            ("MemorySettings", "DatabaseConfig", "Database"),
+            ("MemorySettings", "IdentityProviderConfig", "Idp"),
+            ("MemorySettings", "ClientAuthenticationConfig", "Auth"),
+            ("MemorySettings", "WorkerAuthenticationConfig", "Auth"),
         ] {
             let delegation = format!(
                 ":: gang_spi :: __private :: gang_types :: __gang_delegate_{config_trait} ! \
@@ -954,6 +961,7 @@ mod tests {
                 .count(),
             2
         );
+        assert_eq!(output.matches("__gang_delegate_MemorySettings").count(), 7);
     }
 
     #[test]

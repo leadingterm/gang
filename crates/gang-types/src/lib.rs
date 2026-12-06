@@ -42,6 +42,7 @@ mod instance_lifecycle;
 mod isa;
 mod jws;
 mod loopback;
+mod memory;
 mod names;
 mod nonzero;
 mod nonzero_bytes;
@@ -109,6 +110,7 @@ pub use instance_lifecycle::InstanceLifecycle;
 pub use isa::Isa;
 pub use jws::{Es256Key, Jwk};
 pub use loopback::is_loopback_url;
+pub use memory::MemorySettings;
 pub use names::{
     Audience, CertSerial, CertSerialError, FleetName, InstanceId, InvocationId, MachineClass,
     Mnemonic, Principal, ProviderName, RoleName, TargetLabel, ToolDetails, TrustDomain, WorkerId,

@@ -5,7 +5,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use gang_types::{Audience, ClientSecret, NonZeroBytes, NonZeroDuration, Url, is_loopback_url};
+use gang_types::{
+    Audience, Bytes, ClientSecret, MemorySettings, NonZeroBytes, NonZeroDuration, Url,
+    is_loopback_url,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -178,6 +181,15 @@ pub struct OidcConfig {
     pub http: OidcHttp,
     /// Checks applied to the claims of identity tokens.
     pub tokens: OidcTokens,
+}
+
+impl MemorySettings for OidcConfig {
+    /// None: `http.max_response_size` caps one issuer response, not a budget, and the fetches in
+    /// flight are bounded by the configured issuers and their refresh cadence, so they sit in the
+    /// controller's unbudgeted reserve.
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
+    }
 }
 
 /// Settings for interactive logins through the provider's authorization endpoint.

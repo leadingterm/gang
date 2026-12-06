@@ -212,6 +212,14 @@ pub fn compress_zstd(input: &[u8], level: i32) -> Result<Bytes, PortError> {
     Ok(Bytes::from(encoded))
 }
 
+/// The most bytes [`compress_zstd`] can return for `len` input bytes.
+#[must_use]
+pub fn zstd_bound(len: u64) -> u64 {
+    // ZSTD rejects inputs beyond about 2^63; no buffer in memory is anywhere near that.
+    let len = usize::try_from(len.min(1 << 60)).unwrap_or(usize::MAX);
+    u64::try_from(zstd::zstd_safe::compress_bound(len)).unwrap_or(u64::MAX)
+}
+
 /// Compresses a stream of byte chunks into a ZSTD frame without buffering the full payload.
 #[must_use]
 pub fn compress_zstd_stream(
@@ -848,6 +856,32 @@ mod tests {
         DEFAULT_ZSTD_LEVEL, compress_zstd, compress_zstd_stream, decompress_zstd_bounded,
         decompress_zstd_stream, verify_identity_stream,
     };
+
+    #[test]
+    fn zstd_bound_covers_the_frame_zstd_returns_for_incompressible_input() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut noise = |len: usize| {
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state.to_le_bytes()[0]
+                })
+                .collect::<Vec<u8>>()
+        };
+        for len in [1_usize, 255, 4096, 128 * 1024 - 1, 1 << 20] {
+            let frame = compress_zstd(&noise(len), DEFAULT_ZSTD_LEVEL).expect("compress");
+            let bound = super::zstd_bound(len as u64);
+            assert!(
+                frame.len() as u64 <= bound,
+                "{len} B compressed to {} B, above the bound {bound} B",
+                frame.len()
+            );
+            assert!(bound > len as u64, "an incompressible input grows: {len}");
+        }
+        assert_eq!(super::zstd_bound(u64::MAX), super::zstd_bound(1 << 60));
+    }
 
     fn assert_digest_mismatch<T: std::fmt::Debug>(result: &Result<T, PortError>) {
         assert!(

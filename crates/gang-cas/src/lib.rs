@@ -22,6 +22,7 @@ mod trees;
 pub use codec::{
     Compression, DEFAULT_ZSTD_LEVEL, FrameBudget, STREAM_CHUNK_BYTES, ZstdDecoder, compress_zstd,
     compress_zstd_stream, decompress_zstd_bounded, decompress_zstd_stream, verify_identity_stream,
+    zstd_bound,
 };
 pub use disk::{DiskCas, WriteOutcome};
 pub use fastcdc::{

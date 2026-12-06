@@ -5,6 +5,11 @@ exports_files(
     visibility = ["//crates/gang-engine:__pkg__"],
 )
 
+exports_files(
+    ["memory.json"],
+    visibility = ["//crates/gang-main:__pkg__"],
+)
+
 opentofu_contract_test(
     name = "deployment_contract",
     deps = [

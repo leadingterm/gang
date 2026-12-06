@@ -20,7 +20,7 @@ use gang_spi::{
     ActionRead, ActionStore, BlobStream, ByteRange, CacheStorePort, ContentStore, EngineStore,
     MeasuredUsage, Plugin, PluginContext, PortError, StoreAccess, StoreKind,
 };
-use gang_types::{AbsolutePathBuf, Bytes, Digest, EnvironmentName, Percent};
+use gang_types::{AbsolutePathBuf, Bytes, Digest, EnvironmentName, MemorySettings, Percent};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
@@ -97,6 +97,12 @@ pub struct FilesystemCache {
     budgets: OnceLock<(Bytes, Bytes)>,
     content_store: OnceLock<FilesystemContentStore>,
     action_stores: Mutex<HashMap<String, FilesystemActionStore>>,
+}
+
+impl MemorySettings for FilesystemCacheConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
+    }
 }
 
 impl Plugin for FilesystemCache {

@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use gang_aws::{
     AwsConfig, AwsFleetOptions, CooldownPolicy, KmsSignerConfig, RetrySpotAfter, S3CacheConfig,
-    SpotFallback, UsageInterval, WorkloadTokenAlgorithm,
+    S3Tuning, S3TuningError, SpotFallback, UsageInterval, WorkloadTokenAlgorithm,
 };
 use gang_aws_sdk::ClientSettings;
-use gang_types::Bytes;
+use gang_types::{Bytes, NonZeroBytes};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -391,6 +391,7 @@ fn s3_defaults_apply_when_optional_keys_are_absent() -> TestResult {
     assert_eq!(config.tuning.multipart_max_concurrent_uploads.get(), 10);
     assert_eq!(config.tuning.retry_buffer_per_request.get(), Bytes::mib(5));
     assert_eq!(config.tuning.refresh_concurrency.get(), 32);
+    assert_eq!(config.tuning.upload_buffer_bytes.get(), Bytes::mib(256));
     assert_eq!(
         config.tuning.min_remaining_lifetime.get(),
         Duration::from_hours(12)
@@ -518,9 +519,45 @@ fn multipart_and_retry_delay_must_be_non_zero() {
             json!({"tuning": {"refresh_concurrency": 0}}),
             json!({"tuning": {"refresh_concurrency": 65536}}),
             json!({"tuning": {"retry_delay": "0s"}}),
+            json!({"tuning": {"upload_buffer_bytes": "0B"}}),
         ],
         s3,
     );
+}
+
+/// A custom `upload_buffer_bytes` is kept and survives a serialize and parse round trip.
+#[test]
+fn upload_buffer_bytes_round_trips_a_custom_value() -> TestResult {
+    let config = s3(json!({"tuning": {"upload_buffer_bytes": "128MiB"}}))?;
+    assert_eq!(config.tuning.upload_buffer_bytes.get(), Bytes::mib(128));
+    let back: S3CacheConfig = serde_json::from_value(serde_json::to_value(&config)?)?;
+    assert_eq!(back.tuning.upload_buffer_bytes.get(), Bytes::mib(128));
+    assert_eq!(back, config);
+    Ok(())
+}
+
+/// The upload budget must fund the largest share one upload asks for, to the byte, and the
+/// small-blob cache must not admit blobs a single request cannot carry.
+#[test]
+fn the_upload_buffer_budget_must_fund_the_largest_upload() -> TestResult {
+    let small = S3Tuning {
+        upload_buffer_bytes: NonZeroBytes::mib(1),
+        ..S3Tuning::default()
+    };
+    let Err(S3TuningError::UploadBufferTooSmall { required, .. }) = small.validate() else {
+        return Err("1 MiB cannot fund an upload".into());
+    };
+    let tuning = |bytes: u64| json!({"tuning": {"upload_buffer_bytes": format!("{bytes}B")}});
+    assert!(
+        s3(tuning(required)).is_ok(),
+        "{required}B is exactly enough"
+    );
+    assert!(s3(tuning(required - 1)).is_err(), "one byte less is not");
+    assert_all_rejected(
+        [json!({"tuning": {"single_put_max": "5MiB", "small_blob_max_bytes": "6MiB"}})],
+        s3,
+    );
+    Ok(())
 }
 
 /// `min_remaining_lifetime` is a positive whole-millisecond duration, and the legacy

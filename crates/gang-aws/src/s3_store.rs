@@ -14,12 +14,14 @@ use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_types::DateTime;
 use aws_smithy_types::byte_stream::{AggregatedBytes, ByteStream};
 use bytes::{Bytes, BytesMut};
+use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, FuturesUnordered};
 use futures::{StreamExt as _, TryStreamExt as _};
 use gang_aws_sdk::call_error;
 use gang_cas::{
     CHUNK_THRESHOLD, DEFAULT_ZSTD_LEVEL, FastCdcChunker, SingleFlight, SmallBlobCache,
     compress_zstd, compress_zstd_stream, decompress_zstd_stream, verify_identity_stream,
+    zstd_bound,
 };
 use gang_clock::{Clock, Timestamp};
 use gang_spi::{
@@ -38,6 +40,7 @@ use crate::config::{S3CacheConfig, S3Chunking, S3Compression};
 use crate::errors::AwsError;
 use crate::s3_chunks;
 use crate::s3_existence::S3ExistenceCache;
+use crate::upload_budget::{Reservation, UploadBudget, UploadSizes, next_driving};
 
 /// Key prefix of the content-addressed store, appended to the configured `key_prefix`.
 const CONTENT_PREFIX: &str = "cas/";
@@ -122,6 +125,9 @@ pub(crate) struct S3Backend {
     snapshot_etag: AsyncMutex<SnapshotVersion>,
     head_permits: Semaphore,
     refresh_permits: Semaphore,
+    /// Every buffer an upload allocates, across all uploads and upload paths.
+    uploads: UploadBudget,
+    sizes: UploadSizes,
     refreshes: SingleFlight<Arc<str>, Option<RefreshedObject>>,
     corrupt_chunks: Mutex<CorruptChunks>,
 }
@@ -146,6 +152,8 @@ impl S3Backend {
         transport: Option<aws_smithy_runtime_api::client::http::SharedHttpClient>,
     ) -> Self {
         let existence = Arc::new(S3ExistenceCache::new(&config.tuning));
+        let uploads = UploadBudget::new(config.tuning.upload_buffer_bytes);
+        let sizes = UploadSizes::new(&config.tuning, config.compression == S3Compression::Zstd);
         let head_permits = Semaphore::new(config.tuning.head_concurrency.get());
         let refresh_permits = Semaphore::new(usize::from(config.tuning.refresh_concurrency.get()));
         Self {
@@ -158,6 +166,8 @@ impl S3Backend {
             snapshot_etag: AsyncMutex::new(SnapshotVersion::Unknown),
             head_permits,
             refresh_permits,
+            uploads,
+            sizes,
             refreshes: SingleFlight::new(),
             corrupt_chunks: Mutex::new(CorruptChunks::new(
                 NonZeroUsize::new(4096).unwrap_or(NonZeroUsize::MIN),
@@ -1009,6 +1019,9 @@ impl S3ContentStore {
         Ok(parse_expiration(output.expiration()))
     }
 
+    /// Writes a blob above `single_put_max` compressed when a sample of it compresses. The sample,
+    /// its compressed copy and the first part are charged together, up front, and the reservation
+    /// becomes the first part's share of the budget.
     async fn upload_compressed(
         &self,
         digest: Digest,
@@ -1016,8 +1029,15 @@ impl S3ContentStore {
     ) -> Result<Option<Timestamp>, PortError> {
         let threshold = usize::try_from(self.backend.config.tuning.single_put_max.as_u64())
             .unwrap_or(usize::MAX);
-        let mut input = body.chunks;
-        let mut sample = BytesMut::with_capacity(threshold);
+        let plain_part = self.part_size(digest.size(), false);
+        let encoded_part = self.part_size(digest.size(), true);
+        let mut held = self
+            .backend
+            .uploads
+            .reserve(self.backend.sizes.sampled(plain_part, encoded_part))
+            .await?;
+        let mut input = verify_identity_stream(digest, body.chunks).chunks;
+        let mut sample = BytesMut::with_capacity(usize_from(plain_part));
         let mut remainder = Bytes::new();
         while sample.len() < threshold {
             let Some(chunk) = input.next().await else {
@@ -1031,41 +1051,39 @@ impl S3ContentStore {
                 break;
             }
         }
-        let encoded_sample = compress_zstd(&sample, DEFAULT_ZSTD_LEVEL)?;
-        let compress = encoded_sample.len() < sample.len();
-        let chunks = stream::iter([Ok(sample.freeze()), Ok(remainder)]).chain(input);
-        if !compress {
+        if compress_zstd(&sample, DEFAULT_ZSTD_LEVEL)?.len() >= sample.len() {
+            held.shrink_to(plain_part);
+            let chunks = stream::iter([Ok(remainder)]).chain(input);
+            let first = PartBuffer {
+                permit: held,
+                bytes: sample,
+            };
             return self
-                .upload_multipart(
-                    digest,
-                    BlobStream {
-                        size: digest.size(),
-                        chunks: Box::pin(chunks),
-                    },
-                    false,
-                )
+                .upload_multipart(digest, Box::pin(chunks), false, Some(first))
                 .await;
         }
-        let verified = verify_identity_stream(digest, Box::pin(chunks));
-        let mut encoded = compress_zstd_stream(verified.chunks, DEFAULT_ZSTD_LEVEL);
-        let mut prefix = BytesMut::new();
+        let chunks = stream::iter([Ok(sample.freeze()), Ok(remainder)]).chain(input);
+        let mut encoded = compress_zstd_stream(Box::pin(chunks), DEFAULT_ZSTD_LEVEL);
+        // The compressed bytes go straight into the first part's buffer, so that nothing is copied
+        // when they turn out to need a multipart upload.
+        let mut first = BytesMut::with_capacity(usize_from(encoded_part));
         while let Some(chunk) = encoded.next().await {
-            prefix.extend_from_slice(&chunk?);
-            if prefix.len() > threshold {
-                let chunks = stream::once(std::future::ready(Ok(prefix.freeze()))).chain(encoded);
+            let mut overflow = chunk?;
+            let room = first.capacity() - first.len();
+            first.extend_from_slice(&overflow.split_to(room.min(overflow.len())));
+            if first.len() > threshold || !overflow.is_empty() {
+                held.shrink_to(encoded_part);
+                let chunks = stream::iter([Ok(overflow)]).chain(encoded);
+                let first = PartBuffer {
+                    permit: held,
+                    bytes: first,
+                };
                 return self
-                    .upload_multipart(
-                        digest,
-                        BlobStream {
-                            size: digest.size(),
-                            chunks: Box::pin(chunks),
-                        },
-                        true,
-                    )
+                    .upload_multipart(digest, Box::pin(chunks), true, Some(first))
                     .await;
             }
         }
-        let content_length = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
+        let content_length = i64::try_from(first.len()).unwrap_or(i64::MAX);
         let output = self
             .backend
             .client()
@@ -1075,34 +1093,35 @@ impl S3ContentStore {
             .key(self.key(digest))
             .content_encoding("zstd")
             .content_length(content_length)
-            .body(ByteStream::from(prefix.freeze()))
+            .body(ByteStream::from(first.freeze()))
             .send()
             .await
             .map_err(|err| PortError::from(AwsError::from(call_error("PutObject", err))))?;
         Ok(parse_expiration(output.expiration()))
     }
 
+    /// The size of the parts of a multipart upload of `size` bytes: the smallest that keeps the
+    /// upload within S3's part count, and at least `single_put_max`, S3's minimum part size.
+    fn part_size(&self, size: u64, compressed: bool) -> u64 {
+        let min_part = self.backend.config.tuning.single_put_max.as_u64();
+        let encoded_bound = if compressed { zstd_bound(size) } else { size };
+        encoded_bound
+            .div_ceil(MAX_MULTIPART_PARTS)
+            .max(min_part)
+            .min(MAX_MULTIPART_PART_BYTES)
+    }
+
+    /// Uploads `chunks`, which the caller has already verified against `digest`, in parts. `first`
+    /// is the part the caller already began, with the budget it holds.
     async fn upload_multipart(
         &self,
         digest: Digest,
-        body: BlobStream,
+        chunks: BoxStream<'static, Result<Bytes, PortError>>,
         compressed: bool,
+        first: Option<PartBuffer>,
     ) -> Result<Option<Timestamp>, PortError> {
-        let min_part = self.backend.config.tuning.single_put_max.as_u64();
-        // Zstd's worst-case expansion is bounded by input / 128 plus a small frame margin.
-        let encoded_bound = if compressed {
-            digest
-                .size()
-                .saturating_add(digest.size() / 128)
-                .saturating_add(131_072)
-        } else {
-            digest.size()
-        };
-        let part_size_u64 = encoded_bound
-            .div_ceil(MAX_MULTIPART_PARTS)
-            .max(min_part)
-            .min(MAX_MULTIPART_PART_BYTES);
-        let part_size = usize::try_from(part_size_u64).unwrap_or(usize::MAX);
+        let part_size = self.part_size(digest.size(), compressed);
+        self.backend.uploads.fit(part_size)?;
         let key = self.key(digest);
         let client = self.backend.client().await;
         let bucket = self.backend.bucket();
@@ -1131,12 +1150,11 @@ impl S3ContentStore {
         };
         let result = self
             .upload_multipart_parts(
-                digest,
-                body,
+                chunks,
                 &abort_guard.key,
                 &abort_guard.upload_id,
                 part_size,
-                compressed,
+                first,
             )
             .await;
         let expiration = match result {
@@ -1153,116 +1171,185 @@ impl S3ContentStore {
 
     async fn upload_multipart_parts(
         &self,
-        digest: Digest,
-        body: BlobStream,
+        mut chunks: BoxStream<'static, Result<Bytes, PortError>>,
         key: &str,
         upload_id: &str,
-        part_size: usize,
-        compressed: bool,
+        part_size: u64,
+        first: Option<PartBuffer>,
     ) -> Result<Option<Timestamp>, PortError> {
         let client = self.backend.client().await;
         let bucket = self.backend.bucket();
-        let max_concurrent = usize::try_from(
-            self.backend
-                .config
-                .tuning
-                .multipart_max_concurrent_uploads
-                .get(),
-        )
-        .unwrap_or(usize::MAX);
-
-        let mut chunks = body.chunks;
-        let mut buffer = BytesMut::with_capacity(part_size);
-        let mut hasher = Sha256::new();
-        let mut actual_size: u64 = 0;
-        let mut next_part_number: i32 = 1;
-        let mut in_flight = FuturesUnordered::new();
-        let mut completed_parts = Vec::new();
-
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk?;
-            let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-            actual_size = actual_size.saturating_add(chunk_len);
-            if !compressed && actual_size > digest.size() {
-                return Err(PortError::refused(Rejection::DigestMismatch));
-            }
-            if !compressed {
-                hasher.update(&chunk);
-            }
-            buffer.extend_from_slice(&chunk);
-
-            while buffer.len() >= part_size {
-                let part_bytes = buffer.split_to(part_size).freeze();
-                let part_number = next_part_number;
-                next_part_number = next_part_number.checked_add(1).ok_or_else(|| {
-                    PortError::backend(std::io::Error::other("multipart part count overflow"))
-                })?;
-
-                while in_flight.len() >= max_concurrent {
-                    if let Some(part_result) = in_flight.next().await {
-                        completed_parts.push(part_result?);
-                    }
-                }
-                in_flight.push(upload_one_part(
-                    client,
-                    bucket,
-                    key,
-                    upload_id,
-                    part_number,
-                    part_bytes,
-                ));
-            }
-        }
-
-        let actual_hash: [u8; 32] = hasher.finalize().into();
-        if !compressed && (actual_size != digest.size() || actual_hash != *digest.hash()) {
-            return Err(PortError::refused(Rejection::DigestMismatch));
-        }
-
-        if !buffer.is_empty() {
-            let part_bytes = buffer.freeze();
-            let part_number = next_part_number;
-            while in_flight.len() >= max_concurrent {
-                if let Some(part_result) = in_flight.next().await {
-                    completed_parts.push(part_result?);
-                }
-            }
-            in_flight.push(upload_one_part(
-                client,
-                bucket,
-                key,
-                upload_id,
-                part_number,
-                part_bytes,
-            ));
-        }
-
-        while let Some(part_result) = in_flight.next().await {
-            completed_parts.push(part_result?);
-        }
-
-        completed_parts.sort_unstable_by_key(CompletedPart::part_number);
-
-        let output = client
-            .complete_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(upload_id)
-            .multipart_upload(
-                CompletedMultipartUpload::builder()
-                    .set_parts(Some(completed_parts))
-                    .build(),
+        let capacity = usize_from(part_size);
+        let mut parts = PartUploader::new(
+            client,
+            bucket,
+            key,
+            upload_id,
+            usize::try_from(
+                self.backend
+                    .config
+                    .tuning
+                    .multipart_max_concurrent_uploads
+                    .get(),
             )
-            .send()
-            .await
-            .map_err(|err| {
-                PortError::from(AwsError::from(call_error("CompleteMultipartUpload", err)))
-            })?;
-
-        Ok(parse_expiration(output.expiration()))
+            .unwrap_or(usize::MAX),
+        );
+        // The part under assembly with its budget. A part takes budget when it is about to
+        // receive bytes, and only after the previous part is in flight, so a waiting upload
+        // always has parts of its own making progress.
+        let mut assembly = first;
+        while let Some(mut chunk) =
+            next_driving(&mut chunks, &mut parts.in_flight, &mut parts.done).await?
+        {
+            loop {
+                if let Some(full) = assembly.take_if(|part| part.bytes.len() >= capacity) {
+                    parts.send(full).await?;
+                    continue;
+                }
+                if chunk.is_empty() {
+                    break;
+                }
+                let part = match &mut assembly {
+                    Some(part) => part,
+                    empty => empty.insert(PartBuffer {
+                        permit: self
+                            .backend
+                            .uploads
+                            .reserve_driving(part_size, &mut parts.in_flight, &mut parts.done)
+                            .await?,
+                        bytes: BytesMut::with_capacity(capacity),
+                    }),
+                };
+                let head = chunk.split_to((capacity - part.bytes.len()).min(chunk.len()));
+                part.bytes.extend_from_slice(&head);
+            }
+        }
+        if let Some(last) = assembly.take() {
+            parts.send(last).await?;
+        }
+        complete_multipart(client, bucket, key, upload_id, parts.finish().await?).await
     }
 }
 
+/// A multipart part under assembly and the share of the upload budget it holds.
+struct PartBuffer {
+    permit: Reservation,
+    bytes: BytesMut,
+}
+
+/// The parts of one multipart upload that are in flight, and those that are done.
+struct PartUploader<'a> {
+    client: &'a aws_sdk_s3::Client,
+    bucket: &'a str,
+    key: &'a str,
+    upload_id: &'a str,
+    max_concurrent: usize,
+    next_part_number: i32,
+    in_flight: FuturesUnordered<BoxFuture<'a, Result<CompletedPart, PortError>>>,
+    done: Vec<CompletedPart>,
+}
+
+impl<'a> PartUploader<'a> {
+    fn new(
+        client: &'a aws_sdk_s3::Client,
+        bucket: &'a str,
+        key: &'a str,
+        upload_id: &'a str,
+        max_concurrent: usize,
+    ) -> Self {
+        Self {
+            client,
+            bucket,
+            key,
+            upload_id,
+            max_concurrent,
+            next_part_number: 1,
+            in_flight: FuturesUnordered::new(),
+            done: Vec::new(),
+        }
+    }
+
+    /// Starts uploading `part`, once fewer than `max_concurrent` parts are in flight. The part's
+    /// budget returns when its request ends.
+    async fn send(&mut self, part: PartBuffer) -> Result<(), PortError> {
+        let number = self.next_part_number;
+        self.next_part_number = number.checked_add(1).ok_or_else(|| {
+            PortError::backend(std::io::Error::other("multipart part count overflow"))
+        })?;
+        drain_to(&mut self.in_flight, &mut self.done, self.max_concurrent).await?;
+        self.in_flight.push(Box::pin(upload_one_part(
+            self.client,
+            self.bucket,
+            self.key,
+            self.upload_id,
+            number,
+            part.bytes.freeze(),
+            part.permit,
+        )));
+        Ok(())
+    }
+
+    /// Waits for every part in flight, and returns all parts of the upload.
+    async fn finish(mut self) -> Result<Vec<CompletedPart>, PortError> {
+        while let Some(part) = self.in_flight.next().await {
+            self.done.push(part?);
+        }
+        Ok(self.done)
+    }
+}
+
+/// `value` as a `usize`, saturating, for sizes that are addressable memory when they are buffers.
+fn usize_from(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// Completes the multipart upload with `parts` in part-number order, returning the object's
+/// lifecycle expiration.
+async fn complete_multipart(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    mut parts: Vec<CompletedPart>,
+) -> Result<Option<Timestamp>, PortError> {
+    parts.sort_unstable_by_key(CompletedPart::part_number);
+    let output = client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(parts))
+                .build(),
+        )
+        .send()
+        .await
+        .map_err(|err| {
+            PortError::from(AwsError::from(call_error("CompleteMultipartUpload", err)))
+        })?;
+    Ok(parse_expiration(output.expiration()))
+}
+
+/// Waits until fewer than `limit` parts are in flight, collecting the parts that finish.
+async fn drain_to<F>(
+    in_flight: &mut FuturesUnordered<F>,
+    completed: &mut Vec<CompletedPart>,
+    limit: usize,
+) -> Result<(), PortError>
+where
+    F: Future<Output = Result<CompletedPart, PortError>>,
+{
+    while in_flight.len() >= limit {
+        let Some(part) = in_flight.next().await else {
+            break;
+        };
+        completed.push(part?);
+    }
+    Ok(())
+}
+
+/// Sends one part; `_buffer_share` is released when the request finishes or is dropped.
 async fn upload_one_part(
     client: &aws_sdk_s3::Client,
     bucket: &str,
@@ -1270,6 +1357,7 @@ async fn upload_one_part(
     upload_id: &str,
     part_number: i32,
     bytes: Bytes,
+    _buffer_share: Reservation,
 ) -> Result<CompletedPart, PortError> {
     let content_length = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
     let output = client
@@ -1288,6 +1376,54 @@ async fn upload_one_part(
         .part_number(part_number)
         .set_e_tag(output.e_tag().map(str::to_owned))
         .build())
+}
+
+/// How a blob is uploaded, by size, chunking and compression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadPath {
+    /// Content-defined chunks, each its own object, and a manifest.
+    Chunked,
+    /// One `PutObject` request.
+    Single,
+    /// Compressed into multipart parts after sampling whether it compresses.
+    Sampled,
+    /// Multipart parts of the bytes as they are.
+    Multipart,
+}
+
+impl S3ContentStore {
+    fn upload_path(&self, size: u64) -> UploadPath {
+        let config = &self.backend.config;
+        if config.chunking == S3Chunking::Fastcdc && size >= CHUNK_THRESHOLD {
+            UploadPath::Chunked
+        } else if size <= config.tuning.single_put_max.as_u64() {
+            UploadPath::Single
+        } else if config.compression == S3Compression::Zstd {
+            UploadPath::Sampled
+        } else {
+            UploadPath::Multipart
+        }
+    }
+
+    /// Takes the budget `path` holds for a blob of `size` bytes before it allocates, whole, so
+    /// the upload never waits for budget while holding some. The sampled and multipart paths
+    /// take theirs themselves: a multipart upload takes it a part at a time.
+    async fn hold_buffers(
+        &self,
+        path: UploadPath,
+        size: u64,
+        admits_small: bool,
+    ) -> Result<Option<Reservation>, PortError> {
+        let sizes = self.backend.sizes;
+        let bytes = match path {
+            UploadPath::Chunked => sizes.chunked(size),
+            // A small blob is first collected in a buffer of its size.
+            UploadPath::Single if admits_small => sizes.single(size).saturating_add(size),
+            UploadPath::Single => sizes.single(size),
+            UploadPath::Sampled | UploadPath::Multipart => return Ok(None),
+        };
+        self.backend.uploads.reserve(bytes).await.map(Some)
+    }
 }
 
 impl ContentStore for S3ContentStore {
@@ -1430,15 +1566,17 @@ impl ContentStore for S3ContentStore {
             return Ok(());
         }
 
-        let (body, small) = if (self.backend.config.chunking != S3Chunking::Fastcdc
-            || digest.size() < CHUNK_THRESHOLD)
+        let path = self.upload_path(digest.size());
+        let admits_small = path == UploadPath::Single
             && self
                 .small
                 .as_ref()
-                .is_some_and(|cache| cache.admits(digest.size()))
-        {
+                .is_some_and(|cache| cache.admits(digest.size()));
+        // Held until the write ends: what the path buffers is charged before it allocates.
+        let _held = self.hold_buffers(path, digest.size(), admits_small).await?;
+        let (body, small) = if admits_small {
             let mut chunks = body.chunks;
-            let mut buffer = BytesMut::new();
+            let mut buffer = BytesMut::with_capacity(usize_from(digest.size()));
             while let Some(chunk) = chunks.next().await {
                 let chunk = chunk?;
                 if u64::try_from(buffer.len())
@@ -1456,16 +1594,15 @@ impl ContentStore for S3ContentStore {
             (body, None)
         };
         let generation = self.backend.existence.generation();
-        let upload_result = if self.backend.config.chunking == S3Chunking::Fastcdc
-            && digest.size() >= CHUNK_THRESHOLD
-        {
-            Box::pin(self.upload_chunked(digest, body)).await
-        } else if digest.size() <= self.backend.config.tuning.single_put_max.as_u64() {
-            self.upload_single(digest, body).await
-        } else if self.backend.config.compression == S3Compression::Zstd {
-            self.upload_compressed(digest, body).await
-        } else {
-            self.upload_multipart(digest, body, false).await
+        let upload_result = match path {
+            UploadPath::Chunked => Box::pin(self.upload_chunked(digest, body)).await,
+            UploadPath::Single => self.upload_single(digest, body).await,
+            UploadPath::Sampled => self.upload_compressed(digest, body).await,
+            UploadPath::Multipart => {
+                let verified = verify_identity_stream(digest, body.chunks);
+                self.upload_multipart(digest, verified.chunks, false, None)
+                    .await
+            }
         };
         let expiration = match upload_result {
             Ok(expiration) => expiration,
@@ -1701,6 +1838,7 @@ impl S3ContentStore {
         let mut manifest = Vec::new();
         let mut unique = HashSet::new();
         let mut pending = FuturesUnordered::new();
+        let mut uploaded = Vec::new();
         let concurrency = usize::try_from(
             self.backend
                 .config
@@ -1709,8 +1847,8 @@ impl S3ContentStore {
                 .get(),
         )
         .unwrap_or(usize::MAX);
-        while let Some(item) = input.next().await {
-            let bytes = item?;
+        while let Some(bytes) = next_driving(&mut input, &mut pending, &mut uploaded).await? {
+            chunks.extend(uploaded.drain(..));
             size = size
                 .checked_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
                 .ok_or_else(|| PortError::refused(Rejection::DigestMismatch))?;
@@ -1751,6 +1889,7 @@ impl S3ContentStore {
         while let Some((chunk, freshness)) = pending.next().await.transpose()? {
             chunks.insert(chunk, freshness);
         }
+        chunks.extend(uploaded.drain(..));
         let hash: [u8; 32] = hasher.finalize().into();
         if size != digest.size() || hash != *digest.hash() {
             return Err(PortError::refused(Rejection::DigestMismatch));
@@ -2564,6 +2703,9 @@ mod tests {
         after_range: Option<RangeReplacement>,
         create_multipart_requests: usize,
         upload_part_requests: usize,
+        in_flight_parts: usize,
+        max_concurrent_parts: usize,
+        part_delay: Duration,
         complete_multipart_requests: usize,
         abort_multipart_requests: usize,
         abort_received: Arc<tokio::sync::Notify>,
@@ -2607,6 +2749,9 @@ mod tests {
                 after_range: None,
                 create_multipart_requests: 0,
                 upload_part_requests: 0,
+                in_flight_parts: 0,
+                max_concurrent_parts: 0,
+                part_delay: Duration::ZERO,
                 complete_multipart_requests: 0,
                 abort_multipart_requests: 0,
                 abort_received: Arc::new(tokio::sync::Notify::new()),
@@ -3158,7 +3303,25 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
+        let is_part = {
+            let query = parse_query(&uri);
+            query.contains_key("uploadId") && query.contains_key("partNumber")
+        };
+        let part_delay = if is_part {
+            let mut guard = state.lock();
+            guard.in_flight_parts += 1;
+            guard.max_concurrent_parts = guard.max_concurrent_parts.max(guard.in_flight_parts);
+            guard.part_delay
+        } else {
+            Duration::ZERO
+        };
+        if !part_delay.is_zero() {
+            tokio::time::sleep(part_delay).await;
+        }
         let response = store_put(&bucket, &key, &uri, &headers, &state, &body);
+        if is_part {
+            state.lock().in_flight_parts -= 1;
+        }
         let gate = state.lock().put_gate.clone();
         if let Some((started, release)) = gate {
             started.notify_one();
@@ -5288,6 +5451,330 @@ mod tests {
         let mut missing = Vec::new();
         content.find_missing(&[digest], &mut missing).await?;
         assert_eq!(missing, vec![digest]);
+        Ok(())
+    }
+
+    /// Holds the first PUT of an upload at the fake, and returns once it is held with the
+    /// upload parked behind it. What the upload has reserved by then is what it holds.
+    async fn park_at_first_put(
+        fake: &FakeS3,
+        write: &mut (impl Future<Output = Result<(), PortError>> + Unpin),
+    ) -> Result<Arc<tokio::sync::Notify>, Box<dyn std::error::Error>> {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        fake.state.lock().put_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                result = write => Err(format!("the upload ended before a PUT was held: {result:?}")),
+                () = started.notified() => Ok(()),
+            }
+        })
+        .await??;
+        fake.state.lock().put_gate = None;
+        Ok(release)
+    }
+
+    const UPLOAD_BUDGET: u64 = 20 * 1024 * 1024;
+
+    fn upload_tuning(extra: Value) -> Value {
+        let mut tuning = json!({
+            "upload_buffer_bytes": "20MiB",
+            "multipart_max_concurrent_uploads": 1,
+        });
+        if let (Some(base), Value::Object(extra)) = (tuning.as_object_mut(), extra) {
+            base.extend(extra);
+        }
+        tuning
+    }
+
+    fn noise(len: usize) -> Bytes {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        Bytes::from(
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state.to_le_bytes()[0]
+                })
+                .collect::<Vec<u8>>(),
+        )
+    }
+
+    /// Writes `payload` through a cache with `config`, parks the upload at its first PUT, and
+    /// returns the bytes of the upload budget it holds there.
+    async fn held_at_first_put(
+        config: Value,
+        payload: Bytes,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, clock, config).await?;
+        let content = cache.controller_content_store()?;
+        let digest = Digest::from_bytes(&payload);
+        let mut write = Box::pin(content.write(digest, BlobStream::from_bytes(payload)));
+        let release = park_at_first_put(&fake, &mut write).await?;
+        let held = UPLOAD_BUDGET - content.backend.uploads.available();
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), write).await??;
+        assert_eq!(
+            content.backend.uploads.available(),
+            UPLOAD_BUDGET,
+            "every share of the budget must come back"
+        );
+        Ok(held)
+    }
+
+    const MIB_BYTES: u64 = 1024 * 1024;
+
+    /// A single request holds the blob and, when compressing, the zstd copy: the bound
+    /// `ZSTD_COMPRESSBOUND(n)` = n + n/256 for n of 128 KiB or more, here 3 MiB + 12 KiB.
+    #[tokio::test]
+    async fn a_single_request_holds_the_blob_and_its_compressed_copy() -> TestResult {
+        let payload = noise(3 * 1024 * 1024);
+        let plain =
+            held_at_first_put(json!({"tuning": upload_tuning(json!({}))}), payload.clone()).await?;
+        assert_eq!(plain, 3 * MIB_BYTES);
+        let compressing = held_at_first_put(
+            json!({"compression": "zstd", "tuning": upload_tuning(json!({}))}),
+            payload,
+        )
+        .await?;
+        assert_eq!(compressing, 3 * MIB_BYTES + (3 * MIB_BYTES + 12 * 1024));
+        Ok(())
+    }
+
+    /// A small blob is first collected in a buffer of its own, then copied for the request.
+    #[tokio::test]
+    async fn a_small_blob_holds_its_collection_buffer_and_the_request_copy() -> TestResult {
+        let held = held_at_first_put(
+            json!({"tuning": upload_tuning(json!({"small_blob_max_bytes": "64KiB"}))}),
+            noise(40 * 1024),
+        )
+        .await?;
+        assert_eq!(held, 2 * 40 * 1024);
+        Ok(())
+    }
+
+    /// A 5 MiB blob in 2 MiB chunks: the chunker's buffer, grown by doubling to 4 MiB, and the
+    /// two chunks awaiting upload (the upload concurrency plus the last), 2 x 4 MiB.
+    #[tokio::test]
+    async fn a_chunked_upload_holds_the_chunker_and_its_pending_chunks() -> TestResult {
+        let held = held_at_first_put(
+            json!({"chunking": "fastcdc", "tuning": upload_tuning(json!({}))}),
+            noise(5 * 1024 * 1024),
+        )
+        .await?;
+        assert_eq!(held, (4 + 2 * 4) * MIB_BYTES);
+        Ok(())
+    }
+
+    /// A multipart upload holds the part under assembly and the parts in flight: with one part in
+    /// flight, two. The second is held from the moment it is assembled, which a reservation taken
+    /// only when the part is pushed would miss.
+    #[tokio::test]
+    async fn a_multipart_upload_holds_every_part_it_has_assembled() -> TestResult {
+        let held = held_at_first_put(
+            json!({"tuning": upload_tuning(json!({}))}),
+            noise(8 * 5 * 1024 * 1024),
+        )
+        .await?;
+        assert_eq!(held, 2 * 5 * MIB_BYTES);
+        Ok(())
+    }
+
+    /// The sampled upload holds the sample buffer, the first compressed part and the compressed
+    /// frame as it grows, all up front: 5 + 5 + 2 x 5 MiB.
+    #[tokio::test]
+    async fn a_compressed_multipart_upload_holds_its_sample_and_first_part() -> TestResult {
+        let held = held_at_first_put(
+            json!({"compression": "zstd", "tuning": upload_tuning(json!({}))}),
+            compressible_then_random(),
+        )
+        .await?;
+        assert!(held <= UPLOAD_BUDGET, "{held}");
+        assert!(held >= 2 * 5 * MIB_BYTES, "{held}");
+        Ok(())
+    }
+
+    /// An upload that does not fit beside another waits for it instead of allocating, and both
+    /// finish once the first gives its budget back.
+    #[tokio::test]
+    async fn uploads_that_do_not_fit_together_run_one_after_the_other() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(
+            &fake,
+            clock,
+            json!({"chunking": "fastcdc", "tuning": upload_tuning(json!({}))}),
+        )
+        .await?;
+        let content = cache.s3_content_store();
+        let (first, second) = (noise(5 * 1024 * 1024), noise(5 * 1024 * 1024 + 1));
+        let (first_digest, second_digest) =
+            (Digest::from_bytes(&first), Digest::from_bytes(&second));
+        let mut write_first = Box::pin(content.write(first_digest, BlobStream::from_bytes(first)));
+        let release = park_at_first_put(&fake, &mut write_first).await?;
+
+        let puts_before = fake.state.lock().put_requests;
+        let mut write_second =
+            Box::pin(content.write(second_digest, BlobStream::from_bytes(second)));
+        assert!(
+            futures::poll!(write_second.as_mut()).is_pending(),
+            "the second upload must wait for the first one's budget"
+        );
+        assert_eq!(
+            fake.state.lock().put_requests,
+            puts_before,
+            "the waiting upload must not have sent anything"
+        );
+        release.notify_one();
+        let (first, second) = tokio::time::timeout(
+            Duration::from_mins(1),
+            futures::future::join(write_first, write_second),
+        )
+        .await?;
+        first?;
+        second?;
+        assert_eq!(content.backend.uploads.available(), UPLOAD_BUDGET);
+        Ok(())
+    }
+
+    /// A blob whose bytes arrive when the test sends them.
+    fn fed(size: u64) -> (tokio::sync::mpsc::UnboundedSender<Bytes>, BlobStream) {
+        let (feed, received) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        let chunks = stream::unfold(received, |mut received| async move {
+            received.recv().await.map(|chunk| (Ok(chunk), received))
+        });
+        (
+            feed,
+            BlobStream {
+                size,
+                chunks: Box::pin(chunks),
+            },
+        )
+    }
+
+    /// Waits, with a hard deadline and without sleeping, until `done` holds, polling `work` so that
+    /// the uploads under test run.
+    async fn drive_until<T>(
+        work: &mut (impl Future<Output = T> + Unpin),
+        mut done: impl FnMut() -> bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !done() {
+                tokio::select! {
+                    biased;
+                    _ = &mut *work => return Err("the uploads ended before the condition held"),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            Ok(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    /// A part is charged when its assembly begins. Five uploads each stall in the middle of
+    /// their first part; the budget funds four parts, so four hold it and the fifth waits. A
+    /// charge taken only when a part is sent would leave the whole budget free here.
+    #[tokio::test]
+    async fn parts_take_their_budget_when_assembly_begins() -> TestResult {
+        const UPLOADS: u8 = 5;
+        const BLOB: usize = 12 * 1024 * 1024;
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, clock, json!({"tuning": upload_tuning(json!({}))})).await?;
+        let content = cache.s3_content_store();
+        let mut feeds = Vec::new();
+        let mut writes = Vec::new();
+        for fill in 1..=UPLOADS {
+            let payload = Bytes::from(vec![fill; BLOB]);
+            let (feed, body) = fed(BLOB as u64);
+            feed.send(payload.slice(..1024 * 1024))?;
+            writes.push(content.write(Digest::from_bytes(&payload), body));
+            feeds.push((feed, payload));
+        }
+        let mut all = Box::pin(futures::future::join_all(writes));
+
+        drive_until(&mut all, || content.backend.uploads.available() == 0).await?;
+        assert_eq!(fake.state.lock().upload_part_requests, 0);
+
+        for (feed, payload) in feeds {
+            feed.send(payload.slice(1024 * 1024..))?;
+        }
+        let results = tokio::time::timeout(Duration::from_mins(1), all).await?;
+        for result in results {
+            result?;
+        }
+        assert_eq!(
+            fake.state.lock().upload_part_requests,
+            3 * usize::from(UPLOADS)
+        );
+        assert_eq!(content.backend.uploads.available(), UPLOAD_BUDGET);
+        Ok(())
+    }
+
+    /// A part that is done gives its budget back while the upload waits for more input, because
+    /// the upload keeps driving its parts. An upload that polled them only between chunks would
+    /// not even send the part until the next chunk arrived.
+    #[tokio::test]
+    async fn a_finished_part_gives_its_budget_back_while_the_input_stalls() -> TestResult {
+        const BLOB: usize = 12 * 1024 * 1024;
+        const PART: usize = 5 * 1024 * 1024;
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, clock, json!({"tuning": upload_tuning(json!({}))})).await?;
+        let content = cache.s3_content_store();
+        let payload = noise(BLOB);
+        let (feed, body) = fed(BLOB as u64);
+        feed.send(payload.slice(..PART))?;
+        let mut write = Box::pin(content.write(Digest::from_bytes(&payload), body));
+
+        drive_until(&mut write, || {
+            fake.state.lock().upload_part_requests == 1
+                && content.backend.uploads.available() == UPLOAD_BUDGET
+        })
+        .await?;
+
+        feed.send(payload.slice(PART..))?;
+        drop(feed);
+        tokio::time::timeout(Duration::from_mins(1), write).await??;
+        assert_eq!(content.backend.uploads.available(), UPLOAD_BUDGET);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_part_larger_than_the_upload_budget_is_refused_before_any_upload() -> TestResult {
+        let clock = test_clock();
+        let fake = FakeS3::start("example-bucket", Arc::clone(&clock)).await?;
+        let cache = make_cache(&fake, clock, json!({"tuning": upload_tuning(json!({}))})).await?;
+        let content = cache.s3_content_store();
+        // 200 GiB needs parts of 21 MiB to stay within 10 000 parts: more than the 20 MiB budget.
+        // The body is never read: the refusal precedes any request.
+        let size = 200 * 1024 * 1024 * 1024_u64;
+        let digest = Digest::new([7; 32], size);
+        let body = BlobStream {
+            size,
+            chunks: Box::pin(stream::once(std::future::ready(Err(PortError::backend(
+                std::io::Error::other("the body must not be read"),
+            ))))),
+        };
+
+        let error = content
+            .write(digest, body)
+            .await
+            .err()
+            .ok_or("an oversized part must be refused")?;
+        let PortError::Config(source) = &error else {
+            return Err(format!("expected a configuration error, got {error:?}").into());
+        };
+        let aws = source
+            .downcast_ref::<AwsError>()
+            .ok_or("the cause is an AwsError")?;
+        let fix = gang_types::Fix::fix(aws).ok_or("the error carries a fix")?;
+        assert!(fix.contains("upload_buffer_bytes"), "fix was {fix}");
+        assert_eq!(fake.state.lock().create_multipart_requests, 0);
         Ok(())
     }
 

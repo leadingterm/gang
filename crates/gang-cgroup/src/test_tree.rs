@@ -151,6 +151,11 @@ impl TestTree {
         fs::write(self.absolute(cgroup).join(MEMORY_MAX), value).expect("seed memory.max");
     }
 
+    /// Seeds `memory.high` of `cgroup`.
+    pub(crate) fn set_memory_high(&self, cgroup: &Path, value: &str) {
+        fs::write(self.absolute(cgroup).join("memory.high"), value).expect("seed memory.high");
+    }
+
     /// Returns writes to `memory.max` before page rounding.
     pub(crate) fn memory_max_writes(&self) -> Vec<(PathBuf, String)> {
         self.state.lock().memory_max_writes.clone()

@@ -49,6 +49,9 @@ pub enum CgroupError {
         /// The controller name, as the kernel spells it.
         controller: &'static str,
     },
+    /// The memory limit of a cgroup could not be determined.
+    #[error(transparent)]
+    MemoryLimit(#[from] gang_os::cgroup::MemoryLimitError),
     /// A kernel interface file did not have the expected format.
     #[error("cannot parse {what}: {content:?}")]
     Malformed {

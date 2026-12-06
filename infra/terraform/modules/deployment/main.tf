@@ -73,6 +73,23 @@ module "storage" {
 }
 
 locals {
+  # The controller's declared memory: every budget the rendered gang.toml sets, and the defaults of
+  # those it does not set, plus the unbudgeted reserve. memory.json pins the defaults to the Rust
+  # constants by a test. The controller refuses to start in a task smaller than this.
+  memory_defaults  = jsondecode(file("${path.module}/memory.json"))
+  byte_units       = { B = 1, KiB = 1024, MiB = 1048576, GiB = 1073741824, TiB = 1099511627776 }
+  bytes_of         = { for key, text in { transport = var.http2_transport_memory_budget, small = var.s3_cache_memory.small_blob_cache_bytes, upload = var.s3_cache_memory.upload_buffer_bytes } : key => tonumber(regex("^[0-9]+", text)) * local.byte_units[regex("[A-Za-z]+$", text)] }
+  transport_budget = local.bytes_of.transport
+  declared_memory_bytes = sum([
+    local.transport_budget,
+    local.memory_defaults.max_inflight_blob_bytes,
+    local.memory_defaults.history_memory_budget,
+    local.memory_defaults.retained_operations_memory_budget,
+    local.bytes_of.small,
+    local.bytes_of.upload,
+    local.memory_defaults.existence_cache_bytes,
+    local.memory_defaults.unbudgeted_memory_reserve,
+  ])
   config_parameter_name = coalesce(var.config_parameter_name, "/${var.name}/gang.toml")
   group                 = var.database.engine != "sqlite"
   controller_shape      = local.group ? "service" : "instance"
@@ -135,6 +152,7 @@ locals {
     worker_port                       = local.worker_port
     http2_max_connections             = var.http2_max_connections
     http2_transport_memory_budget     = var.http2_transport_memory_budget
+    s3_cache_memory                   = var.s3_cache_memory
     health_port                       = var.load_balancer == null ? null : module.network.health_port
     proxy_protocol_enabled            = local.group && var.load_balancer != null
     proxy_trusted_cidrs               = local.group && var.load_balancer != null ? module.load_balancer[0].proxy_protocol_trusted_cidrs : []
@@ -224,6 +242,7 @@ module "controller" {
   security_group_id             = module.network.controller_security_group_id
   eip_allocation_id             = local.group ? null : module.network.controller_eip_allocation_id
   config_parameter_reference    = "${aws_ssm_parameter.config_generation.name}:1"
+  declared_memory_bytes         = local.declared_memory_bytes
   config_parameter_arns         = local.config_parameter_arns
   logs                          = var.controller_logs
   cache_bucket_arn              = module.storage.cache_bucket_arn

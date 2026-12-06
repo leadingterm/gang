@@ -5,7 +5,8 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 
 use gang_types::{
-    AuthenticationSettings, CaPin, Isa, NonZeroDuration, ProviderName, Url, property,
+    AuthenticationSettings, Bytes, CaPin, Isa, MemorySettings, NonZeroDuration, ProviderName, Url,
+    property,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,7 @@ use crate::authentication_config::AuthenticationConfig;
 use crate::builds_config::BuildsConfig;
 use crate::ca_pin_setting::CaPinSetting;
 use crate::dashboard_config::DashboardConfig;
+use crate::declared_memory::DeclaredMemory;
 use crate::errors::ConfigError;
 use crate::execution_config::ExecutionConfig;
 use crate::fleets::{Fleets, RawFleet};
@@ -558,6 +560,43 @@ impl<P: PluginSet> GangConfig<P, Vec<RawFleet<P::SandboxKey>>> {
 }
 
 impl<P: PluginSet, F> GangConfig<P, F> {
+    /// Every memory budget this configuration declares for the controller process: the `[server]`,
+    /// `[server.http2]` and `[actions]` budgets and what the selected plugins declare. The
+    /// scheduler's budgets count unless the role is `cache_proxy`, which runs no scheduler.
+    #[must_use]
+    pub fn declared_memory(&self) -> DeclaredMemory {
+        let runs_scheduler = self.server.role != ServerRole::CacheProxy;
+        let scheduled = |bytes: Bytes| if runs_scheduler { bytes } else { Bytes::new(0) };
+        let database = self
+            .database
+            .as_ref()
+            .map_or(Bytes::new(0), MemorySettings::declared_memory);
+        DeclaredMemory {
+            transport: self.server.http2.transport_memory_budget.get(),
+            inflight_blobs: self.server.max_inflight_blob_bytes.get(),
+            history: scheduled(self.actions.history_memory_budget.get()),
+            retained_operations: scheduled(self.actions.retained_operations_memory_budget.get()),
+            plugins: [
+                self.provisioner.declared_memory(),
+                self.cache.declared_memory(),
+                self.signer.declared_memory(),
+                database,
+            ]
+            .into_iter()
+            .chain(
+                self.identity
+                    .providers
+                    .values()
+                    .map(MemorySettings::declared_memory),
+            )
+            .chain([
+                self.authentication.clients.declared_memory(),
+                self.authentication.workers.declared_memory(),
+            ])
+            .fold(Bytes::new(0), Bytes::saturating_add),
+        }
+    }
+
     /// This configuration with the server's CA pinned to `pin`.
     #[must_use]
     pub fn pinned(mut self, pin: CaPin) -> Self {

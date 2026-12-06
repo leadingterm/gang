@@ -252,6 +252,62 @@ variables {
 
 
 
+# The controller module rejects a host whose task memory is below this sum (its own tests pin that);
+# here the deployment must hand it the transport budget it renders plus the pinned defaults.
+run "the_controller_is_given_the_declared_memory_of_the_rendered_budgets" {
+  command = plan
+  variables {
+    database                      = { engine = "postgres", postgres = { rds = {} } }
+    controller_count              = 1
+    hostname                      = "gang.example.com"
+    load_balancer                 = {}
+    nat_mode                      = "per_az"
+    http2_transport_memory_budget = "2GiB"
+  }
+
+  assert {
+    # transport 2 GiB; in-flight blobs 1 GiB; history 512 MiB; retained operations 384 MiB; small
+    # blobs and upload buffers 256 MiB each; the existence cache 102 760 448 B; the reserve 1.5 GiB.
+    condition     = output.controller_declared_memory_bytes == 2147483648 + 1073741824 + 536870912 + 402653184 + 268435456 + 268435456 + 102760448 + 1610612736
+    error_message = "The declared memory must be the rendered budgets plus the memory.json defaults and the reserve."
+  }
+}
+
+run "the_declared_memory_follows_the_s3_cache_budgets_the_module_renders" {
+  command = apply
+  variables {
+    database         = { engine = "postgres", postgres = { rds = {} } }
+    controller_count = 1
+    hostname         = "gang.example.com"
+    load_balancer    = {}
+    nat_mode         = "per_az"
+    s3_cache_memory  = { small_blob_cache_bytes = "0B", upload_buffer_bytes = "512MiB" }
+  }
+
+  assert {
+    condition     = output.controller_declared_memory_bytes == 1073741824 + 1073741824 + 536870912 + 402653184 + 0 + 536870912 + 102760448 + 1610612736
+    error_message = "The declared memory must count the S3 cache budgets that gang.toml sets."
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "small_blob_cache_bytes = \"0B\"") && strcontains(output.gang_toml, "upload_buffer_bytes = \"512MiB\"")
+    error_message = "gang.toml must carry the S3 cache budgets the plan counted."
+  }
+}
+
+run "extra_config_toml_cannot_set_a_declared_s3_budget" {
+  command = plan
+  variables {
+    database          = { engine = "postgres", postgres = { rds = {} } }
+    controller_count  = 1
+    hostname          = "gang.example.com"
+    load_balancer     = {}
+    nat_mode          = "per_az"
+    extra_config_toml = "[cache.s3.tuning]\nupload_buffer_bytes = \"1GiB\"\n"
+  }
+  expect_failures = [var.extra_config_toml]
+}
+
 run "rds_group_shape" {
   command = apply
   variables {

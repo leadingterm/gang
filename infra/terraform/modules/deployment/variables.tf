@@ -679,6 +679,31 @@ variable "http2_transport_memory_budget" {
   }
 }
 
+variable "s3_cache_memory" {
+  type = object({
+    small_blob_cache_bytes = optional(string, "256MiB")
+    upload_buffer_bytes    = optional(string, "256MiB")
+  })
+  nullable    = false
+  default     = {}
+  description = <<-EOT
+    The controller's S3 cache budgets, written to [cache.s3.tuning]. They are memory the controller holds
+    for the cache, so the plan counts them against the task memory it proves the controller fits (the
+    controller refuses to start in a task smaller than its declared budgets plus the reserve). That is
+    why they are settings of this module and cannot be set in extra_config_toml.
+    small_blob_cache_bytes: payloads of small blobs kept in memory, a byte size such as "256MiB"; "0B" disables the cache.
+    upload_buffer_bytes: ceiling on the buffers S3 uploads hold at once, across all uploads, a nonzero byte size. Uploads wait for it. It must fund the largest upload the controller makes, about 70 MiB at the default concurrency.
+  EOT
+
+  validation {
+    condition = (
+      can(regex("^(0|[1-9][0-9]*)(B|KiB|MiB|GiB|TiB)$", var.s3_cache_memory.small_blob_cache_bytes)) &&
+      can(regex("^[1-9][0-9]*(B|KiB|MiB|GiB|TiB)$", var.s3_cache_memory.upload_buffer_bytes))
+    )
+    error_message = "s3_cache_memory sizes must be byte sizes such as \"256MiB\": digits followed by B, KiB, MiB, GiB or TiB, with no spaces or fractions; small_blob_cache_bytes may be zero, upload_buffer_bytes may not."
+  }
+}
+
 variable "extra_config_toml" {
   type        = string
   description = <<-EOT
@@ -690,6 +715,8 @@ variable "extra_config_toml" {
     [database.sqlite].busy_timeout and [authentication.workers.mtls].certificate_ttl. The module owns
     [metrics]: use gang_settings.metrics_interval to change the interval; the deployment name sets the namespace.
     The module always opens
+    [cache.s3.tuning] and owns small_blob_cache_bytes and upload_buffer_bytes (s3_cache_memory) and existence_cache_entries (its default),
+    so other S3 tunables are not available here. The module always opens
     [server.http2] and owns max_connections and transport_memory_budget. Other unexposed settings such as receive_window
     retain their runtime defaults.
     For load-balanced shared databases, the
@@ -704,6 +731,11 @@ variable "extra_config_toml" {
   validation {
     condition     = startswith(element(concat([for l in split("\n", var.extra_config_toml) : trimspace(l) if trimspace(l) != "" && !startswith(trimspace(l), "#")], ["["]), 0), "[")
     error_message = "extra_config_toml must consist of [table] sections: its first non-blank, non-comment line must start with \"[\"."
+  }
+
+  validation {
+    condition     = !can(regex("(?m)^\\s*(\\[\\s*cache\\s*\\.\\s*s3\\s*\\.\\s*tuning\\s*\\]|(small_blob_cache_bytes|upload_buffer_bytes|existence_cache_entries)\\s*=)", var.extra_config_toml))
+    error_message = "extra_config_toml cannot open [cache.s3.tuning] or set small_blob_cache_bytes, upload_buffer_bytes or existence_cache_entries: they are the controller's declared memory, which this module renders from s3_cache_memory (and fixes at the default for existence_cache_entries) and proves against the task memory."
   }
 }
 

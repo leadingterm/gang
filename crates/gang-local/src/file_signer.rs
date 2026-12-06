@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gang_spi::{CertificateSignerPort, Plugin, PluginContext, PortError, SignatureAlgorithm};
-use gang_types::AbsolutePathBuf;
+use gang_types::{AbsolutePathBuf, Bytes, MemorySettings};
 use p256::ecdsa::{DerSignature, SigningKey, signature::Signer};
 use p256::pkcs8::EncodePublicKey;
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,12 @@ struct KeyPaths {
     file: PathBuf,
     /// The directory that holds the key file; created on first use when missing, never changed.
     directory: PathBuf,
+}
+
+impl MemorySettings for FileSignerConfig {
+    fn declared_memory(&self) -> Bytes {
+        Bytes::new(0)
+    }
 }
 
 impl Plugin for FileSigner {

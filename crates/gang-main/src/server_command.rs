@@ -12,13 +12,14 @@ use gang_config::{
     Transport,
 };
 use gang_engine::{Engine, EngineConfig};
+use gang_os::cgroup::MemoryLimitError;
 use gang_server::{
     DeviceSettings, HandshakeSettings, Listeners, LoginSettings, Parts, Provider, Providers,
     PublicEndpoint, RequestLimits, Server, ServerSettings, TlsSettings, TransportSettings,
 };
 use gang_spi::{ControllerId, ControllerReady, LoginClient, PluginContext};
 use gang_types::announcement::{Announcement, ListenerRole};
-use gang_types::{Isa, NonZeroDuration, ProviderName, Url};
+use gang_types::{Bytes, Isa, NonZeroDuration, ProviderName, Url};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -114,6 +115,16 @@ async fn serve(
     out: &Output,
     data_plane: tokio::runtime::Handle,
 ) -> Result<ExitCode> {
+    serve_within(loaded, out, data_plane, gang_os::cgroup::memory_limit).await
+}
+
+/// [`serve`], proving the declared memory budgets against the limit `memory_limit` reads.
+async fn serve_within(
+    loaded: LoadedConfig,
+    out: &Output,
+    data_plane: tokio::runtime::Handle,
+    memory_limit: impl FnOnce() -> std::result::Result<Option<Bytes>, MemoryLimitError>,
+) -> Result<ExitCode> {
     let shutdown = gang_os::shutdown_signal().map_err(MainError::Signals)?;
     let (stop, stopped) = oneshot::channel();
     let (prepared, preparation) = oneshot::channel();
@@ -125,6 +136,7 @@ async fn serve(
         },
         prepared,
         data_plane,
+        memory_limit,
     ));
     stop_during_preparation(shutdown, preparation, stop, work)
         .await
@@ -158,7 +170,13 @@ async fn serve_prepared(
     shutdown: impl Future<Output = ()> + Send + 'static,
     prepared: oneshot::Sender<()>,
     data_plane: tokio::runtime::Handle,
+    memory_limit: impl FnOnce() -> std::result::Result<Option<Bytes>, MemoryLimitError>,
 ) -> Result<ExitCode> {
+    gang_engine::prove_memory(
+        &loaded.config.declared_memory(),
+        loaded.config.server.unbudgeted_memory_reserve,
+        memory_limit,
+    )?;
     if loaded.config.server.role == ServerRole::CacheProxy {
         return serve_proxy(loaded, out, shutdown, prepared, data_plane).await;
     }
@@ -606,9 +624,13 @@ async fn bind(role: ListenerRole, address: SocketAddr) -> Result<TcpListener> {
 #[cfg(test)]
 mod tests {
     use gang_config::ServerTransport;
+    use gang_engine::MemoryProofError;
     use gang_testkit::TestResult;
 
     use super::*;
+
+    /// A refusal returns at once; this bounds a regression that starts serving instead.
+    const TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
     #[test]
     fn saturated_data_runtime_does_not_block_control_tasks() -> TestResult {
@@ -808,6 +830,59 @@ mod tests {
         assert_eq!(settings.leadership, leadership);
         assert_eq!(settings.revocation_refresh_interval, refresh);
         assert_eq!(settings.attempt_budget, std::time::Duration::from_secs(47));
+        Ok(())
+    }
+
+    /// Server start proves the declared memory budgets against the process's memory limit before it
+    /// binds anything: a limit below the declared sum plus the reserve refuses to start, so deleting
+    /// the proof from the start path fails this test.
+    #[tokio::test]
+    async fn server_start_refuses_a_memory_limit_below_the_declared_budgets() -> TestResult {
+        let path = crate::checked_in_configs::checked_in_config("gang.local.plaintext.toml")?;
+        let loaded = LoadedConfig::load(&path)?;
+        let declared = loaded.config.declared_memory();
+        let reserve = loaded.config.server.unbudgeted_memory_reserve;
+        let required = declared.total().saturating_add(reserve.get());
+        let (out, _, _) = Output::captured();
+        let too_small = Bytes::new(required.get() - 1);
+        let refused = tokio::time::timeout(
+            TEST_DEADLINE,
+            serve_within(loaded, &out, tokio::runtime::Handle::current(), || {
+                Ok(Some(too_small))
+            }),
+        )
+        .await?;
+        assert!(
+            matches!(
+                refused,
+                Err(MainError::MemoryBudget(MemoryProofError::Budget(_)))
+            ),
+            "{refused:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_start_refuses_a_memory_limit_that_cannot_be_read() -> TestResult {
+        let path = crate::checked_in_configs::checked_in_config("gang.local.plaintext.toml")?;
+        let loaded = LoadedConfig::load(&path)?;
+        let (out, _, _) = Output::captured();
+        let refused = tokio::time::timeout(
+            TEST_DEADLINE,
+            serve_within(loaded, &out, tokio::runtime::Handle::current(), || {
+                Err(MemoryLimitError::Unavailable {
+                    reason: "no cgroup v2 line in /proc/self/cgroup",
+                })
+            }),
+        )
+        .await?;
+        assert!(
+            matches!(
+                refused,
+                Err(MainError::MemoryBudget(MemoryProofError::Limit(_)))
+            ),
+            "{refused:?}"
+        );
         Ok(())
     }
 
