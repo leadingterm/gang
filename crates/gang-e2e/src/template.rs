@@ -558,6 +558,7 @@ fn placement_fleet(
         vcpus_per_instance: base.vcpus_per_instance,
         memory_per_instance: base.memory_per_instance,
         disk_per_instance: base.disk_per_instance,
+        instance_types: base.instance_types.clone(),
         idle_timeout: base.idle_timeout,
         max_drain_wait: base.max_drain_wait,
         boot_grace: base.boot_grace,

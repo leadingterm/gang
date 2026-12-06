@@ -13,7 +13,7 @@ use gang_spi::{
     ProvisionerPort, SchedulerPort, ScratchVolumePort, StoreAccess, WorkerEvacuation, WorkerSpec,
     WorkerStores, WorkerTls, WorkloadCredentialPort,
 };
-use gang_types::ActionEnvironment;
+use gang_types::{ActionEnvironment, EnvironmentName};
 
 /// Local sandbox identity and read-only tree capability produced by `build_sandbox`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,18 +289,13 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
     let mut properties = fleet.properties.clone();
     properties.set_action_environment(&sandbox_info.environment);
     properties.set_memory_capacity(capacity);
-    let stores = match cache.worker_access() {
-        StoreAccess::Direct => WorkerStores::Direct {
-            content: Arc::new(cache.content_store()?),
-            actions: Arc::new(cache.action_store(&actions.environment)?),
-        },
-        StoreAccess::ViaController => WorkerStores::ViaController,
-    };
+    let stores = worker_stores(cache, &actions.environment)?;
     let spec = WorkerSpec {
         actions,
         input_trees: file.execution.input_trees,
         memory_pool,
         instance: identity.instance,
+        instance_type: identity.instance_type,
         properties,
         lifetime,
         work_directory: layout.work_directory(),
@@ -318,6 +313,20 @@ async fn describe<D: WorkerDeployment, P: PluginSet>(
         stores,
     };
     Ok((plan, limits))
+}
+
+/// The stores the worker reaches: opened itself, or through the controller.
+fn worker_stores<C: CacheStorePort>(
+    cache: &C,
+    environment: &EnvironmentName,
+) -> Result<WorkerStores<C::Content, C::Actions>, WorkerError> {
+    Ok(match cache.worker_access() {
+        StoreAccess::Direct => WorkerStores::Direct {
+            content: Arc::new(cache.content_store()?),
+            actions: Arc::new(cache.action_store(environment)?),
+        },
+        StoreAccess::ViaController => WorkerStores::ViaController,
+    })
 }
 
 fn bind_trees(input_trees: InputTrees, sandbox: &SandboxInfo) -> Result<bool, WorkerError> {
@@ -768,6 +777,7 @@ mod tests {
         let provisioner = FakeProvisioner::new(
             gang_spi::InstanceIdentity {
                 instance: InstanceId::try_new("i-via").expect("instance"),
+                instance_type: gang_types::InstanceType::LOCAL,
                 fleet: FleetName::try_new("example-fleet").expect("fleet"),
                 isa: Isa::X86_64,
             },

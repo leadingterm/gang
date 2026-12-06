@@ -1125,6 +1125,7 @@ mod tests {
             environment: Some(proto::ActionEnvironment {
                 identity: "host:test".to_owned(),
             }),
+            instance_type: "m8id.4xlarge".to_owned(),
         }
     }
 

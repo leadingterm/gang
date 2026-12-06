@@ -813,6 +813,7 @@ fn spawn_worker_with_input(
             actions,
             memory_pool,
             instance,
+            instance_type: gang_types::InstanceType::LOCAL,
             properties,
             lifetime: WorkerLifetime::LongLived,
             work_directory: paths.work,
@@ -1114,6 +1115,7 @@ async fn a_worker_whose_certificate_is_revoked_ends_instead_of_reconnecting() ->
         actions: Arc::new(gang_config::ActionsConfig::default()),
         memory_pool: None,
         instance: InstanceId::try_new(WORKER_INSTANCE)?,
+        instance_type: gang_types::InstanceType::LOCAL,
         properties: default_fleet()?,
         lifetime: WorkerLifetime::LongLived,
         work_directory: paths.work,
@@ -3008,6 +3010,7 @@ fn worker_fleets() -> Result<gang_config::Fleets<gang_testkit::TestPlugins>, Box
                 idle_timeout: Duration::from_secs(15),
                 max_drain_wait: Duration::from_mins(1),
                 boot_grace: Duration::from_secs(30),
+                instance_types: [].into(),
                 actions: gang_types::FleetActionPolicy::default(),
             },
             sandbox: gang_testkit::SandboxKey::Noop,
@@ -3335,6 +3338,7 @@ fn worker_registration(
         environment,
         retirement: false,
         admission: None,
+        instance_type: gang_types::InstanceType::LOCAL.as_str().to_owned(),
     })
 }
 

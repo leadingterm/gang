@@ -15,6 +15,7 @@ use gang_types::FleetCatalog;
 use gang_types::FleetCountError;
 use gang_types::FleetName;
 use gang_types::InstanceId;
+use gang_types::InstanceType;
 use gang_types::MAX_FLEETS;
 use gang_types::NameError;
 use gang_types::WorkerId;
@@ -179,6 +180,8 @@ pub struct WorkerRegistration {
     pub protocol: WorkerProtocol,
     /// Physical instance hosting this worker process.
     pub instance: Arc<InstanceId>,
+    /// Provider machine type of `instance`; `None` from workers that do not report it.
+    pub instance_type: Option<Arc<InstanceType>>,
     /// Fleet name the worker belongs to.
     pub fleet: FleetName,
     /// Worker Gang package version string.
@@ -313,6 +316,8 @@ pub struct Worker {
     pub fleet_name: FleetName,
     /// Physical instance hosting this worker generation.
     pub instance: Arc<InstanceId>,
+    /// Provider machine type of `instance`, when the worker reports it.
+    pub instance_type: Option<Arc<InstanceType>>,
     /// Monotonic generation sequence within the physical instance.
     pub instance_generation_seq: u64,
     /// Reported Gang package version string.
@@ -836,6 +841,7 @@ impl WorkerRegistry {
             fleet,
             fleet_name: registration.fleet,
             instance: registration.instance,
+            instance_type: registration.instance_type,
             instance_generation_seq,
             gang_version: registration.gang_version,
             properties: registration.properties,
@@ -1196,6 +1202,7 @@ mod tests {
             effective_max_inflight: None,
             protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+            instance_type: None,
             fleet: FleetName::try_new("build-x86").expect("fleet"),
             gang_version: "0.3.9".to_owned(),
             properties: BTreeMap::new(),

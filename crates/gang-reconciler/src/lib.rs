@@ -27,6 +27,7 @@
 //!     max_drain_wait: Duration::from_mins(1),
 //!     boot_grace: Duration::from_secs(30),
 //!     actions: Default::default(),
+//!     instance_types: [].into(),
 //! };
 //! let mut fleets = [FleetPass::new(policy.clone())];
 //!

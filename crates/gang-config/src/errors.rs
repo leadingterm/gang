@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use gang_types::{FleetName, Isa, MAX_FLEETS, ProviderName, RoleName, Url};
+use gang_types::{FleetName, InstanceType, Isa, MAX_FLEETS, ProviderName, RoleName, Url};
 
 /// A configuration file that cannot be used.
 ///
@@ -110,6 +110,15 @@ pub enum ConfigError {
     #[error("fleet `{0}` is declared twice")]
     #[fix("give every [[fleets]] entry its own name")]
     DuplicateFleet(FleetName),
+    /// A fleet lists one instance type twice.
+    #[error("fleet `{fleet}` lists instance type `{instance_type}` twice")]
+    #[fix("list each of the fleet's instance types once")]
+    DuplicateInstanceType {
+        /// The fleet's name.
+        fleet: FleetName,
+        /// The repeated instance type.
+        instance_type: InstanceType,
+    },
     /// More fleets are declared than the platform supports.
     #[error("{count} fleets declared, at most {} are supported", MAX_FLEETS)]
     #[fix("declare at most {} fleets", MAX_FLEETS)]
@@ -450,6 +459,10 @@ mod tests {
                 source: Box::new(syntax_error()),
             },
             ConfigError::DuplicateFleet(fleet()),
+            ConfigError::DuplicateInstanceType {
+                fleet: fleet(),
+                instance_type: InstanceType::LOCAL,
+            },
             ConfigError::TooManyFleets {
                 count: MAX_FLEETS + 1,
             },

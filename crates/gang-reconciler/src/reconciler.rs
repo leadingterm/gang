@@ -11,11 +11,10 @@ use std::time::Duration;
 use gang_clock::{Tick, Timestamp};
 use gang_config::{FleetPolicy, ScalingConfig};
 use gang_spi::{
-    FleetInstance, FleetResourceCapacity, FleetSupply, InstanceGeneration, TerminationMode,
-    WorkerState,
+    FleetInstance, FleetSupply, InstanceGeneration, ObservedCapacity, TerminationMode, WorkerState,
 };
 use gang_types::health::CLIENT_REROUTE_BOUND;
-use gang_types::{InstanceId, InstanceLifecycle, NonZeroBytes, SaturatingInto};
+use gang_types::{InstanceCapacities, InstanceId, InstanceLifecycle, NonZeroBytes, SaturatingInto};
 
 use crate::activity::Activity;
 use crate::demand::place;
@@ -196,6 +195,9 @@ pub struct Reconciler {
     running_reservations: Vec<crate::Demand>,
     planner: WorkPlanner,
     capacities: Vec<Capacity>,
+    /// Per-instance sizing of each fleet, from the last capacity each instance type advertised;
+    /// it outlives controller terms, whose snapshots start without observations.
+    instance_capacities: Vec<InstanceCapacities>,
     census: Vec<FleetCensus>,
     readiness: Vec<Option<Duration>>,
     orphan_plan: Plan,
@@ -236,6 +238,10 @@ impl Reconciler {
                     instances: Vec::with_capacity(p.instances.max().get() as usize),
                 })
                 .collect(),
+            instance_capacities: fleets
+                .iter()
+                .map(|p| InstanceCapacities::new(p.instance(), Arc::clone(&p.instance_types)))
+                .collect(),
             census: (0..fleets.len()).map(|_| FleetCensus::default()).collect(),
             readiness: vec![None; fleets.len()],
             orphan_plan: Plan::new(),
@@ -273,7 +279,11 @@ impl Reconciler {
             demand_settled: now.saturating_duration_since(first) >= CLIENT_REROUTE_BOUND,
         };
         let snapshot = hosted.snapshot();
-        observe_capacities(fleets, &snapshot.fleet_capacity);
+        observe_capacities(
+            &mut self.instance_capacities,
+            fleets,
+            &snapshot.observed_capacity,
+        );
         self.repair_workers.clear();
         for step in plan.steps.drain(..) {
             if let Action::ReinforceDrain(worker) = step.action {
@@ -1410,19 +1420,32 @@ fn victim_order(
         .then_with(|| worker.cmp(other_worker))
 }
 
-fn observe_capacities(fleets: &mut [FleetPass], observations: &[FleetResourceCapacity]) {
+/// Records each observed instance type and resizes a fleet's instances whenever its
+/// [`InstanceCapacities::sizing`] changes.
+fn observe_capacities(
+    capacities: &mut [InstanceCapacities],
+    fleets: &mut [FleetPass],
+    observations: &[ObservedCapacity],
+) {
     for observation in observations {
-        if let Some(fleet) = fleets.get_mut(observation.fleet) {
-            let capacity = observation.capacity;
-            if let (Some(vcpus), Some(memory), Some(disk)) = (
-                NonZeroU32::new(capacity.vcpus),
-                NonZeroBytes::new(capacity.memory),
-                NonZeroBytes::new(capacity.disk),
-            ) {
-                fleet.policy.vcpus_per_instance = vcpus;
-                fleet.policy.memory_per_instance = memory;
-                fleet.policy.disk_per_instance = disk;
-            }
+        let (Some(capacities), Some(fleet)) = (
+            capacities.get_mut(observation.fleet),
+            fleets.get_mut(observation.fleet),
+        ) else {
+            continue;
+        };
+        if !capacities.observe(observation.instance_type.as_ref(), observation.capacity) {
+            continue;
+        }
+        let sizing = capacities.sizing();
+        if let (Some(vcpus), Some(memory), Some(disk)) = (
+            NonZeroU32::new(sizing.vcpus),
+            NonZeroBytes::new(sizing.memory),
+            NonZeroBytes::new(sizing.disk),
+        ) {
+            fleet.policy.vcpus_per_instance = vcpus;
+            fleet.policy.memory_per_instance = memory;
+            fleet.policy.disk_per_instance = disk;
         }
     }
 }
@@ -1553,18 +1576,31 @@ mod tests {
         Ok(())
     }
 
-    fn fleet_capacity_snapshot(
-        capacities: &[(usize, gang_types::Resources)],
+    fn observed_snapshot(
+        observed: Vec<gang_spi::ObservedCapacity>,
         queued: Vec<gang_spi::QueuedDemand>,
     ) -> gang_spi::SchedulerSnapshot {
         gang_spi::SchedulerSnapshot {
-            fleet_capacity: capacities
-                .iter()
-                .map(|&(fleet, capacity)| gang_spi::FleetResourceCapacity { fleet, capacity })
-                .collect(),
+            observed_capacity: observed,
             queued,
             ..gang_spi::SchedulerSnapshot::default()
         }
+    }
+
+    fn observed(
+        fleet: usize,
+        instance_type: Option<&str>,
+        capacity: gang_types::Resources,
+    ) -> TestResult<gang_spi::ObservedCapacity> {
+        let instance_type = instance_type
+            .map(gang_types::InstanceType::try_new)
+            .transpose()?
+            .map(Arc::new);
+        Ok(gang_spi::ObservedCapacity {
+            fleet,
+            instance_type,
+            capacity,
+        })
     }
 
     #[test]
@@ -1585,7 +1621,7 @@ mod tests {
             let profiles = SourceProfiles::new(&scaling, gang_config::HistoryWindow::from_units(1));
             let mut reconciler = Reconciler::new(&policies, scaling, profiles);
             let mut plan = Plan::new();
-            let observed = Resources {
+            let lowered = Resources {
                 vcpus: 8,
                 memory: Bytes::mib(62_229),
                 disk: Bytes::gib(60),
@@ -1609,8 +1645,8 @@ mod tests {
                     ..ActionResources::default()
                 },
             };
-            let mut snapshot = fleet_capacity_snapshot(
-                &[(0, observed), (9, observed)],
+            let mut snapshot = observed_snapshot(
+                vec![observed(0, None, lowered)?, observed(9, None, lowered)?],
                 vec![gang_spi::QueuedDemand {
                     source: None,
                     candidates: FleetSet::prefix(1)?,
@@ -1624,25 +1660,30 @@ mod tests {
             hosted.replace(&mut snapshot);
             reconciler.reconcile(&mut fleets, &hosted, time(0), &mut plan);
             let mut expected = policies[0].clone();
-            expected.vcpus_per_instance = gang_types::nonzero_u32(observed.vcpus);
-            expected.memory_per_instance = NonZeroBytes::new(observed.memory).unwrap();
-            expected.disk_per_instance = NonZeroBytes::new(observed.disk).unwrap();
+            expected.vcpus_per_instance = gang_types::nonzero_u32(lowered.vcpus);
+            expected.memory_per_instance = NonZeroBytes::new(lowered.memory).unwrap();
+            expected.disk_per_instance = NonZeroBytes::new(lowered.disk).unwrap();
             assert_eq!(fleets[0].policy, expected);
             assert_eq!(fleets[1].policy, policies[1]);
             assert_eq!(fleets[0].outlook.demand.instances(&fleets[0].policy), 2);
             assert_eq!(fleets[0].outlook.demand.instances(&policies[0]), 1);
 
-            let mut snapshot = fleet_capacity_snapshot(&[(0, configured), (1, observed)], queued);
+            // A newer observation of the same type replaces the last one.
+            let mut snapshot = observed_snapshot(
+                vec![observed(0, None, configured)?, observed(1, None, lowered)?],
+                queued,
+            );
             hosted.replace(&mut snapshot);
             reconciler.reconcile(&mut fleets, &hosted, time(1), &mut plan);
             assert_eq!(fleets[0].policy, policies[0]);
             let mut other_expected = policies[1].clone();
-            other_expected.vcpus_per_instance = gang_types::nonzero_u32(observed.vcpus);
-            other_expected.memory_per_instance = NonZeroBytes::new(observed.memory).unwrap();
-            other_expected.disk_per_instance = NonZeroBytes::new(observed.disk).unwrap();
+            other_expected.vcpus_per_instance = gang_types::nonzero_u32(lowered.vcpus);
+            other_expected.memory_per_instance = NonZeroBytes::new(lowered.memory).unwrap();
+            other_expected.disk_per_instance = NonZeroBytes::new(lowered.disk).unwrap();
             assert_eq!(fleets[1].policy, other_expected);
             assert_eq!(fleets[0].outlook.demand.instances(&fleets[0].policy), 1);
 
+            // A snapshot without observations, as after a controller restart, keeps them.
             let mut snapshot = gang_spi::SchedulerSnapshot::default();
             hosted.replace(&mut snapshot);
             reconciler.reconcile(&mut fleets, &hosted, time(2), &mut plan);
@@ -1652,14 +1693,16 @@ mod tests {
         Ok(())
     }
 
-    /// Instances implied by `memory` of queued demand once `advertised` capacity is observed
-    /// for a fleet whose configured estimate is `configured`.
+    /// Instances implied by queued `memory` demand on a fleet that declares `instance_types`,
+    /// whose configured memory estimate is `configured`, once `advertised` per-type memory is
+    /// observed.
     fn instances_for_queued_memory(
         configured: gang_types::Bytes,
-        advertised: gang_types::Bytes,
+        instance_types: &[&str],
+        advertised: &[(&str, gang_types::Bytes)],
         memory: gang_types::Bytes,
     ) -> TestResult<u32> {
-        use gang_types::{ActionResources, FleetSet, Resources};
+        use gang_types::{ActionResources, FleetSet, InstanceType, Resources};
 
         let (_, mut fleets, mut hosted) = fixture(0, false, false)?;
         fleets[0].policy.vcpus_per_instance = gang_types::nonzero_u32(16);
@@ -1667,19 +1710,25 @@ mod tests {
         fleets[0].policy.disk_per_instance = NonZeroBytes::gib(500);
         fleets[0].policy.instances =
             gang_config::InstanceBounds::try_new(0, gang_types::nonzero_u32(8))?;
+        fleets[0].policy.instance_types = instance_types
+            .iter()
+            .map(|name| InstanceType::try_new(*name))
+            .collect::<Result<_, _>>()?;
         let policies = [fleets[0].policy.clone()];
         let scaling = Arc::new(ScalingConfig::default());
         let profiles = SourceProfiles::new(&scaling, gang_config::HistoryWindow::from_units(1));
         let mut reconciler = Reconciler::new(&policies, scaling, profiles);
-        let mut snapshot = fleet_capacity_snapshot(
-            &[(
-                0,
-                Resources {
-                    vcpus: 16,
-                    memory: advertised,
-                    disk: gang_types::Bytes::gib(500),
-                },
-            )],
+        let mut rows = Vec::with_capacity(advertised.len());
+        for &(instance_type, memory) in advertised {
+            let capacity = Resources {
+                vcpus: 16,
+                memory,
+                disk: gang_types::Bytes::gib(500),
+            };
+            rows.push(observed(0, Some(instance_type), capacity)?);
+        }
+        let mut snapshot = observed_snapshot(
+            rows,
             vec![gang_spi::QueuedDemand {
                 source: None,
                 candidates: FleetSet::prefix(1)?,
@@ -1697,23 +1746,41 @@ mod tests {
         Ok(fleets[0].outlook.demand.instances(&fleets[0].policy))
     }
 
+    /// The production demand: 68.29 GiB and 127.20 GiB of queued memory.
+    const DEMAND_68_29: gang_types::Bytes = gang_types::Bytes::mib(69_929);
+    const DEMAND_127_20: gang_types::Bytes = gang_types::Bytes::mib(130_253);
+
     #[test]
-    fn demand_is_sized_by_advertised_capacity_above_or_below_the_configured_estimate() -> TestResult
-    {
+    fn homogeneous_fleet_sizes_by_advertised_capacity_above_estimate() -> TestResult {
         use gang_types::Bytes;
 
-        let configured = Bytes::gib(63);
-        let advertised = Bytes::mib(125_460); // 122.52 GiB
-        // One advertised instance covers 68.29 GiB; the configured estimate would buy two.
-        assert_eq!(
-            instances_for_queued_memory(configured, advertised, Bytes::mib(69_929))?,
-            1
-        );
-        // 127.20 GiB needs two advertised instances (245.05 GiB), not three configured ones.
-        assert_eq!(
-            instances_for_queued_memory(configured, advertised, Bytes::mib(130_253))?,
-            2
-        );
+        let advertised = [("r7gd.4xlarge", Bytes::mib(125_460))]; // 122.52 GiB
+        let instances = |demand| {
+            instances_for_queued_memory(Bytes::gib(63), &["r7gd.4xlarge"], &advertised, demand)
+        };
+        // One advertised instance covers 68.29 GiB; the 63 GiB estimate would buy two.
+        assert_eq!(instances(DEMAND_68_29)?, 1);
+        // 127.20 GiB needs two advertised instances, not three estimated ones.
+        assert_eq!(instances(DEMAND_127_20)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mixed_fleet_buys_by_its_smallest_launchable_type() -> TestResult {
+        use gang_types::Bytes;
+
+        let types = ["r8id.4xlarge", "m8id.4xlarge"];
+        let large = ("r8id.4xlarge", Bytes::mib(125_460));
+        // Only the 128 GiB type is observed: the unseen 64 GiB type keeps its estimate.
+        let instances = |advertised: &[(&str, Bytes)], demand| {
+            instances_for_queued_memory(Bytes::gib(64), &types, advertised, demand)
+        };
+        assert_eq!(instances(&[large], DEMAND_68_29)?, 2);
+        assert_eq!(instances(&[large], DEMAND_127_20)?, 2);
+        // Once the 64 GiB type advertises 62.5 GiB, that minimum sizes the fleet.
+        let small = ("m8id.4xlarge", Bytes::mib(64_000));
+        assert_eq!(instances(&[large, small], DEMAND_68_29)?, 2);
+        assert_eq!(instances(&[large, small], DEMAND_127_20)?, 3);
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 //! Node lifecycle: who this node is, whether the provisioner is taking it back, and whether it is parked.
 
 use gang_clock::Timestamp;
-use gang_types::{FleetName, InstanceId, Isa};
+use gang_types::{FleetName, InstanceId, InstanceType, Isa};
 
 use crate::{PortError, port};
 
@@ -48,6 +48,8 @@ pub struct InstanceIdentity {
     pub fleet: FleetName,
     /// The instruction set the hardware runs; the hardware is the truth.
     pub isa: Isa,
+    /// The provider's machine type for the instance, such as `r8id.4xlarge`.
+    pub instance_type: InstanceType,
 }
 
 /// A provisioner announcement that the node will be terminated.

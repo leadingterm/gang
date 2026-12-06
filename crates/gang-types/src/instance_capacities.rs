@@ -1,0 +1,161 @@
+//! The per-instance capacity of a fleet whose instance types may differ.
+
+use std::sync::Arc;
+
+use crate::{InstanceType, Resources};
+
+/// The usable per-instance capacity a fleet is sized by, from the last capacity each of its
+/// instance types advertised.
+///
+/// The sizing capacity is the per-dimension minimum over every type the fleet may launch. A
+/// declared type contributes its last observed capacity, or the configured estimate until a worker
+/// of that type is observed. A fleet that declares no types also contributes the estimate, because
+/// any type may launch, and an observed type that is not declared contributes its observation.
+/// Sizing is exact for a homogeneous fleet and conservative for a mixed one. Observations outlive
+/// the workers that made them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceCapacities {
+    estimate: Resources,
+    declared: Arc<[InstanceType]>,
+    /// Last observation per instance type, ordered by type; `None` stands for workers that did
+    /// not report one.
+    observed: Vec<(Option<Arc<InstanceType>>, Resources)>,
+    sizing: Resources,
+}
+
+impl InstanceCapacities {
+    /// A fleet sized by its configured `estimate` until the `declared` types are observed.
+    #[must_use]
+    pub fn new(estimate: Resources, declared: Arc<[InstanceType]>) -> Self {
+        Self {
+            estimate,
+            declared,
+            observed: Vec::new(),
+            sizing: estimate,
+        }
+    }
+
+    /// The per-instance capacity the fleet is sized by.
+    #[must_use]
+    pub const fn sizing(&self) -> Resources {
+        self.sizing
+    }
+
+    /// Each observed instance type with its last capacity, ordered by type.
+    pub fn observed(&self) -> impl Iterator<Item = (Option<&Arc<InstanceType>>, Resources)> {
+        self.observed
+            .iter()
+            .map(|(instance_type, capacity)| (instance_type.as_ref(), *capacity))
+    }
+
+    /// Records `capacity` as the last observation of `instance_type`, returning whether the
+    /// sizing capacity changed.
+    pub fn observe(
+        &mut self,
+        instance_type: Option<&Arc<InstanceType>>,
+        capacity: Resources,
+    ) -> bool {
+        match self.position(instance_type.map(Arc::as_ref)) {
+            Ok(index) => self.observed[index].1 = capacity,
+            Err(index) => self
+                .observed
+                .insert(index, (instance_type.cloned(), capacity)),
+        }
+        let sizing = self.compute_sizing();
+        let changed = sizing != self.sizing;
+        self.sizing = sizing;
+        changed
+    }
+
+    fn position(&self, instance_type: Option<&InstanceType>) -> Result<usize, usize> {
+        self.observed
+            .binary_search_by(|(known, _)| known.as_deref().cmp(&instance_type))
+    }
+
+    fn compute_sizing(&self) -> Resources {
+        let unobserved = self.declared.is_empty()
+            || self
+                .declared
+                .iter()
+                .any(|declared| self.position(Some(declared)).is_err());
+        let mut sizing = unobserved.then_some(self.estimate);
+        for &(_, capacity) in &self.observed {
+            sizing = Some(sizing.map_or(capacity, |sizing| minimum(sizing, capacity)));
+        }
+        sizing.unwrap_or(self.estimate)
+    }
+}
+
+fn minimum(left: Resources, right: Resources) -> Resources {
+    Resources {
+        vcpus: left.vcpus.min(right.vcpus),
+        memory: left.memory.min(right.memory),
+        disk: left.disk.min(right.disk),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Bytes;
+
+    fn instance_type(name: &str) -> Arc<InstanceType> {
+        Arc::new(InstanceType::try_new(name).expect("instance type"))
+    }
+
+    fn resources(vcpus: u32, memory: Bytes) -> Resources {
+        Resources {
+            vcpus,
+            memory,
+            disk: Bytes::gib(200),
+        }
+    }
+
+    fn declared(names: &[&str]) -> Arc<[InstanceType]> {
+        names
+            .iter()
+            .map(|name| InstanceType::try_new(*name).expect("instance type"))
+            .collect()
+    }
+
+    #[test]
+    fn a_fleet_without_declared_types_is_never_sized_above_its_estimate() {
+        let estimate = resources(16, Bytes::gib(63));
+        let mut fleet = InstanceCapacities::new(estimate, declared(&[]));
+        assert!(!fleet.observe(
+            Some(&instance_type("r7gd.4xlarge")),
+            resources(16, Bytes::mib(125_460)),
+        ));
+        assert_eq!(fleet.sizing(), estimate, "an unknown type may launch");
+        assert!(fleet.observe(None, resources(8, Bytes::gib(90))));
+        assert_eq!(fleet.sizing(), resources(8, Bytes::gib(63)));
+    }
+
+    #[test]
+    fn an_observed_undeclared_type_lowers_the_sizing_capacity() {
+        let mut fleet =
+            InstanceCapacities::new(resources(16, Bytes::gib(63)), declared(&["r7gd.4xlarge"]));
+        fleet.observe(
+            Some(&instance_type("r7gd.4xlarge")),
+            resources(16, Bytes::mib(125_460)),
+        );
+        assert_eq!(fleet.sizing(), resources(16, Bytes::mib(125_460)));
+        assert!(fleet.observe(
+            Some(&instance_type("m7gd.4xlarge")),
+            resources(16, Bytes::gib(62)),
+        ));
+        assert_eq!(fleet.sizing(), resources(16, Bytes::gib(62)));
+    }
+
+    #[test]
+    fn the_last_observation_of_a_type_replaces_the_previous_one() {
+        let r7gd = instance_type("r7gd.4xlarge");
+        let mut fleet =
+            InstanceCapacities::new(resources(16, Bytes::gib(63)), declared(&["r7gd.4xlarge"]));
+        fleet.observe(Some(&r7gd), resources(16, Bytes::gib(120)));
+        assert!(fleet.observe(Some(&r7gd), resources(16, Bytes::gib(110))));
+        assert!(!fleet.observe(Some(&r7gd), resources(16, Bytes::gib(110))));
+        let observed: Vec<_> = fleet.observed().collect();
+        assert_eq!(observed, [(Some(&r7gd), resources(16, Bytes::gib(110)))]);
+    }
+}

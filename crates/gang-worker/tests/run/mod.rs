@@ -1162,6 +1162,7 @@ async fn a_pinned_server_without_a_ca_fails_the_run_after_unparking() {
 fn identity_of(fleet: &str, isa: Isa) -> InstanceIdentity {
     InstanceIdentity {
         instance: InstanceId::try_new("i-0abc123").expect("instance id is valid"),
+        instance_type: gang_types::InstanceType::LOCAL,
         fleet: FleetName::try_new(fleet).expect("test fleet name is valid"),
         isa,
     }

@@ -363,6 +363,11 @@ run "mixed_instance_fleets_use_smallest_nominal_memory" {
     condition     = length(regexall("memory_per_instance = \"65536MiB\"", output.gang_toml)) == 2
     error_message = "Both fleets must render the smallest nominal EC2 memory regardless of instance type order."
   }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "instance_types = [\"c6id.4xlarge\",\"c7gd.4xlarge\"]") && strcontains(output.gang_toml, "instance_types = [\"c7gd.4xlarge\",\"c6id.4xlarge\"]")
+    error_message = "Each fleet must render its instance types so observed capacity is sized per type."
+  }
 }
 
 run "direct_endpoint_without_load_balancer" {

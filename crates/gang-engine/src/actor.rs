@@ -2616,6 +2616,7 @@ mod tests {
             effective_max_inflight: None,
             protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(instance),
+            instance_type: None,
             fleet: FleetName::try_new("small").expect("fleet"),
             gang_version: actor.scheduler.policy().expected_gang_version.clone(),
             properties: BTreeMap::new(),

@@ -286,6 +286,7 @@ mod tests {
             dedicated_tasks: 0,
             memory_pool: None,
             instance: gang_types::InstanceId::try_new("task-ceiling")?,
+            instance_type: gang_types::InstanceType::LOCAL,
             properties: gang_types::FleetProperties::new(
                 &gang_types::FleetName::try_new("task-ceiling")?,
                 gang_types::Isa::X86_64,
