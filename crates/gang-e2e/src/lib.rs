@@ -69,15 +69,15 @@ mod issuer;
 mod journal;
 mod launch_gate;
 mod leader_failover;
-#[cfg(target_os = "linux")]
-mod legacy_fleet;
-#[cfg(target_os = "linux")]
-mod legacy_retirement;
 mod lifecycle;
 mod limits;
 mod login_across;
 mod memory;
 mod mirror;
+#[cfg(target_os = "linux")]
+mod n1_fleet;
+#[cfg(target_os = "linux")]
+mod n1_retirement;
 mod network;
 mod observer;
 mod oom;
