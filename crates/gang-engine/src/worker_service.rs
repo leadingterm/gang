@@ -42,7 +42,7 @@ use gang_scheduler::{
 use gang_spi::{Authenticated, InputHydration, InputSource, PortError, WorkerCacheStats};
 use gang_types::{
     ActionEnvironment, ActionResources, AttemptId, Bytes, Ec2InstanceArn, FleetName, InstanceId,
-    NonZeroBytes, NonZeroDuration, WorkerId,
+    InstanceType, NonZeroBytes, NonZeroDuration, WorkerId,
 };
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
@@ -757,6 +757,14 @@ fn parse_register_frame(
         .map_err(|err| Status::invalid_argument(format!("invalid register.instance: {err}")))?;
     let fleet = FleetName::try_new(reg.fleet)
         .map_err(|err| Status::invalid_argument(format!("invalid register.fleet: {err}")))?;
+    let instance_type = if reg.instance_type.is_empty() {
+        None
+    } else {
+        let instance_type = InstanceType::try_new(reg.instance_type).map_err(|err| {
+            Status::invalid_argument(format!("invalid register.instance_type: {err}"))
+        })?;
+        Some(Arc::new(instance_type))
+    };
     if reg.gang_version.is_empty() {
         return Err(Status::invalid_argument(
             "register.gang_version must not be empty",
@@ -792,6 +800,7 @@ fn parse_register_frame(
     Ok(WorkerRegistration {
         protocol: gang_spi::WorkerProtocol::NativeV1,
         instance: Arc::new(instance),
+        instance_type,
         fleet,
         gang_version: reg.gang_version,
         properties,
@@ -1835,7 +1844,27 @@ mod tests {
             environment: Some(proto::ActionEnvironment {
                 identity: "host:test".to_owned(),
             }),
+            instance_type: "m8id.4xlarge".to_owned(),
         }
+    }
+
+    #[test]
+    fn register_frame_passes_its_instance_type_through() -> TestResult {
+        let typed = parse_register_frame(sample_register("typed"), None)?;
+        assert_eq!(
+            typed.instance_type.as_deref().map(InstanceType::as_str),
+            Some("m8id.4xlarge")
+        );
+        let mut untyped = sample_register("untyped");
+        untyped.instance_type.clear();
+        assert_eq!(parse_register_frame(untyped, None)?.instance_type, None);
+        let mut invalid = sample_register("invalid");
+        invalid.instance_type = "m8id 4xlarge".to_owned();
+        assert_eq!(
+            parse_register_frame(invalid, None).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        Ok(())
     }
 
     fn exec_spec(name: &str, seed: &[u8], origin: Option<Origin>) -> ExecuteSpec {

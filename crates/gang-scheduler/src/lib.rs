@@ -46,7 +46,7 @@ pub use attempts::{
     WorkerFailureDetail, WorkerLossOutcome,
 };
 pub use backfill::{BackfillKind, BackfillLease, BackfillStop};
-pub use capacity::{CapacityCatalog, CapacityError, FleetCapacity};
+pub use capacity::{CapacityCatalog, FleetCapacity};
 pub use cordons::{Census, CordonError, CordonRegistry};
 pub use durations::ActionDurations;
 pub use effects::{CompletedObservation, Effect, Effects, OperationUpdate};

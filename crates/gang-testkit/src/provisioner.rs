@@ -1043,6 +1043,7 @@ mod tests {
         assert!(fake.identity().await.is_err());
         fake.set_identity(InstanceIdentity {
             instance: InstanceId::try_new("test-instance")?,
+            instance_type: gang_types::InstanceType::LOCAL,
             fleet: FleetName::try_new("test-fleet")?,
             isa: Isa::X86_64,
         });

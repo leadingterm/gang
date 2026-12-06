@@ -15,8 +15,8 @@ use gang_scheduler::{
     WorkerRegistration,
 };
 use gang_spi::{
-    ActionsView, ControllerDrain, FleetResourceCapacity, FleetSupply, LearnedHistory,
-    ListingLimits, PortError, SchedulerSnapshot, WorkerAdmission,
+    ActionsView, ControllerDrain, FleetSupply, LearnedHistory, ListingLimits, PortError,
+    SchedulerSnapshot, WorkerAdmission,
 };
 use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration, OperationName, WorkerId};
 use parking_lot::Mutex;
@@ -764,28 +764,6 @@ impl ControllerHandle {
         Ok(())
     }
 
-    /// Replaces peer-local physical capacity observations.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PortError::Unavailable`] if the actor has stopped or enqueueing times out, or
-    /// [`PortError::Backend`] if an observation is invalid.
-    pub async fn set_peer_capacity_observations(
-        &self,
-        observations: Vec<FleetResourceCapacity>,
-    ) -> Result<bool, PortError> {
-        let permit = self.reserve_control().await?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        permit.send(ControlMsg::SetPeerCapacity {
-            observations,
-            reply: reply_tx,
-        });
-        reply_rx
-            .await
-            .map_err(|_| PortError::unavailable(ControllerClosed))?
-            .map_err(PortError::backend)
-    }
-
     /// Recomputes local observed fleet physical capacities from connected workers.
     ///
     /// # Errors
@@ -1007,6 +985,7 @@ mod tests {
             effective_max_inflight: None,
             protocol: gang_spi::WorkerProtocol::NativeV1,
             instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+            instance_type: None,
             fleet: FleetName::try_new("small").expect("fleet"),
             gang_version: "0.3.9".to_owned(),
             properties: BTreeMap::new(),

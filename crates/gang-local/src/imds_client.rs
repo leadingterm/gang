@@ -10,7 +10,8 @@ use gang_clock::{Clock, Timestamp};
 use gang_spi::{InstanceIdentity, PreemptionNotice};
 use gang_tls::{HttpClient, HttpError, HttpProtocol, HttpRequest, HttpSettings, HttpTransport};
 use gang_types::{
-    AccessToken, FleetName, InstanceId, Isa, NonZeroBytes, NonZeroDuration, Proof, Url,
+    AccessToken, FleetName, InstanceId, InstanceType, Isa, NonZeroBytes, NonZeroDuration, Proof,
+    Url,
 };
 use serde::Deserialize;
 
@@ -76,6 +77,7 @@ impl ImdsClient {
             serde_json::from_slice(&success(status, body)?).map_err(imds_error)?;
         Ok(InstanceIdentity {
             instance: InstanceId::try_new(document.instance_id).map_err(imds_error)?,
+            instance_type: InstanceType::LOCAL,
             fleet: FleetName::try_new(document.fleet).map_err(imds_error)?,
             isa: Isa::from_str(&document.architecture).map_err(imds_error)?,
         })

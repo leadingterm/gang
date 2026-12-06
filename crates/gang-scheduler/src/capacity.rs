@@ -1,59 +1,24 @@
 //! Observed physical fleet capacity facts and effective per-action resource ceilings (`§5.3`).
 //!
-//! Configured fleet estimates in [`FleetCatalog`] are conservatively lowered by local connected
-//! worker resource reports and optional peer-local facts, never rising above the configured
-//! estimate and keeping configured per-action ceilings independent.
+//! Connected workers advertise their usable physical capacity and their instance type. The
+//! catalog keeps the last capacity each declared instance type advertised, also after its workers
+//! leave, and sizes each fleet by [`InstanceCapacities`]: the minimum over its observed instance types,
+//! with the configured estimate applying until a declared type is observed. Configured
+//! per-action ceilings stay independent of observed capacity.
 
-use gang_spi::FleetResourceCapacity;
+use std::sync::Arc;
+
+use gang_spi::ObservedCapacity;
 use gang_types::Bytes;
 use gang_types::FleetCatalog;
-use gang_types::FleetCountError;
 use gang_types::FleetProperties;
-use gang_types::MAX_FLEETS;
+use gang_types::FleetSet;
+use gang_types::InstanceCapacities;
+use gang_types::InstanceType;
 use gang_types::Resources;
 use gang_types::property;
-use thiserror::Error;
 
 use crate::workers::WorkerRegistry;
-
-/// Errors updating observed fleet capacities.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum CapacityError {
-    /// A capacity observation named a fleet index outside the catalog.
-    #[error("fleet index {fleet} out of range (catalog has {count} fleets)")]
-    UnknownFleet {
-        /// Out-of-bounds fleet index.
-        fleet: usize,
-        /// Configured catalog fleet count.
-        count: usize,
-    },
-    /// A capacity observation cannot be represented as whole `KiB` (`>= 1 KiB`).
-    #[error("observed memory capacity {bytes} for fleet {fleet} is below 1 KiB")]
-    BelowOneKib {
-        /// Fleet index of the observation.
-        fleet: usize,
-        /// Observed memory capacity in bytes.
-        bytes: Bytes,
-    },
-    /// A capacity observation has no physical CPU or less than one KiB of disk.
-    #[error("invalid CPU or disk capacity for fleet {fleet}")]
-    InvalidResources {
-        /// Fleet index of the observation.
-        fleet: usize,
-    },
-    /// Rebuilding the derived [`FleetCatalog`] exceeded the maximum fleet count.
-    #[error("too many fleets ({count}) for catalog")]
-    TooManyFleets {
-        /// Number of fleets provided.
-        count: usize,
-    },
-}
-
-impl From<FleetCountError> for CapacityError {
-    fn from(err: FleetCountError) -> Self {
-        Self::TooManyFleets { count: err.count }
-    }
-}
 
 /// Physical capacities and effective per-action ceilings for one fleet at a point in time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,11 +33,11 @@ pub struct FleetCapacity {
     pub ledger_cpu_millicores: u64,
     /// Effective per-action CPU ceiling in millicores.
     pub cpu_ceiling_millicores: u64,
-    /// Current observed post-reserve memory capacity in `KiB`.
+    /// Post-reserve memory capacity the fleet is sized by, in `KiB`.
     pub physical_memory_kb: u64,
     /// Effective per-action memory ceiling in `KiB`.
     pub memory_ceiling_kb: u64,
-    /// Observed physical action disk capacity per instance in `KiB`.
+    /// Physical action disk capacity per instance the fleet is sized by, in `KiB`.
     pub physical_disk_kb: u64,
     /// Effective per-action disk ceiling in `KiB`.
     pub disk_ceiling_kb: u64,
@@ -92,16 +57,19 @@ impl FleetCapacity {
     }
 }
 
-/// Maintains the current [`FleetCatalog`] derived from configured estimates and live observed
-/// physical resource capacity facts.
+/// Maintains the current [`FleetCatalog`], sized from configured estimates and the last capacity
+/// each observed instance type advertised.
 #[derive(Debug, Clone)]
 pub struct CapacityCatalog {
     estimates: FleetCatalog,
     current: FleetCatalog,
-    estimates_by_fleet: Vec<Resources>,
-    local: Vec<Option<Resources>>,
-    peer: Vec<Option<Resources>>,
-    effective: Vec<Resources>,
+    fleets: Vec<InstanceCapacities>,
+    /// The minimum capacity of the connected workers of each `(fleet, instance type)`, rebuilt by
+    /// every refresh.
+    connected: Vec<(usize, Option<Arc<InstanceType>>, Resources)>,
+    /// Fleets whose observed instance types advertise different vCPU counts, rebuilt by every
+    /// refresh.
+    vcpu_mismatches: FleetSet,
     revision: u64,
 }
 
@@ -109,17 +77,22 @@ impl CapacityCatalog {
     /// Creates a capacity catalog initialized with the configured prelaunch `estimates`.
     #[must_use]
     pub fn new(estimates: FleetCatalog) -> Self {
-        let count = estimates.len();
-        let estimates_by_fleet: Vec<Resources> =
-            estimates.fleets().iter().map(physical_resources).collect();
-        let effective = estimates_by_fleet.clone();
+        let fleets = estimates
+            .fleets()
+            .iter()
+            .map(|fleet| {
+                InstanceCapacities::new(
+                    physical_resources(fleet),
+                    Arc::clone(fleet.instance_types()),
+                )
+            })
+            .collect();
         Self {
             current: estimates.clone(),
             estimates,
-            estimates_by_fleet,
-            local: vec![None; count],
-            peer: vec![None; count],
-            effective,
+            fleets,
+            connected: Vec::new(),
+            vcpu_mismatches: FleetSet::EMPTY,
             revision: 0,
         }
     }
@@ -130,7 +103,7 @@ impl CapacityCatalog {
         &self.estimates
     }
 
-    /// Returns the current catalog reflecting observed capacity facts.
+    /// Returns the current catalog, sized by observed capacity facts.
     #[must_use]
     pub const fn current(&self) -> &FleetCatalog {
         &self.current
@@ -140,6 +113,13 @@ impl CapacityCatalog {
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Fleets whose observed instance types advertise different vCPU counts, which a homogeneous
+    /// fleet never does (ADR-69). Their workers keep serving and the minimum still sizes them.
+    #[must_use]
+    pub const fn vcpu_mismatches(&self) -> FleetSet {
+        self.vcpu_mismatches
     }
 
     /// Returns the current physical capacities and effective ceilings for `fleet`.
@@ -174,12 +154,15 @@ impl CapacityCatalog {
         })
     }
 
-    /// Recomputes physical capacity from connected workers, returning whether the catalog changed.
+    /// Records the capacity of each instance type with connected workers as its last
+    /// observation, returning whether the catalog changed. Workers of one type combine by
+    /// dimension minimum. Declared types without connected workers keep their last observation;
+    /// undeclared ones, and workers that report no type, are forgotten
+    /// ([`InstanceCapacities::refresh`]).
     pub fn refresh_local(&mut self, workers: &WorkerRegistry) -> bool {
-        let mut observed = [None::<Resources>; MAX_FLEETS];
-        let millicores_per_physical_vcpu = property::MILLICORES_PER_CORE;
+        self.connected.clear();
         for (_, worker) in workers.workers_sorted() {
-            if !worker.is_compatible() || worker.fleet >= self.estimates.len() {
+            if !worker.is_compatible() || worker.fleet >= self.fleets.len() {
                 continue;
             }
             let capacity = worker.ledger.capacity();
@@ -194,7 +177,7 @@ impl CapacityCatalog {
                 .and_then(|state| state.disk_capacity)
                 .unwrap_or(capacity.disk);
             let vcpus =
-                u32::try_from(cpu_millicores / millicores_per_physical_vcpu).unwrap_or(u32::MAX);
+                u32::try_from(cpu_millicores / property::MILLICORES_PER_CORE).unwrap_or(u32::MAX);
             let actual = normalize(Resources {
                 vcpus,
                 memory,
@@ -203,129 +186,54 @@ impl CapacityCatalog {
             if actual.vcpus == 0 || actual.memory.get() < 1024 || actual.disk.get() < 1024 {
                 continue;
             }
-            let slot = &mut observed[worker.fleet];
-            *slot = Some(slot.map_or(actual, |previous| minimum(previous, actual)));
-        }
-        if self.local.as_slice() == &observed[..self.local.len()] {
-            return false;
-        }
-        let count = self.local.len();
-        self.local.copy_from_slice(&observed[..count]);
-        self.rebuild().unwrap_or(false)
-    }
-
-    /// Replaces local physical observations, combining duplicate fleets by dimension minimum.
-    ///
-    /// # Errors
-    /// Returns an error for an unknown fleet or an invalid resource capacity.
-    pub fn set_local_observations(
-        &mut self,
-        observations: impl IntoIterator<Item = FleetResourceCapacity>,
-    ) -> Result<bool, CapacityError> {
-        let next = self.collect_observations(observations)?;
-        if self.local == next {
-            return Ok(false);
-        }
-        self.local = next;
-        self.rebuild()
-    }
-
-    /// Replaces peer physical observations, combining duplicate fleets by dimension minimum.
-    ///
-    /// # Errors
-    /// Returns an error for an unknown fleet or an invalid resource capacity.
-    pub fn set_peer_observations(
-        &mut self,
-        observations: impl IntoIterator<Item = FleetResourceCapacity>,
-    ) -> Result<bool, CapacityError> {
-        let next = self.collect_observations(observations)?;
-        if self.peer == next {
-            return Ok(false);
-        }
-        self.peer = next;
-        self.rebuild()
-    }
-
-    /// Clears peer observations, returning whether the effective catalog changed.
-    pub fn clear_peer_observations(&mut self) -> bool {
-        if self.peer.iter().all(Option::is_none) {
-            return false;
-        }
-        self.peer.fill(None);
-        self.rebuild().unwrap_or(false)
-    }
-
-    /// Writes estimate-bounded local physical capacities, excluding peer observations.
-    pub fn local_fleet_capacity(&self, into: &mut Vec<FleetResourceCapacity>) {
-        into.clear();
-        for (fleet, (&estimate, &local)) in
-            self.estimates_by_fleet.iter().zip(&self.local).enumerate()
-        {
-            into.push(FleetResourceCapacity {
-                fleet,
-                capacity: local.map_or(estimate, |actual| minimum(estimate, actual)),
+            let same_type = self.connected.iter_mut().find(|(fleet, instance_type, _)| {
+                *fleet == worker.fleet && *instance_type == worker.instance_type
             });
+            match same_type {
+                Some((_, _, observed)) => *observed = minimum(*observed, actual),
+                None => {
+                    self.connected
+                        .push((worker.fleet, worker.instance_type.clone(), actual));
+                }
+            }
         }
-    }
-
-    /// Writes estimate-bounded physical capacities including local and peer observations.
-    pub fn fleet_capacity(&self, into: &mut Vec<FleetResourceCapacity>) {
-        into.clear();
-        into.extend(
-            self.effective
+        let mut changed = false;
+        self.vcpu_mismatches = FleetSet::EMPTY;
+        for (fleet, capacities) in self.fleets.iter_mut().enumerate() {
+            let connected = self
+                .connected
                 .iter()
-                .copied()
-                .enumerate()
-                .map(|(fleet, capacity)| FleetResourceCapacity { fleet, capacity }),
-        );
+                .filter(|(of, _, _)| *of == fleet)
+                .map(|(_, instance_type, capacity)| (instance_type.as_ref(), *capacity));
+            if capacities.refresh(connected) {
+                self.current.set_capacity(fleet, capacities.sizing());
+                changed = true;
+            }
+            if capacities.vcpu_mismatch() {
+                self.vcpu_mismatches.insert(fleet);
+            }
+        }
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+        }
+        changed
     }
 
-    fn collect_observations(
-        &self,
-        observations: impl IntoIterator<Item = FleetResourceCapacity>,
-    ) -> Result<Vec<Option<Resources>>, CapacityError> {
-        let count = self.estimates.len();
-        let mut next = vec![None::<Resources>; count];
-        for obs in observations {
-            if obs.fleet >= count {
-                return Err(CapacityError::UnknownFleet {
-                    fleet: obs.fleet,
-                    count,
-                });
-            }
-            if obs.capacity.memory.get() < 1024 {
-                return Err(CapacityError::BelowOneKib {
-                    fleet: obs.fleet,
-                    bytes: obs.capacity.memory,
-                });
-            }
-            if obs.capacity.vcpus == 0 || obs.capacity.disk.get() < 1024 {
-                return Err(CapacityError::InvalidResources { fleet: obs.fleet });
-            }
-            let actual = normalize(obs.capacity);
-            let slot = &mut next[obs.fleet];
-            *slot = Some(slot.map_or(actual, |previous| minimum(previous, actual)));
+    /// Writes the last capacity of every observed instance type, sorted by `(fleet,
+    /// instance_type)`.
+    pub fn observed_capacity(&self, into: &mut Vec<ObservedCapacity>) {
+        into.clear();
+        for (fleet, capacities) in self.fleets.iter().enumerate() {
+            into.extend(
+                capacities
+                    .observed()
+                    .map(|(instance_type, capacity)| ObservedCapacity {
+                        fleet,
+                        instance_type: instance_type.cloned(),
+                        capacity,
+                    }),
+            );
         }
-        Ok(next)
-    }
-
-    fn rebuild(&mut self) -> Result<bool, CapacityError> {
-        let mut effective = Vec::with_capacity(self.estimates.len());
-        for (index, &estimate) in self.estimates_by_fleet.iter().enumerate() {
-            let local = self.local[index].map_or(estimate, |value| minimum(estimate, value));
-            effective.push(self.peer[index].map_or(local, |value| minimum(local, value)));
-        }
-        if effective == self.effective {
-            return Ok(false);
-        }
-        let mut fleets = self.estimates.fleets().to_vec();
-        for (fleet, &capacity) in fleets.iter_mut().zip(&effective) {
-            fleet.set_capacity(capacity);
-        }
-        self.current = FleetCatalog::try_new(fleets)?;
-        self.effective = effective;
-        self.revision = self.revision.saturating_add(1);
-        Ok(true)
     }
 }
 
@@ -367,7 +275,6 @@ fn minimum(left: Resources, right: Resources) -> Resources {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
     use std::time::Duration;
 
     use gang_clock::{Tick, Timestamp};
@@ -380,7 +287,11 @@ mod tests {
 
     use super::*;
     use crate::operations::Now;
-    use crate::workers::WorkerRegistration;
+    use crate::workers::{WorkerKey, WorkerRegistration};
+
+    const R8ID: &str = "r8id.4xlarge";
+    const R6ID: &str = "r6id.4xlarge";
+    const R7GD: &str = "r7gd.4xlarge";
 
     fn now(secs: u64) -> Now {
         Now {
@@ -389,72 +300,255 @@ mod tests {
         }
     }
 
-    fn fleet_props(name: &str, mem_gib: u64, ceiling_gib: Option<u64>) -> FleetProperties {
+    fn fleet_props(
+        name: &str,
+        mem_gib: u64,
+        ceiling_gib: Option<u64>,
+        instance_types: &[&str],
+    ) -> FleetProperties {
         let mut actions = FleetActionPolicy::default();
         actions.resources.memory = ceiling_gib.map(NonZeroBytes::gib);
-        FleetProperties::new(
+        let mut properties = FleetProperties::new(
             &FleetName::try_new(name).expect("fleet"),
             Isa::X86_64,
             &"bwrap",
             &"host:test".parse().expect("env"),
-            Resources {
-                vcpus: 16,
-                memory: Bytes::gib(mem_gib),
-                disk: Bytes::gib(100),
-            },
+            resources(16, Bytes::gib(mem_gib)),
             &actions,
             std::iter::empty(),
-        )
+        );
+        properties.set_instance_types(
+            instance_types
+                .iter()
+                .map(|name| InstanceType::try_new(*name).expect("instance type"))
+                .collect(),
+        );
+        properties
     }
 
-    fn two_fleets() -> FleetCatalog {
+    /// An undeclared fleet with a 4 GiB action ceiling, an x86 fleet of two 128 GiB types
+    /// estimated at 128 GiB, and an ARM fleet of one type estimated at 63 GiB.
+    fn catalog() -> FleetCatalog {
         FleetCatalog::try_new(vec![
-            fleet_props("alpha", 63, Some(4)),
-            fleet_props("beta", 32, None),
+            fleet_props("alpha", 63, Some(4), &[]),
+            fleet_props("x86", 128, None, &[R8ID, R6ID]),
+            fleet_props("arm", 63, None, &[R7GD]),
         ])
         .expect("catalog")
     }
 
-    fn register_worker(
-        reg: &mut WorkerRegistry,
+    fn resources(vcpus: u32, memory: Bytes) -> Resources {
+        Resources {
+            vcpus,
+            memory,
+            disk: Bytes::gib(100),
+        }
+    }
+
+    fn registration(
         fleet: &str,
         instance: &str,
         seed: u8,
-        mem: Bytes,
-    ) -> crate::workers::WorkerKey {
-        reg.register(
-            now(1),
-            "0.3.9",
-            false,
-            WorkerRegistration {
-                effective_max_inflight: None,
-                protocol: gang_spi::WorkerProtocol::NativeV1,
-                instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
-                fleet: FleetName::try_new(fleet).expect("fleet"),
-                gang_version: "0.3.9".to_owned(),
-                properties: BTreeMap::new(),
-                capacity: ActionResources {
-                    cpu_millicores: 16_000,
-                    memory: mem,
-                    disk: Bytes::gib(100),
-                },
-                ceilings: ActionResources {
-                    cpu_millicores: 16_000,
-                    memory: mem,
-                    disk: Bytes::gib(100),
-                },
-                max_inflight: None,
-                single_use: false,
-                environment: None,
-                uuid_bytes: [seed; 16],
-            },
-        )
-        .expect("register")
+        instance_type: Option<&str>,
+        capacity: Resources,
+    ) -> WorkerRegistration {
+        let capacity = ActionResources {
+            cpu_millicores: u64::from(capacity.vcpus) * property::MILLICORES_PER_CORE,
+            memory: capacity.memory,
+            disk: capacity.disk,
+        };
+        WorkerRegistration {
+            effective_max_inflight: None,
+            protocol: gang_spi::WorkerProtocol::NativeV1,
+            instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+            instance_type: instance_type
+                .map(|name| Arc::new(InstanceType::try_new(name).expect("instance type"))),
+            fleet: FleetName::try_new(fleet).expect("fleet"),
+            gang_version: "0.3.9".to_owned(),
+            properties: BTreeMap::new(),
+            capacity,
+            ceilings: capacity,
+            max_inflight: None,
+            single_use: false,
+            environment: None,
+            uuid_bytes: [seed; 16],
+        }
+    }
+
+    fn register(
+        workers: &mut WorkerRegistry,
+        registration: WorkerRegistration,
+        at: u64,
+    ) -> WorkerKey {
+        workers
+            .register(now(at), "0.3.9", false, registration)
+            .expect("register")
+    }
+
+    fn sizing_memory(cap: &CapacityCatalog, fleet: usize) -> Bytes {
+        Bytes::kib(cap.fleet(fleet).expect("fleet").physical_memory_kb)
     }
 
     #[test]
-    fn local_and_peer_observations_lower_and_recover_within_estimate_keeping_ceilings() {
-        let mut cap = CapacityCatalog::new(two_fleets());
+    fn a_fleet_is_sized_by_the_minimum_its_declared_types_advertised() {
+        let mut cap = CapacityCatalog::new(catalog());
+        let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
+        let first = register(
+            &mut workers,
+            registration(
+                "x86",
+                "i-r8id",
+                1,
+                Some(R8ID),
+                resources(16, Bytes::mib(125_460)),
+            ),
+            1,
+        );
+        assert!(
+            cap.refresh_local(&workers),
+            "the unseen r6id type is sized like r8id, not by the estimate"
+        );
+        assert_eq!(sizing_memory(&cap, 1), Bytes::mib(125_460));
+
+        let second = register(
+            &mut workers,
+            registration(
+                "x86",
+                "i-r6id",
+                2,
+                Some(R6ID),
+                resources(16, Bytes::mib(124_000)),
+            ),
+            2,
+        );
+        assert!(cap.refresh_local(&workers));
+        assert_eq!(sizing_memory(&cap, 1), Bytes::mib(124_000));
+
+        // Observations of declared types outlive their workers.
+        workers.disconnect(first);
+        workers.disconnect(second);
+        let revision = cap.revision();
+        assert!(!cap.refresh_local(&workers));
+        assert_eq!(sizing_memory(&cap, 1), Bytes::mib(124_000));
+        assert_eq!(cap.revision(), revision);
+        let mut observed = Vec::new();
+        cap.observed_capacity(&mut observed);
+        let rows: Vec<(usize, Option<&str>, Bytes)> = observed
+            .iter()
+            .map(|row| {
+                (
+                    row.fleet,
+                    row.instance_type.as_deref().map(InstanceType::as_str),
+                    row.capacity.memory,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (1, Some(R6ID), Bytes::mib(124_000)),
+                (1, Some(R8ID), Bytes::mib(125_460))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stray_worker_bounds_its_fleet_only_while_connected() {
+        let mut cap = CapacityCatalog::new(catalog());
+        let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
+        let advertised = Bytes::mib(125_460);
+        register(
+            &mut workers,
+            registration("arm", "i-r7gd", 1, Some(R7GD), resources(16, advertised)),
+            1,
+        );
+        assert!(cap.refresh_local(&workers));
+        for (seed, stray) in [(2, Some(R8ID)), (3, None)] {
+            let instance = format!("i-stray-{seed}");
+            let worker = register(
+                &mut workers,
+                registration("arm", &instance, seed, stray, resources(16, Bytes::gib(40))),
+                2,
+            );
+            assert!(cap.refresh_local(&workers));
+            assert_eq!(sizing_memory(&cap, 2), Bytes::gib(40), "{stray:?}");
+
+            workers.disconnect(worker);
+            assert!(cap.refresh_local(&workers));
+            assert_eq!(
+                sizing_memory(&cap, 2),
+                advertised,
+                "{stray:?} must not size the fleet after its worker left"
+            );
+        }
+    }
+
+    #[test]
+    fn a_registered_type_with_other_vcpus_flags_its_fleet_and_keeps_serving() {
+        let mut cap = CapacityCatalog::new(catalog());
+        let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
+        register(
+            &mut workers,
+            registration(
+                "x86",
+                "i-r8id",
+                1,
+                Some(R8ID),
+                resources(16, Bytes::gib(120)),
+            ),
+            1,
+        );
+        cap.refresh_local(&workers);
+        assert!(cap.vcpu_mismatches().is_empty());
+        let odd = register(
+            &mut workers,
+            registration(
+                "x86",
+                "i-r6id",
+                2,
+                Some(R6ID),
+                resources(32, Bytes::gib(120)),
+            ),
+            2,
+        );
+        cap.refresh_local(&workers);
+        assert_eq!(
+            cap.vcpu_mismatches().iter().collect::<Vec<_>>(),
+            [1],
+            "only the x86 fleet mixes vCPU counts"
+        );
+        assert_eq!(cap.fleet(1).expect("x86").physical_vcpus, 16);
+        assert!(
+            workers.get(odd).is_some(),
+            "capacity is capacity: the worker stays"
+        );
+    }
+
+    #[test]
+    fn a_homogeneous_fleet_keeps_its_advertised_capacity_after_its_last_worker_leaves() {
+        let mut cap = CapacityCatalog::new(catalog());
+        let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
+        let advertised = Bytes::mib(125_460);
+        let worker = register(
+            &mut workers,
+            registration("arm", "i-r7gd", 1, Some(R7GD), resources(16, advertised)),
+            1,
+        );
+        assert!(cap.refresh_local(&workers));
+        assert_eq!(
+            sizing_memory(&cap, 2),
+            advertised,
+            "not the 63 GiB estimate"
+        );
+
+        workers.disconnect(worker);
+        assert!(!cap.refresh_local(&workers));
+        assert_eq!(sizing_memory(&cap, 2), advertised);
+    }
+
+    #[test]
+    fn an_undeclared_fleet_lowers_but_never_raises_its_estimate_and_keeps_ceilings() {
+        let mut cap = CapacityCatalog::new(catalog());
         assert_eq!(cap.revision(), 0);
         let alpha = cap.fleet(0).expect("alpha");
         assert_eq!(alpha.physical_memory_kb, 63 * 1024 * 1024);
@@ -464,287 +558,111 @@ mod tests {
         assert_eq!(alpha.cpu_ceiling_millicores, 16_000);
 
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
-        let w1 = register_worker(&mut workers, "alpha", "i-1", 1, Bytes::mib(62_229));
+        let large = registration("alpha", "i-large", 1, None, resources(16, Bytes::gib(122)));
+        register(&mut workers, large, 1);
+        assert!(!cap.refresh_local(&workers), "an unknown type may launch");
+        assert_eq!(sizing_memory(&cap, 0), Bytes::gib(63));
+
+        let small = registration(
+            "alpha",
+            "i-small",
+            2,
+            Some(R8ID),
+            resources(16, Bytes::mib(62_229)),
+        );
+        register(&mut workers, small, 2);
         assert!(cap.refresh_local(&workers));
         assert_eq!(cap.revision(), 1);
         assert!(!cap.refresh_local(&workers));
         assert_eq!(cap.revision(), 1);
-
         let alpha = cap.fleet(0).expect("alpha");
         assert_eq!(alpha.physical_memory_kb, 62_229 * 1024);
-        // Policy ceiling remains 4 GiB independent of observed physical memory.
-        assert_eq!(alpha.memory_ceiling_kb, 4 * 1024 * 1024);
-
-        // Peer lowers beta below its estimate; local_fleet_capacity omits peer facts.
-        assert!(
-            cap.set_peer_observations([FleetResourceCapacity {
-                fleet: 1,
-                capacity: Resources {
-                    vcpus: 16,
-                    memory: Bytes::gib(24),
-                    disk: Bytes::gib(100)
-                },
-            }])
-            .expect("peer obs")
-        );
         assert_eq!(
-            cap.fleet(1).expect("beta").physical_memory_kb,
-            24 * 1024 * 1024
+            alpha.memory_ceiling_kb,
+            4 * 1024 * 1024,
+            "the configured action ceiling stays independent of observed capacity"
         );
-        let mut local_only = Vec::new();
-        cap.local_fleet_capacity(&mut local_only);
-        assert_eq!(local_only[1].capacity.memory, Bytes::gib(32));
+    }
 
-        // Disconnecting w1 restores alpha to its configured estimate.
-        workers.disconnect(w1);
+    #[test]
+    fn workers_of_one_type_combine_by_dimension_minimum() {
+        let mut cap = CapacityCatalog::new(catalog());
+        let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
+        for (seed, vcpus, memory, disk) in [(1, 12, 120, 80), (2, 8, 124, 50), (3, 10, 118, 70)] {
+            let mut capacity = resources(vcpus, Bytes::gib(memory));
+            capacity.disk = Bytes::gib(disk);
+            let instance = format!("i-{seed}");
+            register(
+                &mut workers,
+                registration("arm", &instance, seed, Some(R7GD), capacity),
+                1,
+            );
+        }
         assert!(cap.refresh_local(&workers));
+        let arm = cap.fleet(2).expect("arm");
         assert_eq!(
-            cap.fleet(0).expect("alpha").physical_memory_kb,
-            63 * 1024 * 1024
-        );
-
-        // Clearing peer facts restores beta; observations above estimate never exceed estimate.
-        assert!(cap.clear_peer_observations());
-        assert_eq!(
-            cap.fleet(1).expect("beta").physical_memory_kb,
-            32 * 1024 * 1024
-        );
-        assert!(
-            !cap.set_peer_observations([FleetResourceCapacity {
-                fleet: 0,
-                capacity: Resources {
-                    vcpus: 16,
-                    memory: Bytes::gib(128),
-                    disk: Bytes::gib(100)
-                },
-            }])
-            .expect("above estimate")
-        );
-        assert_eq!(
-            cap.fleet(0).expect("alpha").physical_memory_kb,
-            63 * 1024 * 1024
+            (
+                arm.physical_vcpus,
+                arm.physical_memory_kb,
+                arm.physical_disk_kb
+            ),
+            (8, 118 * 1024 * 1024, 50 * 1024 * 1024)
         );
     }
 
     #[test]
     fn incompatible_generation_does_not_change_fleet_capacity() {
-        let mut cap = CapacityCatalog::new(two_fleets());
+        let mut cap = CapacityCatalog::new(catalog());
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
-        register_worker(&mut workers, "alpha", "i-1", 1, Bytes::gib(40));
+        let current = registration("arm", "i-1", 1, Some(R7GD), resources(16, Bytes::gib(40)));
+        register(&mut workers, current, 1);
         assert!(cap.refresh_local(&workers));
         let mut before = Vec::new();
-        cap.fleet_capacity(&mut before);
-        workers
-            .register(
-                now(2),
-                "0.3.9",
-                false,
-                WorkerRegistration {
-                    effective_max_inflight: None,
-                    protocol: gang_spi::WorkerProtocol::LegacyNativeLink,
-                    instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
-                    fleet: FleetName::try_new("alpha").expect("fleet"),
-                    gang_version: "legacy".to_owned(),
-                    properties: BTreeMap::new(),
-                    capacity: ActionResources {
-                        cpu_millicores: 2_000,
-                        memory: Bytes::mib(1),
-                        disk: Bytes::mib(1),
-                    },
-                    ceilings: ActionResources {
-                        cpu_millicores: 2_000,
-                        memory: Bytes::mib(1),
-                        disk: Bytes::mib(1),
-                    },
-                    max_inflight: None,
-                    single_use: false,
-                    environment: None,
-                    uuid_bytes: [2; 16],
-                },
-            )
-            .expect("incompatible registration");
-        cap.refresh_local(&workers);
+        cap.observed_capacity(&mut before);
+        let mut legacy = registration("arm", "i-1", 2, Some(R7GD), resources(2, Bytes::mib(1)));
+        legacy.protocol = gang_spi::WorkerProtocol::LegacyNativeLink;
+        legacy.gang_version = "legacy".to_owned();
+        register(&mut workers, legacy, 2);
+        assert!(!cap.refresh_local(&workers));
         let mut after = Vec::new();
-        cap.fleet_capacity(&mut after);
+        cap.observed_capacity(&mut after);
         assert_eq!(before, after);
-    }
-
-    #[test]
-    fn rejects_unknown_fleet_and_sub_kib_observations() {
-        let mut cap = CapacityCatalog::new(two_fleets());
-        assert!(matches!(
-            cap.set_local_observations([FleetResourceCapacity {
-                fleet: 9,
-                capacity: Resources {
-                    vcpus: 16,
-                    memory: Bytes::gib(1),
-                    disk: Bytes::gib(100)
-                },
-            }]),
-            Err(CapacityError::UnknownFleet { fleet: 9, count: 2 })
-        ));
-        assert!(matches!(
-            cap.set_peer_observations([FleetResourceCapacity {
-                fleet: 0,
-                capacity: Resources {
-                    vcpus: 16,
-                    memory: Bytes::new(512),
-                    disk: Bytes::gib(100)
-                },
-            }]),
-            Err(CapacityError::BelowOneKib { fleet: 0, .. })
-        ));
-    }
-    #[test]
-    fn all_dimensions_use_minimum_and_recover_after_peer_disconnect() {
-        let mut catalog = CapacityCatalog::new(two_fleets());
-        let entry = |vcpus, memory, disk| FleetResourceCapacity {
-            fleet: 0,
-            capacity: Resources {
-                vcpus,
-                memory: Bytes::gib(memory),
-                disk: Bytes::gib(disk),
-            },
-        };
-        assert!(
-            catalog
-                .set_local_observations([entry(12, 48, 80)])
-                .expect("local")
-        );
-        assert!(
-            catalog
-                .set_peer_observations([entry(8, 60, 50), entry(10, 40, 70)])
-                .expect("peer")
-        );
-        let mut observed = Vec::new();
-        catalog.fleet_capacity(&mut observed);
-        assert_eq!(
-            observed[0].capacity,
-            Resources {
-                vcpus: 8,
-                memory: Bytes::gib(40),
-                disk: Bytes::gib(50)
-            }
-        );
-        let current = catalog.fleet(0).expect("fleet");
-        assert_eq!(
-            (
-                current.physical_vcpus,
-                current.physical_memory_kb,
-                current.physical_disk_kb
-            ),
-            (8, 40 * 1024 * 1024, 50 * 1024 * 1024)
-        );
-        assert_eq!(current.memory_ceiling_kb, 4 * 1024 * 1024);
-        assert!(catalog.clear_peer_observations());
-        catalog.fleet_capacity(&mut observed);
-        assert_eq!(
-            observed[0].capacity,
-            Resources {
-                vcpus: 12,
-                memory: Bytes::gib(48),
-                disk: Bytes::gib(80)
-            }
-        );
-        assert!(catalog.set_local_observations([]).expect("clear local"));
-        catalog.fleet_capacity(&mut observed);
-        assert_eq!(
-            observed[0].capacity,
-            Resources {
-                vcpus: 16,
-                memory: Bytes::gib(63),
-                disk: Bytes::gib(100)
-            }
-        );
     }
 
     #[test]
     fn refresh_local_derives_cpu_and_disk_from_registered_capacity_and_preserves_generation_order()
     {
-        let mut cap = CapacityCatalog::new(two_fleets());
+        let mut cap = CapacityCatalog::new(catalog());
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
 
         // Generation 1 registers 8 vCPUs, 40 GiB memory, and 50 GiB disk.
-        let gen1 = workers
-            .register(
-                now(1),
-                "0.3.9",
-                false,
-                WorkerRegistration {
-                    effective_max_inflight: None,
-                    protocol: gang_spi::WorkerProtocol::NativeV1,
-                    instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
-                    fleet: FleetName::try_new("alpha").expect("fleet"),
-                    gang_version: "0.3.9".to_owned(),
-                    properties: BTreeMap::new(),
-                    capacity: ActionResources {
-                        cpu_millicores: 8_000,
-                        memory: Bytes::gib(40),
-                        disk: Bytes::gib(50),
-                    },
-                    ceilings: ActionResources {
-                        cpu_millicores: 8_000,
-                        memory: Bytes::gib(40),
-                        disk: Bytes::gib(50),
-                    },
-                    max_inflight: None,
-                    single_use: false,
-                    environment: None,
-                    uuid_bytes: [1; 16],
-                },
-            )
-            .expect("gen1");
+        let mut first = resources(8, Bytes::gib(40));
+        first.disk = Bytes::gib(50);
+        register(
+            &mut workers,
+            registration("arm", "i-1", 1, Some(R7GD), first),
+            1,
+        );
         assert!(cap.refresh_local(&workers));
-        let alpha = cap.fleet(0).expect("alpha");
-        assert_eq!(alpha.physical_vcpus, 8);
-        assert_eq!(alpha.physical_cpu_millicores, 8_000);
-        assert_eq!(alpha.ledger_cpu_millicores, 8_000);
-        assert_eq!(alpha.physical_memory_kb, 40 * 1024 * 1024);
-        assert_eq!(alpha.physical_disk_kb, 50 * 1024 * 1024);
+        let arm = cap.fleet(2).expect("arm");
+        assert_eq!(arm.physical_vcpus, 8);
+        assert_eq!(arm.physical_cpu_millicores, 8_000);
+        assert_eq!(arm.ledger_cpu_millicores, 8_000);
+        assert_eq!(arm.physical_memory_kb, 40 * 1024 * 1024);
+        assert_eq!(arm.physical_disk_kb, 50 * 1024 * 1024);
 
-        // Overlapping newer generation 2 on the same instance supersedes gen 1's CPU, memory, and disk.
-        let gen2 = workers
-            .register(
-                now(2),
-                "0.3.9",
-                false,
-                WorkerRegistration {
-                    effective_max_inflight: None,
-                    protocol: gang_spi::WorkerProtocol::NativeV1,
-                    instance: Arc::new(InstanceId::try_new("i-1").expect("instance")),
-                    fleet: FleetName::try_new("alpha").expect("fleet"),
-                    gang_version: "0.3.9".to_owned(),
-                    properties: BTreeMap::new(),
-                    capacity: ActionResources {
-                        cpu_millicores: 12_000,
-                        memory: Bytes::gib(48),
-                        disk: Bytes::gib(80),
-                    },
-                    ceilings: ActionResources {
-                        cpu_millicores: 12_000,
-                        memory: Bytes::gib(48),
-                        disk: Bytes::gib(80),
-                    },
-                    max_inflight: None,
-                    single_use: false,
-                    environment: None,
-                    uuid_bytes: [2; 16],
-                },
-            )
-            .expect("gen2");
+        // An overlapping newer generation 2 on the same instance supersedes generation 1.
+        let mut second = resources(12, Bytes::gib(48));
+        second.disk = Bytes::gib(80);
+        register(
+            &mut workers,
+            registration("arm", "i-1", 2, Some(R7GD), second),
+            2,
+        );
         assert!(cap.refresh_local(&workers));
-        let alpha = cap.fleet(0).expect("alpha");
-        assert_eq!(alpha.physical_vcpus, 12);
-        assert_eq!(alpha.physical_memory_kb, 48 * 1024 * 1024);
-        assert_eq!(alpha.physical_disk_kb, 80 * 1024 * 1024);
-
-        // Disconnecting both generations restores configured estimates.
-        workers.disconnect(gen1);
-        workers.disconnect(gen2);
-        assert!(cap.refresh_local(&workers));
-        let alpha = cap.fleet(0).expect("alpha");
-        assert_eq!(alpha.physical_vcpus, 16);
-        assert_eq!(alpha.physical_memory_kb, 63 * 1024 * 1024);
-        assert_eq!(alpha.physical_disk_kb, 100 * 1024 * 1024);
+        let arm = cap.fleet(2).expect("arm");
+        assert_eq!(arm.physical_vcpus, 12);
+        assert_eq!(arm.physical_memory_kb, 48 * 1024 * 1024);
+        assert_eq!(arm.physical_disk_kb, 80 * 1024 * 1024);
     }
 }

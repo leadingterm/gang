@@ -734,6 +734,7 @@ fn scheduler_runs_controller_and_worker() -> Result<(), Box<dyn Error>> {
         actions: Arc::new(gang_config::ActionsConfig::default()),
         memory_pool: None,
         instance: worker_instance,
+        instance_type: gang_types::InstanceType::LOCAL,
         properties,
         lifetime: WorkerLifetime::LongLived,
         work_directory: PathBuf::from("/work"),

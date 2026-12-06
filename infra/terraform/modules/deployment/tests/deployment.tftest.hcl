@@ -323,23 +323,23 @@ run "rejects_fractional_minimum_availability_zones" {
   expect_failures = [var.fleets]
 }
 
-run "mixed_instance_fleets_use_smallest_nominal_memory" {
+run "homogeneous_multi_type_fleets_render_their_types" {
   command = plan
 
   override_data {
     target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
-    values = { boot_modes = ["uefi"], memory_size = 65536 }
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072 }
   }
 
   override_data {
     target = data.aws_ec2_instance_type.worker["c7gd.4xlarge"]
-    values = { boot_modes = ["uefi"], memory_size = 131072 }
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072 }
   }
 
   variables {
     fleets = [
       {
-        name               = "small-first"
+        name               = "first"
         isa                = "x86-64"
         capacity           = "spot"
         instance_types     = ["c6id.4xlarge", "c7gd.4xlarge"]
@@ -348,7 +348,7 @@ run "mixed_instance_fleets_use_smallest_nominal_memory" {
         disk_per_instance  = "200GiB"
       },
       {
-        name               = "large-first"
+        name               = "second"
         isa                = "x86-64"
         capacity           = "on-demand"
         instance_types     = ["c7gd.4xlarge", "c6id.4xlarge"]
@@ -360,9 +360,70 @@ run "mixed_instance_fleets_use_smallest_nominal_memory" {
   }
 
   assert {
-    condition     = length(regexall("memory_per_instance = \"65536MiB\"", output.gang_toml)) == 2
-    error_message = "Both fleets must render the smallest nominal EC2 memory regardless of instance type order."
+    condition     = length(regexall("memory_per_instance = \"131072MiB\"", output.gang_toml)) == 2
+    error_message = "Both fleets must render the nominal EC2 memory their types share."
   }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "instance_types = [\"c6id.4xlarge\",\"c7gd.4xlarge\"]") && strcontains(output.gang_toml, "instance_types = [\"c7gd.4xlarge\",\"c6id.4xlarge\"]")
+    error_message = "Each fleet must render its instance types so observed capacity is sized per type."
+  }
+}
+
+run "rejects_a_fleet_mixing_memory_sizes" {
+  command = plan
+
+  override_data {
+    target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 65536 }
+  }
+
+  override_data {
+    target = data.aws_ec2_instance_type.worker["c7gd.4xlarge"]
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072 }
+  }
+
+  variables {
+    fleets = [{
+      name               = "mixed"
+      isa                = "x86-64"
+      capacity           = "spot"
+      instance_types     = ["c6id.4xlarge", "c7gd.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "200GiB"
+    }]
+  }
+
+  expect_failures = [terraform_data.input_checks]
+}
+
+run "rejects_a_fleet_mixing_vcpu_counts" {
+  command = plan
+
+  override_data {
+    target = data.aws_ec2_instance_type.worker["c6id.4xlarge"]
+    values = { boot_modes = ["uefi"], default_vcpus = 16, memory_size = 131072 }
+  }
+
+  override_data {
+    target = data.aws_ec2_instance_type.worker["c7gd.4xlarge"]
+    values = { boot_modes = ["uefi"], default_vcpus = 32, memory_size = 131072 }
+  }
+
+  variables {
+    fleets = [{
+      name               = "mixed"
+      isa                = "x86-64"
+      capacity           = "spot"
+      instance_types     = ["c6id.4xlarge", "c7gd.4xlarge"]
+      max_instances      = 4
+      vcpus_per_instance = 15
+      disk_per_instance  = "200GiB"
+    }]
+  }
+
+  expect_failures = [terraform_data.input_checks]
 }
 
 run "direct_endpoint_without_load_balancer" {
@@ -667,7 +728,7 @@ run "renders_gang_toml_for_every_fleet" {
   }
 
   assert {
-    condition     = can(regex("(?s)name = \"gang-worker-x86-64\"[^\\[]*\\[fleets\\.options\\][^\\[]*capacity = \"spot\"", output.gang_toml)) && can(regex("(?s)name = \"gang-worker-aarch64\"[^\\[]*\\[fleets\\.options\\][^\\[]*capacity = \"on-demand\"", output.gang_toml))
+    condition     = can(regex("(?s)name = \"gang-worker-x86-64\".*?\\[fleets\\.options\\]\ncapacity = \"spot\"", output.gang_toml)) && can(regex("(?s)name = \"gang-worker-aarch64\".*?\\[fleets\\.options\\]\ncapacity = \"on-demand\"", output.gang_toml))
     error_message = "Each fleet's [fleets.options] must carry its capacity."
   }
 

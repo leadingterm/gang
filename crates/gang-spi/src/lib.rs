@@ -129,13 +129,12 @@ pub use scheduler_port::{
     Accepted, ActionInfo, ActionsView, Admitted, ApiRequestBody, ApiResponseBody, ApiService,
     BoxedConnection, ClientTls, Connection, ControllerConnections, ControllerDrain,
     ControllerEndpoints, ControllerReady, ControllerSpec, ControllerStores, CpuAdmissionSignal,
-    DrainingWorker, EngineStore, ExecutingDemand, FleetResourceCapacity, GateDecision,
-    HeadroomHold, HeadroomTier, InstanceCordon, LeaderUnavailable, LearnedHistory, Listening,
-    ListingLimits, PendingReason, QueuedActionView, QueuedDemand, RequestGate, RequestScope,
-    RunningActionView, SchedulerPort, SchedulerSnapshot, StoreAccess, StoreKind, WorkerAdmission,
-    WorkerCacheStats, WorkerCpuAdmission, WorkerPlacement, WorkerProtocol,
-    WorkerRetirementApproval, WorkerRetirementPath, WorkerSpec, WorkerState, WorkerStores,
-    WorkerTls, full_body,
+    DrainingWorker, EngineStore, ExecutingDemand, GateDecision, HeadroomHold, HeadroomTier,
+    InstanceCordon, LeaderUnavailable, LearnedHistory, Listening, ListingLimits, ObservedCapacity,
+    PendingReason, QueuedActionView, QueuedDemand, RequestGate, RequestScope, RunningActionView,
+    SchedulerPort, SchedulerSnapshot, StoreAccess, StoreKind, WorkerAdmission, WorkerCacheStats,
+    WorkerCpuAdmission, WorkerPlacement, WorkerProtocol, WorkerRetirementApproval,
+    WorkerRetirementPath, WorkerSpec, WorkerState, WorkerStores, WorkerTls, full_body,
 };
 pub use schema::SchemaMismatch;
 pub use scratch_port::{MountedScratchVolume, ScratchVolumePort};

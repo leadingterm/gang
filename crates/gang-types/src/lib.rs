@@ -38,6 +38,7 @@ mod fleet_properties;
 mod fleet_set;
 mod headroom_percent;
 mod identity;
+mod instance_capacities;
 mod instance_lifecycle;
 mod isa;
 mod jws;
@@ -105,13 +106,15 @@ pub use fleet_set::{FleetSet, FleetSetIter, MAX_FLEETS};
 pub use gang_macros::Fix;
 pub use headroom_percent::HeadroomPercent;
 pub use identity::{Ec2InstanceArn, Ec2InstanceArnError, Identity};
+pub use instance_capacities::InstanceCapacities;
 pub use instance_lifecycle::InstanceLifecycle;
 pub use isa::Isa;
 pub use jws::{Es256Key, Jwk};
 pub use loopback::is_loopback_url;
 pub use names::{
-    Audience, CertSerial, CertSerialError, FleetName, InstanceId, InvocationId, MachineClass,
-    Mnemonic, Principal, ProviderName, RoleName, TargetLabel, ToolDetails, TrustDomain, WorkerId,
+    Audience, CertSerial, CertSerialError, FleetName, InstanceId, InstanceType, InvocationId,
+    MachineClass, Mnemonic, Principal, ProviderName, RoleName, TargetLabel, ToolDetails,
+    TrustDomain, WorkerId,
 };
 pub use nonzero::nonzero_u32;
 pub use nonzero_bytes::{NonZeroBytes, NonZeroBytesError};

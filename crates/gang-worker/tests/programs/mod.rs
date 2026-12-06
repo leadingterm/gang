@@ -45,6 +45,7 @@ fn configured(
 ) -> WorkerSettings<TestPlugins> {
     harness.provisioner.set_identity(InstanceIdentity {
         instance: InstanceId::try_new("i-0abc123").expect("instance id is valid"),
+        instance_type: gang_types::InstanceType::LOCAL,
         fleet: FleetName::try_new("example-boxed").expect("test fleet name is valid"),
         isa: Isa::X86_64,
     });

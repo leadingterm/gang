@@ -302,6 +302,7 @@ fn parse_registration(request: ConnectWorkerRequest) -> Result<WorkerRegistratio
         effective_max_inflight: None,
         protocol: gang_spi::WorkerProtocol::LegacyNativeLink,
         instance: Arc::new(instance),
+        instance_type: None,
         fleet,
         gang_version: version,
         properties,
@@ -519,7 +520,7 @@ mod tests {
             assert_registration(&mut inbound).await;
             let mut snapshot = SchedulerSnapshot::default();
             controller.snapshot(&mut snapshot).await.expect("snapshot");
-            assert_eq!(snapshot.fleet_capacity, before.fleet_capacity);
+            assert_eq!(snapshot.observed_capacity, before.observed_capacity);
             assert_eq!(snapshot.workers.len(), 1);
             assert!(snapshot.workers[0].current_build);
             assert!(!snapshot.workers[0].protocol.is_compatible());

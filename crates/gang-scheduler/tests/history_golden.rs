@@ -139,6 +139,7 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         Shaped {
             cpu_count: 1_200,
             memory_kb: 48_000,
+            memory_peak_kb: 40_000,
             disk_kb: 2_458,
             class: None,
         }
@@ -153,6 +154,7 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         Shaped {
             cpu_count: 1_800,
             memory_kb: 26_865,
+            memory_peak_kb: 22_387,
             disk_kb: 1_844,
             class: None,
         }

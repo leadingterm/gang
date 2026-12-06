@@ -83,6 +83,60 @@ pub struct FittedPlan {
     pub learned_reservation: Option<ActionResources>,
 }
 
+/// A learned or cold-start reservation with the measured memory demand it was shaped from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LearnedReservation {
+    /// Reservation before fitting: measured demand plus headroom, or cold-start defaults.
+    pub(crate) resources: ActionResources,
+    /// Measured memory demand in `KiB` before headroom; zero when unmeasured.
+    pub(crate) memory_peak_kb: u64,
+}
+
+/// A measured memory demand that no candidate fleet can hold (ADR-69).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MemoryShortfall {
+    /// Catalog index of the candidate fleet with the most usable memory per instance.
+    pub(crate) fleet: usize,
+    /// That fleet's usable memory per instance in `KiB`.
+    pub(crate) usable_kb: u64,
+}
+
+/// Narrows `candidates` to the fleets whose usable memory per instance holds a measured
+/// `memory_peak_kb` (ADR-69). A reservation is never clamped onto a worker its measured demand is
+/// known not to fit.
+///
+/// # Errors
+///
+/// Returns the [`MemoryShortfall`] of the largest candidate when no candidate holds the demand.
+pub(crate) fn fleets_holding(
+    catalog: &FleetCatalog,
+    candidates: FleetSet,
+    memory_peak_kb: u64,
+) -> Result<FleetSet, MemoryShortfall> {
+    let mut holding = FleetSet::EMPTY;
+    let mut largest = MemoryShortfall {
+        fleet: 0,
+        usable_kb: 0,
+    };
+    for fleet in candidates {
+        let usable_kb = catalog
+            .fleets()
+            .get(fleet)
+            .and_then(|properties| properties.capacity(property::MEMORY_KB))
+            .unwrap_or(0);
+        if usable_kb >= memory_peak_kb {
+            holding.insert(fleet);
+        }
+        if usable_kb > largest.usable_kb {
+            largest = MemoryShortfall { fleet, usable_kb };
+        }
+    }
+    if holding.is_empty() {
+        return Err(largest);
+    }
+    Ok(holding)
+}
+
 /// Computes the millicore reservation implied by an explicit `cpu_count` and optional
 /// `cpu_millicores`.
 #[must_use]
@@ -255,6 +309,7 @@ pub fn lookup_learned_or_cold_start(
             cpu_ceiling_millicores: None,
         },
     )
+    .resources
 }
 
 /// Resolves history using the current eligible ceiling without changing shared measurements.
@@ -267,7 +322,7 @@ pub(crate) fn lookup_bounded_history(
     now_s: u64,
     cold_start: &ColdStartTuning,
     bounds: LearnedBounds,
-) -> ActionResources {
+) -> LearnedReservation {
     let target = target.filter(|s| !s.is_empty());
     let mnemonic = mnemonic.filter(|s| !s.is_empty());
     let command = (!command_digest.is_empty()).then_some(command_digest);
@@ -285,13 +340,13 @@ pub(crate) fn lookup_bounded_history(
     };
     let mut cpu = 0;
     let mut memory_kb = 0;
+    let mut memory_peak_kb = 0;
     let mut disk_kb = 0;
     let mut has_exact_history = false;
     for key in exact_keys.into_iter().flatten() {
-        let Some(mut entry) = sketch.lookup(&key, now_s) else {
+        let Some(entry) = sketch.lookup(&key, now_s) else {
             continue;
         };
-        entry.clamp_memory_ceiling(bounds.memory_ceiling_kb);
         let shaped = sketch.shape(&entry);
         has_exact_history |= !shaped.is_empty();
         if cpu == 0 {
@@ -301,6 +356,7 @@ pub(crate) fn lookup_bounded_history(
             memory_kb = shaped
                 .memory_kb
                 .min(bounds.memory_ceiling_kb.unwrap_or(u64::MAX));
+            memory_peak_kb = shaped.memory_peak_kb;
         }
         if disk_kb == 0 {
             disk_kb = shaped.disk_kb;
@@ -323,22 +379,25 @@ pub(crate) fn lookup_bounded_history(
         }
     };
     let floors = bounds.floors;
-    ActionResources {
-        cpu_millicores: with_cold_default(
-            cpu,
-            floors.cpu_millicores,
-            u64::from(cold_start.cpu_millicores.get()),
-        ),
-        memory: Bytes::kib(with_cold_default(
-            memory_kb,
-            floors.memory_kb,
-            cold_start.memory.as_units(),
-        )),
-        disk: Bytes::kib(with_cold_default(
-            disk_kb,
-            floors.disk_kb,
-            cold_start.disk.as_units(),
-        )),
+    LearnedReservation {
+        resources: ActionResources {
+            cpu_millicores: with_cold_default(
+                cpu,
+                floors.cpu_millicores,
+                u64::from(cold_start.cpu_millicores.get()),
+            ),
+            memory: Bytes::kib(with_cold_default(
+                memory_kb,
+                floors.memory_kb,
+                cold_start.memory.as_units(),
+            )),
+            disk: Bytes::kib(with_cold_default(
+                disk_kb,
+                floors.disk_kb,
+                cold_start.disk.as_units(),
+            )),
+        },
+        memory_peak_kb,
     }
 }
 
@@ -476,7 +535,7 @@ fn clamp_memory_to_largest(catalog: &FleetCatalog, eligible: FleetSet, mem_kb: u
 }
 
 /// Largest effective memory ceiling among candidate fleets satisfying the original floors.
-pub(crate) fn largest_eligible_memory_kb(
+fn largest_eligible_memory_kb(
     catalog: &FleetCatalog,
     candidates: FleetSet,
     floors: ClientFloors,
@@ -735,7 +794,12 @@ mod tests {
                 cpu_ceiling_millicores: None,
             },
         );
-        assert_eq!(learned.memory, Bytes::gib(4));
+        assert_eq!(learned.resources.memory, Bytes::gib(4));
+        assert_eq!(
+            learned.memory_peak_kb,
+            64 * 1024 * 1024,
+            "the measured demand is not bounded by the ceiling"
+        );
         let retained = sketch.lookup(&key, second_half).expect("retained history");
         assert_eq!(retained.current.max_memory_kb, 64 * 1024 * 1024);
         assert_eq!(retained.previous.max_memory_kb, 64 * 1024 * 1024);
@@ -941,7 +1005,7 @@ mod tests {
                 &cold,
                 bounds,
             );
-            assert_eq!(capped.cpu_millicores, 8_000);
+            assert_eq!(capped.resources.cpu_millicores, 8_000);
         }
     }
 
@@ -1103,8 +1167,9 @@ mod tests {
         .expect("catalog");
         let admitted = cat.admit(std::iter::empty()).expect("admitted");
 
-        // Learned memory (40 GiB) exceeds large (32 GiB): clamps to large's physical 32 GiB and
-        // promotes CPU to large's whole 16_000 millicores, preserving cpu_before_memory_fit.
+        // A desired 40 GiB, the headroom overshoot of a measured demand that admission found to
+        // fit, exceeds large (32 GiB): clamps to large's physical 32 GiB and promotes CPU to
+        // large's whole 16_000 millicores, preserving cpu_before_memory_fit.
         let plan = fit_reservation(
             &cat,
             admitted,
@@ -1161,6 +1226,34 @@ mod tests {
         assert_eq!(capped_plan.reservation.disk, Bytes::gib(1));
         assert_eq!(capped_plan.reservation.cpu_millicores, 1_500);
         assert_eq!(capped_plan.cpu_before_memory_fit, 1_500);
+    }
+
+    #[test]
+    fn only_fleets_whose_usable_memory_holds_the_measured_demand_remain() {
+        let cat = FleetCatalog::try_new(vec![
+            fleet("large", Isa::X86_64, 16, 128, 100, None, false),
+            fleet("small", Isa::X86_64, 16, 64, 100, Some(4), false),
+        ])
+        .expect("catalog");
+        let both = cat.admit(std::iter::empty()).expect("admitted");
+        let gib = |count: u64| count * 1024 * 1024;
+        assert_eq!(fleets_holding(&cat, both, 0), Ok(both), "unmeasured");
+        assert_eq!(
+            fleets_holding(&cat, both, gib(64)),
+            Ok(both),
+            "a policy ceiling below the demand does not exclude a fleet that holds it"
+        );
+        assert_eq!(
+            fleets_holding(&cat, both, gib(100)),
+            Ok(FleetSet::try_from_indices([0]).expect("large"))
+        );
+        assert_eq!(
+            fleets_holding(&cat, both, gib(129)),
+            Err(MemoryShortfall {
+                fleet: 0,
+                usable_kb: gib(128),
+            })
+        );
     }
 
     #[test]
