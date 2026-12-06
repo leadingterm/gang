@@ -1194,15 +1194,7 @@ pub(crate) fn rolling_upgrade<'a>(
     variant: &Variant,
     issuer: &'a TestIssuer,
 ) -> Result<Vec<Check>> {
-    #[cfg(target_os = "linux")]
-    let retirement = if std::env::var("GANG_E2E_N1_RETIREMENT").as_deref() == Ok("1") {
-        crate::n1_retirement::qualify(invocation, variant, issuer)?
-    } else {
-        Vec::new()
-    };
     let mut checks = run_upgrade(invocation, variant, issuer, Refresh::ReleaseUpgrade)?;
-    #[cfg(target_os = "linux")]
-    checks.extend(retirement);
     checks.extend(run_upgrade(
         invocation,
         variant,

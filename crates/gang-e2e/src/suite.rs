@@ -91,12 +91,14 @@ impl Gate {
             .filter(move |scenario| scenario.gate() <= self)
     }
 
-    /// The scenarios this gate adds to the earlier gates, in the order a run reaches them.
+    /// The scenarios this gate adds to the earlier gates, in the order a run reaches them, less
+    /// those that [`Scenario::is_published_only`]: CI shards partition these, and the published
+    /// release's own job runs the rest.
     pub fn additions(self) -> impl Iterator<Item = Scenario> {
         Scenario::ALL
             .iter()
             .copied()
-            .filter(move |scenario| scenario.gate() == self)
+            .filter(move |scenario| scenario.gate() == self && !scenario.is_published_only())
     }
 }
 
@@ -235,6 +237,10 @@ gang_types::string_enum! {
         RollingUpgrade = "rolling-upgrade",
         /// Published old controllers and workers refetch preserved configuration after publication.
         ConfigRefetchRestart = "config-refetch-restart",
+        /// The candidate controller retires a published N-1 worker and the published N-1
+        /// controller retires a candidate worker, by scale-in and by replacement. Gate two only;
+        /// the CI job that runs the published release selects it by name, so the shards omit it.
+        N1Retirement = "n1-retirement",
         /// Revocations propagate between controllers.
         CrossRevocation = "cross-revocation",
         /// Queued demand survives loss or suspension of the leader.
@@ -323,10 +329,20 @@ impl Scenario {
             Self::BacklogGrowsFleet => 10,
             Self::DatabaseOutage => 100,
             Self::ConfigRefetchRestart => 120,
+            // Four retirement cases, each about one rolling refresh; unmeasured, and unused by
+            // the shards because the published release's job runs it alone.
+            Self::N1Retirement => 4 * 62,
             Self::SustainedStream => 65,
             Self::TwoSources => 95,
             Self::UtilizationScaleIn => 110,
         }
+    }
+
+    /// Whether the scenario qualifies the published N-1 release alone and is therefore run by
+    /// the job that selects it by name, never by a shard of [`Gate::additions`].
+    #[must_use]
+    pub const fn is_published_only(self) -> bool {
+        matches!(self, Self::N1Retirement)
     }
 
     /// The first gate whose default list contains this scenario.
@@ -384,6 +400,7 @@ impl Scenario {
             | Self::RollingDeploy
             | Self::RollingUpgrade
             | Self::ConfigRefetchRestart
+            | Self::N1Retirement
             | Self::CrossRevocation
             | Self::LeaderFailover
             | Self::LoginAcross
@@ -470,6 +487,7 @@ impl Scenario {
             Self::Restart => restart_checks(ctx),
             Self::RollingUpgrade => upgrade_checks(ctx),
             Self::ConfigRefetchRestart => config_restart_checks(ctx),
+            Self::N1Retirement => n1_retirement_checks(ctx),
             Self::ControllerLoss
             | Self::RollingDeploy
             | Self::CrossRevocation
@@ -608,6 +626,23 @@ fn config_restart_checks(ctx: &RunContext<'_>) -> Vec<Check> {
         let variant = required_cluster_variant(scenario, &ctx.baseline)?;
         crate::upgrade_config_restart::config_refetch_restart(ctx.inputs, &variant, ctx.issuer)
     })
+}
+
+#[cfg(target_os = "linux")]
+fn n1_retirement_checks(ctx: &RunContext<'_>) -> Vec<Check> {
+    let scenario = Scenario::N1Retirement;
+    attempt(scenario, || {
+        let variant = required_cluster_variant(scenario, &ctx.baseline)?;
+        crate::n1_retirement::qualify(ctx.inputs, &variant, ctx.issuer)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn n1_retirement_checks(_ctx: &RunContext<'_>) -> Vec<Check> {
+    vec![Check::skipped(
+        Scenario::N1Retirement.as_str(),
+        "mixed-release retirement requires Linux",
+    )]
 }
 
 /// The drained-start and cold-pair verdicts on independent, fresh placement deployments.
@@ -944,6 +979,7 @@ fn cluster_variant(scenario: Scenario, baseline: &Variant) -> Option<Variant> {
         | Scenario::RollingDeploy
         | Scenario::RollingUpgrade
         | Scenario::ConfigRefetchRestart
+        | Scenario::N1Retirement
         | Scenario::FollowerBuilds => Variant::baseline(Sandbox::Noop),
         Scenario::LeaderFailover => Variant {
             control: ControlKnobs::LEADER_FAILOVER,
@@ -1706,6 +1742,7 @@ mod tests {
             Scenario::RollingDeploy,
             Scenario::RollingUpgrade,
             Scenario::ConfigRefetchRestart,
+            Scenario::N1Retirement,
             Scenario::FollowerBuilds,
             Scenario::CrossRevocation,
             Scenario::LeaderFailover,
@@ -1727,6 +1764,7 @@ mod tests {
             Scenario::RollingDeploy,
             Scenario::RollingUpgrade,
             Scenario::ConfigRefetchRestart,
+            Scenario::N1Retirement,
             Scenario::FollowerBuilds,
             Scenario::CrossRevocation,
             Scenario::LeaderFailover,
@@ -1787,10 +1825,16 @@ mod tests {
         for (name, scenario) in [
             ("rolling-upgrade", Scenario::RollingUpgrade),
             ("config-refetch-restart", Scenario::ConfigRefetchRestart),
+            ("n1-retirement", Scenario::N1Retirement),
         ] {
             assert_eq!(name.parse::<Scenario>().ok(), Some(scenario));
             assert!(!Gate::One.scenarios().any(|item| item == scenario));
-            assert!(Gate::Two.additions().any(|item| item == scenario));
+            assert!(Gate::Two.scenarios().any(|item| item == scenario));
+            assert_eq!(
+                Gate::Two.additions().any(|item| item == scenario),
+                !scenario.is_published_only(),
+                "{scenario}: only the published-release scenario is outside the shards"
+            );
             assert!(scenario.weight() > 0);
         }
     }
@@ -1844,6 +1888,7 @@ mod tests {
             Scenario::RollingDeploy,
             Scenario::RollingUpgrade,
             Scenario::ConfigRefetchRestart,
+            Scenario::N1Retirement,
             Scenario::CrossRevocation,
             Scenario::LeaderFailover,
             Scenario::LoginAcross,
