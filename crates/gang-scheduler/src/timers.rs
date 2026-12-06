@@ -215,8 +215,8 @@ pub struct TimerEffects {
     pub(crate) backfill_wasted_cpu: Duration,
     /// Operations requeued due to ack timeout or worker timeout.
     pub requeued_operations: Vec<OperationKey>,
-    /// Queued operations dropped due to `client_action_timeout`.
-    pub dropped_operations: Vec<OperationKey>,
+    /// Queued operations dropped due to `client_action_timeout`, with their latest queue entry.
+    pub dropped_operations: Vec<(OperationKey, Now)>,
     /// Terminal or stage-transition events to publish to operation watchers.
     pub publish: Vec<PublishEvent>,
 }
@@ -231,7 +231,11 @@ impl TimerEffects {
         now: Now,
     ) {
         match expired.previous_stage {
-            OperationStage::Queued => self.dropped_operations.push(expired.key),
+            OperationStage::Queued => {
+                if let Some(queued_at) = expired.queued_at {
+                    self.dropped_operations.push((expired.key, queued_at));
+                }
+            }
             OperationStage::Running => {
                 if expired.needs_kill
                     && let Some(kill) = attempts.mark_cancelled_kill(expired.key)
@@ -786,7 +790,13 @@ mod tests {
             &mut queue,
             &mut workers,
         );
-        assert_eq!(e124.dropped_operations, vec![op_cl]);
+        assert_eq!(
+            e124.dropped_operations
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>(),
+            vec![op_cl]
+        );
         assert!(ops.get(op_cl).is_none());
         assert_eq!(timers.next_deadline(), None);
     }

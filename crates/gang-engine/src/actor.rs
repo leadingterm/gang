@@ -28,7 +28,7 @@ use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as Contr
 use gang_scheduler::{
     AdmissionError, AdmissionRequest, AdmitError, AttemptKey, Census, CompletedObservation,
     CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError,
-    KillReason, Now, OperationKey, OperationUpdate, QueueWait, RegisterError, RehomeReason,
+    KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason,
     ScanSegment, Scheduler, SketchError, WorkerCompleted, WorkerEvent, WorkerKey,
     WorkerRegistration,
 };
@@ -2046,23 +2046,18 @@ impl<C: Clock + 'static> ControllerActor<C> {
             Effect::SetWorkerDraining { worker, draining } => {
                 self.send_to_worker(worker, WorkerOutbound::SetDraining(draining), now);
             }
-            Effect::RehomeWorker { worker, reason } => {
-                if let Some(tx) = self.worker_outbound.remove(&worker)
-                    && tx
-                        .outbound
-                        .try_send(WorkerOutbound::Rehome(reason))
-                        .is_err()
-                {
-                    self.scheduler
-                        .on_worker_lost(now, worker, &mut self.effects);
-                }
-            }
+            Effect::RehomeWorker { worker, reason } => self.rehome_worker(now, worker, reason),
             Effect::CloseWorker { worker } => {
                 self.worker_outbound.remove(&worker);
             }
             Effect::NotifyWatchers { operation, event } => {
                 self.apply_notification(now, operation, event);
             }
+            Effect::QueueWaitEnded {
+                operation,
+                wait,
+                end,
+            } => self.end_queue_wait(operation, end, Some(wait), None),
             Effect::AuditGateTier(audit) => {
                 self.emit_gate_tier_audit(audit);
             }
@@ -2081,6 +2076,19 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 self.backfill_head_overrun
                     .record(overrun.as_secs_f64(), &[]);
             }
+        }
+    }
+
+    /// Tells a worker to reconnect elsewhere, treating a worker that cannot be told as lost.
+    fn rehome_worker(&mut self, now: Now, worker: WorkerKey, reason: RehomeReason) {
+        if let Some(tx) = self.worker_outbound.remove(&worker)
+            && tx
+                .outbound
+                .try_send(WorkerOutbound::Rehome(reason))
+                .is_err()
+        {
+            self.scheduler
+                .on_worker_lost(now, worker, &mut self.effects);
         }
     }
 
@@ -2120,19 +2128,14 @@ impl<C: Clock + 'static> ControllerActor<C> {
         }
         self.dispatch_segments
             .add(1, &[KeyValue::new("segment", dispatch.segment.as_str())]);
-        let Some(entered) = self
-            .scheduler
-            .attempts()
-            .get(dispatch.attempt)
-            .map(|attempt| attempt.queued_at)
-        else {
+        let Some(attempt) = self.scheduler.attempts().get(dispatch.attempt) else {
             return;
         };
+        let wait = Phase::reported(attempt.queued_at.wall, now.wall);
         self.end_queue_wait(
-            now,
             dispatch.operation,
             QueueEnd::Dispatched,
-            entered,
+            wait,
             Some(dispatch),
         );
     }
@@ -2265,13 +2268,6 @@ impl<C: Clock + 'static> ControllerActor<C> {
         }
 
         if let Some(ended) = ended {
-            if let Some(end) = ended.queue_end()
-                && let Some(op) = self.scheduler.operations().get(operation)
-                && op.queue_wait == QueueWait::Waiting
-            {
-                let entered = op.queued_at;
-                self.end_queue_wait(now, operation, end, entered, None);
-            }
             self.log_operation_finished(now, operation, ended);
             self.terminal_cleanup.push(operation);
             if let Some(tx) = self.op_watches.remove(&operation) {
@@ -2313,11 +2309,10 @@ impl<C: Clock + 'static> ControllerActor<C> {
     /// Ends the operation's wait in the queue: reports it to the build sink and logs it with the
     /// build's invocation, so a slow or abandoned action can be traced to its Bazel invocation.
     fn end_queue_wait(
-        &mut self,
-        now: Now,
+        &self,
         operation: OperationKey,
         end: QueueEnd,
-        entered: Now,
+        wait: Option<Phase>,
         dispatch: Option<Dispatch<'_>>,
     ) {
         let Some(meta) = self.op_meta.get(&operation) else {
@@ -2326,7 +2321,6 @@ impl<C: Clock + 'static> ControllerActor<C> {
         let Some(attribution) = meta.attribution.as_ref() else {
             return;
         };
-        let wait = Phase::reported(entered.wall, now.wall);
         let worker = dispatch
             .and_then(|dispatch| self.scheduler.workers().get(dispatch.worker))
             .map_or("", |record| record.id.as_str());
@@ -2468,16 +2462,6 @@ impl Ended {
             OperationUpdate::Queued
             | OperationUpdate::Preempted
             | OperationUpdate::Executing { .. } => None,
-        }
-    }
-
-    /// How it ends the operation's wait in the queue, if it was still waiting. A completed
-    /// operation left the queue when a worker took it.
-    const fn queue_end(self) -> Option<QueueEnd> {
-        match self {
-            Self::Completed => None,
-            Self::Failed => Some(QueueEnd::Failed),
-            Self::Cancelled => Some(QueueEnd::Cancelled),
         }
     }
 

@@ -1365,7 +1365,8 @@ mod harness {
                     | Effect::BackfillPreemptions { .. }
                     | Effect::BackfillFenceRefused { .. }
                     | Effect::BackfillWastedCpu(_)
-                    | Effect::BackfillHeadStarted { .. } => {}
+                    | Effect::BackfillHeadStarted { .. }
+                    | Effect::QueueWaitEnded { .. } => {}
                 }
             }
             self.verify_hold_releases(context);

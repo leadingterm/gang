@@ -5,5 +5,5 @@
 
 ### Fixed
 
-- Report queue time for actions that are cancelled or fail while queued. A build whose actions waited and were then cancelled showed `queued: 0s`, because queue time was only added when an action completed. Queue time now accrues when each wait ends, in `actionTime.queued` and the timeline.
+- Report queue time for actions that are cancelled or dropped while queued. A build whose actions waited and were then cancelled showed `queued: 0s`, because queue time was only added when an action completed. Queue time now accrues when each wait ends, in `actionTime.queued` and the timeline.
 - Reach placeable actions behind a long run of blocked ones. A dispatch scan stopped after `dispatch_scan_limit` blocked entries and restarted from the head every time, so actions beyond that point stayed `beyond_scan_limit` while workers had room. When the head segment runs out of budget, a resume segment with its own budget continues where the previous one stopped, so it only gets capacity the head segment could not use, and a stream of more urgent arrivals cannot hold the cursor back.

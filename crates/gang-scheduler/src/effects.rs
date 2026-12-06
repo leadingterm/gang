@@ -1,6 +1,7 @@
 //! Caller-owned reusable output buffer of pure directives emitted by [`Scheduler`](crate::Scheduler).
 
 use gang_clock::{Tick, Timestamp};
+use gang_spi::{Phase, QueueEnd};
 use gang_types::{
     ActionResources, AttemptId, BuildId, CpuWeight, Digest, Mnemonic, OperationName, TargetLabel,
     WorkerId,
@@ -154,6 +155,16 @@ pub enum Effect {
         operation: OperationKey,
         /// Updated operation lifecycle event.
         event: OperationUpdate,
+    },
+    /// An operation left the queue without a worker taking it, so its wait ended there. A worker
+    /// taking an operation ends its wait in the attempt's own queue entry.
+    QueueWaitEnded {
+        /// The operation that was waiting.
+        operation: OperationKey,
+        /// From its latest queue entry to now.
+        wait: Phase,
+        /// How the wait ended.
+        end: QueueEnd,
     },
     /// Emit a structured gate-tier (`priority >= 200`) audit record.
     AuditGateTier(GateAudit),

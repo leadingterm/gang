@@ -14,7 +14,7 @@ use std::time::Duration;
 use gang_clock::{Tick, Timestamp};
 use gang_config::{ActionsConfig, ScalingConfig};
 use gang_spi::{
-    ActionsView, ControllerDrain, LearnedHistory, ListingLimits, SchedulerSnapshot,
+    ActionsView, ControllerDrain, LearnedHistory, ListingLimits, Phase, QueueEnd, SchedulerSnapshot,
     WorkerCacheStats,
 };
 use gang_types::{
@@ -808,6 +808,11 @@ impl Scheduler {
                 reason: kill.reason,
             });
         }
+        if outcome.previous_stage == Some(crate::operations::OperationStage::Queued)
+            && let Some(op) = self.operations.get(key)
+        {
+            Self::push_queue_wait_end(key, op.queued_at, now, out);
+        }
         if let Some(publish) = outcome.publish {
             self.push_publish(publish, out);
         }
@@ -1261,8 +1266,9 @@ impl Scheduler {
         for worker in effects.backfill_fences {
             self.fence_backfill_worker(now, worker, out);
         }
-        for dropped in effects.dropped_operations {
+        for (dropped, queued_at) in effects.dropped_operations {
             self.remove_profile(dropped);
+            Self::push_queue_wait_end(dropped, queued_at, now, out);
         }
         for publish in effects.publish {
             self.cleanup_terminal_publish(&publish);
@@ -2216,6 +2222,19 @@ impl Scheduler {
             out.push(Effect::RehomeWorker {
                 worker: directive.worker,
                 reason: directive.reason,
+            });
+        }
+    }
+
+    /// Reports that `operation` was cancelled or dropped while it waited since `queued_at`. An
+    /// operation leaves the queue for a terminal outcome only by being cancelled: failures
+    /// happen to attempts, which a worker has taken.
+    fn push_queue_wait_end(operation: OperationKey, queued_at: Now, now: Now, out: &mut Effects) {
+        if let Some(wait) = Phase::reported(queued_at.wall, now.wall) {
+            out.push(Effect::QueueWaitEnded {
+                operation,
+                wait,
+                end: QueueEnd::Cancelled,
             });
         }
     }
@@ -7374,5 +7393,131 @@ mod tests {
             worker.ledger.reserved().cpu_millicores,
             worker.ledger.capacity().cpu_millicores
         );
+    }
+
+    /// The queue waits an effect batch ended without a worker taking the operation.
+    fn queue_waits(out: &Effects) -> Vec<(OperationKey, Duration, gang_spi::QueueEnd)> {
+        out.iter()
+            .filter_map(|effect| match effect {
+                Effect::QueueWaitEnded {
+                    operation,
+                    wait,
+                    end,
+                } => Some((*operation, wait.duration(), *end)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cancelling_a_queued_operation_ends_its_wait_at_the_cancel() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let op = sched
+            .execute(
+                now(2),
+                exec_req("operations/waits", b"waits", 100),
+                &mut out,
+            )
+            .expect("execute");
+
+        out.clear();
+        sched.cancel(now(12), op, &mut out);
+
+        assert_eq!(
+            queue_waits(&out),
+            [(op, Duration::from_secs(10), gang_spi::QueueEnd::Cancelled)],
+            "exactly the time from the queue entry to the cancel"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_running_operation_ends_no_queue_wait() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        sched
+            .register(
+                now(1),
+                worker_reg("small", "i-1", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("worker");
+        let op = sched
+            .execute(now(2), exec_req("operations/runs", b"runs", 100), &mut out)
+            .expect("execute");
+        assert!(extract_assign(&out).is_some(), "a worker took it");
+
+        out.clear();
+        sched.cancel(now(12), op, &mut out);
+
+        assert!(
+            queue_waits(&out).is_empty(),
+            "its wait ended when the worker took it"
+        );
+    }
+
+    #[test]
+    fn cancelling_after_a_requeue_ends_the_wait_that_began_at_the_requeue() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let worker = sched
+            .register(
+                now(1),
+                worker_reg("small", "i-1", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("worker");
+        let op = sched
+            .execute(
+                now(2),
+                exec_req("operations/requeued", b"requeued", 100),
+                &mut out,
+            )
+            .expect("execute");
+        assert!(extract_assign(&out).is_some(), "a worker took it");
+        sched.on_worker_lost(now(30), worker, &mut out);
+        assert_eq!(
+            sched.operations().get(op).expect("op").stage,
+            OperationStage::Queued
+        );
+
+        out.clear();
+        sched.cancel(now(37), op, &mut out);
+
+        assert_eq!(
+            queue_waits(&out),
+            [(op, Duration::from_secs(7), gang_spi::QueueEnd::Cancelled)],
+            "not the 35 seconds since admission"
+        );
+    }
+
+    #[test]
+    fn dropping_a_queued_operation_nobody_waits_for_ends_its_wait() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut policy = default_policy();
+        policy.client_action_timeout = Duration::from_secs(5);
+        let mut sched = make_scheduler(&cat, policy);
+        let mut out = Effects::new();
+        let op = sched
+            .execute(
+                now(2),
+                exec_req("operations/dropped", b"dropped", 100),
+                &mut out,
+            )
+            .expect("execute");
+        sched.unwatch(now(3), op, &mut out);
+
+        out.clear();
+        sched.on_timer(now(8), &mut out);
+
+        assert_eq!(
+            queue_waits(&out),
+            [(op, Duration::from_secs(6), gang_spi::QueueEnd::Cancelled)],
+            "the wait counts although the operation is dropped from the registry"
+        );
+        assert!(sched.operations().get(op).is_none());
     }
 }

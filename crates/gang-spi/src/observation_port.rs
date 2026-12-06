@@ -151,8 +151,6 @@ pub enum QueueEnd {
     Dispatched,
     /// The client cancelled it, or every client stopped waiting for it.
     Cancelled,
-    /// It failed terminally while queued, for example by losing its workers.
-    Failed,
 }
 
 impl QueueEnd {
@@ -162,7 +160,6 @@ impl QueueEnd {
         match self {
             Self::Dispatched => "dispatched",
             Self::Cancelled => "cancelled",
-            Self::Failed => "failed",
         }
     }
 }
