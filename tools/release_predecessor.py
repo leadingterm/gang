@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import subprocess
@@ -28,9 +27,9 @@ def release_version(tag: str) -> tuple[int, int, int]:
     return major, minor, patch
 
 
-def parse_checksums(sums: str, *, require_fixture: bool = True) -> dict[str, str]:
+def parse_checksums(sums: str) -> dict[str, str]:
     assets = {f"gang-{arch}-unknown-linux-musl" for arch in ARCHITECTURES}
-    required = assets | ({FIXTURE} if require_fixture else set())
+    required = assets | {FIXTURE}
     digests = {}
     for line in sums.splitlines():
         words = line.split()
@@ -46,24 +45,11 @@ def parse_checksums(sums: str, *, require_fixture: bool = True) -> dict[str, str
     return digests
 
 
-def bootstrap_digest(pin: Path, tag: str, asset: str) -> str:
-    if asset != f"{tag}-fixture.json":
-        raise ValueError("invalid local predecessor fixture name")
-    return hashlib.sha256(pin.with_name(asset).read_bytes()).hexdigest()
-
-
 def prepare(pin: Path, tag: str, sums: str) -> None:
     release_version(tag)
-    current = json.loads(pin.read_text(encoding="utf-8")) if pin.exists() else {}
-    bootstrap = current.get("bootstrap") if current.get("tag") == tag else None
-    digests = parse_checksums(sums, require_fixture=bootstrap is None)
+    digests = parse_checksums(sums)
     binaries = {arch: digests[f"gang-{arch}-unknown-linux-musl"] for arch in ARCHITECTURES}
-    data = {"tag": tag, "binaries": binaries}
-    if FIXTURE in digests:
-        data["fixture"] = digests[FIXTURE]
-    elif bootstrap is not None:
-        check(pin, tag)
-        data.update(fixture=current["fixture"], bootstrap=bootstrap)
+    data = {"tag": tag, "binaries": binaries, "fixture": digests[FIXTURE]}
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=pin.parent, delete=False) as staged:
         path = Path(staged.name)
         try:
@@ -81,8 +67,8 @@ def check(pin: Path, latest: str, candidate: str | None = None) -> None:
     data = json.loads(pin.read_text(encoding="utf-8"))
     if data.get("tag") != latest:
         raise ValueError(f"latest published release is {latest}; advance the Gate 2 predecessor pin")
-    if "bootstrap" in data and bootstrap_digest(pin, latest, data["bootstrap"]) != data.get("fixture"):
-        raise ValueError("local predecessor fixture digest does not match the pin")
+    if not SHA256.fullmatch(data.get("fixture", "")):
+        raise ValueError(f"predecessor {latest} pins no valid {FIXTURE} digest")
     if candidate is not None and version(candidate)[:3] <= latest_version:
         raise ValueError(f"candidate {candidate} is not newer than predecessor {latest}")
 
