@@ -828,7 +828,10 @@ impl SchedulerPort for Engine {
             fast_cas_budget: spec.fast_cas_budget,
             admission_metrics: self
                 .admission_metrics
-                .get_or_init(crate::worker::register_admission_metrics)
+                .get_or_init(|| {
+                    let meter = opentelemetry::global::meter("gang.worker.cas");
+                    crate::worker::register_admission_metrics(&meter)
+                })
                 .clone(),
             trees_directory: spec.trees_directory.clone(),
             entrypoint: spec.entrypoint.clone(),

@@ -74,9 +74,10 @@ output "worker_fleets" {
 
 output "worker_rollout_alarms" {
   description = "Worker rollout alarm names and ARNs, indexed by fleet and reason for caller-owned notification routing."
-  value = {
-    for key, alarm in aws_cloudwatch_metric_alarm.worker_rollout : key => { name = alarm.alarm_name, arn = alarm.arn }
-  }
+  value = merge(
+    { for key, alarm in aws_cloudwatch_metric_alarm.worker_rollout : key => { name = alarm.alarm_name, arn = alarm.arn } },
+    { for fleet, alarm in aws_cloudwatch_metric_alarm.worker_rollout_generation : "${fleet}/generation_unknown" => { name = alarm.alarm_name, arn = alarm.arn } },
+  )
 }
 
 output "controller_log_group_name" {

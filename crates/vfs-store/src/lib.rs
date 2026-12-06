@@ -13,7 +13,7 @@ mod purge;
 mod quota;
 mod store;
 
-pub use admission::{ResidentAdmissionMetrics, ResidentAdmissionStats};
+pub use admission::{Refusal, ResidentAdmissionMetrics, ResidentAdmissionStats};
 pub use directory::{DirectoryCache, DirectoryError};
 pub use errors::{Capacity, StoreError};
 pub use files::{

@@ -12,7 +12,7 @@ use futures::StreamExt as _;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
-use crate::admission::{Admission, ResidentAdmissionMetrics, ResidentReservation};
+use crate::admission::{Admission, Refusal, ResidentAdmissionMetrics, ResidentReservation};
 use crate::errors::StoreError;
 use crate::files::{
     Files, ObjectPath, OpenFile, OwnedCharge, OwnedFile, PartitionLayout, Staging, TempName,
@@ -942,7 +942,7 @@ where
             };
             let volume = owner.reserve_volume(key.byte_len()).inspect_err(|error| {
                 if matches!(error, StoreError::Capacity(_)) {
-                    owner.metrics.upload_scratch_full();
+                    owner.metrics.refuse(Refusal::UploadScratchFull);
                 }
             })?;
             Ok(Some(ResidentSpace {
@@ -984,7 +984,7 @@ where
             Err(error)
         };
         if matches!(result, Err(StoreError::Capacity(_))) {
-            self.metrics.scratch_full();
+            self.metrics.refuse(Refusal::ScratchFull);
         }
         result
     }
@@ -1057,7 +1057,7 @@ where
         if self.lru.size_bytes() <= target {
             return Ok(Some(admission.reserve(&self.admission, key, bytes)));
         }
-        self.metrics.resident_full();
+        self.metrics.refuse(Refusal::ResidentFull);
         Ok(None)
     }
 
@@ -1067,18 +1067,18 @@ where
         admission: &Admission<Layout::Key>,
     ) -> Option<u64> {
         if admission.contains(key) {
-            self.metrics.key_reserved();
+            self.metrics.refuse(Refusal::KeyReserved);
             return None;
         }
         let Some(budget) = self.resident_bytes.checked_sub(key.byte_len()) else {
-            self.metrics.oversized();
+            self.metrics.refuse(Refusal::Oversized);
             return None;
         };
         let target = budget
             .checked_sub(admission.reserved_bytes())
             .filter(|target| self.lru.pinned_bytes() <= *target);
         if target.is_none() {
-            self.metrics.resident_full();
+            self.metrics.refuse(Refusal::ResidentFull);
         }
         target
     }
@@ -1914,6 +1914,37 @@ mod tests {
             assert!(second_result.unwrap().unwrap().is_resident());
             assert_eq!(metrics.sample().reserved_bytes, 0);
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refusal_is_counted_and_observed_once_with_its_reason() {
+        const KEY: TestKey = TestKey("target", b"oversized");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let root = tempfile::tempdir().unwrap();
+            let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&observed);
+            let metrics = super::ResidentAdmissionMetrics::with_refusal_observer(move |refusal| {
+                sink.lock().push(refusal);
+            });
+            let store = Store::<_, io::Error, _>::open_indexed_with_metrics(
+                File::open(root.path()).unwrap(),
+                TestLayout,
+                0,
+                Arc::new(super::ShardedLru::new()),
+                UnlimitedQuota,
+                metrics.clone(),
+            )
+            .unwrap();
+            let upload = ObjectStream::new(
+                KEY.byte_len(),
+                stream::iter([Ok::<_, io::Error>(Bytes::from_static(KEY.1))]),
+            );
+            assert!(!store.write_resident(KEY, upload, None).await.unwrap());
+            assert_eq!(*observed.lock(), [super::Refusal::Oversized]);
+            assert_eq!(metrics.sample().oversized, 1);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
