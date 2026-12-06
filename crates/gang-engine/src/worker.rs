@@ -4676,9 +4676,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// Refusal points exported per collection for `gang.worker.cas.reservation_failures`.
+    /// One collection's `gang.worker.cas.reservation_failures` points: attributes and value.
+    type RefusalPoints = Vec<(Vec<KeyValue>, u64)>;
+
+    /// Refusal points exported per collection.
     #[derive(Clone, Default)]
-    struct RefusalExports(Arc<Mutex<Vec<Vec<(Vec<KeyValue>, u64)>>>>);
+    struct RefusalExports(Arc<Mutex<Vec<RefusalPoints>>>);
 
     impl opentelemetry_sdk::metrics::exporter::PushMetricExporter for RefusalExports {
         async fn export(
@@ -4756,7 +4759,10 @@ pub(crate) mod tests {
         provider.force_flush()?;
         assert_eq!(
             *exports.0.lock(),
-            [vec![(vec![KeyValue::new("reason", "oversized")], 1)], vec![]],
+            [
+                vec![(vec![KeyValue::new("reason", "oversized")], 1)],
+                vec![]
+            ],
             "one refusal exports one increment in its interval and nothing afterwards"
         );
         Ok(())
