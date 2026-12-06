@@ -74,8 +74,8 @@ ${key} = ${jsonencode(value)}
 %{ endif ~}
 %{ endfor ~}
 %{ endif ~}
-
 %{ if network_granted ~}
+
 [execution.egress]
 protected_networks = ${jsonencode(protected_networks)}
 dns_servers = ${jsonencode(execution_egress.dns_servers)}
