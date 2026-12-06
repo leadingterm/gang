@@ -1,10 +1,21 @@
 use gang_clock::Tick;
 use gang_spi::PendingReason;
 
-use crate::operations::{Operation, Operations};
+use crate::operations::{Operation, OperationKey, Operations};
 use crate::qos::PriorityTier;
 use crate::queue::QueueKey;
 use crate::workers::WorkerKey;
+
+/// How much of an operation's candidate fleets an evaluation of it covered. Only an evaluation
+/// that covered all of them says why the operation cannot be placed: a fleet scan sees the
+/// candidates up to its own fleet and a worker scan sees one worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Coverage {
+    /// Every candidate fleet.
+    All,
+    /// Some of them.
+    Part,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Block {
@@ -34,6 +45,10 @@ impl Block {
         "held_by",
         "beyond_scan_limit",
     ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        Self::LABELS[self.index()]
+    }
 
     pub(crate) const fn index(self) -> usize {
         match self {
@@ -114,6 +129,8 @@ pub(crate) struct Pending {
     scans: Vec<PendingScan>,
     counts: Counts,
     oldest: Oldest,
+    /// Operations whose reason class changed, until the scheduler drains them into effects.
+    pub(crate) transitions: Vec<(OperationKey, Block)>,
     pub(crate) revision: u64,
 }
 
@@ -123,6 +140,7 @@ impl Pending {
             scans: vec![PendingScan::default(); fleets],
             counts: Counts::default(),
             oldest: Oldest::default(),
+            transitions: Vec::new(),
             revision: 0,
         }
     }
@@ -169,7 +187,16 @@ impl Pending {
         op.pending_block.map(|block| self.reason(block))
     }
 
-    pub(crate) fn set(&mut self, op: &mut Operation, block: Option<Block>, fleet: Option<usize>) {
+    /// Records why `op` could not be placed, returning whether that is a different reason class
+    /// from the last one reported for its wait in the queue. Clearing a block, as a promotion or
+    /// a refit does, does not forget what was reported, and a reason that only went stale,
+    /// because a scan did not reach the operation, is not a change.
+    pub(crate) fn set(
+        &mut self,
+        op: &mut Operation,
+        block: Option<Block>,
+        fleet: Option<usize>,
+    ) -> bool {
         let stamp = fleet.and_then(|fleet| {
             self.scans.get(fleet).map(|scan| ScanStamp {
                 fleet,
@@ -182,8 +209,13 @@ impl Pending {
         });
         let previous = std::mem::replace(&mut op.pending_block, next);
         if previous == next {
-            return;
+            return false;
         }
+        let recorded_class = block.is_some_and(|block| {
+            let changed = op.reported_reason != Some(block.index());
+            op.reported_reason = Some(block.index());
+            changed
+        });
         let tier = PriorityTier::from_priority(op.priority).dispatch_index();
         let previous_reason = previous.map(|block| self.reason(block));
         let moved = previous_reason.map(Block::index) != block.map(Block::index);
@@ -211,6 +243,7 @@ impl Pending {
         if moved {
             self.revision = self.revision.wrapping_add(1);
         }
+        recorded_class
     }
 
     fn join(&mut self, tier: usize, reason: usize, queued_at: Tick) {

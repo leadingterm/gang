@@ -13,7 +13,7 @@ use gang_config::HeadroomTuning;
 use gang_types::{FleetCountError, FleetSet, MAX_FLEETS};
 
 use crate::operations::{Operation, OperationKey, Operations};
-use crate::pending::{Block, OldestQueued, Pending};
+use crate::pending::{Block, Coverage, OldestQueued, Pending};
 use crate::qos::PriorityTier;
 use crate::workers::WorkerKey;
 
@@ -312,6 +312,9 @@ pub(crate) enum HeadroomRelease {
 pub struct OperationQueue {
     global: BTreeSet<QueueKey>,
     pending: Pending,
+    /// Operations whose reason was voided while they stayed alive, until an evaluation of every
+    /// candidate fleet gives them a new one.
+    unreasoned: BTreeSet<OperationKey>,
     by_fleet: Vec<FleetQueue>,
     headroom_tuning: HeadroomTuning,
     backfill_cleanup_grace: Duration,
@@ -325,6 +328,7 @@ impl Default for OperationQueue {
         Self {
             global: BTreeSet::new(),
             pending: Pending::new(MAX_FLEETS),
+            unreasoned: BTreeSet::new(),
             by_fleet: vec![FleetQueue::default(); MAX_FLEETS],
             headroom_tuning: HeadroomTuning::default(),
             backfill_cleanup_grace: Duration::ZERO,
@@ -348,6 +352,7 @@ impl OperationQueue {
         Ok(Self {
             global: BTreeSet::new(),
             pending: Pending::new(fleet_count),
+            unreasoned: BTreeSet::new(),
             by_fleet: vec![FleetQueue::default(); fleet_count],
             headroom_tuning: HeadroomTuning::default(),
             backfill_cleanup_grace: Duration::ZERO,
@@ -498,15 +503,53 @@ impl OperationQueue {
         entry: QueueKey,
         fleet: Option<usize>,
         block: Block,
+        coverage: Coverage,
     ) {
+        if coverage == Coverage::Part {
+            return;
+        }
         if let Some(op) = operations.get_mut(entry.key) {
             let fleet = fleet.or_else(|| op.candidates.into_iter().next());
-            self.pending.set(op, Some(block), fleet);
+            if self.pending.set(op, Some(block), fleet) {
+                self.pending.transitions.push((entry.key, block));
+            }
         }
     }
 
+    /// Takes the operations whose pending reason class changed since the last call.
+    pub(crate) fn take_pending_transitions(
+        &mut self,
+    ) -> std::vec::Drain<'_, (OperationKey, Block)> {
+        self.pending.transitions.drain(..)
+    }
+
+    /// Forgets why `op` could not be placed because it is leaving the queue.
     pub(crate) fn clear_block(&mut self, op: &mut Operation) {
         self.pending.set(op, None, None);
+    }
+
+    /// Voids why the live operation `key` could not be placed because what decided it changed (a
+    /// promotion, a refit, a requeue). The operation is owed an evaluation of every candidate
+    /// fleet, which [`take_unreasoned`](Self::take_unreasoned) hands to the scheduler: a scan
+    /// stops at its limit and a worker scan records nothing, so neither can be relied on to
+    /// give it a reason again.
+    pub(crate) fn void_block(&mut self, key: OperationKey, op: &mut Operation) {
+        self.pending.set(op, None, None);
+        self.unreasoned.insert(key);
+    }
+
+    /// Takes the operations owed an evaluation since the last call.
+    pub(crate) fn take_unreasoned(&mut self) -> BTreeSet<OperationKey> {
+        std::mem::take(&mut self.unreasoned)
+    }
+
+    /// The operation holding the worker `op` last waited for, when its reason is `held_by`.
+    #[must_use]
+    pub fn pending_holder(&self, op: &Operation) -> Option<OperationKey> {
+        match self.pending.get(op)? {
+            Block::HeldBy { head, .. } => Some(head.key),
+            _ => None,
+        }
     }
 
     pub(crate) fn pending_block(&self, op: &Operation) -> Option<Block> {

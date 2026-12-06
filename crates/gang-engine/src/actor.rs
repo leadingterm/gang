@@ -26,10 +26,11 @@ use gang_reapi::google::rpc::Code as RpcCode;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
 use gang_scheduler::{
-    AdmissionError, AdmissionRequest, AdmitError, Census, CompletedObservation, CompletionStatus,
-    CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError, KillReason, Now,
-    OperationKey, OperationUpdate, RegisterError, RehomeReason, ScanSegment, Scheduler,
-    SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
+    Admission, AdmissionError, AdmissionRequest, AdmitError, Census, CompletedObservation,
+    CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError,
+    KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason, RequeueCause,
+    ScanSegment, Scheduler, SketchError, WorkerCompleted, WorkerEvent, WorkerKey,
+    WorkerRegistration,
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
@@ -48,8 +49,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::capacity_mismatch::CapacityMismatchGauge;
 use crate::controller::LearnedSlot;
 use crate::handoff::HandOff;
+use crate::operation_log::{FleetNames, Subject, invocation, operation_line};
 use crate::pending_gauges::PendingGauges;
 use crate::queue_metrics::{QueueMetrics, SAMPLE_INTERVAL};
+use crate::reapi_execution::terminal_failure_code;
 use crate::retention::RetainedOperations;
 use crate::worker_service::worker_failure_rpc_code;
 
@@ -307,6 +310,8 @@ pub struct OperationWatch {
     action_digest: Digest,
     receiver: watch::Receiver<OperationWatchState>,
     client_tx: mpsc::Sender<ClientMsg>,
+    /// The origin of the client that submitted or joined the operation, named when it leaves.
+    waiter: Option<Arc<Origin>>,
     unwatched: bool,
 }
 
@@ -317,6 +322,7 @@ impl OperationWatch {
         action_digest: Digest,
         receiver: watch::Receiver<OperationWatchState>,
         client_tx: mpsc::Sender<ClientMsg>,
+        waiter: Option<Arc<Origin>>,
         track_watcher: bool,
     ) -> Self {
         Self {
@@ -325,6 +331,7 @@ impl OperationWatch {
             action_digest,
             receiver,
             client_tx,
+            waiter,
             unwatched: !track_watcher,
         }
     }
@@ -378,6 +385,7 @@ impl OperationWatch {
                 .client_tx
                 .send(ClientMsg::Unwatch {
                     operation: self.key,
+                    waiter: self.waiter.take(),
                 })
                 .await;
         }
@@ -392,6 +400,7 @@ impl Drop for OperationWatch {
         self.unwatched = true;
         let msg = ClientMsg::Unwatch {
             operation: self.key,
+            waiter: self.waiter.take(),
         };
         if let Err(mpsc::error::TrySendError::Full(msg)) = self.client_tx.try_send(msg)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -596,6 +605,8 @@ pub enum ClientMsg {
     Unwatch {
         /// Target operation handle.
         operation: OperationKey,
+        /// The origin of the client that stopped watching, if it had one.
+        waiter: Option<Arc<Origin>>,
     },
     /// Cancel an operation immediately, dequeuing or emitting `Kill(Cancelled)`.
     Cancel {
@@ -624,6 +635,9 @@ struct OperationShellMeta {
     inline: Option<InlineActionPayload>,
     timeout: Option<Duration>,
     attribution: Option<OperationAttribution>,
+    /// When the operation last logged a line while queued: the "still queued" line is rate
+    /// limited from here.
+    last_queued_log: Tick,
 }
 
 /// Context queued alongside `Effect::AuditGateTier` during an `Execute` admission step.
@@ -665,7 +679,7 @@ pub const fn map_kill_reason(reason: KillReason) -> proto::KillReason {
 const fn is_terminal_update(update: &OperationUpdate) -> bool {
     matches!(
         update,
-        OperationUpdate::Completed | OperationUpdate::Failed(_) | OperationUpdate::Cancelled
+        OperationUpdate::Completed | OperationUpdate::Failed(_) | OperationUpdate::Cancelled(_)
     )
 }
 
@@ -781,6 +795,11 @@ struct ControllerActor<C> {
     terminal_operations: RetainedOperations,
     pending_audit: VecDeque<AuditContext>,
     pending_completion: Option<CompletionPayload>,
+    /// How often an operation that is still queued says so.
+    queued_log_interval: Duration,
+    /// When the operations still queued were last swept for a line of their own.
+    last_queued_sweep: Tick,
+    queued_scratch: Vec<OperationKey>,
     shutdown_reply: Option<oneshot::Sender<()>>,
 }
 
@@ -840,6 +859,8 @@ impl<C: Clock + 'static> ControllerActor<C> {
             actions.retained_operations_memory_budget.get().as_usize(),
             actions.retain_completed_for.get(),
         );
+        let actions_queued_log_interval = actions.queued_log_interval.into();
+        let clock_now = clock.monotonic();
         Self {
             scheduler,
             clock,
@@ -914,6 +935,9 @@ impl<C: Clock + 'static> ControllerActor<C> {
             terminal_operations,
             pending_audit: VecDeque::new(),
             pending_completion: None,
+            queued_log_interval: actions_queued_log_interval,
+            last_queued_sweep: clock_now,
+            queued_scratch: Vec::new(),
             shutdown_reply: None,
         }
     }
@@ -942,6 +966,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
             self.next_headroom_sample,
             self.next_queue_sample,
             self.pending_repair_due,
+            self.next_queued_sweep(),
         ]
         .into_iter()
         .flatten()
@@ -1021,6 +1046,12 @@ impl<C: Clock + 'static> ControllerActor<C> {
             .is_some_and(|deadline| deadline <= now.tick)
         {
             self.repair_pending_oldest(now.tick);
+        }
+        if self
+            .next_queued_sweep()
+            .is_some_and(|deadline| deadline <= now.tick)
+        {
+            self.log_still_queued(now.tick);
         }
     }
 
@@ -1593,93 +1624,105 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 self.terminal_operations.expire(now.tick);
                 let _ = reply.send(self.operation_attribution(id).cloned());
             }
-            ClientMsg::Execute { spec, reply } => {
-                let ExecuteSpec {
-                    request,
-                    caller,
-                    origin,
-                    inline,
-                    timeout,
-                } = *spec;
-                let id = match self.admit_operation_id(now.tick, &request.name) {
-                    Ok(id) => id,
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                        return;
-                    }
-                };
-                let platform = request.platform_properties.clone();
-                let track_watcher = request.initial_watchers > 0;
-                match self.scheduler.execute(now, request, &mut self.effects) {
-                    Ok(key) => {
-                        let Some(op) = self.scheduler.operations().get(key) else {
-                            self.drain_effects(now);
-                            return;
-                        };
-                        let op_name = op.name.clone();
-                        let action_digest = op.action_digest;
-                        self.pending_audit.push_back(AuditContext {
-                            caller,
-                            operation: op_name.clone(),
-                        });
-                        let receiver = if let Some(tx) = self.op_watches.get(&key) {
-                            tx.subscribe()
-                        } else {
-                            let (tx, rx) =
-                                watch::channel(OperationWatchState::queued(op_name.clone()));
-                            self.op_watches.insert(key, tx);
-                            self.live_aliases.insert(id, key);
-                            self.op_meta.insert(
-                                key,
-                                OperationShellMeta {
-                                    id,
-                                    platform,
-                                    origin: origin.map(Arc::new),
-                                    inline,
-                                    timeout,
-                                    attribution: Some(OperationAttribution {
-                                        name: op_name.clone(),
-                                        action_digest,
-                                        build: op.build,
-                                        target: op.target.clone(),
-                                        mnemonic: op.mnemonic.clone(),
-                                        queued_at: op.queued_since.wall,
-                                        completed_at: None,
-                                        attempts: VecDeque::new(),
-                                        discarded_attempts: 0,
-                                    }),
-                                },
-                            );
-                            rx
-                        };
-                        self.drain_effects(now);
-                        let watch = OperationWatch::new(
-                            key,
-                            op_name,
-                            action_digest,
-                            receiver,
-                            self.client_tx.clone(),
-                            track_watcher,
-                        );
-                        let _ = reply.send(Ok(watch));
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                    }
-                }
-            }
+            ClientMsg::Execute { spec, reply } => self.handle_execute(now, *spec, reply),
             ClientMsg::Watch { operation, reply } => {
                 let watch = self.handle_watch(now, &operation);
                 let _ = reply.send(watch);
             }
-            ClientMsg::Unwatch { operation } => {
+            ClientMsg::Unwatch { operation, waiter } => {
                 self.scheduler.unwatch(now, operation, &mut self.effects);
+                self.log_watcher_left(operation, waiter.as_deref());
                 self.drain_effects(now);
             }
             ClientMsg::Cancel { operation, reply } => {
                 self.scheduler.cancel(now, operation, &mut self.effects);
                 self.drain_effects(now);
                 let _ = reply.send(());
+            }
+        }
+    }
+
+    fn handle_execute(
+        &mut self,
+        now: Now,
+        spec: ExecuteSpec,
+        reply: oneshot::Sender<Result<OperationWatch, ExecuteError>>,
+    ) {
+        let ExecuteSpec {
+            request,
+            caller,
+            origin,
+            inline,
+            timeout,
+        } = spec;
+        let origin = origin.map(Arc::new);
+        let id = match self.admit_operation_id(now.tick, &request.name) {
+            Ok(id) => id,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let platform = request.platform_properties.clone();
+        let track_watcher = request.initial_watchers > 0;
+        match self.scheduler.admit(now, request, &mut self.effects) {
+            Ok(admission) => {
+                let key = admission.operation();
+                let Some(op) = self.scheduler.operations().get(key) else {
+                    self.drain_effects(now);
+                    return;
+                };
+                let op_name = op.name.clone();
+                let action_digest = op.action_digest;
+                self.pending_audit.push_back(AuditContext {
+                    caller,
+                    operation: op_name.clone(),
+                });
+                let receiver = if let Some(tx) = self.op_watches.get(&key) {
+                    tx.subscribe()
+                } else {
+                    let (tx, rx) = watch::channel(OperationWatchState::queued(op_name.clone()));
+                    self.op_watches.insert(key, tx);
+                    self.live_aliases.insert(id, key);
+                    self.op_meta.insert(
+                        key,
+                        OperationShellMeta {
+                            id,
+                            platform,
+                            origin: origin.clone(),
+                            inline,
+                            timeout,
+                            attribution: Some(OperationAttribution {
+                                name: op_name.clone(),
+                                action_digest,
+                                build: op.build,
+                                target: op.target.clone(),
+                                mnemonic: op.mnemonic.clone(),
+                                queued_at: op.queued_since.wall,
+                                completed_at: None,
+                                attempts: VecDeque::new(),
+                                discarded_attempts: 0,
+                            }),
+                            last_queued_log: now.tick,
+                        },
+                    );
+                    rx
+                };
+                self.log_admission(key, &admission, origin.as_deref(), timeout);
+                self.drain_effects(now);
+                let watch = OperationWatch::new(
+                    key,
+                    op_name,
+                    action_digest,
+                    receiver,
+                    self.client_tx.clone(),
+                    origin,
+                    track_watcher,
+                );
+                let _ = reply.send(Ok(watch));
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
             }
         }
     }
@@ -1709,6 +1752,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 action_digest,
                 tx.subscribe(),
                 self.client_tx.clone(),
+                None,
                 true,
             ));
         }
@@ -1730,6 +1774,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
             retained.attribution.action_digest,
             rx,
             self.client_tx.clone(),
+            None,
             false,
         ))
     }
@@ -1831,17 +1876,13 @@ impl<C: Clock + 'static> ControllerActor<C> {
         if merge_attempt_telemetry(attribution, &attempt) {
             return;
         }
-        tracing::info!(
-            target: "gang::scheduler::operation",
-            event = "attempt_ended",
-            invocation = invocation(meta.origin.as_deref()),
-            operation = %attribution.name,
+        operation_line!(
+            Subject::new(meta.origin.as_deref(), attribution),
+            "attempt_ended",
+            "attempt ended",
             attempt = attempt.id.as_str(),
             worker = %attempt.worker,
-            outcome = ?attempt.outcome,
-            target = attribution.target.as_ref().map_or("", |target| target.as_str()),
-            mnemonic = attribution.mnemonic.as_ref().map_or("", |mnemonic| mnemonic.as_str()),
-            "attempt ended"
+            outcome = ?attempt.outcome
         );
         let limit = usize::try_from(self.scheduler.policy().actions.max_job_retries.get())
             .unwrap_or(usize::MAX)
@@ -1981,17 +2022,22 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 guaranteed,
                 assign_seq,
                 reservation,
+                deadline,
                 deadline_wall,
                 backfill,
                 segment,
                 ..
             } => {
                 self.record_dispatch(
+                    now,
                     Dispatch {
                         operation,
                         attempt_id: &attempt_id,
                         worker,
                         segment,
+                        reservation,
+                        guaranteed,
+                        deadline,
                     },
                     backfill,
                 );
@@ -2032,14 +2078,10 @@ impl<C: Clock + 'static> ControllerActor<C> {
             Effect::NotifyWatchers { operation, event } => {
                 self.apply_notification(now, operation, event);
             }
-            Effect::QueueWaitEnded {
-                operation,
-                tier,
-                fleet,
-                elapsed,
-                wait,
-                end,
-            } => self.end_queue_wait(operation, tier, fleet, elapsed, wait, end),
+            Effect::QueueWaitEnded { .. }
+            | Effect::PendingReason { .. }
+            | Effect::ClientLessArmed { .. }
+            | Effect::Requeued { .. } => self.apply_lifecycle_effect(now, &effect),
             Effect::AuditGateTier(audit) => {
                 self.emit_gate_tier_audit(audit);
             }
@@ -2074,6 +2116,30 @@ impl<C: Clock + 'static> ControllerActor<C> {
         }
     }
 
+    /// Applies the effects that tell the controller how an operation's lifecycle moved.
+    fn apply_lifecycle_effect(&mut self, now: Now, effect: &Effect) {
+        match *effect {
+            Effect::QueueWaitEnded {
+                operation,
+                tier,
+                fleet,
+                elapsed,
+                wait,
+                end,
+            } => self.end_queue_wait(operation, tier, fleet, elapsed, wait, end),
+            Effect::PendingReason {
+                operation,
+                reason,
+                holder,
+            } => self.log_pending_reason(now, operation, reason, holder),
+            Effect::ClientLessArmed { operation, timeout } => {
+                self.log_client_less_armed(operation, timeout);
+            }
+            Effect::Requeued { operation, cause } => self.log_requeued(now.tick, operation, cause),
+            _ => {}
+        }
+    }
+
     /// Delivers an operation update, first dropping the existence hints of blobs it found missing.
     fn apply_notification(&mut self, now: Now, operation: OperationKey, event: OperationUpdate) {
         if let OperationUpdate::Failed(gang_scheduler::TerminalFailure::MissingBlobs {
@@ -2090,6 +2156,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
     /// Counts a dispatch by the scan segment that found it, and logs it.
     fn record_dispatch(
         &self,
+        now: Now,
         dispatch: Dispatch<'_>,
         backfill: Option<gang_scheduler::BackfillKind>,
     ) {
@@ -2098,10 +2165,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
         }
         self.dispatch_segments
             .add(1, &[KeyValue::new("segment", dispatch.segment.as_str())]);
-        let Some(meta) = self.op_meta.get(&dispatch.operation) else {
-            return;
-        };
-        let Some(attribution) = meta.attribution.as_ref() else {
+        let Some(subject) = self.subject(dispatch.operation) else {
             return;
         };
         let worker = self
@@ -2109,17 +2173,18 @@ impl<C: Clock + 'static> ControllerActor<C> {
             .workers()
             .get(dispatch.worker)
             .map_or("", |record| record.id.as_str());
-        tracing::info!(
-            target: "gang::scheduler::operation",
-            event = "dispatched",
-            invocation = invocation(meta.origin.as_deref()),
-            operation = %attribution.name,
+        operation_line!(
+            subject,
+            "dispatched",
+            "operation dispatched",
             attempt = dispatch.attempt_id.as_str(),
             worker,
             segment = dispatch.segment.as_str(),
-            target = attribution.target.as_ref().map_or("", |target| target.as_str()),
-            mnemonic = attribution.mnemonic.as_ref().map_or("", |mnemonic| mnemonic.as_str()),
-            "operation dispatched"
+            cpu_millicores = dispatch.reservation.cpu_millicores,
+            memory_bytes = dispatch.reservation.memory.get(),
+            disk_bytes = dispatch.reservation.disk.get(),
+            guaranteed = dispatch.guaranteed,
+            attempt_deadline_ms = millis(dispatch.deadline.saturating_duration_since(now.tick))
         );
     }
 
@@ -2251,7 +2316,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
         }
 
         if let Some(ended) = ended {
-            self.log_operation_finished(now, operation, ended);
+            self.log_operation_finished(now, operation, ended, &event);
             self.terminal_cleanup.push(operation);
             if let Some(tx) = self.op_watches.remove(&operation) {
                 let op_name = tx.borrow().operation.clone();
@@ -2310,16 +2375,12 @@ impl<C: Clock + 'static> ControllerActor<C> {
         let Some(attribution) = meta.attribution.as_ref() else {
             return;
         };
-        tracing::info!(
-            target: "gang::scheduler::operation",
-            event = "left_queue",
+        operation_line!(
+            Subject::new(meta.origin.as_deref(), attribution),
+            "left_queue",
+            "operation left the queue",
             end = end.as_str(),
-            invocation = invocation(meta.origin.as_deref()),
-            operation = %attribution.name,
-            target = attribution.target.as_ref().map_or("", |target| target.as_str()),
-            mnemonic = attribution.mnemonic.as_ref().map_or("", |mnemonic| mnemonic.as_str()),
-            queued_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-            "operation left the queue"
+            queued_ms = millis(elapsed)
         );
         if let (Some(sink), Some(origin), Some(wait)) =
             (&self.observations, meta.origin.as_ref(), wait)
@@ -2333,26 +2394,246 @@ impl<C: Clock + 'static> ControllerActor<C> {
         }
     }
 
-    /// Logs how an operation ended, with the invocation and the attempts it took.
-    fn log_operation_finished(&self, now: Now, operation: OperationKey, ended: Ended) {
-        let Some(meta) = self.op_meta.get(&operation) else {
+    /// Logs how an operation ended: its status and, for a failure, its kind, the exit code of a
+    /// completion and who cancelled a cancellation, with the attempts it took.
+    fn log_operation_finished(
+        &self,
+        now: Now,
+        operation: OperationKey,
+        ended: Ended,
+        update: &OperationUpdate,
+    ) {
+        let Some(subject) = self.subject(operation) else {
             return;
         };
-        let Some(attribution) = meta.attribution.as_ref() else {
-            return;
+        let (status, kind) = terminal_status(update);
+        let exit_code = matches!(update, OperationUpdate::Completed)
+            .then(|| {
+                self.pending_completion
+                    .as_ref()
+                    .map(|payload| payload.exit_code)
+            })
+            .flatten();
+        let cause = match update {
+            OperationUpdate::Cancelled(cause) => Some(cause.as_str()),
+            _ => None,
         };
-        tracing::info!(
-            target: "gang::scheduler::operation",
-            event = ended.as_str(),
-            invocation = invocation(meta.origin.as_deref()),
-            operation = %attribution.name,
-            attempt = attribution.attempts.back().map_or("", |attempt| attempt.id.as_str()),
-            attempts = u64::try_from(attribution.attempts.len()).unwrap_or(u64::MAX).saturating_add(attribution.discarded_attempts),
-            target = attribution.target.as_ref().map_or("", |target| target.as_str()),
-            mnemonic = attribution.mnemonic.as_ref().map_or("", |mnemonic| mnemonic.as_str()),
-            elapsed_ms = u64::try_from(now.wall.saturating_duration_since(attribution.queued_at).as_millis()).unwrap_or(u64::MAX),
-            "operation finished"
+        let attribution = subject.attribution;
+        operation_line!(
+            subject,
+            "finished",
+            "operation finished",
+            outcome = ended.as_str(),
+            status,
+            kind,
+            exit_code,
+            cause,
+            attempt = attribution
+                .attempts
+                .back()
+                .map_or("", |attempt| attempt.id.as_str()),
+            attempts = u64::try_from(attribution.attempts.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(attribution.discarded_attempts),
+            elapsed_ms = millis(now.wall.saturating_duration_since(attribution.queued_at))
         );
+    }
+
+    fn subject(&self, operation: OperationKey) -> Option<Subject<'_>> {
+        let meta = self.op_meta.get(&operation)?;
+        Some(Subject::new(
+            meta.origin.as_deref(),
+            meta.attribution.as_ref()?,
+        ))
+    }
+
+    /// Logs an operation admitted by an `Execute`, or the `Execute` that joined a live one.
+    fn log_admission(
+        &self,
+        operation: OperationKey,
+        admission: &Admission,
+        origin: Option<&Origin>,
+        timeout: Option<Duration>,
+    ) {
+        let (Some(op), Some(subject)) = (
+            self.scheduler.operations().get(operation),
+            self.subject(operation),
+        ) else {
+            return;
+        };
+        if let Admission::Joined { joiner, .. } = admission {
+            operation_line!(
+                subject,
+                "joined",
+                "execute joined a live operation",
+                joiner = %joiner,
+                joiner_invocation = invocation(origin),
+                watchers = op.watchers
+            );
+            return;
+        }
+        let floors = self.scheduler.client_floors(operation);
+        let learned = op.learned_reservation;
+        operation_line!(
+            subject,
+            "admitted",
+            "operation admitted",
+            tier = qos_tier(op.priority),
+            priority = op.priority,
+            candidates = %FleetNames {
+                fleets: op.candidates,
+                catalog: self.scheduler.capacity().current().fleets(),
+            },
+            cpu_millicores = op.reservation.cpu_millicores,
+            memory_bytes = op.reservation.memory.get(),
+            disk_bytes = op.reservation.disk.get(),
+            learned_cpu_millicores = learned.map(|learned| learned.cpu_millicores),
+            learned_memory_bytes = learned.map(|learned| learned.memory.get()),
+            learned_disk_bytes = learned.map(|learned| learned.disk.get()),
+            floor_cpu_millicores = floors.and_then(|floors| floors.cpu_millicores),
+            floor_memory_kb = floors.and_then(|floors| floors.memory_kb),
+            floor_disk_kb = floors.and_then(|floors| floors.disk_kb),
+            timeout_ms = timeout.map(millis)
+        );
+    }
+
+    fn mark_queued_log(&mut self, operation: OperationKey, now: Tick) {
+        if let Some(meta) = self.op_meta.get_mut(&operation) {
+            meta.last_queued_log = now;
+        }
+    }
+
+    /// Logs that a scan recorded a different reason class for why `operation` could not be
+    /// placed.
+    fn log_pending_reason(
+        &mut self,
+        now: Now,
+        operation: OperationKey,
+        reason: &'static str,
+        holder: Option<OperationKey>,
+    ) {
+        let operations = self.scheduler.operations();
+        let (Some(op), Some(subject)) = (operations.get(operation), self.subject(operation)) else {
+            return;
+        };
+        let holder = holder
+            .and_then(|holder| operations.get(holder))
+            .map(|holder| holder.name.as_str());
+        operation_line!(
+            subject,
+            "pending",
+            "operation cannot be placed",
+            reason,
+            holder,
+            queued_age_ms = millis(now.tick.saturating_duration_since(op.queued_at.tick)),
+            tier = qos_tier(op.priority)
+        );
+        self.mark_queued_log(operation, now.tick);
+    }
+
+    /// Logs a queue entry that is not the first: why the operation returned to the queue and the
+    /// reservation it asks for now.
+    fn log_requeued(&mut self, now: Tick, operation: OperationKey, cause: RequeueCause) {
+        let (Some(op), Some(subject)) = (
+            self.scheduler.operations().get(operation),
+            self.subject(operation),
+        ) else {
+            return;
+        };
+        operation_line!(
+            subject,
+            "requeued",
+            "operation queued again",
+            cause = cause.as_str(),
+            cpu_millicores = op.reservation.cpu_millicores,
+            memory_bytes = op.reservation.memory.get(),
+            disk_bytes = op.reservation.disk.get()
+        );
+        self.mark_queued_log(operation, now);
+    }
+
+    fn log_client_less_armed(&self, operation: OperationKey, timeout: Duration) {
+        if let Some(subject) = self.subject(operation) {
+            operation_line!(
+                subject,
+                "client_less_armed",
+                "nobody watches the operation",
+                timeout_ms = millis(timeout)
+            );
+        }
+    }
+
+    /// Logs a client that stopped watching a live operation, with who it was and how many remain.
+    fn log_watcher_left(&self, operation: OperationKey, waiter: Option<&Origin>) {
+        let (Some(op), Some(subject)) = (
+            self.scheduler
+                .operations()
+                .get(operation)
+                .filter(|op| !op.stage.is_terminal()),
+            self.subject(operation),
+        ) else {
+            return;
+        };
+        let release = if self.handoff.as_ref().is_some_and(HandOff::is_begun) {
+            "handoff"
+        } else {
+            "client"
+        };
+        operation_line!(
+            subject,
+            "watcher_left",
+            "a client stopped watching",
+            waiter = invocation(waiter),
+            release,
+            watchers = op.watchers
+        );
+    }
+
+    /// When the next sweep for operations that have logged nothing for an interval is due:
+    /// derived from the last sweep, so it is armed again as soon as anything is queued, and
+    /// paused while dispatch is frozen for a handoff, when the queue belongs to the next
+    /// controller. An operation's first line comes one to two intervals after its last.
+    fn next_queued_sweep(&self) -> Option<Tick> {
+        (self.scheduler.handoff().allows_dispatch() && !self.scheduler.queue().is_empty())
+            .then(|| self.last_queued_sweep + self.queued_log_interval)
+    }
+
+    /// Logs every queued operation that has logged nothing for a whole interval, so one that
+    /// never moves stays visible.
+    fn log_still_queued(&mut self, now: Tick) {
+        self.last_queued_sweep = now;
+        let mut queued = std::mem::take(&mut self.queued_scratch);
+        queued.clear();
+        queued.extend(self.scheduler.queue().global_iter().map(|entry| entry.key));
+        for &operation in &queued {
+            let due = self.op_meta.get(&operation).is_some_and(|meta| {
+                now.saturating_duration_since(meta.last_queued_log) >= self.queued_log_interval
+            });
+            if !due {
+                continue;
+            }
+            let operations = self.scheduler.operations();
+            let queue = self.scheduler.queue();
+            let (Some(op), Some(subject)) = (operations.get(operation), self.subject(operation))
+            else {
+                continue;
+            };
+            let holder = queue
+                .pending_holder(op)
+                .and_then(|holder| operations.get(holder))
+                .map(|holder| holder.name.as_str());
+            operation_line!(
+                subject,
+                "still_queued",
+                "operation still queued",
+                reason = queue.pending_reason(op).unwrap_or("not_yet_inspected"),
+                holder,
+                queued_age_ms = millis(now.saturating_duration_since(op.queued_at.tick)),
+                tier = qos_tier(op.priority)
+            );
+            self.mark_queued_log(operation, now);
+        }
+        self.queued_scratch = queued;
     }
 
     fn emit_gate_tier_audit(&mut self, audit: GateAudit) {
@@ -2425,6 +2706,9 @@ struct Dispatch<'a> {
     attempt_id: &'a AttemptId,
     worker: WorkerKey,
     segment: ScanSegment,
+    reservation: ActionResources,
+    guaranteed: bool,
+    deadline: Tick,
 }
 
 /// How an operation ended.
@@ -2441,7 +2725,7 @@ impl Ended {
         match event {
             OperationUpdate::Completed => Some(Self::Completed),
             OperationUpdate::Failed(_) => Some(Self::Failed),
-            OperationUpdate::Cancelled => Some(Self::Cancelled),
+            OperationUpdate::Cancelled(_) => Some(Self::Cancelled),
             OperationUpdate::Queued
             | OperationUpdate::Preempted
             | OperationUpdate::Executing { .. } => None,
@@ -2457,9 +2741,24 @@ impl Ended {
     }
 }
 
-/// The invocation of the build that submitted an operation, or `""` without build metadata.
-fn invocation(origin: Option<&Origin>) -> &str {
-    origin.map_or("", |origin| origin.build.invocation.as_str())
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+const fn qos_tier(priority: i32) -> &'static str {
+    gang_scheduler::PriorityTier::from_priority(priority).as_str()
+}
+
+/// The status code and, for a failure, the failure kind of a terminal update, for its log line.
+fn terminal_status(update: &OperationUpdate) -> (&'static str, Option<&'static str>) {
+    match update {
+        OperationUpdate::Failed(failure) => (
+            terminal_failure_code(failure).as_str_name(),
+            Some(failure.kind()),
+        ),
+        OperationUpdate::Completed => (RpcCode::Ok.as_str_name(), None),
+        _ => (RpcCode::Cancelled.as_str_name(), None),
+    }
 }
 
 fn merge_attempt_telemetry(
@@ -2707,7 +3006,10 @@ mod tests {
         let replay = actor
             .handle_watch(actor.now(), &test_operation_name("operations/expired"))
             .expect("retained cancellation");
-        assert_eq!(replay.current().update, OperationUpdate::Cancelled);
+        assert_eq!(
+            replay.current().update,
+            OperationUpdate::Cancelled(gang_scheduler::CancelCause::ClientLessExpiry)
+        );
     }
 
     #[test]
@@ -2769,7 +3071,10 @@ mod tests {
                 .scheduler
                 .cancel(actor.now(), watch.key(), &mut actor.effects);
             actor.drain_effects(actor.now());
-            assert_eq!(watch.current().update, OperationUpdate::Cancelled);
+            assert_eq!(
+                watch.current().update,
+                OperationUpdate::Cancelled(gang_scheduler::CancelCause::Client)
+            );
             assert!(!actor.op_watches.contains_key(&watch.key()));
             assert!(!actor.op_meta.contains_key(&watch.key()));
         }
@@ -2782,7 +3087,10 @@ mod tests {
             let watch = actor
                 .handle_watch(actor.now(), &test_operation_name(name))
                 .expect("retained operation");
-            assert_eq!(watch.current().update, OperationUpdate::Cancelled);
+            assert_eq!(
+                watch.current().update,
+                OperationUpdate::Cancelled(gang_scheduler::CancelCause::Client)
+            );
             assert!(attribution(&actor, watch.name()).is_some());
         }
     }
@@ -3986,7 +4294,10 @@ mod tests {
         let replay = actor
             .handle_watch(actor.now(), watch.name())
             .expect("retained replay");
-        assert_eq!(replay.current().update, OperationUpdate::Cancelled);
+        assert_eq!(
+            replay.current().update,
+            OperationUpdate::Cancelled(gang_scheduler::CancelCause::Client)
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4026,6 +4337,101 @@ mod tests {
         cancelled
             .try_recv()
             .expect("client cancel must finish in the same iteration");
-        assert_eq!(watch.current().update, OperationUpdate::Cancelled);
+        assert_eq!(
+            watch.current().update,
+            OperationUpdate::Cancelled(gang_scheduler::CancelCause::Client)
+        );
+    }
+
+    #[test]
+    fn every_terminal_failure_has_a_status_and_a_kind_in_the_log() {
+        use gang_scheduler::{
+            EscalationFailure, EscalationFailureReason, KillCause, KillResource, TerminalFailure,
+            WorkerFailure, WorkerFailureCode,
+        };
+
+        let operation = OperationName::try_new("operations/status").expect("operation");
+        let worker = |code| {
+            TerminalFailure::Worker(Arc::new(WorkerFailure {
+                code,
+                message: String::new(),
+                details: Vec::new(),
+            }))
+        };
+        let cases = [
+            (
+                TerminalFailure::DeadlineExceeded {
+                    operation: operation.clone(),
+                },
+                "DEADLINE_EXCEEDED",
+                "deadline_exceeded",
+            ),
+            (
+                TerminalFailure::WorkerLossExhausted {
+                    operation: operation.clone(),
+                    losses: 3,
+                },
+                "UNAVAILABLE",
+                "worker_loss_exhausted",
+            ),
+            (
+                TerminalFailure::Escalation(EscalationFailure {
+                    action: operation,
+                    resource: KillResource::Memory,
+                    cause: KillCause::SoftDisk,
+                    measured_peak_kb: None,
+                    capacity_kb: 1,
+                    reason: EscalationFailureReason::StepBudgetExhausted,
+                }),
+                "FAILED_PRECONDITION",
+                "escalation_exhausted",
+            ),
+            (
+                TerminalFailure::RootfsRetired {
+                    operation: OperationName::try_new("operations/pinned").expect("operation"),
+                    environment: "host:x".parse().expect("environment"),
+                    offered: vec!["host:y".to_owned()],
+                },
+                "FAILED_PRECONDITION",
+                "rootfs_retired",
+            ),
+            (
+                TerminalFailure::MissingBlobs {
+                    digests: Vec::new(),
+                    failure: Arc::new(WorkerFailure {
+                        code: WorkerFailureCode::Permanent(RpcCode::FailedPrecondition as i32),
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                },
+                "FAILED_PRECONDITION",
+                "missing_blobs",
+            ),
+            (
+                worker(WorkerFailureCode::Retryable(RpcCode::Unavailable as i32)),
+                "UNAVAILABLE",
+                "retries_exhausted",
+            ),
+            (
+                worker(WorkerFailureCode::Permanent(
+                    RpcCode::InvalidArgument as i32,
+                )),
+                "INVALID_ARGUMENT",
+                "worker_failure",
+            ),
+        ];
+        for (failure, status, kind) in cases {
+            assert_eq!(
+                terminal_status(&OperationUpdate::Failed(failure)),
+                (status, Some(kind))
+            );
+        }
+        assert_eq!(terminal_status(&OperationUpdate::Completed), ("OK", None));
+        assert_eq!(
+            terminal_status(&OperationUpdate::Cancelled(
+                gang_scheduler::CancelCause::Client
+            )),
+            ("CANCELLED", None)
+        );
     }
 }

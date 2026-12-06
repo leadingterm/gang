@@ -150,6 +150,8 @@ pub enum AdmissionOutcome {
     Deduplicated {
         /// Handle of the existing active operation.
         key: OperationKey,
+        /// The name the joining request asked for.
+        joiner: OperationName,
         /// `true` when incoming priority strictly raised the existing operation's priority.
         promoted: bool,
         /// Effective priority after any promotion.
@@ -294,11 +296,13 @@ pub fn admit_action(
         }),
         AdmitOutcome::Deduplicated {
             key,
+            joiner,
             promoted,
             priority,
             cpu_weight,
         } => Ok(AdmissionOutcome::Deduplicated {
             key,
+            joiner,
             promoted,
             priority,
             cpu_weight,
@@ -519,6 +523,7 @@ mod tests {
             admit_action(req2, now(2), &context, &mut sk, &mut ops, &mut queue).expect("admit 2");
         let AdmissionOutcome::Deduplicated {
             key: dedup_key,
+            joiner: _,
             promoted,
             priority,
             cpu_weight,

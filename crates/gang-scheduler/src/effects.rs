@@ -15,6 +15,58 @@ use crate::operations::OperationKey;
 use crate::qos::{GateAudit, PriorityTier};
 use crate::workers::WorkerKey;
 
+/// Who cancelled an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelCause {
+    /// A client sent `CancelOperation`.
+    Client,
+    /// Every client stopped waiting for it and `client_action_timeout` passed.
+    ClientLessExpiry,
+}
+
+impl CancelCause {
+    /// The cause as a log label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client_cancel",
+            Self::ClientLessExpiry => "client_less_expiry",
+        }
+    }
+}
+
+/// Why an operation returned to the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequeueCause {
+    /// Its worker was lost or timed out, or an attempt was never acknowledged.
+    WorkerLoss,
+    /// Its worker declined the attempt.
+    Decline,
+    /// A resource kill escalated its reservation.
+    Escalation,
+    /// A retryable worker failure.
+    Retry,
+    /// A backfill lease was revoked, or the backfilled attempt was preempted for the head.
+    BackfillPreempted,
+    /// The assignment could not be committed, so the operation never left the scheduler.
+    DispatchAborted,
+}
+
+impl RequeueCause {
+    /// The cause as a log label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkerLoss => "worker_loss",
+            Self::Decline => "decline",
+            Self::Escalation => "escalation",
+            Self::Retry => "retry",
+            Self::BackfillPreempted => "backfill_preempted",
+            Self::DispatchAborted => "dispatch_aborted",
+        }
+    }
+}
+
 /// Stage transition emitted on an operation's watcher channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OperationUpdate {
@@ -34,7 +86,7 @@ pub enum OperationUpdate {
     /// Operation reached a terminal failure.
     Failed(TerminalFailure),
     /// Operation was cancelled explicitly or by client-less timeout.
-    Cancelled,
+    Cancelled(CancelCause),
 }
 
 impl OperationUpdate {
@@ -55,7 +107,7 @@ impl OperationUpdate {
             } => (operation, Self::Executing { attempt_id, worker }),
             PublishEvent::Completed { operation } => (operation, Self::Completed),
             PublishEvent::Failed { operation, failure } => (operation, Self::Failed(failure)),
-            PublishEvent::Cancelled { operation } => (operation, Self::Cancelled),
+            PublishEvent::Cancelled { operation, cause } => (operation, Self::Cancelled(cause)),
         }
     }
 }
@@ -173,6 +225,31 @@ pub enum Effect {
         wait: Option<Phase>,
         /// How the wait ended.
         end: QueueEnd,
+    },
+    /// The `client_action_timeout` timer of an operation nobody watches was armed.
+    ClientLessArmed {
+        /// The operation without watchers.
+        operation: OperationKey,
+        /// When the operation is cancelled if nobody watches it again.
+        timeout: Duration,
+    },
+    /// An operation returned to the queue, announced with the notification that it is queued.
+    Requeued {
+        /// The requeued operation.
+        operation: OperationKey,
+        /// Why it returned.
+        cause: RequeueCause,
+    },
+    /// A placement scan recorded a different reason class for why a queued operation could not
+    /// be placed. Reasons that only went stale because a scan did not reach the operation do not
+    /// count.
+    PendingReason {
+        /// The queued operation.
+        operation: OperationKey,
+        /// The reason class label, as in `gang.scheduler.pending.actions`.
+        reason: &'static str,
+        /// The operation holding the worker this one waits for, when the reason is `held_by`.
+        holder: Option<OperationKey>,
     },
     /// Emit a structured gate-tier (`priority >= 200`) audit record.
     AuditGateTier(GateAudit),

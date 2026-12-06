@@ -355,6 +355,8 @@ pub struct Operation {
     pub queued_since: Now,
     /// Instant of the latest queue entry: admission, then every requeue. Measures queue wait.
     pub queued_at: Now,
+    /// The reason class last reported for the wait that began at [`queued_at`](Self::queued_at).
+    pub(crate) reported_reason: Option<usize>,
     /// Consumed retry and escalation step counters.
     pub retry_counts: RetryCounts,
     /// Memory the operation's last memory escalation step reserved; zero until one does. A
@@ -368,7 +370,7 @@ pub struct Operation {
 }
 
 /// Outcome of admitting an operation through [`Operations::admit`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmitOutcome {
     /// A brand-new operation was inserted and enqueued.
     Inserted {
@@ -383,6 +385,8 @@ pub enum AdmitOutcome {
     Deduplicated {
         /// Key of the existing active operation.
         key: OperationKey,
+        /// The name the joining request asked for.
+        joiner: OperationName,
         /// `true` when incoming priority strictly exceeded the existing operation's priority.
         promoted: bool,
         /// Resulting priority after any promotion.
@@ -587,6 +591,7 @@ impl Operations {
         {
             return self.deduplicate_onto(
                 existing_key,
+                spec.name,
                 spec.priority,
                 spec.initial_watchers,
                 queue,
@@ -628,6 +633,7 @@ impl Operations {
             client_less_since,
             queued_since: now,
             queued_at: now,
+            reported_reason: None,
             retry_counts: RetryCounts::default(),
             escalated_memory: Bytes::new(0),
             escalated_disk: Bytes::new(0),
@@ -657,6 +663,7 @@ impl Operations {
     fn deduplicate_onto(
         &mut self,
         key: OperationKey,
+        joiner: OperationName,
         incoming_priority: i32,
         incoming_watchers: u32,
         queue: &mut OperationQueue,
@@ -673,7 +680,7 @@ impl Operations {
         let mut promoted = false;
         if incoming_priority > op.priority {
             let old_priority = op.priority;
-            queue.clear_block(op);
+            queue.void_block(key, op);
             op.priority = incoming_priority;
             op.cpu_weight =
                 qos::weight_for_reservation(incoming_priority, op.reservation.cpu_millicores);
@@ -685,6 +692,7 @@ impl Operations {
 
         AdmitOutcome::Deduplicated {
             key,
+            joiner,
             promoted,
             priority: op.priority,
             cpu_weight: op.cpu_weight,
@@ -788,6 +796,7 @@ impl Operations {
         }
         queue.dequeue(key, op.candidates, op.priority, op.seq);
         queue.clear_block(op);
+        op.reported_reason = None;
         op.stage = OperationStage::Running;
         self.unindex_pin(key);
         true
@@ -810,7 +819,7 @@ impl Operations {
         }
         if op.stage == OperationStage::Queued {
             queue.update_candidates(key, op.candidates, candidates, op.priority, op.seq);
-            queue.clear_block(op);
+            queue.void_block(key, op);
         }
         op.candidates = candidates;
     }
@@ -824,9 +833,10 @@ impl Operations {
         if op.stage != OperationStage::Running {
             return false;
         }
-        queue.clear_block(op);
+        queue.void_block(key, op);
         op.stage = OperationStage::Queued;
         op.queued_at = now;
+        op.reported_reason = None;
         queue.enqueue(key, op.candidates, op.priority, op.seq);
         if op.environment.is_some() {
             self.requeued_pins.push(key);
@@ -1098,7 +1108,7 @@ mod tests {
 
     #[test]
     fn a_new_scan_invalidates_all_unvisited_reasons_in_its_fleet() {
-        use crate::pending::Block;
+        use crate::pending::{Block, Coverage};
         use crate::qos::PriorityTier;
         use crate::queue::QueueKey;
 
@@ -1113,12 +1123,18 @@ mod tests {
                 panic!("operation should enter the queue");
             };
             let entry = QueueKey::new(200, seq, key);
-            queue.record_block(&mut ops, entry, Some(fleet), Block::Disk);
+            queue.record_block(&mut ops, entry, Some(fleet), Block::Disk, Coverage::All);
             entry
         });
 
         queue.begin_scan(0);
-        queue.record_block(&mut ops, entries[0], Some(0), Block::CpuSaturation);
+        queue.record_block(
+            &mut ops,
+            entries[0],
+            Some(0),
+            Block::CpuSaturation,
+            Coverage::All,
+        );
 
         let reason = |entry: QueueKey| queue.pending_block(ops.get(entry.key).unwrap());
         assert_eq!(
@@ -1187,6 +1203,7 @@ mod tests {
             outcome,
             AdmitOutcome::Deduplicated {
                 key: second,
+                joiner: OperationName::try_new("operations/2-dup").expect("name"),
                 promoted: true,
                 priority: 100,
                 cpu_weight: CpuWeight::INTERACTIVE,
@@ -1207,6 +1224,7 @@ mod tests {
             lower,
             AdmitOutcome::Deduplicated {
                 key: second,
+                joiner: OperationName::try_new("operations/2-low").expect("name"),
                 promoted: false,
                 priority: 100,
                 cpu_weight: CpuWeight::INTERACTIVE,
@@ -1220,6 +1238,7 @@ mod tests {
             gate,
             AdmitOutcome::Deduplicated {
                 key: second,
+                joiner: OperationName::try_new("operations/2-gate").expect("name"),
                 promoted: true,
                 priority: 250,
                 cpu_weight: CpuWeight::GATE,
@@ -1252,6 +1271,7 @@ mod tests {
             dedup,
             AdmitOutcome::Deduplicated {
                 key,
+                joiner: OperationName::try_new("operations/run-dup").expect("name"),
                 promoted: true,
                 priority: 200,
                 cpu_weight: CpuWeight::GATE,
