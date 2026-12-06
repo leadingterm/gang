@@ -36,8 +36,8 @@ pub use signal::{TerminationsBlocked, block_terminations, clear_mask, shutdown_s
 pub use sys::PipeReader;
 #[cfg(target_os = "macos")]
 pub use sys::ProcessExitQueue;
-pub use sys::physical_memory;
 #[cfg(target_os = "linux")]
 pub use sys::{
     arm_parent_death, enter_attempt_mounts, isolate_mount_supervisor, restrict_inherited_fds,
 };
+pub use sys::{physical_memory, set_tcp_user_timeout};
