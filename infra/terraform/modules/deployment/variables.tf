@@ -377,13 +377,13 @@ variable "fleets" {
     capacity: spot or on-demand. Selects the Auto Scaling group purchase option and is written to [fleets.options].capacity.
     machine_class: optional qualitative machine class (for example gpu), written to [fleets.options].machine_class when set.
     image: optional image of this fleet (for example a GPU image), {owner, sha256} as in images; null uses images[<the isa's architecture>]. The selected AMI supplies this fleet's action environment.
-    instance_types: EC2 instance types. Order is the on-demand launch priority (the first type is tried first); capacity-optimized-prioritized Spot uses it on a best-effort basis after capacity considerations. Every type needs Nitro instance-store SSD (NVMe) unless scratch_volume_gib is set. The fleet's groups span only private subnets in availability zones offering every configured type.
+    instance_types: EC2 instance types. Order is the on-demand launch priority (the first type is tried first); capacity-optimized-prioritized Spot uses it on a best-effort basis after capacity considerations. Every type of a fleet must have the same vCPU count and nominal memory (ADR-68); the plan fails otherwise. Every type needs Nitro instance-store SSD (NVMe) unless scratch_volume_gib is set. The fleet's groups span only private subnets in availability zones offering every configured type.
     minimum_availability_zones: minimum number of common availability zones required for the fleet, a positive integer defaulting to 2. The plan fails if too few allowed zones offer every type. Not written to gang.toml.
     spot_allocation_strategy: Spot allocation strategy, default price-capacity-optimized. Set to capacity-optimized-prioritized to prefer instance type order after capacity considerations.
     max_instances: upper bound of the Auto Scaling group.
     min_instances, vcpus_per_instance, idle_timeout,
     max_drain_wait, boot_grace: scheduling policy written to gang.toml.
-    Fleet memory_per_instance in gang.toml is a prelaunch estimate derived from the smallest nominal EC2 memory size among the configured instance types. Live workers register their actual available memory instead.
+    Fleet memory_per_instance in gang.toml is a prelaunch estimate derived from the nominal EC2 memory size the configured instance types share. Live workers register their actual available memory instead.
     disk_per_instance: non-zero disk size in B, KiB, MiB, GiB or TiB; lower bound of the disk the fleet's actions may fill in total, valid for every instance type of the fleet (scratch capacity minus the fast CAS budget minus an overshoot reserve); written to gang.toml.
     scratch_volume_gib: EBS scratch volume on /dev/sdf for EBS-only instance types. Null uses instance-store NVMe.
     root_volume_gib: size of the encrypted gp3 root volume in GiB. Unset uses the worker-fleet module's default.
