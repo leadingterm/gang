@@ -1,9 +1,8 @@
 {
-  "tag": "v0.4.9",
+  "tag": "v0.4.10",
   "binaries": {
-    "aarch64": "84830268971d1b781d32dc40acde2fee1e3184cee2fb1985a1aaacba6d84ebf5",
-    "x86_64": "805679120581a7b22991e503624cdf938223e5cafa97174bc6008529daca0a4c"
+    "aarch64": "08061f3961bd621f4e5709b23e9edde12f0c7820ae9a634720b97dec26fd484a",
+    "x86_64": "cecadfdf5b3d22da576d9f388d83b86b7950804ea0a34ba60d0efd0e60c57ce2"
   },
-  "fixture": "7a0371c2119019fab1844c0e70415dd5303deed4c1fca91db42f2aaa6c795a11",
-  "bootstrap": "v0.4.9-fixture.json"
+  "fixture": "d8df64f8c1c45b7ad56398b39cc4cd26d5bcbfd124d247c9b5d05259d040709f"
 }
