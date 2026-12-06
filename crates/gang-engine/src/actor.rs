@@ -38,7 +38,7 @@ use gang_spi::{
     SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval,
 };
 use gang_types::{
-    ActionResources, AttemptId, Bytes, CpuWeight, Digest, Ec2InstanceArn, FleetProperties,
+    ActionResources, AttemptId, Bytes, CpuWeight, Digest, Ec2InstanceArn, FleetProperties, FleetSet,
     Identity, InstanceId, NonZeroDuration, OperationId, OperationName, WorkerId,
 };
 use opentelemetry::KeyValue;
@@ -740,6 +740,8 @@ struct ControllerActor<C> {
     headroom_age: Gauge<f64>,
     pending_actions: Gauge<u64>,
     pending_count_revision: Option<u64>,
+    capacity_mismatch: Gauge<u64>,
+    recorded_vcpu_mismatches: Option<FleetSet>,
     backfill_assignments: Counter<u64>,
     backfill_preemptions: Counter<u64>,
     backfill_fence_refused: Counter<u64>,
@@ -849,6 +851,13 @@ impl<C: Clock> ControllerActor<C> {
                 .with_description("Queued actions by last placement reason and priority tier")
                 .build(),
             pending_count_revision: None,
+            capacity_mismatch: meter
+                .u64_gauge("gang.scheduler.fleet.capacity_mismatch")
+                .with_description(
+                    "1 when a fleet's instance types advertise different vCPU counts, else 0",
+                )
+                .build(),
+            recorded_vcpu_mismatches: None,
             backfill_assignments: meter
                 .u64_counter("gang.scheduler.backfill.assignments")
                 .build(),
@@ -1834,6 +1843,7 @@ impl<C: Clock> ControllerActor<C> {
                 );
             }
         }
+        self.record_capacity_mismatches();
         let mut changed = false;
         for (tier, events) in self.scheduler.take_headroom_events() {
             for (result, count) in events.counts() {
@@ -1850,6 +1860,22 @@ impl<C: Clock> ControllerActor<C> {
         }
         if changed {
             self.record_headroom_metrics(now.tick);
+        }
+    }
+
+    /// Records each fleet's vCPU mismatch (ADR-68) whenever the set of mismatched fleets changes.
+    fn record_capacity_mismatches(&mut self) {
+        let capacity = self.scheduler.capacity();
+        let mismatched = capacity.vcpu_mismatches();
+        if self.recorded_vcpu_mismatches == Some(mismatched) {
+            return;
+        }
+        self.recorded_vcpu_mismatches = Some(mismatched);
+        for (index, fleet) in capacity.current().fleets().iter().enumerate() {
+            self.capacity_mismatch.record(
+                u64::from(mismatched.contains(index)),
+                &[KeyValue::new("fleet", fleet.name().to_owned())],
+            );
         }
     }
 

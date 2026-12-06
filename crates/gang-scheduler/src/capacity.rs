@@ -12,6 +12,7 @@ use gang_spi::ObservedCapacity;
 use gang_types::Bytes;
 use gang_types::FleetCatalog;
 use gang_types::FleetProperties;
+use gang_types::FleetSet;
 use gang_types::InstanceCapacities;
 use gang_types::InstanceType;
 use gang_types::Resources;
@@ -66,6 +67,9 @@ pub struct CapacityCatalog {
     /// The minimum capacity of the connected workers of each `(fleet, instance type)`, rebuilt by
     /// every refresh.
     connected: Vec<(usize, Option<Arc<InstanceType>>, Resources)>,
+    /// Fleets whose observed instance types advertise different vCPU counts, rebuilt by every
+    /// refresh.
+    vcpu_mismatches: FleetSet,
     revision: u64,
 }
 
@@ -88,6 +92,7 @@ impl CapacityCatalog {
             estimates,
             fleets,
             connected: Vec::new(),
+            vcpu_mismatches: FleetSet::EMPTY,
             revision: 0,
         }
     }
@@ -108,6 +113,13 @@ impl CapacityCatalog {
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Fleets whose observed instance types advertise different vCPU counts, which a homogeneous
+    /// fleet never does (ADR-68). Their workers keep serving and the minimum still sizes them.
+    #[must_use]
+    pub const fn vcpu_mismatches(&self) -> FleetSet {
+        self.vcpu_mismatches
     }
 
     /// Returns the current physical capacities and effective ceilings for `fleet`.
@@ -186,6 +198,7 @@ impl CapacityCatalog {
             }
         }
         let mut changed = false;
+        self.vcpu_mismatches = FleetSet::EMPTY;
         for (fleet, capacities) in self.fleets.iter_mut().enumerate() {
             let connected = self
                 .connected
@@ -195,6 +208,9 @@ impl CapacityCatalog {
             if capacities.refresh(connected) {
                 self.current.set_capacity(fleet, capacities.sizing());
                 changed = true;
+            }
+            if capacities.vcpu_mismatch() {
+                self.vcpu_mismatches.insert(fleet);
             }
         }
         if changed {
@@ -464,6 +480,47 @@ mod tests {
                 "{stray:?} must not size the fleet after its worker left"
             );
         }
+    }
+
+    #[test]
+    fn a_registered_type_with_other_vcpus_flags_its_fleet_and_keeps_serving() {
+        let mut cap = CapacityCatalog::new(catalog());
+        let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
+        register(
+            &mut workers,
+            registration(
+                "x86",
+                "i-r8id",
+                1,
+                Some(R8ID),
+                resources(16, Bytes::gib(120)),
+            ),
+            1,
+        );
+        cap.refresh_local(&workers);
+        assert!(cap.vcpu_mismatches().is_empty());
+        let odd = register(
+            &mut workers,
+            registration(
+                "x86",
+                "i-r6id",
+                2,
+                Some(R6ID),
+                resources(32, Bytes::gib(120)),
+            ),
+            2,
+        );
+        cap.refresh_local(&workers);
+        assert_eq!(
+            cap.vcpu_mismatches().iter().collect::<Vec<_>>(),
+            [1],
+            "only the x86 fleet mixes vCPU counts"
+        );
+        assert_eq!(cap.fleet(1).expect("x86").physical_vcpus, 16);
+        assert!(
+            workers.get(odd).is_some(),
+            "capacity is capacity: the worker stays"
+        );
     }
 
     #[test]
