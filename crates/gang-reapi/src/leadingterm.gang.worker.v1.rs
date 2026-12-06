@@ -460,7 +460,8 @@ pub struct ResourceUsage {
     /// Whether periodic resource sampling observed the running attempt.
     #[prost(bool, tag = "5")]
     pub sampled: bool,
-    /// Peak smoothed interval CPU burn in millicores, when measured.
+    /// Maximum mean CPU burn in millicores over any trailing sustained window of the attempt, or
+    /// since its first CPU sample while it has run for less than the window; when measured.
     #[prost(uint64, optional, tag = "6")]
     pub peak_window_cpu_millicores: ::core::option::Option<u64>,
 }

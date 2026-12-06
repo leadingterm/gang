@@ -339,7 +339,8 @@ message ResourceUsage {
   uint64 oom_kills = 4;
   // Whether periodic resource sampling observed the running attempt.
   bool sampled = 5;
-  // Peak smoothed interval CPU burn in millicores, when measured.
+  // Maximum mean CPU burn in millicores over any trailing sustained window of the attempt, or
+  // since its first CPU sample while it has run for less than the window; when measured.
   optional uint64 peak_window_cpu_millicores = 6;
 }
 

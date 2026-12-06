@@ -103,6 +103,9 @@ pub struct CpuTuning {
     pub decay_window: NonZeroDuration,
     /// CPU sampling interval. Default: 1 second.
     pub sample_interval: NonZeroDuration,
+    /// Trailing window over which an attempt's mean CPU burn is learned as sustained use.
+    /// Default: 10 seconds.
+    pub sustained_window: NonZeroDuration,
     /// Minimum proportional increase for reporting live attempt usage. Default: 25.
     pub inflight_report_delta_percent: Percent,
     /// Maximum ratio of reserved to physical CPU when reclaiming. Default: 4.
@@ -119,6 +122,7 @@ impl Default for CpuTuning {
             clear_psi_percent: Percent::from_percent(5),
             decay_window: NonZeroDuration::from_secs(25),
             sample_interval: NonZeroDuration::from_secs(1),
+            sustained_window: NonZeroDuration::from_secs(10),
             inflight_report_delta_percent: Percent::from_percent(25),
             max_reclaimed_cpu_ratio: NonZeroU32::MIN.saturating_add(3),
         }

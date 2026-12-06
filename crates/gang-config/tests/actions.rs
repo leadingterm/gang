@@ -79,6 +79,7 @@ saturate_psi_percent = 15
 clear_psi_percent = 4
 decay_window = "30s"
 sample_interval = "2s"
+sustained_window = "20s"
 inflight_report_delta_percent = 30
 max_reclaimed_cpu_ratio = 3
 "#;
@@ -90,6 +91,7 @@ max_reclaimed_cpu_ratio = 3
     assert_eq!(config.cpu.clear_psi_percent.get(), 4);
     assert_eq!(config.cpu.decay_window.as_millis(), 30_000);
     assert_eq!(config.cpu.sample_interval.as_millis(), 2_000);
+    assert_eq!(config.cpu.sustained_window.as_millis(), 20_000);
     assert_eq!(config.cpu.inflight_report_delta_percent.get(), 30);
     assert_eq!(config.cpu.max_reclaimed_cpu_ratio.get(), 3);
 }
@@ -149,6 +151,7 @@ fn memory_pressure_defaults_parse() {
     assert_eq!(config.cpu.clear_psi_percent.get(), 5);
     assert_eq!(config.cpu.decay_window.as_millis(), 25_000);
     assert_eq!(config.cpu.sample_interval.as_millis(), 1_000);
+    assert_eq!(config.cpu.sustained_window.as_millis(), 10_000);
     assert_eq!(config.cpu.inflight_report_delta_percent.get(), 25);
     assert_eq!(config.cpu.max_reclaimed_cpu_ratio.get(), 4);
     assert_eq!(config.cold_start.cpu_millicores.get(), 250);
@@ -228,6 +231,7 @@ fn invalid_values_and_removed_fields_are_rejected() {
         "[cpu]\nmax_reclaimed_cpu_ratio = 0",
         "[cpu]\nsample_interval = \"0s\"",
         "[cpu]\ndecay_window = \"0s\"",
+        "[cpu]\nsustained_window = \"0s\"",
         "[cpu]\nunknown = 1",
         "history_window = \"0d\"",
         "history_window = \"25h\"",
