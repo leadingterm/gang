@@ -35,7 +35,8 @@ use gang_scheduler::{
 };
 use gang_spi::{ActionStore, Authenticated, BlobStream, ByteRange, ContentStore, Origin};
 use gang_types::{
-    Digest, Identity, Mnemonic, NonZeroDuration, OperationId, OperationName, SourceId, TargetLabel,
+    Digest, Fix as _, Identity, Mnemonic, NonZeroDuration, OperationId, OperationName, SourceId,
+    TargetLabel,
 };
 use opentelemetry::Context as OtelContext;
 use opentelemetry::baggage::BaggageExt as _;
@@ -402,12 +403,23 @@ fn map_execute_error(error: &ControllerExecuteError) -> Status {
             ExecuteError::Admission(AdmissionError::Refused(_))
             | ExecuteError::InvalidOperationName,
         ) => Status::invalid_argument(error.to_string()),
+        ControllerExecuteError::Execute(ExecuteError::Admission(
+            refusal @ AdmissionError::MemoryExceedsFleets { .. },
+        )) => Status::failed_precondition(with_fix(refusal)),
         ControllerExecuteError::Execute(ExecuteError::Admission(AdmissionError::Registry(
             reg_err,
         ))) => match reg_err {
             gang_scheduler::AdmitError::DuplicateName => Status::already_exists(error.to_string()),
             gang_scheduler::AdmitError::SlabFull => Status::resource_exhausted(error.to_string()),
         },
+    }
+}
+
+/// The error message followed by its operator fix, on one line.
+fn with_fix(error: &AdmissionError) -> String {
+    match error.fix() {
+        Some(fix) => format!("{error}; {fix}"),
+        None => error.to_string(),
     }
 }
 
@@ -921,6 +933,29 @@ impl Operations for OperationsService {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memory_above_every_fleet_is_a_failed_precondition_with_its_fix() {
+        use gang_scheduler::{AdmissionError, ExecuteError, SketchKey};
+        use gang_types::Bytes;
+
+        let error = super::ControllerExecuteError::Execute(ExecuteError::Admission(
+            AdmissionError::MemoryExceedsFleets {
+                family: SketchKey::for_attempt(Some("//app:link"), Some("CppLink"), ""),
+                peak: Bytes::gib(100),
+                usable: Bytes::gib(62),
+                fleet: "x86".to_owned(),
+            },
+        ));
+        let status = super::map_execute_error(&error);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "action //app:link (CppLink) was measured at 100GiB of memory, above the 62GiB usable \
+             per instance of fleet x86, its largest candidate; raise the instance size of fleet \
+             x86 or reduce the action's memory"
+        );
+    }
+
     #[test]
     fn resource_escalation_is_not_retryable_by_remote_clients() {
         use gang_scheduler::{

@@ -7,6 +7,7 @@
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -437,6 +438,24 @@ impl SketchKey {
     }
 }
 
+/// Names the action family: `<target> (<mnemonic>)`, `mnemonic <mnemonic>` or `command <digest>`.
+impl fmt::Display for SketchKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Target {
+                target,
+                mnemonic: Some(mnemonic),
+            } => write!(formatter, "{target} ({mnemonic})"),
+            Self::Target {
+                target,
+                mnemonic: None,
+            } => formatter.write_str(target),
+            Self::Mnemonic { mnemonic } => write!(formatter, "mnemonic {mnemonic}"),
+            Self::Command { digest } => write!(formatter, "command {digest}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SiblingKey {
     package: Option<Arc<str>>,
@@ -723,6 +742,9 @@ pub struct Shaped {
     pub cpu_count: u64,
     /// Memory reservation in `KiB`.
     pub memory_kb: u64,
+    /// Measured memory demand in `KiB` before reservation headroom: the largest of the capped
+    /// p95 peak, the kill floor peak and the live peak.
+    pub memory_peak_kb: u64,
     /// Disk reservation in `KiB`.
     pub disk_kb: u64,
     /// Optional matched size class name.
@@ -1643,13 +1665,10 @@ fn smallest_dominating_class(
 
 fn shape(policy: &Policy, entry: &Entry) -> Shaped {
     let headroom = policy.headroom_percent;
-    let mut memory_kb = with_headroom(
-        percentile_capped(entry.memory_p95_upper(), entry.max_memory_kb()),
-        headroom,
-    );
-    memory_kb = memory_kb
-        .max(with_headroom(entry.killed_peak_memory_kb, headroom))
-        .max(with_headroom(entry.live_memory_kb, headroom));
+    let memory_peak_kb = percentile_capped(entry.memory_p95_upper(), entry.max_memory_kb())
+        .max(entry.killed_peak_memory_kb)
+        .max(entry.live_memory_kb);
+    let mut memory_kb = with_headroom(memory_peak_kb, headroom);
     let mut cpu = with_headroom(
         entry.completed_cpu_at(entry.period, policy.cpu_reservation_percentile),
         headroom,
@@ -1708,6 +1727,11 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
     Shaped {
         cpu_count: if policy.reserve_cpu { cpu } else { 0 },
         memory_kb: if policy.reserve_memory { memory_kb } else { 0 },
+        memory_peak_kb: if policy.reserve_memory {
+            memory_peak_kb
+        } else {
+            0
+        },
         disk_kb: if policy.reserve_disk { disk_kb } else { 0 },
         class,
     }
