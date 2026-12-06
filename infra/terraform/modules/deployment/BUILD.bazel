@@ -1,6 +1,11 @@
 load("//bazel/opentofu:defs.bzl", "opentofu_contract_test")
 
 exports_files(
+    ["config-readers.json"],
+    visibility = ["//crates/gang-main:__pkg__"],
+)
+
+exports_files(
     ["transport.json"],
     visibility = ["//crates/gang-engine:__pkg__"],
 )

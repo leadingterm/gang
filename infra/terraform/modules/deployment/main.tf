@@ -30,6 +30,26 @@ resource "terraform_data" "input_checks" {
       condition     = !local.network_granted || var.execution_egress != null
       error_message = "A network grant requires execution_egress."
     }
+    precondition {
+      condition     = !anytrue(local.multiline_string)
+      error_message = "extra_config_toml cannot contain multi-line strings (\"\"\" or '''): write each string on one line with \\n escapes."
+    }
+    precondition {
+      condition     = !anytrue(local.unclosed_value)
+      error_message = "A key's array or inline table must close on its own line: write the value on one line. The line classifier cannot follow a value across lines; brackets inside quotes or comments are ignored."
+    }
+    precondition {
+      condition     = !anytrue(local.quoted_unsafe)
+      error_message = "A quoted key segment cannot contain '.': the classifier splits keys on '.'. Use an unquoted key or a table header without the dot."
+    }
+    precondition {
+      condition     = !anytrue(local.unclassifiable)
+      error_message = "Every extra_config_toml line must be a [table] header, a key = value line, a comment or blank."
+    }
+    precondition {
+      condition     = !local.extra_defines_fleets
+      error_message = "extra_config_toml cannot define [fleets] tables: fleets come from var.fleets."
+    }
   }
 }
 
@@ -198,6 +218,82 @@ resource "aws_ssm_parameter" "config_generation" {
   }
 }
 
+# Workers read only the configuration paths in config-readers.json, so their launch templates pin the
+# generation that holds those bytes rather than the controller's newest generation.
+locals {
+  worker_reads = jsondecode(file("${path.module}/config-readers.json")).worker_reads
+  config_lines = split("\n", local.gang_toml)
+  line_count   = length(local.config_lines)
+}
+
+locals {
+  # A header line names its table and a key line names its path; quotes are not part of a key.
+  header_paths = [for line in local.config_lines : try(replace(regex("^\\s*\\[\\[?\\s*([A-Za-z0-9_.\"-]+)\\s*\\]\\]?\\s*(?:#.*)?$", line)[0], "\"", ""), null)]
+  key_names    = [for line in local.config_lines : try(replace(regex("^\\s*([A-Za-z0-9_.\"-]+)\\s*=", line)[0], "\"", ""), null)]
+
+  # A key is qualified by the table in effect at its line, which is the nearest header above it.
+  table_paths = [for i in range(local.line_count) : try(local.header_paths[max([for j, header in local.header_paths : j if header != null && j <= i]...)], null)]
+  key_paths   = [for i in range(local.line_count) : local.key_names[i] == null ? null : join(".", compact([local.table_paths[i], local.key_names[i]]))]
+  own_paths   = [for i in range(local.line_count) : local.header_paths[i] != null ? local.header_paths[i] : local.key_paths[i]]
+
+  # Blank and comment-only lines have no path, so they are never hashed and never anchor a path. A trailing comment
+  # stays part of its key line and is hashed with it. Validation below rejects every other shape the classifier
+  # cannot place, so a line either has its own path or is a blank or comment line.
+  line_paths = [for path in local.own_paths : path == null ? "" : path]
+
+  worker_read = [for path in local.line_paths : anytrue([for read in local.worker_reads : path == read || startswith(path, "${read}.")])]
+  in_fleets   = [for path in local.line_paths : path == "fleets" || startswith(path, "fleets.")]
+
+  # `[[fleets]]` headers open the blocks of var.fleets in order: gang.toml.tftpl renders them that way.
+  fleet_ordinals = [for i in range(local.line_count) : length([for header in slice(local.header_paths, 0, i + 1) : header if header == "fleets"]) - 1]
+
+  shared_worker_toml = join("\n", [for i in range(local.line_count) : local.config_lines[i] if local.worker_read[i] && !local.in_fleets[i]])
+  fleet_worker_toml = [for k in range(length(var.fleets)) : join("\n", [
+    for i in range(local.line_count) : local.config_lines[i] if local.worker_read[i] && local.in_fleets[i] && local.fleet_ordinals[i] == k
+  ])]
+}
+
+# Shapes the line classifier cannot place safely. Each list is checked by a precondition on terraform_data.input_checks.
+locals {
+  blank_or_comment = [for line in local.config_lines : trimspace(line) == "" || startswith(trimspace(line), "#")]
+
+  multiline_string = [for line in local.config_lines : strcontains(line, "\"\"\"") || strcontains(line, "'''")]
+
+  # Strings and comments are removed left to right, so a quote inside a comment and a `#` inside a string both
+  # behave as TOML does. Double-quoted strings honour backslash escapes; single-quoted strings are literal.
+  bracket_text   = [for line in local.config_lines : replace(line, "/(?:\"(?:[^\"\\\\]|\\\\.)*\"|'[^']*'|#.*$)/", "")]
+  unclosed_value = [for i in range(local.line_count) : local.key_names[i] != null && length(regexall("[\\[{]", local.bracket_text[i])) != length(regexall("[\\]}]", local.bracket_text[i]))]
+
+  # A dot inside a quoted key segment would be read as a path separator. Whitespace in a quoted key is already
+  # unclassifiable, so it is not checked here.
+  quoted_unsafe = [for i in range(local.line_count) : !local.blank_or_comment[i] && can(regex("\"[^\"]*\\.[^\"]*\"", regex("^[^=]*", local.config_lines[i])))]
+
+  unclassifiable = [for i in range(local.line_count) : !local.blank_or_comment[i] && local.header_paths[i] == null && local.key_names[i] == null]
+
+  # `[[fleets]]` in extra_config_toml would add a fleet ordinal beyond var.fleets, and its worker bytes would drop out of every digest.
+  # A composite value above a worker-read path is reachable only through such a header, so no separate ancestor check exists.
+  extra_defines_fleets = can(regex("(?m)^\\s*\\[\\[?\\s*\"?fleets\"?\\s*[\\].]", var.extra_config_toml))
+}
+
+# Each fleet's worker generation is a pointer to the controller generation in effect when the bytes that fleet
+# reads last changed: the shared worker-read lines plus its own block. Release is part of the digest so a worker
+# never boots a generation written by another release.
+locals {
+  worker_generation_triggers = { for k, fleet in var.fleets : fleet.name => sha256(join("\n", [
+    local.module_release_tag, local.shared_worker_toml, local.fleet_worker_toml[k],
+  ])) }
+}
+
+resource "terraform_data" "worker_generation" {
+  for_each         = local.worker_generation_triggers
+  triggers_replace = each.value
+  input            = aws_ssm_parameter.config_generation.name
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+}
+
 locals {
   config_parameter_arns = ["arn:${data.aws_partition.this.partition}:ssm:${var.region}:${data.aws_caller_identity.this.account_id}:parameter${local.config_parameter_name}/generations/*"]
 }
@@ -330,7 +426,6 @@ module "worker_fleet" {
   ca_key_arn                              = module.storage.ca_key_arn
   workload_token_audience                 = var.workload_token_audience
   fleet_tag_key                           = var.fleet_tag_key
-  config_parameter_reference              = "${aws_ssm_parameter.config_generation.name}:1"
   config_parameter_arns                   = local.config_parameter_arns
   logs                                    = var.worker_logs
   tags                                    = var.tags
@@ -350,6 +445,7 @@ module "worker_fleet" {
       root_volume_gib            = fleet.root_volume_gib
       scratch_volume_gib         = fleet.scratch_volume_gib
       warm_pool_size             = fleet.warm_pool_size
+      config_parameter_reference = "${terraform_data.worker_generation[fleet.name].output}:1"
       fallback                   = fleet.fallback == null ? null : {}
     }
   ]

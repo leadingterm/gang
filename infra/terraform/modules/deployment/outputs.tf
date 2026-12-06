@@ -14,8 +14,13 @@ output "config_parameter_name" {
 }
 
 output "config_parameter_reference" {
-  description = "Version-pinned active configuration reference used by controllers."
+  description = "Version-pinned active configuration reference read by controllers, which load the whole document."
   value       = "${aws_ssm_parameter.config_generation.name}:1"
+}
+
+output "worker_config_parameter_references" {
+  description = "Version-pinned configuration reference per fleet name, which that fleet's worker launch template pins: the generation in effect when the configuration that fleet reads last changed. Equals config_parameter_reference until a controller-only change."
+  value       = { for name, generation in terraform_data.worker_generation : name => "${generation.output}:1" }
 }
 
 output "endpoint" {

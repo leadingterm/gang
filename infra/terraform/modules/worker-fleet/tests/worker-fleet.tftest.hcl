@@ -61,25 +61,26 @@ variables {
     "eu-north-1a" = "subnet-0000000000000001"
     "eu-north-1b" = "subnet-0000000000000002"
   }
-  config_parameter_reference = "/gang/gang.toml/generations/example:1"
-  config_parameter_arns      = ["arn:aws:ssm:eu-north-1:000000000000:parameter/gang/gang.toml/generations/*"]
-  fleet_tag_key              = "gang-fleet"
+  config_parameter_arns = ["arn:aws:ssm:eu-north-1:000000000000:parameter/gang/gang.toml/generations/*"]
+  fleet_tag_key         = "gang-fleet"
 
   fleets = [
     {
-      name           = "gang-worker-x86-64"
-      capacity       = "spot"
-      ami_id         = "ami-0000000000000001"
-      instance_types = ["c6id.4xlarge", "c7gd.4xlarge"]
-      max_instances  = 8
+      name                       = "gang-worker-x86-64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
+      instance_types             = ["c6id.4xlarge", "c7gd.4xlarge"]
+      max_instances              = 8
     },
     {
-      name               = "gang-worker-aarch64"
-      capacity           = "spot"
-      ami_id             = "ami-0000000000000002"
-      instance_types     = ["m7g.2xlarge"]
-      max_instances      = 4
-      scratch_volume_gib = 200
+      name                       = "gang-worker-aarch64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000002"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
+      instance_types             = ["m7g.2xlarge"]
+      max_instances              = 4
+      scratch_volume_gib         = 200
     },
   ]
 }
@@ -198,7 +199,7 @@ run "one_spot_asg_per_fleet" {
   assert {
     condition = alltrue([
       for fleet in var.fleets :
-      base64decode(aws_launch_template.this[fleet.name].user_data) == "worker ${var.config_parameter_reference}\n# gang-log-group=/gang/gang-worker"
+      base64decode(aws_launch_template.this[fleet.name].user_data) == "worker ${fleet.config_parameter_reference}\n# gang-log-group=/gang/gang-worker"
     ])
     error_message = "Worker user data must carry the pinned configuration reference and default log group."
   }
@@ -296,11 +297,12 @@ run "rejects_ebs_only_type_without_scratch_volume" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-aarch64"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000002"
-        instance_types = ["m7g.2xlarge"]
-        max_instances  = 4
+        name                       = "gang-worker-aarch64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000002"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["m7g.2xlarge"]
+        max_instances              = 4
       },
     ]
   }
@@ -326,6 +328,7 @@ run "accepts_i8g_local_nvme" {
       name                       = "gang-worker-aarch64"
       capacity                   = "spot"
       ami_id                     = "ami-0000000000000002"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
       instance_types             = ["i8g.4xlarge"]
       minimum_availability_zones = 1
       max_instances              = 4
@@ -361,12 +364,13 @@ run "accepts_ebs_scratch_without_instance_storage" {
 
   variables {
     fleets = [{
-      name               = "gang-worker-aarch64"
-      capacity           = "spot"
-      ami_id             = "ami-0000000000000002"
-      instance_types     = ["m7g.2xlarge"]
-      max_instances      = 4
-      scratch_volume_gib = 200
+      name                       = "gang-worker-aarch64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000002"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
+      instance_types             = ["m7g.2xlarge"]
+      max_instances              = 4
+      scratch_volume_gib         = 200
     }]
   }
 
@@ -439,13 +443,14 @@ run "prioritized_spot_preserves_override_order_with_fallback" {
 
   variables {
     fleets = [{
-      name                     = "gang-worker-x86-64"
-      capacity                 = "spot"
-      ami_id                   = "ami-0000000000000001"
-      instance_types           = ["c7gd.4xlarge", "c6id.4xlarge"]
-      spot_allocation_strategy = "capacity-optimized-prioritized"
-      max_instances            = 4
-      fallback                 = {}
+      name                       = "gang-worker-x86-64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
+      instance_types             = ["c7gd.4xlarge", "c6id.4xlarge"]
+      spot_allocation_strategy   = "capacity-optimized-prioritized"
+      max_instances              = 4
+      fallback                   = {}
     }]
   }
 
@@ -473,12 +478,13 @@ run "rejects_invalid_spot_allocation_strategy" {
 
   variables {
     fleets = [{
-      name                     = "gang-worker-x86-64"
-      capacity                 = "spot"
-      ami_id                   = "ami-0000000000000001"
-      instance_types           = ["c6id.4xlarge"]
-      max_instances            = 4
-      spot_allocation_strategy = "capacity-optimised-prioritized"
+      name                       = "gang-worker-x86-64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
+      instance_types             = ["c6id.4xlarge"]
+      max_instances              = 4
+      spot_allocation_strategy   = "capacity-optimised-prioritized"
     }]
   }
 
@@ -491,11 +497,12 @@ run "rejects_bad_asg_name" {
   variables {
     fleets = [
       {
-        name           = "Gang_Worker"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
+        name                       = "Gang_Worker"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
       },
     ]
   }
@@ -509,18 +516,20 @@ run "rejects_duplicate_fleet_names" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
+        name                       = "gang-worker-x86-64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
       },
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "on-demand"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
+        name                       = "gang-worker-x86-64"
+        capacity                   = "on-demand"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
       },
     ]
   }
@@ -534,11 +543,12 @@ run "rejects_unknown_capacity" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "reserved"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
+        name                       = "gang-worker-x86-64"
+        capacity                   = "reserved"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
       },
     ]
   }
@@ -552,11 +562,12 @@ run "rejects_empty_instance_types" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000001"
-        instance_types = []
-        max_instances  = 2
+        name                       = "gang-worker-x86-64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = []
+        max_instances              = 2
       },
     ]
   }
@@ -570,11 +581,12 @@ run "rejects_zero_max_instances" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 0
+        name                       = "gang-worker-x86-64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 0
       },
     ]
   }
@@ -588,11 +600,12 @@ run "on_demand_fleet_buys_only_on_demand_capacity" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "on-demand"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
+        name                       = "gang-worker-x86-64"
+        capacity                   = "on-demand"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
       },
     ]
   }
@@ -669,10 +682,17 @@ run "rejects_empty_config_parameter_reference" {
   command = plan
 
   variables {
-    config_parameter_reference = ""
+    fleets = [{
+      name                       = "gang-worker-x86-64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      instance_types             = ["c6id.4xlarge"]
+      max_instances              = 1
+      config_parameter_reference = ""
+    }]
   }
 
-  expect_failures = [var.config_parameter_reference]
+  expect_failures = [var.fleets]
 }
 
 run "rejects_malformed_ca_key_arn" {
@@ -743,11 +763,12 @@ run "on_demand_fleet_keeps_instance_type_order_as_priority" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-ondemand"
-        capacity       = "on-demand"
-        ami_id         = "ami-0000000000000003"
-        instance_types = ["m6id.4xlarge", "c6id.4xlarge"]
-        max_instances  = 2
+        name                       = "gang-worker-ondemand"
+        capacity                   = "on-demand"
+        ami_id                     = "ami-0000000000000003"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["m6id.4xlarge", "c6id.4xlarge"]
+        max_instances              = 2
       },
     ]
   }
@@ -776,11 +797,12 @@ run "rejects_duplicate_instance_types" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge", "c6id.4xlarge"]
-        max_instances  = 2
+        name                       = "gang-worker-x86-64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge", "c6id.4xlarge"]
+        max_instances              = 2
       },
     ]
   }
@@ -793,11 +815,12 @@ run "plain_spot_fleet_has_one_unprotected_group_and_no_pool" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
+        name                       = "gang-worker-x86-64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
       },
     ]
   }
@@ -816,12 +839,13 @@ run "fallback_fleet_plans_spot_group_and_on_demand_twin" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge", "m6id.4xlarge"]
-        max_instances  = 4
-        fallback       = {}
+        name                       = "gang-worker-x86-64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge", "m6id.4xlarge"]
+        max_instances              = 4
+        fallback                   = {}
       },
     ]
   }
@@ -874,12 +898,13 @@ run "on_demand_fleet_warm_pool_is_stopped_and_reused" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "on-demand"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 6
-        warm_pool_size = 2
+        name                       = "gang-worker-x86-64"
+        capacity                   = "on-demand"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 6
+        warm_pool_size             = 2
       },
     ]
   }
@@ -906,13 +931,14 @@ run "fallback_fleet_warm_pool_sits_on_the_on_demand_twin" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 4
-        fallback       = {}
-        warm_pool_size = 1
+        name                       = "gang-worker-x86-64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 4
+        fallback                   = {}
+        warm_pool_size             = 1
       },
     ]
   }
@@ -935,12 +961,13 @@ run "warm_pool_size_zero_plans_no_pool" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "on-demand"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
-        warm_pool_size = 0
+        name                       = "gang-worker-x86-64"
+        capacity                   = "on-demand"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
+        warm_pool_size             = 0
       },
     ]
   }
@@ -955,12 +982,13 @@ run "rejects_warm_pool_on_plain_spot_fleet" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
-        warm_pool_size = 1
+        name                       = "gang-worker-x86-64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
+        warm_pool_size             = 1
       },
     ]
   }
@@ -972,12 +1000,13 @@ run "rejects_fallback_on_on_demand_fleet" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "on-demand"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
-        fallback       = {}
+        name                       = "gang-worker-x86-64"
+        capacity                   = "on-demand"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
+        fallback                   = {}
       },
     ]
   }
@@ -989,12 +1018,13 @@ run "rejects_negative_warm_pool_size" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "on-demand"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
-        warm_pool_size = -1
+        name                       = "gang-worker-x86-64"
+        capacity                   = "on-demand"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
+        warm_pool_size             = -1
       },
     ]
   }
@@ -1006,19 +1036,21 @@ run "rejects_fleet_named_like_a_fallback_twin" {
   variables {
     fleets = [
       {
-        name           = "gang-worker-x86-64"
-        capacity       = "spot"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
-        fallback       = {}
+        name                       = "gang-worker-x86-64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
+        fallback                   = {}
       },
       {
-        name           = "gang-worker-x86-64-on-demand"
-        capacity       = "on-demand"
-        ami_id         = "ami-0000000000000001"
-        instance_types = ["c6id.4xlarge"]
-        max_instances  = 2
+        name                       = "gang-worker-x86-64-on-demand"
+        capacity                   = "on-demand"
+        ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 2
       },
     ]
   }
@@ -1086,11 +1118,12 @@ run "rejects_fleet_name_with_trailing_dash" {
 
   variables {
     fleets = [{
-      name           = "worker-"
-      capacity       = "spot"
-      ami_id         = "ami-0000000000000001"
-      instance_types = ["c6id.4xlarge"]
-      max_instances  = 1
+      name                       = "worker-"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
+      instance_types             = ["c6id.4xlarge"]
+      max_instances              = 1
     }]
   }
 
@@ -1101,10 +1134,17 @@ run "rejects_newline_in_config_parameter_reference" {
   command = plan
 
   variables {
-    config_parameter_reference = "/gang/gang.toml\nextra:1"
+    fleets = [{
+      name                       = "gang-worker-x86-64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      instance_types             = ["c6id.4xlarge"]
+      max_instances              = 1
+      config_parameter_reference = "/gang/gang.toml\nextra:1"
+    }]
   }
 
-  expect_failures = [var.config_parameter_reference]
+  expect_failures = [var.fleets]
 }
 
 run "groups_span_every_subnet_when_every_zone_offers_their_types" {
@@ -1136,13 +1176,14 @@ run "common_zones_preserve_all_prioritized_types" {
       "eu-north-1c" = "subnet-c"
     }
     fleets = [{
-      name                     = "x86"
-      capacity                 = "spot"
-      ami_id                   = "ami-0000000000000001"
-      instance_types           = ["r6idn.4xlarge", "m6idn.4xlarge", "m8id.4xlarge", "r8id.4xlarge"]
-      spot_allocation_strategy = "capacity-optimized-prioritized"
-      max_instances            = 4
-      fallback                 = {}
+      name                       = "x86"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
+      instance_types             = ["r6idn.4xlarge", "m6idn.4xlarge", "m8id.4xlarge", "r8id.4xlarge"]
+      spot_allocation_strategy   = "capacity-optimized-prioritized"
+      max_instances              = 4
+      fallback                   = {}
     }]
   }
 
@@ -1177,11 +1218,12 @@ run "disjoint_arm_offerings_fail_default_minimum" {
 
   variables {
     fleets = [{
-      name           = "arm"
-      capacity       = "spot"
-      ami_id         = "ami-0000000000000002"
-      instance_types = ["c7gd.4xlarge", "m7g.2xlarge"]
-      max_instances  = 4
+      name                       = "arm"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000002"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
+      instance_types             = ["c7gd.4xlarge", "m7g.2xlarge"]
+      max_instances              = 4
     }]
   }
 
@@ -1200,11 +1242,12 @@ run "default_minimum_rejects_one_common_zone" {
   command = plan
   variables {
     fleets = [{
-      name           = "arm"
-      capacity       = "spot"
-      ami_id         = "ami-0000000000000002"
-      instance_types = ["c7gd.4xlarge", "m7g.2xlarge"]
-      max_instances  = 4
+      name                       = "arm"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000002"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
+      instance_types             = ["c7gd.4xlarge", "m7g.2xlarge"]
+      max_instances              = 4
     }]
   }
   override_data {
@@ -1228,6 +1271,7 @@ run "rejects_too_few_supplied_zones_without_offering_gaps" {
       name                       = "arm"
       capacity                   = "spot"
       ami_id                     = "ami-0000000000000002"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
       instance_types             = ["c7gd.4xlarge", "m7g.2xlarge"]
       max_instances              = 4
       minimum_availability_zones = 2
@@ -1257,6 +1301,7 @@ run "rejects_zero_minimum_availability_zones" {
       name                       = "x86"
       capacity                   = "spot"
       ami_id                     = "ami-0000000000000001"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
       instance_types             = ["c6id.4xlarge"]
       max_instances              = 4
       minimum_availability_zones = 0
@@ -1272,6 +1317,7 @@ run "rejects_fractional_minimum_availability_zones" {
       name                       = "x86"
       capacity                   = "spot"
       ami_id                     = "ami-0000000000000001"
+      config_parameter_reference = "/gang/gang.toml/generations/example:1"
       instance_types             = ["c6id.4xlarge"]
       max_instances              = 4
       minimum_availability_zones = 1.5
@@ -1289,6 +1335,7 @@ run "fallback_twin_spans_the_same_zones_as_its_spot_group" {
         name                       = "gang-worker-x86-64"
         capacity                   = "spot"
         ami_id                     = "ami-0000000000000001"
+        config_parameter_reference = "/gang/gang.toml/generations/example:1"
         instance_types             = ["m6id.4xlarge"]
         max_instances              = 4
         minimum_availability_zones = 1
@@ -1379,14 +1426,32 @@ run "worker_policy_never_grants_sqs" {
 
 run "rejects_unversioned_config_reference" {
   command = plan
-  variables { config_parameter_reference = "/gang/config" }
-  expect_failures = [var.config_parameter_reference]
+  variables {
+    fleets = [{
+      name                       = "gang-worker-x86-64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      instance_types             = ["c6id.4xlarge"]
+      max_instances              = 1
+      config_parameter_reference = "/gang/config"
+    }]
+  }
+  expect_failures = [var.fleets]
 }
 
 run "rejects_zero_config_version" {
   command = plan
-  variables { config_parameter_reference = "/gang/config:0" }
-  expect_failures = [var.config_parameter_reference]
+  variables {
+    fleets = [{
+      name                       = "gang-worker-x86-64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      instance_types             = ["c6id.4xlarge"]
+      max_instances              = 1
+      config_parameter_reference = "/gang/config:0"
+    }]
+  }
+  expect_failures = [var.fleets]
 }
 
 run "rejects_empty_config_arns" {
@@ -1397,19 +1462,46 @@ run "rejects_empty_config_arns" {
 
 run "rejects_oversized_config_path" {
   command = plan
-  variables { config_parameter_reference = "/${join("", [for i in range(1011) : "a"])}:1" }
-  expect_failures = [var.config_parameter_reference]
+  variables {
+    fleets = [{
+      name                       = "gang-worker-x86-64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      instance_types             = ["c6id.4xlarge"]
+      max_instances              = 1
+      config_parameter_reference = "/${join("", [for i in range(1011) : "a"])}:1"
+    }]
+  }
+  expect_failures = [var.fleets]
 }
 
 run "rejects_non_numeric_config_version" {
   command = plan
-  variables { config_parameter_reference = "/gang/config:latest" }
-  expect_failures = [var.config_parameter_reference]
+  variables {
+    fleets = [{
+      name                       = "gang-worker-x86-64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      instance_types             = ["c6id.4xlarge"]
+      max_instances              = 1
+      config_parameter_reference = "/gang/config:latest"
+    }]
+  }
+  expect_failures = [var.fleets]
 }
 
 run "accepts_positive_config_version" {
   command = plan
-  variables { config_parameter_reference = "/gang/config:2" }
+  variables {
+    fleets = [{
+      name                       = "gang-worker-x86-64"
+      capacity                   = "spot"
+      ami_id                     = "ami-0000000000000001"
+      instance_types             = ["c6id.4xlarge"]
+      max_instances              = 1
+      config_parameter_reference = "/gang/config:2"
+    }]
+  }
   assert {
     condition     = alltrue([for fleet in var.fleets : split("\n", base64decode(aws_launch_template.this[fleet.name].user_data))[0] == "worker /gang/config:2"])
     error_message = "Every worker launch template must preserve the positive version selector."
@@ -1459,4 +1551,37 @@ run "unsupported_log_retention_fails" {
   }
 
   expect_failures = [var.logs]
+}
+
+run "pins_each_fleet_to_its_own_configuration_generation" {
+  command = plan
+
+  variables {
+    fleets = [
+      {
+        name                       = "gang-worker-x86-64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000001"
+        instance_types             = ["c6id.4xlarge"]
+        max_instances              = 1
+        config_parameter_reference = "/gang/gang.toml/generations/shared-a:1"
+      },
+      {
+        name                       = "gang-worker-aarch64"
+        capacity                   = "spot"
+        ami_id                     = "ami-0000000000000002"
+        instance_types             = ["m7g.2xlarge"]
+        max_instances              = 1
+        config_parameter_reference = "/gang/gang.toml/generations/shared-b:1"
+      },
+    ]
+  }
+
+  assert {
+    condition = alltrue([
+      for fleet in var.fleets :
+      split("\n", base64decode(aws_launch_template.this[fleet.name].user_data))[0] == "worker ${fleet.config_parameter_reference}"
+    ])
+    error_message = "Each launch template must boot from its own fleet's pinned configuration generation."
+  }
 }

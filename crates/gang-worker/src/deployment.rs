@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gang_clock::Clock;
-use gang_config::{ActionsConfig, ExecutionConfig, Fleets, PluginSet, WorkerConfig};
+use gang_config::{ActionsConfig, ExecutionConfig, PluginSet, WorkerConfig, WorkerFleets};
 use gang_spi::{
     ActionLimitsPort, CacheStorePort, NodeLifecyclePort, ProvisionerPort, SchedulerPort,
     ScratchVolumePort, WorkloadCredentialPort,
@@ -56,7 +56,7 @@ pub struct WorkerParts<D: WorkerDeployment> {
 /// The settings of one `gang worker` run that are not ports.
 pub struct WorkerSettings<P: PluginSet> {
     /// The worker fleets in preference order; the worker runs the fleet its identity names.
-    pub fleets: Fleets<P>,
+    pub fleets: WorkerFleets<P>,
     /// The shared action resource and scheduling configuration.
     pub actions: Arc<ActionsConfig>,
     /// The `[worker]` section.
