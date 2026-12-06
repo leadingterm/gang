@@ -2,7 +2,13 @@
 //!
 //! Every label is a configured fleet name or a fixed [`PriorityTier`], so the series count is
 //! bounded by the catalog.
+//!
+//! Fleet names and their order are fixed for the life of a scheduler: the capacity catalog only
+//! rewrites capacities, and the queue and worker registry are sized by the fleet count at
+//! construction. The label sets are therefore built once, indexed by fleet index, and recording
+//! never allocates.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gang_scheduler::{FleetCpu, PriorityTier, Scheduler};
@@ -17,7 +23,27 @@ const WAIT_BOUNDS_SECONDS: [f64; 14] = [
     0.1, 0.5, 1., 2., 5., 10., 30., 60., 120., 300., 600., 1800., 3600., 7200.,
 ];
 
+/// Pre-built attribute sets of one fleet.
+struct FleetLabels {
+    fleet: [KeyValue; 1],
+    /// Indexed by [`PriorityTier::dispatch_index`].
+    tiers: [[KeyValue; 2]; PriorityTier::DISPATCH_ORDER.len()],
+}
+
+impl FleetLabels {
+    fn new(name: &str) -> Self {
+        let name: Arc<str> = Arc::from(name);
+        let fleet = KeyValue::new("fleet", Arc::clone(&name));
+        Self {
+            tiers: PriorityTier::DISPATCH_ORDER
+                .map(|tier| [fleet.clone(), KeyValue::new("tier", tier.as_str())]),
+            fleet: [fleet],
+        }
+    }
+}
+
 pub(crate) struct QueueMetrics {
+    labels: Vec<FleetLabels>,
     depth: Gauge<u64>,
     wait: Histogram<f64>,
     cpu_reserved: Gauge<u64>,
@@ -26,8 +52,10 @@ pub(crate) struct QueueMetrics {
 }
 
 impl QueueMetrics {
-    pub(crate) fn new(meter: &Meter) -> Self {
+    /// Instruments for the fleets named `fleets`, in fleet-index order.
+    pub(crate) fn new<'a>(meter: &Meter, fleets: impl IntoIterator<Item = &'a str>) -> Self {
         Self {
+            labels: fleets.into_iter().map(FleetLabels::new).collect(),
             depth: meter
                 .u64_gauge("gang.scheduler.queue.depth")
                 .with_description("Queued, not yet assigned actions eligible for a fleet, by tier")
@@ -55,38 +83,33 @@ impl QueueMetrics {
         }
     }
 
-    pub(crate) fn record_wait(&self, fleet: &str, tier: PriorityTier, wait: Duration) {
-        self.wait.record(
-            wait.as_secs_f64(),
-            &[
-                KeyValue::new("fleet", fleet.to_owned()),
-                KeyValue::new("tier", tier.as_str()),
-            ],
-        );
+    /// Records the wait of an assignment to a worker of fleet `fleet`.
+    pub(crate) fn record_wait(&self, fleet: usize, tier: PriorityTier, wait: Duration) {
+        let Some(labels) = self.labels.get(fleet) else {
+            return;
+        };
+        self.wait
+            .record(wait.as_secs_f64(), &labels.tiers[tier.dispatch_index()]);
     }
 
     /// Records every configured fleet, so an empty fleet reports zero rather than no sample.
     pub(crate) fn sample(&self, scheduler: &Scheduler) {
         let queue = scheduler.queue();
-        for (index, fleet) in scheduler.capacity().current().fleets().iter().enumerate() {
-            let mut labels = [
-                KeyValue::new("fleet", fleet.name().to_owned()),
-                KeyValue::new("tier", PriorityTier::Gate.as_str()),
-            ];
+        for (index, labels) in self.labels.iter().enumerate() {
             for tier in PriorityTier::DISPATCH_ORDER {
-                labels[1] = KeyValue::new("tier", tier.as_str());
-                self.depth
-                    .record(count(queue.tier_len(index, tier)), &labels);
+                self.depth.record(
+                    count(queue.tier_len(index, tier)),
+                    &labels.tiers[tier.dispatch_index()],
+                );
             }
             let FleetCpu {
                 capacity,
                 reserved,
                 observed,
             } = scheduler.workers().fleet_cpu(index);
-            let fleet_label = &labels[..1];
-            self.cpu_reserved.record(reserved, fleet_label);
-            self.cpu_observed.record(observed, fleet_label);
-            self.cpu_capacity.record(capacity, fleet_label);
+            self.cpu_reserved.record(reserved, &labels.fleet);
+            self.cpu_observed.record(observed, &labels.fleet);
+            self.cpu_capacity.record(capacity, &labels.fleet);
         }
     }
 }
@@ -198,7 +221,7 @@ pub(crate) mod probe {
 
     impl Probe {
         /// A probe and the instruments it reads.
-        pub(crate) fn new() -> (Self, QueueMetrics) {
+        pub(crate) fn new<'a>(fleets: impl IntoIterator<Item = &'a str>) -> (Self, QueueMetrics) {
             let exporter = Exporter::default();
             let provider = SdkMeterProvider::builder()
                 .with_reader(
@@ -207,7 +230,7 @@ pub(crate) mod probe {
                         .build(),
                 )
                 .build();
-            let metrics = QueueMetrics::new(&provider.meter("gang.scheduler.test"));
+            let metrics = QueueMetrics::new(&provider.meter("gang.scheduler.test"), fleets);
             let probe = Self {
                 samples: exporter.0,
                 provider,
@@ -229,5 +252,98 @@ pub(crate) mod probe {
         pub(crate) fn waits(&self, name: &str, labels: &[(&str, &str)]) -> Option<Waits> {
             self.flush().waits.remove(&key(name, labels))
         }
+    }
+}
+
+#[cfg(test)]
+mod emf {
+    //! The queue series as the production EMF exporter renders them.
+
+    use std::io::{self, Write};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use gang_aws::EmfExporter;
+    use gang_scheduler::PriorityTier;
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+    use parking_lot::Mutex;
+    use serde_json::{Value, json};
+
+    use super::QueueMetrics;
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn queue_and_cpu_series_are_valid_fleet_and_tier_emf() {
+        let lines = Lines::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(
+                PeriodicReader::builder(EmfExporter::new("Gang/contract", lines.clone()))
+                    .with_interval(Duration::from_hours(1))
+                    .build(),
+            )
+            .build();
+        let metrics = QueueMetrics::new(&provider.meter("gang.scheduler"), ["small"]);
+        let labels = &metrics.labels[0];
+        metrics.depth.record(0, &labels.tiers[0]);
+        metrics.cpu_capacity.record(16_000, &labels.fleet);
+        for seconds in [0.25, 15.0, 20.0] {
+            metrics.record_wait(0, PriorityTier::Gate, Duration::from_secs_f64(seconds));
+        }
+        provider.shutdown().expect("exported");
+
+        let bytes = lines.0.lock();
+        let records: Vec<Value> = std::str::from_utf8(&bytes)
+            .expect("UTF-8 EMF records")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON EMF record per line"))
+            .collect();
+        let find = |name: &str| {
+            records
+                .iter()
+                .find(|record| record.get(name).is_some())
+                .unwrap_or_else(|| panic!("no EMF record for {name}"))
+        };
+        let metric = |record: &Value| record["_aws"]["CloudWatchMetrics"][0].clone();
+
+        let depth = find("gang.scheduler.queue.depth");
+        assert_eq!(depth["aggregation"], "gauge");
+        assert_eq!(depth["gang.scheduler.queue.depth"], 0, "zero is exported");
+        assert_eq!(metric(depth)["Dimensions"], json!([["fleet", "tier"]]));
+        assert_eq!(metric(depth)["Metrics"][0]["Unit"], "Count");
+
+        let capacity = find("gang.scheduler.cpu.capacity");
+        assert_eq!(metric(capacity)["Dimensions"], json!([["fleet"]]));
+        assert_eq!(capacity["gang.scheduler.cpu.capacity"], 16_000);
+
+        let wait = find("gang.scheduler.queue.wait");
+        assert_eq!(wait["aggregation"], "histogram");
+        assert_eq!(metric(wait)["Dimensions"], json!([["fleet", "tier"]]));
+        assert_eq!(metric(wait)["Metrics"][0]["Unit"], "Seconds");
+        assert_eq!(
+            wait["gang.scheduler.queue.wait"],
+            json!({
+                "Values": [0.5, 20.0], "Counts": [1, 2],
+                "Min": 0.25, "Max": 20.0, "Sum": 35.25, "Count": 3
+            })
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.get("gang.metrics.export.dropped").is_none()),
+            "no series was dropped by the exporter"
+        );
     }
 }
