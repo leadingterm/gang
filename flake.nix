@@ -199,7 +199,11 @@
         doCheck = true;
         checkPhase = ''
           runHook preCheck
-          go test ./internal/tofu -run '^(TestNodeForgetResourceInstanceReferences|TestSkipDestroy_|TestTransformForTestResetsFileOverrides)' -count=1
+          # A -run pattern that matches nothing passes, so each regression must be seen passing.
+          go test ./internal/tofu -run '^(TestNodeForgetResourceInstanceReferences|TestSkipDestroy_|TestTransformForTestResetsFileOverrides)' -count=1 -v | tee "$TMPDIR/regressions"
+          for name in TestNodeForgetResourceInstanceReferences TestSkipDestroy_DestroyMode TestTransformForTestResetsFileOverrides; do
+            grep -q "^--- PASS: $name " "$TMPDIR/regressions" || { echo "regression did not pass: $name" >&2; exit 1; }
+          done
           runHook postCheck
         '';
         meta =

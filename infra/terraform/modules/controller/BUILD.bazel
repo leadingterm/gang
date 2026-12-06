@@ -1,24 +1,6 @@
-load("//bazel/opentofu:defs.bzl", "opentofu_contract_test", "opentofu_isolation_test")
+load("//bazel/opentofu:defs.bzl", "opentofu_module_tests")
 
-opentofu_contract_test(
-    name = "controller_contract",
-    deps = [
-        "//infra/terraform/modules/instance-role:sources",
-        "//infra/terraform/modules/load-balancer:sources",
-    ],
-)
-
-opentofu_contract_test(
-    name = "controller_service_contract",
-    test_file = "tests/controller_service.tftest.hcl",
-    deps = [
-        "//infra/terraform/modules/instance-role:sources",
-        "//infra/terraform/modules/load-balancer:sources",
-    ],
-)
-
-opentofu_isolation_test(
-    name = "controller_isolation_contract",
+opentofu_module_tests(
     deps = [
         "//infra/terraform/modules/instance-role:sources",
         "//infra/terraform/modules/load-balancer:sources",

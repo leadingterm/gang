@@ -1,10 +1,8 @@
-load("//bazel/opentofu:defs.bzl", "opentofu_contract_test")
+load("//bazel/opentofu:defs.bzl", "opentofu_module_tests")
 
 exports_files(
     ["health-check.json"],
     visibility = ["//crates/gang-types:__pkg__"],
 )
 
-opentofu_contract_test(
-    name = "load_balancer_contract",
-)
+opentofu_module_tests()
