@@ -1,0 +1,78 @@
+name: Queue runner loss
+
+# A merge-queue run that failed only because GitHub lost a runner ejected its PR for no fault of the
+# change. Say so on the PR, once per head commit and only when its content is exactly what the failed
+# run tested, with the command that enqueues it again. Real failures, timeouts and download errors
+# say nothing. Enqueuing is left to a person: a workflow's GITHUB_TOKEN may enqueue, but the queue
+# then starts no CI for the entry. The workflow runs trusted default-branch code and reads PR content
+# only through git objects, never executing it.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Failed merge-queue CI run to classify
+        required: true
+      dry-run:
+        description: Report the decision without commenting
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  locate:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'merge_group' && github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      pr: ${{ steps.pr.outputs.pr }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: pr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run-id }}
+        run: python3 tools/queue_runner_loss.py --run-id "$RUN_ID" --print-pr | tee -a "$GITHUB_OUTPUT"
+
+  report:
+    needs: locate
+    # One decision per PR at a time, so two failed runs cannot both comment on it.
+    concurrency:
+      group: queue-runner-loss-pr-${{ needs.locate.outputs.pr }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Report a lost runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run-id }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+        run: |
+          args=(--run-id "$RUN_ID")
+          if [[ $DRY_RUN == true ]]; then args+=(--dry-run); fi
+          python3 tools/queue_runner_loss.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
