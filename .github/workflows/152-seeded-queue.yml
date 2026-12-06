@@ -59,13 +59,57 @@ jobs:
           retention-days: 1
       - name: Record runner resources
         if: always()
+        continue-on-error: true
         shell: bash
         run: |-
-          printf "vCPU="; nproc
-          for file in memory.max memory.peak memory.events; do
-            printf "%s: " "$file"
-            cat "/sys/fs/cgroup/$file"
-          done
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          def read(path):
+              try:
+                  return Path(path).read_text().strip()
+              except OSError:
+                  return "unavailable"
+
+          memberships = {}
+          for line in read("/proc/self/cgroup").splitlines():
+              _, controllers, group = line.split(":", 2)
+              if not controllers:
+                  memberships["cgroup2"] = group
+              elif "memory" in controllers.split(","):
+                  memberships["cgroup"] = group
+
+          print(f"Runner CPU slots: {len(os.sched_getaffinity(0))}")
+          print(next((line for line in read("/proc/meminfo").splitlines() if line.startswith("MemTotal:")), "MemTotal unavailable"))
+          print("Host OOM count: " + next((line for line in read("/proc/vmstat").splitlines() if line.startswith("oom_kill ")), "unavailable"))
+          found = False
+          for entry in read("/proc/self/mountinfo").splitlines():
+              mount_info, _, fs_info = entry.partition(" - ")
+              fs_type, _, options = fs_info.split(maxsplit=2)
+              if fs_type not in memberships or (fs_type == "cgroup" and "memory" not in options.split(",")):
+                  continue
+              _, _, _, root, mount, *_ = mount_info.split()
+              group = memberships[fs_type]
+              try:
+                  cgroup = Path(mount) / Path(group).relative_to(root)
+              except ValueError:
+                  continue
+              files = ("memory.max", "memory.peak", "memory.events") if fs_type == "cgroup2" else (
+                  "memory.limit_in_bytes", "memory.max_usage_in_bytes", "memory.oom_control"
+              )
+              while cgroup.is_relative_to(mount):
+                  values = [read(cgroup / filename) for filename in files]
+                  if values[1] != "unavailable":
+                      print(f"Memory cgroup ({fs_type}) {cgroup} (process membership {group}):")
+                      for filename, value in zip(files, values):
+                          print(f"{filename}: {value}")
+                      found = True
+                      break
+                  cgroup = cgroup.parent
+          if not found:
+              print("::warning::No readable cgroup memory peak; not reported as zero")
+          PY
   linux-x86_64-shards:
     needs: [linux-workspace-seeds]
     if: github.event_name == 'push'
