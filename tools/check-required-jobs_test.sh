@@ -184,11 +184,9 @@ done
 reset_fixtures
 yq -i 'del(.jobs.e2e-published-upgrades)' "$fixture"
 expect failure 'published upgrades job is required' "$guard" "$fixture" "$pr_fixture"
-for previous in n1; do
-  reset_fixtures
-  previous="$previous" yq -i 'del(.jobs.e2e-published-upgrades.strategy.matrix.previous[] | select(. == strenv(previous)))' "$fixture"
-  expect failure "published upgrades cannot drop $previous" "$guard" "$fixture" "$pr_fixture"
-done
+reset_fixtures
+yq -i 'del(.jobs.e2e-published-upgrades.strategy.matrix.previous[] | select(. == "n1"))' "$fixture"
+expect failure 'published upgrades cannot drop n1' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '(.jobs.vfs-linux-vm.steps[] | select(.name == "Test VFS in Linux VM") | .run) = "true"' "$fixture"
 expect failure 'VFS VM runs the test' "$guard" "$fixture" "$pr_fixture"
