@@ -706,7 +706,14 @@ mod harness {
             if let Some((worker, _)) = assigned
                 && self.is_singleton_yield(worker, entry)
             {
-                // Tier credit is not observable here: `verify_held_assignment` judges the yield.
+                // Tier credit is not observable here, so `verify_held_assignment` judges the
+                // yield; it can never bypass a regular placement.
+                assert!(
+                    expected.is_none(),
+                    "seed={} step={}: a singleton yield cannot bypass a regular placement",
+                    self.seed,
+                    self.step
+                );
                 return;
             }
             assert_eq!(
