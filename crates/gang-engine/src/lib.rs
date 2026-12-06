@@ -25,6 +25,7 @@ mod serve;
 #[cfg(all(test, target_os = "linux"))]
 mod staging_space;
 mod standing;
+mod transport;
 #[cfg(test)]
 mod upload_handoff;
 #[cfg(target_os = "linux")]

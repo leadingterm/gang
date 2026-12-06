@@ -24,8 +24,8 @@ pub type ReceiveWindow = BoundedBytes<1, MIN_RECEIVE_WINDOW, MAX_RECEIVE_WINDOW>
 
 /// Settings of every connection the controller is handed. Every field has a default.
 ///
-/// An HTTP/2 connection holds at most its fitted receive window of unread bytes (see
-/// [`Http2Config::fitted`]), and an HTTP/1.1 connection at most hyper's 408 KiB read buffer.
+/// An HTTP/2 connection holds at most the receive window the transport budget grants it (see
+/// `transport_memory_budget`), and an HTTP/1.1 connection at most hyper's 408 KiB read buffer.
 /// A gRPC request decodes at most one `max_message_size` message (plus one 16 KiB HTTP/2
 /// frame) at a time, on at most `max_concurrent_streams` requests per connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,8 +35,10 @@ pub struct Http2Config {
     pub max_message_size: NonZeroBytes,
     /// Maximum connections on the public listener. Default: 4096.
     pub max_connections: NonZeroUsize,
-    /// Ceiling on unread request bytes the controller's HTTP/2 listeners may hold, summed over
-    /// every connection both listeners can serve. Default: `1GiB`.
+    /// Ceiling on the receive-window bytes the controller's HTTP/2 listeners grant to their
+    /// connections together, summed over both listeners. Every connection is granted at least
+    /// 65535 bytes, so it must cover that for every connection the listeners can serve.
+    /// Default: `1GiB`.
     pub transport_memory_budget: NonZeroBytes,
     /// Shortest interval between a listener's refused-connection logs. Default: `60s`.
     pub refusal_log_interval: NonZeroDuration,
@@ -44,9 +46,9 @@ pub struct Http2Config {
     pub unproven_idle_timeout: NonZeroDuration,
     /// Maximum concurrent requests on one HTTP/2 connection. Default: 100.
     pub max_concurrent_streams: NonZeroU32,
-    /// Per-connection and per-stream cap on the receive window, from 65535 to 2147483647 bytes.
-    /// The window in effect is derived from `transport_memory_budget` and never exceeds this.
-    /// Default: `16MiB`.
+    /// Cap on the window granted to one connection and to each of its streams, from 65535 to
+    /// 2147483647 bytes. A connection's grant shrinks below the cap as the budget fills and returns
+    /// when connections close. Default: `16MiB`.
     pub receive_window: ReceiveWindow,
     /// How long a `ByteStream` write survives a client disconnect. Default: `10s`.
     pub stream_idle_timeout: WholeSeconds,
@@ -74,30 +76,25 @@ impl Default for Http2Config {
 }
 
 impl Http2Config {
-    /// Returns these settings with the receive window fitted so that `connections` connections
-    /// together hold at most `transport_memory_budget` bytes of receive window.
-    ///
-    /// The window is the smaller of `receive_window` and the connections' budget share, rounded
-    /// down.
+    /// Checks that `transport_memory_budget` funds the minimum receive window for each of
+    /// `connections` connections.
     ///
     /// # Errors
     ///
-    /// Returns [`Http2BudgetError::TooSmall`] if the share would fall below the minimum window.
-    pub fn fitted(&self, connections: NonZeroUsize) -> Result<Self, Http2BudgetError> {
+    /// Returns [`Http2BudgetError::TooSmall`] if it does not.
+    pub fn fits(&self, connections: NonZeroUsize) -> Result<(), Http2BudgetError> {
         let budget = self.transport_memory_budget.as_u64();
-        let count = u64::try_from(connections.get()).unwrap_or(u64::MAX);
-        let share = budget / count;
-        if share < MIN_RECEIVE_WINDOW {
+        let required = u64::try_from(connections.get())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(MIN_RECEIVE_WINDOW);
+        if budget < required {
             return Err(Http2BudgetError::TooSmall {
                 budget,
                 connections: connections.get(),
-                required: count.saturating_mul(MIN_RECEIVE_WINDOW),
+                required,
             });
         }
-        Ok(Self {
-            receive_window: ReceiveWindow::from_units(self.receive_window.as_units().min(share)),
-            ..self.clone()
-        })
+        Ok(())
     }
 }
 
@@ -123,36 +120,29 @@ mod tests {
     }
 
     #[test]
-    fn default_budget_divides_across_the_default_public_listener() {
-        let fitted = Http2Config::default()
-            .fitted(connections(4096))
-            .expect("default budget fits");
-        assert_eq!(fitted.receive_window.get().get(), 262_144);
+    fn default_budget_funds_the_default_public_listener() {
+        Http2Config::default()
+            .fits(connections(4096))
+            .expect("default budget funds every default public connection");
     }
 
     #[test]
-    fn few_connections_keep_the_receive_window_cap() {
-        let fitted = Http2Config::default()
-            .fitted(connections(1))
-            .expect("default budget fits");
-        assert_eq!(fitted.receive_window, Http2Config::default().receive_window);
-    }
-
-    #[test]
-    fn explicit_receive_window_cap_is_not_exceeded() {
-        let config = Http2Config {
-            receive_window: super::ReceiveWindow::from_units(128 * 1024),
-            ..Http2Config::default()
-        };
-        let fitted = config.fitted(connections(8)).expect("default budget fits");
-        assert_eq!(fitted.receive_window.as_units(), 128 * 1024);
+    fn budget_boundary_is_exactly_the_minimum_window_times_connections() {
+        let required = 8 * 65_535;
+        with_budget(required)
+            .fits(connections(8))
+            .expect("exact budget funds every connection");
+        assert!(matches!(
+            with_budget(required - 1).fits(connections(8)),
+            Err(Http2BudgetError::TooSmall { .. })
+        ));
     }
 
     #[test]
     fn budget_below_the_minimum_window_per_connection_is_rejected() {
         let error = with_budget(1024 * 1024)
-            .fitted(connections(32))
-            .expect_err("1 MiB cannot give 32 connections the minimum window");
+            .fits(connections(32))
+            .expect_err("1 MiB cannot fund the minimum window for 32 connections");
         assert_eq!(
             error,
             Http2BudgetError::TooSmall {
@@ -163,19 +153,7 @@ mod tests {
         );
         let hint = error.fix().expect("operator hint");
         assert!(hint.contains(&format!("{}B", 32 * 65_535)), "hint: {hint}");
-    }
-
-    #[test]
-    fn budget_boundary_is_exactly_the_minimum_window_times_connections() {
-        let required = 8 * 65_535;
-        let fitted = with_budget(required)
-            .fitted(connections(8))
-            .expect("exact budget fits");
-        assert_eq!(fitted.receive_window.as_units(), 65_535);
-        assert!(matches!(
-            with_budget(required - 1).fitted(connections(8)),
-            Err(Http2BudgetError::TooSmall { .. })
-        ));
+        assert!(hint.contains("transport_memory_budget"), "hint: {hint}");
     }
 
     #[test]

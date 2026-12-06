@@ -397,7 +397,7 @@ pub enum WaterlinePercentError {
 /// An HTTP/2 transport memory budget too small for its connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, gang_types::Fix)]
 pub enum Http2BudgetError {
-    /// Some connection would get less than the minimum receive window.
+    /// The budget cannot fund the minimum receive window for every connection.
     #[error(
         "[server.http2] transport_memory_budget is {budget}B; {connections} connections need at least {required}B at the minimum 65535B window"
     )]

@@ -7,10 +7,10 @@
 //! HTTP/1.1 connections are closed if a request head stalls past `header_read_timeout`;
 //! HTTP/2 connections are kept alive by `keepalive_interval` pings.
 //! Each HTTP/2 connection, and each of its streams, may receive `receive_window` bytes before the
-//! server reads them, so a client far away uploads a whole window per round trip. The caller passes
-//! tuning already fitted to the transport budget of every connection it serves
-//! ([`Http2Config::fitted`]), which keeps the unread bytes of all connections within that budget.
-//! A listener serves
+//! server reads them, so a client far away uploads a whole window per round trip. Each connection's
+//! window is granted at accept time from a shared [`TransportBudget`] and returned when the
+//! connection closes, which keeps the unread bytes of all connections within that budget; a
+//! connection is refused when even the minimum window cannot be granted. A listener serves
 //! a bounded number of connections at once; connections earn their place by an authenticated
 //! request. An HTTP/2 connection runs at most `max_concurrent_streams` requests at once; with the
 //! window, these bound the request data held (see [`Http2Config`]).
@@ -23,22 +23,22 @@ use axum::Extension;
 use axum::Router;
 use axum::middleware::from_fn_with_state;
 use futures::StreamExt;
-use gang_clock::Clock;
+use gang_clock::{Clock, Tick};
 use gang_config::Http2Config;
 use gang_spi::{Listening, ObservationSink, PortError, RequestGate, RequestScope};
-use gang_types::SaturatingInto;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
-use opentelemetry::metrics::Counter;
+use opentelemetry::metrics::{Counter, Histogram};
 use opentelemetry::{KeyValue, global};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinError, JoinSet};
 
 use crate::gate::{GateState, admit};
 use crate::handoff::HandOff;
-use crate::refusals::Refusals;
+use crate::refusals::{Cause, Refusals};
 use crate::standing::Standing;
+use crate::transport::{Grant, TransportBudget};
 
 /// The listener a serve loop runs, which decides the HTTP versions its connections speak.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,12 +61,6 @@ impl Listener {
     }
 }
 
-/// The configured receive window is bounded by HTTP/2's RFC limits.
-fn window_for(tuning: &Http2Config, _listener: Listener) -> u32 {
-    // ReceiveWindow is between 65,535 and 2^31 - 1 bytes.
-    tuning.receive_window.get().get().saturating_into()
-}
-
 fn http_server(tuning: &Http2Config, listener: Listener) -> auto::Builder<TokioExecutor> {
     let mut http = match listener {
         Listener::Worker => auto::Builder::new(TokioExecutor::new()).http2_only(),
@@ -78,40 +72,127 @@ fn http_server(tuning: &Http2Config, listener: Listener) -> auto::Builder<TokioE
             http
         }
     };
-    let window = window_for(tuning, listener);
     http.http2()
         .timer(TokioTimer::new())
         .keep_alive_interval(tuning.keepalive_interval.get())
-        .max_concurrent_streams(tuning.max_concurrent_streams.get())
+        .max_concurrent_streams(tuning.max_concurrent_streams.get());
+    http
+}
+
+/// `http` with `window` as the connection and stream receive window, as granted to one connection.
+fn windowed(http: &auto::Builder<TokioExecutor>, window: u32) -> auto::Builder<TokioExecutor> {
+    let mut http = http.clone();
+    http.http2()
         .initial_connection_window_size(window)
         .initial_stream_window_size(window);
     http
 }
 
-/// What one listener reports about its transport limits: the window every connection is
-/// granted, and the connections it refuses at the limit.
+/// Window sizes a listener's grants fall into, from the HTTP/2 minimum to the default cap.
+const WINDOW_BUCKETS: [f64; 9] = [
+    65_535.,
+    131_072.,
+    262_144.,
+    524_288.,
+    1_048_576.,
+    2_097_152.,
+    4_194_304.,
+    8_388_608.,
+    16_777_216.,
+];
+
+/// What one listener reports: the windows it grants and the connections it refuses.
 struct ListenerMetrics {
     refused: Counter<u64>,
-    attributes: [KeyValue; 1],
+    windows: Histogram<u64>,
+    listener: KeyValue,
 }
 
 impl ListenerMetrics {
-    fn new(listener: Listener, window: u32) -> Self {
+    fn new(listener: Listener) -> Self {
         let meter = global::meter("gang.http2");
-        let attributes = [KeyValue::new("listener", listener.name())];
-        meter
-            .u64_gauge("gang.http2.receive_window")
-            .with_unit("By")
-            .build()
-            .record(u64::from(window), &attributes);
         Self {
             refused: meter.u64_counter("gang.http2.connections.refused").build(),
-            attributes,
+            windows: meter
+                .u64_histogram("gang.http2.receive_window")
+                .with_unit("By")
+                .with_boundaries(WINDOW_BUCKETS.into())
+                .build(),
+            listener: KeyValue::new("listener", listener.name()),
         }
     }
 
-    fn connection_refused(&self) {
-        self.refused.add(1, &self.attributes);
+    fn granted(&self, window: u32) {
+        self.windows
+            .record(u64::from(window), std::slice::from_ref(&self.listener));
+    }
+
+    fn refused(&self, cause: Cause) {
+        let attributes = [
+            self.listener.clone(),
+            KeyValue::new("reason", cause.label()),
+        ];
+        self.refused.add(1, &attributes);
+    }
+}
+
+/// Decides whether a new connection gets a place and a window, and counts and logs each refusal.
+struct Intake<'a> {
+    max_connections: NonZeroUsize,
+    budget: Arc<TransportBudget>,
+    at_limit: Refusals,
+    at_memory: Refusals,
+    metrics: ListenerMetrics,
+    observations: Option<&'a ObservationSink>,
+}
+
+impl<'a> Intake<'a> {
+    fn new(
+        listener: Listener,
+        tuning: &Http2Config,
+        max_connections: NonZeroUsize,
+        budget: Arc<TransportBudget>,
+        observations: Option<&'a ObservationSink>,
+    ) -> Self {
+        let refusals = |cause| Refusals::new(listener, cause, tuning.refusal_log_interval);
+        Self {
+            max_connections,
+            budget,
+            at_limit: refusals(Cause::Limit(max_connections)),
+            at_memory: refusals(Cause::Memory),
+            metrics: ListenerMetrics::new(listener),
+            observations,
+        }
+    }
+
+    /// Makes room for one more connection and grants its window, or refuses it: at the connection
+    /// limit when every place is earned, and when the budget cannot fund the minimum window.
+    fn admit(&mut self, open: &mut VecDeque<Open>, now: Tick) -> Option<Grant> {
+        if !make_room(open, self.max_connections) {
+            self.refuse(Cause::Limit(self.max_connections), now);
+            return None;
+        }
+        let Ok(grant) = self.budget.grant() else {
+            self.refuse(Cause::Memory, now);
+            return None;
+        };
+        self.metrics.granted(grant.window());
+        Some(grant)
+    }
+
+    /// Counts a refusal; dropping the connection closes it.
+    fn refuse(&mut self, cause: Cause, now: Tick) {
+        self.metrics.refused(cause);
+        if let Some(sink) = self.observations {
+            sink.connection_refused();
+        }
+        let refusals = match cause {
+            Cause::Limit(_) => &mut self.at_limit,
+            Cause::Memory => &mut self.at_memory,
+        };
+        if let Some(line) = refusals.refuse(now) {
+            tracing::warn!("{line}");
+        }
     }
 }
 
@@ -170,27 +251,30 @@ pub(crate) struct ServeShutdown {
 ///
 /// HTTP/1.1 request heads must arrive within `tuning.header_read_timeout`, or the connection is
 /// closed. HTTP/2 keeps connections alive with pings every `tuning.keepalive_interval`.
-/// HTTP/2 clients may send `tuning.receive_window` bytes before the server reads them, and run at
-/// most `tuning.max_concurrent_streams` requests at once on one connection.
+/// HTTP/2 clients may send the window `budget` granted their connection (at most
+/// `tuning.receive_window`) before the server reads it, and run at most
+/// `tuning.max_concurrent_streams` requests at once on one connection.
 ///
 /// At most `max_connections` connections are served at once. A connection earns its place once
 /// the gate admits an authenticated request on it. At the limit, a new connection replaces the
 /// oldest connection that has not earned its place, an idle one first, and is closed at once only
 /// when every connection has; the stream is always read, so its end is seen however many
-/// connections are open. Refusals are logged at most once per `tuning.refusal_log_interval` of
-/// `clock`. On the public listener, a connection that has not earned its place is also closed once
+/// connections are open. A connection `budget` cannot fund is refused too. Refusals are logged at
+/// most once per `tuning.refusal_log_interval` of `clock` for each cause. On the public listener, a connection that has not earned its place is also closed once
 /// it has had no request in flight for `tuning.unproven_idle_timeout`, before its first request
 /// included; the worker listener's connections are bounded by the fleets, and a worker's store
 /// connections may stay idle until it runs an action.
 ///
 /// A failing connection is logged and never stops the loop.
 #[allow(dead_code)] // Wired by controller runtime (WP D2).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve<G: RequestGate, C: Clock + Clone + Send + Sync + 'static>(
     listening: Listening<G>,
     routes: ScopedRoutes,
     tuning: &Http2Config,
     listener: Listener,
     max_connections: NonZeroUsize,
+    budget: Arc<TransportBudget>,
     clock: C,
     shutdown: ServeShutdown,
 ) -> Result<(), PortError> {
@@ -202,7 +286,6 @@ pub(crate) async fn serve<G: RequestGate, C: Clock + Clone + Send + Sync + 'stat
     let http = http_server(tuning, listener);
     let (graceful, _) = watch::channel(());
     let mut served = JoinSet::new();
-    let mut refusals = Refusals::new(listener, max_connections, tuning.refusal_log_interval);
     let mut open: VecDeque<Open> = VecDeque::new();
     let idle = (listener == Listener::Public).then_some(tuning.unproven_idle_timeout.get());
     let observations = if listener == Listener::Public {
@@ -213,7 +296,7 @@ pub(crate) async fn serve<G: RequestGate, C: Clock + Clone + Send + Sync + 'stat
     if let Some(sink) = observations {
         sink.set_connection_limit(max_connections);
     }
-    let metrics = ListenerMetrics::new(listener, window_for(tuning, listener));
+    let mut intake = Intake::new(listener, tuning, max_connections, budget, observations);
     loop {
         tokio::select! {
             next = connections.next() => if let Some(accepted) = next {
@@ -221,17 +304,9 @@ pub(crate) async fn serve<G: RequestGate, C: Clock + Clone + Send + Sync + 'stat
                     while let Some(finished) = served.try_join_next_with_id() {
                         reap(finished, &mut open);
                     }
-                    if !make_room(&mut open, max_connections) {
-                        metrics.connection_refused();
-                        if let Some(sink) = observations {
-                            sink.connection_refused();
-                        }
-                        // Every place is earned: dropping the connection closes it.
-                        if let Some(line) = refusals.refuse(clock.monotonic()) {
-                            tracing::warn!("{line}");
-                        }
+                    let Some(grant) = intake.admit(&mut open, clock.monotonic()) else {
                         continue;
-                    }
+                    };
                     // The peer and the standing are outermost, so the gate sees them on every request.
                     let standing = Arc::new(Standing::default());
                     if listener == Listener::Public {
@@ -242,7 +317,7 @@ pub(crate) async fn serve<G: RequestGate, C: Clock + Clone + Send + Sync + 'stat
                         .layer(Extension(accepted.peer))
                         .layer(Extension(Arc::clone(&standing)));
                     let mut shutdown = graceful.subscribe();
-                    let http = http.clone();
+                    let http = windowed(&http, grant.window());
                     let clock = clock.clone();
                     let expiring = Arc::clone(&standing);
                     let count = observations.map(ObservationSink::connection_opened);
@@ -289,6 +364,7 @@ pub(crate) async fn serve<G: RequestGate, C: Clock + Clone + Send + Sync + 'stat
                         id: abort.id(),
                         standing,
                         abort,
+                        _grant: grant,
                     });
             } else {
                 break;
@@ -350,6 +426,8 @@ struct Open {
     standing: Arc<Standing>,
     /// Closes it.
     abort: AbortHandle,
+    /// Its receive window, returned to the budget as soon as the connection leaves the list.
+    _grant: Grant,
 }
 
 /// Makes room for a new connection when `open` holds `max_connections`: closes the oldest
@@ -419,18 +497,21 @@ mod tests {
     use super::*;
     use gang_config::ReceiveWindow;
 
-    #[test]
-    fn public_and_worker_windows_preserve_the_configured_rfc_bounds() {
-        let mut tuning = Http2Config::default();
-        assert_eq!(window_for(&tuning, Listener::Public), 16 * 1024 * 1024);
-        assert_eq!(window_for(&tuning, Listener::Worker), 16 * 1024 * 1024);
-        tuning.max_message_size =
-            gang_types::NonZeroBytes::new(gang_types::Bytes::new(1)).expect("nonzero");
-        for window in [65_535_u32, 2_147_483_647] {
-            tuning.receive_window = ReceiveWindow::from_units(u64::from(window));
-            assert_eq!(window_for(&tuning, Listener::Public), window);
-            assert_eq!(window_for(&tuning, Listener::Worker), window);
-        }
+    /// A budget that grants every test connection the whole `receive_window`: sized for one
+    /// connection, so the floors of unopened connections are not reserved.
+    fn roomy_budget(tuning: &Http2Config) -> Arc<TransportBudget> {
+        Arc::new(
+            TransportBudget::new(tuning, NonZeroUsize::MIN)
+                .expect("a budget of one connection is funded"),
+        )
+    }
+
+    /// The budget of a listener that holds `tuning.max_connections` connections.
+    fn budget_for(tuning: &Http2Config) -> Arc<TransportBudget> {
+        Arc::new(
+            TransportBudget::new(tuning, tuning.max_connections)
+                .expect("the default budget funds the default listener"),
+        )
     }
 
     /// Buffer of each in-memory connection.
@@ -492,6 +573,7 @@ mod tests {
                 &tuning,
                 Listener::Public,
                 tuning.max_connections,
+                roomy_budget(&tuning),
                 SystemClock::new(),
                 ServeShutdown {
                     ended,
@@ -587,6 +669,7 @@ mod tests {
                     &tuning,
                     Listener::Public,
                     tuning.max_connections,
+                    roomy_budget(&tuning),
                     SystemClock::new(),
                     shutdown,
                 )
@@ -808,6 +891,23 @@ mod tests {
         mpsc::UnboundedSender<Accepted>,
         JoinHandle<Result<(), PortError>>,
     ) {
+        let budget = roomy_budget(&tuning);
+        start_budgeted(routes, gate, tuning, budget, listener, clock, observations)
+    }
+
+    /// Runs `serve` against `budget`, returning its connection feed and task.
+    fn start_budgeted<G: RequestGate, C: Clock + Clone + Send + Sync + 'static>(
+        routes: ScopedRoutes,
+        gate: G,
+        tuning: Http2Config,
+        budget: Arc<TransportBudget>,
+        listener: Listener,
+        clock: C,
+        observations: Option<ObservationSink>,
+    ) -> (
+        mpsc::UnboundedSender<Accepted>,
+        JoinHandle<Result<(), PortError>>,
+    ) {
         let (sender, receiver) = mpsc::unbounded_channel::<Accepted>();
         let connections = stream::unfold(receiver, |mut receiver| async move {
             let accepted = receiver.recv().await?;
@@ -824,6 +924,7 @@ mod tests {
                 &tuning,
                 listener,
                 tuning.max_connections,
+                budget,
                 clock,
                 ServeShutdown {
                     ended,
@@ -1097,6 +1198,7 @@ mod tests {
                 &tuning,
                 Listener::Worker,
                 tuning.max_connections,
+                roomy_budget(&tuning),
                 SystemClock::new(),
                 shutdown,
             )
@@ -1138,6 +1240,7 @@ mod tests {
                 &tuning,
                 Listener::Worker,
                 tuning.max_connections,
+                roomy_budget(&tuning),
                 clock,
                 shutdown,
             )
@@ -1772,19 +1875,18 @@ mod tests {
     }
 
     /// Clients that never read their uploads cannot make the controller buffer more than the
-    /// transport budget: each connection accepts the window derived from the budget and then
-    /// stalls, though the default cap alone would let it send 16 MiB.
+    /// transport budget: each connection takes the window the ledger granted it and then stalls,
+    /// though the cap alone would let each send 16 MiB.
     #[tokio::test(start_paused = true)]
     async fn slow_readers_hold_at_most_the_transport_budget() -> TestResult {
         const CONNECTIONS: usize = 8;
         let budget = NonZeroBytes::mib(2);
         let tuning = Http2Config {
             transport_memory_budget: budget,
+            max_connections: NonZeroUsize::new(CONNECTIONS).ok_or("nonzero")?,
             ..Http2Config::default()
-        }
-        .fitted(NonZeroUsize::new(CONNECTIONS).ok_or("nonzero")?)?;
-        let window = tuning.receive_window.get().get();
-        assert_eq!(window, budget.as_u64() / CONNECTIONS as u64);
+        };
+        let ledger = budget_for(&tuning);
         let router = router().route(
             "/hold",
             post(|body: Body| async move {
@@ -1792,7 +1894,15 @@ mod tests {
                 std::future::pending::<&'static str>().await
             }),
         );
-        let (feed, task) = start_gated(router, Allow, tuning, Listener::Worker);
+        let (feed, task) = start_budgeted(
+            shared_routes(router),
+            Allow,
+            tuning,
+            Arc::clone(&ledger),
+            Listener::Worker,
+            SystemClock::new(),
+            None,
+        );
         let mut clients = Vec::new();
         for _ in 0..CONNECTIONS {
             let (mut sender, connection) = open(connect(&feed)?).await?;
@@ -1805,21 +1915,57 @@ mod tests {
             clients.push((taken, connection, response));
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
+        let granted = ledger.granted();
+        let chunk = SLOW_CHUNK as u64;
+        let mut held = 0;
         for (taken, connection, response) in clients {
-            let taken = taken.load(Ordering::Relaxed);
-            let chunk = SLOW_CHUNK as u64;
-            assert!(
-                (window..=window + chunk).contains(&taken),
-                "a stalled connection took {taken}B; its window is {window}B and one chunk may wait unsent"
-            );
+            held += taken.load(Ordering::Relaxed);
             assert!(!response.is_finished(), "the unread upload was answered");
             response.abort();
             connection.abort();
         }
         assert!(
-            window * CONNECTIONS as u64 <= budget.as_u64(),
-            "windows of {CONNECTIONS} connections exceed the {budget:?} budget"
+            granted <= budget.as_u64(),
+            "{granted}B granted exceed the {budget:?} budget"
         );
+        assert!(
+            (granted..=granted + CONNECTIONS as u64 * 2 * chunk).contains(&held),
+            "the stalled connections took {held}B; their windows total {granted}B and a client pulls up to one chunk to finish the window and one more to wait on"
+        );
+        drop(feed);
+        finished(task).await
+    }
+
+    /// A connection the transport budget cannot fund is closed unserved and counted as refused,
+    /// and the funded connection beside it is untouched.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_the_budget_cannot_fund_is_refused_and_counted() -> TestResult {
+        let tuning = Http2Config {
+            max_connections: NonZeroUsize::new(2).ok_or("nonzero")?,
+            transport_memory_budget: NonZeroBytes::new(gang_types::Bytes::new(65_535))
+                .ok_or("nonzero")?,
+            ..Http2Config::default()
+        };
+        let one_floor = Arc::new(TransportBudget::new(&tuning, NonZeroUsize::MIN)?);
+        let (sink, _observations) = ObservationSink::channel(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        let (feed, task) = start_budgeted(
+            shared_routes(router()),
+            Allow,
+            tuning,
+            one_floor,
+            Listener::Public,
+            SystemClock::new(),
+            Some(sink.clone()),
+        );
+        let (mut funded, funded_connection) = open(connect(&feed)?).await?;
+        assert_eq!(get_root(&mut funded).await?.0, StatusCode::OK);
+        let mut refused = connect(&feed)?;
+        let mut received = Vec::new();
+        refused.read_to_end(&mut received).await?;
+        assert!(received.is_empty(), "the refused connection was served");
+        assert_eq!(sink.connections().refused, 1);
+        assert_eq!(get_root(&mut funded).await?.0, StatusCode::OK);
+        funded_connection.abort();
         drop(feed);
         finished(task).await
     }

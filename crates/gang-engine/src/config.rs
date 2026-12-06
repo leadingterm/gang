@@ -241,7 +241,7 @@ impl EngineConfig {
                 required,
             });
         }
-        self.http2.fitted(self.http2.max_connections)?;
+        self.http2.fits(self.http2.max_connections)?;
         if let Some(url) = &self.worker_endpoint {
             if !matches!(url.scheme(), "grpc" | "grpcs") {
                 return Err(EngineConfigError::EndpointScheme {

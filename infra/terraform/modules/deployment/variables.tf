@@ -652,7 +652,7 @@ variable "http2_transport_memory_budget" {
   type        = string
   nullable    = false
   default     = "1GiB"
-  description = "Ceiling on unread request bytes the controller's HTTP/2 listeners hold across all connections, as a byte size such as \"1GiB\". The per-connection receive window is this budget divided by the connection caps (public plus worker), so raise it together with http2_max_connections. Keep it well below the controller task memory: it adds to the cache's 1GiB in-flight blob budget."
+  description = "Ceiling on the receive-window bytes the controller's HTTP/2 listeners grant to their connections together, as a byte size such as \"1GiB\". Each connection is granted its window from this budget when it opens (at least 64 KiB, so it must cover that for every connection the public and worker listeners can hold), so raise it together with http2_max_connections. Keep it well below the controller task memory: it adds to the cache's 1GiB in-flight blob budget."
 
   validation {
     condition     = can(regex("^[1-9][0-9]*(B|KiB|MiB|GiB|TiB)$", var.http2_transport_memory_budget))

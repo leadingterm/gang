@@ -85,6 +85,10 @@ async fn handoff_service<S: UploadSessionStore>(
             &tuning,
             crate::serve::Listener::Public,
             tuning.max_connections,
+            std::sync::Arc::new(
+                crate::transport::TransportBudget::new(&tuning, tuning.max_connections)
+                    .expect("the default budget funds the default listener"),
+            ),
             gang_clock::SystemClock::new(),
             shutdown,
         )
