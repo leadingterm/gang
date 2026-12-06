@@ -12,9 +12,13 @@ use gang_config::HistoryWindow;
 use gang_spi::{LearnedHistory, RecordKey, RecordKind};
 
 use crate::history::history_id;
-use crate::sketch::{LruMap, SAMPLER_GENERATION};
+use crate::sketch::LruMap;
 
 const FORMAT_VERSION: u32 = 1;
+
+/// Generation of persisted duration records; a mismatch discards stored duration history.
+/// Independent of the resource-history generation, which changes when CPU learning does.
+const DURATION_GENERATION: u32 = 2;
 
 impl Key {
     fn record_key(&self) -> RecordKey {
@@ -313,7 +317,7 @@ impl ActionDurations {
             if expires <= now.as_unix_millis() || settled.expected().is_none() {
                 continue;
             }
-            let body = encode_stored_duration(SAMPLER_GENERATION, window_ms, key, entry);
+            let body = encode_stored_duration(DURATION_GENERATION, window_ms, key, entry);
             into.push(LearnedHistory {
                 key: key.record_key(),
                 body,
@@ -335,7 +339,7 @@ impl ActionDurations {
                 continue;
             };
             if stored.version != FORMAT_VERSION
-                || stored.sampler_generation != SAMPLER_GENERATION
+                || stored.sampler_generation != DURATION_GENERATION
                 || stored.window_ms != window_ms
                 || stored.key.record_key() != record.key
                 || stored.entry.last_seen_ms.saturating_add(window_ms)
@@ -900,7 +904,7 @@ mod tests {
                 previous: Half::default(),
                 last_seen_ms: 1,
             };
-            record.body = encode_stored_duration(SAMPLER_GENERATION, 2 * HALF_DAY, &key, &entry);
+            record.body = encode_stored_duration(DURATION_GENERATION, 2 * HALF_DAY, &key, &entry);
         }
         restored.restore(at(2), &records);
         assert_eq!(
@@ -973,6 +977,32 @@ mod tests {
         corrupt[1].body = text.into_bytes();
         restored.restore(at(3), &corrupt);
         assert_eq!(restored.expected("", "new", at(3)), None);
+    }
+
+    #[test]
+    fn duration_records_restore_only_at_the_duration_generation() {
+        let mut h = history(4);
+        h.record("//pkg:a", "Rust", 42, at(1_000));
+        let mut records = Vec::new();
+        h.snapshot(at(2_000), &mut records);
+        assert!(!records.is_empty());
+        let restored_with = |generation: u32| {
+            let mut regenerated = records.clone();
+            for record in &mut regenerated {
+                let stored = decode_stored_duration(&record.body).expect("valid snapshot");
+                record.body = encode_stored_duration(
+                    generation,
+                    stored.window_ms,
+                    &stored.key,
+                    &stored.entry,
+                );
+            }
+            let mut restored = history(4);
+            restored.restore(at(2_000), &regenerated);
+            restored.expected("//pkg:a", "Rust", at(2_000))
+        };
+        assert_eq!(restored_with(2), Some(Duration::from_millis(42)));
+        assert_eq!(restored_with(3), None);
     }
 
     #[test]

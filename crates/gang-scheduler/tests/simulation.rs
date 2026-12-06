@@ -785,10 +785,10 @@ mod harness {
                 self.metrics.executed_ok += 1;
             }
             let usage = AttemptUsage {
-                peak_window_cpu_millicores: None,
+                sustained_cpu_millicores: None,
                 peak_memory: Some(Bytes::gib(peak_mem_gib)),
                 peak_disk: Some(Bytes::gib(peak_disk_gib)),
-                cpu_time: Duration::from_millis(self.rng.range_u64(500, 4_000)),
+                cpu_time: Some(Duration::from_millis(self.rng.range_u64(500, 4_000))),
                 wall_time: Duration::from_millis(self.rng.range_u64(500, 3_000)),
                 oom_kills,
             };
@@ -1761,10 +1761,10 @@ mod harness {
             AttemptPhase::Running => WorkerEvent::Executed(WorkerExecuted {
                 attempt_id,
                 usage: AttemptUsage {
-                    peak_window_cpu_millicores: None,
+                    sustained_cpu_millicores: None,
                     peak_memory: Some(Bytes::gib(1)),
                     peak_disk: Some(Bytes::gib(1)),
-                    cpu_time: Duration::from_secs(1),
+                    cpu_time: Some(Duration::from_secs(1)),
                     wall_time: Duration::from_secs(1),
                     oom_kills: 0,
                 },
@@ -2745,7 +2745,7 @@ mod harness {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: overrun.clone(),
                 usage: AttemptUsage {
-                    cpu_time: wasted,
+                    cpu_time: Some(wasted),
                     ..AttemptUsage::default()
                 },
                 kill: None,
@@ -3557,10 +3557,10 @@ mod harness {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: att2_id.clone(),
                 usage: AttemptUsage {
-                    peak_window_cpu_millicores: None,
+                    sustained_cpu_millicores: None,
                     peak_memory: Some(Bytes::gib(18)),
                     peak_disk: Some(Bytes::gib(2)),
-                    cpu_time: Duration::from_secs(2),
+                    cpu_time: Some(Duration::from_secs(2)),
                     wall_time: Duration::from_secs(2),
                     oom_kills: 1,
                 },
@@ -3895,10 +3895,10 @@ mod harness {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: att1.clone(),
                 usage: AttemptUsage {
-                    peak_window_cpu_millicores: None,
+                    sustained_cpu_millicores: None,
                     peak_memory: Some(Bytes::gib(10)),
                     peak_disk: Some(Bytes::gib(12)),
-                    cpu_time: Duration::from_secs(14),
+                    cpu_time: Some(Duration::from_secs(14)),
                     wall_time: Duration::from_millis(3_500),
                     oom_kills: 0,
                 },

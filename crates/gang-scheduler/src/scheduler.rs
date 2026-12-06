@@ -2230,10 +2230,10 @@ mod tests {
 
     fn ok_usage() -> AttemptUsage {
         AttemptUsage {
-            peak_window_cpu_millicores: None,
+            sustained_cpu_millicores: None,
             peak_memory: Some(Bytes::gib(1)),
             peak_disk: Some(Bytes::gib(1)),
-            cpu_time: Duration::from_secs(2),
+            cpu_time: Some(Duration::from_secs(2)),
             wall_time: Duration::from_secs(2),
             oom_kills: 0,
         }
@@ -2354,7 +2354,7 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id,
                 usage: AttemptUsage {
-                    cpu_time: Duration::from_secs(40),
+                    cpu_time: Some(Duration::from_secs(40)),
                     wall_time: Duration::from_secs(3),
                     ..AttemptUsage::default()
                 },
@@ -2368,7 +2368,10 @@ mod tests {
         assert_eq!(op.reservation.cpu_millicores, 4_000);
         assert_eq!(op.reservation.memory, Bytes::gib(16));
         let learned = op.learned_reservation.expect("larger learned demand");
-        assert_eq!(learned.cpu_millicores, 16_000);
+        // 40 s of CPU over 3 s is a 13333m average; its bucket midpoint with 20% headroom is
+        // 14805m, still far above the 4000m memory fleet, so the demand needs the CPU fleet's
+        // cores and the memory fleet's 16 GiB and is not jointly placeable.
+        assert_eq!(learned.cpu_millicores, 14_805);
         assert_eq!(learned.memory, Bytes::gib(16));
         assert_eq!(
             sched.profiles.get(&sibling).expect("profile").fitted_fleet,
@@ -2459,9 +2462,9 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id,
                 usage: AttemptUsage {
-                    cpu_time: Duration::from_secs(25),
+                    cpu_time: Some(Duration::from_secs(25)),
                     wall_time: Duration::from_secs(10),
-                    peak_window_cpu_millicores: Some(15_000),
+                    sustained_cpu_millicores: Some(2_000),
                     peak_memory: Some(Bytes::gib(6)),
                     ..AttemptUsage::default()
                 },
@@ -4740,5 +4743,258 @@ mod tests {
         sched.on_timer(now(24), &mut out);
         assert!(sched.operations().get(op).is_none());
         assert!(sched.queue().is_empty());
+    }
+
+    /// Scheduler with empty learned history, as after a sampler-generation bump, using the
+    /// shipped cold-start defaults and one large worker.
+    fn cold_history_scheduler() -> (Scheduler, WorkerKey) {
+        let catalog =
+            FleetCatalog::try_new(vec![fleet_props("small", 512, None)]).expect("catalog");
+        let policy = SchedulerPolicy {
+            expected_gang_version: "0.3.9".to_owned(),
+            ..SchedulerPolicy::default()
+        };
+        let mut sched = make_scheduler(&catalog, policy);
+        let mut reg = worker_reg("small", "i-cold", 1, 8_000, 512, 4_000);
+        reg.ceilings.cpu_millicores = 8_000;
+        let worker = sched
+            .register(now(1), reg, &mut Effects::new())
+            .expect("worker");
+        (sched, worker)
+    }
+
+    /// 3000m sustained with 20% headroom. The 3000m bucket midpoint (3083m) exceeds the exact
+    /// maximum, so the exact-max cap makes the result exact.
+    const COLD_LEARNED_MILLICORES: u64 = 3_600;
+
+    /// Runs one attempt of `request` to completion with a 500m lifetime average and a 3000m
+    /// sustained window, returning the CPU reserved for it.
+    fn run_cold_attempt(
+        sched: &mut Scheduler,
+        worker: WorkerKey,
+        request: AdmissionRequest,
+        at: u64,
+    ) -> u64 {
+        let usage = AttemptUsage {
+            cpu_time: Some(Duration::from_secs(5)),
+            wall_time: Duration::from_secs(10),
+            sustained_cpu_millicores: Some(3_000),
+            peak_memory: Some(Bytes::gib(1)),
+            peak_disk: Some(Bytes::gib(1)),
+            oom_kills: 0,
+        };
+        run_cold_attempt_with(sched, worker, request, at, usage)
+    }
+
+    /// Runs one attempt of `request` to completion reporting `usage`, returning the CPU reserved
+    /// for it.
+    fn run_cold_attempt_with(
+        sched: &mut Scheduler,
+        worker: WorkerKey,
+        request: AdmissionRequest,
+        at: u64,
+        usage: AttemptUsage,
+    ) -> u64 {
+        let mut out = Effects::new();
+        sched.execute(now(at), request, &mut out).expect("execute");
+        let (_, attempt, attempt_id, _) = extract_assign(&out).expect("assigned");
+        let reserved = sched
+            .attempts()
+            .get(attempt)
+            .expect("attempt")
+            .reservation
+            .cpu_millicores;
+        sched.on_worker(
+            now(at + 1),
+            worker,
+            WorkerEvent::Accept {
+                attempt_id: attempt_id.clone(),
+            },
+            &mut out,
+        );
+        sched.on_worker(
+            now(at + 2),
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id: attempt_id.clone(),
+                usage,
+                kill: None,
+                side_channel_memory_failure: false,
+                deadline_exceeded: false,
+            }),
+            &mut out,
+        );
+        sched.on_worker(
+            now(at + 3),
+            worker,
+            WorkerEvent::Completed(WorkerCompleted {
+                attempt_id,
+                status: CompletionStatus::Ok,
+                execution_timestamps: Some((now(at + 1).wall, now(at + 2).wall)),
+            }),
+            &mut out,
+        );
+        reserved
+    }
+
+    #[test]
+    fn cold_history_converges_after_one_completed_attempt_for_a_named_target() {
+        let (mut sched, worker) = cold_history_scheduler();
+        let mut reserved = Vec::new();
+        for attempt in 0..4_u64 {
+            let name = format!("operations/named-{attempt}");
+            let request = exec_req(&name, name.as_bytes(), 100);
+            reserved.push(run_cold_attempt(
+                &mut sched,
+                worker,
+                request,
+                10 + attempt * 10,
+            ));
+        }
+        assert_eq!(
+            reserved[0], 250,
+            "no history and no floor reserves cold_start"
+        );
+        for later in &reserved[1..] {
+            assert_eq!(
+                *later, COLD_LEARNED_MILLICORES,
+                "learned from one completed attempt: {reserved:?}"
+            );
+        }
+    }
+
+    /// Production evidence: `//bazel/check:workspace_source_test` runs 6-10 s with a one-second
+    /// 15-core start burst and carried a learned reservation of 13,984m on a 15-core worker.
+    #[test]
+    fn short_attempt_with_a_start_burst_learns_its_whole_run_average() {
+        // 13 s of CPU over 8 s of wall time is a 1625m whole-run average. It falls in the
+        // [1414, 1681) bucket, whose geometric midpoint is 1541m (below the 1625m exact maximum,
+        // so uncapped); with 20% headroom (rounded up) the learned reservation is exactly 1850m.
+        // Main learned the bucket upper edge (1681m) capped by the 1625m maximum, so 1950m with
+        // headroom; this scenario's value differs from that and so discriminates the midpoint.
+        const EXPECTED_MILLICORES: u64 = 1_850;
+        // The worker reports no sustained peak for an attempt shorter than the window, and a
+        // legacy v0.4.10 report (field 6 only) parses to the same absent value (see
+        // `legacy_report_carries_only_the_lifetime_average_into_learning`).
+        let (mut sched, worker) = cold_history_scheduler();
+        let reserved: Vec<u64> = (0..5_u64)
+            .map(|attempt| {
+                let mut request = exec_req(
+                    &format!("operations/workspace-source-{attempt}"),
+                    format!("workspace-source-{attempt}").as_bytes(),
+                    100,
+                );
+                request.target = Some(
+                    TargetLabel::try_new("//bazel/check:workspace_source_test").expect("target"),
+                );
+                request.mnemonic = Some(Mnemonic::try_new("TestRunner").expect("mnemonic"));
+                let usage = AttemptUsage {
+                    cpu_time: Some(Duration::from_secs(13)),
+                    wall_time: Duration::from_secs(8),
+                    sustained_cpu_millicores: None,
+                    peak_memory: Some(Bytes::gib(1)),
+                    peak_disk: Some(Bytes::gib(1)),
+                    oom_kills: 0,
+                };
+                run_cold_attempt_with(&mut sched, worker, request, 10 + attempt * 10, usage)
+            })
+            .collect();
+        for later in &reserved[1..] {
+            assert_eq!(
+                *later, EXPECTED_MILLICORES,
+                "learned reservation: {reserved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_history_keeps_the_client_floor_until_learned() {
+        let (mut sched, worker) = cold_history_scheduler();
+        let mut request = exec_req("operations/floored", b"floored", 100);
+        request
+            .platform_properties
+            .insert(property::CPU_MILLICORES.to_owned(), "1000".to_owned());
+        assert_eq!(run_cold_attempt(&mut sched, worker, request, 10), 1_000);
+    }
+
+    #[test]
+    fn cold_command_digest_converges_after_the_second_completed_attempt() {
+        let (mut sched, worker) = cold_history_scheduler();
+        let reserved: Vec<u64> = (0..4_u64)
+            .map(|attempt| {
+                let name = format!("operations/command-{attempt}");
+                let mut request = exec_req(&name, name.as_bytes(), 100);
+                request.target = None;
+                request.mnemonic = None;
+                request.command_digest = "shared-command".to_owned();
+                run_cold_attempt(&mut sched, worker, request, 10 + attempt * 10)
+            })
+            .collect();
+        assert_eq!(
+            &reserved[..2],
+            &[250, 250],
+            "command probation keeps the key cold through its first completion: {reserved:?}"
+        );
+        for later in &reserved[2..] {
+            assert_eq!(
+                *later, COLD_LEARNED_MILLICORES,
+                "learned after the second completed attempt: {reserved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_actions_without_floors_are_reclaimed_beyond_their_reservations() {
+        let (mut sched, worker) = cold_history_scheduler();
+        let mut out = Effects::new();
+        let submit = |sched: &mut Scheduler, out: &mut Effects, first: usize, last: usize| {
+            for index in first..last {
+                let name = format!("operations/cold-{index}");
+                let key = sched
+                    .execute(now(2), exec_req(&name, name.as_bytes(), 100), out)
+                    .expect("execute");
+                assert_eq!(
+                    sched.operations().get(key).expect("operation").stage,
+                    OperationStage::Running,
+                    "cold action {index} must dispatch"
+                );
+            }
+        };
+        submit(&mut sched, &mut out, 0, 20);
+        let seq = sched
+            .workers()
+            .get(worker)
+            .expect("worker")
+            .last_assigned_seq;
+        sched.on_worker(
+            now(3),
+            worker,
+            WorkerEvent::KeepAlive {
+                cache: None,
+                memory_capacity: None,
+                inflight: Vec::new(),
+                load: Some(crate::workers::WorkerLoadSnapshot {
+                    non_guaranteed_observed_cpu_millicores: 1_000,
+                    observed_cpu_millicores: 1_000,
+                    cpu_psi_percent: 0,
+                    cpu_saturated: false,
+                    reclaimable_cpu_millicores: 5_800,
+                    sample_seq: 1,
+                    observed_assign_seq: seq,
+                    higher_tier_cpu: None,
+                }),
+            },
+            &mut out,
+        );
+        submit(&mut sched, &mut out, 20, 40);
+        let worker = sched.workers().get(worker).expect("worker");
+        assert_eq!(worker.inflight_attempts, 40);
+        assert_eq!(worker.guaranteed_cpu_millicores(), 0);
+        assert!(
+            worker.ledger.reserved().cpu_millicores > worker.ledger.capacity().cpu_millicores,
+            "reservations {} must exceed the {} physical millicores",
+            worker.ledger.reserved().cpu_millicores,
+            worker.ledger.capacity().cpu_millicores
+        );
     }
 }
