@@ -801,12 +801,13 @@ impl Scheduler {
             Disconnect::Fault => self.attempts.on_worker_lost(
                 worker,
                 self.policy.actions.max_worker_loss_retries,
+                now,
                 &mut self.operations,
                 &mut self.queue,
             ),
             Disconnect::BackfillFence => {
                 self.attempts
-                    .on_worker_fenced(worker, &mut self.operations, &mut self.queue)
+                    .on_worker_fenced(worker, now, &mut self.operations, &mut self.queue)
             }
         };
         for attempt_key in loss.removed_attempts {
@@ -1252,6 +1253,7 @@ impl Scheduler {
         match self.attempts.on_decline(
             attempt_id,
             reason,
+            now,
             &mut self.operations,
             &mut self.queue,
             &mut self.workers,
@@ -1748,7 +1750,7 @@ impl Scheduler {
             );
             let _ = self
                 .operations
-                .requeue(assignment.operation, &mut self.queue);
+                .requeue(assignment.operation, now, &mut self.queue);
             return false;
         };
 

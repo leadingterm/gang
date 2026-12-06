@@ -26,10 +26,10 @@ use gang_reapi::google::rpc::Code as RpcCode;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
 use gang_scheduler::{
-    AdmissionError, AdmissionRequest, AdmitError, CapacityError, Census, CompletedObservation,
-    CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError,
-    KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason, Scheduler,
-    SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
+    AdmissionError, AdmissionRequest, AdmitError, AttemptKey, CapacityError, Census,
+    CompletedObservation, CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit,
+    HandOffError, KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason,
+    Scheduler, SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
@@ -38,8 +38,8 @@ use gang_spi::{
     RecordVersion, Rejection, SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval,
 };
 use gang_types::{
-    ActionResources, AttemptId, Bytes, CpuWeight, Digest, Ec2InstanceArn, Identity, InstanceId,
-    NonZeroDuration, OperationId, OperationName, WorkerId,
+    ActionResources, AttemptId, Bytes, CpuWeight, Digest, Ec2InstanceArn, FleetProperties,
+    Identity, InstanceId, NonZeroDuration, OperationId, OperationName, WorkerId,
 };
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
@@ -47,6 +47,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::controller::LearnedSlot;
 use crate::handoff::HandOff;
+use crate::queue_metrics::{QueueMetrics, SAMPLE_INTERVAL};
 use crate::retention::RetainedOperations;
 use crate::worker_service::worker_failure_rpc_code;
 
@@ -609,7 +610,6 @@ struct OperationShellMeta {
     inline: Option<InlineActionPayload>,
     timeout: Option<Duration>,
     attribution: Option<OperationAttribution>,
-    last_queued_at: Timestamp,
 }
 
 /// Context queued alongside `Effect::AuditGateTier` during an `Execute` admission step.
@@ -754,6 +754,8 @@ struct ControllerActor<C> {
     backfill_head_wait: Histogram<f64>,
     backfill_head_overrun: Histogram<f64>,
     next_headroom_sample: Option<Tick>,
+    queue_metrics: QueueMetrics,
+    next_queue_sample: Option<Tick>,
     effect_scratch: Effects,
     terminal_cleanup: Vec<OperationKey>,
     terminal_operations: RetainedOperations,
@@ -802,6 +804,15 @@ impl<C: Clock> ControllerActor<C> {
         inboxes: ActorInboxes,
     ) -> Self {
         let meter = opentelemetry::global::meter("gang.scheduler");
+        let queue_metrics = QueueMetrics::new(
+            &meter,
+            scheduler
+                .capacity()
+                .current()
+                .fleets()
+                .iter()
+                .map(FleetProperties::name),
+        );
         let actions = &scheduler.policy().actions;
         let terminal_operations = RetainedOperations::new(
             actions.retained_operations_memory_budget.get().as_usize(),
@@ -867,6 +878,8 @@ impl<C: Clock> ControllerActor<C> {
                 .with_unit("s")
                 .build(),
             next_headroom_sample: None,
+            queue_metrics,
+            next_queue_sample: None,
             effect_scratch: Effects::with_capacity(64),
             terminal_cleanup: Vec::new(),
             terminal_operations,
@@ -885,6 +898,7 @@ impl<C: Clock> ControllerActor<C> {
 
     async fn run_loop(&mut self) {
         self.record_headroom_metrics(self.clock.monotonic());
+        self.sample_queue_metrics(self.clock.monotonic());
         while !(self.control_closed && self.worker_closed && self.client_closed) {
             if self.run_iteration().await {
                 break;
@@ -897,6 +911,7 @@ impl<C: Clock> ControllerActor<C> {
             self.scheduler.next_deadline(),
             self.terminal_operations.next_expiry(),
             self.next_headroom_sample,
+            self.next_queue_sample,
         ]
         .into_iter()
         .flatten()
@@ -964,6 +979,12 @@ impl<C: Clock> ControllerActor<C> {
             .is_some_and(|deadline| deadline <= now.tick)
         {
             self.record_headroom_metrics(now.tick);
+        }
+        if self
+            .next_queue_sample
+            .is_some_and(|deadline| deadline <= now.tick)
+        {
+            self.sample_queue_metrics(now.tick);
         }
     }
 
@@ -1583,7 +1604,6 @@ impl<C: Clock> ControllerActor<C> {
                                     origin,
                                     inline,
                                     timeout,
-                                    last_queued_at: op.queued_since.wall,
                                     attribution: Some(OperationAttribution {
                                         name: op_name.clone(),
                                         action_digest,
@@ -1740,11 +1760,14 @@ impl<C: Clock> ControllerActor<C> {
             .pending_completion
             .as_ref()
             .and_then(|payload| payload.input_fetch);
-        let times = completion_phases(
-            started_at,
+        let times = attempt.with_queue_phases(
+            completion_phases(
+                started_at,
+                now.wall,
+                completed.execution_timestamps,
+                input_fetch,
+            ),
             now.wall,
-            completed.execution_timestamps,
-            input_fetch,
         );
         let outcome = completion_outcome(&completed.status, self.pending_completion.as_ref());
         self.record_attempt(
@@ -1762,11 +1785,11 @@ impl<C: Clock> ControllerActor<C> {
         );
     }
 
-    fn record_attempt(&mut self, operation: OperationKey, mut attempt: AttemptAttribution) {
-        let Some((attribution, queued_at)) = self
+    fn record_attempt(&mut self, operation: OperationKey, attempt: AttemptAttribution) {
+        let Some(attribution) = self
             .op_meta
             .get_mut(&operation)
-            .and_then(|meta| Some((meta.attribution.as_mut()?, meta.last_queued_at)))
+            .and_then(|meta| meta.attribution.as_mut())
         else {
             if let Some(attribution) = self.terminal_operations.attribution_mut(operation) {
                 merge_attempt_telemetry(attribution, &attempt);
@@ -1775,10 +1798,6 @@ impl<C: Clock> ControllerActor<C> {
         };
         if merge_attempt_telemetry(attribution, &attempt) {
             return;
-        }
-        if queued_at <= attempt.dispatched_at {
-            attempt.times.queued = Phase::reported(queued_at, attempt.dispatched_at);
-            attempt.times.whole = Phase::reported(queued_at, attempt.finished_at);
         }
         let limit = usize::try_from(self.scheduler.policy().actions.max_job_retries.get())
             .unwrap_or(usize::MAX)
@@ -1866,10 +1885,32 @@ impl<C: Clock> ControllerActor<C> {
         self.next_headroom_sample = active.then(|| now + HEADROOM_SAMPLE_INTERVAL);
     }
 
+    fn sample_queue_metrics(&mut self, now: Tick) {
+        self.queue_metrics.sample(&self.scheduler);
+        self.next_queue_sample = Some(now + SAMPLE_INTERVAL);
+    }
+
+    /// Records the wait that ends with this assignment, measured from the queue entry the
+    /// attempt was dispatched from.
+    fn record_queue_wait(&self, now: Now, worker: WorkerKey, attempt: AttemptKey, priority: i32) {
+        let (Some(worker), Some(attempt)) = (
+            self.scheduler.workers().get(worker),
+            self.scheduler.attempts().get(attempt),
+        ) else {
+            return;
+        };
+        self.queue_metrics.record_wait(
+            worker.fleet,
+            gang_scheduler::PriorityTier::from_priority(priority),
+            now.tick.saturating_duration_since(attempt.queued_at.tick),
+        );
+    }
+
     fn apply_effect(&mut self, now: Now, effect: Effect) {
         match effect {
             Effect::AssignWorker {
                 worker,
+                attempt,
                 attempt_id,
                 operation,
                 cpu_weight,
@@ -1884,6 +1925,7 @@ impl<C: Clock> ControllerActor<C> {
                 if let Some(fill) = backfill {
                     self.record_backfill_assignment(fill);
                 }
+                self.record_queue_wait(now, worker, attempt, priority);
                 if let Some(assign) = self.build_assign(
                     &attempt_id,
                     operation,
@@ -2111,11 +2153,6 @@ impl<C: Clock> ControllerActor<C> {
                 }
             }
         } else if let Some(tx) = self.op_watches.get(&operation) {
-            if event.enters_queue()
-                && let Some(meta) = self.op_meta.get_mut(&operation)
-            {
-                meta.last_queued_at = now.wall;
-            }
             let current = tx.borrow();
             if current.update == event {
                 return;
@@ -2284,6 +2321,9 @@ mod tests {
     };
     use opentelemetry::metrics::SyncInstrument;
 
+    use crate::queue_metrics::probe::{Probe, Waits};
+    use gang_scheduler::{HigherTierCpuLoad, TierCpuLoad, WorkerLoadSnapshot};
+
     fn actor() -> (
         ControllerActor<TestClock>,
         mpsc::Sender<ControlMsg>,
@@ -2302,19 +2342,37 @@ mod tests {
         mpsc::Sender<ControlMsg>,
         mpsc::Sender<WorkerMsg>,
     ) {
-        let catalog = FleetCatalog::try_new(vec![FleetProperties::new(
-            &FleetName::try_new("small").expect("fleet"),
-            Isa::X86_64,
-            &"bwrap",
-            &"host:test".parse().expect("environment"),
-            Resources {
-                vcpus: 8,
-                memory: Bytes::gib(8),
-                disk: Bytes::gib(100),
-            },
-            &FleetActionPolicy::default(),
-            std::iter::empty(),
-        )])
+        actor_with_fleets(policy, &[("small", Isa::X86_64)])
+    }
+
+    fn actor_with_fleets(
+        policy: SchedulerPolicy,
+        fleets: &[(&str, Isa)],
+    ) -> (
+        ControllerActor<TestClock>,
+        mpsc::Sender<ControlMsg>,
+        mpsc::Sender<WorkerMsg>,
+    ) {
+        let catalog = FleetCatalog::try_new(
+            fleets
+                .iter()
+                .map(|(name, isa)| {
+                    FleetProperties::new(
+                        &FleetName::try_new(*name).expect("fleet"),
+                        *isa,
+                        &"bwrap",
+                        &"host:test".parse().expect("environment"),
+                        Resources {
+                            vcpus: 8,
+                            memory: Bytes::gib(8),
+                            disk: Bytes::gib(100),
+                        },
+                        &FleetActionPolicy::default(),
+                        std::iter::empty(),
+                    )
+                })
+                .collect(),
+        )
         .expect("catalog");
         let learned =
             Learned::new(&policy.actions, &policy.scaling, catalog.len()).expect("learned");
@@ -3026,9 +3084,19 @@ mod tests {
         single_use: bool,
         max_inflight: Option<std::num::NonZeroU32>,
     ) -> RegisteredWorker {
+        register_instance(actor, "i-fair", generation, single_use, max_inflight)
+    }
+
+    fn register_instance(
+        actor: &mut ControllerActor<TestClock>,
+        instance: &str,
+        generation: u8,
+        single_use: bool,
+        max_inflight: Option<std::num::NonZeroU32>,
+    ) -> RegisteredWorker {
         let mut registration = registration(
             actor,
-            InstanceId::try_new("i-fair").expect("instance"),
+            InstanceId::try_new(instance).expect("instance"),
             generation,
         );
         registration.max_inflight = max_inflight;
@@ -3108,12 +3176,224 @@ mod tests {
         );
     }
 
+    fn probed(actor: &mut ControllerActor<TestClock>) -> Probe {
+        let (probe, metrics) = Probe::new(
+            actor
+                .scheduler
+                .capacity()
+                .current()
+                .fleets()
+                .iter()
+                .map(FleetProperties::name),
+        );
+        actor.queue_metrics = metrics;
+        probe
+    }
+
+    fn depth(probe: &Probe, fleet: &str, tier: &str) -> Option<u64> {
+        probe.gauge(
+            "gang.scheduler.queue.depth",
+            &[("fleet", fleet), ("tier", tier)],
+        )
+    }
+
+    fn cpu(probe: &Probe, metric: &str) -> Option<u64> {
+        probe.gauge(
+            &format!("gang.scheduler.cpu.{metric}"),
+            &[("fleet", "small")],
+        )
+    }
+
+    fn queue_waits(probe: &Probe, fleet: &str, tier: &str) -> Option<Waits> {
+        probe.waits(
+            "gang.scheduler.queue.wait",
+            &[("fleet", fleet), ("tier", tier)],
+        )
+    }
+
+    fn execute_on(
+        actor: &mut ControllerActor<TestClock>,
+        name: &str,
+        priority: i32,
+        isa: Isa,
+    ) -> OperationWatch {
+        let mut spec = execute_spec(name, priority);
+        spec.request
+            .platform_properties
+            .insert(property::ISA.to_owned(), isa.to_string());
+        submit(actor, spec).expect("admitted")
+    }
+
+    fn keep_alive(
+        actor: &mut ControllerActor<TestClock>,
+        worker: &RegisteredWorker,
+        load: Option<WorkerLoadSnapshot>,
+    ) {
+        actor.handle_worker_msg(WorkerMsg::Event {
+            worker: worker.key,
+            event: WorkerEvent::KeepAlive {
+                cache: None,
+                memory_capacity: None,
+                load,
+                inflight: Vec::new(),
+            },
+            completion: None,
+        });
+    }
+
+    fn load(pool: u64, higher_tiers: Option<[u64; 2]>) -> WorkerLoadSnapshot {
+        let tier = |observed_millicores| TierCpuLoad {
+            observed_millicores,
+            saturated: false,
+            elastic_millicores: 0,
+            cpu_psi_percent: None,
+        };
+        WorkerLoadSnapshot {
+            observed_cpu_millicores: pool,
+            non_guaranteed_observed_cpu_millicores: pool,
+            cpu_psi_percent: 0,
+            cpu_saturated: false,
+            reclaimable_cpu_millicores: 0,
+            sample_seq: 1,
+            observed_assign_seq: 0,
+            higher_tier_cpu: higher_tiers
+                .map(|[gate, interactive]| HigherTierCpuLoad::new(tier(gate), tier(interactive))),
+        }
+    }
+
+    #[test]
+    fn queue_depth_reports_every_fleet_and_tier_and_drops_on_assignment() {
+        let (mut actor, _control_tx, _worker_tx) = actor_with_fleets(
+            SchedulerPolicy::default(),
+            &[("small", Isa::X86_64), ("arm", Isa::Aarch64)],
+        );
+        let probe = probed(&mut actor);
+        let _queued = [
+            execute_on(&mut actor, "operations/gate", 200, Isa::X86_64),
+            execute_on(&mut actor, "operations/background-1", 0, Isa::X86_64),
+            execute_on(&mut actor, "operations/background-2", 0, Isa::X86_64),
+            execute_on(&mut actor, "operations/interactive", 100, Isa::Aarch64),
+        ];
+        actor.sample_queue_metrics(actor.clock.monotonic());
+        for (fleet, tier, expected) in [
+            ("small", "gate", 1),
+            ("small", "interactive", 0),
+            ("small", "background", 2),
+            ("arm", "gate", 0),
+            ("arm", "interactive", 1),
+            ("arm", "background", 0),
+        ] {
+            assert_eq!(depth(&probe, fleet, tier), Some(expected), "{fleet}/{tier}");
+        }
+
+        // The harness dispatches two actions per pass, highest priority first.
+        let _worker = register_worker(&mut actor, 1);
+        actor.sample_queue_metrics(actor.clock.monotonic());
+        for (tier, expected) in [("gate", 0), ("interactive", 0), ("background", 1)] {
+            assert_eq!(depth(&probe, "small", tier), Some(expected), "small/{tier}");
+        }
+        assert_eq!(depth(&probe, "arm", "interactive"), Some(1));
+    }
+
+    #[test]
+    fn queue_gauges_are_sampled_on_the_metrics_interval() {
+        let (mut actor, _control_tx, _worker_tx) = actor_with_policy(SchedulerPolicy::default());
+        let probe = probed(&mut actor);
+        actor.sample_queue_metrics(actor.clock.monotonic());
+        assert_eq!(depth(&probe, "small", "gate"), Some(0));
+
+        let _queued = try_execute(&mut actor, "operations/gate", 200).expect("admitted");
+        assert_eq!(
+            depth(&probe, "small", "gate"),
+            Some(0),
+            "gauges change only at samples"
+        );
+        let clock = Arc::clone(&actor.clock);
+        let mut context = Context::from_waker(Waker::noop());
+        let mut iteration = std::pin::pin!(actor.run_iteration());
+        assert!(iteration.as_mut().poll(&mut context).is_pending());
+        clock.advance(crate::queue_metrics::SAMPLE_INTERVAL);
+        assert_eq!(iteration.as_mut().poll(&mut context), Poll::Ready(false));
+        assert_eq!(depth(&probe, "small", "gate"), Some(1));
+    }
+
+    #[test]
+    fn queue_wait_is_measured_from_the_latest_queue_entry() {
+        let (mut actor, _control_tx, _worker_tx) = actor_with_policy(SchedulerPolicy {
+            worker_timeout: Duration::from_mins(1),
+            ..SchedulerPolicy::default()
+        });
+        let probe = probed(&mut actor);
+        let _queued = try_execute(&mut actor, "operations/gate", 200).expect("admitted");
+        actor.clock.advance(Duration::from_secs(15));
+        let lost = register_instance(&mut actor, "i-first", 1, false, None);
+        assert_eq!(
+            queue_waits(&probe, "small", "gate"),
+            Some(Waits {
+                count: 1,
+                sum: 15.0
+            })
+        );
+
+        actor.handle_worker_msg(WorkerMsg::Lost { worker: lost.key });
+        actor.clock.advance(Duration::from_secs(7));
+        let _replacement = register_instance(&mut actor, "i-second", 2, false, None);
+        assert_eq!(
+            queue_waits(&probe, "small", "gate"),
+            Some(Waits { count: 1, sum: 7.0 }),
+            "the retry waited from its requeue, not from first submission"
+        );
+        assert_eq!(queue_waits(&probe, "small", "background"), None);
+    }
+
+    #[test]
+    fn fleet_cpu_gauges_sum_reservations_samples_and_live_capacity() {
+        let (mut actor, _control_tx, _worker_tx) = actor_with_policy(SchedulerPolicy {
+            worker_timeout: Duration::from_mins(1),
+            ..SchedulerPolicy::default()
+        });
+        let probe = probed(&mut actor);
+        let _queued = ["2000", "1000"].map(|millicores| {
+            let mut spec = execute_spec(&format!("operations/cpu-{millicores}"), 0);
+            spec.request
+                .platform_properties
+                .insert(property::CPU_MILLICORES.to_owned(), millicores.to_owned());
+            submit(&mut actor, spec).expect("admitted")
+        });
+        let first = register_instance(&mut actor, "i-first", 1, false, None);
+        let second = register_instance(&mut actor, "i-second", 2, false, None);
+        keep_alive(&mut actor, &first, Some(load(2_000, Some([700, 800]))));
+        keep_alive(&mut actor, &second, Some(load(500, None)));
+        actor.sample_queue_metrics(actor.clock.monotonic());
+        assert_eq!(cpu(&probe, "reserved"), Some(3_000));
+        assert_eq!(
+            cpu(&probe, "observed"),
+            Some(2_500),
+            "pool readings, not a sum over tiers"
+        );
+        assert_eq!(cpu(&probe, "capacity"), Some(16_000));
+
+        actor.clock.advance(Duration::from_secs(40));
+        keep_alive(&mut actor, &first, None);
+        actor.clock.advance(Duration::from_secs(40));
+        actor.advance_due_timers(actor.now());
+        actor.sample_queue_metrics(actor.clock.monotonic());
+        assert_eq!(
+            cpu(&probe, "capacity"),
+            Some(8_000),
+            "the silent worker timed out"
+        );
+        assert_eq!(cpu(&probe, "observed"), Some(0), "no load sample remains");
+        assert_eq!(cpu(&probe, "reserved"), Some(3_000));
+    }
+
     #[test]
     fn attribution_starts_the_next_queue_phase_at_preemption_requeue() {
         let (mut actor, _control_tx, _worker_tx) = actor_with_policy(SchedulerPolicy {
             worker_timeout: Duration::from_mins(1),
             ..SchedulerPolicy::default()
         });
+        let probe = probed(&mut actor);
         let mut worker = register_worker(&mut actor, 1);
         seed_backfill_durations(&mut actor);
 
@@ -3172,6 +3452,11 @@ mod tests {
             CompletionStatus::Ok,
         );
 
+        assert_eq!(
+            queue_waits(&probe, "small", "interactive"),
+            Some(Waits { count: 2, sum: 3.0 }),
+            "the first assignment waited nothing and the retry waited from the preemption requeue"
+        );
         let attempts = &attribution(&actor, fill.name())
             .expect("attribution")
             .attempts;

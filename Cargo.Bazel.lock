@@ -1,5 +1,5 @@
 {
-  "checksum": "879e88c2a9708e293b878ae2b0cdd99131c83824b2073498d95a679a8b2b53fd",
+  "checksum": "78e8c7c640bd8d03effd35d42c3f1a9e409dde7936b4dd60df9bacd0eb8c611f",
   "crates": {
     "adler2 2.0.1": {
       "name": "adler2",
@@ -11290,6 +11290,10 @@
             {
               "id": "rustls 0.23.46",
               "target": "rustls"
+            },
+            {
+              "id": "serde_json 1.0.154",
+              "target": "serde_json"
             },
             {
               "id": "tempfile 3.27.0",

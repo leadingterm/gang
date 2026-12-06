@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
 use gang_config::ActionsConfig;
-use gang_spi::{AttemptAttribution, AttemptOutcome, ExecutionTimes};
+use gang_spi::{AttemptAttribution, AttemptOutcome, ExecutionTimes, Phase};
 use gang_types::{
     ActionResources, AttemptId, Bytes, Digest, NonZeroBytes, OperationName, WorkerId,
 };
@@ -289,6 +289,9 @@ pub struct Attempt {
     pub phase: AttemptPhase,
     /// Monotonic and wall-clock time when the attempt was dispatched.
     pub dispatched_at: Now,
+    /// Queue entry this attempt was dispatched from, captured at dispatch so a later requeue of
+    /// the operation does not move it.
+    pub queued_at: Now,
     /// Monotonic deadline for receiving `Accept`/`Decline`.
     pub ack_deadline: Tick,
     /// Monotonic deadline for execution, replaced by the completion deadline at `Executed`.
@@ -324,6 +327,21 @@ pub struct AttemptUsageUpdate {
 }
 
 impl Attempt {
+    /// Fills the queue and whole-attempt phases of `times` from this attempt's own queue entry.
+    #[must_use]
+    pub fn with_queue_phases(
+        &self,
+        mut times: ExecutionTimes,
+        finished_at: Timestamp,
+    ) -> ExecutionTimes {
+        let queued_at = self.queued_at.wall;
+        if queued_at <= self.dispatched_at.wall {
+            times.queued = Phase::reported(queued_at, self.dispatched_at.wall);
+            times.whole = Phase::reported(queued_at, finished_at);
+        }
+        times
+    }
+
     /// Returns `true` while this attempt still owns the operation's lifecycle outcome.
     #[must_use]
     pub const fn owns_operation(&self) -> bool {
@@ -621,7 +639,7 @@ impl Attempts {
                 dispatched_at: attempt.dispatched_at.wall,
                 accepted_at: attempt.accepted_at.map(|accepted| accepted.wall),
                 finished_at,
-                times: ExecutionTimes::default(),
+                times: attempt.with_queue_phases(ExecutionTimes::default(), finished_at),
                 outcome,
                 input_fetch: None,
             },
@@ -763,6 +781,7 @@ impl Attempts {
             },
             phase: AttemptPhase::Offered,
             dispatched_at: now,
+            queued_at: assignment.queued_at,
             ack_deadline: now.tick + ack_timeout,
             attempt_deadline: now.tick + attempt_budget,
             deadline_wall: now.wall + attempt_budget,
@@ -837,6 +856,7 @@ impl Attempts {
         &mut self,
         attempt_id: &AttemptId,
         reason: DeclineReason,
+        now: Now,
         operations: &mut Operations,
         queue: &mut OperationQueue,
         workers: &mut WorkerRegistry,
@@ -872,7 +892,7 @@ impl Attempts {
             false
         };
 
-        let requeued = attempt.owns_operation && operations.requeue(attempt.operation, queue);
+        let requeued = attempt.owns_operation && operations.requeue(attempt.operation, now, queue);
         if requeued {
             DeclineOutcome::Requeued {
                 attempt_key: key,
@@ -977,6 +997,7 @@ impl Attempts {
         let escalation = apply_escalation(
             operation,
             evaluate_escalation(&input, actions, capacity),
+            report.now,
             operations,
             queue,
         );
@@ -1052,7 +1073,7 @@ impl Attempts {
         if attempt.backfill_preempted()
             && !(is_active_op && matches!(report.status, CompletionStatus::Ok))
         {
-            let requeued = is_active_op && operations.requeue(attempt.operation, queue);
+            let requeued = is_active_op && operations.requeue(attempt.operation, report.now, queue);
             return CompletedOutcome::BackfillPreempted {
                 attempt_key: key,
                 operation: attempt.operation,
@@ -1105,7 +1126,7 @@ impl Attempts {
                 &attempt,
                 required,
                 report.profile,
-                (actions, capacity),
+                (actions, capacity, report.now),
                 operations,
                 queue,
             ),
@@ -1113,7 +1134,14 @@ impl Attempts {
                 if failure.code == WorkerFailureCode::DiskShortage {
                     let _ = workers.set_disk_hold(attempt.worker);
                 }
-                handle_worker_failure(key, &attempt, failure, actions, operations, queue)
+                handle_worker_failure(
+                    key,
+                    &attempt,
+                    failure,
+                    (actions, report.now),
+                    operations,
+                    queue,
+                )
             }
         }
     }
@@ -1124,6 +1152,7 @@ impl Attempts {
         &mut self,
         attempt_key: AttemptKey,
         max_worker_loss_retries: NonZeroU32,
+        now: Now,
         operations: &mut Operations,
         queue: &mut OperationQueue,
         workers: &mut WorkerRegistry,
@@ -1160,6 +1189,7 @@ impl Attempts {
             apply_worker_loss(
                 attempt.operation,
                 max_worker_loss_retries,
+                now,
                 operations,
                 queue,
             )
@@ -1267,25 +1297,34 @@ impl Attempts {
         &mut self,
         worker: WorkerKey,
         max_worker_loss_retries: NonZeroU32,
+        now: Now,
         operations: &mut Operations,
         queue: &mut OperationQueue,
     ) -> WorkerLossOutcome {
-        self.remove_worker_attempts(worker, Some(max_worker_loss_retries), operations, queue)
+        self.remove_worker_attempts(
+            worker,
+            Some(max_worker_loss_retries),
+            now,
+            operations,
+            queue,
+        )
     }
 
     pub(crate) fn on_worker_fenced(
         &mut self,
         worker: WorkerKey,
+        now: Now,
         operations: &mut Operations,
         queue: &mut OperationQueue,
     ) -> WorkerLossOutcome {
-        self.remove_worker_attempts(worker, None, operations, queue)
+        self.remove_worker_attempts(worker, None, now, operations, queue)
     }
 
     fn remove_worker_attempts(
         &mut self,
         worker: WorkerKey,
         max_worker_loss_retries: Option<NonZeroU32>,
+        now: Now,
         operations: &mut Operations,
         queue: &mut OperationQueue,
     ) -> WorkerLossOutcome {
@@ -1306,7 +1345,7 @@ impl Attempts {
                 outcome.wasted_cpu = outcome
                     .wasted_cpu
                     .saturating_add(attempt.cpu_time.unwrap_or_default());
-                if attempt.owns_operation && operations.requeue(attempt.operation, queue) {
+                if attempt.owns_operation && operations.requeue(attempt.operation, now, queue) {
                     outcome.preempted.push(attempt.operation);
                 }
                 continue;
@@ -1315,9 +1354,9 @@ impl Attempts {
                 continue;
             }
             let (requeued, failed) = if let Some(max_retries) = max_worker_loss_retries {
-                apply_worker_loss(attempt.operation, max_retries, operations, queue)
+                apply_worker_loss(attempt.operation, max_retries, now, operations, queue)
             } else {
-                (operations.requeue(attempt.operation, queue), None)
+                (operations.requeue(attempt.operation, now, queue), None)
             };
             if requeued {
                 outcome.requeued.push(attempt.operation);
@@ -1441,6 +1480,7 @@ impl Attempts {
 fn apply_worker_loss(
     op_key: OperationKey,
     max_worker_loss_retries: NonZeroU32,
+    now: Now,
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> (bool, Option<PublishEvent>) {
@@ -1452,7 +1492,7 @@ fn apply_worker_loss(
     }
     if op.retry_counts.worker_loss < max_worker_loss_retries.get() {
         op.retry_counts.worker_loss = op.retry_counts.worker_loss.saturating_add(1);
-        operations.requeue(op_key, queue);
+        operations.requeue(op_key, now, queue);
         (true, None)
     } else {
         let op_name = op.name.clone();
@@ -1635,6 +1675,7 @@ fn record_executed_observation(
 fn apply_escalation(
     operation: OperationKey,
     decision: EscalationDecision,
+    now: Now,
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> Result<ActionResources, PublishEvent> {
@@ -1658,7 +1699,7 @@ fn apply_escalation(
                     }
                 }
             }
-            operations.requeue(operation, queue);
+            operations.requeue(operation, now, queue);
             Ok(next_reservation)
         }
         EscalationDecision::Fail(failure) => {
@@ -1676,7 +1717,7 @@ fn scratch_completion(
     attempt: &Attempt,
     required: NonZeroBytes,
     profile: &ActionProfile,
-    (actions, capacity): (&ActionsConfig, &CapacityCatalog),
+    (actions, capacity, now): (&ActionsConfig, &CapacityCatalog, Now),
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> CompletedOutcome {
@@ -1697,6 +1738,7 @@ fn scratch_completion(
         attempt_key,
         attempt,
         evaluate_escalation(&input, actions, capacity),
+        now,
         operations,
         queue,
     )
@@ -1706,11 +1748,12 @@ fn apply_scratch_escalation(
     attempt_key: AttemptKey,
     attempt: &Attempt,
     decision: EscalationDecision,
+    now: Now,
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> CompletedOutcome {
     let operation = attempt.operation;
-    match apply_escalation(operation, decision, operations, queue) {
+    match apply_escalation(operation, decision, now, operations, queue) {
         Ok(_) => CompletedOutcome::EscalatedRequeue {
             attempt_key,
             operation,
@@ -1766,7 +1809,7 @@ fn handle_worker_failure(
     attempt_key: AttemptKey,
     attempt: &Attempt,
     failure: WorkerFailure,
-    actions: &ActionsConfig,
+    (actions, now): (&ActionsConfig, Now),
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> CompletedOutcome {
@@ -1776,7 +1819,7 @@ fn handle_worker_failure(
     {
         op.retry_counts.generic = op.retry_counts.generic.saturating_add(1);
         let retries_used = op.retry_counts.generic;
-        operations.requeue(attempt.operation, queue);
+        operations.requeue(attempt.operation, now, queue);
         return CompletedOutcome::GenericRetry {
             attempt_key,
             operation: attempt.operation,
@@ -2007,6 +2050,7 @@ mod tests {
         let decline = attempts.on_decline(
             &aid,
             DeclineReason::DiskShortage,
+            now(3),
             &mut ops,
             &mut queue,
             &mut workers,
@@ -2472,14 +2516,55 @@ mod tests {
                 .preempt_backfill(key, now(12).tick, BackfillStop::Shadow, &mut env.ops)
                 .is_some()
         );
-        let loss =
-            env.attempts
-                .on_worker_lost(env.worker, NonZeroU32::MIN, &mut env.ops, &mut env.queue);
+        let loss = env.attempts.on_worker_lost(
+            env.worker,
+            NonZeroU32::MIN,
+            now(13),
+            &mut env.ops,
+            &mut env.queue,
+        );
         assert_eq!(loss.preempted, vec![op]);
         assert!(loss.failed.is_empty());
         let operation = env.ops.get(op).expect("operation");
+        assert_eq!(
+            operation.queued_at,
+            now(13),
+            "queue wait restarts at the requeue"
+        );
+        assert_eq!(
+            operation.queued_since,
+            now(1),
+            "aging still measures from first admission"
+        );
         assert_eq!(operation.stage, OperationStage::Queued);
         assert_eq!(operation.retry_counts.worker_loss, 0);
+        let retry =
+            place_operation(op, &mut env.ops, &mut env.queue, &mut env.workers).expect("re-place");
+        let retry_key = env
+            .attempts
+            .dispatch(
+                retry,
+                AttemptId::from_random_bytes([44; 16]),
+                now(20),
+                Duration::from_secs(10),
+                Duration::from_mins(10),
+            )
+            .expect("redispatch");
+        let retry = env.attempts.get(retry_key).expect("retry attempt");
+        assert_eq!(
+            retry.queued_at,
+            now(13),
+            "the retry's monotonic and wall queue entry are the requeue pair"
+        );
+        assert_eq!(
+            retry.with_queue_phases(ExecutionTimes::default(), now(30).wall),
+            ExecutionTimes {
+                queued: Phase::reported(now(13).wall, now(20).wall),
+                whole: Phase::reported(now(13).wall, now(30).wall),
+                ..ExecutionTimes::default()
+            },
+            "the retry's queue phase starts at the requeue"
+        );
     }
 
     fn dispatch_test_backfill(
@@ -2592,6 +2677,7 @@ mod tests {
             env.attempts.on_ack_timeout(
                 key,
                 NonZeroU32::MIN,
+                now(13),
                 &mut env.ops,
                 &mut env.queue,
                 &mut env.workers
@@ -3016,7 +3102,8 @@ mod tests {
             }
 
             workers.disconnect(w);
-            let loss = attempts.on_worker_lost(w, max_losses, &mut ops, &mut queue);
+            let lost_at = now(u64::from(round) + 3);
+            let loss = attempts.on_worker_lost(w, max_losses, lost_at, &mut ops, &mut queue);
             if round < 2 {
                 assert_eq!(loss.requeued, vec![op]);
                 assert!(loss.failed.is_empty());

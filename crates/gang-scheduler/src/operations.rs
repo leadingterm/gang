@@ -344,8 +344,10 @@ pub struct Operation {
     pub watchers: u32,
     /// Monotonic tick when `watchers` dropped to zero while non-terminal.
     pub client_less_since: Option<Tick>,
-    /// Timestamp and tick when the operation was first admitted/queued.
+    /// Instant the operation was first admitted; ages priority and the backfill head wait.
     pub queued_since: Now,
+    /// Instant of the latest queue entry: admission, then every requeue. Measures queue wait.
+    pub queued_at: Now,
     /// Consumed retry and escalation step counters.
     pub retry_counts: RetryCounts,
     /// Speculative backfills interrupted before this operation completed.
@@ -540,6 +542,7 @@ impl Operations {
             watchers: spec.initial_watchers,
             client_less_since,
             queued_since: now,
+            queued_at: now,
             retry_counts: RetryCounts::default(),
             backfill_preemptions: 0,
             pending_block: None,
@@ -707,8 +710,8 @@ impl Operations {
     }
 
     /// Requeues a [`OperationStage::Running`] operation at its current `priority` (including any
-    /// promotion received while running) and original `seq`.
-    pub fn requeue(&mut self, key: OperationKey, queue: &mut OperationQueue) -> bool {
+    /// promotion received while running) and original `seq`, restarting its queue wait at `now`.
+    pub fn requeue(&mut self, key: OperationKey, now: Now, queue: &mut OperationQueue) -> bool {
         let Some(op) = self.get_mut(key) else {
             return false;
         };
@@ -717,6 +720,7 @@ impl Operations {
         }
         queue.clear_block(op);
         op.stage = OperationStage::Queued;
+        op.queued_at = now;
         queue.enqueue(key, op.candidates, op.priority, op.seq);
         true
     }
@@ -1099,7 +1103,7 @@ mod tests {
         assert!(queue.is_empty());
 
         // Requeue uses the promoted priority and original seq=1.
-        assert!(ops.requeue(key, &mut queue));
+        assert!(ops.requeue(key, now(2), &mut queue));
         let head = queue.global_iter().next().expect("queued");
         assert_eq!(head, crate::queue::QueueKey::new(200, 1, key));
 

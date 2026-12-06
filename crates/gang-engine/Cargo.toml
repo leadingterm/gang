@@ -50,7 +50,9 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 opentelemetry_sdk = { workspace = true }
+gang-aws = { workspace = true }
 gang-testkit = { workspace = true }
 h2 = { workspace = true }
 tempfile = { workspace = true }
 rustls = { workspace = true }
+serde_json = { workspace = true }
