@@ -5,21 +5,23 @@
 //! 1. Validate original client properties against the current capacity catalog.
 //! 2. Compute `QoS` CPU weight and optional gate-tier audit marker.
 //! 3. Look up learned resource reservations from [`ResourceSketch`] (or cold-start defaults).
-//! 4. Fit reservations to admitted fleets and current physical capacity facts.
+//! 4. Narrow the admitted fleets to those whose usable memory holds the measured demand, refusing
+//!    the action when none does (ADR-68), and fit reservations to them.
 //! 5. Deduplicate (with priority promotion) or insert into [`Operations`] and [`OperationQueue`].
 
 use std::collections::BTreeMap;
 
 use gang_config::ActionsConfig;
 use gang_types::{
-    ActionEnvironment, ActionPin, ActionResources, BuildId, CpuWeight, Digest, FleetCatalog,
+    ActionEnvironment, ActionPin, ActionResources, BuildId, Bytes, CpuWeight, Digest, FleetCatalog,
     Mnemonic, OperationName, Refusal, SourceId, TargetLabel, property,
 };
 use thiserror::Error;
 
 use crate::capacity::CapacityCatalog;
 use crate::fitting::{
-    ClientFloors, LearnedBounds, ValidatedProperties, fit_reservation, lookup_bounded_history,
+    ClientFloors, LearnedBounds, ValidatedProperties, fit_reservation, fleets_holding,
+    lookup_bounded_history,
     validate_properties,
 };
 use crate::operations::{
@@ -28,7 +30,7 @@ use crate::operations::{
 use crate::qos::{self, GateAudit};
 use crate::queue::OperationQueue;
 use crate::servable::Servable;
-use crate::sketch::ResourceSketch;
+use crate::sketch::{ResourceSketch, SketchKey};
 use crate::workers::WorkerRegistry;
 
 /// Input parameters for admitting one `Execute` request into the scheduler.
@@ -123,11 +125,27 @@ pub struct AdmissionContext<'a> {
 }
 
 /// Errors returned by [`admit_action`].
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error, gang_types::Fix)]
 pub enum AdmissionError {
     /// No declared fleet accepts the client's original platform properties or floors.
     #[error("no fleet accepts this action: {0}")]
     Refused(Refusal),
+    /// The action family's measured memory demand exceeds the usable memory per instance of
+    /// every candidate fleet (ADR-68), so no worker can run it without being OOM-killed.
+    #[error(
+        "action {family} was measured at {peak} of memory, above the {usable} usable per instance of fleet {fleet}, its largest candidate"
+    )]
+    #[fix("raise the instance size of fleet {fleet} or reduce the action's memory")]
+    MemoryExceedsFleets {
+        /// The action family whose history measured the demand.
+        family: SketchKey,
+        /// Measured memory demand before reservation headroom.
+        peak: Bytes,
+        /// Usable memory per instance of the largest candidate fleet.
+        usable: Bytes,
+        /// Name of that fleet.
+        fleet: String,
+    },
     /// Registry insertion failed due to duplicate operation name or slab exhaustion.
     #[error(transparent)]
     Registry(#[from] AdmitError),
@@ -139,8 +157,9 @@ pub enum AdmissionError {
 ///
 /// # Errors
 ///
-/// Returns [`AdmissionError::Refused`] when no declared fleet satisfies the request, or
-/// [`AdmissionError::Registry`] on duplicate operation name or slab exhaustion.
+/// Returns [`AdmissionError::Refused`] when no declared fleet satisfies the request,
+/// [`AdmissionError::MemoryExceedsFleets`] when the action's measured memory fits no candidate
+/// fleet, or [`AdmissionError::Registry`] on duplicate operation name or slab exhaustion.
 pub fn admit_action(
     request: AdmissionRequest,
     now: Now,
@@ -159,6 +178,11 @@ pub fn admit_action(
         .map_err(AdmissionError::Refused)?;
 
     let gate_audit = qos::gate_audit(request.source, request.priority);
+    let history_key = SketchKey::for_attempt(
+        request.target.as_ref().map(TargetLabel::as_str),
+        request.mnemonic.as_ref().map(Mnemonic::as_str),
+        &request.command_digest,
+    );
     let learned = lookup_bounded_history(
         sketch,
         request.target.as_ref().map(TargetLabel::as_str),
@@ -169,12 +193,23 @@ pub fn admit_action(
         LearnedBounds::for_candidates(catalog, &validated),
     );
 
+    let candidates = fleets_holding(catalog, validated.candidates, learned.memory_peak_kb)
+        .map_err(|shortfall| AdmissionError::MemoryExceedsFleets {
+            family: history_key.clone(),
+            peak: Bytes::kib(learned.memory_peak_kb),
+            usable: Bytes::kib(shortfall.usable_kb),
+            fleet: catalog
+                .fleets()
+                .get(shortfall.fleet)
+                .map_or_else(String::new, |fleet| fleet.name().to_owned()),
+        })?;
+
     let fit = fit_reservation(
         catalog,
-        validated.candidates,
+        candidates,
         &validated.selectors,
         validated.floors,
-        learned,
+        learned.resources,
         actions.memory.min_reservation,
         actions.disk.min_reservation,
     )
@@ -183,11 +218,7 @@ pub fn admit_action(
     let platform_key = operation_platform_key(&request.platform_properties);
 
     let profile = ActionProfile {
-        history_key: Some(crate::sketch::SketchKey::for_attempt(
-            request.target.as_ref().map(TargetLabel::as_str),
-            request.mnemonic.as_ref().map(Mnemonic::as_str),
-            &request.command_digest,
-        )),
+        history_key: Some(history_key),
         floors: validated.floors,
         desired_reservation: fit.desired,
         cpu_before_memory_fit: fit.cpu_before_memory_fit,
@@ -206,7 +237,7 @@ pub fn admit_action(
             build: request.build,
             target: request.target,
             mnemonic: request.mnemonic,
-            candidates: validated.candidates,
+            candidates,
             environment,
             priority: request.priority,
             has_explicit_cpu_floor: validated.floors.cpu_millicores.is_some(),
