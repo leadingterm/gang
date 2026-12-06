@@ -15,7 +15,7 @@ v0.4.9 workers support reversible drain but cannot acknowledge irreversible reti
 - **A managed controller refuses, at `WorkerAdmission::admit`, a session that did not negotiate retirement** (`FAILED_PRECONDITION`, counted in `gang.control.worker.retirement_unsupported` beside `unbound_sessions`). Unmanaged deployments (local provisioner) are unchanged. Production workers always negotiate, so only releases below the floor are refused.
 - Records v0.4.10 committed with `cause = "legacy"` still decode as `Acknowledged` (a serde alias) and run to `Removed`, so no journal entry is stranded. The alias is removed in v0.4.12 ([#201](https://github.com/leadingterm/gang/issues/201)).
 - Supported upgrades are N−1 → N: a deployment on an older release upgrades through v0.4.10.
-- v0.4.11 removes the NativeLink `ConnectWorker` bridge along with the floor: the bridge's sessions never negotiated retirement, so it is refused like any other non-negotiating session.
+- v0.4.11 removes the NativeLink `ConnectWorker` bridge along with the floor. The controller no longer serves that service, so a NativeLink `ConnectWorker` call gets gRPC `UNIMPLEMENTED`; bridge sessions never negotiated retirement.
 
 ## Consequences
 
