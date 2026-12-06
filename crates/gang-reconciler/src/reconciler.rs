@@ -408,13 +408,8 @@ impl Reconciler {
         let mut orphan_plan = std::mem::take(&mut self.orphan_plan);
         self.classify_all(fleets, &pass, &mut orphan_plan);
         self.attribute_queue(fleets, snapshot);
-        self.planner.plan(
-            fleets,
-            hosted,
-            time,
-            &self.capacities,
-            &self.readiness,
-        );
+        self.planner
+            .plan(fleets, hosted, time, &self.capacities, &self.readiness);
         let mut orphans = orphan_plan.steps.drain(..);
         for (index, fleet) in fleets.iter_mut().enumerate() {
             let view = FleetView {

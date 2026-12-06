@@ -989,6 +989,13 @@ impl<C: Clock> ControllerActor<C> {
         }
     }
 
+    /// Prunes cordons absent from `census` at the caller's `tick`, then publishes the effects.
+    fn retain_drains(&mut self, now: Now, tick: Tick, grace: Duration, census: &Census) {
+        self.scheduler
+            .retain_drains(Now { tick, ..now }, grace, census, &mut self.effects);
+        self.drain_effects(now);
+    }
+
     fn handle_control_msg(&mut self, msg: ControlMsg) -> bool {
         let now = self.now();
         match msg {
@@ -1036,7 +1043,7 @@ impl<C: Clock> ControllerActor<C> {
                 census,
                 reply,
             } => {
-                self.scheduler.retain_drains(tick, grace, &census);
+                self.retain_drains(now, tick, grace, &census);
                 let _ = reply.send(());
             }
             ControlMsg::HandOff {
@@ -2754,7 +2761,7 @@ mod tests {
                 .workers()
                 .get(worker.key)
                 .expect("worker")
-                .drain
+                .drain()
                 .is_cordoned()
         );
         assert_retiring(drain_reply(&mut actor, worker.key, false));
@@ -2764,7 +2771,7 @@ mod tests {
                 .workers()
                 .get(worker.key)
                 .expect("worker")
-                .drain
+                .drain()
                 .is_cordoned()
         );
         assert!(
@@ -2773,7 +2780,7 @@ mod tests {
                 .workers()
                 .get(worker.key)
                 .expect("worker")
-                .drain
+                .drain()
                 .is_draining()
         );
         assert!(
@@ -2815,7 +2822,7 @@ mod tests {
                 .workers()
                 .get(worker.key)
                 .expect("worker")
-                .drain
+                .drain()
                 .is_draining()
         );
         assert_eq!(watch.current().update, OperationUpdate::Queued);
@@ -3014,7 +3021,7 @@ mod tests {
                     .workers()
                     .get(worker.key)
                     .expect("worker")
-                    .drain
+                    .drain()
                     .is_draining(),
                 bound
             );

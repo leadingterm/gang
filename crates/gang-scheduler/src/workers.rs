@@ -506,11 +506,12 @@ impl Worker {
         self.environment.as_ref()
     }
 
-    /// Whether the worker can take new work: its protocol dispatches and no drain, cordon,
-    /// standby or pause source blocks it. Only such workers make their rootfs identity served.
+    /// Whether the worker keeps its rootfs identity served: its protocol dispatches and it is not
+    /// being retired for good. Controller handoff, standby and pause are holds, not a loss of
+    /// service, so the exact complement of [`DrainSources::is_retiring`] counts.
     #[must_use]
     pub const fn serves_work(&self) -> bool {
-        self.protocol.is_compatible() && !self.drain().blocks_assignment()
+        self.protocol.is_compatible() && !self.drain().is_retiring()
     }
 
     /// Returns `true` when the worker's `gang_version` matches the controller's build.
@@ -636,8 +637,10 @@ pub struct WorkerRegistry {
     targets: Vec<Option<ActionEnvironment>>,
     /// How many workers that can take new work report each rootfs identity, by fleet.
     serving: Vec<BTreeMap<ActionEnvironment, u32>>,
-    /// Identities whose serving count in some fleet crossed zero since [`Self::take_crossed`].
-    crossed: BTreeSet<ActionEnvironment>,
+    /// Identities whose serving count in some fleet fell to zero since [`Self::take_crossed`].
+    lost: BTreeSet<ActionEnvironment>,
+    /// Identities whose serving count in some fleet rose from zero since [`Self::take_crossed`].
+    regained: BTreeSet<ActionEnvironment>,
     next_assign_seq: u64,
     cpu_tuning: gang_config::CpuTuning,
     dispatch_limits: Vec<u32>,
@@ -654,7 +657,8 @@ impl Default for WorkerRegistry {
             fleet_lookup: HashMap::new(),
             targets: Vec::new(),
             serving: Vec::new(),
-            crossed: BTreeSet::new(),
+            lost: BTreeSet::new(),
+            regained: BTreeSet::new(),
             next_assign_seq: 1,
             cpu_tuning: gang_config::CpuTuning::default(),
             dispatch_limits: Vec::new(),
@@ -772,7 +776,8 @@ impl WorkerRegistry {
             fleet_lookup,
             targets,
             serving: vec![BTreeMap::new(); count],
-            crossed: BTreeSet::new(),
+            lost: BTreeSet::new(),
+            regained: BTreeSet::new(),
             next_assign_seq: 1,
             cpu_tuning: gang_config::CpuTuning::default(),
             dispatch_limits: Vec::new(),
@@ -808,10 +813,13 @@ impl WorkerRegistry {
         served
     }
 
-    /// The identities whose serving count in some fleet crossed zero, in either direction, since
-    /// the last call.
-    pub fn take_crossed(&mut self) -> BTreeSet<ActionEnvironment> {
-        std::mem::take(&mut self.crossed)
+    /// The identities whose serving count in some fleet fell to zero, and those that rose from
+    /// zero, since the last call.
+    pub fn take_crossed(&mut self) -> (BTreeSet<ActionEnvironment>, BTreeSet<ActionEnvironment>) {
+        (
+            std::mem::take(&mut self.lost),
+            std::mem::take(&mut self.regained),
+        )
     }
 
     fn count_serving(&mut self, fleet: usize, identity: &ActionEnvironment, serving: bool) {
@@ -823,13 +831,13 @@ impl WorkerRegistry {
             let count = counts.entry(identity.clone()).or_insert(0);
             *count += 1;
             if *count == 1 {
-                self.crossed.insert(identity.clone());
+                self.regained.insert(identity.clone());
             }
         } else if let Some(count) = counts.get_mut(identity) {
             *count -= 1;
             if *count == 0 {
                 counts.remove(identity);
-                self.crossed.insert(identity.clone());
+                self.lost.insert(identity.clone());
             }
         }
     }
@@ -1002,17 +1010,17 @@ impl WorkerRegistry {
             return Err(RegistrationError::SlabFull);
         };
         let key = WorkerKey { index, generation };
+        instance_entry.generations.push(key);
+        self.by_id.insert(id, key);
+        if let Some(fleet_list) = self.by_fleet.get_mut(fleet) {
+            fleet_list.push(key);
+        }
         if let Some(worker) = self.slab.get(index, generation)
             && worker.serves_work()
             && let Some(identity) = worker.environment.clone()
         {
             self.count_serving(fleet, &identity, true);
         }
-        self.by_id.insert(id, key);
-        if let Some(fleet_list) = self.by_fleet.get_mut(fleet) {
-            fleet_list.push(key);
-        }
-        instance_entry.generations.push(key);
         Ok(key)
     }
 
@@ -1147,7 +1155,9 @@ impl WorkerRegistry {
         };
 
         for &worker_key in &generations {
-            self.change_drain(worker_key, |drain| drain.set(DrainSources::INSTANCE, draining));
+            self.change_drain(worker_key, |drain| {
+                drain.set(DrainSources::INSTANCE, draining);
+            });
         }
         generations
     }
@@ -1178,7 +1188,9 @@ impl WorkerRegistry {
         };
 
         for &worker_key in &generations {
-            self.change_drain(worker_key, |drain| drain.set(DrainSources::CORDON, cordoned));
+            self.change_drain(worker_key, |drain| {
+                drain.set(DrainSources::CORDON, cordoned);
+            });
         }
         generations
     }

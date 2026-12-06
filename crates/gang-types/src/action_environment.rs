@@ -265,7 +265,7 @@ impl<'de> serde::Deserialize<'de> for ActionEnvironment {
 
 #[cfg(test)]
 mod tests {
-    use super::ActionPin;
+    use super::*;
     use crate::property;
 
     #[test]
@@ -277,11 +277,15 @@ mod tests {
             ActionPin::Legacy
         );
         assert_eq!(
-            ActionPin::classify(Some("host:test")).environment().map(ToString::to_string),
+            ActionPin::classify(Some("host:test"))
+                .environment()
+                .map(ToString::to_string),
             Some("host:test".to_owned())
         );
         assert_eq!(
-            ActionPin::classify(Some(&digest)).environment().map(ToString::to_string),
+            ActionPin::classify(Some(&digest))
+                .environment()
+                .map(ToString::to_string),
             Some(digest)
         );
         for malformed in ["", "HOST:x", "host:", "abc", "identity-roots-v2"] {
@@ -294,7 +298,6 @@ mod tests {
         assert!(ActionPin::Absent.environment().is_none());
         assert!(ActionPin::Legacy.environment().is_none());
     }
-    use super::*;
 
     #[test]
     fn owned_identity_reuses_its_allocation() {

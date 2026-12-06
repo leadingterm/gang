@@ -846,6 +846,12 @@ impl Operations {
 
     /// Removes `key` from all indices and the slab.
     pub fn remove(&mut self, key: OperationKey, queue: &mut OperationQueue) -> Option<Operation> {
+        if self
+            .get(key)
+            .is_some_and(|op| op.stage == OperationStage::Queued)
+        {
+            self.unindex_pin(key);
+        }
         let mut op = self.slab.remove(key.index, key.generation)?;
         queue.clear_block(&mut op);
         if op.stage == OperationStage::Queued {

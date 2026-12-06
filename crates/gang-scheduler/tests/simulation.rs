@@ -1010,8 +1010,12 @@ mod harness {
                     }
                 }
                 let census = Census::new(entries);
-                self.scheduler
-                    .retain_drains(now.tick, Duration::from_secs(6), &census);
+                self.scheduler.retain_drains(
+                    now,
+                    Duration::from_secs(6),
+                    &census,
+                    &mut self.effects,
+                );
             }
             self.verify_effects("cordon_or_retain", false);
             self.check_invariants("cordon_or_retain");
@@ -3937,7 +3941,9 @@ mod harness {
         for wk in [gen1, gen2, gen3_stale] {
             let w = sim.scheduler.workers().get(wk).expect("worker");
             assert!(
-                w.drain().is_cordoned() && w.drain().is_draining() && !w.is_available_for_dispatch()
+                w.drain().is_cordoned()
+                    && w.drain().is_draining()
+                    && !w.is_available_for_dispatch()
             );
         }
         assert!(sim.scheduler.cordons().is_replacing(0, &inst));
@@ -3954,22 +3960,22 @@ mod harness {
         let grace = Duration::from_secs(10);
 
         sim.scheduler
-            .retain_drains(sim.now().tick, grace, &empty_census);
+            .retain_drains(sim.now(), grace, &empty_census, &mut sim.effects);
         assert!(sim.scheduler.cordons().contains(0, &inst));
         sim.advance_clock(5_000, false);
         sim.scheduler
-            .retain_drains(sim.now().tick, grace, &present_census);
+            .retain_drains(sim.now(), grace, &present_census, &mut sim.effects);
         assert_eq!(sim.scheduler.cordons().absent_since(0, &inst), None);
 
         // Jump wall clock backward by 2 hours while monotonic tick advances.
         sim.wall_ms = sim.wall_ms.saturating_sub(2 * 3_600 * 1_000);
         sim.advance_clock(1_000, false);
         sim.scheduler
-            .retain_drains(sim.now().tick, grace, &empty_census);
+            .retain_drains(sim.now(), grace, &empty_census, &mut sim.effects);
         assert!(sim.scheduler.cordons().contains(0, &inst));
         sim.advance_clock(11_000, false);
         sim.scheduler
-            .retain_drains(sim.now().tick, grace, &empty_census);
+            .retain_drains(sim.now(), grace, &empty_census, &mut sim.effects);
         assert!(!sim.scheduler.cordons().contains(0, &inst));
         sim.check_invariants("after_backward_wall_and_cordon_prune");
 
