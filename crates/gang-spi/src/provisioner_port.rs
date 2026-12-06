@@ -43,10 +43,10 @@ pub struct FleetIncarnation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemovalCause {
-    /// A capable worker has irreversibly acknowledged retirement.
+    /// A capable worker acknowledged retirement. Records committed by v0.4.10 controllers under
+    /// the removed legacy drain path are stored as `legacy` and resume as this cause.
+    #[serde(alias = "legacy")]
     Acknowledged,
-    /// An N-1 worker has remained drained and idle for the full settle interval.
-    Legacy,
     /// The provider proves the instance has failed and its stream is gone.
     ProviderDead,
     /// A healthy instance has never been admitted past its bootstrap grace.
@@ -549,6 +549,15 @@ mod tests {
         let addr = SocketAddr::from(([127, 0, 0, 1], 9169));
         let sidecar = Sidecar::new(addr, std::future::pending::<PortError>());
         assert_eq!(sidecar.local_addr(), addr);
+    }
+
+    #[test]
+    fn legacy_removal_cause_resumes_as_acknowledged() {
+        let resumed: RemovalCause =
+            serde_json::from_str("\"legacy\"").expect("v0.4.10 record cause");
+        assert_eq!(resumed, RemovalCause::Acknowledged);
+        let written = serde_json::to_string(&RemovalCause::Acknowledged).expect("serialize");
+        assert_eq!(written, "\"acknowledged\"");
     }
 
     #[tokio::test]

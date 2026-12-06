@@ -1125,7 +1125,6 @@ mod tests {
             scheduler_batch: NonZeroUsize::new(2).expect("2"),
             worker_outbound_depth: NonZeroUsize::new(32).expect("32"),
             assign_inline_max: Bytes::kib(64),
-            ..ActorConfig::default()
         };
         let (handle, task) = spawn_controller(
             make_scheduler(test_policy()),

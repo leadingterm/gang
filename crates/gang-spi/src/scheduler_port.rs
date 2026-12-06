@@ -47,21 +47,10 @@ pub struct WorkerRetirementApproval {
     pub incarnation: Timestamp,
     /// The lease epoch under which the approval was obtained.
     pub epoch: LeaseEpoch,
-    /// The worker's proof of retirement.
-    pub path: WorkerRetirementPath,
     /// The exact durable admission version of the approved session.
     pub session_version: RecordVersion,
     /// Provider evacuation signal reported on that same authenticated stream.
     pub evacuation: Option<crate::WorkerEvacuation>,
-}
-
-/// How a connected worker demonstrated that it stopped serving work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkerRetirementPath {
-    /// The worker durably stopped admission and acknowledged finishing all attempts.
-    Acknowledged,
-    /// An older worker drained with no reservations for the full compatibility window.
-    Legacy,
 }
 
 /// The remote execution scheduler Gang scales workers for. The scheduler runs inside the `gang`

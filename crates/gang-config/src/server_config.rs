@@ -191,8 +191,6 @@ pub type CacheAdmissionWait = BoundedDuration<NANOS_PER_MILLI, 1, 1000>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct WorkerLifecycleConfig {
-    /// Continuous drained and idle time before retiring an N−1 worker. Default `2s`.
-    pub legacy_settle: NonZeroDuration,
     /// Minimum stream absence before replacing a provider-proven dead worker. Default `10s`.
     pub lost_stream_grace: NonZeroDuration,
     /// How long to retain a removed incarnation's tombstone. Default `24h`.
@@ -202,7 +200,6 @@ pub struct WorkerLifecycleConfig {
 impl Default for WorkerLifecycleConfig {
     fn default() -> Self {
         Self {
-            legacy_settle: NonZeroDuration::from_secs(2),
             lost_stream_grace: NonZeroDuration::from_secs(10),
             removed_retention: NonZeroDuration::from_hours(24),
         }
@@ -726,12 +723,8 @@ mod tests {
     #[test]
     fn worker_lifecycle_rejects_zero_and_round_trips() -> Result<(), Box<dyn std::error::Error>> {
         let config: ServerConfig = toml::from_str(
-            "transport = 'plaintext'\n[worker_lifecycle]\nlegacy_settle = '3s'\nlost_stream_grace = '12s'\nremoved_retention = '48h'",
+            "transport = 'plaintext'\n[worker_lifecycle]\nlost_stream_grace = '12s'\nremoved_retention = '48h'",
         )?;
-        assert_eq!(
-            config.worker_lifecycle.legacy_settle,
-            NonZeroDuration::from_secs(3)
-        );
         assert_eq!(
             config.worker_lifecycle.lost_stream_grace,
             NonZeroDuration::from_secs(12)
@@ -744,10 +737,15 @@ mod tests {
             toml::from_str::<ServerConfig>(&toml::to_string(&config)?)?,
             config
         );
-        for field in ["legacy_settle", "lost_stream_grace", "removed_retention"] {
+        for field in ["lost_stream_grace", "removed_retention"] {
             let invalid = format!("transport = 'plaintext'\n[worker_lifecycle]\n{field} = '0s'");
             assert!(toml::from_str::<ServerConfig>(&invalid).is_err(), "{field}");
         }
+        let legacy = "transport = 'plaintext'\n[worker_lifecycle]\nlegacy_settle = '2s'";
+        assert!(
+            toml::from_str::<ServerConfig>(legacy).is_err(),
+            "legacy_settle was removed with the legacy retirement path"
+        );
         Ok(())
     }
 

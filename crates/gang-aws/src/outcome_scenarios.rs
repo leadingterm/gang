@@ -4,7 +4,7 @@ use std::time::Duration;
 use gang_clock::{Clock, Timestamp};
 use gang_spi::{
     Fence, FleetIncarnation, FleetSupply, LeaseEpoch, RecordVersion, RemovalCause, RemovalIntent,
-    RemovalProgress, TerminationMode, WorkerRetirementApproval, WorkerRetirementPath,
+    RemovalProgress, TerminationMode, WorkerRetirementApproval,
 };
 use gang_types::{Ec2InstanceArn, InstanceId, NonZeroDuration};
 
@@ -347,7 +347,6 @@ async fn unsafe_group_blocks_retirement_verification() -> gang_testkit::TestResu
         )?,
         incarnation: Timestamp::from_rfc3339("2027-01-15T07:58:00Z")?,
         epoch,
-        path: WorkerRetirementPath::Acknowledged,
         session_version: RecordVersion::new(1),
         evacuation: None,
     };

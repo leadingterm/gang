@@ -540,7 +540,6 @@ impl Engine {
             scheduler_batch: self.config.scheduler_batch,
             worker_outbound_depth: self.config.worker_outbound_depth,
             assign_inline_max: self.config.assign_inline_max,
-            legacy_settle: self.config.legacy_settle,
         };
         let content = Arc::clone(&spec.stores.content);
         let runtime = ControllerRuntime {

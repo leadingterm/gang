@@ -1,11 +1,10 @@
 //! Real published `NativeV1` workers against the managed retirement controller.
 //!
-//! The published N-1 worker retires through the approval path its release negotiates (ADR-67):
-//! irreversible acknowledgment from the first release that carries it, legacy drain before.
+//! The published N-1 worker retires through the irreversible acknowledgment its release
+//! negotiates (ADR-67); the controller has no other retirement path.
 
 use std::fs;
 use std::path::Path;
-use std::str::Split;
 use std::time::{Duration, Instant};
 
 use gang_types::health::CLIENT_REROUTE_BOUND;
@@ -16,7 +15,6 @@ use crate::gang_cli::GangCli;
 use crate::issuer::{AUDIENCE, TestIssuer};
 use crate::n1_fleet::{CURRENT, Fleet, Mode, PREVIOUS};
 use crate::process::Supervised;
-use crate::rolling_upgrade::version;
 use crate::settings::DeploymentInputs;
 use crate::stack::Stack;
 use crate::system::{Sandbox, Variant};
@@ -26,68 +24,24 @@ use crate::upgrade_fixture::ReleaseFixture;
 const TIMEOUT: Duration = Duration::from_secs(45);
 const RETIREMENT_TIMEOUT: Duration = CLIENT_REROUTE_BOUND.saturating_add(TIMEOUT);
 const RETIREMENTS: &str = "gang.control.worker.retirements";
-/// First release whose workers negotiate irreversible retirement at registration.
-const FIRST_ACKNOWLEDGING_RELEASE: [u64; 3] = [0, 4, 10];
+/// Counter of worker sessions a managed controller admitted without retirement negotiation.
+const UNSUPPORTED: &str = "gang.control.worker.retirement_unsupported";
 
-/// How the controller approves a voluntary retirement, the `reason` of the retirement counter.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Approval {
-    /// The worker durably stopped admission and acknowledged.
-    Acknowledged,
-    /// The controller drained a worker that cannot acknowledge.
-    Legacy,
-}
-
-impl Approval {
-    const fn reason(self) -> &'static str {
-        match self {
-            Self::Acknowledged => "ack",
-            Self::Legacy => "legacy",
-        }
+/// Requires exactly one acknowledged retirement and no worker that cannot be retired.
+///
+/// The controller retires only workers that negotiated irreversible retirement, so a session
+/// admitted without negotiation is a qualification failure on its own.
+fn verify_retirement(log: &str) -> Result<()> {
+    let acknowledged = metric(log, RETIREMENTS, "ack");
+    if acknowledged != Some(1) {
+        return Err(E2eError::system(format!(
+            "the ack retirement counter is {acknowledged:?}, expected Some(1)"
+        )));
     }
-
-    /// The approval a worker of `version` (`gang --version` output) negotiates.
-    fn of_release(version: &str) -> Result<Self> {
-        let number = version.strip_prefix("gang ").unwrap_or(version).trim();
-        let Some(release) = release_triple(number) else {
-            return Err(E2eError::system(format!(
-                "unrecognized N-1 release version {version:?}"
-            )));
-        };
-        Ok(if release >= FIRST_ACKNOWLEDGING_RELEASE {
-            Self::Acknowledged
-        } else {
-            Self::Legacy
-        })
-    }
-}
-
-fn release_triple(number: &str) -> Option<[u64; 3]> {
-    let mut fields = number.split('.');
-    let release = [
-        next_number(&mut fields)?,
-        next_number(&mut fields)?,
-        next_number(&mut fields)?,
-    ];
-    fields.next().is_none().then_some(release)
-}
-
-fn next_number(fields: &mut Split<'_, char>) -> Option<u64> {
-    fields.next()?.parse().ok()
-}
-
-/// Requires exactly one retirement, through `approval` and no other path.
-fn verify_retirement(log: &str, approval: Approval) -> Result<()> {
-    for path in [Approval::Acknowledged, Approval::Legacy] {
-        let counted = metric(log, RETIREMENTS, path.reason());
-        let wanted = (path == approval).then_some(1);
-        if counted != wanted {
-            return Err(E2eError::system(format!(
-                "the {} retirement counter is {counted:?}, expected {wanted:?} for a {} N-1 worker",
-                path.reason(),
-                approval.reason(),
-            )));
-        }
+    if log.contains(UNSUPPORTED) {
+        return Err(E2eError::system(
+            "a worker was admitted without retirement negotiation",
+        ));
     }
     Ok(())
 }
@@ -103,8 +57,6 @@ pub(crate) fn qualify(
         .ok_or_else(|| E2eError::system("N-1 retirement requires the published pair"))?
         .previous;
     let fixture = ReleaseFixture::read(&previous.fixture)?;
-    let approval =
-        Approval::of_release(&version(&previous.binary, inputs.settings.command_timeout)?)?;
     [Mode::ScaleIn, Mode::Replace]
         .into_iter()
         .map(|mode| {
@@ -120,7 +72,6 @@ pub(crate) fn qualify(
                 &inputs.gang,
                 &fixture,
                 mode,
-                approval,
             )
             .map_err(|error| {
                 E2eError::system(format!(
@@ -142,7 +93,6 @@ fn run(
     candidate: &Path,
     fixture: &ReleaseFixture,
     mode: Mode,
-    approval: Approval,
 ) -> Result<Check> {
     let path = stack.placement().config_file();
     let staged = fs::read_to_string(&path).map_err(E2eError::io("reading the staged config"))?;
@@ -193,11 +143,10 @@ fn run(
     stack.terminate_server(TIMEOUT)?;
     let log = fs::read_to_string(&server_log)
         .map_err(E2eError::io("reading exported retirement metrics"))?;
-    verify_retirement(&log, approval)?;
+    verify_retirement(&log)?;
     Ok(Check::passed(format!(
-        "published N-1 worker: {mode:?} settled over NativeV1, then provider tagged, detached and terminated exactly the admitted N-1 member; desired={}, {} retirement metric=1",
+        "published N-1 worker: {mode:?} settled over NativeV1, then provider tagged, detached and terminated exactly the admitted N-1 member; desired={}, ack retirement metric=1",
         mode.minimum(),
-        approval.reason(),
     )))
 }
 
@@ -394,56 +343,24 @@ mod tests {
     }
 
     #[test]
-    fn releases_before_acknowledgment_retire_through_the_legacy_path() {
-        for version in ["gang 0.4.9", "gang 0.3.9", "0.4.9\n"] {
-            assert_eq!(
-                Approval::of_release(version).ok(),
-                Some(Approval::Legacy),
-                "{version}"
-            );
-        }
+    fn exactly_one_acknowledged_retirement_passes() {
+        assert!(verify_retirement(&log(&[export("ack", 1)])).is_ok());
     }
 
     #[test]
-    fn acknowledging_releases_compare_numerically_not_textually() {
-        for version in ["gang 0.4.10", "gang 0.4.11", "gang 0.10.0", "gang 1.0.0"] {
-            assert_eq!(
-                Approval::of_release(version).ok(),
-                Some(Approval::Acknowledged),
-                "{version}"
-            );
-        }
-    }
-
-    #[test]
-    fn unrecognized_versions_fail_closed() {
-        for version in ["", "gang", "gang 0.4", "gang 0.4.10-rc.1", "gang 0.4.10.1"] {
-            assert!(Approval::of_release(version).is_err(), "{version:?}");
-        }
-    }
-
-    #[test]
-    fn acknowledged_worker_must_retire_by_acknowledgment_once() {
-        let exported = log(&[export("ack", 1)]);
-        assert!(verify_retirement(&exported, Approval::Acknowledged).is_ok());
-        assert!(verify_retirement(&exported, Approval::Legacy).is_err());
-    }
-
-    #[test]
-    fn legacy_worker_must_retire_by_legacy_drain_once() {
-        let exported = log(&[export("legacy", 1)]);
-        assert!(verify_retirement(&exported, Approval::Legacy).is_ok());
-        assert!(verify_retirement(&exported, Approval::Acknowledged).is_err());
-    }
-
-    #[test]
-    fn a_missing_repeated_or_doubly_approved_retirement_fails() {
+    fn a_missing_repeated_or_other_retirement_fails() {
         for exported in [
             log(&[]),
             log(&[export("ack", 2)]),
-            log(&[export("ack", 1), export("legacy", 1)]),
+            log(&[export("legacy", 1)]),
         ] {
-            assert!(verify_retirement(&exported, Approval::Acknowledged).is_err());
+            assert!(verify_retirement(&exported).is_err());
         }
+    }
+
+    #[test]
+    fn a_worker_admitted_without_negotiation_fails() {
+        let unsupported = format!(r#"{{"_aws":{{}},"aggregation":"counter","{UNSUPPORTED}":1}}"#);
+        assert!(verify_retirement(&log(&[export("ack", 1), unsupported])).is_err());
     }
 }

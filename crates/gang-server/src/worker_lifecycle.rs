@@ -369,7 +369,6 @@ impl WorkerLifecycle {
         if committed {
             let (instrument, reason) = match intent.cause {
                 RemovalCause::Acknowledged => (&self.retirements, "ack"),
-                RemovalCause::Legacy => (&self.retirements, "legacy"),
                 RemovalCause::ProviderDead => (&self.losses, "provider_dead"),
                 RemovalCause::NeverRegistered => (&self.losses, "never_registered"),
                 RemovalCause::SpotInterruption => (&self.losses, "spot_interruption"),
@@ -794,7 +793,7 @@ mod tests {
     use gang_spi::{
         Acquisition, CandidateGeneration, CandidatePriority, ControllerId, FleetSupply,
         InstanceGeneration, Keeper, LeaderLeasePort, LeaseCandidate, SchedulerPort,
-        SchedulerSnapshot, Takeover, WorkerRetirementApproval, WorkerRetirementPath,
+        SchedulerSnapshot, Takeover, WorkerRetirementApproval,
     };
     use gang_testkit::{FakeProvisioner, FakeRepository, FakeScheduler, TestResult};
 
@@ -920,7 +919,6 @@ mod tests {
                 )?,
                 incarnation: victim.launched_at,
                 epoch: lease.epoch,
-                path: WorkerRetirementPath::Acknowledged,
                 session_version,
                 evacuation: None,
             };
@@ -1059,7 +1057,6 @@ mod tests {
             )?,
             incarnation: victim.launched_at,
             epoch: lease.epoch,
-            path: WorkerRetirementPath::Legacy,
             session_version,
             evacuation: None,
         };
@@ -1689,7 +1686,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retirement_scan_skips_bad_records_and_stamps_legacy_intent_once() -> TestResult {
+    async fn retirement_scan_skips_bad_records_and_stamps_intent_once() -> TestResult {
         let repository = FakeRepository::default();
         let clock = crate::test_support::clock_at(200_000);
         let (leader, lease, keeper) = term(&repository, &clock, "leader").await?;
@@ -1745,8 +1742,67 @@ mod tests {
         let record = successor
             .status(&repository, &incarnation)
             .await?
-            .ok_or("missing legacy retirement")?;
+            .ok_or("missing committed retirement")?;
         assert!(matches!(record.value.state, State::Retiring(original) if original == intent));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cause_written_by_v0_4_10_legacy_path_resumes_as_acknowledged() -> TestResult {
+        let repository = FakeRepository::default();
+        let clock = crate::test_support::clock_at(200_000);
+        let (leader, lease, _keeper) = term(&repository, &clock, "leader").await?;
+        let incarnation = member(RecoveryHealth::Healthy)?.incarnation;
+        let key = record_key(&incarnation)?;
+        let intent = RemovalIntent {
+            epoch: lease.epoch,
+            mode: TerminationMode::ScaleIn,
+            cause: RemovalCause::Acknowledged,
+        };
+        let record = WorkerRecord {
+            incarnation: incarnation.clone(),
+            state: State::Retiring(intent),
+            retiring_at: None,
+        };
+        let body = serde_json::to_string(&record)?;
+        let legacy = body.replace("\"cause\":\"acknowledged\"", "\"cause\":\"legacy\"");
+        assert_ne!(
+            body, legacy,
+            "the stored intent must carry the v0.4.10 cause"
+        );
+        assert_eq!(
+            ExpiringRecordPort::insert(
+                &repository,
+                &[
+                    (key, legacy.as_bytes()),
+                    (
+                        RecordKey {
+                            kind: RecordKind::WorkerRetirement,
+                            id: key.id,
+                        },
+                        b"{}",
+                    ),
+                ],
+                RecordVersion::fresh()?,
+                clock.wall(),
+                Timestamp::END_OF_TIME,
+            )
+            .await?,
+            gang_spi::Insert::Inserted
+        );
+        let stored = leader
+            .status(&repository, &incarnation)
+            .await?
+            .ok_or("missing legacy retirement")?;
+        assert!(matches!(stored.value.state, State::Retiring(found) if found == intent));
+        leader.removed(&repository, stored).await?;
+        assert!(matches!(
+            leader
+                .status(&repository, &incarnation)
+                .await?
+                .map(|record| record.value.state),
+            Some(State::Removed)
+        ));
         Ok(())
     }
 
@@ -2039,7 +2095,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_invalidates_an_old_legacy_approval() -> TestResult {
+    async fn reconnect_invalidates_an_old_approval() -> TestResult {
         let repository = FakeRepository::default();
         let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(200_000)));
         let (lifecycle, lease, _) = term(&repository, &clock, "first").await?;
@@ -2049,7 +2105,7 @@ mod tests {
         let intent = RemovalIntent {
             epoch: lease.epoch,
             mode: TerminationMode::ScaleIn,
-            cause: RemovalCause::Legacy,
+            cause: RemovalCause::Acknowledged,
         };
         assert!(
             !lifecycle
