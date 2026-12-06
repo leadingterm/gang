@@ -207,6 +207,7 @@ mod harness {
         worker_losses: usize,
         timer_sweeps: usize,
         cordons: usize,
+        replacements: usize,
         retain_drains: usize,
         backward_wall_jumps: usize,
     }
@@ -227,6 +228,7 @@ mod harness {
             self.worker_losses += other.worker_losses;
             self.timer_sweeps += other.timer_sweeps;
             self.cordons += other.cordons;
+            self.replacements += other.replacements;
             self.retain_drains += other.retain_drains;
             self.backward_wall_jumps += other.backward_wall_jumps;
         }
@@ -993,9 +995,16 @@ mod harness {
                 let (fleet_idx, inst) = self.instances[idx].clone();
                 let fleet_name = self.fleet_name(fleet_idx);
                 let draining = self.rng.chance(1, 2);
-                self.scheduler
-                    .set_draining(now, &fleet_name, &inst, draining, &mut self.effects)
-                    .expect("known fleet");
+                if self.rng.chance(1, 8) {
+                    self.metrics.replacements += 1;
+                    self.scheduler
+                        .replace_instance(&fleet_name, &inst, &mut self.effects)
+                        .expect("known fleet");
+                } else {
+                    self.scheduler
+                        .set_draining(now, &fleet_name, &inst, draining, &mut self.effects)
+                        .expect("known fleet");
+                }
             } else {
                 self.metrics.retain_drains += 1;
                 let mut entries = Vec::new();
@@ -1343,6 +1352,7 @@ mod harness {
             self.check_attempt_indices(context);
             self.check_operations_and_queue(context);
             self.check_snapshot_parity(context);
+            self.check_replacement_cordons(context);
             self.check_listing_parity(context);
         }
 
@@ -1596,6 +1606,42 @@ mod harness {
                 assert!(exec.worker < self.snap.workers.len());
             }
             assert_eq!(self.snap.cordons.len(), self.scheduler.cordons().len());
+            for cordon in &self.snap.cordons {
+                assert_eq!(
+                    cordon.replacing,
+                    self.scheduler
+                        .cordons()
+                        .is_replacing(cordon.fleet, &cordon.instance),
+                    "seed={} step={} ({context}): snapshot replacing flag drift",
+                    self.seed,
+                    self.step
+                );
+            }
+        }
+
+        /// A replacement cordon is permanent: every connection of the instance stays cordoned,
+        /// draining and out of dispatch, whatever uncordon or registration happened since.
+        fn check_replacement_cordons(&self, context: &str) {
+            let workers = self.scheduler.workers();
+            for (_, worker) in workers.workers_sorted() {
+                if !self
+                    .scheduler
+                    .cordons()
+                    .is_replacing(worker.fleet, &worker.instance)
+                {
+                    continue;
+                }
+                assert!(
+                    worker.drain.is_cordoned()
+                        && worker.drain.is_draining()
+                        && worker.drain.blocks_assignment()
+                        && !worker.is_available_for_dispatch(),
+                    "seed={} step={} ({context}): worker on replacing instance {:?} is dispatchable",
+                    self.seed,
+                    self.step,
+                    worker.instance
+                );
+            }
         }
 
         fn check_listing_parity(&mut self, _context: &str) {
@@ -3286,6 +3332,7 @@ mod harness {
         assert!(totals.cancels > 40);
         assert!(totals.worker_losses > 80);
         assert!(totals.cordons > 80);
+        assert!(totals.replacements > 10, "replacements={}", totals.replacements);
         assert!(totals.retain_drains > 40);
         assert!(totals.backward_wall_jumps > 150);
     }
