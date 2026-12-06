@@ -17,8 +17,6 @@ def _e2e_bundle_impl(ctx):
         (ctx.file.bazel, ctx.outputs.out_bazel),
         (ctx.file.postgres, ctx.outputs.out_postgres),
         (ctx.file.loaded_probe, ctx.outputs.out_loaded_probe),
-        (ctx.file.previous_gang, ctx.outputs.out_previous_gang),
-        (ctx.file.previous_fixture, ctx.outputs.out_previous_fixture),
         (ctx.file.n1_gang, ctx.outputs.out_n1_gang),
         (ctx.file.n1_fixture, ctx.outputs.out_n1_fixture),
         (ctx.file.candidate_fixture, ctx.outputs.out_candidate_fixture),
@@ -26,7 +24,6 @@ def _e2e_bundle_impl(ctx):
     for source, output in copies:
         _copy(ctx, source, output)
     ctx.actions.write(ctx.outputs.manifest, json.encode({
-        "previous": {"binary": ctx.outputs.out_previous_gang.basename, "fixture": ctx.outputs.out_previous_fixture.basename},
         "n1": {"binary": ctx.outputs.out_n1_gang.basename, "fixture": ctx.outputs.out_n1_fixture.basename},
         "candidate_fixture": ctx.outputs.out_candidate_fixture.basename,
     }))
@@ -42,8 +39,6 @@ e2e_bundle = rule(
             "bazel",
             "postgres",
             "loaded_probe",
-            "previous_gang",
-            "previous_fixture",
             "n1_gang",
             "n1_fixture",
             "candidate_fixture",
@@ -55,8 +50,6 @@ e2e_bundle = rule(
         "out_bazel": "%{name}/bazel",
         "out_postgres": "%{name}/postgresql.tar.gz",
         "out_loaded_probe": "%{name}/loaded_probe",
-        "out_previous_gang": "%{name}/gang-previous",
-        "out_previous_fixture": "%{name}/deployment-previous.json",
         "out_n1_gang": "%{name}/gang-n1",
         "out_n1_fixture": "%{name}/deployment-n1.json",
         "out_candidate_fixture": "%{name}/deployment-candidate.json",

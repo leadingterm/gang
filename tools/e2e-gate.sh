@@ -17,7 +17,7 @@ budget=480
 bundle=$(realpath "$1")
 gang=$(realpath "$2")
 shift 2
-previous=previous
+previous=n1
 if [[ ${1:-} == --previous-pair ]]; then
   case ${2:-} in
     n1) previous=$2 ;;
