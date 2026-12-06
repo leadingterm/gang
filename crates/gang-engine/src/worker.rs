@@ -361,7 +361,7 @@ impl TelemetrySource for WorkerTelemetry {
 /// refusals, and the in-flight reservation as an observable gauge.
 pub(crate) fn register_admission_metrics(meter: &Meter) -> ResidentAdmissionMetrics {
     let refusals = meter
-        .u64_counter("gang.worker.cas.reservation_failures")
+        .u64_counter("gang.worker.cas.reservation_refusals")
         .with_description("Resident cache or scratch reservations refused")
         .build();
     let store = ResidentAdmissionMetrics::with_refusal_observer(move |refusal| {
@@ -4676,7 +4676,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// One collection's `gang.worker.cas.reservation_failures` points: attributes and value.
+    /// One collection's `gang.worker.cas.reservation_refusals` points: attributes and value.
     type RefusalPoints = Vec<(Vec<KeyValue>, u64)>;
 
     /// Refusal points exported per collection.
@@ -4692,7 +4692,7 @@ pub(crate) mod tests {
 
             let mut points = Vec::new();
             for metric in metrics.scope_metrics().flat_map(ScopeMetrics::metrics) {
-                if metric.name() != "gang.worker.cas.reservation_failures" {
+                if metric.name() != "gang.worker.cas.reservation_refusals" {
                     continue;
                 }
                 let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
