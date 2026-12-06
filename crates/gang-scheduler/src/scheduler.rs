@@ -230,8 +230,15 @@ pub struct Scheduler {
     next_attempt_seq: u64,
 }
 
-/// A queued pinned action to fail: its key, name, pin and candidate fleets.
-type PinnedFailure = (OperationKey, OperationName, ActionEnvironment, FleetSet);
+/// A queued pinned action to fail.
+struct PinnedFailure {
+    key: OperationKey,
+    operation: OperationName,
+    /// The rootfs it is pinned to.
+    environment: ActionEnvironment,
+    /// The fleets that could run it, which scope the identities the refusal lists.
+    candidates: FleetSet,
+}
 
 /// What [`Scheduler::examine_pin`] found for one queued pinned action.
 enum PinState {
@@ -865,7 +872,7 @@ impl Scheduler {
         &mut self,
         now: Now,
         retired: &[ActionEnvironment],
-        due: &[u32],
+        due: &[usize],
         out: &mut Effects,
     ) {
         let (mut scanned, regained) = self.workers.take_crossed();
@@ -889,7 +896,7 @@ impl Scheduler {
             let keys: Vec<OperationKey> = self.operations.queued_pinned(identity).collect();
             let retired = retired.contains(identity);
             let mut earliest: Option<Tick> = None;
-            for &key in &keys {
+            for key in keys {
                 match self.examine_pin(key, identity, retired, now.tick, grace) {
                     PinState::Served => {}
                     PinState::Waiting(deadline) => {
@@ -898,9 +905,7 @@ impl Scheduler {
                     PinState::Unserved(op) => failed.push(op),
                 }
             }
-            if !self.hold_grace(identity, earliest) {
-                self.fail_unholdable(&keys, identity, now.tick, grace, &mut failed);
-            }
+            self.hold_grace(identity, earliest);
         }
         for key in requeued {
             let Some(identity) = self
@@ -916,10 +921,8 @@ impl Scheduler {
             match self.examine_pin(key, &identity, false, now.tick, grace) {
                 PinState::Served => {}
                 PinState::Waiting(deadline) => {
-                    let held = self.graces.id(&identity).is_some()
-                        || self.hold_grace(&identity, Some(deadline));
-                    if !held {
-                        self.fail_unholdable(&[key], &identity, now.tick, grace, &mut failed);
+                    if self.graces.id(&identity).is_none() {
+                        self.hold_grace(&identity, Some(deadline));
                     }
                 }
                 PinState::Unserved(op) => failed.push(op),
@@ -930,43 +933,28 @@ impl Scheduler {
         }
     }
 
-    /// Arms the identity's grace timer at `deadline`, or disarms it when nothing waits. Returns
-    /// whether the timer could be named.
-    fn hold_grace(&mut self, identity: &ActionEnvironment, deadline: Option<Tick>) -> bool {
-        let Some(deadline) = deadline else {
-            if let Some(id) = self.graces.id(identity) {
-                self.timers.disarm(TimerSubject::Rootfs(id));
-                self.graces.release(id);
-            }
-            return true;
-        };
-        let Some(id) = self.graces.acquire(identity) else {
-            return false;
-        };
-        self.timers.arm(TimerSubject::Rootfs(id), deadline);
-        true
-    }
-
-    /// Fails the waiting actions among `keys` that cannot be given a grace timer.
-    fn fail_unholdable(
-        &mut self,
-        keys: &[OperationKey],
-        identity: &ActionEnvironment,
-        tick: Tick,
-        grace: Duration,
-        failed: &mut Vec<PinnedFailure>,
-    ) {
-        for &key in keys {
-            if let PinState::Unserved(op) = self.examine_pin(key, identity, true, tick, grace) {
-                failed.push(op);
-            }
+    /// Arms the identity's grace timer at `deadline`, or disarms it when nothing waits.
+    fn hold_grace(&mut self, identity: &ActionEnvironment, deadline: Option<Tick>) {
+        if let Some(deadline) = deadline {
+            let id = self.graces.acquire(identity);
+            self.timers.arm(TimerSubject::Rootfs(id), deadline);
+        } else if let Some(id) = self.graces.id(identity) {
+            self.timers.disarm(TimerSubject::Rootfs(id));
+            self.graces.release(id);
         }
     }
 
     fn fail_pinned(&mut self, failure: PinnedFailure, out: &mut Effects) {
-        let (key, operation, environment, candidates) = failure;
+        let PinnedFailure {
+            key,
+            operation,
+            environment,
+            candidates,
+        } = failure;
+        if !self.operations.complete(key, &mut self.queue) {
+            return;
+        }
         let offered = Servable::new(&self.workers).offered(candidates);
-        self.operations.complete(key, &mut self.queue);
         let event = PublishEvent::Failed {
             operation: key,
             failure: TerminalFailure::RootfsRetired {
@@ -1001,7 +989,12 @@ impl Scheduler {
         }
         let since = *op.unserved_since.get_or_insert(tick);
         if retired || tick.saturating_duration_since(since) >= grace {
-            return PinState::Unserved((key, op.name.clone(), identity.clone(), op.candidates));
+            return PinState::Unserved(PinnedFailure {
+                key,
+                operation: op.name.clone(),
+                environment: identity.clone(),
+                candidates: op.candidates,
+            });
         }
         PinState::Waiting(since + grace)
     }
@@ -1174,10 +1167,20 @@ impl Scheduler {
     }
 
     /// Retains physical cordons present in `census`, pruning entries absent longer than `grace`.
-    pub fn retain_drains(&mut self, now: Now, grace: Duration, census: &Census, out: &mut Effects) {
+    ///
+    /// `observed` is the tick `census` was taken at, which dates the absences; `now` is the
+    /// scheduler's own clock, which dates the pinned actions' grace.
+    pub fn retain_drains(
+        &mut self,
+        now: Now,
+        observed: Tick,
+        grace: Duration,
+        census: &Census,
+        out: &mut Effects,
+    ) {
         let cleared = self
             .cordons
-            .retain_drains(now.tick, grace, census, &mut self.workers);
+            .retain_drains(observed, grace, census, &mut self.workers);
         for worker in cleared {
             self.workers.reserve_dispatch_slot(worker);
             self.workers.exclude_from_dispatch(worker);
@@ -2073,6 +2076,7 @@ mod tests {
     use crate::escalation::{EscalationFailureReason, KillResource};
     use crate::handoff::RehomeReason;
     use crate::operations::OperationStage;
+    use crate::workers::DrainSources;
 
     fn now(secs: u64) -> Now {
         Now {
@@ -2362,6 +2366,7 @@ mod tests {
     fn retain(scheduler: &mut Scheduler, at: u64, grace_secs: u64, census: &Census) {
         scheduler.retain_drains(
             now(at),
+            now(at).tick,
             Duration::from_secs(grace_secs),
             census,
             &mut Effects::new(),
@@ -2448,7 +2453,9 @@ mod tests {
             })
             .collect();
         scheduler.on_worker_lost(now(2), first, &mut Effects::new());
-        // The reconnecting worker takes one action, so the other stays queued while it serves.
+        // The reconnecting worker takes one action, so the other stays queued while it serves. No
+        // timer fires between the regain (t=5) and the second loss (t=8), so only the scan on
+        // the regain can have cleared the first loss's grace.
         let second = scheduler
             .register(now(5), single("old", 2), &mut Effects::new())
             .expect("reconnected");
@@ -2459,58 +2466,68 @@ mod tests {
                 .filter(|key| rootfs_failure(&out, **key).is_some())
                 .count()
         };
-        assert_eq!(
-            failed_by(&mut scheduler, 14),
-            0,
-            "served again, so no grace runs"
-        );
         let mut lost = Effects::new();
-        scheduler.on_worker_lost(now(20), second, &mut lost);
+        scheduler.on_worker_lost(now(8), second, &mut lost);
         assert!(
             keys.iter().all(|key| rootfs_failure(&lost, *key).is_none()),
             "a stale unserved_since would fail the queued action at once: {lost:?}"
         );
         assert_eq!(
-            failed_by(&mut scheduler, 29),
+            failed_by(&mut scheduler, 17),
             0,
-            "the grace restarts at the second loss, not at the first"
+            "the grace restarts at the second loss (t=8), not at the first (t=2) or the regain"
         );
         assert!(
-            failed_by(&mut scheduler, 30) > 0,
-            "and ends one worker_timeout later"
+            failed_by(&mut scheduler, 18) > 0,
+            "and ends one worker_timeout after the second loss"
         );
     }
 
     #[test]
-    fn a_controller_handoff_does_not_fail_queued_pins_of_the_old_rootfs() {
-        let catalog = two_fleet_catalog();
-        let mut policy = default_policy();
-        policy.worker_timeout = Duration::from_secs(10);
-        let mut scheduler = make_scheduler(&catalog, policy);
-        let mut effects = Effects::new();
-        let mut busy = worker_on_rootfs("small", "old", 1, "host:old");
-        busy.max_inflight = Some(NonZeroU32::MIN);
-        scheduler.register(now(0), busy, &mut effects).expect("old");
-        let keys: Vec<OperationKey> = ["operations/a", "operations/b"]
-            .into_iter()
-            .map(|name| {
-                scheduler
-                    .execute(now(1), pinned_req(name, "host:old"), &mut effects)
-                    .expect("admitted")
-            })
-            .collect();
-        let mut into = ControllerDrain::default();
-        let mut handoff = Effects::new();
-        scheduler
-            .hand_off(now(2), false, &mut into, &mut handoff)
-            .expect("handoff");
-        let mut late = Effects::new();
-        scheduler.on_timer(now(2 + 60), &mut late);
-        for key in keys {
-            assert!(
-                rootfs_failure(&late, key).is_none() && rootfs_failure(&handoff, key).is_none(),
-                "a handoff holds the workers, it does not retire their rootfs: {late:?}"
-            );
+    fn holds_do_not_fail_queued_pins_of_the_old_rootfs() {
+        for hold in ["handoff", "standby", "paused"] {
+            let catalog = two_fleet_catalog();
+            let mut policy = default_policy();
+            policy.worker_timeout = Duration::from_secs(10);
+            let mut scheduler = make_scheduler(&catalog, policy);
+            let mut effects = Effects::new();
+            let mut busy = worker_on_rootfs("small", "old", 1, "host:old");
+            busy.max_inflight = Some(NonZeroU32::MIN);
+            let worker = scheduler.register(now(0), busy, &mut effects).expect("old");
+            let keys: Vec<OperationKey> = ["operations/a", "operations/b"]
+                .into_iter()
+                .map(|name| {
+                    scheduler
+                        .execute(now(1), pinned_req(name, "host:old"), &mut effects)
+                        .expect("admitted")
+                })
+                .collect();
+            let mut held = Effects::new();
+            match hold {
+                "handoff" => scheduler
+                    .hand_off(now(2), false, &mut ControllerDrain::default(), &mut held)
+                    .expect("handoff"),
+                "standby" => {
+                    scheduler.workers.change_drain(worker, |drain| {
+                        drain.set(DrainSources::STANDBY, true);
+                    });
+                }
+                _ => {
+                    scheduler.workers.set_paused(worker, true);
+                }
+            }
+            let mut early = Effects::new();
+            scheduler.on_timer(now(3), &mut early);
+            let mut late = Effects::new();
+            scheduler.on_timer(now(2 + 60), &mut late);
+            for key in &keys {
+                for seen in [&held, &early, &late] {
+                    assert!(
+                        rootfs_failure(seen, *key).is_none(),
+                        "{hold} holds the worker, it does not retire its rootfs: {seen:?}"
+                    );
+                }
+            }
         }
     }
 

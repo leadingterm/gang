@@ -1007,7 +1007,7 @@ impl<C: Clock> ControllerActor<C> {
     /// Prunes cordons absent from `census` at the caller's `tick`, then publishes the effects.
     fn retain_drains(&mut self, now: Now, tick: Tick, grace: Duration, census: &Census) {
         self.scheduler
-            .retain_drains(Now { tick, ..now }, grace, census, &mut self.effects);
+            .retain_drains(now, tick, grace, census, &mut self.effects);
         self.drain_effects(now);
     }
 
