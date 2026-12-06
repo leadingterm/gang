@@ -2738,6 +2738,7 @@ mod tests {
             assert!(
                 self.operations
                     .complete(previous.operation, &mut self.queue)
+                    .is_ok()
             );
             let mut out = Vec::new();
             scan_queue_for_worker(
@@ -3083,6 +3084,7 @@ mod tests {
             assert!(
                 self.operations
                     .complete(assignment.operation, &mut self.queue)
+                    .is_ok()
             );
         }
 
@@ -3275,7 +3277,17 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(stream.dispatch(0), 200);
         }
-        assert!(stream.operations.complete(interactive, &mut stream.queue));
+        assert!(
+            stream
+                .operations
+                .mark_running(interactive, &mut stream.queue)
+        );
+        assert!(
+            stream
+                .operations
+                .complete(interactive, &mut stream.queue)
+                .is_ok()
+        );
 
         let gate_refill = stream.enqueue(200);
         assert!(
@@ -3718,7 +3730,7 @@ mod tests {
                     out[0].assign_seq,
                 )
                 .expect("release Background");
-            assert!(operations.complete(background, &mut queue));
+            assert!(operations.complete(background, &mut queue).is_ok());
         }
     }
 

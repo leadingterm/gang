@@ -67,8 +67,9 @@ pub use learned::Learned;
 pub use ledger::{LedgerError, WorkerLedger, cmp_reserved_cpu_fraction, ledger_capacity};
 pub use listing::{fill_actions, project_actions};
 pub use operations::{
-    AdmitError, AdmitOutcome, ClientLessExpiry, DedupKey, NewOperation, Now, Operation,
-    OperationKey, OperationStage, Operations, RetryCounts, UnwatchResult, canonical_platform_key,
+    AdmitError, AdmitOutcome, ClientLessExpiry, CompleteError, DedupKey, DroppedOperation,
+    NewOperation, Now, Operation, OperationKey, OperationStage, Operations, RetryCounts,
+    UnwatchResult, canonical_platform_key,
 };
 pub use pending::{OldestQueued, PENDING_CELLS};
 pub use placement::{

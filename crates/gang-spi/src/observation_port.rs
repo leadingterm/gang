@@ -149,8 +149,13 @@ pub struct Executed {
 pub enum QueueEnd {
     /// A worker took the action.
     Dispatched,
-    /// The client cancelled it, or every client stopped waiting for it.
+    /// The client cancelled it.
     Cancelled,
+    /// Every client stopped waiting for it and `client_action_timeout` passed, so it was dropped.
+    Dropped,
+    /// It failed while queued because it can never be placed, as when the rootfs it is pinned to
+    /// is retired.
+    Failed,
 }
 
 impl QueueEnd {
@@ -160,6 +165,8 @@ impl QueueEnd {
         match self {
             Self::Dispatched => "dispatched",
             Self::Cancelled => "cancelled",
+            Self::Dropped => "dropped",
+            Self::Failed => "failed",
         }
     }
 }

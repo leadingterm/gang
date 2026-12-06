@@ -1,5 +1,7 @@
 //! Caller-owned reusable output buffer of pure directives emitted by [`Scheduler`](crate::Scheduler).
 
+use std::time::Duration;
+
 use gang_clock::{Tick, Timestamp};
 use gang_spi::{Phase, QueueEnd};
 use gang_types::{
@@ -10,7 +12,7 @@ use gang_types::{
 use crate::attempts::{AttemptKey, KillReason, PublishEvent, TerminalFailure};
 use crate::handoff::RehomeReason;
 use crate::operations::OperationKey;
-use crate::qos::GateAudit;
+use crate::qos::{GateAudit, PriorityTier};
 use crate::workers::WorkerKey;
 
 /// Stage transition emitted on an operation's watcher channel.
@@ -156,13 +158,19 @@ pub enum Effect {
         /// Updated operation lifecycle event.
         event: OperationUpdate,
     },
-    /// An operation left the queue without a worker taking it, so its wait ended there. A worker
-    /// taking an operation ends its wait in the attempt's own queue entry.
+    /// An operation's wait in the queue ended, at the transition itself: a worker took it, it was
+    /// cancelled, or it was dropped. The wait of every attempt and requeue is its own.
     QueueWaitEnded {
         /// The operation that was waiting.
         operation: OperationKey,
-        /// From its latest queue entry to now.
-        wait: Phase,
+        /// The tier it was queued in.
+        tier: PriorityTier,
+        /// The fleet of the worker that took it, for a dispatch.
+        fleet: Option<usize>,
+        /// From its latest queue entry to now, on the monotonic clock.
+        elapsed: Duration,
+        /// The same wait on the wall clock, when both ends were reported.
+        wait: Option<Phase>,
         /// How the wait ended.
         end: QueueEnd,
     },

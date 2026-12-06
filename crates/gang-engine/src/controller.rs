@@ -1798,7 +1798,83 @@ mod tests {
         assert_eq!(wait.end, gang_spi::QueueEnd::Cancelled);
         assert_eq!(wait.wait.duration(), Duration::from_mins(40));
         assert_eq!(wait.origin.build.invocation.as_str(), "inv-1");
+        sync(&handle).await;
+        assert!(
+            next_observation_is_pending(&mut observations),
+            "a wait is reported once"
+        );
 
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    fn next_observation_is_pending(observations: &mut gang_spi::Observations) -> bool {
+        use std::future::Future as _;
+
+        let mut next = std::pin::pin!(observations.next());
+        next.as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_wait_a_scan_ends_is_reported_even_if_the_worker_is_evicted_in_the_same_batch() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let (sink, mut observations) =
+            ObservationSink::channel(NonZeroUsize::new(8).expect("8"), NonZeroUsize::MIN);
+        let (handle, task) = spawn_controller(
+            make_scheduler(test_policy()),
+            Arc::clone(&clock),
+            ActorConfig {
+                worker_outbound_depth: NonZeroUsize::MIN,
+                ..ActorConfig::default()
+            },
+            LearnedSlot::empty(),
+            ControllerRuntime {
+                observations: Some(sink),
+                ..crate::actor::test_runtime()
+            },
+        );
+        let caller = test_identity();
+        let mut waiting = Vec::new();
+        for name in ["first", "second"] {
+            waiting.push(
+                handle
+                    .execute(ExecuteSpec {
+                        request: sized_request(&format!("operations/{name}"), 3),
+                        caller: Some(Arc::clone(&caller)),
+                        origin: Some(test_origin(Arc::clone(&caller))),
+                        inline: None,
+                        timeout: None,
+                    })
+                    .await
+                    .expect("execute"),
+            );
+        }
+        clock.advance(Duration::from_secs(30));
+
+        // One scan assigns both to the worker, whose outbound channel holds one message: the
+        // second assignment evicts the worker and removes both attempts.
+        let _worker = handle
+            .register_worker(worker_reg("i-evicted", 1))
+            .await
+            .expect("register");
+        sync(&handle).await;
+
+        for _ in 0..2 {
+            let delivery = tokio::time::timeout(Duration::from_secs(5), observations.next())
+                .await
+                .expect("both waits are reported")
+                .expect("observation");
+            let Some(Observation::Queued(wait)) = delivery.into_observation() else {
+                panic!("expected a queue wait");
+            };
+            assert_eq!(wait.end, gang_spi::QueueEnd::Dispatched);
+            assert_eq!(wait.wait.duration(), Duration::from_secs(30));
+        }
+        assert!(next_observation_is_pending(&mut observations));
+
+        drop(waiting);
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
     }

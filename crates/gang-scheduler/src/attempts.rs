@@ -1119,7 +1119,7 @@ impl Attempts {
                     durations,
                     rates,
                 );
-                operations.complete(attempt.operation, queue);
+                complete_if_running(operations, attempt.operation, queue);
                 CompletedOutcome::Completed {
                     attempt_key: key,
                     operation: attempt.operation,
@@ -1275,7 +1275,8 @@ impl Attempts {
                 .and_then(|name| {
                     operations
                         .complete(operation, queue)
-                        .then_some(PublishEvent::Failed {
+                        .ok()
+                        .map(|()| PublishEvent::Failed {
                             operation,
                             failure: TerminalFailure::DeadlineExceeded { operation: name },
                         })
@@ -1505,7 +1506,7 @@ fn apply_worker_loss(
     } else {
         let op_name = op.name.clone();
         let losses = op.retry_counts.worker_loss;
-        operations.complete(op_key, queue);
+        complete_if_running(operations, op_key, queue);
         (
             false,
             Some(PublishEvent::Failed {
@@ -1544,6 +1545,17 @@ fn operation_exec_snapshot(
     ))
 }
 
+/// Completes `key` and returns whether it did. It does not when the operation is no longer
+/// running: it ended or was requeued since the attempt that finished it started, and then the
+/// publication that follows is the only consequence of the attempt.
+fn complete_if_running(
+    operations: &mut Operations,
+    key: OperationKey,
+    queue: &mut OperationQueue,
+) -> bool {
+    operations.complete(key, queue).is_ok()
+}
+
 fn finish_worker_deadline(
     attempt_key: AttemptKey,
     operation: OperationKey,
@@ -1558,7 +1570,7 @@ fn finish_worker_deadline(
             worker,
         };
     };
-    operations.complete(operation, queue);
+    complete_if_running(operations, operation, queue);
     ExecutedOutcome::Failed {
         attempt_key,
         operation,
@@ -1688,7 +1700,7 @@ fn apply_escalation(
             Ok(next_reservation)
         }
         EscalationDecision::Fail(failure) => {
-            operations.complete(operation, queue);
+            complete_if_running(operations, operation, queue);
             Err(PublishEvent::Failed {
                 operation,
                 failure: TerminalFailure::Escalation(failure),
@@ -1828,7 +1840,7 @@ fn finish_completion_failure(
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> CompletedOutcome {
-    operations.complete(attempt.operation, queue);
+    complete_if_running(operations, attempt.operation, queue);
     CompletedOutcome::Failed {
         attempt_key,
         operation: attempt.operation,

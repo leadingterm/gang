@@ -14,8 +14,8 @@ use std::time::Duration;
 use gang_clock::{Tick, Timestamp};
 use gang_config::{ActionsConfig, ScalingConfig};
 use gang_spi::{
-    ActionsView, ControllerDrain, LearnedHistory, ListingLimits, Phase, QueueEnd, SchedulerSnapshot,
-    WorkerCacheStats,
+    ActionsView, ControllerDrain, LearnedHistory, ListingLimits, Phase, QueueEnd,
+    SchedulerSnapshot, WorkerCacheStats,
 };
 use gang_types::{
     ActionEnvironment, ActionResources, AttemptId, Bytes, FleetCatalog, FleetCountError, FleetName,
@@ -811,7 +811,15 @@ impl Scheduler {
         if outcome.previous_stage == Some(crate::operations::OperationStage::Queued)
             && let Some(op) = self.operations.get(key)
         {
-            Self::push_queue_wait_end(key, op.queued_at, now, out);
+            Self::push_queue_wait_end(
+                key,
+                op.priority,
+                None,
+                op.queued_at,
+                now,
+                QueueEnd::Cancelled,
+                out,
+            );
         }
         if let Some(publish) = outcome.publish {
             self.push_publish(publish, out);
@@ -1129,7 +1137,7 @@ impl Scheduler {
             }
         }
         for failure in failed {
-            self.fail_pinned(failure, out);
+            self.fail_pinned(failure, now, out);
         }
         self.dispatch_fleets(opened, now, out);
     }
@@ -1159,15 +1167,26 @@ impl Scheduler {
         }
     }
 
-    fn fail_pinned(&mut self, failure: PinnedFailure, out: &mut Effects) {
+    fn fail_pinned(&mut self, failure: PinnedFailure, now: Now, out: &mut Effects) {
         let PinnedFailure {
             key,
             operation,
             environment,
             candidates,
         } = failure;
-        if !self.operations.complete(key, &mut self.queue) {
+        let Some(queued_at) = self.operations.fail_queued(key, &mut self.queue) else {
             return;
+        };
+        if let Some(op) = self.operations.get(key) {
+            Self::push_queue_wait_end(
+                key,
+                op.priority,
+                None,
+                queued_at,
+                now,
+                QueueEnd::Failed,
+                out,
+            );
         }
         let offered = Servable::new(&self.workers).offered(candidates);
         let event = PublishEvent::Failed {
@@ -1266,9 +1285,17 @@ impl Scheduler {
         for worker in effects.backfill_fences {
             self.fence_backfill_worker(now, worker, out);
         }
-        for (dropped, queued_at) in effects.dropped_operations {
-            self.remove_profile(dropped);
-            Self::push_queue_wait_end(dropped, queued_at, now, out);
+        for dropped in effects.dropped_operations {
+            self.remove_profile(dropped.key);
+            Self::push_queue_wait_end(
+                dropped.key,
+                dropped.priority,
+                None,
+                dropped.queued_at,
+                now,
+                QueueEnd::Dropped,
+                out,
+            );
         }
         for publish in effects.publish {
             self.cleanup_terminal_publish(&publish);
@@ -2172,6 +2199,19 @@ impl Scheduler {
             out.push(Effect::BackfillHeadStarted { wait, overrun });
         }
 
+        let fleet = self
+            .workers
+            .get(assignment.worker)
+            .map(|worker| worker.fleet);
+        Self::push_queue_wait_end(
+            assignment.operation,
+            assignment.priority,
+            fleet,
+            assignment.queued_at,
+            now,
+            QueueEnd::Dispatched,
+            out,
+        );
         out.push(Effect::AssignWorker {
             worker: assignment.worker,
             attempt: attempt_key,
@@ -2226,17 +2266,27 @@ impl Scheduler {
         }
     }
 
-    /// Reports that `operation` was cancelled or dropped while it waited since `queued_at`. An
-    /// operation leaves the queue for a terminal outcome only by being cancelled: failures
-    /// happen to attempts, which a worker has taken.
-    fn push_queue_wait_end(operation: OperationKey, queued_at: Now, now: Now, out: &mut Effects) {
-        if let Some(wait) = Phase::reported(queued_at.wall, now.wall) {
-            out.push(Effect::QueueWaitEnded {
-                operation,
-                wait,
-                end: QueueEnd::Cancelled,
-            });
-        }
+    /// Reports the end of `operation`'s wait in the queue, which began at `queued_at`. An
+    /// operation leaves the queue by dispatch, cancellation, being dropped, or failing while it
+    /// waits because it can never be placed (a retired rootfs pin); every other failure happens
+    /// to an attempt, which a worker has taken.
+    fn push_queue_wait_end(
+        operation: OperationKey,
+        priority: i32,
+        fleet: Option<usize>,
+        queued_at: Now,
+        now: Now,
+        end: QueueEnd,
+        out: &mut Effects,
+    ) {
+        out.push(Effect::QueueWaitEnded {
+            operation,
+            tier: crate::PriorityTier::from_priority(priority),
+            fleet,
+            elapsed: now.tick.saturating_duration_since(queued_at.tick),
+            wait: Phase::reported(queued_at.wall, now.wall),
+            end,
+        });
     }
 
     fn cleanup_terminal_publish(&mut self, publish: &PublishEvent) {
@@ -2577,6 +2627,14 @@ mod tests {
                 failed(&effects),
                 retired,
                 "retired {retired}: a blip must not fail it, retirement must: {effects:?}"
+            );
+            assert_eq!(
+                queue_waits(&effects)
+                    .iter()
+                    .any(|&(operation, _, end)| operation == queued
+                        && end == gang_spi::QueueEnd::Failed),
+                retired,
+                "a pinned action that fails while queued ends its wait as failed: {effects:?}"
             );
             if !retired {
                 let mut later = Effects::new();
@@ -7395,18 +7453,54 @@ mod tests {
         );
     }
 
-    /// The queue waits an effect batch ended without a worker taking the operation.
+    /// The queue waits an effect batch ended, with how each ended.
     fn queue_waits(out: &Effects) -> Vec<(OperationKey, Duration, gang_spi::QueueEnd)> {
         out.iter()
             .filter_map(|effect| match effect {
                 Effect::QueueWaitEnded {
                     operation,
-                    wait,
+                    elapsed,
                     end,
-                } => Some((*operation, wait.duration(), *end)),
+                    ..
+                } => Some((*operation, *elapsed, *end)),
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_dispatch_ends_the_wait_that_began_at_its_queue_entry() {
+        let cat = FleetCatalog::try_new(vec![fleet_props("small", 8, None)]).expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let mut out = Effects::new();
+        let op = sched
+            .execute(
+                now(2),
+                exec_req("operations/waits", b"waits", 100),
+                &mut out,
+            )
+            .expect("execute");
+        assert!(queue_waits(&out).is_empty(), "still queued");
+
+        out.clear();
+        sched
+            .register(
+                now(9),
+                worker_reg("small", "i-1", 1, 16_000, 8, 100),
+                &mut out,
+            )
+            .expect("worker");
+
+        assert_eq!(
+            queue_waits(&out),
+            [(op, Duration::from_secs(7), gang_spi::QueueEnd::Dispatched)],
+            "the wait ends in the scan that assigns it, whatever happens to the attempt later"
+        );
+        assert!(
+            out.iter()
+                .any(|effect| matches!(effect, Effect::QueueWaitEnded { fleet: Some(0), .. })),
+            "a dispatch names the fleet of its worker"
+        );
     }
 
     #[test]
@@ -7515,7 +7609,7 @@ mod tests {
 
         assert_eq!(
             queue_waits(&out),
-            [(op, Duration::from_secs(6), gang_spi::QueueEnd::Cancelled)],
+            [(op, Duration::from_secs(6), gang_spi::QueueEnd::Dropped)],
             "the wait counts although the operation is dropped from the registry"
         );
         assert!(sched.operations().get(op).is_none());

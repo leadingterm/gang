@@ -26,11 +26,10 @@ use gang_reapi::google::rpc::Code as RpcCode;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
 use gang_scheduler::{
-    AdmissionError, AdmissionRequest, AdmitError, AttemptKey, Census, CompletedObservation,
-    CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError,
-    KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason,
-    ScanSegment, Scheduler, SketchError, WorkerCompleted, WorkerEvent, WorkerKey,
-    WorkerRegistration,
+    AdmissionError, AdmissionRequest, AdmitError, Census, CompletedObservation, CompletionStatus,
+    CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError, KillReason, Now,
+    OperationKey, OperationUpdate, RegisterError, RehomeReason, ScanSegment, Scheduler,
+    SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
@@ -1971,27 +1970,10 @@ impl<C: Clock + 'static> ControllerActor<C> {
         self.next_queue_sample = Some(now + SAMPLE_INTERVAL);
     }
 
-    /// Records the wait that ends with this assignment, measured from the queue entry the
-    /// attempt was dispatched from.
-    fn record_queue_wait(&self, now: Now, worker: WorkerKey, attempt: AttemptKey, priority: i32) {
-        let (Some(worker), Some(attempt)) = (
-            self.scheduler.workers().get(worker),
-            self.scheduler.attempts().get(attempt),
-        ) else {
-            return;
-        };
-        self.queue_metrics.record_wait(
-            worker.fleet,
-            gang_scheduler::PriorityTier::from_priority(priority),
-            now.tick.saturating_duration_since(attempt.queued_at.tick),
-        );
-    }
-
     fn apply_effect(&mut self, now: Now, effect: Effect) {
         match effect {
             Effect::AssignWorker {
                 worker,
-                attempt,
                 attempt_id,
                 operation,
                 cpu_weight,
@@ -2004,16 +1986,13 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 segment,
                 ..
             } => {
-                self.record_assignment(
-                    now,
+                self.record_dispatch(
                     Dispatch {
                         operation,
-                        attempt,
                         attempt_id: &attempt_id,
                         worker,
                         segment,
                     },
-                    priority,
                     backfill,
                 );
                 if let Some(assign) = self.build_assign(
@@ -2055,9 +2034,12 @@ impl<C: Clock + 'static> ControllerActor<C> {
             }
             Effect::QueueWaitEnded {
                 operation,
+                tier,
+                fleet,
+                elapsed,
                 wait,
                 end,
-            } => self.end_queue_wait(operation, end, Some(wait), None),
+            } => self.end_queue_wait(operation, tier, fleet, elapsed, wait, end),
             Effect::AuditGateTier(audit) => {
                 self.emit_gate_tier_audit(audit);
             }
@@ -2105,21 +2087,9 @@ impl<C: Clock + 'static> ControllerActor<C> {
         self.notify_watchers(now, operation, event);
     }
 
-    fn record_assignment(
-        &mut self,
-        now: Now,
-        dispatch: Dispatch<'_>,
-        priority: i32,
-        backfill: Option<gang_scheduler::BackfillKind>,
-    ) {
-        self.record_queue_wait(now, dispatch.worker, dispatch.attempt, priority);
-        self.record_dispatch(now, dispatch, backfill);
-    }
-
-    /// Counts a dispatch by the scan segment that found it, and ends the operation's queue wait.
+    /// Counts a dispatch by the scan segment that found it, and logs it.
     fn record_dispatch(
-        &mut self,
-        now: Now,
+        &self,
         dispatch: Dispatch<'_>,
         backfill: Option<gang_scheduler::BackfillKind>,
     ) {
@@ -2128,15 +2098,28 @@ impl<C: Clock + 'static> ControllerActor<C> {
         }
         self.dispatch_segments
             .add(1, &[KeyValue::new("segment", dispatch.segment.as_str())]);
-        let Some(attempt) = self.scheduler.attempts().get(dispatch.attempt) else {
+        let Some(meta) = self.op_meta.get(&dispatch.operation) else {
             return;
         };
-        let wait = Phase::reported(attempt.queued_at.wall, now.wall);
-        self.end_queue_wait(
-            dispatch.operation,
-            QueueEnd::Dispatched,
-            wait,
-            Some(dispatch),
+        let Some(attribution) = meta.attribution.as_ref() else {
+            return;
+        };
+        let worker = self
+            .scheduler
+            .workers()
+            .get(dispatch.worker)
+            .map_or("", |record| record.id.as_str());
+        tracing::info!(
+            target: "gang::scheduler::operation",
+            event = "dispatched",
+            invocation = invocation(meta.origin.as_deref()),
+            operation = %attribution.name,
+            attempt = dispatch.attempt_id.as_str(),
+            worker,
+            segment = dispatch.segment.as_str(),
+            target = attribution.target.as_ref().map_or("", |target| target.as_str()),
+            mnemonic = attribution.mnemonic.as_ref().map_or("", |mnemonic| mnemonic.as_str()),
+            "operation dispatched"
         );
     }
 
@@ -2306,35 +2289,36 @@ impl<C: Clock + 'static> ControllerActor<C> {
         }
     }
 
-    /// Ends the operation's wait in the queue: reports it to the build sink and logs it with the
-    /// build's invocation, so a slow or abandoned action can be traced to its Bazel invocation.
+    /// Reports the end of an operation's wait in the queue to the queue metrics and the build
+    /// sink, and logs it with the build's invocation, so a slow or abandoned action can be traced
+    /// to its Bazel invocation.
     fn end_queue_wait(
         &self,
         operation: OperationKey,
-        end: QueueEnd,
+        tier: gang_scheduler::PriorityTier,
+        fleet: Option<usize>,
+        elapsed: Duration,
         wait: Option<Phase>,
-        dispatch: Option<Dispatch<'_>>,
+        end: QueueEnd,
     ) {
+        if let Some(fleet) = fleet {
+            self.queue_metrics.record_wait(fleet, tier, elapsed);
+        }
         let Some(meta) = self.op_meta.get(&operation) else {
             return;
         };
         let Some(attribution) = meta.attribution.as_ref() else {
             return;
         };
-        let worker = dispatch
-            .and_then(|dispatch| self.scheduler.workers().get(dispatch.worker))
-            .map_or("", |record| record.id.as_str());
         tracing::info!(
             target: "gang::scheduler::operation",
-            event = end.as_str(),
+            event = "left_queue",
+            end = end.as_str(),
             invocation = invocation(meta.origin.as_deref()),
             operation = %attribution.name,
-            attempt = dispatch.map_or("", |dispatch| dispatch.attempt_id.as_str()),
-            worker,
-            segment = dispatch.map_or("", |dispatch| dispatch.segment.as_str()),
             target = attribution.target.as_ref().map_or("", |target| target.as_str()),
             mnemonic = attribution.mnemonic.as_ref().map_or("", |mnemonic| mnemonic.as_str()),
-            queued_ms = wait.map_or(0, |wait| u64::try_from(wait.duration().as_millis()).unwrap_or(u64::MAX)),
+            queued_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             "operation left the queue"
         );
         if let (Some(sink), Some(origin), Some(wait)) =
@@ -2438,7 +2422,6 @@ impl<C: Clock + 'static> ControllerActor<C> {
 #[derive(Clone, Copy)]
 struct Dispatch<'a> {
     operation: OperationKey,
-    attempt: AttemptKey,
     attempt_id: &'a AttemptId,
     worker: WorkerKey,
     segment: ScanSegment,
