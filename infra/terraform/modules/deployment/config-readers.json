@@ -1,0 +1,18 @@
+{
+  "worker_reads": [
+    "actions",
+    "authentication.workers",
+    "cache",
+    "endpoint",
+    "execution",
+    "fleets",
+    "limits",
+    "metrics",
+    "provisioner",
+    "sandbox",
+    "server.ca_pin",
+    "signer",
+    "worker",
+    "worker_endpoint"
+  ]
+}

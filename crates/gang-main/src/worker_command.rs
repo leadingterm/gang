@@ -1,12 +1,13 @@
 //! `gang worker`: composes one worker from the configured plugins and runs it until shutdown.
 
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use gang_client::ClientOptions;
 use gang_clock::{Clock, SystemClock};
-use gang_config::{GangConfig, InputTrees, WorkerConfig};
+use gang_config::{InputTrees, WorkerConfig, WorkerView};
 use gang_engine::{Engine, EngineConfig};
 use gang_spi::{ActionIsolationPort, PluginContext, SchedulerPort};
 use gang_types::{AuthenticationSettings, ProviderName, Url};
@@ -38,20 +39,22 @@ impl WorkerDeployment for GangWorker {
 /// Runs `gang worker` with the configuration and endpoint flags in `args` until shutdown.
 pub(crate) fn run(args: WorkerArgs, out: &Output) -> Result<ExitCode> {
     logging::init(out.stderr_ansi())?;
-    let mut loaded = LoadedConfig::load(&args.config)?;
-    if loaded.config.execution.input_trees == InputTrees::Lazy {
-        loaded
-            .config
-            .worker
-            .runtime
-            .worker_threads
-            .get_or_insert_with(|| {
-                std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
-            });
+    let LoadedConfig { path, config } = LoadedConfig::load(&args.config)?;
+    let mut view = config.into_worker_view();
+    if view.execution.input_trees == InputTrees::Lazy {
+        view.worker.runtime.worker_threads.get_or_insert_with(|| {
+            std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+        });
     }
-    let metrics = loaded.config.metrics.clone();
-    with_worker_runtime(loaded.config.worker.runtime, &metrics, |dedicated_tasks| {
-        serve(loaded, args.endpoint, args.worker_endpoint, dedicated_tasks)
+    let metrics = view.metrics.clone();
+    with_worker_runtime(view.worker.runtime, &metrics, |dedicated_tasks| {
+        serve(
+            path,
+            view,
+            args.endpoint,
+            args.worker_endpoint,
+            dedicated_tasks,
+        )
     })
 }
 
@@ -65,43 +68,28 @@ fn with_worker_runtime<T, Run: Future<Output = Result<T>>>(
     })
 }
 
-/// Builds the worker from `loaded` and runs it until shutdown, preemption, or a scheduler stop.
+/// Builds the worker from `view`, read from the configuration at `path`, and runs it until
+/// shutdown, preemption, or a scheduler stop.
 /// The endpoint flags override the configured `endpoint` and `worker_endpoint`.
 async fn serve(
-    loaded: LoadedConfig,
+    path: PathBuf,
+    view: WorkerView<Plugins>,
     endpoint_flag: Option<Url>,
     worker_endpoint_flag: Option<Url>,
     dedicated_tasks: usize,
 ) -> Result<ExitCode> {
     let shutdown = gang_os::shutdown_signal().map_err(MainError::Signals)?;
-    let LoadedConfig { path, config, .. } = loaded;
-    let GangConfig {
-        fleets,
-        actions,
-        worker,
-        sandbox,
-        execution,
-        limits,
-        endpoint: configured_endpoint,
-        authentication,
-        server,
-        provisioner,
-        cache,
-        signer,
-        worker_endpoint,
-        ..
-    } = config;
     let context = PluginContext { config_path: &path };
-    let endpoint = effective_endpoint(endpoint_flag, configured_endpoint);
+    let endpoint = effective_endpoint(endpoint_flag, view.endpoint);
     let public_endpoint = endpoint.clone();
-    let access = server_access(&authentication.workers, endpoint)?;
-    let pin = ServerPin::try_new(server.ca_pin, signer, &context)?;
-    let worker_endpoint = effective_endpoint(worker_endpoint_flag, worker_endpoint);
-    let provisioner = Provisioner::build(provisioner, &context)?;
-    let cache = Cache::build(cache, &context)?;
+    let access = server_access(&view.workers_authentication, endpoint)?;
+    let pin = ServerPin::try_new(view.ca_pin, view.signer, &context)?;
+    let worker_endpoint = effective_endpoint(worker_endpoint_flag, view.worker_endpoint);
+    let provisioner = Provisioner::build(view.provisioner, &context)?;
+    let cache = Cache::build(view.cache, &context)?;
     let scheduler = Engine::try_new(EngineConfig {
         worker_dedicated_tasks: dedicated_tasks,
-        ..EngineConfig::for_worker(worker_endpoint, &worker)
+        ..EngineConfig::for_worker(worker_endpoint, &view.worker)
     })
     .map_err(MainError::Scheduler)?;
     let controller_endpoints = public_endpoint
@@ -114,18 +102,18 @@ async fn serve(
         access,
         &SchedulerPort::endpoints(&scheduler).worker,
         pin,
-        enrollment_options(&worker),
+        enrollment_options(&view.worker),
         Arc::new(SystemClock::new()),
     )?;
 
     let settings = WorkerSettings {
-        actions: Arc::new(actions),
-        fleets,
-        worker,
-        sandbox,
-        execution,
+        actions: Arc::new(view.actions),
+        fleets: view.fleets,
+        worker: view.worker,
+        sandbox: view.sandbox,
+        execution: view.execution,
         controller_endpoints,
-        limits,
+        limits: view.limits,
         executable: std::env::current_exe().map_err(MainError::CurrentExecutable)?,
         // Unset PATH resolves sandbox programs to nothing; the worker then fails to start.
         search_path: std::env::var_os("PATH").unwrap_or_default(),

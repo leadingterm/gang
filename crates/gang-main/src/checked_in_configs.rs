@@ -7,7 +7,7 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-use gang_config::{ClientSecretSource, Document, Transport};
+use gang_config::{ClientSecretSource, Document, Transport, WorkerView};
 use gang_types::ClientSecret;
 
 use crate::config_file::LoadedConfig;
@@ -167,6 +167,156 @@ fn aws_mutation_deadline_must_fit_between_renewal_and_lapse() -> Result<(), Box<
         ..
     }) if actual == deadline && available == budget)
     );
+    Ok(())
+}
+
+/// Whether `key` (dot separated) is a path in `document`.
+fn has_path(document: &serde_json::Value, key: &str) -> bool {
+    key.split('.')
+        .try_fold(document, |node, segment| node.get(segment))
+        .is_some()
+}
+
+#[test]
+fn worker_reads_are_unique_paths() {
+    let reads = WorkerView::<Plugins>::READS;
+    let mut sorted = reads.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        reads.len(),
+        "duplicate worker reads in {reads:?}"
+    );
+}
+
+#[test]
+fn worker_reads_name_keys_of_the_checked_in_configs() -> Result<(), Box<dyn Error>> {
+    let mut documents = Vec::new();
+    for path in checked_in_configs()? {
+        let document = Document::<Plugins>::parse(&std::fs::read_to_string(&path)?)?;
+        documents.push(serde_json::to_value(&document)?);
+    }
+    let unmatched: Vec<&str> = WorkerView::<Plugins>::READS
+        .iter()
+        .copied()
+        .filter(|read| !documents.iter().any(|document| has_path(document, read)))
+        .collect();
+    assert!(
+        unmatched.is_empty(),
+        "worker reads that no checked-in config has: {unmatched:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn terraform_config_readers_json_renders_the_view() -> Result<(), Box<dyn Error>> {
+    let actual: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../infra/terraform/modules/deployment/config-readers.json"
+    ))?;
+    let mut worker_reads = WorkerView::<Plugins>::READS.to_vec();
+    worker_reads.sort_unstable();
+    let expected = serde_json::json!({ "worker_reads": worker_reads });
+    assert_eq!(
+        actual,
+        expected,
+        "config-readers.json must render the worker view:\n{}",
+        serde_json::to_string_pretty(&expected)?
+    );
+    Ok(())
+}
+
+/// The text of `configs/gang.aws.toml`.
+fn aws_text() -> Result<String, Box<dyn Error>> {
+    let path = checked_in_configs()?
+        .into_iter()
+        .find(|path| file_name(path) == "gang.aws.toml")
+        .ok_or("missing AWS config")?;
+    Ok(std::fs::read_to_string(path)?)
+}
+
+/// The Debug rendering of the worker view that `text` loads to.
+fn worker_view_debug(text: &str) -> Result<String, Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("gang.toml");
+    std::fs::write(&path, text)?;
+    let loaded = LoadedConfig::load(&path)?;
+    Ok(format!("{:#?}", loaded.config.into_worker_view()))
+}
+
+#[test]
+fn controller_only_changes_leave_the_worker_view_unchanged() -> Result<(), Box<dyn Error>> {
+    let base = aws_text()?;
+    let controller_only = base.replace("poll_interval = \"2s\"", "poll_interval = \"3s\"")
+        + "\n[server.cache_admission]\nmax_unary_rpcs = 1024\n"
+        + "\n[server.leadership]\nrenew_interval = \"1s\"\n"
+        + "\n[scaling]\nmax_cordons = 8\n"
+        + "\n[dashboard]\ndetail_interval = \"30s\"\n";
+    assert!(
+        controller_only.contains("poll_interval = \"3s\""),
+        "the poll_interval perturbation must apply"
+    );
+    let original = worker_view_debug(&base)?;
+    assert_eq!(
+        worker_view_debug(&controller_only)?,
+        original,
+        "a controller-only change must not change what a worker reads"
+    );
+    let worker_changed = base + "\n[worker]\nenrollment_request_timeout = \"23s\"\n";
+    assert_ne!(
+        worker_view_debug(&worker_changed)?,
+        original,
+        "a [worker] change must reach the worker view"
+    );
+    Ok(())
+}
+
+#[test]
+fn aws_controller_only_sections_are_an_explicit_set() -> Result<(), Box<dyn Error>> {
+    let path = checked_in_configs()?
+        .into_iter()
+        .find(|path| file_name(path) == "gang.aws.toml")
+        .ok_or("missing AWS config")?;
+    let document = Document::<Plugins>::parse(&std::fs::read_to_string(path)?)?;
+    let rendered = serde_json::to_value(&document)?;
+    let reads = WorkerView::<Plugins>::READS;
+    let covers = |section: &str| {
+        reads
+            .iter()
+            .any(|read| *read == section || read.starts_with(&format!("{section}.")))
+    };
+    let uncovered: std::collections::BTreeSet<&str> = rendered
+        .as_object()
+        .ok_or("a configuration renders as a table")?
+        .keys()
+        .map(String::as_str)
+        .filter(|section| !covers(section))
+        .collect();
+    let expected = [
+        "builds",
+        "client_action_timeout",
+        "dashboard",
+        "database",
+        "default_isa",
+        "health_listen",
+        "identity",
+        "listen",
+        "poll_interval",
+        "scaling",
+        "worker_listen",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        uncovered, expected,
+        "a new top-level key must decide whether workers read it"
+    );
+    for controller_only in ["authentication.clients", "server.http2"] {
+        assert!(
+            has_path(&rendered, controller_only) && !reads.contains(&controller_only),
+            "{controller_only} must stay controller-only"
+        );
+    }
     Ok(())
 }
 

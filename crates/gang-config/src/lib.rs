@@ -130,6 +130,7 @@ mod scaling;
 mod scheduled_minimum;
 mod server_config;
 mod worker_config;
+mod worker_view;
 
 pub use action_resources::{
     ColdStartTuning, CpuTuning, DiskEnforcement, DiskMinReservation, DiskTuning, EscalationError,
@@ -179,3 +180,4 @@ pub use worker_config::{
     DescriptorsPerLease, DescriptorsPerLeaseError, WorkerConfig, WorkerRuntimeConfig,
     WorkerVfsConfig,
 };
+pub use worker_view::WorkerView;
