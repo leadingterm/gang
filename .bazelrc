@@ -8,6 +8,7 @@ common --lockfile_mode=error
 common --repo_env=ASPECT_TOOLS_TELEMETRY=-all
 # Repository rules see the client environment; the devShell's :local config pins only action PATH.
 common --incompatible_repo_env_ignores_action_env
+common --repo_env=HERMETIC_CC_TOOLCHAIN_CACHE_PREFIX=
 
 build --incompatible_strict_action_env
 build:linux --platforms=//bazel/platforms:linux_musl
@@ -29,13 +30,53 @@ coverage --instrument_test_targets
 coverage --instrumentation_filter=^//crates[/:],-^//crates/[^:]+:fake_
 coverage --combined_report=lcov
 
-# .github/actions/setup-ci turns on --config=ci for GitHub-hosted runners. Peak RSS of a clean
-# -c opt //:gang build on 4 CPUs: the aws-sdk-ec2 crate alone 10.1 GiB, every other action 2.6 GiB
-# or less, the Bazel server 1.5 GiB. Two local actions at a time keep the build under 14 GiB, inside
-# the 16 GB runners.
-build:ci --local_resources=cpu=2
+# Correctness checks use fastbuild; the runner sets its own local capacity.
+build:ci --compilation_mode=fastbuild
+build:ci --host_compilation_mode=fastbuild
 
-# CI builds and tests in the configuration it ships: the release publishes CI's binaries.
-build:ci --compilation_mode=opt
+# The merge queue qualifies the optimized binaries that the release publishes.
+build:release --config=ci
+build:release --compilation_mode=opt
+build:release --host_compilation_mode=opt
+
+# Development targets and executes on the same Linux ISA; native builds use :local.
+# Bazel 8 uses the legacy CPU values in output paths even with platform toolchain resolution.
+build:gang --config=gang_remote
+build:gang --config=gang_actions_arm64
+build:gang_x86_64 --config=gang_remote
+build:gang_x86_64 --config=gang_actions_x86_64
+
+build:gang_actions_arm64 --config=gang_actions
+build:gang_actions_arm64 --cpu=aarch64
+build:gang_actions_arm64 --host_cpu=aarch64
+build:gang_actions_arm64 --platforms=@zig_sdk//libc_aware/platform:linux_arm64_musl
+build:gang_actions_arm64 --extra_execution_platforms=//bazel/platforms:linux_arm64_exec
+build:gang_actions_x86_64 --config=gang_actions
+build:gang_actions_x86_64 --cpu=k8
+build:gang_actions_x86_64 --host_cpu=k8
+build:gang_actions_x86_64 --platforms=@zig_sdk//libc_aware/platform:linux_amd64_musl
+build:gang_actions_x86_64 --extra_execution_platforms=//bazel/platforms:linux_x86_64_exec
+
+# Actions must be identical whether examined offline or sent to Gang.
+build:gang_actions --compilation_mode=fastbuild
+build:gang_actions --host_compilation_mode=fastbuild
+build:gang_actions --nobuild_runfile_links
+build:gang_actions --shell_executable=/bin/bash
+build:gang_actions --action_env=PATH=/bin:/usr/bin
+build:gang_actions --host_action_env=PATH=/bin:/usr/bin
+test:gang_actions --test_env=PATH=/bin:/usr/bin
+
+build:gang_remote --remote_executor=grpcs://build.leadingterm.com
+build:gang_remote --remote_cache=grpcs://build.leadingterm.com
+build:gang_remote --credential_helper=build.leadingterm.com=gang
+build:gang_remote --spawn_strategy=remote
+build:gang_remote --noremote_local_fallback
+build:gang_remote --remote_download_outputs=minimal
+build:gang_remote --remote_retries=12
+build:gang_remote --remote_retry_max_delay=5s
+build:gang_remote --grpc_keepalive_time=10s
+build:gang_remote --grpc_keepalive_timeout=30s
+# Keep the shared remote fleet fed without tying concurrency to the client's CPU count.
+build:gang_remote --jobs=128
 
 try-import %workspace%/.bazelrc.local

@@ -3,16 +3,24 @@
 set -euo pipefail
 export LC_ALL=C
 
-if (( $# == 1 )) && [[ $1 == --query ]]; then
+if [[ ${1:-} == --query ]] && { (( $# == 1 )) || [[ $# == 2 && $2 == --cache-probe ]]; }; then
   query=$(cat <<'QUERY'
 let roots = //... except attr("tags", "(^|, |\[)manual(, |\]$)", //...) in tests($roots) union (kind(".* rule", $roots) except kind(".*_test rule", $roots) except kind("test_suite rule", $roots))
 QUERY
   )
+  if [[ ${2:-} == --cache-probe ]]; then
+    query+=" union @rust_crates//:aws-sdk-s3"
+  fi
   exec "${BAZEL:-bazel}" query --output=label "$query"
 fi
 
+overrides=
+if [[ ${1-} == --overrides && $# == 4 ]]; then
+  overrides=$2
+  shift 2
+fi
 if (( $# != 2 )) || [[ ! $1 =~ ^[0-9]+$ || ! $2 =~ ^[0-9]+$ ]]; then
-  echo "Usage: $0 --query | INDEX COUNT (positive decimal integers, INDEX <= COUNT)" >&2
+  echo "Usage: $0 --query [--cache-probe] | [--overrides FILE] INDEX COUNT (positive decimal integers, INDEX <= COUNT)" >&2
   exit 2
 fi
 
@@ -41,14 +49,16 @@ while IFS= read -r label || [[ -n $label ]]; do
 done >"$workdir/targets"
 
 sort -u "$workdir/targets" >"$workdir/sorted"
-shard=1
-while IFS= read -r label; do
-  if [[ $shard == "$index" ]]; then
-    printf '%s\n' "$label"
-  fi
-  if [[ $shard == "$count" ]]; then
-    shard=1
-  else
-    shard=$((shard + 1))
-  fi
-done <"$workdir/sorted"
+awk -F '\t' -v index_wanted="$index" -v count="$count" '
+  FILENAME == ARGV[1] {
+    if (NF != 2 || $1 !~ /^(@[^[:space:]]+)?\/\/[^[:space:]]*:[^[:space:]]+$/ ||
+        $2 !~ /^[1-9][0-9]*$/ || $2 > count || $1 in assigned) {
+      print "Invalid shard override at " FILENAME ":" FNR > "/dev/stderr"
+      exit 1
+    }
+    assigned[$1] = $2
+    next
+  }
+  { shard = ($0 in assigned) ? assigned[$0] : ((FNR - 1) % count) + 1 }
+  shard == index_wanted { print }
+' "${overrides:-/dev/null}" "$workdir/sorted"

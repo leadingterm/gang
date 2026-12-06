@@ -30,15 +30,17 @@ In production a viewer signs in through `[dashboard.login]` and sees data only w
 
 ## Build
 
-The flake devShell is the supported build entry point: it supplies Bazel and action tools pinned by `flake.lock`. Without `--config=local`, Bazel uses its normal defaults and workspace settings; remote actions need FHS-compatible shell and tool paths provided by the worker root filesystem.
-Use `--config=local` for local builds and tests to select the pinned Nix shell and tools and restrict execution to local strategies. On macOS, local actions additionally see `/usr/bin` for Apple's toolchain.
-Do not use `--config=local` on remote clients: its host-specific Nix store paths are not available on workers, and it prevents remote execution. Repository rules see the client's environment (`--incompatible_repo_env_ignores_action_env` in `.bazelrc`), so the local actions' pinned `PATH` never hides the host toolchain that `cc_configure` needs on macOS.
+Use the pinned Nix devShell and `--config=gang` for development builds and tests. Install `gang` on the client's `PATH` and run `gang login --server https://build.leadingterm.com` first. Bazel calls the native credential helper; don't pass authentication headers yourself. Gang builds and tests on Linux ARM64 by default; use `--config=gang_x86_64` for x86-64. Both configurations use pinned tool inputs and the worker's standard filesystem paths rather than the client's Nix store.
+
+Development and pull-request checks use `fastbuild`. The merge queue uses `--config=release` (`opt`) to qualify the artifacts it ships. Use optimization for release qualification and performance measurements, not development checks.
+
+For native Darwin targets or offline debugging, use `--config=local` instead, not together with `--config=gang`. The local configuration selects the devShell's pinned action tools and Apple's toolchain where needed.
 
 Every Bazel configuration caps the client-side server's JVM heap at 3 GiB and shuts it down after 60 seconds idle. Agents run Bazel under `nice -n 15`.
 
 ```sh
-nix develop -c bazel build --config=local //...
-nix develop -c bazel test --config=local //...
+nix develop -c nice -n 15 bazel build --config=gang //...
+nix develop -c nice -n 15 bazel test --config=gang //...
 ```
 
 Pull requests, including drafts and forks, run `.github/workflows/pr.yml` on the synthetic PR checkout. It runs portable lint, builds `//:gang` when affected, runs all generated Clippy and rustfmt tests, and selects affected Rust `*_unit_test` targets through reverse dependencies. Uncertain ownership, deleted paths and graph-wide changes conservatively select all unit tests. Documentation-only PRs still run lint; a legitimate empty affected-unit selection is not a full test run.
@@ -47,12 +49,12 @@ Pull requests, including drafts and forks, run `.github/workflows/pr.yml` on the
 
 GitHub's `main` merge queue replaces up-to-date-branch rebases: it checks the combined head tree before merging, while preserving squash-only, linear, signed commits. GitHub may speculatively build queue prefixes. The six ruleset-required check names remain `lint`, `cross`, `linux-x86_64`, `linux-arm64`, `e2e-gate-1` and `e2e-gate-2`. In a PR context each means the entire real preflight succeeded, not that ARM, cross or E2E ran. In a queue context each means full required qualification succeeded through `release-validation`, including the independent Linux VM gate for opt-in lazy inputs. Failure, cancellation, skipped or missing producers cannot pass.
 
-After a main push, `cache-promotion.yml` validates the qualifying queue run and imports the five x86 working sets (four test shards and lint) and three ARM64 working sets through the bounded cache fan-in, without a Bazel build or test. `pr-conflicts.yml` checks every open PR against trusted main and reports conflicts without running PR code. Releases consume only a qualified same-repository queue run for the exact tagged main commit and tree, not PR or push CI; see [verification and releases](docs/SPECIFICATION.md#7-verification-gates). `tools/gate.sh` is a full x86 queue diagnostic, not PR parity.
+After a main push, `cache-promotion.yml` validates the qualifying queue run and promotes the x86 and ARM fastbuild check working sets separately from the optimized release-bundle working sets. Promotion does not build or test. `pr-conflicts.yml` checks every open PR against trusted main and reports conflicts without running PR code. Releases consume only a qualified same-repository queue run for the exact tagged main commit and tree, not PR or push CI; see [verification and releases](docs/SPECIFICATION.md#7-verification-gates). `tools/gate.sh` is a full x86 queue diagnostic, not PR parity.
 
-The devShell supplies the same source-built, patched OpenTofu to both the shell and
-Bazel through `GANG_OPENTOFU`. Bazel verifies the package version and executable
-checksum, then copies the executable into its toolchain; it does not use a host
-`tofu` or an unpatched release binary. The patch fixes an
+For direct `tofu` commands use `nix develop .#deploy`. The deployment shell and
+Bazel build the same pinned OpenTofu release with the same patch.
+Bazel selects its Go SDK and provider mirror for the execution platform and
+compiles the tool offline from verified modules. The patch fixes an
 [upstream forget-node defect](https://github.com/opentofu/opentofu/issues/4869)
 that affects ordinary destroy applies as well as test cleanup: retained-resource
 cleanup must not evaluate configuration against already-removed dependencies.

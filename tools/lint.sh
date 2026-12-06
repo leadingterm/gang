@@ -9,8 +9,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 portable() {
   export PYTHONDONTWRITEBYTECODE=1
-  "${BAZEL:-bazel}" run --config=local -c opt --remote_executor= --remote_cache= //:gazelle.check
+  "${BAZEL:-bazel}" run --config=local --remote_executor= --remote_cache= //:gazelle.check
   tools/check-required-jobs_test.sh
+  tools/check-action-shell.sh --check-config
   tools/nix-vm_test.sh
   tools/check-opentofu-tests.sh
   tools/ci-pr_test.sh
@@ -18,8 +19,11 @@ portable() {
   python3 -m unittest discover -s tools -p '*_test.py'
   tools/ci-targets_test.sh
   tools/ci-cache_test.sh
+  tools/ci-seeds_test.sh
+  tools/check-ci-cache_test.sh
   tools/ci-cache-policy_test.sh
   tools/ci-cache-fanin_test.sh
+  bash tools/ci-cache-retention_test.sh
   tools/release-notes_test.sh
   tools/release-ci_test.sh
   tools/verify-deployment_test.sh
@@ -64,9 +68,9 @@ nix_vm() (
     echo 'Set both GANG_X86_64_BINARY and GANG_ACTION_NETWORK_BINARY, or neither.' >&2
     return 1
   else
-    "${BAZEL:-bazel}" build --config=local -c opt //:gang //crates/gang-e2e:action_network
-    cp "$("${BAZEL:-bazel}" cquery --config=local -c opt --output=files //:gang)" "$staged/x86_64-linux/gang"
-    cp "$("${BAZEL:-bazel}" cquery --config=local -c opt --output=files //crates/gang-e2e:action_network)" "$staged/x86_64-linux/action_network"
+    "${BAZEL:-bazel}" build --config=local --config=release //:gang //crates/gang-e2e:action_network
+    cp "$("${BAZEL:-bazel}" cquery --config=local --config=release --output=files //:gang)" "$staged/x86_64-linux/gang"
+    cp "$("${BAZEL:-bazel}" cquery --config=local --config=release --output=files //crates/gang-e2e:action_network)" "$staged/x86_64-linux/action_network"
   fi
   mkdir -p "$staged/aarch64-linux"
   cp "$GANG_CONTROLLER_BINARY" "$staged/aarch64-linux/gang"

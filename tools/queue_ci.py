@@ -25,9 +25,10 @@ RELEASE_ASSETS = {
 MACOS_WAIT_SECONDS = 80 * 60
 MACOS_POLL_SECONDS = 30
 X86_WORKING = tuple(f"bazel-working-set-x86-{n}" for n in (1, 2, 3, 4, "lint"))
-
-ARM_WORKING = tuple(f"bazel-working-set-arm64-{name}" for name in ("bundle", "checks", "cross"))
-WORKING = X86_WORKING + ARM_WORKING
+ARM_WORKING = tuple(f"bazel-working-set-arm64-{name}" for name in ("checks", "cross"))
+X86_OPT = "bazel-working-set-x86-bundle"
+ARM_OPT = "bazel-working-set-arm64-bundle"
+WORKING = X86_WORKING + ARM_WORKING + (X86_OPT, ARM_OPT)
 
 
 class ReleaseQualificationError(ValueError):
@@ -50,6 +51,8 @@ class CacheRun:
     tree_sha: str
     x86_working_set_artifact_ids: tuple[int, ...]
     arm_working_set_artifact_ids: tuple[int, ...]
+    x86_opt_working_set_artifact_id: int
+    arm_opt_working_set_artifact_id: int
 
 
 def mapping(value: object) -> dict:
@@ -202,8 +205,10 @@ def select_cache_run(api: GitHubApi, sha: str) -> CacheRun:
         ids = [found[name][0] for name in required] + found[DARWIN]
         if len(ids) != len(set(ids)):
             continue
-        return CacheRun(run_id, tree, tuple(found[name][0] for name in X86_WORKING),
-                        tuple(found[name][0] for name in ARM_WORKING))
+        return CacheRun(
+            run_id, tree, tuple(found[name][0] for name in X86_WORKING),
+            tuple(found[name][0] for name in ARM_WORKING), found[X86_OPT][0], found[ARM_OPT][0],
+        )
     raise ValueError("no qualified merge-queue CI run for commit")
 
 
@@ -226,6 +231,8 @@ def main(argv: list[str] | None = None, api: GitHubApi | None = None) -> int:
             artifacts = {
                 "x86-working-set-artifact-ids": result.x86_working_set_artifact_ids,
                 "arm-working-set-artifact-ids": result.arm_working_set_artifact_ids,
+                "x86-opt-working-set-artifact-id": (result.x86_opt_working_set_artifact_id,),
+                "arm-opt-working-set-artifact-id": (result.arm_opt_working_set_artifact_id,),
             }
         with Path(args.github_output).open("a", encoding="utf-8") as output:
             output.write(f"run-id={result.run_id}\ntree-sha={result.tree_sha}\n")

@@ -35,6 +35,14 @@ reset_fixtures() {
 }
 
 expect success 'current workflow graph' "$guard" "$workflow" "$pr_workflow"
+for job in linux-x86_64-shards linux-arm64-checks; do
+  reset_fixtures
+  JOB="$job" yq -i 'del(.jobs[strenv(JOB)].needs)' "$fixture"
+  expect failure "$job depends on the workspace seed" "$guard" "$fixture" "$pr_fixture"
+  reset_fixtures
+  JOB="$job" yq -i '(.jobs[strenv(JOB)].steps[] | select(.name == "Restore the same-attempt workspace seed") | .run) = "true"' "$fixture"
+  expect failure "$job must use the shared seed installer" "$guard" "$fixture" "$pr_fixture"
+done
 critical=(nix-vm vfs-linux-vm lint-checks linux-x86_64-shards linux-x86_64-bundle linux-arm64-bundle linux-arm64-checks cross-build e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades)
 for job in "${critical[@]}"; do
   reset_fixtures
@@ -224,6 +232,36 @@ reset_fixtures
 yq -i '(.jobs.preflight.steps[] | select(.name == "Run PR preflight") | .run) = "true"' "$pr_fixture"
 expect failure 'PR must execute preflight command' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
+yq -i 'del(.jobs.preflight.strategy.matrix.phase[] | select(. == "checks-fixtures"))' "$pr_fixture"
+expect failure 'PR must run the fixture check phase' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.preflight.needs)' "$pr_fixture"
+expect failure 'PR checks must require the binary workspace seed' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.binary.needs)' "$pr_fixture"
+expect failure 'binary must require the dependency jobs' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '(.jobs.binary.steps[] | select(.name == "Run binary preflight") | .run) = "true"' "$pr_fixture"
+expect failure 'binary must execute preflight command' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.binary.steps[] | select(.with.name // "" | test("^preflight-workspace-")))' "$pr_fixture"
+expect failure 'binary must export the same-attempt workspace seed' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '.jobs.dependencies.strategy.matrix.seed = ["aws-ec2"]' "$pr_fixture"
+expect failure 'PR must build all cold seeds' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.dependencies.needs)' "$pr_fixture"
+expect failure 'AWS seed jobs must depend on the shared producer' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i 'del(.jobs.dependencies.steps[] | select(.name == "Restore shared AWS dependencies"))' "$pr_fixture"
+expect failure 'AWS seed jobs must restore the shared producer' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '(.jobs.binary.steps[] | select(.with.pattern // "" | test("^preflight-dependencies-aws-")) | .with."run-id") = 1' "$pr_fixture"
+expect failure 'binary must not restore dependencies from another run' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '(.jobs.preflight.steps[] | select(.with.name // "" | test("^preflight-workspace-")) | .with.name) = "preflight-workspace-1"' "$pr_fixture"
+expect failure 'PR checks must not restore workspace from another attempt' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
 yq -i '.jobs.preflight.if = "true"' "$pr_fixture"
 expect failure 'preflight must be PR-only' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
@@ -241,8 +279,11 @@ reset_fixtures
 yq -i '.jobs.preflight.steps[0].with."persist-credentials" = true' "$pr_fixture"
 expect failure 'PR checkout cannot persist credentials' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
-yq -i '(.jobs.preflight.steps[] | select(.uses == "./.github/actions/save-bazel-cache") | .if) = "success()"' "$pr_fixture"
+yq -i '.jobs.preflight.steps += [{"uses":"./.github/actions/save-bazel-cache"}]' "$pr_fixture"
 expect failure 'fork PRs cannot write caches' "$guard" "$fixture" "$pr_fixture"
+reset_fixtures
+yq -i '(.jobs.preflight.steps[] | select(.uses == "./.github/actions/setup-nix") | .with."cache-save") = "true"' "$pr_fixture"
+expect failure 'PRs cannot write Nix caches' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '.jobs.preflight.permissions.contents = "write"' "$pr_fixture"
 expect failure 'preflight cannot override permissions' "$guard" "$fixture" "$pr_fixture"

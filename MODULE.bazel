@@ -16,6 +16,8 @@ RUST_VERSION = "1.97.1"
 
 OPENTOFU_VERSION = "1.13.9"
 
+OPENTOFU_GO_VERSION = "1.27.3"
+
 # zig's musl supplies the C runtime, so rustc must not add its own self-contained copy (duplicate _start).
 MUSL_RUSTC_FLAGS = ["-Clink-self-contained=no"]
 
@@ -39,7 +41,6 @@ LINUX_AARCH64_MUSL_COMPATIBLE = [
 bazel_dep(name = "rules_rust", version = "0.72.0")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0")
-bazel_dep(name = "rules_tf", version = "0.0.10")
 bazel_dep(name = "aspect_rules_js", version = "3.2.3")
 bazel_dep(name = "aspect_rules_ts", version = "3.10.0")
 bazel_dep(name = "rules_nodejs", version = "6.7.5")
@@ -47,6 +48,13 @@ bazel_dep(name = "bazel_lib", version = "3.2.2")
 bazel_dep(name = "rules_shell", version = "0.6.1")
 
 bazel_dep(name = "aspect_gazelle_prebuilt", version = "0.0.24", dev_dependency = True)
+
+single_version_override(
+    module_name = "aspect_rules_ts",
+    patch_strip = 1,
+    patches = ["//:patches/aspect_rules_ts-hermetic-copy.patch"],
+    version = "3.10.0",
+)
 
 single_version_override(
     module_name = "rules_rust",
@@ -62,19 +70,114 @@ http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_
 
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
-devshell_chromium = use_repo_rule("//bazel/chromium:chromium.bzl", "devshell_chromium")
+debian_packages = use_repo_rule("//bazel/debian:defs.bzl", "debian_packages")
 
-devshell_import_tools = use_repo_rule("//infra/scripts:tools.bzl", "devshell_import_tools")
-
-# The devShell's pinned headless Chromium (flake.nix e2eChromium), for //ui:layout_test.
-devshell_chromium(
-    name = "chromium",
+debian_packages(
+    name = "chromium_linux_arm64",
+    arch = "arm64",
     dev_dependency = True,
+    keep = {
+        "root": [
+            "lib",
+            "usr",
+        ],
+        "root/lib": ["aarch64-linux-gnu"],
+        "root/usr": ["lib"],
+        "root/usr/lib": [
+            "chromium",
+            "aarch64-linux-gnu",
+        ],
+    },
+    packages = "//bazel/chromium:debian.lock.json",
+    renames = {"root/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1": "root/usr/lib/chromium/loader"},
 )
 
-devshell_import_tools(
-    name = "import_test_tools",
+debian_packages(
+    name = "chromium_linux_amd64",
+    arch = "amd64",
     dev_dependency = True,
+    keep = {
+        "root": [
+            "lib",
+            "usr",
+        ],
+        "root/lib": ["x86_64-linux-gnu"],
+        "root/usr": ["lib"],
+        "root/usr/lib": [
+            "chromium",
+            "x86_64-linux-gnu",
+        ],
+    },
+    packages = "//bazel/chromium:debian.lock.json",
+    renames = {"root/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2": "root/usr/lib/chromium/loader"},
+)
+
+http_archive(
+    name = "chromium_macos_arm64",
+    add_prefix = "browser",
+    build_file_content = """filegroup(
+    name = "runtime",
+    testonly = True,
+    srcs = ["browser"],
+    visibility = ["//visibility:public"],
+)
+""",
+    dev_dependency = True,
+    sha256 = "c4c97caab34c16f9a2bb411da0e68505deacb35c86d70db63dc117381a5e6d60",
+    strip_prefix = "chrome-mac",
+    urls = ["https://cdn.playwright.dev/dbazure/download/playwright/builds/chromium/1194/chromium-headless-shell-mac-arm64.zip"],
+)
+
+http_archive(
+    name = "chromium_fonts",
+    build_file_content = """filegroup(
+    name = "fonts",
+    testonly = True,
+    srcs = ["ttf/DejaVuSans.ttf", "ttf/DejaVuSansMono.ttf"],
+    visibility = ["//visibility:public"],
+)
+exports_files(["ttf/DejaVuSans.ttf", "ttf/DejaVuSansMono.ttf"], visibility = ["//visibility:public"])
+""",
+    dev_dependency = True,
+    sha256 = "fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7",
+    strip_prefix = "dejavu-fonts-ttf-2.37",
+    urls = ["https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2"],
+)
+
+http_file(
+    name = "jq_linux_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "jq",
+    executable = True,
+    sha256 = "8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309",
+    urls = ["https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-arm64"],
+)
+
+http_file(
+    name = "jq_linux_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "jq",
+    executable = True,
+    sha256 = "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f",
+    urls = ["https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64"],
+)
+
+http_file(
+    name = "jq_macos_arm64",
+    dev_dependency = True,
+    downloaded_file_path = "jq",
+    executable = True,
+    sha256 = "2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e",
+    urls = ["https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64"],
+)
+
+http_archive(
+    name = "zstd_test_source",
+    build_file = "//bazel/test_bins:zstd.BUILD",
+    dev_dependency = True,
+    sha256 = "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3",
+    strip_prefix = "zstd-1.5.7",
+    urls = ["https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"],
 )
 
 # Released Linux binaries and source trees used by the mixed-version upgrade gate.
@@ -252,13 +355,6 @@ http_file(
     urls = ["https://github.com/theseus-rs/postgresql-binaries/releases/download/" + POSTGRESQL_VERSION + "/postgresql-" + POSTGRESQL_VERSION + "-aarch64-apple-darwin.tar.gz"],
 )
 
-single_version_override(
-    module_name = "rules_tf",
-    patch_strip = 1,
-    patches = ["//:patches/rules_tf-tofu-mirror-result.patch"],
-    version = "0.0.10",
-)
-
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
     edition = "2024",
@@ -338,12 +434,31 @@ register_toolchains("@rust_toolchains//:all")
 
 cc = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains")
 cc.exec_platform(
+    arch = "amd64",
+    os = "linux",
+)
+cc.exec_platform(
     arch = "arm64",
     os = "linux",
 )
 use_repo(cc, "zig_sdk")
 
+single_version_override(
+    module_name = "hermetic_cc_toolchain",
+    patch_strip = 1,
+    patches = ["//:patches/zig-explicit-exec-platforms.patch"],
+    version = "4.3.0",
+)
+
 register_toolchains(
+    "@zig_sdk//libc_aware/toolchain/linux-arm64:linux_amd64_musl",
+    "@zig_sdk//libc_aware/toolchain/linux-arm64:linux_arm64_musl",
+    "@zig_sdk//libc_aware/toolchain/linux-amd64:linux_amd64_musl",
+    "@zig_sdk//libc_aware/toolchain/linux-amd64:linux_arm64_musl",
+    "@zig_sdk//toolchain/linux-arm64:linux_amd64_gnu.2.31",
+    "@zig_sdk//toolchain/linux-arm64:linux_arm64_gnu.2.31",
+    "@zig_sdk//toolchain/linux-amd64:linux_amd64_gnu.2.31",
+    "@zig_sdk//toolchain/linux-amd64:linux_arm64_gnu.2.31",
     "@zig_sdk//libc_aware/toolchain:linux_amd64_musl",
     "@zig_sdk//libc_aware/toolchain:linux_arm64_musl",
     "@zig_sdk//toolchain:linux_amd64_gnu.2.31",
@@ -359,30 +474,67 @@ crate.from_cargo(
 )
 use_repo(crate, "rust_crates")
 
-tf = use_extension("@rules_tf//tf:extensions.bzl", "tf_repositories")
-tf.download(
-    mirror = {
-        "aws": "hashicorp/aws:6.72.0",
-        "http": "hashicorp/http:3.6.3",
-    },
-    # OpenTofu-built ZIP checksums from registry.opentofu.org download metadata must
-    # match .terraform.lock.hcl zh entries to enable Bazel repository-cache reuse.
-    mirror_sha256 = {
-        "hashicorp/aws:6.72.0/darwin_amd64": "15ac65be772bc93d911fb2d7ca366063b6df3af41d915503ad42ce3cac525f21",
-        "hashicorp/aws:6.72.0/darwin_arm64": "0d37e9dae7fd5252d869dd444687acc468684b128d11a9034510a8612ea51925",
-        "hashicorp/aws:6.72.0/linux_amd64": "afd61efd15d485cf0f621d5bdaf730143db6e763e862ed59f8e94b51d23e8a71",
-        "hashicorp/aws:6.72.0/linux_arm64": "8c3e82c6aa69b20f720ef2c4a842af11a85691e50fc0a93e29674bd24ad819c7",
-        "hashicorp/http:3.6.3/darwin_amd64": "80b341609f5f962f709bae424860334e69e1fe6d12b9027f9c0355a1da63eb02",
-        "hashicorp/http:3.6.3/darwin_arm64": "94cd85fd04a0b36a8e622efc63e08c34a6ba135713dd9c7a60059af55aea6876",
-        "hashicorp/http:3.6.3/linux_amd64": "c3534ef0998dba2a3b79d4c993197ed86f1482dd451479ae8244d92cf7b3b3a9",
-        "hashicorp/http:3.6.3/linux_arm64": "476a140b360acb9ca589b7de6a5a8a379aabab4e034fd2dbf4be033c21749907",
-    },
-    use_tofu = True,
+opentofu_source = use_repo_rule("//bazel/opentofu:repositories.bzl", "opentofu_source")
+
+provider_mirror = use_repo_rule("//bazel/opentofu:repositories.bzl", "provider_mirror")
+
+http_file(
+    name = "opentofu_go_linux_arm64",
+    downloaded_file_path = "go.tar.gz",
+    sha256 = "a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49",
+    urls = ["https://go.dev/dl/go" + OPENTOFU_GO_VERSION + ".linux-arm64.tar.gz"],
+)
+
+http_file(
+    name = "opentofu_go_linux_x86_64",
+    downloaded_file_path = "go.tar.gz",
+    sha256 = "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40",
+    urls = ["https://go.dev/dl/go" + OPENTOFU_GO_VERSION + ".linux-amd64.tar.gz"],
+)
+
+http_file(
+    name = "opentofu_go_darwin_arm64",
+    downloaded_file_path = "go.tar.gz",
+    sha256 = "dd3908cf20959d798c1e06ebe5b72213f0505ce01373b40ce3110975a6cd99c2",
+    urls = ["https://go.dev/dl/go" + OPENTOFU_GO_VERSION + ".darwin-arm64.tar.gz"],
+)
+
+opentofu_source(
+    name = "opentofu_source",
+    modules = "//bazel/opentofu:modules.lock.json",
+    patch = "//:patches/opentofu-forget-references.patch",
+    sha256 = "57a1cb18f2a91f7a00be94648dbb77d1539e59e303433f2946afdd6707388637",
     version = OPENTOFU_VERSION,
 )
-use_repo(tf, "tf_toolchains")
 
-register_toolchains("@tf_toolchains//:all")
+provider_mirror(
+    name = "tofu_providers_linux_arm64",
+    platform = "linux_arm64",
+    providers = {
+        "hashicorp/aws:6.72.0": "8c3e82c6aa69b20f720ef2c4a842af11a85691e50fc0a93e29674bd24ad819c7",
+        "hashicorp/http:3.6.3": "476a140b360acb9ca589b7de6a5a8a379aabab4e034fd2dbf4be033c21749907",
+    },
+)
+
+provider_mirror(
+    name = "tofu_providers_linux_x86_64",
+    platform = "linux_amd64",
+    providers = {
+        "hashicorp/aws:6.72.0": "afd61efd15d485cf0f621d5bdaf730143db6e763e862ed59f8e94b51d23e8a71",
+        "hashicorp/http:3.6.3": "c3534ef0998dba2a3b79d4c993197ed86f1482dd451479ae8244d92cf7b3b3a9",
+    },
+)
+
+provider_mirror(
+    name = "tofu_providers_darwin_arm64",
+    platform = "darwin_arm64",
+    providers = {
+        "hashicorp/aws:6.72.0": "0d37e9dae7fd5252d869dd444687acc468684b128d11a9034510a8612ea51925",
+        "hashicorp/http:3.6.3": "94cd85fd04a0b36a8e622efc63e08c34a6ba135713dd9c7a60059af55aea6876",
+    },
+)
+
+register_toolchains("//bazel/opentofu:toolchain")
 
 node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node")
 node.toolchain(node_version = "24.13.0")

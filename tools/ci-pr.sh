@@ -2,15 +2,23 @@
 # Execute the real PR preflight against the selected synthetic merge tree.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if (( $# != 2 )); then
-  echo 'Usage: tools/ci-pr.sh BASE HEAD' >&2
+if (( $# != 3 )); then
+  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|binary|checks-{1,2,3,4,5,fixtures}' >&2
   exit 2
 fi
+phase=$3
+case $phase in
+  portable)
+    tools/lint.sh --portable
+    exec bash tools/check-ci-cache.sh
+    ;;
+  binary | checks-[1-5] | checks-fixtures) ;;
+  *) echo "Invalid PR preflight phase: $phase" >&2; exit 2 ;;
+esac
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/gang-ci-pr.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-tools/lint.sh --portable
 python3 tools/ci_pr_targets.py "$1" "$2" > "$scratch/manifest.json"
 # Parse data, never shell code; validate the entire manifest before invoking Bazel.
 python3 - "$scratch/manifest.json" "$scratch/lint" "$scratch/unit" "$scratch/build" <<'PY'
@@ -51,12 +59,41 @@ for key in ("lint", "unit"):
 PY
 
 bazel=${BAZEL:-bazel}
-if [[ $(<"$scratch/build") == 1 ]]; then
-  "$bazel" build //:gang
+if [[ $phase == binary ]]; then
+  if [[ $(<"$scratch/build") == 1 ]]; then
+    log_args=()
+    if [[ -n ${GANG_CI_EXECUTION_LOG:-} ]]; then log_args+=(--execution_log_compact_file="$GANG_CI_EXECUTION_LOG"); fi
+    "$bazel" build "${log_args[@]}" //:gang
+  fi
+  exit 0
 fi
-"$bazel" test --skip_incompatible_explicit_targets --target_pattern_file="$scratch/lint"
-if [[ -s $scratch/unit ]]; then
-  "$bazel" test --skip_incompatible_explicit_targets --target_pattern_file="$scratch/unit"
+LC_ALL=C sort -u "$scratch/lint" "$scratch/unit" > "$scratch/selected"
+selection="$scratch/selected"
+if [[ $phase == checks-[1-4] ]]; then
+  tools/ci-targets.sh "${phase#checks-}" 4 < "$selection" > "$scratch/shard"
+  selection="$scratch/shard"
+fi
+while IFS= read -r label; do
+  case $label in
+    //bazel/opentofu/runner:* | //crates/gang-e2e:*) [[ $phase == checks-fixtures ]] || continue ;;
+    # Move the costly compiles observed in run 47466836801 without reshuffling unrelated labels.
+    //bazel/architecture:workspace_architecture_unit_test | \
+    //crates/gang-cgroup:gang_cgroup_unit_test | \
+    //crates/gang-client:fake_credential_helper_unit_test | \
+    //crates/gang-deploy:gang_deploy_unit_test | \
+    //crates/gang-embed:gang_embed_unit_test | \
+    //crates/gang-engine:gang_engine_unit_test | \
+    //crates/gang-macros:gang_macros_unit_test | \
+    //crates/gang-os:gang_os_unit_test | \
+    //crates/gang-protogen:gang_protogen_unit_test | \
+    //crates/vfs-mount:vfs_mount_unit_test)
+      [[ $phase == checks-5 ]] || continue ;;
+    *) [[ $phase == checks-[1-4] ]] || continue ;;
+  esac
+  printf '%s\n' "$label"
+done < "$selection" > "$scratch/targets"
+if [[ -s $scratch/targets ]]; then
+  "$bazel" test --skip_incompatible_explicit_targets --target_pattern_file="$scratch/targets"
 else
-  echo 'No affected Rust unit tests.'
+  printf 'No selected tests for %s.\n' "$phase"
 fi

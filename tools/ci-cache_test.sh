@@ -94,6 +94,11 @@ reject 'missing command fails' "$cache"
 printf 'new marker\n' >"$repo/content_addressable/sha256/$key1/id-new"
 "$cache" export "$disk" "$repo" "$epoch" "$scratch/full-export"
 "$cache" manifest "$scratch/full-export/disk" "$scratch/full-export/repository" >"$scratch/full-used"
+check 'snapshot counts exclude repository markers' test \
+  "$("$cache" counts "$scratch/full-used")" = 'AC=2 CAS=1 repository archives=2'
+: >"$scratch/empty-manifest"
+check 'empty snapshot counts are zero' test \
+  "$("$cache" counts "$scratch/empty-manifest")" = 'AC=0 CAS=0 repository archives=0'
 printf '%s\0' "repository/content_addressable/sha256/$key1/file" \
   "disk/ac/00/$key1" "disk/ac/00/$key1" >"$scratch/restored"
 cp -pR "$scratch/full-export" "$scratch/expected-delta"
@@ -226,6 +231,14 @@ check 'merge retains second repository marker' cmp -s "$source2/repository/conte
 check 'first source remains unchanged' diff -r "$scratch/source1-before" "$source1"
 check 'second source remains unchanged' diff -r "$scratch/source2-before" "$source2"
 
+reject 'seed overlay rejects different results for one action' "$cache" overlay "$scratch/seed-conflict" "$source1" "$source2"
+check 'seed conflict identifies the action and both producers' grep -F \
+  "conflicting cache entry: disk/ac/00/$key1 ($(realpath "$source1") and $(realpath "$source2"))" "$scratch/error"
+rm -- "$source2/disk/ac/00/$key1"
+check 'seed overlay combines disjoint actions and shared CAS' "$cache" overlay "$scratch/seed-merged" "$source1" "$source2"
+check 'seed overlay retains the action from its owner' cmp -s "$source1/disk/ac/00/$key1" "$scratch/seed-merged/disk/ac/00/$key1"
+cp -p -- "$scratch/source2-before/disk/ac/00/$key1" "$source2/disk/ac/00/$key1"
+
 # Equal timestamps must resolve identically regardless of source order.
 touch -t 202401010000.00 "$source2/disk/ac/00/$key1"
 check 'merge accepts equal-time actions' "$cache" merge "$scratch/tie-forward" "$source1" "$source2"
@@ -294,8 +307,24 @@ check 'retained repository checksum keeps payload and every marker' diff -r \
   "$repo_stage/repository/content_addressable/sha256/$key2"
 check 'repository stage fits compressed budget' test "$(compressed_size "$repo_stage")" -le 65536
 
+cold_stage="$scratch/limit-cold-pr"
+cp -pR "$scratch/repository-before" "$cold_stage"
+mkdir -p "$cold_stage/disk/ac/00" "$cold_stage/disk/cas/00"
+printf 'compiled action result\n' >"$cold_stage/disk/ac/00/$key1"
+printf 'compiled action output\n' >"$cold_stage/disk/cas/00/$key2"
+cold_archive="$scratch/cold-pr.tar.zst"
+check 'cold PR stage fits by evicting cheap downloads first' "$cache" limit "$cold_stage" 65536 "$cold_archive"
+check 'cold PR keeps action result' test -f "$cold_stage/disk/ac/00/$key1"
+check 'cold PR keeps action output' test -f "$cold_stage/disk/cas/00/$key2"
+check 'cold PR drops repository checksum as a unit' test ! -e "$cold_stage/repository/content_addressable/sha256/$key1"
+check 'cold PR archive fits compressed budget' test "$(stat -c %s "$cold_archive")" -le 65536
+mkdir "$scratch/cold-archive-restored"
+check 'cold PR archive can be extracted' tar --zstd -xf "$cold_archive" -C "$scratch/cold-archive-restored"
+check 'cold PR archive contains exactly the pruned stage' diff -r "$cold_stage" "$scratch/cold-archive-restored"
+
 reject 'limit requires a budget' "$cache" limit "$scratch/limit-under-budget"
-reject 'limit rejects extra arguments' "$cache" limit "$scratch/limit-under-budget" 65536 extra
+reject 'limit rejects extra arguments' "$cache" limit "$scratch/limit-under-budget" 65536 "$scratch/unexpected.tar.zst" extra
+check 'invalid limit invocation creates no archive' test ! -e "$scratch/unexpected.tar.zst"
 reject 'limit rejects zero budget' "$cache" limit "$scratch/limit-under-budget" 0
 reject 'limit rejects negative budget' "$cache" limit "$scratch/limit-under-budget" -1
 reject 'limit rejects non-integer budget' "$cache" limit "$scratch/limit-under-budget" 1.5

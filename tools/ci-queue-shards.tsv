@@ -1,0 +1,13 @@
+//crates/gang-aws:gang_aws_doc_test	2
+//crates/gang-cgroup:gang_cgroup_doc_test	2
+//crates/gang-config:gang_config_doc_test	2
+//crates/gang-dynamodb:gang_dynamodb_doc_test	2
+//crates/gang-embed:gang_embed_doc_test	2
+//crates/gang-exec:gang_exec_doc_test	2
+//crates/gang-main:gang_main_unit_test	2
+//crates/gang-mtls:gang_mtls_integration_tests_tests/authority_test	2
+//crates/gang-postgres:gang_postgres_doc_test	2
+//crates/gang-spi:gang_spi_doc_test	2
+//crates/gang-state:gang_state_doc_test	2
+//crates/gang-worker:gang_worker_integration_tests_tests/worker_test	2
+//infra/terraform/modules/worker-fleet:worker_fleet_contract	2
