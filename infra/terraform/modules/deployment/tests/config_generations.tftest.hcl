@@ -388,6 +388,76 @@ run "applyB" {
   }
 }
 
+run "classifiesWorkerReads" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[scaling]\nmax_cordons = 1\nallowed = [\n  \"a\",\n]\n[worker]\nretained = 1\n[ unparseable\n"
+  }
+  assert {
+    condition     = !strcontains(local.worker_toml, "[scaling]") && !strcontains(local.worker_toml, "max_cordons") && !strcontains(local.worker_toml, "allowed")
+    error_message = "A controller-only table must stay out of the worker preimage."
+  }
+  assert {
+    condition     = !strcontains(local.worker_toml, "\"a\",")
+    error_message = "A multi-line value under a controller-only key must be dropped whole."
+  }
+  assert {
+    condition     = strcontains(local.worker_toml, "[fleets.options]") && strcontains(local.worker_toml, "[provisioner.aws]") && strcontains(local.worker_toml, "ca_pin = \"signer\"") && strcontains(local.worker_toml, "\nendpoint = ")
+    error_message = "Worker-read tables, server.ca_pin and the endpoint key must be in the worker preimage."
+  }
+  assert {
+    condition     = !strcontains(local.worker_toml, "poll_interval") && !strcontains(local.worker_toml, "[server]") && !strcontains(local.worker_toml, "trust_domain")
+    error_message = "Preamble keys outside the worker reads and ancestor-only headers must stay out of the preimage."
+  }
+  assert {
+    condition     = strcontains(local.worker_toml, "[worker]\nretained = 1\n[ unparseable")
+    error_message = "An unparseable [-led line must inherit the path of the line above it."
+  }
+}
+
+run "planCacheAdmission" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
+  }
+}
+
+run "applyCacheAdmission" {
+  command = apply
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
+  }
+  assert {
+    condition     = output.worker_config_parameter_reference != output.config_parameter_reference
+    error_message = "A controller-only change must leave the worker pin on the older generation."
+  }
+}
+
+run "planWorkerRead" {
+  command = plan
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
+    scratch_mount_point = "/mnt/scratch"
+  }
+}
+
+run "applyWorkerRead" {
+  command = apply
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[server.cache_admission]\nmax_unary_rpcs = 1024\n"
+    scratch_mount_point = "/mnt/scratch"
+  }
+  assert {
+    condition     = output.worker_config_parameter_reference == output.config_parameter_reference
+    error_message = "A worker-read change must pin the workers to the generation it just published."
+  }
+}
+
 run "planRollbackA" {
   command = plan
 }

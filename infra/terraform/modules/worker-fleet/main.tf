@@ -96,7 +96,7 @@ resource "aws_launch_template" "this" {
 
   name_prefix = "${var.name_prefix}-${each.key}-"
   image_id    = each.value.ami_id
-  # Line 1 is "<role> <parameter>" (infra/nixos/gang-config.nix): the role this instance runs and the SSM parameter of gang.toml.
+  # Line 1 is "<role> <parameter>" (infra/nixos/gang-config.nix): the role this instance runs and the pinned generation of its worker-read configuration.
   user_data = base64encode("worker ${var.config_parameter_reference}\n# gang-log-group=${aws_cloudwatch_log_group.worker.name}")
   tags      = merge(var.tags, { Name = each.value.name })
 

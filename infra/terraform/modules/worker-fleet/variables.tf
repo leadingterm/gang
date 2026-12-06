@@ -189,7 +189,7 @@ variable "workload_token_max_seconds" {
 }
 
 variable "config_parameter_reference" {
-  description = "Absolute SSM configuration parameter path with a positive numeric version selector."
+  description = "Pinned worker configuration generation: absolute SSM parameter path with a positive numeric version selector. It holds the worker-read configuration."
   type        = string
   nullable    = false
 

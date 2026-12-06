@@ -197,6 +197,42 @@ resource "aws_ssm_parameter" "config_generation" {
   }
 }
 
+# Workers read only the configuration paths in config-readers.json, so their launch templates pin the
+# generation that holds those bytes rather than the controller's newest generation.
+locals {
+  worker_reads = jsondecode(file("${path.module}/config-readers.json")).worker_reads
+  config_lines = split("\n", local.gang_toml)
+  line_count   = length(local.config_lines)
+}
+
+locals {
+  # A header line names its table and a key line names its path; quotes are not part of a key.
+  header_paths = [for line in local.config_lines : try(replace(regex("^\\s*\\[\\[?\\s*([A-Za-z0-9_.\"-]+)\\s*\\]\\]?\\s*(?:#.*)?$", line)[0], "\"", ""), null)]
+  key_names    = [for line in local.config_lines : try(replace(regex("^\\s*([A-Za-z0-9_.\"-]+)\\s*=", line)[0], "\"", ""), null)]
+
+  # A key is qualified by the table in effect at its line, which is the nearest header above it.
+  table_paths = [for i in range(local.line_count) : try(local.header_paths[max([for j, header in local.header_paths : j if header != null && j <= i]...)], null)]
+  key_paths   = [for i in range(local.line_count) : local.key_names[i] == null ? null : join(".", compact([local.table_paths[i], local.key_names[i]]))]
+  own_paths   = [for i in range(local.line_count) : local.header_paths[i] != null ? local.header_paths[i] : local.key_paths[i]]
+
+  # Blank, comment and continuation lines belong to the path of the nearest line above that has one.
+  line_paths = [for i in range(local.line_count) : try(local.own_paths[max([for j, own in local.own_paths : j if own != null && j <= i]...)], "")]
+
+  worker_lines = [for i in range(local.line_count) : local.config_lines[i] if anytrue([for read in local.worker_reads : local.line_paths[i] == read || startswith(local.line_paths[i], "${read}.")])]
+  worker_toml  = join("\n", local.worker_lines)
+}
+
+# The worker generation is a pointer to the controller generation in effect when worker-read bytes last
+# changed. Release is part of the digest so a worker never boots a generation written by another release.
+resource "terraform_data" "worker_generation" {
+  triggers_replace = sha256(join("\n", [local.module_release_tag, local.worker_toml]))
+  input            = aws_ssm_parameter.config_generation.name
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+}
+
 locals {
   config_parameter_arns = ["arn:${data.aws_partition.this.partition}:ssm:${var.region}:${data.aws_caller_identity.this.account_id}:parameter${local.config_parameter_name}/generations/*"]
 }
@@ -313,7 +349,7 @@ module "worker_fleet" {
   ca_key_arn                              = module.storage.ca_key_arn
   workload_token_audience                 = var.workload_token_audience
   fleet_tag_key                           = var.fleet_tag_key
-  config_parameter_reference              = "${aws_ssm_parameter.config_generation.name}:1"
+  config_parameter_reference              = "${terraform_data.worker_generation.output}:1"
   config_parameter_arns                   = local.config_parameter_arns
   logs                                    = var.worker_logs
   tags                                    = var.tags
