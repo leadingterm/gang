@@ -245,8 +245,8 @@ mod tests {
     use gang_spi::WorkerCacheStats;
     use gang_types::{
         ActionResources, AttemptId, Bytes, Digest, FleetActionPolicy, FleetCatalog, FleetName,
-        FleetProperties, FleetSet, InstanceId, Isa, Mnemonic, OperationName, Resources, SourceId,
-        TargetLabel,
+        FleetProperties, FleetSet, InstanceId, Isa, Mnemonic, OperationName, Percent, Resources,
+        SourceId, TargetLabel,
     };
 
     use super::*;
@@ -377,7 +377,7 @@ mod tests {
         let cat = catalog();
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
         let mut cordons = CordonRegistry::from_catalog(&cat).expect("cordons");
-        let mut capacity = CapacityCatalog::new(cat.clone());
+        let mut capacity = CapacityCatalog::new(cat.clone(), Percent::from_percent(90));
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(cat.len()).expect("queue");
         let mut attempts = Attempts::new();

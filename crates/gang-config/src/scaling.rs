@@ -3,7 +3,7 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use gang_types::{BoundedDuration, NANOS_PER_MILLI, NonZeroDuration};
+use gang_types::{BoundedDuration, NANOS_PER_MILLI, NonZeroDuration, Percent};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::{PaybackPercentError, SourceLimitError, WaterlinePercentError};
@@ -177,6 +177,10 @@ pub struct ScalingConfig {
     /// planned worker rollouts. Default: 1. Zero disables both, not idle-timeout drains
     /// or protocol admission checks.
     pub max_cordons: u16,
+    /// Smallest observed usable memory per instance, as a percentage of the largest within one
+    /// fleet, below which the fleet's instance types do not share one nominal size (ADR-69).
+    /// From 1 through 100. Default: 90.
+    pub capacity_mismatch_percent: Percent,
 }
 
 impl Default for ScalingConfig {
@@ -191,6 +195,7 @@ impl Default for ScalingConfig {
             scale_in_waterline_percent: WaterlinePercent::default(),
             scale_in_dwell: NonZeroDuration::from_mins(5),
             max_cordons: 1,
+            capacity_mismatch_percent: Percent::from_percent(90),
         }
     }
 }

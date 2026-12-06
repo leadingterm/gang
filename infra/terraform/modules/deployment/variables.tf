@@ -543,6 +543,9 @@ variable "gang_settings" {
       inflight_report_delta_percent = optional(number)
       max_reclaimed_cpu_ratio       = optional(number)
     }))
+    scaling = optional(object({
+      capacity_mismatch_percent = optional(number)
+    }))
   })
   nullable    = false
   default     = {}
@@ -550,6 +553,9 @@ variable "gang_settings" {
     Gang settings owned by the generated tables. poll_interval controls reconciliation and dashboard
     observation cadence; client_action_timeout bounds client action waits. The deployment supplies
     2s and 2m. metrics_interval controls EMF collection (10s by default).
+    scaling.capacity_mismatch_percent renders [scaling] capacity_mismatch_percent: within one fleet, the
+    smallest observed usable memory below this percentage of the largest is reported as a capacity
+    mismatch (whole number from 1 to 100; gang's default is 90).
     Each value must satisfy gang's own rule; the validations repeat it for plan-time feedback.
   EOT
 
@@ -586,6 +592,17 @@ variable "gang_settings" {
       coalesce(var.gang_settings.cpu.clear_psi_percent, 5) <= coalesce(var.gang_settings.cpu.saturate_psi_percent, 10)
     )
     error_message = "gang_settings.cpu clear thresholds must not exceed saturation thresholds."
+  }
+
+  validation {
+    condition = var.gang_settings.scaling == null ? true : (
+      var.gang_settings.scaling.capacity_mismatch_percent == null ? true : (
+        floor(var.gang_settings.scaling.capacity_mismatch_percent) == var.gang_settings.scaling.capacity_mismatch_percent &&
+        var.gang_settings.scaling.capacity_mismatch_percent >= 1 &&
+        var.gang_settings.scaling.capacity_mismatch_percent <= 100
+      )
+    )
+    error_message = "gang_settings.scaling.capacity_mismatch_percent must be a whole number from 1 to 100."
   }
 
   validation {

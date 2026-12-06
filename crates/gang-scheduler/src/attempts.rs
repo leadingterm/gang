@@ -2100,7 +2100,7 @@ mod tests {
 
     fn setup_env() -> TestEnv {
         let cat = catalog();
-        let cap = CapacityCatalog::new(cat.clone());
+        let cap = CapacityCatalog::new(cat.clone(), Percent::from_percent(90));
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
         let worker = register_worker(&mut workers, "i-1", 2);
         let (durations, rates) = estimators();
@@ -2918,7 +2918,7 @@ mod tests {
     #[test]
     fn oom_escalation_requeues_while_old_attempt_holds_disk_until_completed() {
         let cat = catalog();
-        let cap = CapacityCatalog::new(cat.clone());
+        let cap = CapacityCatalog::new(cat.clone(), Percent::from_percent(90));
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
         let w1 = register_worker(&mut workers, "i-1", 1);
         let w2 = register_worker(&mut workers, "i-2", 2);

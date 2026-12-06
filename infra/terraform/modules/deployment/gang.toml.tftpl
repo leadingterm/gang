@@ -75,6 +75,11 @@ ${key} = ${jsonencode(value)}
 %{ endif ~}
 %{ endfor ~}
 %{ endif ~}
+%{ if try(gang_settings.scaling.capacity_mismatch_percent, null) != null ~}
+
+[scaling]
+capacity_mismatch_percent = ${gang_settings.scaling.capacity_mismatch_percent}
+%{ endif ~}
 %{ if network_granted ~}
 
 [execution.egress]

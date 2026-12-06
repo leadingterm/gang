@@ -464,7 +464,8 @@ impl Scheduler {
         let mut workers = WorkerRegistry::from_catalog(catalog)?;
         workers.set_cpu_tuning(policy.actions.cpu);
         let cordons = CordonRegistry::from_catalog(catalog)?;
-        let capacity = CapacityCatalog::new(catalog.clone());
+        let capacity =
+            CapacityCatalog::new(catalog.clone(), policy.scaling.capacity_mismatch_percent);
 
         Ok(Self {
             operations: Operations::new(),

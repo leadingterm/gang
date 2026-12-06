@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn admit_action_inserts_with_gate_audit_and_deduplicates_with_promotion() {
-        let cap = CapacityCatalog::new(catalog());
+        let cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let mut sk = sketch();
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(1).expect("queue");
@@ -491,7 +491,7 @@ mod tests {
 
     #[test]
     fn explicit_cpu_properties_set_the_initial_reservation_in_every_tier() {
-        let cap = CapacityCatalog::new(catalog());
+        let cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let actions = ActionsConfig::default();
         for priority in [0, 100, 200] {
             for (floor, reserved_cpu) in [
@@ -574,7 +574,7 @@ mod tests {
     }
 
     fn admit_pin(pin: &str) -> Result<AdmissionOutcome, AdmissionError> {
-        let cap = CapacityCatalog::new(catalog());
+        let cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let workers = WorkerRegistry::from_catalog(cap.current()).expect("workers");
         let actions = ActionsConfig::default();
         let mut ops = Operations::new();
@@ -615,7 +615,7 @@ mod tests {
 
     #[test]
     fn admit_action_refuses_unknown_property() {
-        let cap = CapacityCatalog::new(catalog());
+        let cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let mut sk = sketch();
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(1).expect("queue");

@@ -511,6 +511,48 @@ run "deployment_renders_metric_settings" {
   }
 }
 
+run "deployment_renders_capacity_mismatch_percent" {
+  command = plan
+
+  variables {
+    gang_settings = { scaling = { capacity_mismatch_percent = 85 } }
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "[scaling]\ncapacity_mismatch_percent = 85\n")
+    error_message = "The capacity mismatch percentage must render into [scaling]."
+  }
+}
+
+run "deployment_omits_scaling_by_default" {
+  command = plan
+
+  assert {
+    condition     = !strcontains(output.gang_toml, "[scaling]")
+    error_message = "An unset capacity mismatch percentage must keep gang's default."
+  }
+}
+
+run "deployment_rejects_capacity_mismatch_percent_out_of_range" {
+  command = plan
+
+  variables {
+    gang_settings = { scaling = { capacity_mismatch_percent = 101 } }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
+run "deployment_rejects_fractional_capacity_mismatch_percent" {
+  command = plan
+
+  variables {
+    gang_settings = { scaling = { capacity_mismatch_percent = 90.5 } }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
 run "deployment_rejects_fractional_metric_interval" {
   command = plan
 

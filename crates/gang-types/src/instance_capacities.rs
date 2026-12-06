@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{InstanceType, Resources};
+use crate::{InstanceType, Percent, Resources};
 
 /// The usable per-instance capacity a fleet is sized by, from the last capacity each of its
 /// instance types advertised.
@@ -57,6 +57,20 @@ impl InstanceCapacities {
         self.observed
             .iter()
             .any(|(_, capacity)| capacity.memory == self.sizing.memory)
+    }
+
+    /// Whether the smallest observed usable memory is below `ratio` of the largest, which the
+    /// types of one nominal size never are (ADR-69): their usable memory differs by about 1%.
+    #[must_use]
+    pub fn memory_mismatch(&self, ratio: Percent) -> bool {
+        let memories = self
+            .observed
+            .iter()
+            .map(|(_, capacity)| capacity.memory.get());
+        let (Some(smallest), Some(largest)) = (memories.clone().min(), memories.max()) else {
+            return false;
+        };
+        smallest < ratio.of_u64(largest)
     }
 
     /// Each observed instance type with its last capacity, ordered by type.
@@ -240,6 +254,29 @@ mod tests {
         );
         undeclared_fleet.refresh([(None, resources(16, Bytes::gib(40)))]);
         assert!(undeclared_fleet.memory_observed());
+    }
+
+    #[test]
+    fn memory_mismatch_flags_a_memory_only_mix_but_not_one_nominal_size() {
+        let ratio = Percent::from_percent(90);
+        let r8id = instance_type("r8id.4xlarge");
+        let m8id = instance_type("m8id.4xlarge");
+        let mut fleet = InstanceCapacities::new(
+            resources(16, Bytes::gib(63)),
+            declared(&["r8id.4xlarge", "m8id.4xlarge"]),
+        );
+        assert!(!fleet.memory_mismatch(ratio), "nothing observed");
+        // 122.52 GiB and a 1.2% smaller sibling of the same nominal 128 GiB.
+        fleet.refresh([
+            (Some(&r8id), resources(16, Bytes::mib(125_460))),
+            (Some(&m8id), resources(16, Bytes::mib(123_955))),
+        ]);
+        assert!(!fleet.memory_mismatch(ratio));
+        assert!(!fleet.vcpu_mismatch());
+        // The 64 GiB vs 128 GiB production mix has equal vCPU counts.
+        fleet.refresh([(Some(&m8id), resources(16, Bytes::mib(62_229)))]);
+        assert!(fleet.memory_mismatch(ratio));
+        assert!(!fleet.vcpu_mismatch(), "only memory differs");
     }
 
     #[test]

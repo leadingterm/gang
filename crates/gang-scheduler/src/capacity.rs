@@ -15,6 +15,7 @@ use gang_types::FleetProperties;
 use gang_types::FleetSet;
 use gang_types::InstanceCapacities;
 use gang_types::InstanceType;
+use gang_types::Percent;
 use gang_types::Resources;
 use gang_types::property;
 
@@ -70,15 +71,22 @@ pub struct CapacityCatalog {
     /// Fleets whose observed instance types advertise different vCPU counts, rebuilt by every
     /// refresh.
     vcpu_mismatches: FleetSet,
+    /// Smallest observed usable memory, as a share of the largest, below which a fleet's observed
+    /// types do not share one nominal size (`[scaling] capacity_mismatch_percent`).
+    memory_mismatch: Percent,
+    /// Fleets whose observed usable memory spreads below [`Self::memory_mismatch`], rebuilt by
+    /// every refresh.
+    memory_mismatches: FleetSet,
     /// Fleets whose sizing memory an observed instance type sets, rebuilt by every refresh.
     memory_observed: FleetSet,
     revision: u64,
 }
 
 impl CapacityCatalog {
-    /// Creates a capacity catalog initialized with the configured prelaunch `estimates`.
+    /// Creates a capacity catalog initialized with the configured prelaunch `estimates`, flagging
+    /// a fleet whose smallest observed usable memory is below `memory_mismatch` of its largest.
     #[must_use]
-    pub fn new(estimates: FleetCatalog) -> Self {
+    pub fn new(estimates: FleetCatalog, memory_mismatch: Percent) -> Self {
         let fleets = estimates
             .fleets()
             .iter()
@@ -95,6 +103,8 @@ impl CapacityCatalog {
             fleets,
             connected: Vec::new(),
             vcpu_mismatches: FleetSet::EMPTY,
+            memory_mismatch,
+            memory_mismatches: FleetSet::EMPTY,
             memory_observed: FleetSet::EMPTY,
             revision: 0,
         }
@@ -123,6 +133,13 @@ impl CapacityCatalog {
     #[must_use]
     pub const fn vcpu_mismatches(&self) -> FleetSet {
         self.vcpu_mismatches
+    }
+
+    /// Fleets whose observed instance types differ in usable memory by more than one nominal
+    /// size spreads (ADR-69). Their workers keep serving and the minimum still sizes them.
+    #[must_use]
+    pub const fn memory_mismatches(&self) -> FleetSet {
+        self.memory_mismatches
     }
 
     /// Fleets whose sizing memory comes from an observed instance type rather than the configured
@@ -209,6 +226,7 @@ impl CapacityCatalog {
         }
         let mut changed = false;
         self.vcpu_mismatches = FleetSet::EMPTY;
+        self.memory_mismatches = FleetSet::EMPTY;
         self.memory_observed = FleetSet::EMPTY;
         for (fleet, capacities) in self.fleets.iter_mut().enumerate() {
             let connected = self
@@ -222,6 +240,9 @@ impl CapacityCatalog {
             }
             if capacities.vcpu_mismatch() {
                 self.vcpu_mismatches.insert(fleet);
+            }
+            if capacities.memory_mismatch(self.memory_mismatch) {
+                self.memory_mismatches.insert(fleet);
             }
             if capacities.memory_observed() {
                 self.memory_observed.insert(fleet);
@@ -404,7 +425,7 @@ mod tests {
 
     #[test]
     fn a_fleet_is_sized_by_the_minimum_its_declared_types_advertised() {
-        let mut cap = CapacityCatalog::new(catalog());
+        let mut cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
         let first = register(
             &mut workers,
@@ -467,7 +488,7 @@ mod tests {
 
     #[test]
     fn a_stray_worker_bounds_its_fleet_only_while_connected() {
-        let mut cap = CapacityCatalog::new(catalog());
+        let mut cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
         let advertised = Bytes::mib(125_460);
         register(
@@ -498,7 +519,7 @@ mod tests {
 
     #[test]
     fn a_registered_type_with_other_vcpus_flags_its_fleet_and_keeps_serving() {
-        let mut cap = CapacityCatalog::new(catalog());
+        let mut cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
         register(
             &mut workers,
@@ -531,6 +552,7 @@ mod tests {
             "only the x86 fleet mixes vCPU counts"
         );
         assert_eq!(cap.fleet(1).expect("x86").physical_vcpus, 16);
+        assert!(cap.memory_mismatches().is_empty(), "memory is equal");
         assert!(
             workers.get(odd).is_some(),
             "capacity is capacity: the worker stays"
@@ -538,8 +560,38 @@ mod tests {
     }
 
     #[test]
+    fn a_registered_type_with_other_memory_flags_its_fleet_and_keeps_serving() {
+        let mut cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
+        let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
+        for (seed, instance, instance_type, memory) in [
+            (1, "i-r8id", R8ID, Bytes::mib(125_460)),
+            (2, "i-r6id", R6ID, Bytes::mib(62_229)),
+        ] {
+            register(
+                &mut workers,
+                registration(
+                    "x86",
+                    instance,
+                    seed,
+                    Some(instance_type),
+                    resources(16, memory),
+                ),
+                1,
+            );
+        }
+        cap.refresh_local(&workers);
+        assert_eq!(
+            cap.memory_mismatches().iter().collect::<Vec<_>>(),
+            [1],
+            "128 GiB and 64 GiB types of 16 vCPUs do not share a size"
+        );
+        assert!(cap.vcpu_mismatches().is_empty(), "vCPU counts are equal");
+        assert_eq!(sizing_memory(&cap, 1), Bytes::mib(62_229));
+    }
+
+    #[test]
     fn a_homogeneous_fleet_keeps_its_advertised_capacity_after_its_last_worker_leaves() {
-        let mut cap = CapacityCatalog::new(catalog());
+        let mut cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
         let advertised = Bytes::mib(125_460);
         let worker = register(
@@ -561,7 +613,7 @@ mod tests {
 
     #[test]
     fn an_undeclared_fleet_lowers_but_never_raises_its_estimate_and_keeps_ceilings() {
-        let mut cap = CapacityCatalog::new(catalog());
+        let mut cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         assert_eq!(cap.revision(), 0);
         let alpha = cap.fleet(0).expect("alpha");
         assert_eq!(alpha.physical_memory_kb, 63 * 1024 * 1024);
@@ -599,7 +651,7 @@ mod tests {
 
     #[test]
     fn workers_of_one_type_combine_by_dimension_minimum() {
-        let mut cap = CapacityCatalog::new(catalog());
+        let mut cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
         for (seed, vcpus, memory, disk) in [(1, 12, 120, 80), (2, 8, 124, 50), (3, 10, 118, 70)] {
             let mut capacity = resources(vcpus, Bytes::gib(memory));
@@ -626,7 +678,7 @@ mod tests {
     #[test]
     fn refresh_local_derives_cpu_and_disk_from_registered_capacity_and_preserves_generation_order()
     {
-        let mut cap = CapacityCatalog::new(catalog());
+        let mut cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let mut workers = WorkerRegistry::from_catalog(cap.estimates()).expect("workers");
 
         // Generation 1 registers 8 vCPUs, 40 GiB memory, and 50 GiB disk.
