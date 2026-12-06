@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if (( $# != 3 )); then
-  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|darwin|binary|checks-{1,2,3,4,5,fixtures}' >&2
+  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|darwin|binary|checks-{1,2,3,4,5}|checks-fixtures-{1,2}' >&2
   exit 2
 fi
 phase=$3
@@ -16,7 +16,7 @@ case $phase in
     # Compiles the macOS-only cfg code that no Linux build reaches, as the queue's darwin-check job does.
     exec nix run .#darwin-check
     ;;
-  binary | checks-[1-5] | checks-fixtures) ;;
+  binary | checks-[1-5] | checks-fixtures-[12]) ;;
   *) echo "Invalid PR preflight phase: $phase" >&2; exit 2 ;;
 esac
 
@@ -73,30 +73,44 @@ if [[ $phase == binary ]]; then
 fi
 LC_ALL=C sort -u "$scratch/lint" "$scratch/tests" > "$scratch/selected"
 selection="$scratch/selected"
-if [[ $phase == checks-[1-4] ]]; then
-  tools/ci-targets.sh "${phase#checks-}" 4 < "$selection" > "$scratch/shard"
-  selection="$scratch/shard"
-fi
-while IFS= read -r label; do
-  case $label in
-    # The OpenTofu toolchain seed is installed only in the fixtures phase.
-    //bazel/opentofu/runner:* | //crates/gang-e2e:* | //infra/*) [[ $phase == checks-fixtures ]] || continue ;;
-    # Move the costly compiles observed in run 47466836801 without reshuffling unrelated labels.
-    //bazel/architecture:workspace_architecture_unit_test | \
-    //crates/gang-cgroup:gang_cgroup_unit_test | \
-    //crates/gang-client:fake_credential_helper_unit_test | \
-    //crates/gang-deploy:gang_deploy_unit_test | \
-    //crates/gang-embed:gang_embed_unit_test | \
-    //crates/gang-engine:gang_engine_unit_test | \
-    //crates/gang-macros:gang_macros_unit_test | \
-    //crates/gang-os:gang_os_unit_test | \
-    //crates/gang-protogen:gang_protogen_unit_test | \
-    //crates/vfs-mount:vfs_mount_unit_test)
-      [[ $phase == checks-5 ]] || continue ;;
-    *) [[ $phase == checks-[1-4] ]] || continue ;;
+# The OpenTofu toolchain seed is installed only in the fixtures phases, so these labels run nowhere else.
+fixture_label() {
+  case $1 in
+    //bazel/opentofu/runner:* | //crates/gang-e2e:* | //infra/*) return 0 ;;
+    *) return 1 ;;
   esac
-  printf '%s\n' "$label"
-done < "$selection" > "$scratch/targets"
+}
+: > "$scratch/targets"
+if [[ $phase == checks-fixtures-[12] ]]; then
+  while IFS= read -r label; do
+    if fixture_label "$label"; then printf '%s\n' "$label"; fi
+  done < "$selection" > "$scratch/fixtures"
+  tools/ci-targets.sh "${phase#checks-fixtures-}" 2 < "$scratch/fixtures" > "$scratch/targets"
+else
+  if [[ $phase == checks-[1-4] ]]; then
+    tools/ci-targets.sh "${phase#checks-}" 4 < "$selection" > "$scratch/shard"
+    selection="$scratch/shard"
+  fi
+  while IFS= read -r label; do
+    if fixture_label "$label"; then continue; fi
+    case $label in
+      # Move the costly compiles observed in run 47466836801 without reshuffling unrelated labels.
+      //bazel/architecture:workspace_architecture_unit_test | \
+      //crates/gang-cgroup:gang_cgroup_unit_test | \
+      //crates/gang-client:fake_credential_helper_unit_test | \
+      //crates/gang-deploy:gang_deploy_unit_test | \
+      //crates/gang-embed:gang_embed_unit_test | \
+      //crates/gang-engine:gang_engine_unit_test | \
+      //crates/gang-macros:gang_macros_unit_test | \
+      //crates/gang-os:gang_os_unit_test | \
+      //crates/gang-protogen:gang_protogen_unit_test | \
+      //crates/vfs-mount:vfs_mount_unit_test)
+        [[ $phase == checks-5 ]] || continue ;;
+      *) [[ $phase == checks-[1-4] ]] || continue ;;
+    esac
+    printf '%s\n' "$label"
+  done < "$selection" > "$scratch/targets"
+fi
 if [[ -s $scratch/targets ]]; then
   "$bazel" test --skip_incompatible_explicit_targets --target_pattern_file="$scratch/targets"
 else

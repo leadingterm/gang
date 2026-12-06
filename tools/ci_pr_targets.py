@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Select every visible lint test and every visible test affected by the diff for PR preflight."""
+"""Select every visible lint test and every visible test affected by the diff for PR preflight.
+
+A changed file that no rule in the Bazel graph lists, or that the graph cannot place, selects every test."""
 
 from __future__ import annotations
 
@@ -93,7 +95,13 @@ def select(base: str, head: str) -> dict[str, list[str] | bool]:
         seeds.append(label)
     if not seeds:
         return manifest(set(), False)
-    affected = query(f"rdeps(//..., set({' '.join(sorted(set(seeds)))}))")
+    seed_set = " ".join(sorted(set(seeds)))
+    # A seed that no rule in the graph lists is consumed outside it: by a repository rule or a module
+    # extension, like modules.lock.json or a patch series. Its tests are unknowable here, so run them all.
+    unconsumed = query(f"let seeds = set({seed_set}) in $seeds except deps(rdeps(//..., $seeds, 1) except $seeds, 1)")
+    if unconsumed:
+        return all_tests()
+    affected = query(f"rdeps(//..., set({seed_set}))")
     selected = tests & affected
     return manifest(selected, bool(selected - opentofu) or "//:gang" in affected)
 

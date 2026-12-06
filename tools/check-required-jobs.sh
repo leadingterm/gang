@@ -168,7 +168,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require([.steps[] | select(cold and .run == "tools/ci-seeds.sh pack-workspace x86" and ."timeout-minutes" == 4)] | length == 1; "PR binary must pack the shared workspace seed")
   | workspace_seed("preflight-workspace-${{ github.run_attempt }}")
   | $p.jobs.preflight | pr_job(["binary"])
-  | require(.strategy == {"fail-fast":false,"matrix":{"phase":["portable","checks-1","checks-2","checks-3","checks-4","checks-5","checks-fixtures"]}}; "preflight must cover every check phase without cancelling other shards")
+  | require(.strategy == {"fail-fast":false,"matrix":{"phase":["portable","checks-1","checks-2","checks-3","checks-4","checks-5","checks-fixtures-1","checks-fixtures-2"]}}; "preflight must cover every check phase without cancelling other shards")
   | pr_phase("Run PR preflight"; "timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" \"$PHASE\"\n")
   | require([.steps[]? | select(.name == "Run PR preflight" and .env.PHASE == "${{ matrix.phase }}")] | length == 1; "preflight must receive the selected phase")
   | require(artifact_downloads == [["preflight-workspace-${{ github.run_attempt }}",null,null,null,null],["preflight-dependencies-tofu-${{ github.run_attempt }}",null,null,null,null]]; "preflight may consume only workspace and OpenTofu seeds from the current attempt")

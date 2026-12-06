@@ -65,7 +65,7 @@ if FAIL_DARWIN=1 "$script" base head darwin; then
   exit 1
 fi
 export MANIFEST='{"lint":["//bazel/opentofu/runner:runner_clippy_test","//crates/gang-e2e:local_clippy_test","//crates/gang-server:gang_server_clippy_test"],"tests":["//crates/gang-e2e:local_unit_test","//crates/gang-server:gang_server_unit_test"],"build_binary":true}'
-for phase in checks-1 checks-2 checks-3 checks-4 checks-5 checks-fixtures; do
+for phase in checks-1 checks-2 checks-3 checks-4 checks-5 checks-fixtures-1 checks-fixtures-2; do
   : > "$LOG"
   "$script" base head "$phase"
   awk '/^\/\// { print }' "$LOG" > "$scratch/$phase"
@@ -79,7 +79,13 @@ cat > "$scratch/expected-regular" <<'EOF'
 //crates/gang-server:gang_server_clippy_test
 //crates/gang-server:gang_server_unit_test
 EOF
-cmp "$scratch/expected-fixtures" "$scratch/checks-fixtures"
+cat "$scratch/checks-fixtures-"[12] | LC_ALL=C sort > "$scratch/fixtures"
+cmp "$scratch/expected-fixtures" "$scratch/fixtures"
+# The fixture labels are dealt out in sorted order, so neither shard repeats or drops one.
+printf '%s\n' //bazel/opentofu/runner:runner_clippy_test //crates/gang-e2e:local_unit_test > "$scratch/expected-fixtures-1"
+printf '%s\n' //crates/gang-e2e:local_clippy_test > "$scratch/expected-fixtures-2"
+cmp "$scratch/expected-fixtures-1" "$scratch/checks-fixtures-1"
+cmp "$scratch/expected-fixtures-2" "$scratch/checks-fixtures-2"
 cat "$scratch/checks-"[1-4] | LC_ALL=C sort > "$scratch/regular"
 cmp "$scratch/expected-regular" "$scratch/regular"
 printf '//crates/gang-server:gang_server_clippy_test\n' > "$scratch/expected-checks-4"
@@ -87,19 +93,24 @@ printf '//crates/gang-server:gang_server_unit_test\n' > "$scratch/expected-check
 cmp "$scratch/expected-checks-4" "$scratch/checks-4"
 cmp "$scratch/expected-checks-1" "$scratch/checks-1"
 test ! -s "$scratch/checks-5"
-# OpenTofu contracts need the toolchain seed that only the fixtures phase installs.
+# OpenTofu contracts need the toolchain seed that only the fixtures phases install.
 MANIFEST='{"lint":["//crates/gang-server:gang_server_clippy_test"],"tests":["//infra/terraform/environments/example:example_contract","//infra/terraform/modules/deployment:deployment_contract"],"build_binary":false}'
-for phase in checks-{1..5} checks-fixtures; do
+for phase in checks-{1..5} checks-fixtures-{1,2}; do
   : > "$LOG"
   "$script" base head "$phase"
   awk '/^\/\/infra\// { print }' "$LOG" > "$scratch/infra-$phase"
 done
 printf '%s\n' //infra/terraform/environments/example:example_contract //infra/terraform/modules/deployment:deployment_contract > "$scratch/expected-infra"
-cmp "$scratch/expected-infra" "$scratch/infra-checks-fixtures"
+cat "$scratch/infra-checks-fixtures-"[12] > "$scratch/infra-fixtures"
+cmp "$scratch/expected-infra" "$scratch/infra-fixtures"
+printf '%s\n' //infra/terraform/environments/example:example_contract > "$scratch/expected-infra-1"
+printf '%s\n' //infra/terraform/modules/deployment:deployment_contract > "$scratch/expected-infra-2"
+cmp "$scratch/expected-infra-1" "$scratch/infra-checks-fixtures-1"
+cmp "$scratch/expected-infra-2" "$scratch/infra-checks-fixtures-2"
 for phase in checks-{1..5}; do test ! -s "$scratch/infra-$phase"; done
 MANIFEST='{"lint":["//crates/gang-engine:gang_engine_clippy_test"],"tests":["//crates/gang-engine:gang_engine_unit_test"],"build_binary":true}'
 : > "$LOG"
-for phase in checks-{1..5} checks-fixtures; do "$script" base head "$phase"; done
+for phase in checks-{1..5} checks-fixtures-{1,2}; do "$script" base head "$phase"; done
 printf '%s\n' '//crates/gang-engine:gang_engine_clippy_test' '//crates/gang-engine:gang_engine_unit_test' > "$scratch/expected-moved"
 awk '/^\/\// { print }' "$LOG" | LC_ALL=C sort > "$scratch/moved"
 cmp "$scratch/expected-moved" "$scratch/moved"

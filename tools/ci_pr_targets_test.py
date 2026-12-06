@@ -47,6 +47,8 @@ class SelectorTest(unittest.TestCase):
         self.put("gang-only.txt", "binary input\n")
         self.put("infra/BUILD.bazel", 'exports_files(["settings.tf"])\n')
         self.put("infra/settings.tf", "infra\n")
+        self.put("bazel/BUILD.bazel", 'exports_files(["modules.lock.json"])\n')
+        self.put("bazel/modules.lock.json", "{}\n")
         self.put("infra/module/BUILD.bazel", '''load("//:defs.bzl", "fixture_test")
 filegroup(name = "sources", srcs = ["main.tf", "gang.toml.tftpl"], visibility = ["//visibility:public"])
 fixture_test(name = "module_contract", deps = [":sources"], tags = ["opentofu"])
@@ -224,11 +226,19 @@ fixture_test(name = "other_clippy_test")
         self.assertEqual(manifest["tests"], [])
         self.assertTrue(manifest["build_binary"])
 
-    def test_unrelated_infra_does_not_build_binary(self):
+    def test_a_file_that_no_rule_lists_selects_all_tests(self):
+        # Its consumer is outside the query graph, so its tests are unknowable.
         self.put("infra/settings.tf", "changed\n")
-        manifest = self.manifest()
-        self.assertEqual(manifest["tests"], [])
-        self.assertFalse(manifest["build_binary"])
+        self.assert_all_tests(self.manifest())
+
+    def test_a_lock_file_read_only_by_a_repository_rule_selects_all_tests(self):
+        self.put("bazel/modules.lock.json", '{"changed": true}\n')
+        self.assert_all_tests(self.manifest())
+
+    def test_a_file_that_a_rule_lists_but_no_test_reaches_selects_no_test(self):
+        # gang-only.txt feeds only the binary filegroup: the graph places it, so nothing else is unknowable.
+        self.put("gang-only.txt", "changed\n")
+        self.assertEqual(self.manifest()["tests"], [])
 
     def test_deleted_source_selects_all_tests(self):
         (self.root / "shared/src/lib.rs").unlink()

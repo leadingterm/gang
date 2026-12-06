@@ -139,7 +139,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        phase: [portable, checks-1, checks-2, checks-3, checks-4, checks-5, checks-fixtures]
+        phase: [portable, checks-1, checks-2, checks-3, checks-4, checks-5, checks-fixtures-1, checks-fixtures-2]
     steps:
       - *preflight-checkout
       - uses: ./.github/actions/setup-nix
@@ -150,7 +150,7 @@ jobs:
           name: preflight-workspace-${{ github.run_attempt }}
           path: ${{ runner.temp }}/seeds/workspace
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: env.BAZEL_BASELINE_KEY == '' && matrix.phase == 'checks-fixtures'
+        if: env.BAZEL_BASELINE_KEY == '' && startsWith(matrix.phase, 'checks-fixtures-')
         with:
           name: preflight-dependencies-tofu-${{ github.run_attempt }}
           path: ${{ runner.temp }}/seeds/tofu
@@ -160,7 +160,7 @@ jobs:
           PHASE: ${{ matrix.phase }}
         run: |
           extra=()
-          if [[ $PHASE == checks-fixtures ]]; then extra=(tofu); fi
+          if [[ $PHASE == checks-fixtures-* ]]; then extra=(tofu); fi
           tools/ci-seeds.sh install-workspace "${extra[@]}"
       - name: Run PR preflight
         timeout-minutes: 24
