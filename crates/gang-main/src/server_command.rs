@@ -5,12 +5,11 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gang_clock::SystemClock;
 use gang_config::{
-    AuthenticationConfig, DashboardConfig, IdentityConfig, PluginSet, ServerConfig, ServerRole,
-    Transport,
+    AuthenticationConfig, DashboardConfig, Http2Config, IdentityConfig, PluginSet, ServerConfig,
+    ServerRole, Transport,
 };
 use gang_engine::{Engine, EngineConfig};
 use gang_server::{
@@ -170,11 +169,10 @@ async fn serve_prepared(
     let context = PluginContext { config_path: &path };
     let login = dashboard_login(&config.dashboard).await?;
 
-    let user_timeout = server.http2.keepalive_timeout.get();
-    let (health, health_address) = bind_health(config.health_listen, user_timeout).await?;
+    let (health, health_address) = bind_health(config.health_listen, &server.http2).await?;
 
     let (listeners, public_address, worker_address) =
-        bind_listeners(config.listen, config.worker_listen, user_timeout).await?;
+        bind_listeners(config.listen, config.worker_listen, &server.http2).await?;
     let endpoint =
         resolve_public_endpoint(config.endpoint, server.transport.kind(), public_address)?;
     let derived_worker_endpoint = server.transport.kind().worker_url(worker_address)?;
@@ -270,11 +268,10 @@ async fn serve_proxy(
     };
     let listener = bind(ListenerRole::Public, config.listen).await?;
     let address = listener.local_addr().map_err(MainError::LocalAddress)?;
-    let user_timeout = config.server.http2.keepalive_timeout.get();
-    let listener = UserTimeoutListener::new(listener, user_timeout);
+    let listener = UserTimeoutListener::new(listener, config.server.http2.keepalive_timeout.get());
     let endpoint =
         resolve_public_endpoint(config.endpoint, config.server.transport.kind(), address)?;
-    let (health, health_address) = bind_health(config.health_listen, user_timeout).await?;
+    let (health, health_address) = bind_health(config.health_listen, &config.server.http2).await?;
     let cache = crate::plugins::server_cache(
         config.cache,
         &context,
@@ -356,7 +353,7 @@ fn resolve_public_endpoint(
 
 async fn bind_health(
     address: Option<SocketAddr>,
-    user_timeout: Duration,
+    http2: &Http2Config,
 ) -> Result<(Option<UserTimeoutListener>, Option<SocketAddr>)> {
     let Some(address) = address else {
         return Ok((None, None));
@@ -364,7 +361,10 @@ async fn bind_health(
     let listener = bind(ListenerRole::Health, address).await?;
     let bound = listener.local_addr().map_err(MainError::LocalAddress)?;
     Ok((
-        Some(UserTimeoutListener::new(listener, user_timeout)),
+        Some(UserTimeoutListener::new(
+            listener,
+            http2.keepalive_timeout.get(),
+        )),
         Some(bound),
     ))
 }
@@ -385,15 +385,15 @@ fn server_announcements(
 async fn bind_listeners(
     listen: SocketAddr,
     worker_listen: SocketAddr,
-    user_timeout: Duration,
+    http2: &Http2Config,
 ) -> Result<(Listeners<UserTimeoutListener>, SocketAddr, SocketAddr)> {
     let public = bind(ListenerRole::Public, listen).await?;
     let public_address = public.local_addr().map_err(MainError::LocalAddress)?;
     let worker = bind(ListenerRole::Worker, worker_listen).await?;
     let worker_address = worker.local_addr().map_err(MainError::LocalAddress)?;
     let listeners = Listeners {
-        public: UserTimeoutListener::new(public, user_timeout),
-        worker: UserTimeoutListener::new(worker, user_timeout),
+        public: UserTimeoutListener::new(public, http2.keepalive_timeout.get()),
+        worker: UserTimeoutListener::new(worker, http2.keepalive_timeout.get()),
     };
     Ok((listeners, public_address, worker_address))
 }
@@ -825,10 +825,44 @@ mod tests {
     async fn public_and_worker_listeners_report_os_chosen_ports() -> TestResult {
         let address = SocketAddr::from(([127, 0, 0, 1], 0));
         let (_listeners, public_address, worker_address) =
-            bind_listeners(address, address, Duration::from_secs(20)).await?;
+            bind_listeners(address, address, &Http2Config::default()).await?;
         assert_ne!(public_address.port(), 0);
         assert_ne!(worker_address.port(), 0);
         assert_ne!(public_address, worker_address);
+        Ok(())
+    }
+
+    /// Every listener the controller serves, public, worker and health, hands out connections that
+    /// carry the configured `keepalive_timeout` as their kernel user timeout.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn every_listener_applies_the_configured_keepalive_timeout() -> TestResult {
+        use gang_config::KeepaliveTimeout;
+        use gang_tls::Listener as _;
+        use tokio::net::TcpStream;
+
+        let http2 = Http2Config {
+            keepalive_timeout: KeepaliveTimeout::from_units(7_000),
+            ..Http2Config::default()
+        };
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let (mut listeners, public, worker) = bind_listeners(address, address, &http2).await?;
+        let (health, health_address) = bind_health(Some(address), &http2).await?;
+        let (mut health, health_address) = (
+            health.ok_or("health listener")?,
+            health_address.ok_or("health address")?,
+        );
+        let mut accepted = Vec::new();
+        for (listener, bound) in [
+            (&mut listeners.public, public),
+            (&mut listeners.worker, worker),
+            (&mut health, health_address),
+        ] {
+            let _client = TcpStream::connect(bound).await?;
+            let (server, _) = listener.accept().await?;
+            accepted.push(rustix::net::sockopt::tcp_user_timeout(&server)?);
+        }
+        assert_eq!(accepted, [7_000; 3]);
         Ok(())
     }
 }

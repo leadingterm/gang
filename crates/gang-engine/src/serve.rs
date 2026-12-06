@@ -1947,8 +1947,8 @@ mod tests {
             max_connections: NonZeroUsize::MIN,
             ..Http2Config::default()
         };
-        // hyper gives up on an unanswered keepalive ping after its default timeout of 20 s.
-        let keepalive = tuning.keepalive_interval.get() + Duration::from_secs(20);
+        // hyper gives up on an unanswered keepalive ping after `keepalive_timeout`.
+        let keepalive = tuning.keepalive_interval.get() + tuning.keepalive_timeout.get();
         let probe = Probe::new();
         let ledger = ListenerBudget::alone(
             &tuning,
