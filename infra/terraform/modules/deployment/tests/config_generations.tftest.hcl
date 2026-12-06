@@ -877,6 +877,67 @@ run "planSiblingDiskTable" {
   }
 }
 
+run "planFleetBResources" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+        actions            = { resources = { cpu_count = 2 } }
+      },
+    ]
+  }
+  assert {
+    condition     = !strcontains(local.fleet_worker_toml[0], "[fleets.actions.resources]") && strcontains(local.fleet_worker_toml[1], "[fleets.actions.resources]") && strcontains(local.fleet_worker_toml[1], "cpu_count = 2")
+    error_message = "A fleet table must be hashed only in the fleet block that renders its keys."
+  }
+}
+
+run "planPresenceSandboxNoop" {
+  command = plan
+  variables {
+    gang_settings     = { poll_interval = "3s" }
+    extra_config_toml = "[worker]\nupload_timeout = \"30s\"\n[sandbox.noop]\n"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
 run "planFleetVcpus" {
   command = plan
   variables {
@@ -1033,6 +1094,122 @@ run "planSiblingSwapped" {
   variables {
     gang_settings       = { poll_interval = "3s" }
     extra_config_toml   = "[actions.memory]\n[actions.disk]\nheadroom_percent = 10\n"
+    scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "applyInlineVfs" {
+  command = apply
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[worker]\nupload_timeout = \"30s\"\nvfs = { max_leases = 1024 }\n"
+    scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "planInlineVfsChanged" {
+  command = plan
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[worker]\nupload_timeout = \"30s\"\nvfs = { max_leases = 2048 }\n"
+    scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "applyControllerInline" {
+  command = apply
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[worker]\nupload_timeout = \"30s\"\nvfs = { max_leases = 1024 }\n[identity.providers.dev.oidc]\nrequired_claims = { repository = \"x\" }\n"
+    scratch_mount_point = "/mnt/scratch"
+    fleets = [
+      {
+        name               = "gang-worker-x86-64"
+        isa                = "x86-64"
+        capacity           = "spot"
+        instance_types     = ["c6id.4xlarge"]
+        max_instances      = 8
+        vcpus_per_instance = 14
+        disk_per_instance  = "200GiB"
+      },
+      {
+        name               = "gang-worker-aarch64"
+        isa                = "aarch64"
+        capacity           = "on-demand"
+        instance_types     = ["c7gd.4xlarge"]
+        max_instances      = 4
+        vcpus_per_instance = 15
+        disk_per_instance  = "200GiB"
+      },
+    ]
+  }
+}
+
+run "planControllerInlineChanged" {
+  command = plan
+  variables {
+    gang_settings       = { poll_interval = "3s" }
+    extra_config_toml   = "[worker]\nupload_timeout = \"30s\"\nvfs = { max_leases = 1024 }\n[identity.providers.dev.oidc]\nrequired_claims = { repository = \"y\" }\n"
     scratch_mount_point = "/mnt/scratch"
     fleets = [
       {

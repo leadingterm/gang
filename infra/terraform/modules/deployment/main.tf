@@ -223,6 +223,9 @@ locals {
   worker_reads = jsondecode(file("${path.module}/config-readers.json")).worker_reads
   config_lines = split("\n", local.gang_toml)
   line_count   = length(local.config_lines)
+
+  # Presence-significant tables: selecting one is a read even when no worker-read key is rendered beneath it.
+  worker_present = try(jsondecode(file("${path.module}/config-readers.json")).worker_present, [])
 }
 
 locals {
@@ -240,14 +243,18 @@ locals {
   # cannot place, so a line either has its own path or is a blank or comment line.
   line_paths = [for path in local.own_paths : path == null ? "" : path]
 
-  worker_key_line = [for i in range(local.line_count) : local.key_names[i] != null && anytrue([for read in local.worker_reads : local.line_paths[i] == read || startswith(local.line_paths[i], "${read}.")])]
+  # A path is worker-read when it is a read, lies below one, or is an ancestor of one. The ancestor case hashes an
+  # inline table whose members are worker-read leaves: its value is one key line, so it is hashed whole.
+  path_under_read = [for path in local.line_paths : anytrue([for read in local.worker_reads : path == read || startswith(path, "${read}.")])]
+  worker_key_line = [for i in range(local.line_count) : local.key_names[i] != null && (local.path_under_read[i] || anytrue([for read in local.worker_reads : startswith(read, "${local.line_paths[i]}.")]))]
 
-  # A table header is hashed when a worker-read key is rendered under it at any depth, so moving a key between
-  # sibling tables changes the digest. Only rendered keys count: a table holding only controller keys stays out.
+  # A table header is hashed when a worker-read key is rendered under it, within the same scope: the same fleet block
+  # for a fleet table, the shared text otherwise. So a table in one fleet block never pulls in another fleet's keys.
+  # A presence-significant table is hashed even when empty. Only rendered keys count: a controller-only table stays out.
   header_name = [for path in local.header_paths : path == null ? "" : path]
-  header_kept = [for i in range(local.line_count) : anytrue([for j in range(local.line_count) : local.worker_key_line[j] && startswith(local.line_paths[j], "${local.header_name[i]}.")])]
+  header_kept = [for i in range(local.line_count) : local.header_paths[i] != null && (contains(local.worker_present, local.header_name[i]) || anytrue([for j in range(local.line_count) : local.worker_key_line[j] && startswith(local.line_paths[j], "${local.header_name[i]}.") && (!local.in_fleets[i] || local.fleet_ordinals[j] == local.fleet_ordinals[i])]))]
 
-  worker_read = [for i in range(local.line_count) : local.header_kept[i] || anytrue([for read in local.worker_reads : local.line_paths[i] == read || startswith(local.line_paths[i], "${read}.")])]
+  worker_read = [for i in range(local.line_count) : local.header_kept[i] || local.path_under_read[i] || local.worker_key_line[i]]
   in_fleets   = [for path in local.line_paths : path == "fleets" || startswith(path, "fleets.")]
 
   # `[[fleets]]` headers open the blocks of var.fleets in order: gang.toml.tftpl renders them that way.
@@ -277,7 +284,7 @@ locals {
   unclassifiable = [for i in range(local.line_count) : !local.blank_or_comment[i] && local.header_paths[i] == null && local.key_names[i] == null]
 
   # `[[fleets]]` in extra_config_toml would add a fleet ordinal beyond var.fleets, and its worker bytes would drop out of every digest.
-  # A composite value above a worker-read path is reachable only through such a header, so no separate ancestor check exists.
+  # A composite value above a worker-read path is hashed whole as one key line, so it needs no rejection.
   extra_defines_fleets = can(regex("(?m)^\\s*\\[\\[?\\s*\"?fleets\"?\\s*[\\].]", var.extra_config_toml))
 }
 
