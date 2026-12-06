@@ -17,7 +17,7 @@ use gang_spi::{
     FleetSupply, InfrastructureEventKind, Insert, LeaseLapsed, PortError, ProvisionerPort, Record,
     RecordId, RecordKey, RecordKind, RecordVersion, RecordedScalingEvent, Rejection, RemovalCause,
     RemovalIntent, ScalingAuditEvent, ScalingEventKind, SchedulerPort, SchedulerSnapshot,
-    StateRepositoryPort, Subject, WorkerRetirementPath, WorkerState,
+    StateRepositoryPort, Subject, WorkerState,
 };
 use gang_state::PassStatus;
 use gang_types::{FleetName, InstanceId, InstanceLifecycle, NonZeroDuration, WorkerId};
@@ -1163,10 +1163,7 @@ where
             .provisioner
             .verify_retirement(&self.fence, fleet, &approval)
             .await?;
-        let mut cause = match approval.path {
-            WorkerRetirementPath::Acknowledged => RemovalCause::Acknowledged,
-            WorkerRetirementPath::Legacy => RemovalCause::Legacy,
-        };
+        let mut cause = RemovalCause::Acknowledged;
         let mode = if let Some(evacuation) = approval.evacuation {
             if evacuation == gang_spi::WorkerEvacuation::SpotInterruption {
                 cause = RemovalCause::SpotInterruption;

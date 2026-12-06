@@ -61,26 +61,16 @@ alias(
     target_compatible_with = ["@platforms//os:linux"],
 )
 
+# The supported upgrade floor is the N-1 release: a deployment older than it upgrades through it.
 alias(
     name = "previous_gang",
-    actual = select({
-        "//bazel/platforms:linux_x86_64": "@gang_v039_linux_x86_64//file:gang",
-        "//bazel/platforms:linux_arm64": "@gang_v039_linux_arm64//file:gang",
-    }),
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
-upgrade_fixture(
-    name = "v039_fixture",
-    srcs = ["@gang_v039_source//:sources"],
-    handoff_protocol = "release_before_drain",
-    source_root = "@gang_v039_source//:Cargo.toml",
+    actual = ":n1_gang",
     target_compatible_with = ["@platforms//os:linux"],
 )
 
 alias(
     name = "previous_fixture",
-    actual = ":v039_fixture",
+    actual = ":n1_fixture",
     target_compatible_with = ["@platforms//os:linux"],
 )
 

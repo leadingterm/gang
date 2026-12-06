@@ -23,7 +23,7 @@ Desired capacity can fall below actual while workers remain protected. A fresh o
 
 During a v0.4.9 ↔ v0.4.10 handoff, v0.4.9 can send an unacknowledged direct termination. If it succeeds, in-flight attempts retry through the ordinary worker-loss path; if it fails under suspension, the new controller reconciles the surplus. Rollback reverts the entire `gang-bump` deployment revision to restore matching pins, not `release_tag` alone.
 
-See [ADR-67](adr-67-n1-retirement.md) for the controller's N−1 worker compatibility path.
+See [ADR-67](adr-67-n1-retirement.md) for retirement negotiation: a managed controller admits only workers that can acknowledge irreversible retirement.
 
 ## Rejected alternatives
 

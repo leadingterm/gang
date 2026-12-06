@@ -16,7 +16,7 @@ use gang_scheduler::{
 };
 use gang_spi::{
     ActionsView, ControllerDrain, FleetResourceCapacity, FleetSupply, LearnedHistory,
-    ListingLimits, PortError, SchedulerSnapshot, WorkerAdmission,
+    ListingLimits, PortError, RetirementSupport, SchedulerSnapshot, WorkerAdmission,
 };
 use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration, OperationName, WorkerId};
 use parking_lot::Mutex;
@@ -46,7 +46,7 @@ pub enum ControllerExecuteError {
     Execute(#[from] ExecuteError),
 }
 
-/// Errors returned by [`ControllerHandle::register_worker`].
+/// Errors returned when a worker session is registered with the controller.
 #[derive(Debug, Error)]
 pub enum ControllerRegisterError {
     /// Controller actor has exited.
@@ -399,18 +399,25 @@ impl ControllerHandle {
     ///
     /// Returns [`ControllerRegisterError::Closed`] if the actor has stopped, or
     /// [`ControllerRegisterError::Register`] on unknown fleet, invalid ID, or active handoff.
+    #[cfg(test)]
     pub async fn register_worker(
         &self,
         registration: WorkerRegistration,
     ) -> Result<RegisteredWorker, ControllerRegisterError> {
-        self.register_session(registration, false, None, None, None)
-            .await
+        self.register_session(
+            registration,
+            RetirementSupport::Negotiated,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn register_session(
         &self,
         registration: WorkerRegistration,
-        retirement: bool,
+        retirement: RetirementSupport,
         admission: Option<gang_reapi::leadingterm::gang::worker::v1::AdmissionState>,
         instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
         role_only_expires: Option<Timestamp>,
@@ -433,6 +440,7 @@ impl ControllerHandle {
                     &registration.fleet,
                     &registration.instance,
                     instance_proof.as_ref().map(|(instance, _)| instance),
+                    retirement,
                 )
                 .await
                 .map_err(ControllerRegisterError::Admission)?,
@@ -443,7 +451,6 @@ impl ControllerHandle {
         self.worker_tx
             .send(WorkerMsg::Register {
                 registration: Box::new(registration),
-                retirement,
                 admission,
                 instance_proof,
                 role_only_expires,
@@ -1125,7 +1132,6 @@ mod tests {
             scheduler_batch: NonZeroUsize::new(2).expect("2"),
             worker_outbound_depth: NonZeroUsize::new(32).expect("32"),
             assign_inline_max: Bytes::kib(64),
-            ..ActorConfig::default()
         };
         let (handle, task) = spawn_controller(
             make_scheduler(test_policy()),

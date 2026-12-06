@@ -466,7 +466,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        previous: [v035, n1]
+        include:
+          - previous: v035
+            scenario: rolling-upgrade
+          - previous: n1
+            scenario: n1-retirement
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
@@ -476,7 +480,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/run-e2e
         with:
-          args: --previous-pair ${{ matrix.previous }} --gate 2 --scenario rolling-upgrade
+          args: --previous-pair ${{ matrix.previous }} --gate 2 --scenario ${{ matrix.scenario }}
 
   release-validation:
     # macOS remains advisory and is not a release prerequisite.

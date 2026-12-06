@@ -186,9 +186,12 @@ yq -i 'del(.jobs.e2e-published-upgrades)' "$fixture"
 expect failure 'published upgrades job is required' "$guard" "$fixture" "$pr_fixture"
 for previous in v035 n1; do
   reset_fixtures
-  previous="$previous" yq -i 'del(.jobs.e2e-published-upgrades.strategy.matrix.previous[] | select(. == strenv(previous)))' "$fixture"
+  previous="$previous" yq -i 'del(.jobs.e2e-published-upgrades.strategy.matrix.include[] | select(.previous == strenv(previous)))' "$fixture"
   expect failure "published upgrades cannot drop $previous" "$guard" "$fixture" "$pr_fixture"
 done
+reset_fixtures
+yq -i '(.jobs.e2e-published-upgrades.strategy.matrix.include[] | select(.previous == "n1") | .scenario) = "rolling-upgrade"' "$fixture"
+expect failure 'the N-1 job runs the retirement qualification, not the rolling upgrade' "$guard" "$fixture" "$pr_fixture"
 reset_fixtures
 yq -i '(.jobs.vfs-linux-vm.steps[] | select(.name == "Test VFS in Linux VM") | .run) = "true"' "$fixture"
 expect failure 'VFS VM runs the test' "$guard" "$fixture" "$pr_fixture"
@@ -204,8 +207,9 @@ expect failure 'VFS Linux VM job is required' "$guard" "$fixture" "$pr_fixture"
 for mutation in \
   '--gate 2 --scenario rolling-upgrade' \
   '--previous-pair v035 --gate 2 --scenario rolling-upgrade' \
-  '--previous-pair n1 --gate 2 --scenario rolling-upgrade' \
-  "--previous-pair \${{ matrix.previous }} --gate 1 --scenario rolling-upgrade" \
+  '--previous-pair n1 --gate 2 --scenario n1-retirement' \
+  "--previous-pair \${{ matrix.previous }} --gate 1 --scenario \${{ matrix.scenario }}" \
+  "--previous-pair \${{ matrix.previous }} --gate 2 --scenario rolling-upgrade" \
   "--previous-pair \${{ matrix.previous }} --gate 2 --scenario config-refetch-restart"; do
   reset_fixtures
   mutation="$mutation" yq -i '(.jobs.e2e-published-upgrades.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) = strenv(mutation)' "$fixture"
@@ -315,7 +319,7 @@ local_workflow="$local_gate/.github/workflows/ci.yml"
 
 expect_local_selections() {
   local description=$1
-  expected=$(yq -o=json '.jobs' "$local_workflow" | jq -r --arg shard_expr "\${{ matrix.shard }}" --arg total_expr "\${{ strategy.job-total }}" --arg previous_expr "\${{ matrix.previous }}" '
+  expected=$(yq -o=json '.jobs' "$local_workflow" | jq -r --arg shard_expr "\${{ matrix.shard }}" --arg total_expr "\${{ strategy.job-total }}" --arg previous_expr "\${{ matrix.previous }}" --arg scenario_expr "\${{ matrix.scenario }}" '
     . as $jobs
     | (["e2e-gate-1-shards", "e2e-gate-2-shards"][]
        | $jobs[.] as $job
@@ -326,8 +330,9 @@ expect_local_selections() {
        | split($total_expr) | join($total)),
       ($jobs["e2e-published-upgrades"] as $job
        | ($job.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) as $args
-       | $job.strategy.matrix.previous[] as $previous
-       | $args | split($previous_expr) | join($previous))
+       | $job.strategy.matrix.include[] as $pair
+       | $args | split($previous_expr) | join($pair.previous)
+       | split($scenario_expr) | join($pair.scenario))
   ')
   cases=$((cases + 1))
   if actual=$(env -u GANG_CONTROLLER_BINARY bash "$local_gate/tools/gate.sh" --list-e2e 2>"$scratch/local-error"); then
