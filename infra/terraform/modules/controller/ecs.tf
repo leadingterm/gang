@@ -457,7 +457,7 @@ resource "aws_ecs_service" "controller" {
   health_check_grace_period_seconds  = 300
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
-  wait_for_steady_state              = var.ecs_migration_phase != "handoff"
+  wait_for_steady_state              = true
   timeouts {
     create = "${max(1200, var.stop_timeout_seconds + 600)}s"
     update = "${max(1200, var.stop_timeout_seconds + 600)}s"
