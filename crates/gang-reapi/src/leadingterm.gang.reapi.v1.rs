@@ -13,3 +13,13 @@ pub struct ActionUsage {
     #[prost(uint64, optional, tag = "3")]
     pub oom_kills: ::core::option::Option<u64>,
 }
+impl ::prost::Name for ActionUsage {
+    const NAME: &'static str = "ActionUsage";
+    const PACKAGE: &'static str = "leadingterm.gang.reapi.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.reapi.v1.ActionUsage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.reapi.v1.ActionUsage".into()
+    }
+}

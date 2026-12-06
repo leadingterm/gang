@@ -28,7 +28,6 @@ use crate::reapi_cas::{BlobPermit, InflightBlobBudget};
 
 const HOLD_BUCKET_MS: [f64; 10] = [1., 5., 10., 25., 50., 100., 250., 500., 1000., 5000.];
 const LIMIT_MESSAGE: &str = "public cache RPC limit reached";
-const RETRY_INFO_TYPE: &str = "type.googleapis.com/google.rpc.RetryInfo";
 const BYTESTREAM_WRITE: &str = "/google.bytestream.ByteStream/Write";
 const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult";
 
@@ -245,10 +244,7 @@ fn retry_details(delay: CacheAdmissionWait) -> Bytes {
     let status = rpc::Status {
         code: rpc::Code::ResourceExhausted as i32,
         message: LIMIT_MESSAGE.to_owned(),
-        details: vec![prost_types::Any {
-            type_url: RETRY_INFO_TYPE.to_owned(),
-            value: retry.encode_to_vec(),
-        }],
+        details: vec![crate::any::pack(&retry)],
     };
     Bytes::from(status.encode_to_vec())
 }

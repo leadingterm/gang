@@ -1017,9 +1017,6 @@ fn parse_completed_frame(
     }
 }
 
-pub(super) const ATTEMPT_SCRATCH_QUOTA_TYPE: &str =
-    "type.googleapis.com/leadingterm.gang.worker.v1.AttemptScratchQuota";
-const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 const WORKER_ERROR_DOMAIN: &str = "gang.worker";
 
 #[derive(Clone, Copy)]
@@ -1047,20 +1044,16 @@ impl CapacityFailure {
         RpcStatus {
             code: RpcCode::ResourceExhausted as i32,
             message: message.to_owned(),
-            details: vec![prost_types::Any {
-                type_url: ERROR_INFO_TYPE.to_owned(),
-                value: ErrorInfo {
-                    reason: self.reason().to_owned(),
-                    domain: WORKER_ERROR_DOMAIN.to_owned(),
-                    ..ErrorInfo::default()
-                }
-                .encode_to_vec(),
-            }],
+            details: vec![crate::any::pack(&ErrorInfo {
+                reason: self.reason().to_owned(),
+                domain: WORKER_ERROR_DOMAIN.to_owned(),
+                ..ErrorInfo::default()
+            })],
         }
     }
 
     fn matches(self, detail: &prost_types::Any) -> bool {
-        detail.type_url == ERROR_INFO_TYPE
+        crate::any::is::<ErrorInfo>(detail)
             && ErrorInfo::decode(detail.value.as_slice()).is_ok_and(|info| {
                 info.domain == WORKER_ERROR_DOMAIN && info.reason == self.reason()
             })
@@ -1090,7 +1083,7 @@ pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
         && let Some(required) = status
             .details
             .iter()
-            .find(|detail| detail.type_url == ATTEMPT_SCRATCH_QUOTA_TYPE)
+            .find(|detail| crate::any::is::<proto::AttemptScratchQuota>(detail))
             .and_then(|detail| proto::AttemptScratchQuota::decode(detail.value.as_slice()).ok())
             .and_then(|quota| NonZeroBytes::new(Bytes::new(quota.required_bytes)))
     {
@@ -1125,7 +1118,7 @@ pub(super) fn decode_worker_status(mut status: RpcStatus) -> CompletionStatus {
         details: status
             .details
             .into_iter()
-            .filter(|detail| detail.type_url != ATTEMPT_SCRATCH_QUOTA_TYPE)
+            .filter(|detail| !crate::any::is::<proto::AttemptScratchQuota>(detail))
             .map(|detail| WorkerFailureDetail {
                 type_url: detail.type_url,
                 value: detail.value,

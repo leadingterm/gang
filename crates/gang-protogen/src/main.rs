@@ -26,6 +26,9 @@ const INPUT_PROTOS: &[&str] = &[
     "leadingterm/gang/worker/v1/worker.proto",
 ];
 
+/// The domain of every generated type URL: `type.googleapis.com/<package>.<Message>`.
+const TYPE_NAME_DOMAIN: &str = "type.googleapis.com";
+
 const DEFAULT_REMOTE_APIS_DIR: &str = "third_party/remote-apis";
 const DEFAULT_PROTO_DIR: &str = "proto";
 const USAGE_EXIT: u8 = 2;
@@ -176,11 +179,16 @@ fn generate_to_dir(
 ) -> Result<(), Error> {
     let staging = TempDir::new()?;
     let fds = protox::compile(INPUT_PROTOS, [remote_apis_dir, proto_dir])?;
+    let mut config = tonic_prost_build::Config::new();
+    // Every message implements `prost::Name`, so an `Any` takes its type URL from the message
+    // (`Any::from_msg`, `Name::type_url`) instead of a hand-written string.
+    config.enable_type_names();
+    config.type_name_domain(["."], TYPE_NAME_DOMAIN);
     tonic_prost_build::configure()
         .out_dir(staging.path())
         .build_transport(false)
         .bytes(".")
-        .compile_fds(fds)
+        .compile_fds_with_config(fds, config)
         .map_err(Error::Codegen)?;
 
     let generated_files = collect_rs_files(staging.path())?;

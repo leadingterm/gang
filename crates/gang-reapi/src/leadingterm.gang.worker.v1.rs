@@ -40,6 +40,16 @@ pub mod worker_message {
         Retired(super::Retirement),
     }
 }
+impl ::prost::Name for WorkerMessage {
+    const NAME: &'static str = "WorkerMessage";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.WorkerMessage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.WorkerMessage".into()
+    }
+}
 /// Registers a worker generation and its effective capacity and environment.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Register {
@@ -78,6 +88,16 @@ pub struct Register {
     #[prost(message, optional, tag = "11")]
     pub admission: ::core::option::Option<AdmissionState>,
 }
+impl ::prost::Name for Register {
+    const NAME: &'static str = "Register";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Register".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Register".into()
+    }
+}
 /// Admission restrictions already applied by the worker.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AdmissionState {
@@ -88,12 +108,32 @@ pub struct AdmissionState {
     #[prost(enumeration = "EvacuationReason", tag = "2")]
     pub evacuating: i32,
 }
+impl ::prost::Name for AdmissionState {
+    const NAME: &'static str = "AdmissionState";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.AdmissionState".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.AdmissionState".into()
+    }
+}
 /// Confirms that the worker has admitted an assigned attempt.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Accept {
     /// Identifier of the accepted attempt.
     #[prost(string, tag = "1")]
     pub attempt: ::prost::alloc::string::String,
+}
+impl ::prost::Name for Accept {
+    const NAME: &'static str = "Accept";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Accept".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Accept".into()
+    }
 }
 /// Rejects an assigned attempt so the scheduler can requeue it at its original sequence.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -107,6 +147,16 @@ pub struct Decline {
     /// Observed free bytes on the worker's work volume at the time of decline.
     #[prost(uint64, tag = "3")]
     pub free_bytes: u64,
+}
+impl ::prost::Name for Decline {
+    const NAME: &'static str = "Decline";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Decline".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Decline".into()
+    }
 }
 /// Reports process exit and measured resource usage before output upload begins.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -132,6 +182,16 @@ pub struct Executed {
     /// Timestamp when all action processes had exited.
     #[prost(message, optional, tag = "7")]
     pub finished: ::core::option::Option<::prost_types::Timestamp>,
+}
+impl ::prost::Name for Executed {
+    const NAME: &'static str = "Executed";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Executed".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Executed".into()
+    }
 }
 /// Reports completion after outputs are uploaded and cacheable results are published.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -161,12 +221,32 @@ pub mod completed {
         Status(super::super::super::super::super::google::rpc::Status),
     }
 }
+impl ::prost::Name for Completed {
+    const NAME: &'static str = "Completed";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Completed".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Completed".into()
+    }
+}
 /// Internal detail attached to RESOURCE_EXHAUSTED when a private scratch reservation cannot grow.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AttemptScratchQuota {
     /// Total live scratch bytes needed to satisfy the failed allocation.
     #[prost(uint64, tag = "1")]
     pub required_bytes: u64,
+}
+impl ::prost::Name for AttemptScratchQuota {
+    const NAME: &'static str = "AttemptScratchQuota";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.AttemptScratchQuota".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.AttemptScratchQuota".into()
+    }
 }
 /// Input blob reads attributed to this attempt. Shared reads belong to the initiating attempt;
 /// resident cached-tree leases require no blob reads. Bytes are logical sizes, not wire bytes.
@@ -191,6 +271,16 @@ pub struct InputFetchStats {
     #[prost(enumeration = "InputFetchSource", tag = "6")]
     pub remote_source: i32,
 }
+impl ::prost::Name for InputFetchStats {
+    const NAME: &'static str = "InputFetchStats";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.InputFetchStats".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.InputFetchStats".into()
+    }
+}
 /// Periodic worker liveness message carrying cache statistics and memory capacity.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct KeepAlive {
@@ -212,6 +302,16 @@ pub struct KeepAlive {
     /// Current worker-owned admission state.
     #[prost(message, optional, tag = "6")]
     pub admission: ::core::option::Option<AdmissionState>,
+}
+impl ::prost::Name for KeepAlive {
+    const NAME: &'static str = "KeepAlive";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.KeepAlive".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.KeepAlive".into()
+    }
 }
 /// Worker-wide CPU load derived from consecutive samples.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -244,6 +344,16 @@ pub struct WorkerLoad {
     #[prost(message, optional, tag = "9")]
     pub interactive_cpu: ::core::option::Option<TierCpuLoad>,
 }
+impl ::prost::Name for WorkerLoad {
+    const NAME: &'static str = "WorkerLoad";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.WorkerLoad".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.WorkerLoad".into()
+    }
+}
 /// CPU admission facts for one priority tier.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TierCpuLoad {
@@ -260,6 +370,16 @@ pub struct TierCpuLoad {
     #[prost(uint32, optional, tag = "4")]
     pub cpu_psi_percent: ::core::option::Option<u32>,
 }
+impl ::prost::Name for TierCpuLoad {
+    const NAME: &'static str = "TierCpuLoad";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.TierCpuLoad".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.TierCpuLoad".into()
+    }
+}
 /// Live lower-bound measurements for an active attempt.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AttemptUsageUpdate {
@@ -273,9 +393,29 @@ pub struct AttemptUsageUpdate {
     #[prost(uint64, tag = "3")]
     pub working_set_memory_bytes: u64,
 }
+impl ::prost::Name for AttemptUsageUpdate {
+    const NAME: &'static str = "AttemptUsageUpdate";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.AttemptUsageUpdate".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.AttemptUsageUpdate".into()
+    }
+}
 /// Signals that the worker is shutting down and will decline any further assignments.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GoingAway {}
+impl ::prost::Name for GoingAway {
+    const NAME: &'static str = "GoingAway";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.GoingAway".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.GoingAway".into()
+    }
+}
 /// Frame sent from the controller to a worker on the session stream.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControllerMessage {
@@ -311,6 +451,16 @@ pub mod controller_message {
         EvacuationConfirmed(super::EvacuationConfirmed),
     }
 }
+impl ::prost::Name for ControllerMessage {
+    const NAME: &'static str = "ControllerMessage";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.ControllerMessage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.ControllerMessage".into()
+    }
+}
 /// Confirms a provider evacuation request under the active lease.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct EvacuationConfirmed {
@@ -320,6 +470,16 @@ pub struct EvacuationConfirmed {
     /// The active lease epoch associated with this session.
     #[prost(uint64, tag = "2")]
     pub epoch: u64,
+}
+impl ::prost::Name for EvacuationConfirmed {
+    const NAME: &'static str = "EvacuationConfirmed";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.EvacuationConfirmed".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.EvacuationConfirmed".into()
+    }
 }
 /// Acknowledges worker registration on the controller.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -334,6 +494,16 @@ pub struct Registered {
     #[prost(uint64, optional, tag = "3")]
     pub leader_epoch: ::core::option::Option<u64>,
 }
+impl ::prost::Name for Registered {
+    const NAME: &'static str = "Registered";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Registered".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Registered".into()
+    }
+}
 /// Correlates a retirement directive and acknowledgement on the same authenticated session.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Retirement {
@@ -343,6 +513,16 @@ pub struct Retirement {
     /// Provider-observed incarnation of the physical instance registered on this session.
     #[prost(message, optional, tag = "2")]
     pub incarnation: ::core::option::Option<::prost_types::Timestamp>,
+}
+impl ::prost::Name for Retirement {
+    const NAME: &'static str = "Retirement";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Retirement".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Retirement".into()
+    }
 }
 /// Assigns an operation attempt to execute on the worker.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -402,6 +582,16 @@ pub struct Assign {
     #[prost(int32, optional, tag = "17")]
     pub priority: ::core::option::Option<i32>,
 }
+impl ::prost::Name for Assign {
+    const NAME: &'static str = "Assign";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Assign".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Assign".into()
+    }
+}
 /// Requests or reports termination of a running attempt.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Kill {
@@ -412,6 +602,16 @@ pub struct Kill {
     #[prost(enumeration = "KillReason", tag = "2")]
     pub reason: i32,
 }
+impl ::prost::Name for Kill {
+    const NAME: &'static str = "Kill";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Kill".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Kill".into()
+    }
+}
 /// Instructs the worker whether the controller has placed it in draining mode.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetDraining {
@@ -419,9 +619,29 @@ pub struct SetDraining {
     #[prost(bool, tag = "1")]
     pub draining: bool,
 }
+impl ::prost::Name for SetDraining {
+    const NAME: &'static str = "SetDraining";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.SetDraining".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.SetDraining".into()
+    }
+}
 /// Instructs the worker on a draining old controller to finish active work and redial.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Rehome {}
+impl ::prost::Name for Rehome {
+    const NAME: &'static str = "Rehome";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Rehome".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Rehome".into()
+    }
+}
 /// Compute resource quantities for capacity, ceilings, and reservations.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Resources {
@@ -435,12 +655,32 @@ pub struct Resources {
     #[prost(uint64, tag = "3")]
     pub disk_bytes: u64,
 }
+impl ::prost::Name for Resources {
+    const NAME: &'static str = "Resources";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.Resources".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.Resources".into()
+    }
+}
 /// Validated operational action environment identity served by a worker.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ActionEnvironment {
     /// Canonical identity: a 64-char lowercase hex rootfs digest or `host:<label>`.
     #[prost(string, tag = "1")]
     pub identity: ::prost::alloc::string::String,
+}
+impl ::prost::Name for ActionEnvironment {
+    const NAME: &'static str = "ActionEnvironment";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.ActionEnvironment".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.ActionEnvironment".into()
+    }
 }
 /// Measured resource consumption for an executed attempt.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -463,6 +703,16 @@ pub struct ResourceUsage {
     /// Peak smoothed interval CPU burn in millicores, when measured.
     #[prost(uint64, optional, tag = "6")]
     pub peak_window_cpu_millicores: ::core::option::Option<u64>,
+}
+impl ::prost::Name for ResourceUsage {
+    const NAME: &'static str = "ResourceUsage";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.ResourceUsage".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.ResourceUsage".into()
+    }
 }
 /// Measurements from one worker's local fast store and slow store.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -491,6 +741,16 @@ pub struct CacheStats {
     /// Configured fast store eviction budget in bytes.
     #[prost(uint64, tag = "8")]
     pub budget_bytes: u64,
+}
+impl ::prost::Name for CacheStats {
+    const NAME: &'static str = "CacheStats";
+    const PACKAGE: &'static str = "leadingterm.gang.worker.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "leadingterm.gang.worker.v1.CacheStats".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "type.googleapis.com/leadingterm.gang.worker.v1.CacheStats".into()
+    }
 }
 /// Source of remote input blob reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
