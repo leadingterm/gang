@@ -202,7 +202,9 @@ impl Cli {
             || !scenarios.iter().any(|scenario| {
                 matches!(
                     scenario,
-                    Scenario::RollingUpgrade | Scenario::ConfigRefetchRestart
+                    Scenario::RollingUpgrade
+                        | Scenario::ConfigRefetchRestart
+                        | Scenario::N1Retirement
                 )
             })
         {
@@ -543,7 +545,7 @@ mod tests {
         for (gate, arguments) in matrices {
             let expected: BTreeSet<_> = Scenario::ALL
                 .into_iter()
-                .filter(|scenario| scenario.gate() == gate)
+                .filter(|scenario| scenario.gate() == gate && !scenario.is_published_only())
                 .collect();
             let selected: Vec<_> = (1..=8)
                 .flat_map(|index| {
@@ -566,10 +568,18 @@ mod tests {
             matrix_selections.push(unique);
         }
         assert!(matrix_selections[0].is_disjoint(&matrix_selections[1]));
+        // The published release's job selects its own scenarios by name; no shard runs them.
+        let published =
+            Cli::try_parse_from(["local", "--gate", "2", "--scenario", "n1-retirement"])
+                .unwrap()
+                .selected_scenarios()
+                .unwrap();
+        assert_eq!(published, [Scenario::N1Retirement]);
         assert_eq!(
             matrix_selections
                 .into_iter()
                 .flatten()
+                .chain(published)
                 .collect::<BTreeSet<_>>(),
             complete
         );

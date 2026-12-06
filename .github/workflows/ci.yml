@@ -226,7 +226,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/e2e"
           cp $(bazel cquery --output=files //crates/gang-e2e:bundle) "$RUNNER_TEMP/e2e/"
           files=$(jq -er '
-            [.previous.binary, .previous.fixture, .n1.binary, .n1.fixture, .candidate_fixture] |
+            [.n1.binary, .n1.fixture, .candidate_fixture] |
             if all(.[]; if type == "string" then test("^[A-Za-z0-9][A-Za-z0-9._-]*$") else false end)
             then .[] else error("invalid upgrade bundle manifest") end
           ' "$RUNNER_TEMP/e2e/upgrade-inputs.json")
@@ -349,7 +349,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/e2e"
           cp $(bazel cquery --output=files //crates/gang-e2e:bundle) "$RUNNER_TEMP/e2e/"
           files=$(jq -er '
-            [.previous.binary, .previous.fixture, .n1.binary, .n1.fixture, .candidate_fixture] |
+            [.n1.binary, .n1.fixture, .candidate_fixture] |
             if all(.[]; if type == "string" then test("^[A-Za-z0-9][A-Za-z0-9._-]*$") else false end)
             then .[] else error("invalid upgrade bundle manifest") end
           ' "$RUNNER_TEMP/e2e/upgrade-inputs.json")
@@ -472,7 +472,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/run-e2e
         with:
-          args: --previous-pair ${{ matrix.previous }} --gate 2 --scenario rolling-upgrade
+          args: --previous-pair ${{ matrix.previous }} --gate 2 --scenario n1-retirement
 
   release-validation:
     # macOS remains advisory and is not a release prerequisite.

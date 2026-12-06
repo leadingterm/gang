@@ -202,10 +202,11 @@ reset_fixtures
 yq -i 'del(.jobs.vfs-linux-vm)' "$fixture"
 expect failure 'VFS Linux VM job is required' "$guard" "$fixture" "$pr_fixture"
 for mutation in \
-  '--gate 2 --scenario rolling-upgrade' \
-  '--previous-pair n1 --gate 2 --scenario rolling-upgrade' \
-  "--previous-pair \${{ matrix.previous }} --gate 1 --scenario rolling-upgrade" \
-  "--previous-pair \${{ matrix.previous }} --gate 2 --scenario config-refetch-restart"; do
+  '--gate 2 --scenario n1-retirement' \
+  '--previous-pair n1 --gate 2 --scenario n1-retirement' \
+  "--previous-pair \${{ matrix.previous }} --gate 1 --scenario n1-retirement" \
+  "--previous-pair \${{ matrix.previous }} --gate 2 --scenario config-refetch-restart" \
+  "--previous-pair \${{ matrix.previous }} --gate 2 --scenario rolling-upgrade"; do
   reset_fixtures
   mutation="$mutation" yq -i '(.jobs.e2e-published-upgrades.steps[] | select(.uses == "./.github/actions/run-e2e") | .with.args) = strenv(mutation)' "$fixture"
   expect failure 'published upgrades require the exact scenario and the N-1 pair' "$guard" "$fixture" "$pr_fixture"

@@ -44,19 +44,6 @@ alias(
     target_compatible_with = ["@platforms//os:linux"],
 )
 
-# The supported upgrade floor is the N-1 release: a deployment older than it upgrades through it.
-alias(
-    name = "previous_gang",
-    actual = ":n1_gang",
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
-alias(
-    name = "previous_fixture",
-    actual = ":n1_fixture",
-    target_compatible_with = ["@platforms//os:linux"],
-)
-
 upgrade_fixture(
     name = "candidate_fixture",
     srcs = [
@@ -155,8 +142,8 @@ workspace_rust_binary(
     ] + select({
         "@platforms//os:linux": [
             ":candidate_fixture",
-            ":previous_fixture",
-            ":previous_gang",
+            ":n1_fixture",
+            ":n1_gang",
             "//crates/gang-main/tests/preload:loaded_probe",
         ],
         "//conditions:default": [],
@@ -165,8 +152,8 @@ workspace_rust_binary(
         "@platforms//os:linux": {
             "GANG_E2E_BAZEL": "$(rootpath :bazel)",
             "GANG_E2E_CANDIDATE_FIXTURE": "$(rootpath :candidate_fixture)",
-            "GANG_E2E_PREVIOUS_FIXTURE": "$(rootpath :previous_fixture)",
-            "GANG_E2E_PREVIOUS_GANG": "$(rootpath :previous_gang)",
+            "GANG_E2E_PREVIOUS_FIXTURE": "$(rootpath :n1_fixture)",
+            "GANG_E2E_PREVIOUS_GANG": "$(rootpath :n1_gang)",
             "GANG_E2E_GANG": "$(rootpath //crates/gang-main:gang)",
             "GANG_E2E_GATE_SCRIPT": "$(rootpath //:tools/e2e-gate.sh)",
             "GANG_E2E_GLIBC_TOOL": "$(rootpath //crates/gang-main/tests/preload:loaded_probe)",
@@ -196,8 +183,6 @@ e2e_bundle(
     n1_fixture = ":n1_fixture",
     n1_gang = ":n1_gang",
     postgres = "//crates/gang-testkit:postgresql_archive",
-    previous_fixture = ":previous_fixture",
-    previous_gang = ":previous_gang",
     target_compatible_with = ["@platforms//os:linux"],
 )
 
