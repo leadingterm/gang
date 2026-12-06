@@ -1112,22 +1112,47 @@ fn idle_workers_on_another_rootfs_are_swapped_for_pinned_work_at_the_cap() -> Te
             worker.environment = Some("host:old".parse()?);
         }
         h.queue_pinned(X86, 1, "host:test")?;
-        let steps = h.run();
+        let mut drained = false;
+        let mut terminated = false;
+        for pass in 0..6 {
+            let steps = h.run();
+            assert!(
+                !steps
+                    .iter()
+                    .any(|step| matches!(step.action, Action::CancelDrain(..))),
+                "max_cordons {max_cordons}, pass {pass}: the swap drain must never be resumed: {steps:?}"
+            );
+            let ending = terminated
+                || steps
+                    .iter()
+                    .any(|step| matches!(step.action, Action::Terminate { .. }));
+            assert!(
+                ending
+                    || !steps
+                        .iter()
+                        .any(|step| matches!(step.action, Action::ScaleOut { .. })),
+                "max_cordons {max_cordons}, pass {pass}: no room to surge before the swap ends"
+            );
+            drained |= steps.iter().any(|step| {
+                matches!(
+                    step.action,
+                    Action::StartDrain {
+                        reason: DrainReason::VersionSkew,
+                        ..
+                    }
+                )
+            });
+            terminated |= steps
+                .iter()
+                .any(|step| matches!(step.action, Action::Terminate { .. }));
+        }
         assert!(
-            steps.iter().any(|step| matches!(
-                step.action,
-                Action::StartDrain {
-                    reason: DrainReason::VersionSkew,
-                    ..
-                }
-            )),
-            "max_cordons {max_cordons}: an idle old worker must be retired at the cap: {steps:?}"
+            drained,
+            "max_cordons {max_cordons}: an idle old worker must be drained"
         );
         assert!(
-            !steps
-                .iter()
-                .any(|step| matches!(step.action, Action::ScaleOut { .. })),
-            "max_cordons {max_cordons}: the cap leaves no room to surge"
+            terminated,
+            "max_cordons {max_cordons}: the swap must complete, not be undone"
         );
     }
     Ok(())

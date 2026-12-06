@@ -844,6 +844,43 @@ mod tests {
         .expect("register worker")
     }
 
+    fn register_worker_on(
+        reg: &mut WorkerRegistry,
+        fleet: &str,
+        instance: &str,
+        seed: u8,
+        environment: &str,
+    ) -> WorkerKey {
+        reg.register(
+            now(1),
+            "0.3.9",
+            false,
+            WorkerRegistration {
+                effective_max_inflight: None,
+                protocol: gang_spi::WorkerProtocol::NativeV1,
+                instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+                fleet: FleetName::try_new(fleet).expect("fleet"),
+                gang_version: "0.3.9".to_owned(),
+                properties: BTreeMap::new(),
+                capacity: ActionResources {
+                    cpu_millicores: 8_000,
+                    memory: Bytes::gib(16),
+                    disk: Bytes::gib(100),
+                },
+                ceilings: ActionResources {
+                    cpu_millicores: 8_000,
+                    memory: Bytes::gib(16),
+                    disk: Bytes::gib(100),
+                },
+                max_inflight: None,
+                single_use: false,
+                environment: Some(environment.parse().expect("identity")),
+                uuid_bytes: [seed; 16],
+            },
+        )
+        .expect("register worker")
+    }
+
     fn admit_op(
         ops: &mut Operations,
         queue: &mut OperationQueue,
@@ -2948,10 +2985,13 @@ mod tests {
     }
 
     fn worker_on(workers: &mut WorkerRegistry, seed: u8, environment: &str) -> WorkerKey {
-        let key = register_worker(workers, "preferred", &format!("i-{seed}"), seed, 8_000, 16);
-        workers.get_mut(key).expect("worker").environment =
-            Some(environment.parse().expect("identity"));
-        key
+        register_worker_on(
+            workers,
+            "preferred",
+            &format!("i-{seed}"),
+            seed,
+            environment,
+        )
     }
 
     #[test]

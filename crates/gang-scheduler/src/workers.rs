@@ -18,6 +18,7 @@ use gang_types::InstanceId;
 use gang_types::MAX_FLEETS;
 use gang_types::NameError;
 use gang_types::WorkerId;
+use gang_types::property;
 use thiserror::Error;
 
 use crate::ledger::{LedgerError, WorkerLedger};
@@ -62,6 +63,14 @@ impl DrainSources {
     #[must_use]
     pub const fn is_draining(self) -> bool {
         (self.0 & (Self::GOING_AWAY | Self::INSTANCE | Self::CONTROLLER)) != 0
+    }
+
+    /// Returns `true` when the worker is being retired for good: its instance drains or is
+    /// cordoned, it said goodbye, or the provider no longer has it. A fault or a keepalive
+    /// timeout is none of these.
+    #[must_use]
+    pub const fn is_retiring(self) -> bool {
+        (self.0 & (Self::GOING_AWAY | Self::INSTANCE | Self::CORDON | Self::PROVIDER_ABSENT)) != 0
     }
 
     /// Returns `true` when the worker's physical instance is cordoned.
@@ -593,6 +602,10 @@ pub struct WorkerRegistry {
     by_fleet: Vec<Vec<WorkerKey>>,
     instances: BTreeMap<(usize, Arc<InstanceId>), InstanceState>,
     fleet_lookup: HashMap<String, usize>,
+    /// Each fleet's configured rootfs identity, by catalog index; absent when it declares none.
+    targets: Vec<Option<ActionEnvironment>>,
+    /// How many connected workers report each rootfs identity, by fleet.
+    reported: Vec<BTreeMap<ActionEnvironment, u32>>,
     next_assign_seq: u64,
     cpu_tuning: gang_config::CpuTuning,
     dispatch_limits: Vec<u32>,
@@ -607,6 +620,8 @@ impl Default for WorkerRegistry {
             by_fleet: vec![Vec::new(); MAX_FLEETS],
             instances: BTreeMap::new(),
             fleet_lookup: HashMap::new(),
+            targets: Vec::new(),
+            reported: Vec::new(),
             next_assign_seq: 1,
             cpu_tuning: gang_config::CpuTuning::default(),
             dispatch_limits: Vec::new(),
@@ -712,8 +727,14 @@ impl WorkerRegistry {
             return Err(FleetCountError { count });
         }
         let mut fleet_lookup = HashMap::with_capacity(count);
+        let mut targets = Vec::with_capacity(count);
         for (index, fleet) in catalog.fleets().iter().enumerate() {
             fleet_lookup.insert(fleet.name().to_owned(), index);
+            targets.push(
+                fleet
+                    .get(property::ACTION_ENVIRONMENT)
+                    .and_then(|identity| identity.parse().ok()),
+            );
         }
         Ok(Self {
             slab: Slab::new(),
@@ -721,11 +742,39 @@ impl WorkerRegistry {
             by_fleet: vec![Vec::new(); count],
             instances: BTreeMap::new(),
             fleet_lookup,
+            targets,
+            reported: vec![BTreeMap::new(); count],
             next_assign_seq: 1,
             cpu_tuning: gang_config::CpuTuning::default(),
             dispatch_limits: Vec::new(),
             dispatch_hosts: HashSet::new(),
         })
+    }
+
+    /// Whether `fleet` serves the rootfs identity `pin`: it launches it, or a connected worker
+    /// of the fleet reports it.
+    #[must_use]
+    pub fn serves(&self, fleet: usize, pin: &ActionEnvironment) -> bool {
+        self.targets.get(fleet).and_then(Option::as_ref) == Some(pin)
+            || self
+                .reported
+                .get(fleet)
+                .is_some_and(|reported| reported.contains_key(pin))
+    }
+
+    /// The distinct rootfs identities served by any fleet, sorted.
+    #[must_use]
+    pub fn served(&self) -> Vec<String> {
+        let mut served: Vec<String> = self
+            .targets
+            .iter()
+            .flatten()
+            .chain(self.reported.iter().flat_map(BTreeMap::keys))
+            .map(ToString::to_string)
+            .collect();
+        served.sort_unstable();
+        served.dedup();
+        served
     }
 
     /// Returns the number of connected worker generations.
@@ -804,6 +853,14 @@ impl WorkerRegistry {
             return Err(RegistrationError::DuplicateWorkerId { id });
         }
 
+        if registration.protocol.is_compatible()
+            && let Some(identity) = &registration.environment
+        {
+            if self.reported.len() <= fleet {
+                self.reported.resize_with(fleet + 1, BTreeMap::new);
+            }
+            *self.reported[fleet].entry(identity.clone()).or_insert(0) += 1;
+        }
         let instance_key = (fleet, Arc::clone(&registration.instance));
         let instance_entry = self.instances.entry(instance_key).or_default();
         let instance_generation_seq = instance_entry.next_generation_seq;
@@ -878,6 +935,16 @@ impl WorkerRegistry {
     /// intents.
     pub fn disconnect(&mut self, key: WorkerKey) -> Option<Worker> {
         let worker = self.slab.remove(key.index, key.generation)?;
+        if worker.protocol.is_compatible()
+            && let Some(identity) = &worker.environment
+            && let Some(reported) = self.reported.get_mut(worker.fleet)
+            && let Some(count) = reported.get_mut(identity)
+        {
+            *count -= 1;
+            if *count == 0 {
+                reported.remove(identity);
+            }
+        }
         if self.by_id.get(&worker.id) == Some(&key) {
             self.by_id.remove(&worker.id);
         }

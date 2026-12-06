@@ -580,6 +580,7 @@ impl WorkPlanner {
         time: PassTime,
         capacities: &[Capacity],
         readiness: &[Option<Duration>],
+        pinned: &[bool],
     ) {
         let snapshot = hosted.snapshot();
         self.reset(snapshot);
@@ -606,11 +607,17 @@ impl WorkPlanner {
             for (position, instance) in fleet.supply.instances.iter().enumerate() {
                 let mut connected = false;
                 let mut active = false;
+                let mut current = false;
                 for worker_index in hosted.workers_on(&fleet.policy.name, &instance.id) {
+                    let worker = &snapshot.workers[worker_index];
                     connected = true;
-                    active |= !snapshot.workers[worker_index].draining;
+                    active |= !worker.draining;
+                    current |=
+                        worker.environment.as_ref() == Some(&fleet.policy.action_environment);
                 }
-                let usable = self.usable[position];
+                // Work pinned to the fleet's rootfs cannot run on an instance that does not report
+                // it, so the projection does not place it there; unpinned work still can.
+                let usable = self.usable[position] && !(pinned[index] && connected && !current);
                 let serving = usable && active;
                 let cap = if usable && (!connected || active) {
                     CapacityVector::ONE
@@ -754,8 +761,9 @@ impl WorkPlanner {
         time: PassTime,
         capacities: &[Capacity],
         readiness: &[Option<Duration>],
+        pinned: &[bool],
     ) {
-        self.prepare(fleets, hosted, time, capacities, readiness);
+        self.prepare(fleets, hosted, time, capacities, readiness, pinned);
         self.rates.observe(
             fleets,
             hosted,
@@ -1055,6 +1063,7 @@ mod tests {
                 PassTime::read(&self.clock),
                 &self.capacities,
                 readiness,
+                &[false; 8],
             );
         }
     }

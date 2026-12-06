@@ -95,7 +95,7 @@ async fn initial_server_info<K: Stack, P: PluginSet>(
     let action_environments = fleets
         .environments()
         .map(|(name, fleet_isa, environment)| FleetEnvironment {
-            fleet: name.as_str().to_owned(),
+            fleet: format!("fleets/{}", name.as_str()),
             isa: fleet_isa.into(),
             action_environment: environment.clone(),
         })

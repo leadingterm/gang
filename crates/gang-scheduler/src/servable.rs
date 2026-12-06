@@ -1,35 +1,33 @@
 //! The worker rootfs identities each fleet can serve now.
 
-use gang_types::{ActionEnvironment, FleetCatalog, FleetSet, property};
+use gang_types::{ActionEnvironment, FleetSet};
 
 use crate::workers::WorkerRegistry;
 
 /// What each fleet can serve: the identity it is configured with, which it launches, and every
 /// identity its connected workers report.
 ///
-/// During a rollout a fleet serves both its old and its new identity; an unmanaged host serves
-/// only what is connected. An action pinned to an identity no fleet serves can never run.
+/// During a rollout a fleet serves both its old and its new identity. An action pinned to an
+/// identity none of its candidate fleets serves can never run.
 #[derive(Debug, Clone, Copy)]
 pub struct Servable<'a> {
-    catalog: &'a FleetCatalog,
     workers: &'a WorkerRegistry,
 }
 
 impl<'a> Servable<'a> {
-    /// The identities served by `catalog`'s fleets given the connected `workers`.
+    /// The identities served given the registry's configured and connected identities.
     #[must_use]
-    pub const fn new(catalog: &'a FleetCatalog, workers: &'a WorkerRegistry) -> Self {
-        Self { catalog, workers }
+    pub const fn new(workers: &'a WorkerRegistry) -> Self {
+        Self { workers }
     }
 
-    /// The fleets that can run an action pinned to `pin`.
+    /// The fleets that can run an action pinned to `pin`, among `candidates`.
     #[must_use]
-    pub fn fleets_serving(&self, pin: &ActionEnvironment) -> FleetSet {
+    pub fn fleets_serving(&self, pin: &ActionEnvironment, candidates: FleetSet) -> FleetSet {
         let mut serving = FleetSet::EMPTY;
-        for (index, fleet) in self.catalog.fleets().iter().enumerate() {
-            let launches = fleet.get(property::ACTION_ENVIRONMENT) == Some(pin.as_str());
-            if launches || self.connected(index).any(|reported| reported == pin) {
-                serving.insert(index);
+        for fleet in candidates {
+            if self.workers.serves(fleet, pin) {
+                serving.insert(fleet);
             }
         }
         serving
@@ -38,23 +36,6 @@ impl<'a> Servable<'a> {
     /// The distinct identities served now, sorted.
     #[must_use]
     pub fn offered(&self) -> Vec<String> {
-        let mut offered: Vec<String> = Vec::new();
-        for (index, fleet) in self.catalog.fleets().iter().enumerate() {
-            offered.extend(fleet.get(property::ACTION_ENVIRONMENT).map(str::to_owned));
-            offered.extend(self.connected(index).map(ToString::to_string));
-        }
-        offered.sort_unstable();
-        offered.dedup();
-        offered
-    }
-
-    fn connected(&self, fleet: usize) -> impl Iterator<Item = &'a ActionEnvironment> {
-        let workers = self.workers;
-        workers
-            .fleet_workers(fleet)
-            .iter()
-            .filter_map(move |&key| workers.get(key))
-            .filter(|worker| worker.is_compatible() && worker.drain.can_take_slot())
-            .filter_map(|worker| worker.environment.as_ref())
+        self.workers.served()
     }
 }

@@ -48,7 +48,17 @@ pub const RESERVED: [&str; 11] = [
 ];
 
 /// Explicitly harmless properties that impose nothing on matching.
-pub const HARMLESS_PROPERTIES: [&str; 2] = [SUPPORTS_WORKERS, ACTION_ENVIRONMENT];
+pub const HARMLESS_PROPERTIES: [&str; 1] = [SUPPORTS_WORKERS];
+
+/// Properties the catalog admits without matching because the scheduler enforces them itself: the
+/// rootfs pin is checked against the identities fleets serve and workers report.
+pub const ENFORCED_PROPERTIES: [&str; 1] = [ACTION_ENVIRONMENT];
+
+/// Returns whether `key` is admitted without matching a fleet's properties.
+#[must_use]
+pub fn is_unmatched(key: &str) -> bool {
+    HARMLESS_PROPERTIES.contains(&key) || ENFORCED_PROPERTIES.contains(&key)
+}
 
 /// Returns whether `key` is one of the [`RESERVED`] keys.
 ///
@@ -109,6 +119,21 @@ mod tests {
         for key in HARMLESS_PROPERTIES {
             assert!(is_reserved(key), "{key}");
         }
+    }
+
+    #[test]
+    fn every_enforced_key_is_reserved() {
+        for key in ENFORCED_PROPERTIES {
+            assert!(is_reserved(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn unmatched_keys_are_the_harmless_and_enforced_ones() {
+        for key in HARMLESS_PROPERTIES.into_iter().chain(ENFORCED_PROPERTIES) {
+            assert!(is_unmatched(key), "{key}");
+        }
+        assert!(!is_unmatched("ISA"));
     }
 
     /// `is_reserved` is evaluated at compile time, as the `FleetOptions` guard evaluates it.

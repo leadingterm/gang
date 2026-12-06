@@ -176,7 +176,7 @@ mod tests {
 
     fn fleet(isa: Isa, environment: &str) -> FleetEnvironment {
         FleetEnvironment {
-            fleet: format!("workers-{}", isa.as_str()),
+            fleet: format!("fleets/workers-{}", isa.as_str()),
             isa,
             action_environment: environment.parse().expect("valid test environment"),
         }
