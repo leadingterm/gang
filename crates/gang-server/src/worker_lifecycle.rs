@@ -10,8 +10,8 @@ use gang_config::{Fleets, PluginSet, WorkerLifecycleConfig};
 use gang_spi::{
     ApplyRecords, ExpiringRecordPort, Fence, FleetIncarnation, Lease, LeaseLapsed, PortError,
     ProvisionerPort, Record, RecordChange, RecordId, RecordKey, RecordKind, RecordVersion,
-    RecoveryHealth, RecoveryMember, RemovalCause, RemovalIntent, RemovalProgress, TerminationMode,
-    WorkerAdmission,
+    RecoveryHealth, RecoveryMember, Rejection, RemovalCause, RemovalIntent, RemovalProgress,
+    RetirementSupport, TerminationMode, WorkerAdmission,
 };
 use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration};
 use opentelemetry::KeyValue;
@@ -116,6 +116,7 @@ pub(crate) struct WorkerLifecycle {
     retirements: Counter<u64>,
     losses: Counter<u64>,
     unbound_sessions: Counter<u64>,
+    retirement_unsupported: Counter<u64>,
     stranded_capacity: Counter<f64>,
     decode_failures: Counter<u64>,
 }
@@ -132,8 +133,11 @@ impl<D: Deployment> WorkerAdmission for AdmissionGate<D> {
         fleet: &'a FleetName,
         instance: &'a InstanceId,
         identity: Option<&'a Ec2InstanceArn>,
+        retirement: RetirementSupport,
     ) -> BoxFuture<'a, Result<RecordVersion, PortError>> {
         Box::pin(async move {
+            self.lifecycle
+                .require_retirement(retirement, fleet, instance)?;
             self.lifecycle.lease()?;
             let incarnation = self
                 .provisioner
@@ -152,6 +156,26 @@ impl<D: Deployment> WorkerAdmission for AdmissionGate<D> {
 }
 
 impl WorkerLifecycle {
+    /// Refuses a session that cannot be retired before any provider or lifecycle write: a managed
+    /// fleet removes only sessions that negotiated irreversible retirement.
+    fn require_retirement(
+        &self,
+        retirement: RetirementSupport,
+        fleet: &FleetName,
+        instance: &InstanceId,
+    ) -> Result<(), PortError> {
+        if retirement == RetirementSupport::Negotiated {
+            return Ok(());
+        }
+        self.retirement_unsupported.add(1, &[]);
+        tracing::warn!(
+            %fleet,
+            %instance,
+            "worker refused: it does not negotiate irreversible retirement"
+        );
+        Err(PortError::refused(Rejection::RetirementUnsupported))
+    }
+
     pub(crate) fn new(
         order: Arc<RecordOrder>,
         fence: Fence,
@@ -169,6 +193,13 @@ impl WorkerLifecycle {
             losses: meter.u64_counter("gang.control.worker.losses").build(),
             unbound_sessions: meter
                 .u64_counter("gang.control.worker.unbound_sessions")
+                .build(),
+            retirement_unsupported: meter
+                .u64_counter("gang.control.worker.retirement_unsupported")
+                .with_unit("{session}")
+                .with_description(
+                    "Worker sessions refused at admission because they did not negotiate irreversible retirement",
+                )
                 .build(),
             stranded_capacity: meter
                 .f64_counter("gang.control.worker.stranded_capacity")
@@ -2091,6 +2122,45 @@ mod tests {
                 .map(|record| record.value.state),
             Some(State::Removed)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_admission_refuses_a_session_without_retirement_negotiation() -> TestResult {
+        let repository = FakeRepository::default();
+        let clock = crate::test_support::clock_at(200_000);
+        let (leader, _, _keeper) = term(&repository, &clock, "leader").await?;
+        let incarnation = member(RecoveryHealth::Healthy)?.incarnation;
+        let refusal = leader.require_retirement(
+            RetirementSupport::Unsupported,
+            &incarnation.fleet,
+            &incarnation.instance,
+        );
+        assert!(matches!(
+            refusal,
+            Err(PortError::Rejected {
+                reason: Rejection::RetirementUnsupported,
+                ..
+            })
+        ));
+        assert!(
+            leader.status(&repository, &incarnation).await?.is_none(),
+            "a refused session writes no lifecycle record"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_admission_admits_a_negotiating_session() -> TestResult {
+        let repository = FakeRepository::default();
+        let clock = crate::test_support::clock_at(200_000);
+        let (leader, _, _keeper) = term(&repository, &clock, "leader").await?;
+        let incarnation = member(RecoveryHealth::Healthy)?.incarnation;
+        leader.require_retirement(
+            RetirementSupport::Negotiated,
+            &incarnation.fleet,
+            &incarnation.instance,
+        )?;
         Ok(())
     }
 

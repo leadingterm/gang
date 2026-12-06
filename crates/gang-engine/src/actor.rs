@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes as RawBytes;
@@ -99,12 +99,6 @@ impl ActorConfig {
             assign_inline_max: server.assign_inline_max,
         }
     }
-}
-
-/// Whether a newly registered session needs the unnegotiated-retirement warning: a managed
-/// provisioner admitted it, so only acknowledged retirement can ever remove it.
-const fn needs_retirement_warning(retirement: bool, managed: bool) -> bool {
-    managed && !retirement
 }
 
 type ExistenceInvalidator = dyn Fn(&[gang_types::Digest]) + Send + Sync;
@@ -502,7 +496,6 @@ pub enum ControlMsg {
 
 struct WorkerRegistrationRequest {
     registration: Box<WorkerRegistration>,
-    retirement: bool,
     admission: Option<proto::AdmissionState>,
     instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
     role_only_expires: Option<Timestamp>,
@@ -526,8 +519,6 @@ pub enum WorkerMsg {
     Register {
         /// Registration payload from the worker's initial `Register` frame.
         registration: Box<WorkerRegistration>,
-        /// Whether the worker negotiated irreversible retirement.
-        retirement: bool,
         /// Admission state carried across session generations.
         admission: Option<proto::AdmissionState>,
         /// Certificate-bound instance ARN and the proof's expiry, when supplied.
@@ -773,7 +764,6 @@ struct ControllerActor<C> {
 
 struct WorkerChannel {
     outbound: mpsc::Sender<WorkerOutbound>,
-    retirement: bool,
     instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
     role_only_expires: Option<Timestamp>,
     session_version: Option<RecordVersion>,
@@ -1209,7 +1199,6 @@ impl<C: Clock> ControllerActor<C> {
     fn register_worker(&mut self, now: Now, request: WorkerRegistrationRequest) {
         let WorkerRegistrationRequest {
             registration,
-            retirement,
             admission,
             instance_proof,
             role_only_expires,
@@ -1244,28 +1233,11 @@ impl<C: Clock> ControllerActor<C> {
                     self.drain_effects(now);
                     return;
                 };
-                if needs_retirement_warning(retirement, session_version.is_some()) {
-                    static UNNEGOTIATED: LazyLock<Counter<u64>> = LazyLock::new(|| {
-                        opentelemetry::global::meter("gang.control")
-                            .u64_counter("gang.control.worker.retirement_unsupported")
-                            .with_unit("{session}")
-                            .with_description(
-                                "Worker sessions admitted without retirement negotiation; a managed controller cannot retire them",
-                            )
-                            .build()
-                    });
-                    UNNEGOTIATED.add(1, &[]);
-                    tracing::warn!(
-                        worker = %worker_id,
-                        "worker did not negotiate retirement; the managed controller cannot retire it"
-                    );
-                }
                 let (out_tx, out_rx) = mpsc::channel(self.config.worker_outbound_depth.get());
                 self.worker_outbound.insert(
                     key,
                     WorkerChannel {
                         outbound: out_tx,
-                        retirement,
                         instance_proof,
                         role_only_expires,
                         session_version,
@@ -1301,7 +1273,6 @@ impl<C: Clock> ControllerActor<C> {
         match msg {
             WorkerMsg::Register {
                 registration,
-                retirement,
                 admission,
                 instance_proof,
                 role_only_expires,
@@ -1312,7 +1283,6 @@ impl<C: Clock> ControllerActor<C> {
                     now,
                     WorkerRegistrationRequest {
                         registration,
-                        retirement,
                         admission,
                         instance_proof,
                         role_only_expires,
@@ -1346,7 +1316,6 @@ impl<C: Clock> ControllerActor<C> {
             } => {
                 if self.retirement_epoch().map(LeaseEpoch::get) == Some(acknowledgment.epoch)
                     && let Some(channel) = self.worker_outbound.get_mut(&worker)
-                    && channel.retirement
                     && channel
                         .instance_proof
                         .as_ref()
@@ -1429,8 +1398,7 @@ impl<C: Clock> ControllerActor<C> {
         let Some(channel) = self.worker_outbound.get_mut(&key) else {
             return;
         };
-        if !channel.retirement
-            || channel.session_version.is_none()
+        if channel.session_version.is_none()
             || channel
                 .instance_proof
                 .as_ref()
@@ -1464,8 +1432,7 @@ impl<C: Clock> ControllerActor<C> {
         let Some(channel) = self.worker_outbound.get_mut(&key) else {
             return;
         };
-        if !channel.retirement
-            || channel.session_version.is_none()
+        if channel.session_version.is_none()
             || channel
                 .instance_proof
                 .as_ref()
@@ -1520,7 +1487,6 @@ impl<C: Clock> ControllerActor<C> {
             || physical.generations.as_slice() != [key]
             || !worker.drain.is_draining()
             || worker.inflight_attempts != 0
-            || !channel.retirement
         {
             return None;
         }
@@ -2644,7 +2610,6 @@ mod tests {
     fn register_for_retirement(
         actor: &mut ControllerActor<TestClock>,
         generation: u8,
-        capable: bool,
         bound: bool,
         admission: Option<proto::AdmissionState>,
     ) -> RegisteredWorker {
@@ -2655,7 +2620,6 @@ mod tests {
         let (reply, mut receiver) = oneshot::channel();
         actor.handle_worker_msg(WorkerMsg::Register {
             registration: Box::new(registration),
-            retirement: capable,
             admission,
             instance_proof: bound.then_some((arn, actor.clock.wall() + Duration::from_secs(30))),
             role_only_expires: (!bound).then(|| actor.clock.wall() + Duration::from_secs(30)),
@@ -2689,7 +2653,7 @@ mod tests {
     fn unbound_draining_session_cannot_approve_retirement() {
         let (mut actor, _, _) = actor();
         let _keeper = active_retirement_epoch(&mut actor);
-        let worker = register_for_retirement(&mut actor, 1, false, false, None);
+        let worker = register_for_retirement(&mut actor, 1, false, None);
         set_draining(&mut actor, worker.key, true);
         let (reply, mut receiver) = oneshot::channel();
         actor.handle_control_msg(ControlMsg::Snapshot {
@@ -2718,67 +2682,11 @@ mod tests {
     }
 
     #[test]
-    fn session_without_retirement_negotiation_is_never_approved() {
-        let (mut actor, _, _) = actor();
-        let _keeper = active_retirement_epoch(&mut actor);
-        let incarnation = actor.clock.wall();
-        let mut unnegotiated = register_for_retirement(&mut actor, 1, false, true, None);
-        set_draining(&mut actor, unnegotiated.key, true);
-        for _ in 0..2 {
-            actor.clock.advance(Duration::from_secs(10));
-            assert!(
-                actor
-                    .retire_worker(actor.now(), &unnegotiated.worker_id, incarnation)
-                    .is_none()
-            );
-        }
-        assert!(
-            !std::iter::from_fn(|| unnegotiated.outbound.try_recv().ok())
-                .any(|message| matches!(message, WorkerOutbound::Retire(_))),
-            "a session that did not negotiate retirement must never receive a retirement directive"
-        );
-        actor.handle_worker_msg(WorkerMsg::Lost {
-            worker: unnegotiated.key,
-        });
-
-        let mut negotiated = register_for_retirement(&mut actor, 2, true, true, None);
-        set_draining(&mut actor, negotiated.key, true);
-        assert!(
-            actor
-                .retire_worker(actor.now(), &negotiated.worker_id, incarnation)
-                .is_none()
-        );
-        let request = std::iter::from_fn(|| negotiated.outbound.try_recv().ok())
-            .find_map(|message| match message {
-                WorkerOutbound::Retire(request) => Some(request),
-                _ => None,
-            })
-            .expect("retirement directive");
-        actor.handle_worker_msg(WorkerMsg::Retired {
-            worker: negotiated.key,
-            acknowledgment: request,
-        });
-        assert!(
-            actor
-                .retire_worker(actor.now(), &negotiated.worker_id, incarnation)
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn retirement_warning_flags_only_unnegotiated_managed_sessions() {
-        assert!(needs_retirement_warning(false, true));
-        assert!(!needs_retirement_warning(true, true));
-        assert!(!needs_retirement_warning(false, false));
-        assert!(!needs_retirement_warning(true, false));
-    }
-
-    #[test]
     fn worker_session_binding_tracks_reenrollment() {
         let (mut actor, _, _) = actor();
         let _keeper = active_retirement_epoch(&mut actor);
         for (generation, bound) in [(1, false), (2, true)] {
-            let worker = register_for_retirement(&mut actor, generation, false, bound, None);
+            let worker = register_for_retirement(&mut actor, generation, bound, None);
             let (reply, mut receiver) = oneshot::channel();
             actor.handle_control_msg(ControlMsg::Snapshot {
                 into: SchedulerSnapshot::default(),
@@ -2825,7 +2733,7 @@ mod tests {
     fn retirement_directive_prevents_cancel_drain_and_requires_ack() {
         let (mut actor, _, _) = actor();
         let _keeper = active_retirement_epoch(&mut actor);
-        let mut worker = register_for_retirement(&mut actor, 1, true, true, None);
+        let mut worker = register_for_retirement(&mut actor, 1, true, None);
         set_draining(&mut actor, worker.key, true);
         let incarnation = actor.clock.wall();
         assert!(
@@ -2892,7 +2800,6 @@ mod tests {
             &mut actor,
             1,
             true,
-            true,
             Some(proto::AdmissionState {
                 retiring: true,
                 evacuating: proto::EvacuationReason::Unspecified as i32,
@@ -2917,12 +2824,159 @@ mod tests {
         );
     }
 
+    fn retirement_directive(worker: &mut RegisteredWorker) -> Option<proto::Retirement> {
+        std::iter::from_fn(|| worker.outbound.try_recv().ok()).find_map(|message| match message {
+            WorkerOutbound::Retire(request) => Some(request),
+            _ => None,
+        })
+    }
+
+    /// Drains `worker`, requests its retirement, and acknowledges the directive.
+    fn acknowledge_retirement(
+        actor: &mut ControllerActor<TestClock>,
+        worker: &mut RegisteredWorker,
+        incarnation: Timestamp,
+    ) {
+        set_draining(actor, worker.key, true);
+        assert!(
+            actor
+                .retire_worker(actor.now(), &worker.worker_id, incarnation)
+                .is_none()
+        );
+        let request = retirement_directive(worker).expect("retirement directive");
+        actor.handle_worker_msg(WorkerMsg::Retired {
+            worker: worker.key,
+            acknowledgment: request,
+        });
+    }
+
+    #[test]
+    fn second_connection_of_an_instance_blocks_an_acknowledged_approval() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let mut first = register_for_retirement(&mut actor, 1, true, None);
+        let incarnation = actor.clock.wall();
+        acknowledge_retirement(&mut actor, &mut first, incarnation);
+        assert!(
+            actor
+                .retire_worker(actor.now(), &first.worker_id, incarnation)
+                .is_some(),
+            "the acknowledged session is approved while it is the instance's only connection"
+        );
+        let _second = register_for_retirement(&mut actor, 2, true, None);
+        assert!(
+            actor
+                .retire_worker(actor.now(), &first.worker_id, incarnation)
+                .is_none(),
+            "a second connection of the same instance blocks the approval"
+        );
+    }
+
+    #[test]
+    fn revoked_lease_blocks_an_acknowledged_approval() {
+        let (mut actor, _, _) = actor();
+        let keeper = active_retirement_epoch(&mut actor);
+        let mut worker = register_for_retirement(&mut actor, 1, true, None);
+        let incarnation = actor.clock.wall();
+        acknowledge_retirement(&mut actor, &mut worker, incarnation);
+        assert!(
+            actor
+                .retire_worker(actor.now(), &worker.worker_id, incarnation)
+                .is_some()
+        );
+        keeper.revoke();
+        assert!(
+            actor
+                .retire_worker(actor.now(), &worker.worker_id, incarnation)
+                .is_none(),
+            "a revoked lease cannot approve retirement"
+        );
+    }
+
+    #[test]
+    fn expired_instance_proof_blocks_an_acknowledged_approval() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let mut worker = register_for_retirement(&mut actor, 1, true, None);
+        let incarnation = actor.clock.wall();
+        acknowledge_retirement(&mut actor, &mut worker, incarnation);
+        assert!(
+            actor
+                .retire_worker(actor.now(), &worker.worker_id, incarnation)
+                .is_some()
+        );
+        actor.clock.advance(Duration::from_secs(31));
+        assert!(
+            actor
+                .retire_worker(actor.now(), &worker.worker_id, incarnation)
+                .is_none(),
+            "an expired instance proof cannot approve retirement"
+        );
+    }
+
+    #[test]
+    fn approval_carries_the_acknowledging_session_version_across_reconnect() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let version_of = |actor: &ControllerActor<TestClock>, key: WorkerKey| {
+            actor.worker_outbound[&key]
+                .session_version
+                .expect("admitted session version")
+        };
+        let mut first = register_for_retirement(&mut actor, 1, true, None);
+        let incarnation = actor.clock.wall();
+        acknowledge_retirement(&mut actor, &mut first, incarnation);
+        let first_approval = actor
+            .retire_worker(actor.now(), &first.worker_id, incarnation)
+            .expect("first approval");
+        assert_eq!(
+            first_approval.session_version,
+            version_of(&actor, first.key)
+        );
+
+        actor.handle_worker_msg(WorkerMsg::Lost { worker: first.key });
+        let mut second = register_for_retirement(&mut actor, 2, true, None);
+        acknowledge_retirement(&mut actor, &mut second, incarnation);
+        let second_approval = actor
+            .retire_worker(actor.now(), &second.worker_id, incarnation)
+            .expect("second approval");
+        assert_eq!(
+            second_approval.session_version,
+            version_of(&actor, second.key)
+        );
+        assert_ne!(
+            first_approval.session_version,
+            second_approval.session_version
+        );
+    }
+
+    #[test]
+    fn role_only_negotiated_session_is_never_directed_or_approved() {
+        let (mut actor, _, _) = actor();
+        let _keeper = active_retirement_epoch(&mut actor);
+        let mut worker = register_for_retirement(&mut actor, 1, false, None);
+        set_draining(&mut actor, worker.key, true);
+        let incarnation = actor.clock.wall();
+        for _ in 0..3 {
+            actor.clock.advance(Duration::from_secs(10));
+            assert!(
+                actor
+                    .retire_worker(actor.now(), &worker.worker_id, incarnation)
+                    .is_none()
+            );
+        }
+        assert!(
+            retirement_directive(&mut worker).is_none(),
+            "a role-only certificate is never sent a retirement directive"
+        );
+    }
+
     #[test]
     fn evacuation_is_confirmed_only_when_the_actor_can_cordon() {
         for bound in [false, true] {
             let (mut actor, _, _) = actor();
             let _keeper = active_retirement_epoch(&mut actor);
-            let mut worker = register_for_retirement(&mut actor, 1, true, bound, None);
+            let mut worker = register_for_retirement(&mut actor, 1, bound, None);
             actor.handle_worker_msg(WorkerMsg::Admission {
                 worker: worker.key,
                 evacuation: Some(WorkerEvacuation::SpotInterruption),
@@ -2982,7 +3036,6 @@ mod tests {
         let (reply, mut receiver) = oneshot::channel();
         actor.handle_worker_msg(WorkerMsg::Register {
             registration: Box::new(registration),
-            retirement: false,
             admission: None,
             instance_proof: None,
             role_only_expires: None,

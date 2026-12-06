@@ -16,7 +16,7 @@ use gang_scheduler::{
 };
 use gang_spi::{
     ActionsView, ControllerDrain, FleetResourceCapacity, FleetSupply, LearnedHistory,
-    ListingLimits, PortError, SchedulerSnapshot, WorkerAdmission,
+    ListingLimits, PortError, RetirementSupport, SchedulerSnapshot, WorkerAdmission,
 };
 use gang_types::{Ec2InstanceArn, FleetName, InstanceId, NonZeroDuration, OperationName, WorkerId};
 use parking_lot::Mutex;
@@ -403,14 +403,20 @@ impl ControllerHandle {
         &self,
         registration: WorkerRegistration,
     ) -> Result<RegisteredWorker, ControllerRegisterError> {
-        self.register_session(registration, false, None, None, None)
-            .await
+        self.register_session(
+            registration,
+            RetirementSupport::Negotiated,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn register_session(
         &self,
         registration: WorkerRegistration,
-        retirement: bool,
+        retirement: RetirementSupport,
         admission: Option<gang_reapi::leadingterm::gang::worker::v1::AdmissionState>,
         instance_proof: Option<(Ec2InstanceArn, Timestamp)>,
         role_only_expires: Option<Timestamp>,
@@ -433,6 +439,7 @@ impl ControllerHandle {
                     &registration.fleet,
                     &registration.instance,
                     instance_proof.as_ref().map(|(instance, _)| instance),
+                    retirement,
                 )
                 .await
                 .map_err(ControllerRegisterError::Admission)?,
@@ -443,7 +450,6 @@ impl ControllerHandle {
         self.worker_tx
             .send(WorkerMsg::Register {
                 registration: Box::new(registration),
-                retirement,
                 admission,
                 instance_proof,
                 role_only_expires,

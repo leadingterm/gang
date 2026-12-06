@@ -10,6 +10,7 @@ use futures::stream::{self, BoxStream};
 use gang_clock::Clock;
 use gang_reapi::build::bazel::remote::execution::v2::platform::Property;
 use gang_scheduler::{WorkerEvent, WorkerRegistration};
+use gang_spi::RetirementSupport;
 use gang_types::{ActionResources, Bytes, FleetName, InstanceId, property};
 use prost::Message;
 use tonic::codegen::{Body, BoxFuture, Service, StdError};
@@ -141,7 +142,13 @@ impl LegacyWorkerService {
             crate::worker_service::role_only_expiry(caller.as_ref(), proof.as_ref());
         let registered = self
             .controller
-            .register_session(registration, false, None, proof, role_only_expires)
+            .register_session(
+                registration,
+                RetirementSupport::Unsupported,
+                None,
+                proof,
+                role_only_expires,
+            )
             .await
             .map_err(map_register_error)?;
         Ok((inbound, registered))

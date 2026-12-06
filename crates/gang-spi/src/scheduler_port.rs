@@ -24,17 +24,28 @@ use crate::{
     RecordVersion, port,
 };
 
+/// Whether a worker session negotiated irreversible retirement with the controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetirementSupport {
+    /// The worker acknowledges a retirement directive, so the controller may retire it.
+    Negotiated,
+    /// The worker cannot acknowledge retirement, so a managed controller can never retire it.
+    Unsupported,
+}
+
 /// Verifies provider membership and commits the new session before the engine admits work.
 pub trait WorkerAdmission: Send + Sync {
-    /// Returns the durable version of this session's admission.
+    /// Returns the durable version of this session's admission. A session whose `retirement` is
+    /// [`RetirementSupport::Unsupported`] is refused before any provider or lifecycle write.
     ///
     /// # Errors
-    /// Returns a provider, fencing, or lifecycle rejection.
+    /// Returns a provider, fencing, or lifecycle rejection, or a retirement refusal.
     fn admit<'a>(
         &'a self,
         fleet: &'a FleetName,
         instance: &'a InstanceId,
         identity: Option<&'a Ec2InstanceArn>,
+        retirement: RetirementSupport,
     ) -> BoxFuture<'a, Result<RecordVersion, PortError>>;
 }
 

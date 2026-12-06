@@ -39,7 +39,10 @@ use gang_scheduler::{
     WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
     WorkerFailureDetail, WorkerKey, WorkerRegistration,
 };
-use gang_spi::{Authenticated, InputHydration, InputSource, PortError, WorkerCacheStats};
+use gang_spi::{
+    Authenticated, InputHydration, InputSource, PortError, Rejection, RetirementSupport,
+    WorkerCacheStats,
+};
 use gang_types::{
     ActionEnvironment, ActionResources, AttemptId, Bytes, Ec2InstanceArn, FleetName, InstanceId,
     NonZeroBytes, NonZeroDuration, WorkerId,
@@ -325,7 +328,11 @@ impl WorkerService for WorkerGrpcService {
             }
         };
 
-        let retirement = register_proto.retirement;
+        let retirement = if register_proto.retirement {
+            RetirementSupport::Negotiated
+        } else {
+            RetirementSupport::Unsupported
+        };
         let mut register_proto = register_proto;
         let admission = register_proto.admission.take();
         let registration = parse_register_frame(register_proto, effective_max_inflight)?;
@@ -822,9 +829,17 @@ fn parse_resources(
     })
 }
 
+/// The text a worker session without irreversible retirement is refused with.
+const RETIREMENT_UNSUPPORTED_MESSAGE: &str =
+    "worker does not negotiate irreversible retirement; upgrade it to v0.4.10 or later";
+
 pub(crate) fn map_register_error(err: ControllerRegisterError) -> Status {
     match err {
         ControllerRegisterError::Closed => Status::unavailable("controller is shutting down"),
+        ControllerRegisterError::Admission(PortError::Rejected {
+            reason: Rejection::RetirementUnsupported,
+            ..
+        }) => Status::failed_precondition(RETIREMENT_UNSUPPORTED_MESSAGE),
         ControllerRegisterError::Admission(PortError::Rejected { .. }) => {
             Status::permission_denied("worker admission rejected")
         }
@@ -1204,6 +1219,15 @@ fn duration_to_proto(duration: Duration) -> prost_types::Duration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retirement_refusal_is_a_failed_precondition_with_the_upgrade_message() {
+        let status = super::map_register_error(ControllerRegisterError::Admission(
+            PortError::refused(Rejection::RetirementUnsupported),
+        ));
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(status.message(), super::RETIREMENT_UNSUPPORTED_MESSAGE);
+    }
+
     #[test]
     fn worker_load_keeps_zero_tier_pressure_and_drops_invalid_percentages() {
         let sample = super::worker_load(proto::WorkerLoad {
