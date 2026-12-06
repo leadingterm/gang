@@ -1780,6 +1780,7 @@ impl Scheduler {
             deadline: attempt_deadline,
             deadline_wall,
             backfill: assignment.backfill,
+            segment: assignment.segment,
         });
         true
     }

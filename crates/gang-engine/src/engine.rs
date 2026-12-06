@@ -548,6 +548,7 @@ impl Engine {
             handoff: Some(handoff.clone()),
             control_acquire_timeout: Some(spec.control_acquire_timeout),
             retirement_fence: spec.retirement_fence.clone(),
+            meter: None,
             invalidate_existence: Some(Arc::new(move |digests| {
                 content.invalidate_existence(digests);
             })),

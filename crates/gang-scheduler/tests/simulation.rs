@@ -2058,6 +2058,81 @@ mod harness {
         (sim, blockers)
     }
 
+    /// A fleet scan inspects at most `dispatch_scan_limit` blocked entries per segment, so an
+    /// action that fits a worker with room must still be placed within about `2 * ceil(N / L)`
+    /// scans, however many blocked actions are queued ahead of it.
+    #[test]
+    fn placeable_work_behind_a_long_blocked_prefix_is_placed_in_bounded_scans() {
+        let catalog = headroom_catalog();
+        let mut policy = sim_policy(93);
+        policy.worker_timeout = Duration::from_mins(30);
+        policy.attempt_budget = Duration::from_mins(30);
+        policy.dispatch_ack_timeout = Duration::from_mins(30);
+        policy.client_action_timeout = Duration::from_mins(30);
+        let limit = policy.dispatch_scan_limit;
+        let mut sim = Sim::new(93, catalog, policy);
+        for index in 0..2 {
+            sim.register_new_worker(
+                0,
+                Arc::new(InstanceId::try_new(format!("i-worker-{index}")).expect("instance")),
+                false,
+                false,
+                None,
+            )
+            .expect("worker");
+        }
+        // Fourteen fillers of 2 CPUs and 8 GiB fill both 15-CPU, 60 GiB workers to within 1 CPU
+        // and 4 GiB: too little for the small action, and the blocked ones need 55 GiB.
+        let fillers: Vec<_> = (0..14)
+            .map(|index| {
+                let name = format!("operations/filler-{index}");
+                let key = sim
+                    .execute_request(headroom_request(&name, 10, 8))
+                    .expect("filler");
+                running_attempt(&sim, key)
+            })
+            .collect();
+        let blocked = 2 * limit + 5;
+        for index in 0..blocked {
+            let name = format!("operations/blocked-{index}");
+            sim.execute_request(headroom_request(&name, 100, 55))
+                .expect("blocked");
+        }
+        let small = sim
+            .execute_request(headroom_request("operations/small", 100, 6))
+            .expect("small");
+        // The first blocked action holds one worker, as the EASY rule intends, so capacity the
+        // small action can use appears only on the other one.
+        let (_, held) = sim
+            .scheduler
+            .queue()
+            .headroom(0)
+            .expect("the first blocked action holds a worker");
+        let scans = 2 * (blocked + 1).div_ceil(limit);
+
+        let mut completed = 0;
+        for (worker, attempt_id) in fillers.into_iter().filter(|(worker, _)| *worker != held) {
+            if sim
+                .scheduler
+                .operations()
+                .get(small)
+                .is_some_and(|op| op.stage == OperationStage::Running)
+            {
+                break;
+            }
+            completed += 1;
+            release_compute(&mut sim, worker, attempt_id);
+        }
+
+        assert_eq!(
+            sim.scheduler.operations().get(small).expect("small").stage,
+            OperationStage::Running,
+            "a fitting action behind {blocked} blocked ones was not placed after {completed} \
+             scans, bound {scans}"
+        );
+        assert!(completed <= scans, "{completed} scans, bound {scans}");
+    }
+
     #[test]
     fn aged_interactive_head_drains_while_a_gate_waits_and_other_workers_backfill() {
         let (mut sim, blockers) = occupied_headroom_fleet();

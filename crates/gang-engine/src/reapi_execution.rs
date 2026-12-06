@@ -1104,6 +1104,7 @@ mod tests {
             handoff: None,
             control_acquire_timeout: None,
             retirement_fence: None,
+            meter: None,
             invalidate_existence: None,
         };
         let (controller, task) = spawn_controller(

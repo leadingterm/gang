@@ -12,7 +12,7 @@ use gang_config::HeadroomTuning;
 use gang_types::{FleetCountError, FleetSet, MAX_FLEETS};
 
 use crate::operations::{Operation, OperationKey, Operations};
-use crate::pending::{Block, Pending, PendingAges};
+use crate::pending::{Block, Pending, PendingSnapshot};
 use crate::qos::PriorityTier;
 use crate::workers::WorkerKey;
 
@@ -25,19 +25,18 @@ struct FleetQueue {
     // Ephemeral inspection offset into `ordered_tiers()`, advanced only on scan-budget
     // exhaustion so blocked credited tiers cannot starve runnable exhausted tiers.
     scan_offset: usize,
-    // Last entry inspected per tier by a scan that ran out of budget. Every other scan resumes
-    // after it, so entries behind a long run of blocked heads are still inspected, and the
-    // scans between start from the head. It restarts when a scan reaches the end of the queue
-    // or an entry arrives ahead of it.
+    // Last entry the resume segment of a fleet scan inspected per tier. The next resume segment
+    // continues after it, so entries behind a long run of blocked heads are still inspected. It
+    // is cleared when a scan reaches the end of the queue and rewound when an entry arrives
+    // ahead of it.
     resume: ScanCursor,
-    head_next: bool,
     headroom: [HeadroomSlot; PriorityTier::DISPATCH_ORDER.len()],
 }
 
 /// Where a placement scan of one fleet stopped, per priority tier.
 pub(crate) type ScanCursor = [Option<QueueKey>; PriorityTier::DISPATCH_ORDER.len()];
 
-const NO_CURSOR: ScanCursor = [None; PriorityTier::DISPATCH_ORDER.len()];
+pub(crate) const NO_CURSOR: ScanCursor = [None; PriorityTier::DISPATCH_ORDER.len()];
 
 impl Default for FleetQueue {
     fn default() -> Self {
@@ -47,7 +46,6 @@ impl Default for FleetQueue {
             remaining: PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight),
             scan_offset: 0,
             resume: NO_CURSOR,
-            head_next: false,
             headroom: [HeadroomSlot::default(); PriorityTier::DISPATCH_ORDER.len()],
         }
     }
@@ -61,9 +59,9 @@ impl FleetQueue {
     fn insert(&mut self, entry: QueueKey) {
         let tier = PriorityTier::from_priority(entry.priority.0).dispatch_index();
         if self.resume[tier].is_some_and(|cursor| entry < cursor) {
-            // An entry ahead of the cursor must be inspected by the very next scan.
-            self.resume[tier] = None;
-            self.head_next = false;
+            // The new entry is ahead of the cursor: rewind to just before it, so the next
+            // continuation inspects it without discarding the progress made behind it.
+            self.resume[tier] = self.tiers[tier].range(..entry).next_back().copied();
         }
         self.tiers[tier].insert(entry);
     }
@@ -490,14 +488,14 @@ impl OperationQueue {
         self.pending.counts()
     }
 
-    /// The longest each tier and reason has made a queued operation wait as of `now`.
+    /// Counts the queued operations by tier and last placement reason, with the oldest entry of
+    /// each.
     #[must_use]
-    pub fn oldest_pending(&self, operations: &Operations, now: Tick) -> PendingAges {
-        self.pending.oldest(
+    pub fn pending_snapshot(&self, operations: &Operations) -> PendingSnapshot {
+        self.pending.snapshot(
             self.global
                 .iter()
                 .filter_map(|entry| operations.get(entry.key)),
-            now,
         )
     }
 
@@ -805,35 +803,17 @@ impl OperationQueue {
         events.started = events.started.saturating_add(1);
     }
 
-    /// Where the next scan of `fleet` starts per tier, and whether that is a resumed scan.
-    ///
-    /// Scans alternate between continuing where a scan that ran out of budget stopped and
-    /// starting from the head, so the head is never inspected less often than every second scan.
-    pub(crate) fn start_scan(&mut self, fleet: usize) -> (ScanCursor, bool) {
-        let Some(index) = self.by_fleet.get_mut(fleet) else {
-            return (NO_CURSOR, false);
-        };
-        let resumed = !index.head_next && index.resume.iter().any(Option::is_some);
-        index.head_next = resumed;
-        (if resumed { index.resume } else { NO_CURSOR }, resumed)
+    /// Where the resume segment of the next scan of `fleet` continues, per tier.
+    pub(crate) fn scan_cursor(&self, fleet: usize) -> ScanCursor {
+        self.by_fleet
+            .get(fleet)
+            .map_or(NO_CURSOR, |index| index.resume)
     }
 
-    /// Records how a scan of `fleet` ended: `exhausted` holds the last entry it inspected per
-    /// tier when it ran out of budget, and `None` when it covered everything it could place.
-    pub(crate) fn finish_scan(
-        &mut self,
-        fleet: usize,
-        resumed: bool,
-        exhausted: Option<ScanCursor>,
-    ) {
-        let Some(index) = self.by_fleet.get_mut(fleet) else {
-            return;
-        };
-        match (resumed, exhausted) {
-            (true, end) => index.resume = end.unwrap_or(NO_CURSOR),
-            (false, Some(end)) if index.resume == NO_CURSOR => index.resume = end,
-            (false, Some(_)) => {}
-            (false, None) => index.resume = NO_CURSOR,
+    /// Records where the resume segment of a scan of `fleet` stopped, or clears the cursor.
+    pub(crate) fn set_scan_cursor(&mut self, fleet: usize, cursor: ScanCursor) {
+        if let Some(index) = self.by_fleet.get_mut(fleet) {
+            index.resume = cursor;
         }
     }
 

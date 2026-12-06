@@ -28,8 +28,8 @@ use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as Contr
 use gang_scheduler::{
     AdmissionError, AdmissionRequest, AdmitError, CapacityError, Census, CompletedObservation,
     CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError,
-    KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason, Scheduler,
-    SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
+    KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason, ScanSegment,
+    Scheduler, SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
@@ -48,6 +48,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::controller::LearnedSlot;
 use crate::handoff::HandOff;
+use crate::pending_gauges::PendingGauges;
 use crate::retention::RetainedOperations;
 use crate::worker_service::worker_failure_rpc_code;
 
@@ -120,6 +121,8 @@ pub struct ControllerRuntime {
     /// Optional shared lease authority for the retirement protocol.
     pub retirement_fence: Option<Fence>,
     pub(crate) invalidate_existence: Option<Arc<ExistenceInvalidator>>,
+    /// The meter the controller registers its instruments on. The process-wide meter if absent.
+    pub(crate) meter: Option<opentelemetry::metrics::Meter>,
 }
 
 impl ControllerRuntime {
@@ -732,9 +735,6 @@ struct AssignmentCpu {
 
 const HEADROOM_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How often the age of the oldest queued action is sampled while anything is queued.
-const PENDING_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
-
 struct ControllerActor<C> {
     scheduler: Scheduler,
     clock: Arc<C>,
@@ -758,10 +758,9 @@ struct ControllerActor<C> {
     headroom_holds: Counter<u64>,
     headroom_workers: Gauge<u64>,
     headroom_age: Gauge<f64>,
-    pending_actions: Gauge<u64>,
+    pending_gauges: PendingGauges,
     pending_count_revision: Option<u64>,
-    pending_oldest_age: Gauge<f64>,
-    next_pending_sample: Option<Tick>,
+    dispatch_segments: Counter<u64>,
     backfill_assignments: Counter<u64>,
     backfill_preemptions: Counter<u64>,
     backfill_fence_refused: Counter<u64>,
@@ -815,7 +814,7 @@ struct LegacyIdle {
     last_assignment: u64,
 }
 
-impl<C: Clock> ControllerActor<C> {
+impl<C: Clock + 'static> ControllerActor<C> {
     fn new(
         scheduler: Scheduler,
         clock: Arc<C>,
@@ -823,7 +822,11 @@ impl<C: Clock> ControllerActor<C> {
         runtime: ControllerRuntime,
         inboxes: ActorInboxes,
     ) -> Self {
-        let meter = opentelemetry::global::meter("gang.scheduler");
+        let meter = runtime
+            .meter
+            .clone()
+            .unwrap_or_else(|| opentelemetry::global::meter("gang.scheduler"));
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
         let actions = &scheduler.policy().actions;
         let terminal_operations = RetainedOperations::new(
             actions.retained_operations_memory_budget.get().as_usize(),
@@ -862,19 +865,12 @@ impl<C: Clock> ControllerActor<C> {
                 .with_unit("s")
                 .with_description("Time a worker has been held for a queue head")
                 .build(),
-            pending_actions: meter
-                .u64_gauge("gang.scheduler.pending.actions")
-                .with_description("Queued actions by last placement reason and priority tier")
-                .build(),
+            pending_gauges: PendingGauges::register(&meter, clock_dyn),
             pending_count_revision: None,
-            pending_oldest_age: meter
-                .f64_gauge("gang.scheduler.pending.oldest_age")
-                .with_unit("s")
-                .with_description(
-                    "Longest wait of a queued action by last placement reason and priority tier",
-                )
+            dispatch_segments: meter
+                .u64_counter("gang.scheduler.dispatch.segment")
+                .with_description("Dispatches by the part of the queue scan that found them")
                 .build(),
-            next_pending_sample: None,
             backfill_assignments: meter
                 .u64_counter("gang.scheduler.backfill.assignments")
                 .build(),
@@ -927,7 +923,6 @@ impl<C: Clock> ControllerActor<C> {
             self.scheduler.next_deadline(),
             self.terminal_operations.next_expiry(),
             self.next_headroom_sample,
-            self.next_pending_sample,
         ]
         .into_iter()
         .flatten()
@@ -996,33 +991,6 @@ impl<C: Clock> ControllerActor<C> {
         {
             self.record_headroom_metrics(now.tick);
         }
-        if self
-            .next_pending_sample
-            .is_some_and(|deadline| deadline <= now.tick)
-        {
-            self.record_pending_ages(now.tick);
-        }
-    }
-
-    /// Samples how long the oldest queued action of each tier and reason has waited, and keeps
-    /// sampling while anything is queued. The final sample after the queue empties reports zero.
-    fn record_pending_ages(&mut self, now: Tick) {
-        let ages = self
-            .scheduler
-            .queue()
-            .oldest_pending(self.scheduler.operations(), now);
-        let mut waiting = false;
-        for (tier, reason, age) in ages.iter() {
-            waiting |= !age.is_zero();
-            self.pending_oldest_age.record(
-                age.as_secs_f64(),
-                &[
-                    KeyValue::new("tier", tier.as_str()),
-                    KeyValue::new("reason", reason),
-                ],
-            );
-        }
-        self.next_pending_sample = waiting.then(|| now + PENDING_SAMPLE_INTERVAL);
     }
 
     /// Drains `first` and all currently queued `control_rx` messages (`§5.10`).
@@ -1912,23 +1880,7 @@ impl<C: Clock> ControllerActor<C> {
             self.pending_audit.clear();
         }
         self.effect_scratch = batch;
-        let queue = self.scheduler.queue();
-        let revision = queue.pending_count_revision();
-        if self.pending_count_revision != Some(revision) {
-            self.pending_count_revision = Some(revision);
-            for (tier, reason, count) in queue.pending_counts() {
-                self.pending_actions.record(
-                    count,
-                    &[
-                        KeyValue::new("tier", tier.as_str()),
-                        KeyValue::new("reason", reason),
-                    ],
-                );
-            }
-        }
-        if self.next_pending_sample.is_none() && !self.scheduler.queue().is_empty() {
-            self.next_pending_sample = Some(now.tick + PENDING_SAMPLE_INTERVAL);
-        }
+        self.publish_pending();
         let mut changed = false;
         for (tier, events) in self.scheduler.take_headroom_events() {
             for (result, count) in events.counts() {
@@ -1945,6 +1897,23 @@ impl<C: Clock> ControllerActor<C> {
         }
         if changed {
             self.record_headroom_metrics(now.tick);
+        }
+    }
+
+    /// Publishes the queued actions to the gauges when they changed, and stops reporting them
+    /// while dispatch is frozen for a handoff, when the queue belongs to the next controller.
+    fn publish_pending(&mut self) {
+        if !self.scheduler.handoff().allows_dispatch() {
+            self.pending_gauges.clear();
+            self.pending_count_revision = None;
+            return;
+        }
+        let queue = self.scheduler.queue();
+        let revision = queue.pending_count_revision();
+        if self.pending_count_revision != Some(revision) {
+            self.pending_count_revision = Some(revision);
+            self.pending_gauges
+                .publish(&queue.pending_snapshot(self.scheduler.operations()));
         }
     }
 
@@ -1987,17 +1956,10 @@ impl<C: Clock> ControllerActor<C> {
                 reservation,
                 deadline_wall,
                 backfill,
+                segment,
                 ..
             } => {
-                if let Some(fill) = backfill {
-                    self.record_backfill_assignment(fill);
-                }
-                self.end_queue_wait(
-                    now,
-                    operation,
-                    QueueEnd::Dispatched,
-                    Some((&attempt_id, worker)),
-                );
+                self.record_dispatch(now, operation, &attempt_id, worker, segment, backfill);
                 if let Some(assign) = self.build_assign(
                     &attempt_id,
                     operation,
@@ -2075,6 +2037,29 @@ impl<C: Clock> ControllerActor<C> {
                     .record(overrun.as_secs_f64(), &[]);
             }
         }
+    }
+
+    /// Counts a dispatch by the scan segment that found it, and ends the operation's queue wait.
+    fn record_dispatch(
+        &mut self,
+        now: Now,
+        operation: OperationKey,
+        attempt_id: &AttemptId,
+        worker: WorkerKey,
+        segment: ScanSegment,
+        backfill: Option<gang_scheduler::BackfillKind>,
+    ) {
+        if let Some(fill) = backfill {
+            self.record_backfill_assignment(fill);
+        }
+        self.dispatch_segments
+            .add(1, &[KeyValue::new("segment", segment.as_str())]);
+        self.end_queue_wait(
+            now,
+            operation,
+            QueueEnd::Dispatched,
+            Some((attempt_id, worker, segment)),
+        );
     }
 
     fn record_backfill_assignment(&self, fill: gang_scheduler::BackfillKind) {
@@ -2205,16 +2190,9 @@ impl<C: Clock> ControllerActor<C> {
         }
 
         if terminal {
-            self.end_queue_wait(
-                now,
-                operation,
-                match event {
-                    OperationUpdate::Failed(_) => QueueEnd::Failed,
-                    OperationUpdate::Cancelled => QueueEnd::Cancelled,
-                    _ => QueueEnd::Dispatched,
-                },
-                None,
-            );
+            if let Some(end) = queue_end(&event) {
+                self.end_queue_wait(now, operation, end, None);
+            }
             self.log_operation_finished(now, operation, &event);
             self.terminal_cleanup.push(operation);
             if let Some(tx) = self.op_watches.remove(&operation) {
@@ -2266,7 +2244,7 @@ impl<C: Clock> ControllerActor<C> {
         now: Now,
         operation: OperationKey,
         end: QueueEnd,
-        attempt: Option<(&AttemptId, WorkerKey)>,
+        attempt: Option<(&AttemptId, WorkerKey, ScanSegment)>,
     ) {
         let Some(meta) = self.op_meta.get_mut(&operation).filter(|meta| meta.waiting) else {
             return;
@@ -2277,19 +2255,17 @@ impl<C: Clock> ControllerActor<C> {
             return;
         };
         let wait = Phase::reported(queued_at, now.wall);
-        let worker = attempt.and_then(|(_, worker)| {
-            self.scheduler
-                .workers()
-                .get(worker)
-                .map(|record| record.id.to_string())
-        });
+        let worker = attempt
+            .and_then(|(_, worker, _)| self.scheduler.workers().get(worker))
+            .map(|record| tracing::field::display(&record.id));
         tracing::info!(
             target: "gang::scheduler::operation",
             event = end.as_str(),
             invocation = invocation(meta.origin.as_ref()),
             operation = %attribution.name,
-            attempt = attempt.map_or("", |(attempt, _)| attempt.as_str()),
-            worker = worker.as_deref().unwrap_or(""),
+            attempt = attempt.map_or("", |(attempt, _, _)| attempt.as_str()),
+            worker,
+            segment = attempt.map_or("", |(_, _, segment)| segment.as_str()),
             target = attribution.target.as_ref().map_or("", |target| target.as_str()),
             mnemonic = attribution.mnemonic.as_ref().map_or("", |mnemonic| mnemonic.as_str()),
             queued_ms = wait.map_or(0, |wait| u64::try_from(wait.duration().as_millis()).unwrap_or(u64::MAX)),
@@ -2315,11 +2291,7 @@ impl<C: Clock> ControllerActor<C> {
         let Some(attribution) = meta.attribution.as_ref() else {
             return;
         };
-        let outcome = match event {
-            OperationUpdate::Completed => "completed",
-            OperationUpdate::Failed(_) => "failed",
-            _ => "cancelled",
-        };
+        let outcome = operation_outcome(event);
         tracing::info!(
             target: "gang::scheduler::operation",
             event = outcome,
@@ -2394,6 +2366,31 @@ impl<C: Clock> ControllerActor<C> {
             error,
             times,
         }));
+    }
+}
+
+/// How a terminal update ends the operation's wait in the queue, if it was still waiting. A
+/// completed operation left the queue when a worker took it.
+const fn queue_end(event: &OperationUpdate) -> Option<QueueEnd> {
+    match event {
+        OperationUpdate::Failed(_) => Some(QueueEnd::Failed),
+        OperationUpdate::Cancelled => Some(QueueEnd::Cancelled),
+        OperationUpdate::Completed
+        | OperationUpdate::Queued
+        | OperationUpdate::Preempted
+        | OperationUpdate::Executing { .. } => None,
+    }
+}
+
+/// The label of how an operation ended, for logs.
+const fn operation_outcome(event: &OperationUpdate) -> &'static str {
+    match event {
+        OperationUpdate::Completed => "completed",
+        OperationUpdate::Failed(_) => "failed",
+        OperationUpdate::Cancelled => "cancelled",
+        OperationUpdate::Queued
+        | OperationUpdate::Preempted
+        | OperationUpdate::Executing { .. } => "running",
     }
 }
 

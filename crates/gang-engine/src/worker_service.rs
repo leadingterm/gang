@@ -1359,6 +1359,7 @@ mod tests {
         let content = Arc::new(TrackingStore::default());
         let store = Arc::clone(&content);
         let runtime = ControllerRuntime {
+            meter: None,
             invalidate_existence: Some(Arc::new(move |digests| {
                 store.invalidate_existence(digests);
             })),
@@ -1416,6 +1417,7 @@ mod tests {
         let content = Arc::new(TrackingStore::default());
         let store = Arc::clone(&content);
         let runtime = ControllerRuntime {
+            meter: None,
             invalidate_existence: Some(Arc::new(move |digests| {
                 store.invalidate_existence(digests);
             })),
@@ -1551,6 +1553,7 @@ mod tests {
         let content = Arc::new(TrackingStore::default());
         let store = Arc::clone(&content);
         let runtime = ControllerRuntime {
+            meter: None,
             invalidate_existence: Some(Arc::new(move |digests| {
                 store.invalidate_existence(digests);
             })),

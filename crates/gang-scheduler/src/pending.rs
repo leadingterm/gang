@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use gang_clock::Tick;
 use gang_spi::PendingReason;
 
@@ -19,7 +17,7 @@ pub(crate) enum Block {
 }
 
 impl Block {
-    const LABELS: [&'static str; 6] = [
+    pub(crate) const LABELS: [&'static str; 6] = [
         "no_fitting_worker",
         "disk",
         "cpu_saturation",
@@ -28,7 +26,7 @@ impl Block {
         "beyond_scan_limit",
     ];
 
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::NoFittingWorker => 0,
             Self::Disk => 1,
@@ -61,20 +59,33 @@ impl Block {
     }
 }
 
-/// The longest wait of any queued operation, by priority tier and pending reason.
+/// Queued operations by priority tier and pending reason, with when the oldest of each queued.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PendingAges([[Duration; Block::LABELS.len()]; PriorityTier::DISPATCH_ORDER.len()]);
+pub struct PendingSnapshot {
+    counts: Counts,
+    oldest: [[Option<Tick>; Block::LABELS.len()]; PriorityTier::DISPATCH_ORDER.len()],
+}
 
-impl PendingAges {
-    /// Every tier and reason with the longest wait of a queued operation in it, zero if none.
-    pub fn iter(&self) -> impl Iterator<Item = (PriorityTier, &'static str, Duration)> + '_ {
+impl PendingSnapshot {
+    /// Every tier and reason with its queued count and the tick the oldest of them queued at.
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = (PriorityTier, &'static str, u64, Option<Tick>)> + '_ {
         PriorityTier::DISPATCH_ORDER
             .into_iter()
             .flat_map(move |tier| {
+                let index = tier.dispatch_index();
                 Block::LABELS
                     .into_iter()
-                    .zip(self.0[tier.dispatch_index()])
-                    .map(move |(reason, age)| (tier, reason, age))
+                    .enumerate()
+                    .map(move |(reason, label)| {
+                        (
+                            tier,
+                            label,
+                            self.counts[index][reason],
+                            self.oldest[index][reason],
+                        )
+                    })
             })
     }
 }
@@ -183,24 +194,25 @@ impl Pending {
         }
     }
 
-    /// The longest any queued operation has waited, by tier and reason from its last placement
-    /// pass. Combinations with no queued operation are zero.
-    pub(crate) fn oldest<'a>(
+    /// Counts `queued` by tier and reason as `get` reports them now, remembering when the oldest
+    /// of each was queued.
+    pub(crate) fn snapshot<'a>(
         &self,
         queued: impl Iterator<Item = &'a Operation>,
-        now: Tick,
-    ) -> PendingAges {
-        let mut ages = PendingAges::default();
+    ) -> PendingSnapshot {
+        let mut snapshot = PendingSnapshot::default();
         for op in queued {
             let Some(block) = self.get(op) else {
                 continue;
             };
             let tier = PriorityTier::from_priority(op.priority).dispatch_index();
-            let waited = now.saturating_duration_since(op.queued_since.tick);
-            let slot = &mut ages.0[tier][block.index()];
-            *slot = (*slot).max(waited);
+            let reason = block.index();
+            snapshot.counts[tier][reason] += 1;
+            let oldest = &mut snapshot.oldest[tier][reason];
+            let queued_at = op.queued_since.tick;
+            *oldest = Some(oldest.map_or(queued_at, |tick| tick.min(queued_at)));
         }
-        ages
+        snapshot
     }
 
     pub(crate) fn counts(&self) -> impl Iterator<Item = (PriorityTier, &'static str, u64)> + '_ {
