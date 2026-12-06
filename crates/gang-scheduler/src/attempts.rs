@@ -952,7 +952,7 @@ impl Attempts {
         let _ = workers.on_attempt_executed(worker, reservation, tier, guaranteed, assign_seq);
 
         let snapshot = if !preempted && owns_operation {
-            operation_exec_snapshot(operations, operation, report.profile.history_key.as_ref())
+            operation_exec_snapshot(operations, operation, report.profile.history.key())
         } else {
             None
         };
@@ -987,6 +987,9 @@ impl Attempts {
             KillResource::Memory => usage_kib(report.usage.peak_memory),
             KillResource::Disk => usage_kib(report.usage.peak_disk),
         };
+        let pin = operations
+            .get(operation)
+            .and_then(|op| op.environment.as_ref());
         let input = EscalationInput {
             action: &action_name,
             cause,
@@ -994,7 +997,7 @@ impl Attempts {
             current_reservation: reservation,
             cpu_before_memory_fit: report.profile.cpu_before_memory_fit,
             floors: report.profile.floors,
-            candidates: report.profile.matching,
+            candidates: report.profile.admitted(capacity.current(), pin, workers),
             retry_counts,
         };
         let escalation = apply_escalation(
@@ -1129,7 +1132,7 @@ impl Attempts {
                 &attempt,
                 required,
                 report.profile,
-                (actions, capacity, report.now),
+                (actions, capacity, workers, report.now),
                 operations,
                 queue,
             ),
@@ -1697,7 +1700,7 @@ fn scratch_completion(
     attempt: &Attempt,
     required: NonZeroBytes,
     profile: &ActionProfile,
-    (actions, capacity, now): (&ActionsConfig, &CapacityCatalog, Now),
+    (actions, capacity, workers, now): (&ActionsConfig, &CapacityCatalog, &WorkerRegistry, Now),
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> CompletedOutcome {
@@ -1711,7 +1714,7 @@ fn scratch_completion(
         current_reservation: attempt.reservation,
         cpu_before_memory_fit: profile.cpu_before_memory_fit,
         floors: profile.floors,
-        candidates: profile.matching,
+        candidates: profile.admitted(capacity.current(), op.environment.as_ref(), workers),
         retry_counts: op.retry_counts,
     };
     apply_scratch_escalation(
@@ -1964,13 +1967,12 @@ mod tests {
             panic!("insert");
         };
         let profile = ActionProfile {
-            history_key: Some(SketchKey::for_attempt(
+            history: crate::fitting::HistoryKeys::for_request(
                 Some("//pkg:target"),
                 Some("Rustc"),
                 "cmd",
-            )),
+            ),
             floors: ClientFloors::default(),
-            learned: reservation,
             requested: reservation,
             cpu_before_memory_fit: reservation.cpu_millicores,
             fitted_fleet: 0,

@@ -36,7 +36,7 @@ use crate::backfill::{Backfill, BackfillKind, BackfillLease, BackfillStop, Relea
 use crate::capacity::CapacityCatalog;
 use crate::cordons::{Census, CordonError, CordonRegistry};
 use crate::escalation::KillCause;
-use crate::fitting::ClientFloors;
+use crate::fitting::{ClientFloors, HistoryKeys, LearnedReservation};
 use crate::graces::RootfsGraces;
 use crate::handoff::{ControllerHandOff, HandOffEffects, HandOffError};
 use crate::learned::Learned;
@@ -45,7 +45,7 @@ use crate::operations::{Now, OperationKey, OperationStage, Operations};
 use crate::placement::{PlacedAssignment, ScanTarget, place_with_backfill, scan_queue};
 use crate::queue::OperationQueue;
 use crate::servable::Servable;
-use crate::sketch::{MemoryDemand, Shaped, SketchError};
+use crate::sketch::{MemoryDemand, SketchError};
 use crate::snapshot::fill_snapshot;
 use crate::timers::{TimerQueue, TimerSubject, on_timer as sweep_timers};
 use crate::workers::{RegistrationError, WorkerKey, WorkerRegistration, WorkerRegistry};
@@ -239,7 +239,7 @@ struct PinnedFailure {
     operation: OperationName,
     /// The rootfs it is pinned to.
     environment: ActionEnvironment,
-    /// The fleets that could run it, which scope the identities the refusal lists.
+    /// The fleets matching its declared properties, which scope the identities the refusal lists.
     candidates: FleetSet,
 }
 
@@ -270,7 +270,7 @@ enum Disconnect {
 
 impl Scheduler {
     fn insert_profile(&mut self, operation: OperationKey, profile: ActionProfile) {
-        if let Some(history_key) = &profile.history_key {
+        if let Some(history_key) = profile.history.key() {
             self.history_operations
                 .entry(history_key.clone())
                 .or_default()
@@ -293,38 +293,26 @@ impl Scheduler {
                 operations.remove(&operation);
             }
         }
-        let Some(key) = profile.history_key else {
+        let Some(key) = profile.history.key() else {
             return;
         };
-        if let Some(operations) = self.history_operations.get_mut(&key) {
+        if let Some(operations) = self.history_operations.get_mut(key) {
             operations.remove(&operation);
             if operations.is_empty() {
-                self.history_operations.remove(&key);
+                self.history_operations.remove(key);
             }
         }
     }
 
-    fn shaped_history(&mut self, key: &crate::sketch::SketchKey, now: Now) -> Option<Shaped> {
-        let entry = self
-            .learned
-            .histories_mut()
-            .resource_mut()
-            .lookup(key, now.wall.as_unix_millis() / 1000)?;
-        Some(self.learned.histories().resource().shape(&entry))
-    }
-
-    /// Refits the live operations sharing the history `key` after it changed, skipping the one
-    /// whose attempt `completed`, and returns the fleets whose queues changed. Every change to a
-    /// history's shape, including one that lowers it, must call this.
+    /// Refits the live operations sharing the history `key` after its shape changed, skipping the
+    /// one whose attempt `completed`, and returns the fleets whose queues changed. Every change to
+    /// a history's shape, including one that lowers it, must call this.
     fn refit_siblings_of(
         &mut self,
         key: &crate::sketch::SketchKey,
         now: Now,
         completed: Option<OperationKey>,
     ) -> FleetSet {
-        let Some(shaped) = self.shaped_history(key, now) else {
-            return FleetSet::EMPTY;
-        };
         let siblings: Vec<_> = self
             .history_operations
             .get(key)
@@ -333,7 +321,7 @@ impl Scheduler {
         for operation in siblings {
             if completed != Some(operation) {
                 opened |= self
-                    .refit_from(operation, Some(&shaped), Refit::IfRequestChanged)
+                    .refit_from(operation, now, Refit::IfRequestChanged)
                     .unwrap_or_default();
             }
         }
@@ -362,27 +350,53 @@ impl Scheduler {
         opened
     }
 
-    /// Refits `operation` from its own history at the current capacity, returning the fleets
-    /// whose queues changed.
+    /// Refits `operation` from its own history at the current capacity and serving, returning the
+    /// fleets whose queues changed.
     fn refit_with_history(&mut self, operation: OperationKey, now: Now) -> FleetSet {
-        let shaped = self
+        self.refit_from(operation, now, Refit::Always)
+            .unwrap_or_default()
+    }
+
+    /// The fleets `operation` is admitted to now: matching its declared properties, serving its
+    /// rootfs pin and holding its floors (ADR-70).
+    fn admitted(&self, operation: OperationKey) -> FleetSet {
+        let Some((profile, op)) = self
             .profiles
             .get(&operation)
-            .and_then(|profile| profile.history_key.clone())
-            .and_then(|key| self.shaped_history(&key, now));
-        self.refit_from(operation, shaped.as_ref(), Refit::Always)
-            .unwrap_or_default()
+            .zip(self.operations.get(operation))
+        else {
+            return FleetSet::EMPTY;
+        };
+        profile.admitted(
+            self.capacity.current(),
+            op.environment.as_ref(),
+            &self.workers,
+        )
+    }
+
+    /// The learned reservation and demand `operation`'s history asks for now, resolved over its
+    /// exact keys as admission resolves them and bounded by its largest admitted ceiling.
+    fn learned_for(&mut self, operation: OperationKey, now: Now) -> Option<LearnedReservation> {
+        let admitted = self.admitted(operation);
+        let profile = self.profiles.get(&operation)?;
+        let catalog = self.capacity.current();
+        Some(crate::fitting::lookup_history_keys(
+            self.learned.histories_mut().resource_mut(),
+            &profile.history,
+            now.wall.as_unix_millis() / 1000,
+            &self.policy.actions.cold_start,
+            crate::fitting::LearnedBounds::for_admitted(catalog, admitted, profile.floors),
+        ))
     }
 
     /// Points an escalated `operation` at the admitted fleets that hold its escalation, which may
     /// lie outside the candidates learned demand narrowed it to. The escalation owns the
     /// reservation it set; later refits keep it as a floor.
     fn follow_escalation(&mut self, operation: OperationKey, now: Now) {
-        let history_key = self
-            .profiles
-            .get(&operation)
-            .and_then(|profile| profile.history_key.clone());
-        let shaped = history_key.and_then(|key| self.shaped_history(&key, now));
+        let Some(learned) = self.learned_for(operation, now) else {
+            return;
+        };
+        let admitted = self.admitted(operation);
         let Some((profile, op)) = self
             .profiles
             .get_mut(&operation)
@@ -390,13 +404,10 @@ impl Scheduler {
         else {
             return;
         };
-        if let Some(shaped) = &shaped {
-            profile.memory_demand = shaped.memory_demand;
-        }
-        let catalog = self.capacity.current();
+        profile.memory_demand = learned.memory_demand;
         let candidates = crate::fitting::candidate_fleets(
-            catalog,
-            profile.admitted(catalog),
+            self.capacity.current(),
+            admitted,
             profile.memory_demand,
             self.capacity.memory_observed(),
             (op.escalated_memory, op.escalated_disk),
@@ -405,43 +416,27 @@ impl Scheduler {
             .set_candidates(operation, candidates, &mut self.queue);
     }
 
-    /// Refits a live `operation` to the reservation its history asks for, as admission does: what
-    /// `shaped` has learned, else what was learned at admission, with memory bounded by the
-    /// largest admitted ceiling. Only the operation's own escalation floors it, never an
-    /// earlier fit (ADR-70), so the reservation rises and falls with history and capacity.
-    /// Returns `None` when skipped, else the fleets whose queues changed.
-    fn refit_from(
-        &mut self,
-        operation: OperationKey,
-        shaped: Option<&Shaped>,
-        when: Refit,
-    ) -> Option<FleetSet> {
-        let op = self
+    /// Refits a live `operation` to the reservation its history asks for, exactly as a fresh
+    /// admission would learn it, floored only by the operation's own escalation, never by an
+    /// earlier fit (ADR-70), so the reservation rises and falls with history, capacity and
+    /// serving. Returns `None` when skipped, else the fleets whose queues changed.
+    fn refit_from(&mut self, operation: OperationKey, now: Now, when: Refit) -> Option<FleetSet> {
+        if self
             .operations
             .get(operation)
-            .filter(|op| !op.stage.is_terminal())?;
+            .is_none_or(|op| op.stage.is_terminal())
+        {
+            return None;
+        }
+        let learned = self.learned_for(operation, now)?;
+        let op = self.operations.get(operation)?;
         let profile = self.profiles.get(&operation)?;
-        let catalog = self.capacity.current();
-        let bounds = crate::fitting::LearnedBounds::for_admitted(
-            catalog,
-            profile.admitted(catalog),
-            profile.floors,
-        );
-        let learned =
-            shaped
-                .filter(|shaped| !shaped.is_empty())
-                .map_or(profile.learned, |shaped| ActionResources {
-                    cpu_millicores: shaped.cpu_count,
-                    memory: Bytes::kib(shaped.memory_kb),
-                    disk: Bytes::kib(shaped.disk_kb),
-                });
-        let memory_ceiling = Bytes::kib(bounds.memory_ceiling_kb.unwrap_or(u64::MAX / 1024));
         let requested = ActionResources {
-            cpu_millicores: learned.cpu_millicores,
-            memory: learned.memory.min(memory_ceiling).max(op.escalated_memory),
-            disk: learned.disk.max(op.escalated_disk),
+            memory: learned.resources.memory.max(op.escalated_memory),
+            disk: learned.resources.disk.max(op.escalated_disk),
+            ..learned.resources
         };
-        let demand = shaped.map_or(profile.memory_demand, |shaped| shaped.memory_demand);
+        let demand = learned.memory_demand;
         if when == Refit::IfRequestChanged
             && requested == profile.requested
             && demand == profile.memory_demand
@@ -464,6 +459,7 @@ impl Scheduler {
         requested: ActionResources,
         demand: MemoryDemand,
     ) -> FleetSet {
+        let admitted = self.admitted(operation);
         let Some((profile, op)) = self
             .profiles
             .get(&operation)
@@ -473,7 +469,6 @@ impl Scheduler {
         };
         let before = (op.candidates, op.reservation);
         let catalog = self.capacity.current();
-        let admitted = profile.admitted(catalog);
         let holding = crate::fitting::candidate_fleets(
             catalog,
             admitted,
@@ -919,7 +914,7 @@ impl Scheduler {
                     let Some(key) = self
                         .profiles
                         .get(&operation)
-                        .and_then(|profile| profile.history_key.clone())
+                        .and_then(|profile| profile.history.key().cloned())
                     else {
                         continue;
                     };
@@ -1026,9 +1021,10 @@ impl Scheduler {
     /// Fails the queued pinned actions that no candidate fleet serves any more, so they never wait
     /// for a worker that cannot come.
     ///
-    /// Work is event-driven. An identity is scanned when a fleet stopped serving it, when a worker
-    /// retired for good with it, when its grace timer fired, or when a fleet serves it again while
-    /// actions wait on it; a requeued action is examined alone. A pass with nothing to examine
+    /// Work is event-driven. An identity is scanned when a fleet stopped or started serving it,
+    /// when a worker retired for good with it, or when its grace timer fired; a requeued action
+    /// is examined alone. Each scanned action is refitted first, so its candidates follow the
+    /// fleets serving its rootfs now. A pass with nothing to examine
     /// costs nothing. A transient disconnect is not retirement: an unserved action gets one
     /// `worker_timeout` for a worker to reconnect, held by one timer per identity, so attempts
     /// requeued by a keepalive blip survive. `retired` names the identities of workers retired
@@ -1046,22 +1042,20 @@ impl Scheduler {
             scanned.extend(self.graces.name(id).cloned());
             self.graces.release(id);
         }
-        scanned.extend(
-            regained
-                .into_iter()
-                .filter(|identity| self.graces.id(identity).is_some()),
-        );
+        scanned.extend(regained);
         let requeued = self.operations.take_requeued_pins();
         if scanned.is_empty() && requeued.is_empty() {
             return;
         }
         let grace = self.policy.worker_timeout;
         let mut failed: Vec<PinnedFailure> = Vec::new();
+        let mut opened = FleetSet::EMPTY;
         for identity in &scanned {
             let keys: Vec<OperationKey> = self.operations.queued_pinned(identity).collect();
             let retired = retired.contains(identity);
             let mut earliest: Option<Tick> = None;
             for key in keys {
+                opened |= self.refit_queued_pin(key, now);
                 match self.examine_pin(key, identity, retired, now.tick, grace) {
                     PinState::Served => {}
                     PinState::Waiting(deadline) => {
@@ -1083,6 +1077,7 @@ impl Scheduler {
             if scanned.contains(&identity) {
                 continue;
             }
+            opened |= self.refit_queued_pin(key, now);
             match self.examine_pin(key, &identity, false, now.tick, grace) {
                 PinState::Served => {}
                 PinState::Waiting(deadline) => {
@@ -1095,6 +1090,21 @@ impl Scheduler {
         }
         for failure in failed {
             self.fail_pinned(failure, out);
+        }
+        self.dispatch_fleets(opened, now, out);
+    }
+
+    /// Refits a pinned action that is still queued, so its candidates follow the fleets serving
+    /// its rootfs now; one already placed again keeps the plan it was placed with.
+    fn refit_queued_pin(&mut self, key: OperationKey, now: Now) -> FleetSet {
+        if self
+            .operations
+            .get(key)
+            .is_some_and(|op| op.stage == OperationStage::Queued)
+        {
+            self.refit_with_history(key, now)
+        } else {
+            FleetSet::EMPTY
         }
     }
 
@@ -1133,6 +1143,8 @@ impl Scheduler {
     }
 
     /// Whether the queued pinned action `key` is served, still within its grace, or must fail.
+    /// It is served while any fleet it is admitted to serves its rootfs, whichever candidates
+    /// learned demand narrowed it to: a refit moves it there (ADR-70).
     fn examine_pin(
         &mut self,
         key: OperationKey,
@@ -1141,14 +1153,15 @@ impl Scheduler {
         tick: Tick,
         grace: Duration,
     ) -> PinState {
+        let served = !self.admitted(key).is_empty();
+        let matching = self
+            .profiles
+            .get(&key)
+            .map_or(FleetSet::EMPTY, |profile| profile.matching);
         let Some(op) = self.operations.get_mut(key) else {
             return PinState::Served;
         };
-        if op.stage != OperationStage::Queued
-            || !Servable::new(&self.workers)
-                .fleets_serving(identity, op.candidates)
-                .is_empty()
-        {
+        if op.stage != OperationStage::Queued || served {
             op.unserved_since = None;
             return PinState::Served;
         }
@@ -1158,7 +1171,7 @@ impl Scheduler {
                 key,
                 operation: op.name.clone(),
                 environment: identity.clone(),
-                candidates: op.candidates,
+                candidates: matching,
             });
         }
         PinState::Waiting(since + grace)
@@ -1624,7 +1637,7 @@ impl Scheduler {
         };
         let fallback = fallback_profile();
         let profile = self.profiles.get(&op_key).unwrap_or(&fallback);
-        let history_key = profile.history_key.clone();
+        let history_key = profile.history.key().cloned();
         let report = ExecutedReport {
             attempt_id: &executed.attempt_id,
             now,
@@ -2197,16 +2210,11 @@ impl Scheduler {
 
 const fn fallback_profile() -> ActionProfile {
     ActionProfile {
-        history_key: None,
+        history: HistoryKeys::NONE,
         floors: ClientFloors {
             cpu_millicores: None,
             memory_kb: None,
             disk_kb: None,
-        },
-        learned: ActionResources {
-            cpu_millicores: 0,
-            memory: Bytes::new(0),
-            disk: Bytes::new(0),
         },
         requested: ActionResources {
             cpu_millicores: 0,
@@ -2545,6 +2553,166 @@ mod tests {
             } if *failed == operation => Some(offered.clone()),
             _ => None,
         })
+    }
+
+    /// A worker on rootfs `host:x` with `mem_gib` of memory; an unavailable one takes no work.
+    fn x_worker(
+        fleet: &str,
+        instance: &str,
+        seed: u8,
+        mem_gib: u64,
+        available: bool,
+    ) -> WorkerRegistration {
+        let mut registration = worker_on_rootfs(fleet, instance, seed, "host:x");
+        registration.capacity.memory = Bytes::gib(mem_gib);
+        registration.ceilings.memory = Bytes::gib(mem_gib);
+        if !available {
+            registration.max_inflight = Some(NonZeroU32::MIN);
+            registration.effective_max_inflight = Some(0);
+        }
+        registration
+    }
+
+    /// An action pinned to `host:x` whose 20 GiB history the 8 GiB small fleet cannot hold.
+    fn pinned_20_gib(scheduler: &mut Scheduler, second: u64) -> OperationKey {
+        let mut request = pinned_req("operations/pinned", "host:x");
+        request.target = Some(TargetLabel::try_new("//app:history").expect("target"));
+        scheduler
+            .execute(now(second), request, &mut Effects::new())
+            .expect("admitted")
+    }
+
+    /// Retires the large fleet's `host:x` worker for good.
+    fn retire(scheduler: &mut Scheduler, worker: WorkerKey, at: u64, out: &mut Effects) {
+        scheduler
+            .set_draining(
+                now(at),
+                &FleetName::try_new("large").expect("fleet"),
+                &InstanceId::try_new("i-large-x").expect("instance"),
+                true,
+                out,
+            )
+            .expect("drain");
+        scheduler.on_worker_lost(now(at), worker, out);
+    }
+
+    #[test]
+    fn a_narrowed_pinned_action_moves_to_a_fleet_still_serving_its_rootfs() {
+        let mut scheduler = make_scheduler(&two_fleet_catalog(), default_policy());
+        let mut out = Effects::new();
+        let small = scheduler
+            .register(now(1), x_worker("small", "i-small-x", 1, 8, true), &mut out)
+            .expect("small");
+        let large = scheduler
+            .register(
+                now(1),
+                x_worker("large", "i-large-x", 2, 32, false),
+                &mut out,
+            )
+            .expect("large");
+        let (_, second) = seed_memory_history(&mut scheduler, 20);
+        let operation = pinned_20_gib(&mut scheduler, second);
+        assert_eq!(
+            scheduler
+                .operations()
+                .get(operation)
+                .expect("op")
+                .candidates
+                .iter()
+                .collect::<Vec<_>>(),
+            [1],
+            "narrowed by history to the large fleet"
+        );
+        let mut out = Effects::new();
+        retire(&mut scheduler, large, second, &mut out);
+        assert!(
+            rootfs_failure(&out, operation).is_none(),
+            "the small fleet still serves host:x: {out:?}"
+        );
+        let op = scheduler.operations().get(operation).expect("op");
+        assert_eq!(
+            op.stage,
+            OperationStage::Running,
+            "placed, not waiting forever"
+        );
+        assert_eq!(
+            op.reservation.memory,
+            Bytes::gib(8),
+            "clamped to the small fleet"
+        );
+        assert_eq!(extract_assign(&out).map(|(worker, ..)| worker), Some(small));
+    }
+
+    #[test]
+    fn a_pinned_action_is_not_failed_while_an_admitted_fleet_serves_its_rootfs() {
+        let mut policy = default_policy();
+        policy.worker_timeout = Duration::from_secs(10);
+        let mut scheduler = make_scheduler(&two_fleet_catalog(), policy);
+        let mut out = Effects::new();
+        scheduler
+            .register(
+                now(1),
+                x_worker("small", "i-small-x", 1, 8, false),
+                &mut out,
+            )
+            .expect("small");
+        let large = scheduler
+            .register(
+                now(1),
+                x_worker("large", "i-large-x", 2, 32, false),
+                &mut out,
+            )
+            .expect("large");
+        let (_, second) = seed_memory_history(&mut scheduler, 20);
+        let operation = pinned_20_gib(&mut scheduler, second);
+        let mut out = Effects::new();
+        retire(&mut scheduler, large, second, &mut out);
+        scheduler.on_timer(now(second + 10), &mut out);
+        assert!(
+            rootfs_failure(&out, operation).is_none(),
+            "the small fleet still serves host:x: {out:?}"
+        );
+        let op = scheduler.operations().get(operation).expect("op");
+        assert_eq!(op.stage, OperationStage::Queued);
+        assert_eq!(op.candidates.iter().collect::<Vec<_>>(), [0]);
+    }
+
+    #[test]
+    fn a_fleet_that_starts_serving_a_rootfs_becomes_a_candidate() {
+        let mut scheduler = make_scheduler(&two_fleet_catalog(), default_policy());
+        let mut out = Effects::new();
+        scheduler
+            .register(
+                now(1),
+                x_worker("small", "i-small-x", 1, 8, false),
+                &mut out,
+            )
+            .expect("small");
+        let (_, second) = seed_memory_history(&mut scheduler, 20);
+        let operation = pinned_20_gib(&mut scheduler, second);
+        assert_eq!(
+            scheduler
+                .operations()
+                .get(operation)
+                .expect("op")
+                .candidates
+                .iter()
+                .collect::<Vec<_>>(),
+            [0],
+            "only the small fleet serves host:x"
+        );
+        let mut out = Effects::new();
+        let large = scheduler
+            .register(
+                now(second),
+                x_worker("large", "i-large-x", 2, 32, true),
+                &mut out,
+            )
+            .expect("large");
+        let op = scheduler.operations().get(operation).expect("op");
+        assert!(op.candidates.contains(1), "{:?}", op.candidates);
+        assert_eq!(op.stage, OperationStage::Running);
+        assert_eq!(extract_assign(&out).map(|(worker, ..)| worker), Some(large));
     }
 
     #[test]
@@ -3113,7 +3281,7 @@ mod tests {
         let key = sched
             .profiles
             .get(&operation)
-            .and_then(|profile| profile.history_key.clone())
+            .and_then(|profile| profile.history.key().cloned())
             .expect("history key");
         for time in [4, 5] {
             sched.on_worker(
@@ -3603,7 +3771,7 @@ mod tests {
     fn a_clamped_familys_unchanged_siblings_are_skipped() {
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 64, None)]).expect("catalog");
         let mut sched = make_scheduler(&cat, default_policy());
-        let (key, second) = seed_memory_history(&mut sched, 100);
+        let (_, second) = seed_memory_history(&mut sched, 100);
         let mut request = exec_req("operations/clamped", b"clamped", 100);
         request.target = Some(TargetLabel::try_new("//app:history").expect("target"));
         let operation = sched
@@ -3623,10 +3791,9 @@ mod tests {
             Bytes::gib(64),
             "the profile keeps the request the fit was asked for: history bounded by the ceiling"
         );
-        let shaped = sched.shaped_history(&key, now(second)).expect("history");
         assert!(
             sched
-                .refit_from(operation, Some(&shaped), Refit::IfRequestChanged)
+                .refit_from(operation, now(second), Refit::IfRequestChanged)
                 .is_none(),
             "an unchanged history must not refit a clamped sibling"
         );

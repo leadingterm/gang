@@ -20,8 +20,8 @@ use thiserror::Error;
 
 use crate::capacity::CapacityCatalog;
 use crate::fitting::{
-    ClientFloors, LearnedBounds, ValidatedProperties, fit_reservation, fleets_holding,
-    lookup_bounded_history, validate_properties,
+    ClientFloors, HistoryKeys, LearnedBounds, ValidatedProperties, fit_reservation, fleets_holding,
+    lookup_history_keys, validate_properties,
 };
 use crate::operations::{
     AdmitError, AdmitOutcome, NewOperation, Now, OperationKey, Operations, canonical_platform_key,
@@ -29,7 +29,7 @@ use crate::operations::{
 use crate::qos::{self, GateAudit};
 use crate::queue::OperationQueue;
 use crate::servable::Servable;
-use crate::sketch::{MemoryDemand, ResourceSketch, SketchKey};
+use crate::sketch::{MemoryDemand, ResourceSketch};
 use crate::workers::WorkerRegistry;
 
 /// Input parameters for admitting one `Execute` request into the scheduler.
@@ -65,55 +65,52 @@ pub struct AdmissionRequest {
 /// for retries, escalation, and sketch observation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionProfile {
-    /// Identity of this action's resource history.
-    pub history_key: Option<crate::sketch::SketchKey>,
+    /// The history keys this action's reservation is learned from.
+    pub history: HistoryKeys,
     /// Immutable original client resource floors.
     pub floors: ClientFloors,
-    /// Reservation learned at admission, from history or cold-start defaults. A refit falls back
-    /// to it for each dimension the operation's history no longer has.
-    pub learned: ActionResources,
-    /// Reservation the last fit was asked for: learned, and floored by the operation's own
-    /// escalation. Fitting bounds it by the capacity of the time.
+    /// Reservation the last fit was asked for: learned from history or cold-start defaults, and
+    /// floored by the operation's own escalation. Fitting bounds it by the capacity of the time.
     pub requested: ActionResources,
     /// CPU reservation in millicores before whole-worker physical-memory promotion.
     pub cpu_before_memory_fit: u64,
     /// Fleet chosen during the last fit.
     pub fitted_fleet: usize,
-    /// Fleets whose declared properties match the client's exact and capability properties, and
-    /// that serve its rootfs pin at admission, whatever their capacity.
+    /// Fleets whose declared properties match the client's exact and capability properties,
+    /// whatever their capacity or the rootfs identities they serve.
     pub matching: FleetSet,
     /// Learned memory demand the candidates were last narrowed by.
     pub memory_demand: MemoryDemand,
 }
 
 impl ActionProfile {
-    /// Fleets that accept the client's declared properties and floors at `catalog`'s capacity,
-    /// before learned demand narrows them (ADR-70). Derived again at every refit, so a fleet that
-    /// grows to hold a floor becomes admitted.
+    /// Fleets that accept the client's declared properties, serve its rootfs `pin` now and hold
+    /// its floors at `catalog`'s capacity, before learned demand narrows them (ADR-70). Derived
+    /// again at every refit, so a fleet that starts serving the pin or grows to hold a floor
+    /// becomes admitted, and one that stops serving it no longer is.
     #[must_use]
-    pub fn admitted(&self, catalog: &FleetCatalog) -> FleetSet {
-        admitted_fleets(catalog, self.matching, self.floors)
+    pub fn admitted(
+        &self,
+        catalog: &FleetCatalog,
+        pin: Option<&ActionEnvironment>,
+        workers: &WorkerRegistry,
+    ) -> FleetSet {
+        admitted_fleets(catalog, self.matching, self.floors, pin, workers)
     }
 }
 
-/// The fleets whose declared properties match `validated`'s selectors and that serve its rootfs
-/// `pin` now; a pin is matched against fleet identities at admission, like the selectors.
-fn matching_fleets(
+fn admitted_fleets(
     catalog: &FleetCatalog,
-    validated: &ValidatedProperties,
+    matching: FleetSet,
+    floors: ClientFloors,
     pin: Option<&ActionEnvironment>,
     workers: &WorkerRegistry,
 ) -> FleetSet {
-    let serving = pin.map_or_else(
-        || catalog.all_fleets(),
-        |pin| Servable::new(workers).fleets_serving(pin, catalog.all_fleets()),
-    );
-    catalog.accepting(|key| validated.selectors.get(key).map(String::as_str)) & serving
-}
-
-fn admitted_fleets(catalog: &FleetCatalog, matching: FleetSet, floors: ClientFloors) -> FleetSet {
+    let serving = pin.map_or(matching, |pin| {
+        Servable::new(workers).fleets_serving(pin, matching)
+    });
     let mut admitted = FleetSet::EMPTY;
-    for fleet in matching {
+    for fleet in serving {
         if floors.fits_fleet(catalog, fleet) {
             admitted.insert(fleet);
         }
@@ -202,25 +199,25 @@ pub fn admit_action(
         .map_err(AdmissionError::Refused)?;
 
     let gate_audit = qos::gate_audit(request.source, request.priority);
-    let history_key = SketchKey::for_attempt(
+    let history = HistoryKeys::for_request(
         request.target.as_ref().map(TargetLabel::as_str),
         request.mnemonic.as_ref().map(Mnemonic::as_str),
         &request.command_digest,
     );
-    let learned = lookup_bounded_history(
+    let learned = lookup_history_keys(
         sketch,
-        request.target.as_ref().map(TargetLabel::as_str),
-        request.mnemonic.as_ref().map(Mnemonic::as_str),
-        &request.command_digest,
+        &history,
         now.wall.as_unix_millis() / 1000,
         &actions.cold_start,
         LearnedBounds::for_candidates(catalog, &validated),
     );
 
-    let matching = matching_fleets(catalog, &validated, environment.as_ref(), workers);
+    let matching = catalog.accepting(|key| validated.selectors.get(key).map(String::as_str));
+    let pin = environment.as_ref();
+    let admitted = admitted_fleets(catalog, matching, validated.floors, pin, workers);
     let candidates = fleets_holding(
         catalog,
-        admitted_fleets(catalog, matching, validated.floors),
+        admitted,
         learned.memory_demand,
         capacity.memory_observed(),
     );
@@ -239,9 +236,8 @@ pub fn admit_action(
     let platform_key = operation_platform_key(&request.platform_properties);
 
     let profile = ActionProfile {
-        history_key: Some(history_key),
+        history,
         floors: validated.floors,
-        learned: learned.resources,
         requested: learned.resources,
         cpu_before_memory_fit: fit.cpu_before_memory_fit,
         fitted_fleet: fit.fleet,

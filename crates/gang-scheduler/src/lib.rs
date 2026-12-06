@@ -58,7 +58,7 @@ pub use escalation::{
     KillResource, classify_kill, evaluate_escalation,
 };
 pub use fitting::{
-    ClientFloors, FittedPlan, ValidatedProperties, candidate_fleets, fit_reservation,
+    ClientFloors, FittedPlan, HistoryKeys, ValidatedProperties, candidate_fleets, fit_reservation,
     fleets_holding, lookup_learned_or_cold_start, normalized_cpu_millicores, validate_properties,
 };
 pub use handoff::{ControllerHandOff, HandOffEffects, HandOffError, RehomeDirective, RehomeReason};

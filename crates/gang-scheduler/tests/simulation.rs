@@ -1459,10 +1459,17 @@ mod harness {
                 if op.stage.is_terminal() {
                     continue;
                 }
-                if let Some(profile) = self.scheduler.profile(key) {
+                // A running pinned action is refitted to the fleets serving its rootfs when it
+                // requeues; every other live action follows them at once.
+                let follows = op.stage == OperationStage::Queued || op.environment.is_none();
+                if let Some(profile) = self.scheduler.profile(key).filter(|_| follows) {
                     let may_hold = candidate_fleets(
                         capacity.current(),
-                        profile.admitted(capacity.current()),
+                        profile.admitted(
+                            capacity.current(),
+                            op.environment.as_ref(),
+                            self.scheduler.workers(),
+                        ),
                         profile.memory_demand,
                         observed,
                         (op.escalated_memory, op.escalated_disk),

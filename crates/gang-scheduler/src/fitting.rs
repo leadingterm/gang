@@ -349,28 +349,86 @@ pub(crate) fn lookup_bounded_history(
     cold_start: &ColdStartTuning,
     bounds: LearnedBounds,
 ) -> LearnedReservation {
-    let target = target.filter(|s| !s.is_empty());
-    let mnemonic = mnemonic.filter(|s| !s.is_empty());
-    let command = (!command_digest.is_empty()).then_some(command_digest);
+    lookup_history_keys(
+        sketch,
+        &HistoryKeys::for_request(target, mnemonic, command_digest),
+        now_s,
+        cold_start,
+        bounds,
+    )
+}
 
-    let exact_keys = if let Some(target) = target {
-        [
-            mnemonic.map(|mnemonic| SketchKey::for_attempt(Some(target), Some(mnemonic), "")),
-            Some(SketchKey::for_attempt(Some(target), None, "")),
-        ]
-    } else {
-        [
-            mnemonic.map(|mnemonic| SketchKey::for_attempt(None, Some(mnemonic), "")),
-            command.map(|command| SketchKey::for_attempt(None, None, command)),
-        ]
+/// The exact history keys an action's reservation is learned from, most specific first: the
+/// target with its mnemonic, then the target alone; or, without a target, the mnemonic, then
+/// the command digest. Admission and every refit resolve the same keys, so a refit fits what a
+/// fresh admission would.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryKeys {
+    exact: [Option<SketchKey>; 2],
+}
+
+impl HistoryKeys {
+    /// The keys of a request with these optional `target` and `mnemonic` and `command_digest`.
+    /// Empty strings count as absent.
+    #[must_use]
+    pub fn for_request(target: Option<&str>, mnemonic: Option<&str>, command_digest: &str) -> Self {
+        let target = target.filter(|s| !s.is_empty());
+        let mnemonic = mnemonic.filter(|s| !s.is_empty());
+        let command = (!command_digest.is_empty()).then_some(command_digest);
+        let exact = if let Some(target) = target {
+            [
+                mnemonic.map(|mnemonic| SketchKey::for_attempt(Some(target), Some(mnemonic), "")),
+                Some(SketchKey::for_attempt(Some(target), None, "")),
+            ]
+        } else {
+            [
+                mnemonic.map(|mnemonic| SketchKey::for_attempt(None, Some(mnemonic), "")),
+                command.map(|command| SketchKey::for_attempt(None, None, command)),
+            ]
+        };
+        Self { exact }
+    }
+
+    /// No history: what a profile carries when its keys are unknown.
+    pub const NONE: Self = Self {
+        exact: [None, None],
     };
+
+    /// The most specific key, which identifies the action's own resource history.
+    #[must_use]
+    pub fn key(&self) -> Option<&SketchKey> {
+        self.exact.iter().flatten().next()
+    }
+
+    /// The target and mnemonic whose siblings may lend CPU history, when both are present.
+    fn sibling(&self) -> Option<(&str, &str)> {
+        match &self.exact[0] {
+            Some(SketchKey::Target {
+                target,
+                mnemonic: Some(mnemonic),
+            }) => Some((target, mnemonic)),
+            _ => None,
+        }
+    }
+}
+
+/// Resolves `keys`' history using the current eligible ceiling without changing shared
+/// measurements.
+#[must_use]
+pub(crate) fn lookup_history_keys(
+    sketch: &mut ResourceSketch,
+    keys: &HistoryKeys,
+    now_s: u64,
+    cold_start: &ColdStartTuning,
+    bounds: LearnedBounds,
+) -> LearnedReservation {
     let mut cpu = 0;
     let mut memory_kb = 0;
     let mut memory_demand = MemoryDemand::default();
     let mut disk_kb = 0;
     let mut has_exact_history = false;
-    for key in exact_keys.into_iter().flatten() {
-        let Some(entry) = sketch.lookup(&key, now_s) else {
+    for key in keys.exact.iter().flatten() {
+        let Some(entry) = sketch.lookup(key, now_s) else {
             continue;
         };
         let shaped = sketch.shape(&entry);
@@ -391,7 +449,7 @@ pub(crate) fn lookup_bounded_history(
             break;
         }
     }
-    if !has_exact_history && let (Some(target), Some(mnemonic)) = (target, mnemonic) {
+    if !has_exact_history && let Some((target, mnemonic)) = keys.sibling() {
         cpu = sketch
             .sibling_cpu(target, mnemonic, now_s)
             .unwrap_or(0)

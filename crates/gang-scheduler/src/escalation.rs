@@ -194,8 +194,9 @@ pub struct EscalationInput<'a> {
     pub cpu_before_memory_fit: u64,
     /// Immutable original client resource floors.
     pub floors: ClientFloors,
-    /// Fleets matching the operation's declared properties. Escalation weighs those its floors
-    /// fit, never narrowing them by learned demand, which never ends an operation (ADR-70).
+    /// Fleets the operation is admitted to now: matching its declared properties, serving its
+    /// rootfs pin and holding its floors. Escalation weighs them all, never narrowing them by
+    /// learned demand, which never ends an operation (ADR-70).
     pub candidates: FleetSet,
     /// Retry and escalation step counts already consumed by the operation.
     pub retry_counts: RetryCounts,
