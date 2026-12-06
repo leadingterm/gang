@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -101,7 +102,55 @@ jobs:
           shard: x86-lint
           prune: 'true'
 
+  linux-workspace-seeds:
+    if: github.event_name == 'merge_group'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            cache-job: linux-x86_64
+            public-runner: ubuntu-24.04
+            private-runner: 4cpu-linux-x64/ram=16/image=ubuntu24-full-x64
+          - arch: arm
+            cache-job: linux-arm64
+            public-runner: ubuntu-24.04-arm
+            private-runner: 4cpu-linux-arm64/ram=16/image=ubuntu24-full-arm64
+    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner={1}', github.run_id, matrix.private-runner) || matrix.public-runner }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-bazel
+        with:
+          cache-job: ${{ matrix.cache-job }}
+          restore-only: 'true'
+          lookup-only: 'true'
+      - uses: ./.github/actions/setup-nix
+        if: env.BAZEL_BASELINE_KEY == ''
+      - name: Build the fastbuild workspace seed
+        if: env.BAZEL_BASELINE_KEY == ''
+        timeout-minutes: 45
+        run: bazel build //:gang
+      - name: Pack the cold workspace seed
+        if: env.BAZEL_BASELINE_KEY == ''
+        timeout-minutes: 4
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: tools/ci-seeds.sh pack-workspace "$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.BAZEL_BASELINE_KEY == ''
+        with:
+          name: queue-workspace-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workspace-working-set.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
   linux-x86_64-shards:
+    needs: [linux-workspace-seeds]
     if: github.event_name == 'merge_group'
     strategy:
       fail-fast: false
@@ -119,6 +168,14 @@ jobs:
         with:
           cache-job: linux-x86_64
           restore-only: 'true'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.BAZEL_BASELINE_KEY == ''
+        with:
+          name: queue-workspace-x86-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/seeds/workspace
+      - name: Restore the same-attempt workspace seed
+        if: env.BAZEL_BASELINE_KEY == ''
+        run: tools/ci-seeds.sh install-workspace
       - name: Select shard targets
         env:
           SHARD: ${{ matrix.shard }}
@@ -317,6 +374,7 @@ jobs:
           prune: 'true'
 
   linux-arm64-checks:
+    needs: [linux-workspace-seeds]
     if: github.event_name == 'merge_group'
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-arm64/ram=16/image=ubuntu24-full-arm64', github.run_id) || 'ubuntu-24.04-arm' }}
     timeout-minutes: 75
@@ -330,6 +388,14 @@ jobs:
         with:
           cache-job: linux-arm64
           restore-only: 'true'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.BAZEL_BASELINE_KEY == ''
+        with:
+          name: queue-workspace-arm-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/seeds/workspace
+      - name: Restore the same-attempt workspace seed
+        if: env.BAZEL_BASELINE_KEY == ''
+        run: tools/ci-seeds.sh install-workspace
       - name: Check BUILD files are in sync
         run: bazel run //:gazelle.check
       - name: Check remote action environment and digests

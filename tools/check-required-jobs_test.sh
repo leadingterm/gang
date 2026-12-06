@@ -35,6 +35,14 @@ reset_fixtures() {
 }
 
 expect success 'current workflow graph' "$guard" "$workflow" "$pr_workflow"
+for job in linux-x86_64-shards linux-arm64-checks; do
+  reset_fixtures
+  JOB="$job" yq -i 'del(.jobs[strenv(JOB)].needs)' "$fixture"
+  expect failure "$job depends on the workspace seed" "$guard" "$fixture" "$pr_fixture"
+  reset_fixtures
+  JOB="$job" yq -i '(.jobs[strenv(JOB)].steps[] | select(.name == "Restore the same-attempt workspace seed") | .run) = "true"' "$fixture"
+  expect failure "$job must use the shared seed installer" "$guard" "$fixture" "$pr_fixture"
+done
 critical=(nix-vm vfs-linux-vm lint-checks linux-x86_64-shards linux-x86_64-bundle linux-arm64-bundle linux-arm64-checks cross-build e2e-gate-1-shards e2e-gate-2-shards e2e-published-upgrades)
 for job in "${critical[@]}"; do
   reset_fixtures

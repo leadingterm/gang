@@ -27,7 +27,7 @@ runs:
         OS: ${{ runner.os }}
         ARCH: ${{ runner.arch }}
         COMPILATION_MODE: ${{ inputs.compilation-mode }}
-        INPUTS: ${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'flake.lock') }}
+        INPUTS: ${{ hashFiles('.bazelrc', '.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'flake.lock') }}
         RUN: ${{ github.run_id }}-${{ github.run_attempt }}
       run: |
         case "$COMPILATION_MODE" in
@@ -78,11 +78,9 @@ runs:
         path: ${{ env.BAZEL_CACHE_SNAPSHOT }}
         key: ${{ env.BAZEL_DISK_CACHE_KEY }}
         lookup-only: ${{ inputs.lookup-only }}
-        restore-keys: |
-          ${{ steps.name.outputs.default-inputs }}
-          ${{ env.BAZEL_CACHE_PREFIX }}
-    - name: Verify the PR baseline ref
-      if: github.event_name == 'pull_request' && steps.restore.outputs.cache-matched-key != ''
+        restore-keys: ${{ steps.name.outputs.default-inputs }}
+    - name: Verify the baseline ref
+      if: steps.restore.outputs.cache-matched-key != ''
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
@@ -123,6 +121,6 @@ runs:
         RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
       run: |
         echo "BAZEL_DISK_CACHE_SAVE=$SAVE" >> "$GITHUB_ENV"
-        echo "Bazel baseline restored: ${RESTORED_KEY:-none} (requested $BAZEL_DISK_CACHE_KEY)" | tee -a "$GITHUB_STEP_SUMMARY"
+        echo "Bazel baseline restored: ${RESTORED_KEY:-none} (exact input fingerprint; requested $BAZEL_DISK_CACHE_KEY)" | tee -a "$GITHUB_STEP_SUMMARY"
         echo "BAZEL_BASELINE_KEY=$RESTORED_KEY" >> "$GITHUB_ENV"
         echo "BAZEL_DISK_CACHE_EPOCH_SECONDS=$(date +%s)" >> "$GITHUB_ENV"
