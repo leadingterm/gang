@@ -2042,8 +2042,8 @@ mod tests {
     use std::sync::Arc;
 
     use gang_types::{
-        BuildId, CpuWeight, Digest, FleetActionPolicy, FleetProperties, InstanceType, Isa,
-        Mnemonic, NonZeroBytes, Refusal, Resources, SourceId, TargetLabel, property,
+        BuildId, CpuWeight, Digest, FleetActionPolicy, FleetProperties, FleetSet, InstanceType,
+        Isa, Mnemonic, NonZeroBytes, Refusal, Resources, SourceId, TargetLabel, property,
     };
 
     use super::*;
@@ -3111,6 +3111,45 @@ mod tests {
                 assert_eq!(op.reservation.memory, Bytes::gib(120));
             }
         }
+    }
+
+    #[test]
+    fn narrowing_a_queued_head_keeps_its_hold_in_the_fleets_it_keeps() {
+        let cat =
+            FleetCatalog::try_new(vec![fleet_props("a", 16, None), fleet_props("b", 16, None)])
+                .expect("catalog");
+        let mut sched = make_scheduler(&cat, default_policy());
+        let operation = sched
+            .execute(
+                now(1),
+                exec_req("operations/head", b"head", 100),
+                &mut Effects::new(),
+            )
+            .expect("queued");
+        let worker = sched
+            .register(
+                now(2),
+                worker_reg("a", "i-tiny", 1, 16_000, 1, 100),
+                &mut Effects::new(),
+            )
+            .expect("worker too small to run it");
+        let op = sched.operations().get(operation).expect("op");
+        assert_eq!(op.stage, OperationStage::Queued);
+        let entry = crate::queue::QueueKey::new(op.priority, op.seq, operation);
+        sched.queue.hold_headroom(0, entry, worker);
+        let kept = FleetSet::try_from_indices([0]).expect("fleet");
+        sched
+            .operations
+            .narrow_candidates(operation, kept, &mut sched.queue);
+        assert_eq!(
+            sched.queue.headrooms(0).collect::<Vec<_>>(),
+            [(entry, worker)],
+            "narrowing must not dequeue the head and drop its hold"
+        );
+        assert_eq!(
+            sched.operations().get(operation).expect("op").candidates,
+            kept
+        );
     }
 
     #[test]
