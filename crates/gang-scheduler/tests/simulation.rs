@@ -637,6 +637,20 @@ mod harness {
             }
         }
 
+        /// Whether `entry` took `worker` through the yield of a singleton hold: the worker was held
+        /// before the step for a higher tier, in a fleet with one drainable worker.
+        fn is_singleton_yield(&self, worker: WorkerKey, entry: QueueKey) -> bool {
+            let Some(before) = self.pre_workers.get(&worker) else {
+                return false;
+            };
+            let Some(head) = before.held_head else {
+                return false;
+            };
+            PriorityTier::from_priority(entry.priority.0)
+                < PriorityTier::from_priority(head.priority.0)
+                && self.scheduler.workers().drainable_workers(before.fleet) <= 1
+        }
+
         fn verify_operation_driven_placement(&self, op_key: OperationKey) {
             let Some(op) = self.scheduler.operations().get(op_key) else {
                 return;
@@ -687,6 +701,12 @@ mod harness {
                         .any(|(head, held)| held == worker && head.key != op_key),
                     "speculation requires a held worker"
                 );
+                return;
+            }
+            if let Some((worker, _)) = assigned
+                && self.is_singleton_yield(worker, entry)
+            {
+                // Tier credit is not observable here: `verify_held_assignment` judges the yield.
                 return;
             }
             assert_eq!(
