@@ -95,31 +95,40 @@ impl Default for Delegation {
 
 /// Configuration of the cgroup v2 limits. Every field is optional and defaults as documented on
 /// the field.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(default, deny_unknown_fields)]
 pub struct CgroupConfig {
     /// Value written to the action pool's `memory.swap.max`. Defaults to zero;
     /// skipped when the kernel provides no swap accounting.
+    #[worker_reads(worker)]
     pub swap_max: Bytes,
     /// Maximum number of processes and threads of every action (`pids.max`). Defaults to 4096.
+    #[worker_reads(worker)]
     pub max_pids: NonZeroU32,
     /// The CFS period written to `cpu.max`. Defaults to 100ms.
+    #[worker_reads(worker)]
     pub cpu_period: CpuPeriod,
     /// How long startup, guardian reaping and an attempt's post-exit drain wait for a killed
     /// scope to empty. Defaults to 10s.
     #[serde(with = "gang_types::duration")]
+    #[worker_reads(worker)]
     pub removal_timeout: Duration,
     /// Maximum wait for the worker-death guardian to report ready. Defaults to 10s.
+    #[worker_reads(worker)]
     pub guardian_ready_timeout: NonZeroDuration,
     /// Pause between removal attempts. Defaults to 10ms.
+    #[worker_reads(worker)]
     pub removal_poll_interval: NonZeroDuration,
     /// Policy for the worker graveyard, independent of startup and guardian reaping.
+    #[worker_reads(nested)]
     pub cleanup: CgroupCleanup,
     /// How `prepare` checks that the worker's cgroup subtree is delegated to it. Defaults to
     /// `systemd_marker`, which requires systemd's delegate marker on the cgroup directory.
+    #[worker_reads(worker)]
     pub delegation: Delegation,
     /// The mount point of the cgroup v2 filesystem. Defaults to `/sys/fs/cgroup`. A relative path
     /// is rejected when the configuration is parsed.
+    #[worker_reads(worker)]
     pub cgroup_root: AbsolutePathBuf,
 }
 
@@ -331,5 +340,39 @@ cordon_limit = 2
     fn removed_memory_settings_are_rejected() {
         assert!(toml::from_str::<CgroupConfig>(r#"oom_group = "process""#).is_err());
         assert!(toml::from_str::<CgroupConfig>("memory_headroom_percent = 50").is_err());
+    }
+}
+
+#[cfg(test)]
+mod worker_reads_tests {
+    use gang_types::{WorkerField, WorkerReads, worker_paths};
+
+    use super::CgroupConfig;
+
+    fn worker_leaves(prefix: &str, fields: &[WorkerField]) -> Vec<String> {
+        let mut paths = Vec::new();
+        worker_paths(prefix, fields, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn cgroup_limits_roll_workers_for_every_key_including_cleanup() {
+        assert_eq!(
+            worker_leaves("limits.cgroup", CgroupConfig::FIELDS),
+            [
+                "limits.cgroup.cgroup_root",
+                "limits.cgroup.cleanup.cordon_limit",
+                "limits.cgroup.cleanup.max_retries",
+                "limits.cgroup.cleanup.retry_interval",
+                "limits.cgroup.cpu_period",
+                "limits.cgroup.delegation",
+                "limits.cgroup.guardian_ready_timeout",
+                "limits.cgroup.max_pids",
+                "limits.cgroup.removal_poll_interval",
+                "limits.cgroup.removal_timeout",
+                "limits.cgroup.swap_max",
+            ],
+        );
     }
 }

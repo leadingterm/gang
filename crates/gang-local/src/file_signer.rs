@@ -55,13 +55,14 @@ impl CaSigner {
 }
 
 /// Settings for the file signer plugin, read from the `[signer.file]` table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, gang_types::WorkerReads)]
 #[serde(deny_unknown_fields)]
 pub struct FileSignerConfig {
     /// Absolute path to the PKCS#8 P-256 private key. Created on first use with mode `0600`.
     /// Its parent directory is created with mode `0700` on first use when missing. An existing
     /// parent must already be `0700` and owned by the current user; it is never changed. The path
     /// must name a file inside a directory other than the filesystem root.
+    #[worker_reads(worker)]
     pub key_file: AbsolutePathBuf,
 }
 

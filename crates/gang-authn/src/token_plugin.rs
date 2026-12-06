@@ -23,8 +23,9 @@ use crate::token::MIN_SESSION;
 use crate::{Memo, TokenError, TokenKey, TokenUse, issuer_of, mint, verify};
 
 /// The `[token]` section: settings of the bearer token plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, gang_types::WorkerReads)]
 #[serde(try_from = "RawTokenConfig", into = "RawTokenConfig")]
+#[worker_reads(controller = "client authentication, built by the server (server_command.rs:304)")]
 pub struct TokenConfig {
     /// How long a minted token is valid, from 20 seconds to 1 hour in whole seconds. Defaults to 10 minutes.
     pub token_ttl: TokenTtl,

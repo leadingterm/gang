@@ -18,9 +18,10 @@ use gang_main::plugins::{
     CacheConfig, ClientAuthenticationConfig, DatabaseConfig, IdentityProviderConfig, LimitsConfig,
     Plugins, ProvisionerConfig, SandboxKey, SignerConfig, WorkerAuthenticationConfig,
 };
+use gang_testkit::Opaque;
 use gang_types::{
     AbsolutePathBuf, AuthenticationSettings, Bytes, CaPin, Capability, MemorySettings,
-    PermissionSet, ProviderName, Url,
+    PermissionSet, ProviderName, Url, WorkerField, WorkerReads,
 };
 use toml::Table;
 
@@ -1535,6 +1536,11 @@ struct OpaqueSandboxes {
     noop: Option<Table>,
 }
 
+// The rendered sections are opaque tables: this composition classifies no key.
+impl WorkerReads for OpaqueSandboxes {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
 impl SandboxSelection for OpaqueSandboxes {
     type Key = OpaqueSandboxKey;
 
@@ -1577,9 +1583,17 @@ impl MemorySettings for OpaqueSection {
     }
 }
 
+impl WorkerReads for OpaqueSection {
+    const FIELDS: &'static [WorkerField] = &[];
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct OpaqueAuthentication {
     none: Option<Table>,
+}
+
+impl WorkerReads for OpaqueAuthentication {
+    const FIELDS: &'static [WorkerField] = &[];
 }
 
 impl AuthenticationSettings for OpaqueAuthentication {
@@ -1604,7 +1618,7 @@ impl PluginSet for OpaquePlugins {
     type IdentityProvider = OpaqueSection;
     type ClientAuthentication = OpaqueAuthentication;
     type WorkerAuthentication = OpaqueAuthentication;
-    type Limits = Table;
+    type Limits = Opaque;
     type FleetOptions = Table;
 
     fn fleet_options(

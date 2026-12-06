@@ -182,14 +182,17 @@ impl fmt::Debug for ActionTaskScopes {
 pub type CgroupRetryInterval = BoundedDuration<NANOS_PER_MILLI, 1, 60_000>;
 
 /// Worker policy for deferred reclamation of action scopes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, gang_types::WorkerReads)]
 #[serde(default, deny_unknown_fields)]
 pub struct CgroupCleanup {
     /// Delay between retries. Defaults to 250ms.
+    #[worker_reads(worker)]
     pub retry_interval: CgroupRetryInterval,
     /// Retries after the initial removal attempt. Defaults to 40; zero disables retries.
+    #[worker_reads(worker)]
     pub max_retries: u16,
     /// Distinct exhausted scopes still present before the worker cordons. Defaults to four.
+    #[worker_reads(worker)]
     pub cordon_limit: NonZeroU16,
 }
 

@@ -274,7 +274,10 @@ fn config_readers_json_pins_the_worker_view() -> Result<(), Box<dyn Error>> {
         );
     }
     worker_reads.sort_unstable();
-    let expected = serde_json::json!({ "worker_reads": worker_reads });
+    let expected = serde_json::json!({
+        "worker_reads": worker_reads,
+        "worker_present": WorkerView::<Plugins>::present(),
+    });
     assert_eq!(
         actual,
         expected,
@@ -282,4 +285,88 @@ fn config_readers_json_pins_the_worker_view() -> Result<(), Box<dyn Error>> {
         serde_json::to_string_pretty(&expected)?
     );
     Ok(())
+}
+
+#[test]
+fn reads_are_sorted_leaves_that_classification_decides() {
+    let reads = WorkerView::<Plugins>::reads();
+    let mut sorted = reads.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(reads, sorted, "reads() is sorted and deduplicated");
+    for worker_read in [
+        "provisioner.aws.region",
+        "actions.timeout",
+        "cache.s3.bucket",
+        "limits.cgroup.cpu_period",
+        "authentication.workers.mtls.provider",
+    ] {
+        assert!(
+            reads.iter().any(|read| read == worker_read),
+            "{worker_read} is read by a worker"
+        );
+    }
+    for controller_only in [
+        "provisioner.aws.mutation_deadline",
+        "actions.max_job_retries",
+        "cache.s3.tuning.small_blob_cache_bytes",
+        "authentication.workers.mtls.certificate_ttl",
+    ] {
+        assert!(
+            !reads.iter().any(|read| read == controller_only),
+            "{controller_only} is read only by the controller"
+        );
+    }
+    for whole_section in [
+        "provisioner",
+        "cache",
+        "signer",
+        "sandbox",
+        "limits",
+        "authentication.workers",
+        "actions",
+        "execution",
+        "worker",
+        "metrics",
+    ] {
+        assert!(
+            !reads.iter().any(|read| read == whole_section),
+            "{whole_section} is classified key by key, never read whole"
+        );
+    }
+}
+
+#[test]
+fn selecting_a_worker_plugin_and_enabling_an_egress_table_are_reads() {
+    let present = WorkerView::<Plugins>::present();
+    let mut sorted = present.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(present, sorted, "present() is sorted and deduplicated");
+    for table in [
+        "provisioner.aws",
+        "provisioner.local",
+        "cache.s3",
+        "cache.filesystem",
+        "signer.kms",
+        "signer.file",
+        "sandbox.bwrap",
+        "sandbox.noop",
+        "limits.cgroup",
+        "authentication.workers.mtls",
+        "authentication.workers.none",
+        "sandbox.bwrap.egress",
+        "execution.egress",
+    ] {
+        assert!(present.iter().any(|path| path == table), "{table}");
+    }
+    for controller_domain in ["database", "identity", "authentication.clients"] {
+        assert!(
+            !present
+                .iter()
+                .any(|path| path.starts_with(controller_domain)),
+            "{controller_domain} is read only by the controller"
+        );
+    }
+    assert_eq!(present.len(), 13, "{present:?}");
 }

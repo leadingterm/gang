@@ -292,6 +292,10 @@ impl gang_types::MemorySettings for Backend {
     }
 }
 
+impl gang_types::WorkerReads for Backend {
+    const FIELDS: &'static [gang_types::WorkerField] = &[];
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum SandboxKey {
@@ -305,6 +309,9 @@ impl std::fmt::Display for SandboxKey {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Sandboxes {
     noop: Option<toml::Table>,
+}
+impl gang_types::WorkerReads for Sandboxes {
+    const FIELDS: &'static [gang_types::WorkerField] = &[];
 }
 impl gang_config::SandboxSelection for Sandboxes {
     type Key = SandboxKey;
