@@ -7,7 +7,9 @@
 
 - Admission, and the refit of queued actions from new history, narrow an action's candidate fleets to those that may hold its learned memory (ADR-70): fleets whose observed usable memory holds it, plus fleets still sized by their estimate.
   A kill peak counts as needing more than the memory it was killed at. When no fleet may hold the demand, every candidate stays and the reservation is clamped at the largest usable ceiling: learned demand never refuses or fails an action.
-- A change in fleet capacity, such as workers registering smaller than the estimate after a restart, refits and re-narrows queued and requeued actions, so they place on the capacity now observed.
+- A change in a fleet's capacity, such as workers registering smaller than the estimate after a restart, refits the live actions admitted to that fleet from their history, so they place on the capacity now observed and rise again when capacity returns.
+  Each refit starts from the admitted fleets, so a fleet dropped by an earlier refit returns when no fleet may hold the demand.
+- The action listing reports a running action's attempt reservation, as the snapshot does.
 
 ### Upgrade notes
 

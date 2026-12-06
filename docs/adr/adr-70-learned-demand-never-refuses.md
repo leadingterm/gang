@@ -11,8 +11,9 @@ Learned memory history above a fleet's usable capacity used to be clamped onto a
 ## Decision
 
 - Learned memory demand, whether from the histogram or a kill floor, never refuses admission and never fails a queued action.
-- Admission and the refit of queued actions narrow the candidate fleets to those that may hold the demand: fleets whose observed usable memory per instance holds it, plus fleets still sized by an estimate, which may be low. A demand set by a kill peak is a lower bound and fits only strictly below the usable memory.
-- When no candidate may hold the demand, every candidate stays and the reservation is fitted at the largest candidate's usable ceiling, with whole-worker CPU at physical capacity.
+- An action's candidates are the fleets admitted for its declared properties that may hold the demand: fleets whose observed usable memory per instance holds it, plus fleets still sized by an estimate, which may be low. A demand set by a kill peak is a lower bound and fits only strictly below the usable memory.
+- When no admitted fleet may hold the demand, every admitted fleet stays a candidate and the reservation is fitted at the largest candidate's usable ceiling, with whole-worker CPU at physical capacity.
+- New history refits the queued actions of its family. A capacity change refits every live operation admitted to a changed fleet, from its history. Each refit starts again from the admitted fleets, so it widens the candidates as well as narrowing them.
 - Only declared client properties and floors refuse, with `INVALID_ARGUMENT`. An operation ends through its own kill at the ceiling, by the escalation rules.
 
 ## Consequences
