@@ -38,21 +38,19 @@ def _regression_impl(ctx):
     ctx.actions.write(
         output = executable,
         is_executable = True,
-        content = """#!/bin/sh
-set -eu
+        content = """#!/usr/bin/env bash
+set -euo pipefail
 root="$TEST_SRCDIR/$TEST_WORKSPACE"
 work="$TEST_TMPDIR/opentofu"
 mkdir -p "$work"
 tar -xf "$root/opentofu-regression-source.tar" -C "$work"
 cd "$work/internal/tofu"
-names="$root/opentofu-regressions"
-"$root/opentofu-regression.bin" -test.v -test.run "^($(paste -sd'|' "$names"))" > "$TEST_TMPDIR/results" 2>&1 || { cat "$TEST_TMPDIR/results"; exit 1; }
-cat "$TEST_TMPDIR/results"
-# A -test.run pattern that matches nothing passes, so every named regression must be seen passing.
-while IFS= read -r name; do
-  grep -q "^--- PASS: $name" "$TEST_TMPDIR/results" || { echo "regression did not pass: $name" >&2; exit 1; }
-  if grep -q "^--- \\(SKIP\\|FAIL\\): $name" "$TEST_TMPDIR/results"; then echo "regression skipped or failed: $name" >&2; exit 1; fi
-done < "$names"
+. "$root/opentofu-regressions.sh"
+regressions_read "$root/opentofu-regressions"
+results="$TEST_TMPDIR/results"
+"$root/opentofu-regression.bin" -test.v -test.run "$(regressions_pattern)" >"$results" 2>&1 || { printf '%s\n' "$(<"$results")"; exit 1; }
+printf '%s\n' "$(<"$results")"
+regressions_verify "$results"
 """,
     )
     return [DefaultInfo(
@@ -60,6 +58,7 @@ done < "$names"
         runfiles = ctx.runfiles(symlinks = {
             "opentofu-regression-source.tar": ctx.file.source,
             "opentofu-regressions": ctx.file.regressions,
+            "opentofu-regressions.sh": ctx.file.checker,
             "opentofu-regression.bin": binary,
         }),
     )]
@@ -76,10 +75,18 @@ opentofu_compile = rule(
 
 opentofu_regression_test = rule(
     implementation = _regression_impl,
-    attrs = dict(_attrs, regressions = attr.label(
-        allow_single_file = True,
-        mandatory = True,
-        doc = "Names or name prefixes of the Go tests that must pass, one per line (patches/opentofu/regressions).",
-    )),
+    attrs = dict(
+        _attrs,
+        regressions = attr.label(
+            allow_single_file = True,
+            mandatory = True,
+            doc = "Names or name prefixes of the Go tests that must pass, one per line (patches/opentofu/regressions).",
+        ),
+        checker = attr.label(
+            allow_single_file = True,
+            mandatory = True,
+            doc = "The shell library that reads the regression list and judges the run (tools/opentofu-regressions.sh).",
+        ),
+    ),
     test = True,
 )

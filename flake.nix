@@ -38,14 +38,35 @@
       lib.head (lib.findFirst (match: match != null) (throw "MODULE.bazel sets no OPENTOFU_VERSION")
         (map (builtins.match "OPENTOFU_VERSION = \"(.+)\"") (lib.splitString "\n" (builtins.readFile ./MODULE.bazel))));
 
-    lines = file: lib.filter (line: line != "") (lib.splitString "\n" (builtins.readFile file));
-    # The patches, in order, and the Go tests that must pass, of the OpenTofu that both Bazel and the deploy shell build.
-    opentofuPatches = map (name: ./patches/opentofu + "/${name}") (lines ./patches/opentofu/series);
-    opentofuRegressions = lines ./patches/opentofu/regressions;
+    # The patches, in order, of the OpenTofu that both Bazel and the deploy shell build. The series must end with a newline and hold
+    # no blank line, like every other reader of it (tools/opentofu-patches_test.sh). The Go tests the patches must pass are named in
+    # patches/opentofu/regressions, which only tools/opentofu-regressions.sh reads.
+    opentofuSeries = let
+      text = builtins.readFile ./patches/opentofu/series;
+      names = lib.init (lib.splitString "\n" text);
+    in
+      if lib.hasSuffix "\n" text && names != [] && lib.all (name: name != "") names
+      then names
+      else throw "patches/opentofu/series must end with a newline, hold no blank line and list a patch";
+    opentofuPatches = map (name: ./patches/opentofu + "/${name}") opentofuSeries;
     # nixpkgs adds provider-path-*.patch, which makes `tofu init` also search $NIX_TERRAFORM_PLUGIN_DIR. Bazel's OpenTofu does not
     # apply it: nothing there sets that variable, and its runner passes -plugin-dir, so both builds behave the same.
+    nixpkgsOpentofuPatches = ["provider-path-1_12.patch"];
+    # Evaluation fails unless `patched` applies exactly nixpkgs' patches followed by the series, and changes no other patching step,
+    # so no patch can reach the deploy shell without being listed where Bazel reads it.
+    assertPatchOwnership = series: base: patched: let
+      names = map (patch: baseNameOf (toString patch));
+      untouched = ["prePatch" "postPatch" "patchPhase" "postUnpack" "patchFlags"];
+    in
+      if names (base.patches or []) != nixpkgsOpentofuPatches
+      then throw "nixpkgs changed the OpenTofu patches (${toString (names (base.patches or []))}); decide whether Bazel must apply them, then update nixpkgsOpentofuPatches"
+      else if names patched.patches != nixpkgsOpentofuPatches ++ series
+      then throw "the OpenTofu derivation applies ${toString (names patched.patches)}, not nixpkgs' patches then patches/opentofu/series"
+      else if !lib.all (field: (patched.${field} or null) == (base.${field} or null)) untouched
+      then throw "the OpenTofu derivation changes a patching step; patches belong in patches/opentofu/series"
+      else patched;
     opentofuFor = pkgs:
-      pkgs.opentofu.overrideAttrs (previous: {
+      assertPatchOwnership opentofuSeries pkgs.opentofu (pkgs.opentofu.overrideAttrs (previous: {
         version = opentofuVersion;
         src = pkgs.fetchFromGitHub {
           owner = "opentofu";
@@ -58,11 +79,11 @@
         doCheck = true;
         checkPhase = ''
           runHook preCheck
-          # A -run pattern that matches nothing passes, so each regression must be seen passing.
-          go test ./internal/tofu -run '^(${lib.concatStringsSep "|" opentofuRegressions})' -count=1 -v | tee "$TMPDIR/regressions"
-          for name in ${toString opentofuRegressions}; do
-            grep -q "^--- PASS: $name" "$TMPDIR/regressions" || { echo "regression did not pass: $name" >&2; exit 1; }
-          done
+          . ${./tools/opentofu-regressions.sh}
+          regressions_read ${./patches/opentofu/regressions}
+          go test ./internal/tofu -run "$(regressions_pattern)" -count=1 -v >"$TMPDIR/regressions" 2>&1 || { printf '%s\n' "$(<"$TMPDIR/regressions")"; exit 1; }
+          printf '%s\n' "$(<"$TMPDIR/regressions")"
+          regressions_verify "$TMPDIR/regressions"
           runHook postCheck
         '';
         meta =
@@ -70,7 +91,7 @@
           // {
             changelog = "https://github.com/opentofu/opentofu/blob/v${opentofuVersion}/CHANGELOG.md";
           };
-      });
+      }));
 
     # Lints every Cargo target of the workspace for macOS (tools/darwin-check.sh), which no Linux build compiles.
     darwinCheck = pkgs: let
@@ -185,6 +206,21 @@
       // {
         # The patched OpenTofu both Bazel and the deploy shell build: a patch that stops applying or a regression that fails breaks the queue.
         opentofu = opentofuFor pkgs;
+        # The ownership assertion must trip on every way a patch could bypass the series; each case below is evaluated at flake evaluation.
+        opentofu-patch-ownership = let
+          rejects = base: patched: !(builtins.tryEval (assertPatchOwnership ["a.patch" "b.patch"] base patched)).success;
+          base = {patches = ["/x/provider-path-1_12.patch"];};
+          good = {patches = base.patches ++ ["/y/a.patch" "/y/b.patch"];};
+        in
+          assert !(rejects base good);
+          assert rejects base (good // {patches = base.patches ++ ["/y/a.patch" "/y/b.patch" "/y/c.patch"];});
+          assert rejects base (good // {patches = base.patches ++ ["/y/a.patch"];});
+          assert rejects base (good // {patches = base.patches ++ ["/y/b.patch" "/y/a.patch"];});
+          assert rejects base (good // {patches = ["/y/a.patch" "/y/b.patch"];});
+          assert rejects base (good // {postPatch = "patch -p1 < c.patch";});
+          assert rejects base (good // {prePatch = "patch -p1 < c.patch";});
+          assert rejects (base // {patches = base.patches ++ ["/x/other.patch"];}) good;
+            pkgs.runCommand "opentofu-patch-ownership" {} "touch $out";
         controller-oci =
           (import ./infra/container/image.nix {
             inherit pkgs;

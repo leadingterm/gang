@@ -42,6 +42,7 @@ opentofu_compile(
 
 opentofu_regression_test(
     name = "regression_test",
+    checker = "//:tools/opentofu-regressions.sh",
     regressions = "//:patches/opentofu/regressions",
     sdk = _GO_SDK,
     source = "@opentofu_source//:source.tar",
