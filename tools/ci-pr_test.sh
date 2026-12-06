@@ -6,6 +6,14 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/gang-ci-pr-test.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 mkdir -p "$scratch/repo/tools" "$scratch/tmp"
 cp "$script_dir/ci-pr.sh" "$script_dir/ci-targets.sh" "$scratch/repo/tools/"
+mkdir "$scratch/nix"
+cat > "$scratch/nix/nix" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'nix %s\n' "$*" >> "$LOG"
+[[ ${FAIL_DARWIN:-0} != 1 ]]
+SH
+chmod +x "$scratch/nix/nix"
 cat > "$scratch/repo/tools/lint.sh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -46,6 +54,16 @@ SH
 chmod +x "$scratch/repo/tools/lint.sh" "$scratch/bazel"
 export LOG="$scratch/log" BAZEL="$scratch/bazel" TMPDIR="$scratch/tmp"
 script="$scratch/repo/tools/ci-pr.sh"
+export PATH="$scratch/nix:$PATH"
+# The Darwin phase compiles macOS-only code with nothing else: no selector, no Bazel, and its failure fails the phase.
+: > "$LOG"
+"$script" base head darwin
+printf 'nix run .#darwin-check\n' > "$scratch/expected-darwin"
+cmp "$scratch/expected-darwin" "$LOG"
+if FAIL_DARWIN=1 "$script" base head darwin; then
+  echo 'a failing Darwin check was accepted' >&2
+  exit 1
+fi
 export MANIFEST='{"lint":["//bazel/opentofu/runner:runner_clippy_test","//crates/gang-e2e:local_clippy_test","//crates/gang-server:gang_server_clippy_test"],"unit":["//crates/gang-e2e:local_unit_test","//crates/gang-server:gang_server_unit_test"],"build_binary":true}'
 for phase in checks-1 checks-2 checks-3 checks-4 checks-5 checks-fixtures; do
   : > "$LOG"

@@ -288,7 +288,7 @@ jobs:
           prune: 'true'
 
   macos:
-    # RunsOn does not support macOS; public queue CI runs this advisory job.
+    # RunsOn has no macOS runners, so private mirrors skip this job; on a public repository release-validation requires it.
     if: github.event_name == 'merge_group' && !github.event.repository.private
     runs-on: macos-15
     timeout-minutes: 75
@@ -475,8 +475,7 @@ jobs:
           args: --previous-pair ${{ matrix.previous }} --gate 2 --scenario n1-retirement
 
   release-validation:
-    # macOS remains advisory and is not a release prerequisite.
-    needs: [nix-vm, vfs-linux-vm, lint-checks, linux-x86_64-shards, linux-x86_64-bundle, linux-arm64-bundle, linux-arm64-checks, cross-build, e2e-gate-1-shards, e2e-gate-2-shards, e2e-published-upgrades]
+    needs: [nix-vm, vfs-linux-vm, lint-checks, linux-x86_64-shards, linux-x86_64-bundle, linux-arm64-bundle, linux-arm64-checks, cross-build, macos, e2e-gate-1-shards, e2e-gate-2-shards, e2e-published-upgrades]
     if: always() && github.event_name == 'merge_group'
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -485,12 +484,16 @@ jobs:
         shell: bash
         env:
           NEEDS_RESULTS: ${{ join(needs.*.result, ' ') }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+          PRIVATE: ${{ github.event.repository.private }}
         run: |
+          # macOS is required wherever it can run. A private mirror has no macOS runner, so only there is the job skipped.
+          required=success wanted=12
+          if [[ $PRIVATE == true ]]; then required=skipped wanted=11; fi
+          test "$MACOS_RESULT" = "$required"
           read -r -a results <<< "$NEEDS_RESULTS"
-          test "${#results[@]}" -eq 11
-          for result in "${results[@]}"; do
-            test "$result" = success
-          done
+          test "${#results[@]}" -eq 12
+          test "$(printf '%s\n' "${results[@]}" | grep -cx success)" -eq "$wanted"
 
   readiness:
     name: ${{ matrix.check }}

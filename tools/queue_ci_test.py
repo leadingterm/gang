@@ -154,44 +154,14 @@ class QueueCiTest(unittest.TestCase):
         with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, "linux-x86_64-bundle.*gang-upgrade-fixture"):
             self.select_release()
 
-    def test_release_waits_for_macos_even_if_artifact_exists(self):
+    def test_release_rejects_unsuccessful_macos_even_if_artifact_exists(self):
         macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
-        macos.update(status="in_progress", conclusion=None)
-        with patch.object(queue_ci.time, "sleep", side_effect=lambda _: macos.update(status="completed", conclusion="success")) as wait:
-            self.assertEqual(self.select_release().artifact_ids, (1, 2, 12, 13))
-            wait.assert_called_once_with(queue_ci.MACOS_POLL_SECONDS)
-
-    def test_changed_required_check_is_named_after_macos_wait(self):
-        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
-        cross = next(job for job in self.api.jobs[1] if job["name"] == "cross")
-        macos.update(status="in_progress", conclusion=None)
-
-        def finish_jobs(_):
-            macos.update(status="completed", conclusion="success")
-            cross["conclusion"] = "failure"
-
-        with patch.object(queue_ci.time, "sleep", side_effect=finish_jobs):
-            with self.assertRaises(queue_ci.ReleaseQualificationError) as error:
-                self.select_release()
-            self.assertEqual(error.exception.job, "cross")
-
-    def test_release_rejects_failed_macos_even_if_artifact_exists(self):
-        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
-        for conclusion in ("failure", "cancelled", "skipped", "timed_out"):
-            with self.subTest(conclusion=conclusion):
-                macos["conclusion"] = conclusion
-                with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, f"macos.*{conclusion}"):
+        for status, conclusion in (("completed", "failure"), ("completed", "cancelled"), ("completed", "skipped"),
+                                   ("completed", "timed_out"), ("in_progress", None), ("queued", None)):
+            with self.subTest(status=status, conclusion=conclusion):
+                macos.update(status=status, conclusion=conclusion)
+                with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, f"macos.*did not succeed.*{status}"):
                     self.select_release()
-
-    def test_release_wait_is_bounded(self):
-        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
-        macos.update(status="queued", conclusion=None)
-        with (patch.object(queue_ci.time, "monotonic", side_effect=[0, 0, 10]),
-              patch.object(queue_ci, "MACOS_WAIT_SECONDS", 10),
-              patch.object(queue_ci.time, "sleep") as wait):
-            with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, "macos.*timed out"):
-                self.select_release()
-            wait.assert_called_once_with(10)
 
     def test_artifact_validation(self):
         original = copy.deepcopy(self.api.artifacts[1])

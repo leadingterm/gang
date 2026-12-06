@@ -6,7 +6,6 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 import re
 import sys
-import time
 from pathlib import Path
 
 from github_api import GitHubApi, GitHubApiError
@@ -22,8 +21,6 @@ RELEASE_ASSETS = {
     DARWIN: MACOS_JOB,
     "gang-upgrade-fixture": "linux-x86_64-bundle",
 }
-MACOS_WAIT_SECONDS = 80 * 60
-MACOS_POLL_SECONDS = 30
 X86_WORKING = tuple(f"bazel-working-set-x86-{n}" for n in (1, 2, 3, 4, "lint"))
 ARM_WORKING = tuple(f"bazel-working-set-arm64-{name}" for name in ("checks", "cross"))
 X86_OPT = "bazel-working-set-x86-bundle"
@@ -97,27 +94,14 @@ def unsuccessful_checks(jobs: list) -> tuple[str, ...]:
     return tuple(name for name, values in relevant.items() if values != [("completed", "success")])
 
 
-def wait_for_macos(api: GitHubApi, route: str, run_id: int, jobs: list) -> None:
-    deadline = time.monotonic() + MACOS_WAIT_SECONDS
-    while True:
-        matches = [job for job in map(mapping, jobs) if job.get("name") == MACOS_JOB]
-        if len(matches) != 1:
-            raise ReleaseQualificationError(run_id, MACOS_JOB, "expected exactly one job")
-        job = matches[0]
-        status, conclusion = job.get("status"), job.get("conclusion")
-        if status == "completed" and conclusion == "success":
-            if failed := unsuccessful_checks(jobs):
-                raise ReleaseQualificationError(run_id, failed[0], "required checks changed while waiting for macos")
-            return
-        if status not in ("queued", "in_progress", "waiting", "requested", "pending") or conclusion is not None:
-            raise ReleaseQualificationError(run_id, MACOS_JOB, f"did not succeed (status={status!r}, conclusion={conclusion!r})")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ReleaseQualificationError(run_id, MACOS_JOB, "timed out waiting for success")
-        time.sleep(min(MACOS_POLL_SECONDS, remaining))
-        if time.monotonic() >= deadline:
-            raise ReleaseQualificationError(run_id, MACOS_JOB, "timed out waiting for success")
-        jobs = page_items(api, route, "jobs")
+def require_macos(run_id: int, jobs: list) -> None:
+    """The queue requires macOS through release-validation, so a qualified run holds exactly one successful job."""
+    matches = [job for job in map(mapping, jobs) if job.get("name") == MACOS_JOB]
+    if len(matches) != 1:
+        raise ReleaseQualificationError(run_id, MACOS_JOB, "expected exactly one job")
+    status, conclusion = matches[0].get("status"), matches[0].get("conclusion")
+    if (status, conclusion) != ("completed", "success"):
+        raise ReleaseQualificationError(run_id, MACOS_JOB, f"did not succeed (status={status!r}, conclusion={conclusion!r})")
 
 
 def qualified_candidates(api: GitHubApi, sha: str) -> Iterator[tuple[int, str, str, list]]:
@@ -184,8 +168,8 @@ def select_release_run(api: GitHubApi, sha: str) -> ReleaseRun:
     candidate = next(qualified_candidates(api, sha), None)
     if candidate is None:
         raise ValueError("no qualified merge-queue CI run for commit")
-    run_id, tree, route, jobs = candidate
-    wait_for_macos(api, route, run_id, jobs)
+    run_id, tree, _, jobs = candidate
+    require_macos(run_id, jobs)
     found = artifact_ids(api, run_id, RELEASE_ASSETS)
     for name, job in RELEASE_ASSETS.items():
         if len(found[name]) != 1:
