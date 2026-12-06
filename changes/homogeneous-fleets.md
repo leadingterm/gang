@@ -5,8 +5,9 @@
 
 ### Changed
 
-- Admission, and the refit of queued actions from new history, narrow an action's candidate fleets to those whose usable memory holds its learned memory (ADR-70).
-  A kill peak counts as needing more than the memory it was killed at. When no fleet holds the demand, every candidate stays and the reservation is clamped at the largest usable ceiling: learned demand never refuses or fails an action.
+- Admission, and the refit of queued actions from new history, narrow an action's candidate fleets to those that may hold its learned memory (ADR-70): fleets whose observed usable memory holds it, plus fleets still sized by their estimate.
+  A kill peak counts as needing more than the memory it was killed at. When no fleet may hold the demand, every candidate stays and the reservation is clamped at the largest usable ceiling: learned demand never refuses or fails an action.
+- A change in fleet capacity, such as workers registering smaller than the estimate after a restart, refits and re-narrows queued and requeued actions, so they place on the capacity now observed.
 
 ### Upgrade notes
 
