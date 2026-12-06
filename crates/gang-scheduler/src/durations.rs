@@ -969,7 +969,7 @@ mod tests {
         let mut corrupt = records.clone();
         let text = std::str::from_utf8(&corrupt[1].body)
             .expect("valid utf8")
-            .replace("\"sampler_generation\":2", "\"sampler_generation\":999");
+            .replace("\"sampler_generation\":3", "\"sampler_generation\":999");
         corrupt[1].body = text.into_bytes();
         restored.restore(at(3), &corrupt);
         assert_eq!(restored.expected("", "new", at(3)), None);
@@ -996,13 +996,13 @@ mod tests {
         }
 
         let expected_mnemonic = concat!(
-            r#"{"version":1,"sampler_generation":2,"window_ms":86400000,"#,
+            r#"{"version":1,"sampler_generation":3,"window_ms":86400000,"#,
             r#""key":{"Mnemonic":"Rust/c\r"},"#,
             r#""entry":{"period":0,"current":{"sum_ms":42,"count":1},"#,
             r#""previous":{"sum_ms":0,"count":0},"last_seen_ms":1000}}"#,
         );
         let expected_target = concat!(
-            r#"{"version":1,"sampler_generation":2,"window_ms":86400000,"#,
+            r#"{"version":1,"sampler_generation":3,"window_ms":86400000,"#,
             r#""key":{"Target":{"mnemonic":"Rust/c\r","target":"//pkg:a\"b\\c\n\t\u0001é"}},"#,
             r#""entry":{"period":0,"current":{"sum_ms":42,"count":1},"#,
             r#""previous":{"sum_ms":0,"count":0},"last_seen_ms":1000}}"#,
@@ -1016,7 +1016,7 @@ mod tests {
             r#" { "entry" : { "last_seen_ms": 1000, "previous": {"count":0,"sum_ms":0}, "#,
             r#""current": {"count":1,"sum_ms":42}, "period":0 }, "#,
             r#""window_ms": 86400000, "key": {"Mnemonic": "Rust\/c\r"}, "#,
-            r#""sampler_generation": 2, "version": 1 } "#,
+            r#""sampler_generation": 3, "version": 1 } "#,
         )
         .as_bytes()
         .to_vec();

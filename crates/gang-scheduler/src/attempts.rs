@@ -176,7 +176,9 @@ pub struct AttemptUsage {
     pub peak_disk: Option<Bytes>,
     /// Cumulative CPU time consumed by the action's processes.
     pub cpu_time: Duration,
-    /// Peak smoothed interval CPU burn in millicores, if sampled.
+    /// Maximum mean CPU burn in millicores over any trailing sustained window of the attempt
+    /// (the whole run while it is shorter than the window), if sampled. Learned alongside the
+    /// lifetime average, whichever is larger.
     pub peak_window_cpu_millicores: Option<u64>,
     /// Wall-clock execution duration on the worker.
     pub wall_time: Duration,
@@ -1618,7 +1620,7 @@ fn record_executed_observation(
         sketch_key,
         &Observation {
             peak_memory_kb: peak_memory_kb.unwrap_or(0),
-            cpu_millicores: average_cpu_millicores(report.usage.cpu_time, report.usage.wall_time),
+            cpu_millicores: sustained_cpu_millicores(&report.usage),
             peak_disk_kb: peak_disk_kb.unwrap_or(0),
             killed_peak_memory_kb,
             killed_peak_disk_kb,
@@ -1806,6 +1808,16 @@ fn finish_completion_failure(
             operation: attempt.operation,
             failure,
         },
+    }
+}
+
+/// The CPU statistic an attempt contributes to learned history: its worker-measured sustained
+/// peak window, or its lifetime average when that is larger or no window was measured.
+fn sustained_cpu_millicores(usage: &AttemptUsage) -> Option<u64> {
+    let average = average_cpu_millicores(usage.cpu_time, usage.wall_time);
+    match (average, usage.peak_window_cpu_millicores) {
+        (Some(average), Some(peak)) => Some(average.max(peak)),
+        (average, peak) => average.or(peak),
     }
 }
 
@@ -2732,6 +2744,71 @@ mod tests {
         let mut rate_rows = Vec::new();
         env.rates.snapshot_into(&mut rate_rows);
         assert_eq!(rate_rows.len(), 1);
+    }
+
+    /// Learned CPU reservation after one executed attempt with the given CPU readings.
+    fn learned_cpu_millicores(
+        cpu_time: Duration,
+        wall_time: Duration,
+        peak_window_cpu_millicores: Option<u64>,
+    ) -> u64 {
+        let mut env = setup_env();
+        let res = ActionResources {
+            cpu_millicores: 2_000,
+            memory: Bytes::gib(4),
+            disk: Bytes::gib(8),
+        };
+        let (op, profile) = admit_test_op(&mut env.ops, &mut env.queue, "operations/op1", 100, res);
+        let assigned =
+            place_operation(op, &mut env.ops, &mut env.queue, &mut env.workers).expect("place");
+        let aid = AttemptId::from_random_bytes([2; 16]);
+        env.attempts
+            .dispatch(
+                assigned,
+                aid.clone(),
+                now(2),
+                Duration::from_secs(10),
+                Duration::from_mins(10),
+            )
+            .expect("dispatch");
+        env.attempts.on_accept(&aid, now(3), &env.ops);
+        let _ = env.attempts.on_executed(
+            &ExecutedReport {
+                attempt_id: &aid,
+                now: now(10),
+                usage: AttemptUsage {
+                    cpu_time,
+                    peak_window_cpu_millicores,
+                    wall_time,
+                    ..normal_usage()
+                },
+                kill: None,
+                side_channel_memory_failure: false,
+                deadline_exceeded: false,
+                profile: &profile,
+            },
+            &env.actions,
+            &env.cap,
+            &mut env.sk,
+            &mut env.ops,
+            &mut env.queue,
+            &mut env.workers,
+        );
+        let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
+        let entry = env.sk.lookup(&key, 11).expect("learned entry");
+        env.sk.shape(&entry).cpu_count
+    }
+
+    #[test]
+    fn learned_cpu_is_the_larger_of_sustained_peak_and_lifetime_average() {
+        let (cpu, wall) = (Duration::from_secs(1), Duration::from_secs(4));
+        // 250m average hiding an 8-core sustained phase: the peak window is learned (+20%).
+        assert_eq!(learned_cpu_millicores(cpu, wall, Some(8_000)), 9_600);
+        // No sustained reading: the 250m lifetime average is learned.
+        assert_eq!(learned_cpu_millicores(cpu, wall, None), 300);
+        // A sustained reading below the lifetime average never lowers it.
+        let (cpu, wall) = (Duration::from_secs(4), Duration::from_secs(4));
+        assert_eq!(learned_cpu_millicores(cpu, wall, Some(500)), 1_200);
     }
 
     #[test]

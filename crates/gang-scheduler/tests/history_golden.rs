@@ -1,5 +1,5 @@
-//! Golden-fixture tests proving byte-for-byte parity with the `NativeLink` v1 learned-history
-//! wire format, `SHA-256` keys, and shaped resource/duration reservations.
+//! Golden-fixture tests pinning the learned-history wire format, `SHA-256` keys, and shaped
+//! resource/duration reservations.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
@@ -19,14 +19,14 @@ const TARGET_RESOURCE_ID: [u8; 32] = [
 ];
 
 const TARGET_RESOURCE_BODY: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 3, 2, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
+    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 4, 3, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
     0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 47, 47, 97, 112, 112, 58, 98, 105, 110, 1, 10, 0, 0, 0, 67, 112,
-    112, 67, 111, 109, 112, 105, 108, 101, 2, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+    112, 67, 111, 109, 112, 105, 108, 101, 2, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 5, 1, 0, 0,
     0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 48, 117, 0, 0, 0, 0, 0, 0, 244, 1, 0, 0, 0, 0, 0,
-    0, 0, 8, 0, 0, 0, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1,
-    0, 0, 0, 0, 0, 0, 0, 115, 87, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0,
-    0, 64, 156, 0, 0, 0, 0, 0, 0, 128, 81, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 8, 0, 0, 0, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+    1, 0, 0, 0, 0, 0, 0, 0, 115, 87, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0,
+    0, 0, 64, 156, 0, 0, 0, 0, 0, 0, 128, 81, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 const COMMAND_RESOURCE_ID: [u8; 32] = [
@@ -35,13 +35,13 @@ const COMMAND_RESOURCE_ID: [u8; 32] = [
 ];
 
 const COMMAND_RESOURCE_BODY: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 3, 2, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
+    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 4, 3, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
     0, 0, 0, 0, 0, 2, 11, 0, 0, 0, 100, 101, 97, 100, 98, 101, 101, 102, 47, 54, 52, 1, 0, 0, 0, 1,
-    5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 115, 87,
-    0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 115,
+    87, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0,
-    0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+    0, 0, 0, 0, 0,
 ];
 
 const TARGET_DURATION_ID: [u8; 32] = [
@@ -49,7 +49,7 @@ const TARGET_DURATION_ID: [u8; 32] = [
     232, 90, 224, 3, 223, 92, 156, 195, 139, 31, 147, 217,
 ];
 
-const TARGET_DURATION_BODY: &[u8] = br#"{"version":1,"sampler_generation":2,"window_ms":172800000,"key":{"Target":{"mnemonic":"CppCompile","target":"//app:bin"}},"entry":{"period":2,"current":{"sum_ms":1200,"count":1},"previous":{"sum_ms":0,"count":0},"last_seen_ms":172800000}}"#;
+const TARGET_DURATION_BODY: &[u8] = br#"{"version":1,"sampler_generation":3,"window_ms":172800000,"key":{"Target":{"mnemonic":"CppCompile","target":"//app:bin"}},"entry":{"period":2,"current":{"sum_ms":1200,"count":1},"previous":{"sum_ms":0,"count":0},"last_seen_ms":172800000}}"#;
 
 fn make_histories(percentile: u8) -> Histories {
     let window = HistoryWindow::from_units(2);
@@ -137,7 +137,7 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
     assert_eq!(
         median.resource().shape(&target_entry),
         Shaped {
-            cpu_count: 1_200,
+            cpu_count: 713,
             memory_kb: 48_000,
             disk_kb: 2_458,
             class: None,
