@@ -85,6 +85,9 @@ jobs:
     needs: [dependencies]
     runs-on: *preflight-runner
     timeout-minutes: 30
+    outputs:
+      # Whether a changed file reaches the e2e harness; the e2e jobs below run only then (tools/ci_pr_targets.py).
+      e2e: ${{ steps.binary-preflight.outputs.e2e }}
     steps:
       - &preflight-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,6 +110,7 @@ jobs:
         if: env.BAZEL_BASELINE_KEY == ''
         run: tools/ci-seeds.sh restore aws-common aws-ec2 aws-storage
       - name: Run binary preflight
+        id: binary-preflight
         timeout-minutes: 24
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -173,6 +177,50 @@ jobs:
           timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh "$BASE" "$HEAD" "$PHASE"
           printf 'PR preflight %s passed. Full platform and E2E coverage runs in the merge queue.\n' "$PHASE" >> "$GITHUB_STEP_SUMMARY"
 
+  # The harness bundle the e2e scenarios run on, built optimized from the trusted optimized baseline exactly as the merge queue builds
+  # it: the scenarios' timing and takeover bounds hold for that build, and the fastbuild one fails controller-loss (run 47860771944).
+  e2e-bundle:
+    if: github.event_name == 'pull_request' && needs.binary.outputs.e2e == 'true'
+    needs: [binary]
+    runs-on: *preflight-runner
+    timeout-minutes: 45
+    steps:
+      - *preflight-checkout
+      - uses: ./.github/actions/setup-nix
+      - uses: ./.github/actions/setup-bazel
+        with:
+          cache-job: linux-x86_64
+          compilation-mode: opt
+          restore-only: 'true'
+      - name: Build the e2e harness bundle
+        timeout-minutes: 40
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.sha }}
+        run: timeout --signal=INT --kill-after=30s 39m tools/ci-pr.sh "$BASE" "$HEAD" e2e-bundle
+      - uses: ./.github/actions/e2e-harness
+
+  e2e-gate-1-shards:
+    if: github.event_name == 'pull_request'
+    needs: [e2e-bundle]
+    uses: ./.github/workflows/e2e.yml
+    with:
+      gate: gate-1
+
+  e2e-gate-2-shards:
+    if: github.event_name == 'pull_request'
+    needs: [e2e-bundle]
+    uses: ./.github/workflows/e2e.yml
+    with:
+      gate: gate-2
+
+  e2e-published-upgrades:
+    if: github.event_name == 'pull_request'
+    needs: [e2e-bundle]
+    uses: ./.github/workflows/e2e.yml
+    with:
+      gate: published-upgrades
+
   # Cross-checks the macOS-only cfg code on Linux. It needs neither the gang binary nor a Bazel seed, so it starts with the first jobs.
   darwin:
     if: github.event_name == 'pull_request'
@@ -190,7 +238,7 @@ jobs:
 
   readiness:
     name: ${{ matrix.check }}
-    needs: [preflight, darwin]
+    needs: [binary, preflight, darwin, e2e-bundle, e2e-gate-1-shards, e2e-gate-2-shards, e2e-published-upgrades]
     if: always() && github.event_name == 'pull_request'
     strategy:
       fail-fast: false
@@ -199,8 +247,29 @@ jobs:
     runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
-      - name: Require PR preflight
+      - name: Require PR preflight and the e2e scenarios it selected
         shell: bash
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: test "$RESULTS" = "success success"
+          CHECK: ${{ matrix.check }}
+          PREFLIGHT: ${{ needs.preflight.result }}
+          DARWIN: ${{ needs.darwin.result }}
+          E2E_SELECTED: ${{ needs.binary.outputs.e2e }}
+          BUNDLE: ${{ needs.e2e-bundle.result }}
+          GATE_1: ${{ needs.e2e-gate-1-shards.result }}
+          GATE_2: ${{ needs.e2e-gate-2-shards.result }}
+          UPGRADES: ${{ needs.e2e-published-upgrades.result }}
+        run: |
+          # A gate that was skipped without a decision to skip it is a failure, never a pass.
+          test "$PREFLIGHT" = success
+          test "$DARWIN" = success
+          case $CHECK in
+            e2e-gate-1) results=("$BUNDLE" "$GATE_1") ;;
+            e2e-gate-2) results=("$BUNDLE" "$GATE_2" "$UPGRADES") ;;
+            *) exit 0 ;;
+          esac
+          case $E2E_SELECTED in
+            true) wanted=success ;;
+            false) wanted=skipped ;;
+            *) exit 1 ;;
+          esac
+          for result in "${results[@]}"; do test "$result" = "$wanted"; done

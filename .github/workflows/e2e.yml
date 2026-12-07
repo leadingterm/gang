@@ -1,0 +1,72 @@
+name: E2E gates
+
+# The e2e scenario jobs, defined once. The merge queue (ci.yml) calls them on the optimized bundle it built, and a pull
+# request (pr.yml) calls them on the bundle it built when the change reaches the e2e harness, so a PR runs the scenarios
+# that could eject it from the queue. Both callers upload the harness as the artifact e2e-harness-x86_64 first.
+on:
+  workflow_call:
+    inputs:
+      gate:
+        description: gate-1, gate-2 or published-upgrades
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  gate-1:
+    if: inputs.gate == 'gate-1'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
+    # The script bounds the gate itself; this timeout is only an outer backstop.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - uses: ./.github/actions/run-e2e
+        with:
+          args: --gate 1 --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+  gate-2:
+    if: inputs.gate == 'gate-2'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - uses: ./.github/actions/run-e2e
+        with:
+          args: --gate 2 --additions --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+  published-upgrades:
+    if: inputs.gate == 'published-upgrades'
+    strategy:
+      fail-fast: false
+      matrix:
+        previous: [n1]
+    runs-on: ${{ github.event.repository.private && format('runs-on={0}/runner=4cpu-linux-x64/ram=16/image=ubuntu24-full-x64', github.run_id) || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix
+      - uses: ./.github/actions/run-e2e
+        with:
+          args: --previous-pair ${{ matrix.previous }} --gate 2 --scenario n1-retirement

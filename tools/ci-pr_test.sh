@@ -64,7 +64,7 @@ if FAIL_DARWIN=1 "$script" base head darwin; then
   echo 'a failing Darwin check was accepted' >&2
   exit 1
 fi
-export MANIFEST='{"lint":["//bazel/opentofu/runner:runner_clippy_test","//crates/gang-e2e:local_clippy_test","//crates/gang-server:gang_server_clippy_test"],"tests":["//crates/gang-e2e:local_unit_test","//crates/gang-server:gang_server_unit_test"],"build_binary":true}'
+export MANIFEST='{"lint":["//bazel/opentofu/runner:runner_clippy_test","//crates/gang-e2e:local_clippy_test","//crates/gang-server:gang_server_clippy_test"],"tests":["//crates/gang-e2e:local_unit_test","//crates/gang-server:gang_server_unit_test"],"build_binary":true,"e2e":false,"e2e_reason":"no changed file reaches //crates/gang-e2e:bundle"}'
 for phase in checks-1 checks-2 checks-3 checks-4 checks-5 checks-fixtures-1 checks-fixtures-2; do
   : > "$LOG"
   "$script" base head "$phase"
@@ -94,7 +94,7 @@ cmp "$scratch/expected-checks-4" "$scratch/checks-4"
 cmp "$scratch/expected-checks-1" "$scratch/checks-1"
 test ! -s "$scratch/checks-5"
 # OpenTofu contracts need the toolchain seed that only the fixtures phases install.
-MANIFEST='{"lint":["//crates/gang-server:gang_server_clippy_test"],"tests":["//infra/terraform/environments/example:example_contract","//infra/terraform/modules/deployment:deployment_contract"],"build_binary":false}'
+MANIFEST='{"lint":["//crates/gang-server:gang_server_clippy_test"],"tests":["//infra/terraform/environments/example:example_contract","//infra/terraform/modules/deployment:deployment_contract"],"build_binary":false,"e2e":false,"e2e_reason":"no changed file reaches //crates/gang-e2e:bundle"}'
 for phase in checks-{1..5} checks-fixtures-{1,2}; do
   : > "$LOG"
   "$script" base head "$phase"
@@ -108,14 +108,14 @@ printf '%s\n' //infra/terraform/modules/deployment:deployment_contract > "$scrat
 cmp "$scratch/expected-infra-1" "$scratch/infra-checks-fixtures-1"
 cmp "$scratch/expected-infra-2" "$scratch/infra-checks-fixtures-2"
 for phase in checks-{1..5}; do test ! -s "$scratch/infra-$phase"; done
-MANIFEST='{"lint":["//crates/gang-engine:gang_engine_clippy_test"],"tests":["//crates/gang-engine:gang_engine_unit_test"],"build_binary":true}'
+MANIFEST='{"lint":["//crates/gang-engine:gang_engine_clippy_test"],"tests":["//crates/gang-engine:gang_engine_unit_test"],"build_binary":true,"e2e":false,"e2e_reason":"no changed file reaches //crates/gang-e2e:bundle"}'
 : > "$LOG"
 for phase in checks-{1..5} checks-fixtures-{1,2}; do "$script" base head "$phase"; done
 printf '%s\n' '//crates/gang-engine:gang_engine_clippy_test' '//crates/gang-engine:gang_engine_unit_test' > "$scratch/expected-moved"
 awk '/^\/\// { print }' "$LOG" | LC_ALL=C sort > "$scratch/moved"
 cmp "$scratch/expected-moved" "$scratch/moved"
 : > "$LOG"
-export MANIFEST='{"lint":["//crate:crate_clippy_test","//crate:crate_rustfmt_test"],"tests":["//crate:crate_unit_test"],"build_binary":true}'
+export MANIFEST='{"lint":["//crate:crate_clippy_test","//crate:crate_rustfmt_test"],"tests":["//crate:crate_unit_test"],"build_binary":true,"e2e":false,"e2e_reason":"no changed file reaches //crates/gang-e2e:bundle"}'
 "$script" base head portable
 "$script" base head binary
 GANG_CI_EXECUTION_LOG="$scratch/build.zst" "$script" base head binary
@@ -143,7 +143,7 @@ selector base head
 EOF
 cmp "$scratch/expected" "$LOG"
 : > "$LOG"
-export MANIFEST='{"lint":["//:root_clippy_test"],"tests":[],"build_binary":false}'
+export MANIFEST='{"lint":["//:root_clippy_test"],"tests":[],"build_binary":false,"e2e":false,"e2e_reason":"no changed file reaches //crates/gang-e2e:bundle"}'
 "$script" base head binary
 "$script" base head checks-1
 cat > "$scratch/expected" <<'EOF'
@@ -154,6 +154,25 @@ bazel test
 EOF
 cmp "$scratch/expected" "$LOG"
 
+# The binary phase says whether the e2e scenarios run and why, in the job output and the step summary.
+for case in 'true|a changed file reaches //crates/gang-e2e:bundle' 'false|documentation only: no changed file reaches the e2e harness'; do
+  run=${case%%|*} reason=${case#*|}
+  : > "$LOG"
+  output="$scratch/github-output" summary="$scratch/github-summary"
+  : > "$output"; : > "$summary"
+  MANIFEST="{\"lint\":[\"//:root_clippy_test\"],\"tests\":[],\"build_binary\":false,\"e2e\":$run,\"e2e_reason\":\"$reason\"}" \
+    GITHUB_OUTPUT="$output" GITHUB_STEP_SUMMARY="$summary" "$script" base head binary
+  [[ $(<"$output") == "e2e=$run" ]] || { echo "binary phase output was $(<"$output"), not e2e=$run" >&2; exit 1; }
+  grep -qF -- "$reason" "$summary" || { echo "the step summary does not state the reason: $reason" >&2; exit 1; }
+  if [[ $run == false ]]; then
+    grep -q 'skipped' "$summary" || { echo 'a skip must say that it is a skip' >&2; exit 1; }
+  fi
+done
+# The e2e bundle phase builds the harness bundle and nothing else.
+: > "$LOG"
+"$script" base head e2e-bundle
+printf 'bazel build\n' > "$scratch/expected"
+cmp "$scratch/expected" "$LOG"
 while IFS= read -r manifest; do
   : > "$LOG"
   if env MANIFEST="$manifest" "$script" base head checks-1; then
@@ -172,9 +191,15 @@ done <<'EOF'
 {"lint":[1],"tests":[],"build_binary":false}
 {"lint":["//pkg:ok"],"tests":[],"build_binary":"false"}
 {"lint":["//pkg:ok"],"tests":"//pkg:ok","build_binary":false}
+{"lint":["//pkg:ok"],"tests":[],"build_binary":false}
+{"lint":["//pkg:ok"],"tests":[],"build_binary":false,"e2e":"true","e2e_reason":"x"}
+{"lint":["//pkg:ok"],"tests":[],"build_binary":false,"e2e":true}
+{"lint":["//pkg:ok"],"tests":[],"build_binary":false,"e2e":true,"e2e_reason":""}
+{"lint":["//pkg:ok"],"tests":[],"build_binary":false,"e2e":true,"e2e_reason":"x\n::set-output name=e2e::false"}
+{"lint":["//pkg:ok"],"tests":[],"build_binary":false,"e2e":true,"e2e_reason":5}
 not json
 EOF
-export MANIFEST='{"lint":["//:root_clippy_test"],"tests":[],"build_binary":true}'
+export MANIFEST='{"lint":["//:root_clippy_test"],"tests":[],"build_binary":true,"e2e":false,"e2e_reason":"no changed file reaches //crates/gang-e2e:bundle"}'
 for phase_failure in 'portable FAIL_LINT' 'portable FAIL_PROBE' 'binary FAIL_SELECTOR' 'binary FAIL_BAZEL' 'checks-1 FAIL_BAZEL'; do
   read -r phase failure <<<"$phase_failure"
   : > "$LOG"
@@ -183,7 +208,7 @@ for phase_failure in 'portable FAIL_LINT' 'portable FAIL_PROBE' 'binary FAIL_SEL
     exit 1
   fi
 done
-for bad_phase in '' checks-0 checks-6; do
+for bad_phase in '' checks-0 checks-6 e2e; do
   if "$script" base head "$bad_phase"; then
     echo "Invalid preflight phase was accepted: $bad_phase" >&2
     exit 1

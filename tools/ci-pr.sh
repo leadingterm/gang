@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if (( $# != 3 )); then
-  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|darwin|binary|checks-{1,2,3,4,5}|checks-fixtures-{1,2}' >&2
+  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|darwin|binary|e2e-bundle|checks-{1,2,3,4,5}|checks-fixtures-{1,2}' >&2
   exit 2
 fi
 phase=$3
@@ -16,6 +16,10 @@ case $phase in
     # Compiles the macOS-only cfg code that no Linux build reaches, as the queue's darwin-check job does.
     exec nix run .#darwin-check
     ;;
+  e2e-bundle)
+    # The harness bundle that the e2e scenarios of .github/workflows/e2e.yml run on; the binary phase decided that they run.
+    exec "${BAZEL:-bazel}" build //crates/gang-e2e:bundle
+    ;;
   binary | checks-[1-5] | checks-fixtures-[12]) ;;
   *) echo "Invalid PR preflight phase: $phase" >&2; exit 2 ;;
 esac
@@ -25,7 +29,7 @@ trap 'rm -rf "$scratch"' EXIT
 
 python3 tools/ci_pr_targets.py "$1" "$2" > "$scratch/manifest.json"
 # Parse data, never shell code; validate the entire manifest before invoking Bazel.
-python3 - "$scratch/manifest.json" "$scratch/lint" "$scratch/tests" "$scratch/build" <<'PY'
+python3 - "$scratch/manifest.json" "$scratch/lint" "$scratch/tests" "$scratch/build" "$scratch/e2e" "$scratch/e2e-reason" <<'PY'
 import json
 import re
 import sys
@@ -43,11 +47,18 @@ def object_without_duplicates(pairs):
 
 with open(sys.argv[1], encoding="utf-8") as stream:
     manifest = json.load(stream, object_pairs_hook=object_without_duplicates)
-if not isinstance(manifest, dict) or set(manifest) != {"lint", "tests", "build_binary"}:
-    raise ValueError("manifest must contain lint, tests and build_binary")
+if not isinstance(manifest, dict) or set(manifest) != {"lint", "tests", "build_binary", "e2e", "e2e_reason"}:
+    raise ValueError("manifest must contain lint, tests, build_binary, e2e and e2e_reason")
 if not isinstance(manifest["build_binary"], bool):
     raise ValueError("invalid build_binary")
+if not isinstance(manifest["e2e"], bool):
+    raise ValueError("invalid e2e")
+reason = manifest["e2e_reason"]
+if not isinstance(reason, str) or not re.fullmatch(r"[A-Za-z0-9 :/.,_-]{1,200}", reason):
+    raise ValueError("invalid e2e_reason")
 Path(sys.argv[4]).write_text("1" if manifest["build_binary"] else "0", encoding="utf-8")
+Path(sys.argv[5]).write_text("true" if manifest["e2e"] else "false", encoding="utf-8")
+Path(sys.argv[6]).write_text(reason, encoding="utf-8")
 label_pattern = re.compile(r"(?:@@?[A-Za-z0-9._+~-]+)?//([A-Za-z0-9._+/-]*):([A-Za-z0-9._+@=-]+(?:/[A-Za-z0-9._+@=-]+)*)")
 for key in ("lint", "tests"):
     labels = manifest[key]
@@ -64,6 +75,15 @@ PY
 
 bazel=${BAZEL:-bazel}
 if [[ $phase == binary ]]; then
+  # The e2e scenarios are a separate set of jobs: say here whether they run and why, so a skip is never silent.
+  e2e=$(<"$scratch/e2e")
+  e2e_reason=$(<"$scratch/e2e-reason")
+  printf 'e2e=%s\n' "$e2e" >> "${GITHUB_OUTPUT:-/dev/null}"
+  if [[ $e2e == true ]]; then
+    printf 'E2E scenarios: run (%s).\n' "$e2e_reason" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+  else
+    printf 'E2E scenarios: skipped (%s). The merge queue still runs them.\n' "$e2e_reason" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+  fi
   if [[ $(<"$scratch/build") == 1 ]]; then
     log_args=()
     if [[ -n ${GANG_CI_EXECUTION_LOG:-} ]]; then log_args+=(--execution_log_compact_file="$GANG_CI_EXECUTION_LOG"); fi

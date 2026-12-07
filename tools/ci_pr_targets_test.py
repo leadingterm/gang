@@ -45,6 +45,10 @@ class SelectorTest(unittest.TestCase):
         self.git("config", "user.name", "Fixture")
         self.put("BUILD.bazel", 'filegroup(name = "gang", srcs = ["//shared:lib", "gang-only.txt"])\n')
         self.put("gang-only.txt", "binary input\n")
+        self.put("crates/gang-e2e/BUILD.bazel", '''# Stands for the harness bundle, which the e2e scenarios run on.
+filegroup(name = "bundle", srcs = ["//shared:lib", "harness-only.txt"])
+''')
+        self.put("crates/gang-e2e/harness-only.txt", "harness\n")
         self.put("infra/BUILD.bazel", 'exports_files(["settings.tf"])\n')
         self.put("infra/settings.tf", "infra\n")
         self.put("bazel/BUILD.bazel", 'exports_files(["modules.lock.json"])\n')
@@ -169,6 +173,8 @@ fixture_test(name = "other_clippy_test")
         self.assert_lint(manifest)
         self.assertEqual(manifest["tests"], self.ALL_TESTS)
         self.assertTrue(manifest["build_binary"])
+        self.assertTrue(manifest["e2e"], "an unattributable change must run the e2e scenarios")
+        self.assertIn("cannot be attributed", manifest["e2e_reason"])
 
     def test_shared_source_reaches_downstream_tests_of_every_kind_and_visible_manual_child(self):
         self.put("shared/src/lib.rs", "changed\n")
@@ -178,6 +184,28 @@ fixture_test(name = "other_clippy_test")
             "//app:app_doc_test", "//app:app_integration_test", "//app:app_unit_test", "//app:manual_unit_test",
         ])
         self.assertTrue(manifest["build_binary"])
+
+    def test_a_change_that_reaches_the_e2e_harness_runs_the_e2e_scenarios(self):
+        self.put("shared/src/lib.rs", "changed\n")
+        manifest = self.manifest()
+        self.assertTrue(manifest["e2e"])
+        self.assertEqual(manifest["e2e_reason"], "a changed file reaches //crates/gang-e2e:bundle")
+
+    def test_the_harness_own_source_runs_the_e2e_scenarios(self):
+        self.put("crates/gang-e2e/harness-only.txt", "changed\n")
+        self.assertTrue(self.manifest()["e2e"])
+
+    def test_a_change_the_harness_does_not_depend_on_skips_the_e2e_scenarios_and_says_why(self):
+        self.put("other/data.rs", "changed\n")
+        manifest = self.manifest()
+        self.assertFalse(manifest["e2e"])
+        self.assertEqual(manifest["e2e_reason"], "no changed file reaches //crates/gang-e2e:bundle")
+
+    def test_a_documentation_only_change_skips_the_e2e_scenarios_and_says_why(self):
+        self.put("docs/guide.md", "changed\n")
+        manifest = self.manifest()
+        self.assertFalse(manifest["e2e"])
+        self.assertEqual(manifest["e2e_reason"], "documentation only: no changed file reaches the e2e harness")
 
     def test_template_alone_selects_the_contracts_that_render_it_and_no_binary(self):
         self.put("infra/module/gang.toml.tftpl", "changed\n")
