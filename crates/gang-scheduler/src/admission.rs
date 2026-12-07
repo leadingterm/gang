@@ -435,6 +435,7 @@ mod tests {
                 reserve_cpu: true,
                 reserve_memory: true,
                 reserve_disk: true,
+                min_cpu_millicores: 25,
             },
             Budget {
                 target: 8,

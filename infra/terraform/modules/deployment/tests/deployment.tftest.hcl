@@ -1031,6 +1031,29 @@ run "cpu_window_quantile_renders_verbatim" {
   }
 }
 
+run "cpu_min_reservation_renders_verbatim" {
+  command = plan
+
+  variables {
+    gang_settings = { cpu = { min_reservation_millicores = 100 } }
+  }
+
+  assert {
+    condition     = strcontains(output.gang_toml, "[actions.cpu]\nmin_reservation_millicores = 100")
+    error_message = "A configured minimum CPU reservation must render in [actions.cpu]."
+  }
+}
+
+run "rejects_zero_cpu_min_reservation" {
+  command = plan
+
+  variables {
+    gang_settings = { cpu = { min_reservation_millicores = 0 } }
+  }
+
+  expect_failures = [var.gang_settings]
+}
+
 run "rejects_cpu_window_quantile_zero" {
   command = plan
 

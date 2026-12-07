@@ -422,18 +422,16 @@ pub(crate) fn lookup_history_keys(
     cold_start: &ColdStartTuning,
     bounds: LearnedBounds,
 ) -> LearnedReservation {
-    let mut cpu = 0;
+    let mut cpu = None;
     let mut memory_kb = 0;
     let mut memory_demand = MemoryDemand::default();
     let mut disk_kb = 0;
-    let mut has_exact_history = false;
     for key in keys.exact.iter().flatten() {
         let Some(entry) = sketch.lookup(key, now_s) else {
             continue;
         };
         let shaped = sketch.shape(&entry);
-        has_exact_history |= !shaped.is_empty();
-        if cpu == 0 {
+        if cpu.is_none() {
             cpu = shaped.cpu_count;
         }
         if memory_kb == 0 {
@@ -445,69 +443,58 @@ pub(crate) fn lookup_history_keys(
         if disk_kb == 0 {
             disk_kb = shaped.disk_kb;
         }
-        if cpu > 0 && memory_kb > 0 && disk_kb > 0 {
+        if cpu.is_some() && memory_kb > 0 && disk_kb > 0 {
             break;
         }
     }
-    if !has_exact_history && let Some((target, mnemonic)) = keys.sibling() {
+    if cpu.is_none()
+        && let Some((target, mnemonic)) = keys.sibling()
+    {
         cpu = sketch
             .sibling_cpu(target, mnemonic, now_s)
-            .unwrap_or(0)
-            .min(bounds.cpu_ceiling_millicores.unwrap_or(u64::MAX));
+            .map(|cpu| cpu.min(bounds.cpu_ceiling_millicores.unwrap_or(u64::MAX)));
     }
     LearnedReservation {
-        resources: with_cold_defaults(
-            ActionResources {
-                cpu_millicores: cpu,
-                memory: Bytes::kib(memory_kb),
-                disk: Bytes::kib(disk_kb),
-            },
-            has_exact_history,
-            cold_start,
-            bounds.floors,
-        ),
+        resources: with_cold_defaults((cpu, memory_kb, disk_kb), cold_start, bounds.floors),
         memory_demand,
     }
 }
 
-/// Completes a `learned` reservation with cold-start defaults (`§5.3` step 4), the one rule
+/// Completes learned CPU, memory and disk with cold-start defaults (`§5.3` step 4), the one rule
 /// shared by admission and every refit. A dimension with a client floor never takes a default.
 ///
-/// Memory and disk are learned only from natural exits and from kills of that resource, so other
-/// history says nothing about them: each takes its own cold default whenever it learned nothing.
-/// CPU stays at zero once `has_exact_history`.
+/// CPU is learned only from natural exits, and memory and disk only from natural exits and from
+/// kills of that resource, so other history says nothing about them: each takes its own cold
+/// default whenever it learned nothing. Learned CPU is `None` when no natural exit measured it;
+/// a measured CPU is already floored at the minimum reservation. Memory and disk samples are
+/// recorded only when positive, so zero means unlearned.
 #[must_use]
 pub(crate) fn with_cold_defaults(
-    learned: ActionResources,
-    has_exact_history: bool,
+    (cpu_millicores, memory_kb, disk_kb): (Option<u64>, u64, u64),
     cold_start: &ColdStartTuning,
     floors: ClientFloors,
 ) -> ActionResources {
-    let cold = |learned: u64, floor: Option<u64>, default: u64| {
-        if learned == 0 && cold_start.enabled && floor.is_none() {
+    let cold = |learned: Option<u64>, floor: Option<u64>, default: u64| {
+        learned.unwrap_or(if cold_start.enabled && floor.is_none() {
             default
         } else {
-            learned
-        }
+            0
+        })
     };
-    let cpu_millicores = if has_exact_history {
-        learned.cpu_millicores
-    } else {
-        cold(
-            learned.cpu_millicores,
+    let measured = |value: u64| (value > 0).then_some(value);
+    ActionResources {
+        cpu_millicores: cold(
+            cpu_millicores,
             floors.cpu_millicores,
             u64::from(cold_start.cpu_millicores.get()),
-        )
-    };
-    ActionResources {
-        cpu_millicores,
+        ),
         memory: Bytes::kib(cold(
-            learned.memory.get().div_ceil(1024),
+            measured(memory_kb),
             floors.memory_kb,
             cold_start.memory.as_units(),
         )),
         disk: Bytes::kib(cold(
-            learned.disk.get().div_ceil(1024),
+            measured(disk_kb),
             floors.disk_kb,
             cold_start.disk.as_units(),
         )),
@@ -819,6 +806,7 @@ mod tests {
                 reserve_cpu: true,
                 reserve_memory: true,
                 reserve_disk: true,
+                min_cpu_millicores: 25,
             },
             Budget {
                 target: 16,
@@ -1108,6 +1096,91 @@ mod tests {
         );
     }
 
+    /// Five healthy siblings of `//pkg:cell` on `Tlc`, each learning 9,000m from a natural exit.
+    fn sketch_with_cpu_siblings() -> ResourceSketch {
+        let mut sketch = test_sketch_with_percentile(100);
+        for index in 0..5 {
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some(&format!("//pkg:sibling_{index}")), Some("Tlc"), ""),
+                &Observation {
+                    cpu_millicores: Some(9_000),
+                    now_s: 10,
+                    ..Observation::default()
+                },
+                &mut OperationPeaks::default(),
+            ));
+        }
+        sketch
+    }
+
+    fn estimate_for_cell(sketch: &mut ResourceSketch) -> ActionResources {
+        lookup_learned_or_cold_start(
+            sketch,
+            Some("//pkg:cell"),
+            Some("Tlc"),
+            "",
+            11,
+            &ColdStartTuning::default(),
+            ClientFloors::default(),
+        )
+    }
+
+    #[test]
+    fn a_target_with_only_killed_attempts_takes_sibling_cpu_before_the_cold_default() {
+        let mut sketch = sketch_with_cpu_siblings();
+        assert!(sketch.observe(
+            SketchKey::for_attempt(Some("//pkg:cell"), Some("Tlc"), ""),
+            &Observation {
+                cpu_millicores: Some(40_000),
+                ending: Ending::Killed {
+                    resource: KillResource::Memory,
+                    peak_kb: 5 * 1024 * 1024,
+                },
+                now_s: 10,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        ));
+        let sibling = sketch
+            .sibling_cpu("//pkg:cell", "Tlc", 11)
+            .expect("siblings");
+        let estimate = estimate_for_cell(&mut sketch);
+        assert_eq!(
+            estimate.cpu_millicores, sibling,
+            "the killed attempt's own CPU is not learned; its siblings' is"
+        );
+        assert!(
+            estimate.memory >= Bytes::gib(5),
+            "its memory kill sample holds"
+        );
+    }
+
+    #[test]
+    fn a_target_whose_natural_exits_measured_zero_cpu_reserves_the_minimum() {
+        let mut sketch = sketch_with_cpu_siblings();
+        assert!(sketch.observe(
+            SketchKey::for_attempt(Some("//pkg:cell"), Some("Tlc"), ""),
+            &Observation {
+                cpu_millicores: Some(0),
+                peak_memory_kb: 1024 * 1024,
+                now_s: 10,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        ));
+        assert!(
+            sketch
+                .sibling_cpu("//pkg:cell", "Tlc", 11)
+                .is_some_and(|cpu| cpu > 0),
+            "the siblings have CPU to wrongly inherit"
+        );
+        assert_eq!(
+            estimate_for_cell(&mut sketch).cpu_millicores,
+            25,
+            "a measured zero is learned and floored: not a sibling's CPU, not the cold default"
+        );
+    }
+
     #[test]
     fn cpu_history_falls_back_from_target_to_package_to_mnemonic() {
         let mut sketch = test_sketch();
@@ -1249,7 +1322,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_learned_only_from_a_stop_and_a_disk_kill_takes_its_cold_default() {
+    fn dimensions_learned_only_from_a_stop_and_a_disk_kill_take_their_cold_defaults() {
         let mut sketch = test_sketch();
         let key = SketchKey::for_attempt(Some("//pkg:cell"), Some("Tlc"), "");
         assert!(sketch.observe(
@@ -1289,9 +1362,9 @@ mod tests {
             Bytes::gib(4),
             "nothing measured memory: the cold default, never zero"
         );
-        assert!(
-            estimate.cpu_millicores > 1_000,
-            "CPU is learned from the stop: {estimate:?}"
+        assert_eq!(
+            estimate.cpu_millicores, 250,
+            "no natural exit measured CPU: the cold default, never zero ({estimate:?})"
         );
         assert!(
             estimate.disk >= Bytes::gib(5),

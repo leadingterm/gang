@@ -88,6 +88,7 @@ fn default_policy() -> Policy {
         reserve_cpu: true,
         reserve_memory: true,
         reserve_disk: true,
+        min_cpu_millicores: 25,
     }
 }
 
@@ -195,7 +196,11 @@ pub async fn history_restart<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) ->
     let expected = first
         .lookup_shape(&key, START / 1000)
         .ok_or("restart resource was not learned")?;
-    assert!(expected.memory_kb > 0 && expected.cpu_count > 0 && expected.disk_kb > 0);
+    assert!(
+        expected.memory_kb > 0
+            && expected.cpu_count.is_some_and(|cpu| cpu > 0)
+            && expected.disk_kb > 0
+    );
     let mut writer = store();
     writer
         .flush(
@@ -344,7 +349,11 @@ pub async fn history_new_leader<D: ExpiringRecordPort + LeaderLeasePort>(db: &D)
     let expected = first
         .lookup_shape(&key, START / 1000)
         .ok_or("leader resource was not learned")?;
-    assert!(expected.memory_kb > 0 && expected.cpu_count > 0 && expected.disk_kb > 0);
+    assert!(
+        expected.memory_kb > 0
+            && expected.cpu_count.is_some_and(|cpu| cpu > 0)
+            && expected.disk_kb > 0
+    );
     first.record("", "leader", 800, at(START));
     store()
         .flush(
@@ -474,7 +483,11 @@ pub async fn history_resource_eviction<D: ExpiringRecordPort + LeaderLeasePort>(
     let expected = first
         .lookup_shape(&new, (START + 1000) / 1000)
         .ok_or("replacement resource was not learned")?;
-    assert!(expected.memory_kb > 0 && expected.cpu_count > 0 && expected.disk_kb > 0);
+    assert!(
+        expected.memory_kb > 0
+            && expected.cpu_count.is_some_and(|cpu| cpu > 0)
+            && expected.disk_kb > 0
+    );
     writer
         .flush(
             db,

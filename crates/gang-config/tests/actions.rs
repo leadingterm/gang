@@ -92,6 +92,7 @@ sustained_window = "20s"
 window_quantile = 90
 inflight_report_delta_percent = 30
 max_reclaimed_cpu_ratio = 3
+min_reservation_millicores = 100
 "#;
     let config: ActionsConfig = toml::from_str(text).expect("CPU policy");
     assert_eq!(config.cpu.headroom_percent, 20);
@@ -105,6 +106,7 @@ max_reclaimed_cpu_ratio = 3
     assert_eq!(config.cpu.window_quantile.get(), 90);
     assert_eq!(config.cpu.inflight_report_delta_percent.get(), 30);
     assert_eq!(config.cpu.max_reclaimed_cpu_ratio.get(), 3);
+    assert_eq!(config.cpu.min_reservation_millicores.get(), 100);
 }
 
 const CUSTOM: &str = r#"
@@ -167,6 +169,7 @@ fn memory_pressure_defaults_parse() {
     assert_eq!(config.cpu.window_quantile.get(), 95);
     assert_eq!(config.cpu.inflight_report_delta_percent.get(), 25);
     assert_eq!(config.cpu.max_reclaimed_cpu_ratio.get(), 4);
+    assert_eq!(config.cpu.min_reservation_millicores.get(), 25);
     assert_eq!(config.cold_start.cpu_millicores.get(), 250);
     assert_eq!(config.memory.pressure_stall_percent.get(), 10);
     assert_eq!(config.memory.pressure_poll_interval.as_millis(), 250);
@@ -243,6 +246,8 @@ fn invalid_values_and_removed_fields_are_rejected() {
         "cpu_reservation_percentile = -1",
         "cpu_reservation_percentile = 50.5",
         "[cpu]\nmax_reclaimed_cpu_ratio = 0",
+        "[cpu]\nmin_reservation_millicores = 0",
+        "[cpu]\nmin_reservation_millicores = 25.5",
         "[cpu]\nsample_interval = \"0s\"",
         "[cpu]\ndecay_window = \"0s\"",
         "[cpu]\nsustained_window = \"0s\"",

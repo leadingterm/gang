@@ -543,6 +543,7 @@ variable "gang_settings" {
       window_quantile               = optional(number)
       inflight_report_delta_percent = optional(number)
       max_reclaimed_cpu_ratio       = optional(number)
+      min_reservation_millicores    = optional(number)
     }))
     headroom = optional(object({
       wait                     = optional(string)
@@ -590,10 +591,10 @@ variable "gang_settings" {
           { ms = 1, s = 1000, m = 60000, h = 3600000, d = 86400000 }[regex("^(0*[1-9][0-9]*)(ms|s|m|h|d)$", tostring(value))[1]] <= 18446744073709551615,
           false
         ) :
-        try(floor(tonumber(value)) == tonumber(value) && tonumber(value) >= (key == "headroom_percent" ? 0 : 1) && tonumber(value) <= (key == "headroom_percent" ? 99 : key == "max_reclaimed_cpu_ratio" ? 4294967295 : 100), false)
+        try(floor(tonumber(value)) == tonumber(value) && tonumber(value) >= (key == "headroom_percent" ? 0 : 1) && tonumber(value) <= (key == "headroom_percent" ? 99 : contains(["max_reclaimed_cpu_ratio", "min_reservation_millicores"], key) ? 4294967295 : 100), false)
       )
     ])
-    error_message = "gang_settings.cpu percentages must be whole numbers from 1 to 100 (headroom_percent from 0 to 99), the ratio a positive u32, and durations positive."
+    error_message = "gang_settings.cpu percentages must be whole numbers from 1 to 100 (headroom_percent from 0 to 99), the ratio and the minimum reservation positive u32s, and durations positive."
   }
 
   validation {

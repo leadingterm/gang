@@ -42,6 +42,7 @@ impl Learned {
             reserve_cpu: true,
             reserve_memory: true,
             reserve_disk: true,
+            min_cpu_millicores: u64::from(actions.cpu.min_reservation_millicores.get()),
         };
         let resource = ResourceSketch::for_actions(policy, actions);
         let durations = ActionDurations::new(actions.history_keys, actions.history_window);

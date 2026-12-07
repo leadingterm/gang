@@ -21,11 +21,11 @@ const TARGET_RESOURCE_ID: [u8; 32] = [
 const TARGET_RESOURCE_BODY: &[u8] = &[
     1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 5, 4, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
     0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 47, 47, 97, 112, 112, 58, 98, 105, 110, 1, 10, 0, 0, 0, 67, 112,
-    112, 67, 111, 109, 112, 105, 108, 101, 2, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 5, 1, 0, 0,
+    112, 67, 111, 109, 112, 105, 108, 101, 3, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 5, 1, 0, 0,
     0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 48, 117, 0, 0, 0, 0, 0, 0, 244, 1, 0, 0, 0, 0, 0,
-    0, 0, 8, 0, 0, 0, 0, 0, 0, 1, 6, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 0, 0, 0, 0, 0, 0, 0, 0, 65,
-    156, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0,
-    0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 8, 0, 0, 0, 0, 0, 0, 2, 5, 1, 0, 0, 0, 0, 0, 0, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1,
+    0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 65, 156, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0,
+    0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 const COMMAND_RESOURCE_ID: [u8; 32] = [
@@ -59,6 +59,7 @@ fn make_histories(percentile: u8) -> Histories {
             reserve_cpu: true,
             reserve_memory: true,
             reserve_disk: true,
+            min_cpu_millicores: 25,
         },
         Budget {
             target: 8,
@@ -135,7 +136,7 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
     assert_eq!(
         median.resource().shape(&target_entry),
         Shaped {
-            cpu_count: 653,
+            cpu_count: Some(653),
             memory_kb: 48_002,
             memory_demand: MemoryDemand { kb: 40_001 },
             disk_kb: 2_458,
@@ -150,7 +151,7 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
     assert_eq!(
         median.resource().shape(&cmd_entry),
         Shaped {
-            cpu_count: 1_800,
+            cpu_count: Some(1_800),
             memory_kb: 26_865,
             memory_demand: MemoryDemand { kb: 22_387 },
             disk_kb: 1_844,
@@ -196,13 +197,22 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
     fresh.resource_mut().observe(
         target_key.clone(),
         &Observation {
-            peak_memory_kb: 22_387,
-            cpu_millicores: Some(1_500),
-            peak_disk_kb: 1_536,
             ending: Ending::Killed {
                 resource: KillResource::Memory,
                 peak_kb: 40_000,
             },
+            now_s: 86_400,
+            ..Observation::default()
+        },
+        &mut OperationPeaks::default(),
+    );
+    fresh.resource_mut().observe(
+        target_key.clone(),
+        &Observation {
+            peak_memory_kb: 22_387,
+            cpu_millicores: Some(1_500),
+            peak_disk_kb: 1_536,
+            ending: Ending::Exited,
             now_s: 86_400,
         },
         &mut OperationPeaks::default(),
@@ -270,5 +280,5 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
         .resource_mut()
         .lookup(&target_key, now_s)
         .expect("p95 target restored");
-    assert_eq!(p95.resource().shape(&p95_entry).cpu_count, 1_800);
+    assert_eq!(p95.resource().shape(&p95_entry).cpu_count, Some(1_800));
 }

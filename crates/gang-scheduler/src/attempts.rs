@@ -2063,6 +2063,7 @@ mod tests {
                 reserve_cpu: true,
                 reserve_memory: true,
                 reserve_disk: true,
+                min_cpu_millicores: 25,
             },
             Budget {
                 target: 8,
@@ -2928,7 +2929,7 @@ mod tests {
     fn learned_cpu(env: &mut TestEnv) -> u64 {
         let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
         let entry = env.sk.lookup(&key, 11).expect("learned entry");
-        env.sk.shape(&entry).cpu_count
+        env.sk.shape(&entry).cpu_count.unwrap_or(0)
     }
 
     /// Learned CPU reservation after one executed attempt with the given CPU readings.
@@ -3099,7 +3100,7 @@ mod tests {
     }
 
     #[test]
-    fn stopped_attempts_teach_cpu_but_no_memory_or_disk() {
+    fn stopped_attempts_teach_nothing() {
         for termination in [Termination::Cancelled, Termination::DeadlineExceeded] {
             let mut env = setup_env();
             let (op, profile) = sample_test_op(&mut env);
@@ -3113,9 +3114,10 @@ mod tests {
             let entry = history(&mut env);
             assert_eq!(entry.memory_samples(), 0, "{termination:?}");
             assert_eq!(entry.max_disk_kb(), 0, "{termination:?}");
-            assert!(
-                entry.max_cpu_millicores() > 0,
-                "{termination:?} still teaches CPU"
+            assert_eq!(
+                entry.max_cpu_millicores(),
+                0,
+                "{termination:?} teaches no CPU"
             );
         }
     }

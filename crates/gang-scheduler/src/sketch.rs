@@ -790,17 +790,18 @@ pub struct Entry {
     lineage: u64,
 }
 
-/// How an observed attempt ended, which decides what its memory and disk peaks teach.
+/// How an observed attempt ended, which decides what its CPU and peaks teach.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Ending {
-    /// The process ended on its own, with any exit code: its peaks are measurements.
+    /// The process ended on its own, with any exit code: its CPU and peaks are measurements.
     #[default]
     Exited,
-    /// The attempt was cancelled or hit its deadline: its peaks are truncated and teach nothing.
+    /// The attempt was cancelled or hit its deadline: its CPU and peaks are truncated and teach
+    /// nothing.
     Stopped,
     /// A resource kill (bypasses command probation). It teaches only the killed `resource`, and
-    /// only as a lower bound: the operation needed more than `peak_kb`. Its other peaks are
-    /// truncated and teach nothing.
+    /// only as a lower bound: the operation needed more than `peak_kb`. Its CPU and other peaks
+    /// are truncated and teach nothing.
     Killed {
         /// The resource the attempt was killed for.
         resource: KillResource,
@@ -815,9 +816,9 @@ pub enum Ending {
 pub struct Observation {
     /// Peak memory observed in `KiB`; a measurement only when the attempt exited.
     pub peak_memory_kb: u64,
-    /// Learned CPU millicores: the larger of the attempt's window quantile and its lifetime
-    /// average, or `None` when the worker did not measure CPU. An unmeasured attempt contributes
-    /// no CPU sample, however it ended.
+    /// CPU millicores: the larger of the attempt's window quantile and its lifetime average, or
+    /// `None` when the worker did not measure CPU. Only an attempt that exited contributes it
+    /// (see [`Self::learned_cpu_millicores`]).
     pub cpu_millicores: Option<u64>,
     /// Peak disk observed in `KiB`; a measurement only when the attempt exited.
     pub peak_disk_kb: u64,
@@ -825,6 +826,16 @@ pub struct Observation {
     pub ending: Ending,
     /// Observation timestamp in seconds since the Unix epoch.
     pub now_s: u64,
+}
+
+impl Observation {
+    /// The CPU this observation teaches: its measurement when the attempt exited on its own, as a
+    /// stopped or killed attempt's CPU is truncated like its peaks.
+    #[must_use]
+    pub fn learned_cpu_millicores(&self) -> Option<u64> {
+        self.cpu_millicores
+            .filter(|_| matches!(self.ending, Ending::Exited))
+    }
 }
 
 /// The one memory sample and one disk sample an operation contributes to its key's history.
@@ -861,11 +872,11 @@ pub enum Inflight {
     Changed,
 }
 
-/// A reservation shaped from an [`Entry`]. Zero indicates an unstated dimension.
+/// A reservation shaped from an [`Entry`]. Zero memory or disk indicates an unstated dimension.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shaped {
-    /// CPU reservation in millicores.
-    pub cpu_count: u64,
+    /// CPU reservation in millicores, or `None` when no natural exit has measured CPU.
+    pub cpu_count: Option<u64>,
     /// Memory reservation in `KiB`.
     pub memory_kb: u64,
     /// Measured memory demand before reservation headroom.
@@ -874,14 +885,6 @@ pub struct Shaped {
     pub disk_kb: u64,
     /// Optional matched size class name.
     pub class: Option<String>,
-}
-
-impl Shaped {
-    /// Returns whether all three resource dimensions are zero.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.cpu_count == 0 && self.memory_kb == 0 && self.disk_kb == 0
-    }
 }
 
 /// Measured memory demand of an action family before reservation headroom.
@@ -928,6 +931,8 @@ pub struct Policy {
     pub reserve_memory: bool,
     /// Whether the fleet reserves disk.
     pub reserve_disk: bool,
+    /// Smallest learned CPU reservation in millicores. A measured action never reserves less.
+    pub min_cpu_millicores: u64,
 }
 
 /// Per-family key capacities derived from a byte budget.
@@ -1233,7 +1238,7 @@ impl ResourceSketch {
         peaks: &mut OperationPeaks,
     ) -> bool {
         let candidate = observation
-            .cpu_millicores
+            .learned_cpu_millicores()
             .is_some_and(|cpu| cpu > 0)
             .then(|| key.clone());
         let recorded = self.record_key(key, observation, peaks);
@@ -1340,7 +1345,7 @@ impl ResourceSketch {
                 if entry.seeded || entry.last_seen_s < cutoff {
                     continue;
                 }
-                let value = entry.completed_cpu_at(period, percentile);
+                let value = entry.completed_cpu_at(period, percentile).unwrap_or(0);
                 if value > 0 {
                     values[count] = value;
                     count += 1;
@@ -1351,7 +1356,7 @@ impl ResourceSketch {
                 let percentile = percentile.min(self.siblings.tuning.percentile_cap());
                 let rank = (count * usize::from(percentile.get())).div_ceil(100);
                 let (_, selected, _) = values.select_nth_unstable(rank - 1);
-                return Some(*selected);
+                return Some((*selected).max(self.policy.min_cpu_millicores));
             }
         }
         None
@@ -1631,19 +1636,23 @@ pub struct HintRow {
 }
 
 impl Entry {
-    fn completed_cpu_at(&self, period: u64, percentile: Percent) -> u64 {
+    /// The CPU percentile of the attempts completed in the windows `period` reads, or `None`
+    /// when none of them measured CPU, which differs from a measured `Some(0)`.
+    fn completed_cpu_at(&self, period: u64, percentile: Percent) -> Option<u64> {
         let empty = CpuHist::default();
         let (previous, max) = match period.saturating_sub(self.period) {
             0 => (&self.previous.cpu, self.max_cpu_millicores()),
             1 => (&empty, self.current.max_cpu_millicores),
-            _ => return 0,
+            _ => return None,
         };
-        percentile_capped(
-            self.current
-                .cpu
-                .percentile_midpoint_with(previous, percentile),
-            max,
-        )
+        (self.current.cpu.total() + previous.total() > 0).then(|| {
+            percentile_capped(
+                self.current
+                    .cpu
+                    .percentile_midpoint_with(previous, percentile),
+                max,
+            )
+        })
     }
 
     /// Maximum peak memory in `KiB` across both half-windows.
@@ -1728,7 +1737,7 @@ impl Entry {
         self.samples = self.samples.saturating_add(1);
         self.last_seen_s = self.last_seen_s.max(observation.now_s);
         let half = &mut self.current;
-        if let Some(millicores) = observation.cpu_millicores {
+        if let Some(millicores) = observation.learned_cpu_millicores() {
             self.live_cpu_millicores = 0;
             half.cpu.add(millicores);
             half.max_cpu_millicores = half.max_cpu_millicores.max(millicores);
@@ -1869,10 +1878,8 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
             .max(entry.live_memory_kb),
     };
     let mut memory_kb = with_headroom(measured_demand.kb, headroom);
-    let mut cpu = with_headroom(
-        entry.completed_cpu_at(entry.period, policy.cpu_reservation_percentile),
-        headroom,
-    );
+    let completed_cpu = entry.completed_cpu_at(entry.period, policy.cpu_reservation_percentile);
+    let mut cpu = with_headroom(completed_cpu.unwrap_or(0), headroom);
     let mut disk_kb = with_headroom(
         percentile_capped(entry.disk_p95_upper(), entry.max_disk_kb()),
         headroom,
@@ -1883,6 +1890,10 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
         0
     };
     cpu = cpu.max(with_headroom(live_cpu, headroom));
+    let cpu_measured = policy.reserve_cpu && (completed_cpu.is_some() || live_cpu > 0);
+    if cpu_measured {
+        cpu = cpu.max(policy.min_cpu_millicores);
+    }
     if !policy.reserve_cpu {
         cpu = 0;
     }
@@ -1893,7 +1904,10 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
         disk_kb = 0;
     }
     if memory_kb == 0 && cpu == 0 && disk_kb == 0 {
-        return Shaped::default();
+        return Shaped {
+            cpu_count: cpu_measured.then_some(0),
+            ..Shaped::default()
+        };
     }
     let mut class = None;
     let found = smallest_dominating_class(&policy.classes, memory_kb, cpu, disk_kb).or_else(|| {
@@ -1918,7 +1932,7 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
         }
     }
     Shaped {
-        cpu_count: if policy.reserve_cpu { cpu } else { 0 },
+        cpu_count: (policy.reserve_cpu && (cpu_measured || cpu > 0)).then_some(cpu),
         memory_kb: if policy.reserve_memory { memory_kb } else { 0 },
         memory_demand: if policy.reserve_memory {
             measured_demand
@@ -2205,6 +2219,7 @@ mod tests {
             reserve_cpu: true,
             reserve_memory: true,
             reserve_disk: true,
+            min_cpu_millicores: 25,
         }
     }
 
@@ -2234,7 +2249,7 @@ mod tests {
         assert_eq!(entry.samples, 0);
         assert_eq!(entry.memory_samples(), 0);
         let shaped = sketch.shape(&entry);
-        assert_eq!(shaped.cpu_count, 4_000);
+        assert_eq!(shaped.cpu_count, Some(4_000));
         assert_eq!(shaped.memory_kb, 2_000);
         let bytes = sketch.encode_snapshot(10);
         let decoded = Snapshot::decode(&bytes, usize::MAX).expect("sampler v1 snapshot");
@@ -2264,7 +2279,7 @@ mod tests {
         let entry = sketch.lookup(&key, 11).expect("live entry");
         assert_eq!(
             sketch.shape(&entry).cpu_count,
-            2_400,
+            Some(2_400),
             "2,000m plus headroom"
         );
         assert_eq!(
@@ -2274,7 +2289,7 @@ mod tests {
         let entry = sketch.lookup(&key, 12).expect("live entry");
         assert_eq!(
             sketch.shape(&entry).cpu_count,
-            2_400,
+            Some(2_400),
             "a report without CPU keeps the last estimate"
         );
     }
@@ -2294,7 +2309,7 @@ mod tests {
         );
         let entry = sketch.lookup(&key, 10).expect("cold entry");
         let cold = sketch.shape(&entry);
-        assert_eq!(cold.cpu_count, 18_000);
+        assert_eq!(cold.cpu_count, Some(18_000));
         assert!(sketch.observe(
             key.clone(),
             &Observation {
@@ -2307,7 +2322,7 @@ mod tests {
         ));
         let entry = sketch.lookup(&key, 11).expect("completed entry");
         let completed = sketch.shape(&entry);
-        assert_eq!(completed.cpu_count, 3_000);
+        assert_eq!(completed.cpu_count, Some(3_000));
         assert_eq!(completed.memory_kb, 6_000);
         assert_ne!(
             sketch.observe_inflight(key.clone(), Some(15_000), Some(7_000), 12),
@@ -2315,7 +2330,7 @@ mod tests {
         );
         let entry = sketch.lookup(&key, 12).expect("running entry");
         let running = sketch.shape(&entry);
-        assert_eq!(running.cpu_count, 3_000);
+        assert_eq!(running.cpu_count, Some(3_000));
         assert_eq!(running.memory_kb, 8_400);
         assert!(sketch.observe(
             key.clone(),
@@ -2327,7 +2342,7 @@ mod tests {
             &mut OperationPeaks::default(),
         ));
         let entry = sketch.lookup(&key, 13).expect("next completion");
-        assert_eq!(sketch.shape(&entry).cpu_count, 3_000);
+        assert_eq!(sketch.shape(&entry).cpu_count, Some(3_000));
     }
 
     #[test]
@@ -2353,7 +2368,7 @@ mod tests {
             Inflight::Dropped
         );
         let entry = sketch.lookup(&key, 55).expect("rotated");
-        assert_eq!(sketch.shape(&entry).cpu_count, 3_000);
+        assert_eq!(sketch.shape(&entry).cpu_count, Some(3_000));
         let bytes = sketch.encode_snapshot(55);
         let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
         let mut restored = ResourceSketch::with_shards(
@@ -2368,7 +2383,7 @@ mod tests {
             Inflight::Dropped
         );
         let entry = restored.lookup(&key, 56).expect("restored");
-        assert_eq!(restored.shape(&entry).cpu_count, 3_000);
+        assert_eq!(restored.shape(&entry).cpu_count, Some(3_000));
         assert_eq!(restored.shape(&entry).memory_kb, 4_800);
     }
 
@@ -2421,7 +2436,7 @@ mod tests {
         );
         let entry = sketch.lookup(&key, 10).expect("entry");
         let shaped = sketch.shape(&entry);
-        assert!(shaped.cpu_count >= 4_000);
+        assert!(shaped.cpu_count >= Some(4_000));
         assert!(shaped.memory_kb >= 2_000);
     }
 
@@ -2671,7 +2686,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_attempt_teaches_cpu_but_no_memory_or_disk() {
+    fn a_stopped_attempt_teaches_nothing() {
         let mut sketch = kill_sketch();
         let mut operation = OperationPeaks::default();
         kill_memory(&mut sketch, &mut operation, 40 * GIB_KB, 10);
@@ -2694,7 +2709,109 @@ mod tests {
             "a stop raises nothing"
         );
         assert_eq!(entry.max_disk_kb(), 0);
-        assert_eq!(entry.max_cpu_millicores(), 2_000, "CPU is still learned");
+        assert_eq!(
+            entry.max_cpu_millicores(),
+            0,
+            "a stopped attempt's CPU is truncated"
+        );
+        assert_eq!(
+            sketch.shape(&entry).cpu_count,
+            None,
+            "no natural exit measured CPU"
+        );
+    }
+
+    #[test]
+    fn a_killed_attempt_teaches_no_cpu_and_a_natural_exit_does() {
+        let mut sketch = kill_sketch();
+        let observe = |sketch: &mut ResourceSketch, ending, now_s| {
+            sketch.observe(
+                oom_key(),
+                &Observation {
+                    ending,
+                    cpu_millicores: Some(2_000),
+                    now_s,
+                    ..Observation::default()
+                },
+                &mut OperationPeaks::default(),
+            );
+        };
+        let killed = Ending::Killed {
+            resource: KillResource::Memory,
+            peak_kb: GIB_KB,
+        };
+        observe(&mut sketch, killed, 10);
+        let entry = oom_entry(&mut sketch, 11);
+        assert_eq!(entry.max_cpu_millicores(), 0, "a kill teaches no CPU");
+        assert_eq!(sketch.shape(&entry).cpu_count, None);
+        observe(&mut sketch, Ending::Exited, 12);
+        let entry = oom_entry(&mut sketch, 13);
+        assert_eq!(
+            entry.max_cpu_millicores(),
+            2_000,
+            "a natural exit teaches CPU"
+        );
+    }
+
+    #[test]
+    fn a_natural_exit_that_measured_zero_cpu_reserves_the_minimum() {
+        let mut sketch = kill_sketch();
+        sketch.observe(
+            oom_key(),
+            &Observation {
+                cpu_millicores: Some(0),
+                peak_memory_kb: GIB_KB,
+                now_s: 10,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        );
+        let entry = oom_entry(&mut sketch, 11);
+        assert_eq!(
+            sketch.shape(&entry).cpu_count,
+            Some(25),
+            "a measured idle action reserves the minimum, never zero"
+        );
+    }
+
+    #[test]
+    fn the_minimum_cpu_reservation_is_configurable_and_floors_every_learned_cpu() {
+        let mut configured = policy(20, 50, Vec::new());
+        configured.min_cpu_millicores = 400;
+        let budget = Budget {
+            target: 16,
+            mnemonic: 16,
+            command: 16,
+            probation: 16,
+        };
+        let mut sketch =
+            ResourceSketch::with_shards(configured, budget, Duration::from_hours(24), 1);
+        let observe = |sketch: &mut ResourceSketch, target: &str, cpu| {
+            assert!(sketch.observe(
+                SketchKey::for_attempt(Some(target), Some("Tlc"), ""),
+                &Observation {
+                    cpu_millicores: Some(cpu),
+                    now_s: 10,
+                    ..Observation::default()
+                },
+                &mut OperationPeaks::default(),
+            ));
+        };
+        observe(&mut sketch, "//pkg:idle", 0);
+        observe(&mut sketch, "//pkg:small", 300);
+        for index in 0..5 {
+            observe(&mut sketch, &format!("//pkg:cell_{index}"), 260);
+        }
+        for target in ["//pkg:idle", "//pkg:small"] {
+            let key = SketchKey::for_attempt(Some(target), Some("Tlc"), "");
+            let entry = sketch.lookup(&key, 11).expect("entry");
+            assert_eq!(sketch.shape(&entry).cpu_count, Some(400), "{target}");
+        }
+        assert_eq!(
+            sketch.sibling_cpu("//pkg:new", "Tlc", 11),
+            Some(400),
+            "a sibling estimate below the minimum is raised to it"
+        );
     }
 
     #[test]
@@ -2817,7 +2934,7 @@ mod tests {
             ));
         }
         let entry = sketch.lookup(&key, 13).expect("entry");
-        let reserved = sketch.shape(&entry).cpu_count;
+        let reserved = sketch.shape(&entry).cpu_count.expect("measured CPU");
         // The median sample sits in one bucket; headroom is the only margin beyond its midpoint.
         let bucket = CpuHist::bucket(5_000);
         let (lower, upper) = (CPU_EDGES[bucket - 1], CPU_EDGES[bucket]);
