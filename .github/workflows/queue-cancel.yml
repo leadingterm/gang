@@ -1,0 +1,58 @@
+name: Queue cancel
+
+# A merge-queue group that is rebuilt (a PR jumped ahead, one ahead of it was ejected) or dropped (its
+# PR was dequeued) loses its branch, but its CI run keeps going and keeps its runners. The macOS pool
+# holds five jobs, so a few dead groups starve every live one. GitHub has no event for a destroyed
+# group, so this finds them: a CI run that has not finished and whose `gh-readonly-queue/...` branch
+# is gone is cancelled. It runs when a new CI run is requested, which is when a rebuild happens, and
+# every 10 minutes for groups that were only dropped.
+#
+# It runs trusted default-branch code and executes nothing from any group.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Report the runs that would be cancelled without cancelling them
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  cancel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel the unfinished CI runs of destroyed groups
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+        run: |
+          # Runs first, branches second: a group created in between has its branch before its run, so
+          # a run in this list whose branch is missing from the later listing is really gone.
+          runs=$(gh run list --workflow ci.yml --event merge_group --limit 100 --json databaseId,status,headBranch)
+          live=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/heads/gh-readonly-queue" --jq '.[].ref | ltrimstr("refs/heads/")')
+          mapfile -t dead < <(jq -r --arg live "$live" '
+            ($live | split("\n")) as $branches
+            | .[] | select(.status != "completed" and (.headBranch | IN($branches[]) | not)) | "\(.databaseId) \(.headBranch)"
+          ' <<<"$runs")
+          echo "Unfinished CI runs whose queue branch is gone: ${#dead[@]}"
+          for entry in "${dead[@]}"; do
+            id=${entry%% *}
+            echo "Superseded CI run $id (${entry#* })"
+            if [[ $DRY_RUN == true ]]; then continue; fi
+            if ! gh run cancel "$id"; then
+              # It may have finished between the listing and the cancel.
+              [[ $(gh run view "$id" --json status --jq .status) == completed ]]
+            fi
+          done
