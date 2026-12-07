@@ -14,7 +14,7 @@
 
 use std::cmp::Ordering;
 
-use gang_types::ActionResources;
+use gang_types::{ActionEnvironment, ActionResources, FleetSet, Mnemonic, TargetLabel};
 
 use crate::backfill::{Backfill, BackfillKind, ProjectedFit};
 use crate::ledger::WorkerLedger;
@@ -23,6 +23,17 @@ use crate::pending::{Block, Coverage};
 use crate::qos;
 use crate::queue::{HeadroomRelease, NO_CURSOR, OperationQueue, QueueKey, ScanCursor};
 use crate::workers::{Worker, WorkerKey, WorkerRegistry};
+
+/// How many entry classes a placement scan remembers a blocked verdict for by default.
+pub const DEFAULT_CLASSES: usize = 64;
+
+/// What bounds one placement scan: the blocked entries it inspects, and the entry classes it
+/// remembers a verdict for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScanLimits {
+    pub(crate) entries: usize,
+    pub(crate) classes: usize,
+}
 
 /// Which part of a placement scan found an assignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1110,7 +1121,10 @@ pub fn scan_queue_for_worker(
 ) {
     scan_queue(
         ScanTarget::Worker(worker_key),
-        scan_limit,
+        ScanLimits {
+            entries: scan_limit,
+            classes: DEFAULT_CLASSES,
+        },
         operations,
         queue,
         workers,
@@ -1130,7 +1144,10 @@ fn scan_queue_for_fleet(
 ) {
     scan_queue(
         ScanTarget::Fleet(fleet),
-        scan_limit,
+        ScanLimits {
+            entries: scan_limit,
+            classes: DEFAULT_CLASSES,
+        },
         operations,
         queue,
         workers,
@@ -1218,7 +1235,7 @@ fn replan_after_heads(
 
 pub(crate) fn scan_queue(
     target: ScanTarget,
-    scan_limit: usize,
+    limits: ScanLimits,
     operations: &mut Operations,
     queue: &mut OperationQueue,
     workers: &mut WorkerRegistry,
@@ -1277,13 +1294,14 @@ pub(crate) fn scan_queue(
     let mut scan = Scan {
         target,
         fleet,
-        limit: scan_limit,
+        limit: limits.entries,
         operations,
         queue,
         workers,
         out,
         backfill,
         saw_feasible: [false; 2],
+        classes: ClassCache::new(limits.classes),
     };
     let mut head_end = NO_CURSOR;
     let cursor = match scan.segment(ScanSegment::Head, &mut head_end) {
@@ -1333,6 +1351,103 @@ fn hold_on_block(
     let _ = hold_blocked(fleet, entry, reason, operations, queue, workers, backfill);
 }
 
+/// The verdict of a queued entry for one scan target: the worker it is placed on, or why it is
+/// not. Everything it reads is the entry's [`EntryClass`], the entry's own queue key, and the
+/// queue and worker state.
+fn evaluate(
+    target: ScanTarget,
+    entry: QueueKey,
+    op: &Operation,
+    operations: &Operations,
+    queue: &mut OperationQueue,
+    workers: &WorkerRegistry,
+    backfill: Option<&mut Backfill<'_>>,
+) -> Result<(WorkerKey, Option<BackfillKind>), Block> {
+    let selection = target.select_worker(op, workers, queue, entry);
+    resolve_backfill(selection, entry, op, operations, queue, workers, backfill)
+}
+
+/// Everything [`evaluate`] reads from an entry that is not the queue's or the workers' state: two
+/// entries of one class that hold no worker get the same verdict at the same queue revision.
+/// Worker selection reads the candidate fleets, the priority (tier and dispatch credit), the
+/// reservation, and the rootfs pin; the backfill lease reads the priority, the number of earlier
+/// preemptions, and the target and mnemonic whose learned durations bound the fill.
+#[derive(Clone, PartialEq, Eq)]
+struct EntryClass {
+    candidates: FleetSet,
+    priority: i32,
+    reservation: ActionResources,
+    environment: Option<ActionEnvironment>,
+    target: Option<TargetLabel>,
+    mnemonic: Option<Mnemonic>,
+    backfill_preemptions: u32,
+}
+
+impl EntryClass {
+    fn of(op: &Operation) -> Self {
+        Self {
+            candidates: op.candidates,
+            priority: op.priority,
+            reservation: op.reservation,
+            environment: op.environment.clone(),
+            target: op.target.clone(),
+            mnemonic: op.mnemonic.clone(),
+            backfill_preemptions: op.backfill_preemptions,
+        }
+    }
+
+    fn matches(&self, op: &Operation) -> bool {
+        self.candidates == op.candidates
+            && self.priority == op.priority
+            && self.reservation == op.reservation
+            && self.backfill_preemptions == op.backfill_preemptions
+            && self.environment == op.environment
+            && self.target == op.target
+            && self.mnemonic == op.mnemonic
+    }
+}
+
+/// The blocked verdicts of the entry classes one scan has met, valid while the queue's revision
+/// does not move. Scan-local: it is built after the scan's first evaluation and dropped with the
+/// scan, so no event can leave a stale verdict behind. It remembers at most `limit` classes.
+///
+/// A scan costs one worker selection per class and revision instead of one per blocked entry:
+/// `O(entries * classes)` comparisons plus `O(workers)` per class.
+struct ClassCache {
+    limit: usize,
+    revision: u64,
+    classes: Vec<(EntryClass, Block)>,
+}
+
+impl ClassCache {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            revision: 0,
+            classes: Vec::new(),
+        }
+    }
+
+    /// The verdict of `op`'s class at `revision`, if the scan has evaluated one.
+    fn verdict(&mut self, revision: u64, op: &Operation) -> Option<Block> {
+        if self.revision != revision {
+            self.classes.clear();
+            self.revision = revision;
+        }
+        self.classes
+            .iter()
+            .find(|(class, _)| class.matches(op))
+            .map(|&(_, blocked)| blocked)
+    }
+
+    /// Remembers that `op`'s class was blocked for `blocked` at `revision`.
+    fn record(&mut self, revision: u64, op: &Operation, blocked: Block) {
+        if self.revision == revision && self.classes.len() < self.limit {
+            self.classes.push((EntryClass::of(op), blocked));
+        }
+    }
+}
+
 /// How one segment of a placement scan ended.
 enum SegmentEnd {
     /// It inspected `scan_limit` blocked entries.
@@ -1354,6 +1469,7 @@ struct Scan<'a, 'b> {
     out: &'a mut Vec<PlacedAssignment>,
     backfill: Option<&'a mut Backfill<'b>>,
     saw_feasible: [bool; 2],
+    classes: ClassCache,
 }
 
 impl Scan<'_, '_> {
@@ -1379,18 +1495,44 @@ impl Scan<'_, '_> {
             let Some(op) = self.operations.get(entry.key) else {
                 continue;
             };
-            let selection = self
-                .target
-                .select_worker(op, self.workers, self.queue, entry);
-            let (worker_key, fill) = match resolve_backfill(
-                selection,
-                entry,
-                op,
-                self.operations,
-                self.queue,
-                self.workers,
-                self.backfill.as_deref_mut(),
-            ) {
+            let held = already_held(self.queue, entry, op);
+            let cached = if held {
+                None
+            } else {
+                self.classes.verdict(self.queue.revision(), op)
+            };
+            self.queue.count_scan_entry(segment, cached.is_some());
+            let resolved = if let Some(blocked) = cached {
+                debug_assert_eq!(
+                    evaluate(
+                        self.target,
+                        entry,
+                        op,
+                        self.operations,
+                        self.queue,
+                        self.workers,
+                        self.backfill.as_deref_mut()
+                    ),
+                    Err(blocked),
+                    "an entry of the same class must get the verdict the class got"
+                );
+                Err(blocked)
+            } else {
+                let evaluated = evaluate(
+                    self.target,
+                    entry,
+                    op,
+                    self.operations,
+                    self.queue,
+                    self.workers,
+                    self.backfill.as_deref_mut(),
+                );
+                if let (Err(blocked), false) = (&evaluated, held) {
+                    self.classes.record(self.queue.revision(), op, *blocked);
+                }
+                evaluated
+            };
+            let (worker_key, fill) = match resolved {
                 Ok(worker) => worker,
                 Err(reason) => {
                     hold_on_block(
@@ -1981,7 +2123,10 @@ mod tests {
             let mut out = Vec::new();
             scan_queue(
                 target,
-                64,
+                ScanLimits {
+                    entries: 64,
+                    classes: DEFAULT_CLASSES,
+                },
                 &mut self.ops,
                 &mut self.queue,
                 &mut self.workers,
@@ -4371,6 +4516,83 @@ mod tests {
         assert_eq!(
             out[0].worker, preferred,
             "a scan of the fallback fleet still prefers the idle preferred worker"
+        );
+    }
+
+    /// An entry reuses a class's verdict only if it differs from the entry that earned it in
+    /// nothing a verdict reads.
+    #[test]
+    fn entries_differing_in_one_component_do_not_share_a_class_verdict() {
+        let mut ops = Operations::new();
+        let mut queue = OperationQueue::new(2).expect("queue");
+        let mut admit = |name: &str, edit: &dyn Fn(&mut NewOperation)| {
+            let mut new = new_operation(name, &[0], 100, 1_000, 1);
+            edit(&mut new);
+            admit_new(&mut ops, &mut queue, new)
+        };
+        let base = admit("operations/base", &|_| {});
+        let twin = admit("operations/twin", &|_| {});
+        let variants = [
+            (
+                "candidates",
+                admit("operations/candidates", &|new| {
+                    new.candidates = FleetSet::try_from_indices([0, 1]).expect("fleets");
+                }),
+            ),
+            (
+                "priority",
+                admit("operations/priority", &|new| new.priority = 200),
+            ),
+            (
+                "reservation",
+                admit("operations/reservation", &|new| {
+                    new.reservation.memory = Bytes::gib(2);
+                }),
+            ),
+            (
+                "environment",
+                admit("operations/environment", &|new| {
+                    new.environment = Some("host:x".parse().expect("identity"));
+                }),
+            ),
+            (
+                "target",
+                admit("operations/target", &|new| {
+                    new.target = Some("//a:b".parse().expect("target"));
+                }),
+            ),
+            (
+                "mnemonic",
+                admit("operations/mnemonic", &|new| {
+                    new.mnemonic = Some("Compile".parse().expect("mnemonic"));
+                }),
+            ),
+        ];
+        let preempted = admit("operations/preempted", &|_| {});
+        ops.get_mut(preempted).expect("op").backfill_preemptions = 1;
+
+        let mut cache = ClassCache::new(DEFAULT_CLASSES);
+        assert_eq!(cache.verdict(7, ops.get(base).expect("base")), None);
+        cache.record(7, ops.get(base).expect("base"), Block::NoTierCredit);
+        assert_eq!(
+            cache.verdict(7, ops.get(twin).expect("twin")),
+            Some(Block::NoTierCredit),
+            "an identical entry shares the verdict"
+        );
+        for (component, key) in variants
+            .into_iter()
+            .chain([("backfill_preemptions", preempted)])
+        {
+            assert_eq!(
+                cache.verdict(7, ops.get(key).expect("variant")),
+                None,
+                "an entry differing in its {component} must be evaluated on its own"
+            );
+        }
+        assert_eq!(
+            cache.verdict(8, ops.get(twin).expect("twin")),
+            None,
+            "a verdict does not outlive the queue revision it was found at"
         );
     }
 

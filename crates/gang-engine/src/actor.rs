@@ -781,6 +781,7 @@ struct ControllerActor<C> {
     pending_repaired: Option<Tick>,
     metrics_interval: Duration,
     dispatch_segments: Counter<u64>,
+    scan_entries: Counter<u64>,
     backfill_assignments: Counter<u64>,
     backfill_preemptions: Counter<u64>,
     backfill_fence_refused: Counter<u64>,
@@ -832,6 +833,15 @@ fn reported_evacuation(reason: proto::EvacuationReason) -> Option<WorkerEvacuati
         }
         proto::EvacuationReason::SpotInterruption => Some(WorkerEvacuation::SpotInterruption),
     }
+}
+
+/// Queued entries the dispatch scans inspected, by scan segment and by whether the verdict was
+/// evaluated or taken from an identical entry of the same scan.
+fn scan_entries_counter(meter: &opentelemetry::metrics::Meter) -> Counter<u64> {
+    meter
+        .u64_counter("gang.scheduler.scan.entries")
+        .with_description("Queued entries the dispatch scans inspected, by segment and outcome")
+        .build()
 }
 
 impl<C: Clock + 'static> ControllerActor<C> {
@@ -906,6 +916,7 @@ impl<C: Clock + 'static> ControllerActor<C> {
                 .u64_counter("gang.scheduler.dispatch.segment")
                 .with_description("Dispatches by the part of the queue scan that found them")
                 .build(),
+            scan_entries: scan_entries_counter(&meter),
             backfill_assignments: meter
                 .u64_counter("gang.scheduler.backfill.assignments")
                 .build(),
@@ -1913,6 +1924,22 @@ impl<C: Clock + 'static> ControllerActor<C> {
         self.effect_scratch = batch;
         self.publish_pending(now.tick);
         self.capacity_mismatch.publish(self.scheduler.capacity());
+        for (segment, counts) in self.scheduler.take_scan_counts() {
+            for (outcome, count) in [
+                ("evaluated", counts.evaluated),
+                ("cache_hit", counts.cache_hit),
+            ] {
+                if count != 0 {
+                    self.scan_entries.add(
+                        count,
+                        &[
+                            KeyValue::new("segment", segment.as_str()),
+                            KeyValue::new("outcome", outcome),
+                        ],
+                    );
+                }
+            }
+        }
         let mut changed = false;
         for (tier, events) in self.scheduler.take_headroom_events() {
             for (result, count) in events.counts() {

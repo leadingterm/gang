@@ -138,6 +138,9 @@ const DEFAULT_DISPATCH_ACK_TIMEOUT: NonZeroDuration = NonZeroDuration::from_secs
 /// Default maximum queued jobs inspected per scheduler dispatch scan: 256.
 const DEFAULT_DISPATCH_SCAN_LIMIT: NonZeroUsize = NonZeroUsize::new(256).expect("256 is non-zero");
 
+/// Default number of entry classes one scheduler dispatch scan remembers a blocked verdict for: 64.
+const DEFAULT_DISPATCH_CLASS_LIMIT: NonZeroUsize = NonZeroUsize::new(64).expect("64 is non-zero");
+
 /// Default maximum combined `Action` + `Command` bytes inlined in `Assign`: 64 KiB.
 const DEFAULT_ASSIGN_INLINE_MAX: Bytes = Bytes::kib(64);
 
@@ -336,6 +339,9 @@ pub struct ServerConfig {
     pub dispatch_ack_timeout: NonZeroDuration,
     /// Maximum queued jobs inspected per scheduler dispatch scan. Defaults to 256.
     pub dispatch_scan_limit: NonZeroUsize,
+    /// Entry classes one scheduler dispatch scan remembers a blocked verdict for: queued entries
+    /// that differ in nothing a placement reads share one evaluation per scan. Defaults to 64.
+    pub dispatch_class_limit: NonZeroUsize,
     /// Maximum combined `Action` + `Command` bytes inlined in `Assign`. Must be below
     /// `http2.max_message_size` minus the fixed `Assign` frame overhead. Defaults to 64 KiB.
     pub assign_inline_max: Bytes,
@@ -391,6 +397,7 @@ struct RawServer {
     worker_outbound_depth: NonZeroUsize,
     dispatch_ack_timeout: NonZeroDuration,
     dispatch_scan_limit: NonZeroUsize,
+    dispatch_class_limit: NonZeroUsize,
     assign_inline_max: Bytes,
     max_inflight_blob_bytes: NonZeroBytes,
     unbudgeted_memory_reserve: NonZeroBytes,
@@ -435,6 +442,7 @@ impl Default for RawServer {
             worker_outbound_depth: DEFAULT_WORKER_OUTBOUND_DEPTH,
             dispatch_ack_timeout: DEFAULT_DISPATCH_ACK_TIMEOUT,
             dispatch_scan_limit: DEFAULT_DISPATCH_SCAN_LIMIT,
+            dispatch_class_limit: DEFAULT_DISPATCH_CLASS_LIMIT,
             assign_inline_max: DEFAULT_ASSIGN_INLINE_MAX,
             max_inflight_blob_bytes: DEFAULT_MAX_INFLIGHT_BLOB_BYTES,
             unbudgeted_memory_reserve: DEFAULT_UNBUDGETED_MEMORY_RESERVE,
@@ -526,6 +534,7 @@ impl TryFrom<RawServer> for ServerConfig {
             worker_outbound_depth: raw.worker_outbound_depth,
             dispatch_ack_timeout: raw.dispatch_ack_timeout,
             dispatch_scan_limit: raw.dispatch_scan_limit,
+            dispatch_class_limit: raw.dispatch_class_limit,
             assign_inline_max: raw.assign_inline_max,
             max_inflight_blob_bytes: raw.max_inflight_blob_bytes,
             unbudgeted_memory_reserve: raw.unbudgeted_memory_reserve,
@@ -576,6 +585,7 @@ impl From<ServerConfig> for RawServer {
             worker_outbound_depth: config.worker_outbound_depth,
             dispatch_ack_timeout: config.dispatch_ack_timeout,
             dispatch_scan_limit: config.dispatch_scan_limit,
+            dispatch_class_limit: config.dispatch_class_limit,
             assign_inline_max: config.assign_inline_max,
             max_inflight_blob_bytes: config.max_inflight_blob_bytes,
             unbudgeted_memory_reserve: config.unbudgeted_memory_reserve,
@@ -814,6 +824,7 @@ mod tests {
             std::time::Duration::from_secs(10)
         );
         assert_eq!(default.dispatch_scan_limit.get(), 256);
+        assert_eq!(default.dispatch_class_limit.get(), 64);
         assert_eq!(default.assign_inline_max, Bytes::kib(64));
         assert_eq!(default.max_inflight_blob_bytes, NonZeroBytes::gib(1));
         assert_eq!(default.unbudgeted_memory_reserve, NonZeroBytes::mib(1536));
@@ -827,6 +838,7 @@ scheduler_batch = 128
 worker_outbound_depth = 512
 dispatch_ack_timeout = '25s'
 dispatch_scan_limit = 1024
+dispatch_class_limit = 128
 assign_inline_max = '0B'
 max_inflight_blob_bytes = '2GiB'
 unbudgeted_memory_reserve = '2GiB'
@@ -841,6 +853,7 @@ read_chunk = '128KiB'
             std::time::Duration::from_secs(25)
         );
         assert_eq!(custom.dispatch_scan_limit.get(), 1024);
+        assert_eq!(custom.dispatch_class_limit.get(), 128);
         assert_eq!(custom.assign_inline_max, Bytes::new(0));
         assert_eq!(custom.max_inflight_blob_bytes, NonZeroBytes::gib(2));
         assert_eq!(custom.unbudgeted_memory_reserve, NonZeroBytes::gib(2));
@@ -860,6 +873,7 @@ read_chunk = '128KiB'
             "transport = 'plaintext'\nworker_outbound_depth = 0",
             "transport = 'plaintext'\ndispatch_ack_timeout = '0s'",
             "transport = 'plaintext'\ndispatch_scan_limit = 0",
+            "transport = 'plaintext'\ndispatch_class_limit = 0",
             "transport = 'plaintext'\nmax_inflight_blob_bytes = '0B'",
             "transport = 'plaintext'\nread_chunk = '0B'",
         ] {

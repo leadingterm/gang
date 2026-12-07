@@ -2345,6 +2345,17 @@ mod tests {
             .find(|point| point.attributes["segment"] == "resume")
             .expect("a resume dispatch is counted");
         assert_eq!(resumed.value, Reading::Count(1));
+        let scanned = exports.latest("gang.scheduler.scan.entries");
+        let counted = |outcome: &str| {
+            scanned
+                .iter()
+                .filter(|point| point.attributes["outcome"] == outcome)
+                .count()
+        };
+        assert!(
+            counted("evaluated") > 0 && counted("cache_hit") > 0,
+            "the three identical whole-worker actions share one evaluation: {scanned:?}"
+        );
         let events = LOGGED.lock().clone();
         let dispatch = events
             .iter()
