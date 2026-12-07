@@ -64,6 +64,8 @@ struct Release {
     late: bool,
     resources: ActionResources,
     compute: bool,
+    /// The head whose hold owns this attempt's lease, which it may revoke at any time.
+    lease_holder: Option<OperationKey>,
 }
 
 /// Each worker's projected releases, computed at most once per [`Backfill`] and shared by every
@@ -222,10 +224,21 @@ impl Backfill<'_> {
         worker_key: WorkerKey,
         worker: &Worker,
     ) -> Option<ProjectedFit> {
-        let head = operations.get(head.key)?;
-        let reserved = worker.ledger.reserved();
+        let holder = head.key;
+        let head = operations.get(holder)?;
         let capacity = worker.ledger.capacity();
-        let inflight = worker.inflight_attempts;
+        let schedule = self.schedule(operations, worker_key);
+        let releases = self.schedules.releases.get(schedule).unwrap_or_default();
+        // The head's own leases are its to revoke: they never stand in its way, so a shadow
+        // projected again for a smaller head is never held back by fills leased for a larger one.
+        let mut reserved = worker.ledger.reserved();
+        let mut inflight = worker.inflight_attempts;
+        for release in releases
+            .iter()
+            .filter(|release| release.lease_holder == Some(holder))
+        {
+            release.free(&mut reserved, &mut inflight);
+        }
         let fits = |reserved: ActionResources, inflight| {
             worker.slot_ceiling().is_none_or(|limit| inflight < limit)
                 && head.reservation.cpu_millicores
@@ -241,13 +254,14 @@ impl Backfill<'_> {
                 firm: Some(self.now.tick),
             });
         }
-        let schedule = self.schedule(operations, worker_key);
-        let releases = self.schedules.releases.get(schedule).unwrap_or_default();
         // Every release projects the fit; late attempts never release in the firm projection.
         let mut every = (reserved, inflight);
         let mut firm = (reserved, inflight);
         let mut at = None;
-        for release in releases {
+        for release in releases
+            .iter()
+            .filter(|release| release.lease_holder != Some(holder))
+        {
             if at.is_none() {
                 release.free(&mut every.0, &mut every.1);
                 if fits(every.0, every.1) {
@@ -280,6 +294,7 @@ impl Backfill<'_> {
             let Some(attempt) = self.attempts.get(key) else {
                 continue;
             };
+            let lease_holder = attempt.backfill_lease().map(|lease| lease.holder);
             let (at, late) = if let Some(lease) = attempt.backfill_lease() {
                 (lease.shadow.max(self.now.tick), false)
             } else if let Some(cleanup) = attempt.backfill_cleanup_deadline() {
@@ -317,6 +332,7 @@ impl Backfill<'_> {
                 late,
                 resources,
                 compute,
+                lease_holder,
             });
         }
         let schedule = start..self.schedules.releases.len();

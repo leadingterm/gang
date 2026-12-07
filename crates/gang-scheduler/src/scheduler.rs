@@ -3914,8 +3914,28 @@ mod tests {
         sched.dispatch_fleets(opened, now(second), &mut Effects::new());
     }
 
+    /// How the fill sits beside a held head refitted below its 120 GiB reservation.
+    #[derive(Clone, Copy, Debug)]
+    enum RefitFill {
+        /// Refitted to 72 GiB, the head fits beside the 16 GiB fill once the 20 s blocker ends,
+        /// and not even without the fill before.
+        Beside,
+        /// Refitted to 90 GiB, the head needs the fill's 16 GiB too once the 20 s blocker ends.
+        InTheWay,
+    }
+
     #[test]
     fn a_refit_reprojects_the_held_head_shadow_and_its_leases() {
+        for fill in [RefitFill::Beside, RefitFill::InTheWay] {
+            refit_under_a_lease(fill);
+        }
+    }
+
+    /// A 128 GiB worker runs a 100 s and a 20 s 32 GiB blocker; a 120 GiB head holds it until
+    /// both end, and a 16 GiB fill is leased to that 100 s shadow. A refit shrinks the head: its
+    /// shadow is projected again with its own lease left out, since the head may revoke it, so it
+    /// moves to the 20 s blocker's end, and the fill's lease ends by it.
+    fn refit_under_a_lease(fill_fit: RefitFill) {
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
         let mut sched = make_scheduler(&cat, default_policy());
         let (key, second) = seed_memory_history(&mut sched, 100);
@@ -3964,8 +3984,11 @@ mod tests {
         assert_eq!(sched.queue().backfill_shadow(0, entry), at(100));
         assert_eq!(lease(&sched), at(100));
 
-        // At 60 GiB the head fits once the 20 s blocker ends, beside the fill.
-        refit_history_to(&mut sched, &key, second, 50);
+        let (peak_gib, refitted_gib) = match fill_fit {
+            RefitFill::Beside => (60, 72),
+            RefitFill::InTheWay => (75, 90),
+        };
+        refit_history_to(&mut sched, &key, second, peak_gib);
         assert_eq!(
             sched
                 .operations()
@@ -3973,17 +3996,18 @@ mod tests {
                 .expect("head")
                 .reservation
                 .memory,
-            Bytes::gib(60)
+            Bytes::gib(refitted_gib),
+            "{fill_fit:?}"
         );
         assert_eq!(
             sched.queue().backfill_shadow(0, entry),
             at(20),
-            "the shadow is projected again for the new reservation"
+            "{fill_fit:?}: the shadow is projected again for the new reservation"
         );
         assert_eq!(
             lease(&sched),
             at(20),
-            "the fill's lease ends by the new shadow"
+            "{fill_fit:?}: the fill's lease ends by the new shadow"
         );
     }
 

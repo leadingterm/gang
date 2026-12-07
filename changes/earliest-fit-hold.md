@@ -24,7 +24,8 @@
   releases once, whatever the number of held actions.
 - Revocable backfill considers every held worker whose drain leaves room, not only the first.
 - When a refit changes a held action's reservation, its backfill shadow is projected again and
-  the revocable leases on its worker end by the new one.
+  the revocable leases on its worker end by the new one; fills leased for the larger reservation
+  no longer push that shadow later.
 
 ### Changed
 
