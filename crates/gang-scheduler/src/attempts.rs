@@ -187,10 +187,10 @@ pub struct AttemptUsage {
     /// Cumulative CPU time consumed by the action's processes, or `None` when the worker did not
     /// measure it. An unmeasured attempt teaches nothing about CPU.
     pub cpu_time: Option<Duration>,
-    /// Maximum mean CPU burn in millicores over any full trailing sustained window of the
-    /// attempt; `None` for attempts shorter than the window. Learned alongside the lifetime
-    /// average, whichever is larger.
-    pub sustained_cpu_millicores: Option<u64>,
+    /// The `[actions.cpu] window_quantile` quantile of the attempt's mean CPU burn in
+    /// millicores over each full trailing sustained window; `None` for attempts shorter than the
+    /// window. Learned alongside the lifetime average, whichever is larger.
+    pub window_quantile_cpu_millicores: Option<u64>,
     /// Wall-clock execution duration on the worker.
     pub wall_time: Duration,
     /// Kernel `cgroup` `oom_kill` counter observed on the action's scope.
@@ -325,12 +325,14 @@ struct AttemptCpuReservation {
     assign_seq: u64,
 }
 
-/// Live lower-bound measurements for an active attempt.
+/// Live measurements for an active attempt: a working-set lower bound and a current CPU
+/// estimate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttemptUsageUpdate {
     /// Attempt identifier.
     pub attempt_id: AttemptId,
-    /// Observed CPU burn in millicores.
+    /// The attempt's current CPU estimate in millicores, which a later update may lower; zero
+    /// when the update carries none.
     pub cpu_millicores: u64,
     /// Observed working-set memory.
     pub memory: Bytes,
@@ -1839,10 +1841,10 @@ fn finish_completion_failure(
 }
 
 /// The CPU statistic an attempt contributes to learned history: the larger of its lifetime
-/// average and its worker-measured sustained peak window. `None` when CPU was not measured.
+/// average and its worker-measured window quantile. `None` when CPU was not measured.
 fn attempt_cpu_millicores(usage: &AttemptUsage) -> Option<u64> {
     let average = average_cpu_millicores(usage.cpu_time?, usage.wall_time)?;
-    Some(average.max(usage.sustained_cpu_millicores.unwrap_or(0)))
+    Some(average.max(usage.window_quantile_cpu_millicores.unwrap_or(0)))
 }
 
 fn average_cpu_millicores(cpu_time: Duration, wall_time: Duration) -> Option<u64> {
@@ -2065,7 +2067,7 @@ mod tests {
 
     fn normal_usage() -> AttemptUsage {
         AttemptUsage {
-            sustained_cpu_millicores: None,
+            window_quantile_cpu_millicores: None,
             peak_memory: Some(Bytes::gib(2)),
             peak_disk: Some(Bytes::gib(1)),
             cpu_time: Some(Duration::from_secs(12)),
@@ -2867,12 +2869,12 @@ mod tests {
     fn learned_cpu_millicores(
         cpu_time: Duration,
         wall_time: Duration,
-        sustained_cpu_millicores: Option<u64>,
+        window_quantile_cpu_millicores: Option<u64>,
     ) -> u64 {
         let mut env = setup_env();
         let usage = AttemptUsage {
             cpu_time: Some(cpu_time),
-            sustained_cpu_millicores,
+            window_quantile_cpu_millicores,
             wall_time,
             ..normal_usage()
         };
@@ -2881,13 +2883,13 @@ mod tests {
     }
 
     #[test]
-    fn learned_cpu_is_the_larger_of_sustained_peak_and_lifetime_average() {
+    fn learned_cpu_is_the_larger_of_window_quantile_and_lifetime_average() {
         let (cpu, wall) = (Duration::from_secs(1), Duration::from_secs(4));
-        // 250m average hiding an 8-core sustained phase: the peak window is learned (+20%).
+        // 250m average hiding an 8-core sustained phase: the window quantile is learned (+20%).
         assert_eq!(learned_cpu_millicores(cpu, wall, Some(8_000)), 9_600);
-        // No sustained reading: the 250m lifetime average is learned.
+        // No window reading: the 250m lifetime average is learned.
         assert_eq!(learned_cpu_millicores(cpu, wall, None), 300);
-        // A sustained reading below the lifetime average never lowers it.
+        // A window quantile below the lifetime average never lowers it.
         let (cpu, wall) = (Duration::from_secs(4), Duration::from_secs(4));
         assert_eq!(learned_cpu_millicores(cpu, wall, Some(500)), 1_200);
     }
@@ -2906,7 +2908,7 @@ mod tests {
 
         let unmeasured = AttemptUsage {
             cpu_time: None,
-            sustained_cpu_millicores: None,
+            window_quantile_cpu_millicores: None,
             ..measured
         };
         execute_with_usage(&mut env, 3, unmeasured);
@@ -2954,7 +2956,7 @@ mod tests {
                 attempt_id: &aid1,
                 now: now(5),
                 usage: AttemptUsage {
-                    sustained_cpu_millicores: None,
+                    window_quantile_cpu_millicores: None,
                     peak_memory: Some(Bytes::gib(4)),
                     peak_disk: None,
                     cpu_time: Some(Duration::from_secs(2)),

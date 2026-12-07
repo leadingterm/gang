@@ -934,7 +934,7 @@ mod harness {
                 self.metrics.executed_ok += 1;
             }
             let usage = AttemptUsage {
-                sustained_cpu_millicores: None,
+                window_quantile_cpu_millicores: None,
                 peak_memory: Some(Bytes::gib(peak_mem_gib)),
                 peak_disk: Some(Bytes::gib(peak_disk_gib)),
                 cpu_time: Some(Duration::from_millis(self.rng.range_u64(500, 4_000))),
@@ -2088,7 +2088,7 @@ mod harness {
             AttemptPhase::Running => WorkerEvent::Executed(WorkerExecuted {
                 attempt_id,
                 usage: AttemptUsage {
-                    sustained_cpu_millicores: None,
+                    window_quantile_cpu_millicores: None,
                     peak_memory: Some(Bytes::gib(1)),
                     peak_disk: Some(Bytes::gib(1)),
                     cpu_time: Some(Duration::from_secs(1)),
@@ -3998,7 +3998,7 @@ mod harness {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: att2_id.clone(),
                 usage: AttemptUsage {
-                    sustained_cpu_millicores: None,
+                    window_quantile_cpu_millicores: None,
                     peak_memory: Some(Bytes::gib(18)),
                     peak_disk: Some(Bytes::gib(2)),
                     cpu_time: Some(Duration::from_secs(2)),
@@ -4363,7 +4363,7 @@ mod harness {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: att1.clone(),
                 usage: AttemptUsage {
-                    sustained_cpu_millicores: None,
+                    window_quantile_cpu_millicores: None,
                     peak_memory: Some(Bytes::gib(10)),
                     peak_disk: Some(Bytes::gib(12)),
                     cpu_time: Some(Duration::from_secs(14)),

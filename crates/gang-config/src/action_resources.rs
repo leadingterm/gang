@@ -112,11 +112,16 @@ pub struct CpuTuning {
     /// CPU sampling interval. Default: 1 second.
     #[worker_reads(worker)]
     pub sample_interval: NonZeroDuration,
-    /// Trailing window over which an attempt's mean CPU burn is learned as sustained use; it
-    /// spans [`Self::MIN_WINDOW_SAMPLES`] to [`Self::MAX_WINDOW_SAMPLES`] sample intervals, since
-    /// each attempt preallocates one slot per interval. Default: 10 seconds.
+    /// Trailing window over which an attempt's mean CPU burn is measured; it spans
+    /// [`Self::MIN_WINDOW_SAMPLES`] to [`Self::MAX_WINDOW_SAMPLES`] sample intervals, since each
+    /// attempt preallocates one slot per interval. Default: 10 seconds.
     #[worker_reads(worker)]
     pub sustained_window: NonZeroDuration,
+    /// Percentile (1-100) of an attempt's window means that it reports as its CPU use for
+    /// learning, so a burst that fills fewer than `100 - window_quantile` percent of the
+    /// attempt's windows does not set its reservation. Default: 95.
+    #[worker_reads(worker)]
+    pub window_quantile: Percent,
     /// Minimum proportional increase for reporting live attempt usage. Default: 25.
     #[worker_reads(worker)]
     pub inflight_report_delta_percent: Percent,
@@ -156,6 +161,7 @@ impl Default for CpuTuning {
             decay_window: NonZeroDuration::from_secs(25),
             sample_interval: NonZeroDuration::from_secs(1),
             sustained_window: NonZeroDuration::from_secs(10),
+            window_quantile: Percent::from_percent(95),
             inflight_report_delta_percent: Percent::from_percent(25),
             max_reclaimed_cpu_ratio: NonZeroU32::MIN.saturating_add(3),
         }
@@ -341,6 +347,7 @@ mod tests {
                 "cpu.saturate_psi_percent",
                 "cpu.saturate_utilization_percent",
                 "cpu.sustained_window",
+                "cpu.window_quantile",
                 "disk.enforcement",
                 "disk.headroom_percent",
                 "disk.pressure_free_percent",

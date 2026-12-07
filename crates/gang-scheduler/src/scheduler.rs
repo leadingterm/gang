@@ -949,7 +949,7 @@ impl Scheduler {
                             (update.memory.get() > 0).then_some(update.memory.get().div_ceil(1024)),
                             now.wall.as_unix_millis() / 1000,
                         );
-                    if recorded == Inflight::Raised {
+                    if recorded == Inflight::Changed {
                         opened |= self.refit_siblings_of(&key, now, None);
                     }
                 }
@@ -3364,7 +3364,7 @@ mod tests {
 
     fn ok_usage() -> AttemptUsage {
         AttemptUsage {
-            sustained_cpu_millicores: None,
+            window_quantile_cpu_millicores: None,
             peak_memory: Some(Bytes::gib(1)),
             peak_disk: Some(Bytes::gib(1)),
             cpu_time: Some(Duration::from_secs(2)),
@@ -3431,6 +3431,77 @@ mod tests {
                 .reservation,
             fresh,
             "a queued sibling follows the live history exactly as a fresh admission would"
+        );
+    }
+
+    #[test]
+    fn a_cold_keys_cpu_estimate_follows_the_latest_inflight_report() {
+        let catalog = FleetCatalog::try_new(vec![fleet_props("small", 16, None)]).expect("catalog");
+        let mut sched = make_scheduler(&catalog, default_policy());
+        let mut out = Effects::new();
+        let mut reg = worker_reg("small", "i-live", 1, 8_000, 16, 100);
+        reg.ceilings.cpu_millicores = 8_000;
+        reg.max_inflight = NonZeroU32::new(1);
+        let worker = sched.register(now(1), reg, &mut out).expect("worker");
+        let operation = sched
+            .execute(
+                now(2),
+                exec_req("operations/first", b"first", 100),
+                &mut out,
+            )
+            .expect("first");
+        let (_, _, attempt_id, _) = extract_assign(&out).expect("assigned");
+        let sibling = sched
+            .execute(
+                now(3),
+                exec_req("operations/sibling", b"sibling", 100),
+                &mut out,
+            )
+            .expect("sibling");
+        let key = sched
+            .profiles
+            .get(&operation)
+            .and_then(|profile| profile.history.key().cloned())
+            .expect("history key");
+        let mut queued_cpu = Vec::new();
+        for (time, cpu_millicores) in [(4, 6_000), (5, 2_000), (6, 0)] {
+            sched.on_worker(
+                now(time),
+                worker,
+                WorkerEvent::KeepAlive {
+                    cache: None,
+                    memory_capacity: None,
+                    load: None,
+                    inflight: vec![crate::attempts::AttemptUsageUpdate {
+                        attempt_id: attempt_id.clone(),
+                        cpu_millicores,
+                        memory: Bytes::new(512 * 1024 * 1024),
+                    }],
+                },
+                &mut out,
+            );
+            let fresh = fresh_reservation(&mut sched, time, &format!("operations/fresh-{time}"));
+            let queued = sched
+                .operations()
+                .get(sibling)
+                .expect("sibling")
+                .reservation;
+            assert_eq!(
+                queued, fresh,
+                "the queued sibling follows the estimate as a fresh admission would at {time}"
+            );
+            queued_cpu.push(queued.cpu_millicores);
+        }
+        assert!(
+            queued_cpu[0] > queued_cpu[1] && queued_cpu[1] == queued_cpu[2],
+            "the queued sibling's CPU follows a lowered estimate down and keeps it when a report \
+             carries none: {queued_cpu:?}"
+        );
+        let sketch = sched.learned.histories_mut().resource_mut();
+        let entry = sketch.lookup(&key, 6).expect("live entry");
+        assert_eq!(
+            entry.live_cpu_millicores, 2_000,
+            "a lower estimate replaces a higher one, and a report without one keeps it"
         );
     }
 
@@ -4293,7 +4364,7 @@ mod tests {
                 usage: AttemptUsage {
                     cpu_time: Some(Duration::from_secs(25)),
                     wall_time: Duration::from_secs(10),
-                    sustained_cpu_millicores: Some(2_000),
+                    window_quantile_cpu_millicores: Some(2_000),
                     peak_memory: Some(Bytes::gib(6)),
                     ..AttemptUsage::default()
                 },
@@ -6814,12 +6885,12 @@ mod tests {
         (sched, worker)
     }
 
-    /// 3000m sustained with 20% headroom. The 3000m bucket midpoint (3083m) exceeds the exact
+    /// 3000m window quantile with 20% headroom. The 3000m bucket midpoint (3083m) exceeds the exact
     /// maximum, so the exact-max cap makes the result exact.
     const COLD_LEARNED_MILLICORES: u64 = 3_600;
 
     /// Runs one attempt of `request` to completion with a 500m lifetime average and a 3000m
-    /// sustained window, returning the CPU reserved for it.
+    /// window quantile, returning the CPU reserved for it.
     fn run_cold_attempt(
         sched: &mut Scheduler,
         worker: WorkerKey,
@@ -6829,7 +6900,7 @@ mod tests {
         let usage = AttemptUsage {
             cpu_time: Some(Duration::from_secs(5)),
             wall_time: Duration::from_secs(10),
-            sustained_cpu_millicores: Some(3_000),
+            window_quantile_cpu_millicores: Some(3_000),
             peak_memory: Some(Bytes::gib(1)),
             peak_disk: Some(Bytes::gib(1)),
             oom_kills: 0,
@@ -6924,7 +6995,7 @@ mod tests {
         // Main learned the bucket upper edge (1681m) capped by the 1625m maximum, so 1950m with
         // headroom; this scenario's value differs from that and so discriminates the midpoint.
         const EXPECTED_MILLICORES: u64 = 1_850;
-        // The worker reports no sustained peak for an attempt shorter than the window, and a
+        // The worker reports no window quantile for an attempt shorter than the window, and a
         // legacy v0.4.10 report (field 6 only) parses to the same absent value (see
         // `legacy_report_carries_only_the_lifetime_average_into_learning`).
         let (mut sched, worker) = cold_history_scheduler();
@@ -6942,7 +7013,7 @@ mod tests {
                 let usage = AttemptUsage {
                     cpu_time: Some(Duration::from_secs(13)),
                     wall_time: Duration::from_secs(8),
-                    sustained_cpu_millicores: None,
+                    window_quantile_cpu_millicores: None,
                     peak_memory: Some(Bytes::gib(1)),
                     peak_disk: Some(Bytes::gib(1)),
                     oom_kills: 0,

@@ -898,13 +898,13 @@ fn parse_executed_frame(
     let timestamps = parse_timestamp_pair(started_proto, finished_proto);
     let wall_time = wall_duration_between(started_proto, finished_proto).unwrap_or(Duration::ZERO);
 
-    let (peak_memory, peak_disk, cpu_time, sustained_cpu_millicores, oom_kills) =
+    let (peak_memory, peak_disk, cpu_time, window_quantile_cpu_millicores, oom_kills) =
         match executed.usage {
             Some(usage) => (
                 usage.peak_memory_bytes.map(Bytes::new),
                 usage.peak_disk_bytes.map(Bytes::new),
                 usage.cpu_time.as_ref().and_then(proto_to_duration),
-                usage.sustained_cpu_millicores,
+                usage.window_quantile_cpu_millicores,
                 usage.oom_kills,
             ),
             None => (None, None, None, None, 0),
@@ -923,7 +923,7 @@ fn parse_executed_frame(
             peak_memory,
             peak_disk,
             cpu_time,
-            sustained_cpu_millicores,
+            window_quantile_cpu_millicores,
             wall_time,
             oom_kills,
         },
@@ -1787,9 +1787,9 @@ mod tests {
     }
 
     #[test]
-    fn sampled_peak_cpu_reaches_scheduler_executed_report() {
+    fn window_quantile_cpu_reaches_scheduler_executed_report() {
         let mut usage = crate::worker_sampling::AttemptUsage::default();
-        usage.sustained_cpu_millicores = Some(1_500);
+        usage.window_quantile_cpu_millicores = Some(1_500);
         let id = AttemptId::from_random_bytes([24; 16]);
         let (executed, _) = parse_executed_frame(proto::Executed {
             attempt: id.as_str().to_owned(),
@@ -1797,7 +1797,7 @@ mod tests {
             ..Default::default()
         })
         .expect("executed");
-        assert_eq!(executed.usage.sustained_cpu_millicores, Some(1_500));
+        assert_eq!(executed.usage.window_quantile_cpu_millicores, Some(1_500));
     }
 
     #[test]
@@ -1814,7 +1814,7 @@ mod tests {
             ..Default::default()
         })
         .expect("executed");
-        assert_eq!(executed.usage.sustained_cpu_millicores, None);
+        assert_eq!(executed.usage.window_quantile_cpu_millicores, None);
         assert_eq!(
             executed.usage.cpu_time, None,
             "unmeasured CPU stays unmeasured"
@@ -1832,7 +1832,7 @@ mod tests {
                 nanos: 0,
             }),
             peak_window_cpu_millicores: Some(15_000),
-            sustained_cpu_millicores: None,
+            window_quantile_cpu_millicores: None,
             ..Default::default()
         };
         let id = AttemptId::from_random_bytes([26; 16]);
@@ -1844,7 +1844,7 @@ mod tests {
         .expect("executed");
         assert_eq!(executed.usage.cpu_time, Some(Duration::from_secs(13)));
         assert_eq!(
-            executed.usage.sustained_cpu_millicores, None,
+            executed.usage.window_quantile_cpu_millicores, None,
             "field 6 must not appear in the parsed usage"
         );
     }
@@ -2152,7 +2152,7 @@ mod tests {
                 peak_disk_bytes: Some(128 << 20),
                 oom_kills: 0,
                 sampled: true,
-                sustained_cpu_millicores: Some(1_500),
+                window_quantile_cpu_millicores: Some(1_500),
                 ..Default::default()
             }),
             kill: None,
