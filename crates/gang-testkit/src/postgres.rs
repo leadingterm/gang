@@ -108,14 +108,77 @@ pub struct PostgresServer {
     socket: TempDir,
     log: Arc<Mutex<Vec<String>>>,
     _data: TempDir,
-    _install: TempDir,
+    _install: Arc<Install>,
     next_database: AtomicU64,
 }
 
-struct PreparedServer {
-    install: TempDir,
-    data: TempDir,
+/// A read-only unpacked `PostgreSQL` installation. Every server of the process that starts from the
+/// same archive runs from one, because unpacking its 300 MB dominates the cost of starting a server.
+struct Install {
+    _dir: TempDir,
     bin: PathBuf,
+}
+
+impl Install {
+    /// Returns the installation unpacked from `archive`, unpacking it only if no live server holds
+    /// one. Concurrent callers wait for the one unpack instead of repeating it; the directory is
+    /// removed when the last server using it is dropped.
+    fn shared(archive: &Path) -> Result<Arc<Self>, PostgresError> {
+        static INSTALLS: Mutex<Vec<(PathBuf, Weak<Install>)>> = Mutex::new(Vec::new());
+        let mut installs = INSTALLS.lock();
+        installs.retain(|(_, install)| install.strong_count() > 0);
+        let held = installs
+            .iter()
+            .find(|(path, _)| path == archive)
+            .and_then(|(_, install)| install.upgrade());
+        if let Some(install) = held {
+            return Ok(install);
+        }
+        let install = Arc::new(Self::unpack(archive)?);
+        installs.push((archive.to_owned(), Arc::downgrade(&install)));
+        Ok(install)
+    }
+
+    fn unpack(archive: &Path) -> Result<Self, PostgresError> {
+        let dir =
+            tempfile::tempdir().map_err(io_error("create PostgreSQL installation directory"))?;
+        let file = File::open(archive).map_err(io_error("open PostgreSQL archive"))?;
+        tar::Archive::new(GzDecoder::new(file))
+            .unpack(dir.path())
+            .map_err(io_error("unpack PostgreSQL archive"))?;
+        let mut entries =
+            fs::read_dir(dir.path()).map_err(io_error("read PostgreSQL installation"))?;
+        let root = entries
+            .next()
+            .transpose()
+            .map_err(io_error("read PostgreSQL installation"))?
+            .ok_or_else(|| {
+                io_error("read PostgreSQL installation")(io::Error::other(
+                    "archive has no root directory",
+                ))
+            })?;
+        if !root
+            .file_type()
+            .map_err(io_error("inspect PostgreSQL installation"))?
+            .is_dir()
+            || entries
+                .next()
+                .transpose()
+                .map_err(io_error("read PostgreSQL installation"))?
+                .is_some()
+        {
+            return Err(io_error("read PostgreSQL installation")(io::Error::other(
+                "archive must contain one root directory",
+            )));
+        }
+        let bin = root.path().join("bin");
+        Ok(Self { _dir: dir, bin })
+    }
+}
+
+struct PreparedServer {
+    install: Arc<Install>,
+    data: TempDir,
     tls_files: Option<(PathBuf, PathBuf)>,
 }
 
@@ -163,41 +226,10 @@ impl PostgresServer {
         archive: &Path,
         tls: Option<(&Path, &Path)>,
     ) -> Result<PreparedServer, PostgresError> {
-        let install =
-            tempfile::tempdir().map_err(io_error("create PostgreSQL installation directory"))?;
-        let file = File::open(archive).map_err(io_error("open PostgreSQL archive"))?;
-        tar::Archive::new(GzDecoder::new(file))
-            .unpack(install.path())
-            .map_err(io_error("unpack PostgreSQL archive"))?;
-        let mut entries =
-            fs::read_dir(install.path()).map_err(io_error("read PostgreSQL installation"))?;
-        let root = entries
-            .next()
-            .transpose()
-            .map_err(io_error("read PostgreSQL installation"))?
-            .ok_or_else(|| {
-                io_error("read PostgreSQL installation")(io::Error::other(
-                    "archive has no root directory",
-                ))
-            })?;
-        if !root
-            .file_type()
-            .map_err(io_error("inspect PostgreSQL installation"))?
-            .is_dir()
-            || entries
-                .next()
-                .transpose()
-                .map_err(io_error("read PostgreSQL installation"))?
-                .is_some()
-        {
-            return Err(io_error("read PostgreSQL installation")(io::Error::other(
-                "archive must contain one root directory",
-            )));
-        }
-        let bin = root.path().join("bin");
+        let install = Install::shared(archive)?;
         let data = tempfile::tempdir().map_err(io_error("create PostgreSQL data directory"))?;
         let pgdata = data.path().join("pgdata");
-        let output = Command::new(bin.join("initdb"))
+        let output = Command::new(install.bin.join("initdb"))
             .arg("-D")
             .arg(&pgdata)
             .args([
@@ -238,7 +270,6 @@ impl PostgresServer {
         Ok(PreparedServer {
             install,
             data,
-            bin,
             tls_files,
         })
     }
@@ -251,7 +282,6 @@ impl PostgresServer {
         let PreparedServer {
             install,
             data,
-            bin,
             tls_files,
         } = Self::prepare(archive, tls)?;
         let pgdata = data.path().join("pgdata");
@@ -264,7 +294,7 @@ impl PostgresServer {
         for _ in 0..if tls_files.is_some() { TLS_ATTEMPTS } else { 1 } {
             let port = Self::select_port(tls_files.is_some())?;
             let mut command = Self::server_command(
-                &bin,
+                &install.bin,
                 &pgdata,
                 socket.path(),
                 port,
