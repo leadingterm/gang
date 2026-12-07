@@ -10,11 +10,12 @@ A killed attempt proves only that its demand exceeded the peak it reached, and a
 
 ## Decision
 
-- An operation contributes one memory sample and one disk sample to its history key, like VPA's one peak per interval with the operation as the interval.
-- A kill records the peak its attempt reached plus 1 KiB: the attempt needed more than it got, so usable memory equal to that peak never holds it. A later attempt of the operation raises the sample to its own larger peak and never lowers it.
+- An operation contributes one memory sample and one disk sample to its history key, like VPA's one peak per interval with the operation as the interval. CPU is not affected.
+- A kill records the peak its attempt reached plus 1 KiB: the attempt needed more than it got, so usable memory equal to that peak never holds it. Only an attempt with no measured peak records its reservation instead. A later attempt of the operation raises the sample to its own larger peak and never lowers it.
+- A contribution belongs to the entry it went to: each entry carries a transient identity, so a retry after the key was evicted and recreated contributes afresh rather than touching another operation's sample.
 - The sample enters the p95 histogram and ages out with its half-window. There are no kill floors, releases or learning ceilings.
 - The reservation headroom applied to every sample is the only margin; no second bump.
-- A pressure kill counts like an OOM: the worker kills the attempt furthest over its reservation, so the victim exceeded what it reserved. VPA likewise feeds memory-pressure evictions as OOMs (`pkg/recommender/input/oom/observer.go`).
+- A pressure kill counts like an OOM, as VPA feeds memory-pressure evictions (`pkg/recommender/input/oom/observer.go`). The worker kills the attempt furthest over its reservation, but when none is over it kills the largest user, and a pool OOM can hit any attempt, so a victim may have stayed within its reservation. It teaches the peak it reached, as VPA records an eviction at the evicted container's usage (`observer.go:88-95`; only an `OOMKilled` container, whose usage Kubernetes does not report, is recorded at its request). Teaching the reservation instead would ratchet: each victim's sample would be the last reservation, and the next adds headroom to it.
 
 ## Consequences
 

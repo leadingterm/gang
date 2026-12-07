@@ -1651,28 +1651,34 @@ fn observe_execution(
         report.usage.oom_kills,
         report.side_channel_memory_failure,
     );
-    // The one derivation of a natural exit, for memory and disk alike.
+    let peak_memory_kb = usage_kib(report.usage.peak_memory);
+    let peak_disk_kb = usage_kib(report.usage.peak_disk);
+    // The one derivation of an ending, for memory and disk alike. A kill proves the attempt
+    // needed more than the peak it reached; the reservation stands in only when the worker
+    // measured no peak. A victim chosen inside its reservation teaches what it reached, as VPA
+    // records an eviction at the evicted container's usage: teaching the reservation would
+    // ratchet, each victim's sample becoming the next reservation before headroom.
     let ending = match (kill, report.termination) {
-        (Some(_), _) => Ending::Killed,
+        (Some(cause), _) => {
+            let resource = cause.resource();
+            let (measured, reserved) = match resource {
+                KillResource::Memory => (peak_memory_kb, reservation.memory),
+                KillResource::Disk => (peak_disk_kb, reservation.disk),
+            };
+            Ending::Killed {
+                resource,
+                peak_kb: measured.unwrap_or_else(|| reserved.get().div_ceil(1024)),
+            }
+        }
         (None, Termination::Exited) => Ending::Exited,
         (None, _) => Ending::Stopped,
     };
-    let peak_memory_kb = usage_kib(report.usage.peak_memory);
-    let peak_disk_kb = usage_kib(report.usage.peak_disk);
-    let killed_peak_memory_kb = kill
-        .filter(|k| k.resource() == KillResource::Memory)
-        .map(|_| peak_memory_kb.unwrap_or(reservation.memory.get().div_ceil(1024)));
-    let killed_peak_disk_kb = kill
-        .filter(|k| k.resource() == KillResource::Disk)
-        .map(|_| peak_disk_kb.unwrap_or(reservation.disk.get().div_ceil(1024)));
     sketch.observe(
         sketch_key,
         &Observation {
             peak_memory_kb: peak_memory_kb.unwrap_or(0),
             cpu_millicores: attempt_cpu_millicores(&report.usage),
             peak_disk_kb: peak_disk_kb.unwrap_or(0),
-            killed_peak_memory_kb,
-            killed_peak_disk_kb,
             ending,
             now_s: report.now.wall.as_unix_millis() / 1000,
         },
@@ -3065,6 +3071,31 @@ mod tests {
             "the operation still contributes one sample"
         );
         assert_eq!(entry.max_memory_kb(), 6 * GIB_KB);
+    }
+
+    #[test]
+    fn a_victim_killed_within_its_reservation_teaches_the_peak_it_reached() {
+        let mut env = setup_env();
+        let (op, profile) = sample_test_op(&mut env);
+        // Pressure chose this attempt at 1 GiB, inside its 4 GiB reservation.
+        let usage = AttemptUsage {
+            peak_memory: Some(Bytes::gib(1)),
+            ..normal_usage()
+        };
+        let _ = run_attempt(
+            &mut env,
+            (op, &profile),
+            (1, 2),
+            usage,
+            Termination::Killed(KillCause::MemoryPressure),
+        );
+        let entry = history(&mut env);
+        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(
+            entry.max_memory_kb(),
+            GIB_KB + 1,
+            "not its 4 GiB reservation, which would ratchet the next one"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Accepted; partly amended by ADR-71, which replaces kill floors with one sample per operation.
 
 ## Context
 

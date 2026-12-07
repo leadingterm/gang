@@ -475,8 +475,7 @@ pub(crate) fn lookup_history_keys(
 ///
 /// Memory and disk are learned only from natural exits and from kills of that resource, so other
 /// history says nothing about them: each takes its own cold default whenever it learned nothing.
-/// This deploy discards history anyway (resource generation 4), so no history recorded before
-/// disk was measured survives it. CPU stays at zero once `has_exact_history`.
+/// CPU stays at zero once `has_exact_history`.
 #[must_use]
 pub(crate) fn with_cold_defaults(
     learned: ActionResources,
@@ -775,6 +774,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::escalation::KillResource;
     use crate::sketch::{Budget, Ending, Observation, OperationPeaks, Policy};
 
     fn fleet(
@@ -901,8 +901,10 @@ mod tests {
             assert!(sketch.observe(
                 key.clone(),
                 &Observation {
-                    killed_peak_memory_kb: Some(64 * 1024 * 1024),
-                    ending: Ending::Killed,
+                    ending: Ending::Killed {
+                        resource: KillResource::Memory,
+                        peak_kb: 64 * 1024 * 1024,
+                    },
                     now_s: second,
                     ..Observation::default()
                 },
@@ -960,8 +962,10 @@ mod tests {
             SketchKey::for_attempt(None, None, "cmd1"),
             &Observation {
                 now_s: 10,
-                killed_peak_memory_kb: Some(100_000),
-                ending: Ending::Killed,
+                ending: Ending::Killed {
+                    resource: KillResource::Memory,
+                    peak_kb: 100_000,
+                },
                 ..Observation::default()
             },
             &mut OperationPeaks::default(),
@@ -1064,8 +1068,10 @@ mod tests {
             SketchKey::for_attempt(Some("//pkg:cell_0"), Some("TestRunner"), ""),
             &Observation {
                 cpu_millicores: Some(2_000),
-                killed_peak_memory_kb: Some(127 * 1024 * 1024),
-                ending: Ending::Killed,
+                ending: Ending::Killed {
+                    resource: KillResource::Memory,
+                    peak_kb: 127 * 1024 * 1024,
+                },
                 now_s: 10,
                 ..Observation::default()
             },
@@ -1260,8 +1266,10 @@ mod tests {
         assert!(sketch.observe(
             key,
             &Observation {
-                killed_peak_disk_kb: Some(5 * 1024 * 1024),
-                ending: Ending::Killed,
+                ending: Ending::Killed {
+                    resource: KillResource::Disk,
+                    peak_kb: 5 * 1024 * 1024,
+                },
                 now_s: 10,
                 ..Observation::default()
             },
@@ -1392,8 +1400,10 @@ mod tests {
             sketch.observe(
                 key,
                 &Observation {
-                    peak_memory_kb: 122 * 1024 * 1024,
-                    ending: Ending::Killed,
+                    ending: Ending::Killed {
+                        resource: KillResource::Memory,
+                        peak_kb: 122 * 1024 * 1024,
+                    },
                     now_s: 10,
                     ..Observation::default()
                 },

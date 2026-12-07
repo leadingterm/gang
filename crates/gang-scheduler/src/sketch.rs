@@ -18,6 +18,8 @@ use std::time::Duration;
 use gang_config::{ActionsConfig, SiblingHistoryTuning};
 use gang_types::Percent;
 
+use crate::escalation::KillResource;
+
 /// Buckets of the log2 histograms: bucket `0` for values under `1000`, bucket `i` for
 /// `1000 * 2^(i - 1) <= v < 1000 * 2^i`.
 pub const HIST_BUCKETS: usize = 25;
@@ -154,6 +156,15 @@ where
     {
         let index = *self.map.get(key)?;
         self.move_to_front(index);
+        self.slots
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .map(|slot| &mut slot.value)
+    }
+
+    /// The most recently used value.
+    pub(crate) fn front_mut(&mut self) -> Option<&mut V> {
+        let index = self.head?;
         self.slots
             .get_mut(index)
             .and_then(Option::as_mut)
@@ -774,6 +785,9 @@ pub struct Entry {
     pub live_memory_kb: u64,
     /// Timestamp of the last live observation.
     pub live_seen_s: u64,
+    /// Transient identity, assigned whenever the entry enters the sketch and never encoded: an
+    /// operation's contribution to an earlier entry of the same key never touches this one.
+    lineage: u64,
 }
 
 /// How an observed attempt ended, which decides what its memory and disk peaks teach.
@@ -784,26 +798,29 @@ pub enum Ending {
     Exited,
     /// The attempt was cancelled or hit its deadline: its peaks are truncated and teach nothing.
     Stopped,
-    /// A resource kill: the killed resource's peak is a lower bound of its operation's demand
-    /// (bypasses command probation). Its other peaks are truncated and teach nothing.
-    Killed,
+    /// A resource kill (bypasses command probation). It teaches only the killed `resource`, and
+    /// only as a lower bound: the operation needed more than `peak_kb`. Its other peaks are
+    /// truncated and teach nothing.
+    Killed {
+        /// The resource the attempt was killed for.
+        resource: KillResource,
+        /// The peak of `resource` the attempt reached, or its reservation when unmeasured, in
+        /// `KiB`.
+        peak_kb: u64,
+    },
 }
 
 /// One attempt's resource measurements passed to [`ResourceSketch::observe`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Observation {
-    /// Peak memory observed in `KiB`.
+    /// Peak memory observed in `KiB`; a measurement only when the attempt exited.
     pub peak_memory_kb: u64,
     /// Learned CPU millicores: the larger of the attempt's window quantile and its lifetime
     /// average, or `None` when the worker did not measure CPU. An unmeasured attempt contributes
     /// no CPU sample, however it ended.
     pub cpu_millicores: Option<u64>,
-    /// Peak disk observed in `KiB`.
+    /// Peak disk observed in `KiB`; a measurement only when the attempt exited.
     pub peak_disk_kb: u64,
-    /// Measured peak (or reservation) if the attempt suffered a memory kill.
-    pub killed_peak_memory_kb: Option<u64>,
-    /// Measured peak (or reservation) if the attempt suffered a disk kill.
-    pub killed_peak_disk_kb: Option<u64>,
     /// How the attempt ended, which decides what its peaks teach (see [`Ending`]).
     pub ending: Ending,
     /// Observation timestamp in seconds since the Unix epoch.
@@ -824,11 +841,13 @@ pub struct OperationPeaks {
     disk: Contribution,
 }
 
-/// One sample an operation contributed: its value and the half-window period holding it.
+/// One sample an operation contributed: its value, the half-window period holding it and the
+/// identity of the entry it went to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Contribution {
     kb: u64,
     period: u64,
+    lineage: u64,
 }
 
 /// What an in-flight observation did to its history.
@@ -970,6 +989,8 @@ pub struct Stats {
 
 struct Inner {
     families: [LruMap<SketchKey, Entry>; 3],
+    /// The last [`Entry`] identity this shard assigned.
+    lineage: u64,
     probation: LruMap<Arc<str>, ()>,
     evictions: [u64; 3],
     samples: [u64; 3],
@@ -996,7 +1017,9 @@ const fn probation_charge(digest: &str) -> u64 {
 }
 
 impl Inner {
-    fn insert(&mut self, key: SketchKey, entry: Entry) -> bool {
+    /// Inserts `entry` under a fresh identity, evicting least recently used entries to fit, and
+    /// returns it when it was kept.
+    fn insert(&mut self, key: SketchKey, mut entry: Entry) -> Option<&mut Entry> {
         // Snapshot strings use u32 lengths; never retain a key that would be truncated.
         let encodable = match &key {
             SketchKey::Target { target, mnemonic } => {
@@ -1009,14 +1032,14 @@ impl Inner {
             SketchKey::Command { digest } => u32::try_from(digest.len()).is_ok(),
         };
         if !encodable {
-            return false;
+            return None;
         }
         let i = key.family().index();
         let map = &mut self.families[i];
         let allowance = map.cap().get() as u64 * (ENTRY_BYTES - HASH_SLOT_BYTES);
         let charge = entry_charge(&key);
         if charge > allowance {
-            return false;
+            return None;
         }
         while self.bytes[i] + charge > allowance || map.len() == map.cap().get() {
             let Some((removed, _)) = map.pop_lru() else {
@@ -1025,9 +1048,11 @@ impl Inner {
             self.bytes[i] -= entry_charge(&removed);
             self.evictions[i] += 1;
         }
+        self.lineage += 1;
+        entry.lineage = self.lineage;
         map.put(key, entry);
         self.bytes[i] += charge;
-        true
+        map.front_mut()
     }
 
     fn remember_probation(&mut self, digest: Arc<str>) {
@@ -1133,6 +1158,7 @@ impl ResourceSketch {
                 probation: LruMap::new(
                     NonZeroUsize::new(per(budget.probation, shard)).unwrap_or(NonZeroUsize::MIN),
                 ),
+                lineage: 0,
                 evictions: [0; 3],
                 samples: [0; 3],
                 bytes: [0; 3],
@@ -1260,7 +1286,7 @@ impl ResourceSketch {
             last_seen_s: now_s,
             ..Entry::default()
         };
-        if inner.insert(key, entry) {
+        if inner.insert(key, entry).is_some() {
             Inflight::Changed
         } else {
             Inflight::Dropped
@@ -1342,7 +1368,7 @@ impl ResourceSketch {
         let inner = self.shard_mut(&key);
         if let SketchKey::Command { digest } = &key
             && !inner.families[family.index()].contains(&key)
-            && observation.ending != Ending::Killed
+            && !matches!(observation.ending, Ending::Killed { .. })
         {
             if inner.probation.pop(digest).is_some() {
                 inner.probation_bytes -= probation_charge(digest);
@@ -1352,14 +1378,16 @@ impl ResourceSketch {
             }
         }
         inner.samples[family.index()] += 1;
-        let map = &mut inner.families[family.index()];
-        if let Some(entry) = map.get_mut(&key) {
-            entry.record(observation, window_s, peaks);
-            return true;
-        }
-        let mut entry = Entry::default();
+        let entry = if inner.families[family.index()].contains(&key) {
+            inner.families[family.index()].get_mut(&key)
+        } else {
+            inner.insert(key, Entry::default())
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
         entry.record(observation, window_s, peaks);
-        inner.insert(key, entry)
+        true
     }
 
     /// Inserts a seeded entry when `key` has no existing entry.
@@ -1369,7 +1397,7 @@ impl ResourceSketch {
         if inner.families[family.index()].contains(&key) {
             return false;
         }
-        inner.insert(key, entry)
+        inner.insert(key, entry).is_some()
     }
 
     /// Looks up `key`, promoting it to most recently used if present and unexpired.
@@ -1447,7 +1475,8 @@ impl ResourceSketch {
         dropped
     }
 
-    /// Captures all live entries, least recently used first within each shard and family.
+    /// Captures all live entries, least recently used first within each shard and family, without
+    /// their transient state: live estimates and identities.
     #[must_use]
     pub fn snapshot(&self, now_s: u64) -> Snapshot {
         let cutoff = now_s.saturating_sub(self.window_s());
@@ -1465,6 +1494,7 @@ impl ResourceSketch {
                             entry.live_cpu_millicores = 0;
                             entry.live_memory_kb = 0;
                             entry.live_seen_s = 0;
+                            entry.lineage = 0;
                             (key.clone(), entry)
                         }),
                 );
@@ -1548,7 +1578,7 @@ impl ResourceSketch {
             let candidate = (!entry.seeded && entry.max_cpu_millicores() > 0).then(|| key.clone());
             let family = key.family();
             let inner = self.shard_mut(&key);
-            if inner.families[family.index()].contains(&key) || !inner.insert(key, entry) {
+            if inner.families[family.index()].contains(&key) || inner.insert(key, entry).is_none() {
                 continue;
             }
             if let Some(candidate) = candidate {
@@ -1686,7 +1716,10 @@ impl Entry {
 
     fn record(&mut self, observation: &Observation, window_s: u64, peaks: &mut OperationPeaks) {
         if self.seeded {
-            *self = Self::default();
+            *self = Self {
+                lineage: self.lineage,
+                ..Self::default()
+            };
         }
         if self.period == 0 {
             self.period = observation.now_s / Self::half_s(window_s);
@@ -1700,20 +1733,25 @@ impl Entry {
             half.cpu.add(millicores);
             half.max_cpu_millicores = half.max_cpu_millicores.max(millicores);
         }
-        let exited = observation.ending == Ending::Exited;
-        let memory_kb = exited
-            .then_some(observation.peak_memory_kb)
-            .max(observation.killed_peak_memory_kb.map(beyond));
-        if let Some(kb) = memory_kb.filter(|&kb| kb > 0) {
-            self.raise(&mut peaks.memory, kb, |half| {
+        let (memory_kb, disk_kb) = match observation.ending {
+            Ending::Exited => (observation.peak_memory_kb, observation.peak_disk_kb),
+            Ending::Stopped => (0, 0),
+            Ending::Killed {
+                resource: KillResource::Memory,
+                peak_kb,
+            } => (beyond(peak_kb), 0),
+            Ending::Killed {
+                resource: KillResource::Disk,
+                peak_kb,
+            } => (0, beyond(peak_kb)),
+        };
+        if memory_kb > 0 {
+            self.raise(&mut peaks.memory, memory_kb, |half| {
                 (&mut half.memory, &mut half.max_memory_kb)
             });
         }
-        let disk_kb = exited
-            .then_some(observation.peak_disk_kb)
-            .max(observation.killed_peak_disk_kb.map(beyond));
-        if let Some(kb) = disk_kb.filter(|&kb| kb > 0) {
-            self.raise(&mut peaks.disk, kb, |half| {
+        if disk_kb > 0 {
+            self.raise(&mut peaks.disk, disk_kb, |half| {
                 (&mut half.disk, &mut half.max_disk_kb)
             });
         }
@@ -1728,7 +1766,7 @@ impl Entry {
         kb: u64,
         field: fn(&mut Half) -> (&mut Hist, &mut u64),
     ) {
-        let holder = if contribution.kb == 0 {
+        let holder = if contribution.kb == 0 || contribution.lineage != self.lineage {
             None
         } else if contribution.period == self.period {
             Some(&mut self.current)
@@ -1749,6 +1787,7 @@ impl Entry {
         *contribution = Contribution {
             kb,
             period: self.period,
+            lineage: self.lineage,
         };
     }
 
@@ -1997,6 +2036,7 @@ impl Snapshot {
                     live_cpu_millicores: 0,
                     live_memory_kb: 0,
                     live_seen_s: 0,
+                    lineage: 0,
                 },
             ));
         }
@@ -2434,8 +2474,10 @@ mod tests {
         sketch.observe(
             oom_key(),
             &Observation {
-                ending: Ending::Killed,
-                killed_peak_memory_kb: Some(peak_kb),
+                ending: Ending::Killed {
+                    resource: KillResource::Memory,
+                    peak_kb,
+                },
                 peak_memory_kb: peak_kb,
                 now_s,
                 ..Observation::default()
@@ -2567,13 +2609,51 @@ mod tests {
     }
 
     #[test]
+    fn a_raise_after_eviction_leaves_the_recreated_entrys_samples_alone() {
+        let mut sketch = kill_sketch();
+        let mut stale = OperationPeaks::default();
+        kill_memory(&mut sketch, &mut stale, 40_000, 10);
+        // Four other targets evict the killed key from its four-entry family.
+        for index in 0..4 {
+            let other = SketchKey::for_attempt(Some(&format!("//pkg:other_{index}")), None, "");
+            exit_with(
+                &mut sketch,
+                &other,
+                &mut OperationPeaks::default(),
+                1_000,
+                11,
+            );
+        }
+        assert!(sketch.lookup(&oom_key(), 12).is_none(), "evicted");
+        // Another operation recreates the key with a sample in the kill sample's bucket.
+        exit_with(
+            &mut sketch,
+            &oom_key(),
+            &mut OperationPeaks::default(),
+            40_000,
+            12,
+        );
+        // The killed operation's retry now raises its stale contribution.
+        exit_with(&mut sketch, &oom_key(), &mut stale, 100_000, 13);
+        let entry = oom_entry(&mut sketch, 14);
+        assert_eq!(
+            entry.memory_samples(),
+            2,
+            "the recreated entry keeps the other operation's sample"
+        );
+        assert_eq!(entry.max_memory_kb(), 100_000);
+    }
+
+    #[test]
     fn a_disk_kill_teaches_disk_and_no_memory() {
         let mut sketch = kill_sketch();
         sketch.observe(
             oom_key(),
             &Observation {
-                ending: Ending::Killed,
-                killed_peak_disk_kb: Some(5_000_000),
+                ending: Ending::Killed {
+                    resource: KillResource::Disk,
+                    peak_kb: 5_000_000,
+                },
                 peak_disk_kb: 5_000_000,
                 peak_memory_kb: 600 * 1024,
                 now_s: 10,
@@ -2603,7 +2683,6 @@ mod tests {
                 peak_disk_kb: 1024,
                 cpu_millicores: Some(2_000),
                 now_s: 15,
-                ..Observation::default()
             },
             &mut operation,
         );
@@ -2636,8 +2715,10 @@ mod tests {
             sketch.observe(
                 mnemonic.clone(),
                 &Observation {
-                    ending: Ending::Killed,
-                    killed_peak_memory_kb: Some(peak_kb),
+                    ending: Ending::Killed {
+                        resource: KillResource::Memory,
+                        peak_kb,
+                    },
                     now_s: second,
                     ..Observation::default()
                 },
@@ -2848,8 +2929,10 @@ mod tests {
         assert!(sketch.observe(
             killed_cmd.clone(),
             &Observation {
-                ending: Ending::Killed,
-                killed_peak_memory_kb: Some(40_000),
+                ending: Ending::Killed {
+                    resource: KillResource::Memory,
+                    peak_kb: 40_000,
+                },
                 now_s: 100,
                 ..Observation::default()
             },
@@ -2868,8 +2951,10 @@ mod tests {
         assert!(sketch.observe(
             target.clone(),
             &Observation {
-                ending: Ending::Killed,
-                killed_peak_memory_kb: Some(122 * 1024 * 1024),
+                ending: Ending::Killed {
+                    resource: KillResource::Memory,
+                    peak_kb: 122 * 1024 * 1024,
+                },
                 now_s: 101,
                 ..Observation::default()
             },

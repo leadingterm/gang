@@ -5328,8 +5328,10 @@ mod tests {
                 assert!(resource.observe(
                     key.clone(),
                     &crate::sketch::Observation {
-                        killed_peak_memory_kb: Some(killed_peak_memory_kb),
-                        ending: crate::sketch::Ending::Killed,
+                        ending: crate::sketch::Ending::Killed {
+                            resource: KillResource::Memory,
+                            peak_kb: killed_peak_memory_kb,
+                        },
                         now_s: second,
                         ..crate::sketch::Observation::default()
                     },

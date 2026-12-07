@@ -7,8 +7,8 @@ use std::time::Duration;
 use gang_clock::Timestamp;
 use gang_config::HistoryWindow;
 use gang_scheduler::{
-    ActionDurations, Budget, Ending, Histories, MemoryDemand, Observation, OperationPeaks, Policy,
-    ResourceSketch, Shaped, SketchKey, history_id,
+    ActionDurations, Budget, Ending, Histories, KillResource, MemoryDemand, Observation,
+    OperationPeaks, Policy, ResourceSketch, Shaped, SketchKey, history_id,
 };
 use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind};
 use gang_types::Percent;
@@ -199,9 +199,10 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
             peak_memory_kb: 22_387,
             cpu_millicores: Some(1_500),
             peak_disk_kb: 1_536,
-            killed_peak_memory_kb: Some(40_000),
-            killed_peak_disk_kb: None,
-            ending: Ending::Killed,
+            ending: Ending::Killed {
+                resource: KillResource::Memory,
+                peak_kb: 40_000,
+            },
             now_s: 86_400,
         },
         &mut OperationPeaks::default(),
@@ -212,8 +213,6 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
             peak_memory_kb: 30_000,
             cpu_millicores: Some(500),
             peak_disk_kb: 2_048,
-            killed_peak_memory_kb: None,
-            killed_peak_disk_kb: None,
             ending: Ending::Exited,
             now_s: 172_800,
         },
@@ -223,8 +222,6 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
         peak_memory_kb: 22_387,
         cpu_millicores: Some(1_500),
         peak_disk_kb: 1_536,
-        killed_peak_memory_kb: None,
-        killed_peak_disk_kb: None,
         ending: Ending::Exited,
         now_s: 172_800,
     };
