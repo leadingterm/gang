@@ -73,7 +73,10 @@ pub struct AttemptUsage {
     /// most of its time at rather than its peak; `None` until the attempt has run for at least
     /// one window.
     pub window_quantile_cpu_millicores: Option<u64>,
-    /// Peak memory observed in the attempt's `cgroup` or side-channel report, in bytes.
+    /// Peak memory of the attempt, in bytes: its largest sampled working set (`memory.current`
+    /// less inactive file cache), so reclaimable page cache is not counted. The scope's
+    /// `memory.peak` or the sandbox's report stands in only when no working set was sampled. The
+    /// scheduler learns this value and the action result reports the same one.
     pub peak_memory_bytes: Option<u64>,
     /// Peak action work-directory disk usage observed for the attempt, in bytes.
     pub peak_disk_bytes: Option<u64>,
@@ -85,7 +88,8 @@ pub struct AttemptUsage {
 }
 
 impl AttemptUsage {
-    /// Records a memory observation in bytes, retaining the maximum peak.
+    /// Records a fallback memory reading in bytes (the scope's `memory.peak` or the sandbox's
+    /// report), retaining the maximum; ignored once a working set was sampled.
     pub fn record_memory(&mut self, bytes: u64) {
         if self.working_set_observed {
             return;

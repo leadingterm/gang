@@ -38,7 +38,7 @@ keeps retry semantics), dual-session workers during handoff (§12 Q6).
 | Learned CPU/memory/disk reservations (`ResourceSketch`, v1 codec) | fork `resource_sketch`, `history.rs` | **Port byte-exact** to `gang-scheduler::sketch` + `history` |
 | Learned durations, completion rates, first-creator memo | `durations.rs`, `source_rates.rs`, `observing.rs` | **Move** into `gang-scheduler` (already Gang code) |
 | Fitting, placeability, observed capacity, catalog equivalence | `fitted.rs`, `placeable.rs`, `capacity.rs`, `equivalence.rs` + fork `1771cc2e`, `11314249` | **Fold** into `gang-scheduler` admission/fitting; the NativeLink-vs-catalog equivalence check is deleted (one matcher now) |
-| Memory/disk kill escalation, kill floors | fork escalation commits, `c86940ed` | **Port** to `gang-scheduler::escalation` |
+| Memory/disk kill escalation, kill floors | fork escalation commits, `c86940ed` | **Port** escalation to `gang-scheduler::escalation`; kill floors are replaced by one kill sample per operation in `gang-scheduler::sketch`, judged against the attempt's assigned reservation (ADR-71) |
 | Cordons, `retain_drains`, stale-build replacement | `cordons.rs` + `set_drain_worker` | **Move** to `gang-scheduler::cordons` (single owner; no connection self-drain mirror) |
 | Dispatch-stamped attempt deadlines | fork `0e75592a`, `c74086b3`, `14cb9658` | **Native** in `gang-scheduler::attempts` and the worker runner |
 | Snapshot / actions listing | `snapshot.rs` (2,018), `actions.rs` (1,051): walks `filter_operations`, decodes metadata | **Replace** by direct projections of domain state |
@@ -409,11 +409,11 @@ non-`Completed` attempts.
 ### 5.6 Learning and the v1 codec
 
 `ResourceSketch` (two half-window histograms per key; CPU statistic and buckets per SPEC §3.2;
-p95 of memory/disk peaks; killed floors; seeded entries; `RESOURCE_GENERATION`) is ported from the fork as pure code. The record
+p95 of memory/disk peaks; seeded entries; `RESOURCE_GENERATION`) is ported from the fork as pure code; kill floors were later replaced by one sample per operation (ADR-71). The record
 layout is kept: `[VERSION=1][window_secs u64 BE][Snapshot::encode()]`, key ids from
 `history_id(tag, parts)` with the `gang-learned-history-key-v1\0` domain. Golden fixtures
 (`history_golden.rs`) pin decode → encode → identical bytes, and identical reservations for a
-fixed query set. Snapshot version 4 and resource generation 4 carry the finer CPU histogram, learned from a window quantile;
+fixed query set. Snapshot version 5 drops the kill floor fields (ADR-71), and resource generation 4 carries the finer CPU histogram, learned from a window quantile;
 earlier resource generations are discarded, not migrated. Duration records carry their own
 generation (`DURATION_GENERATION`, unchanged) and move unchanged. `Learned::byte_limit` keeps today's formula (sketch bound + 9 vs. the
 header-derived duration bound).
@@ -962,7 +962,7 @@ the named targets; `./tools/lint.sh` once per milestone).
 | A3 `ResourceSketch` port + v1 codec + golden fixtures | Hydrogen | `sketch.rs`, `history.rs` | §5.6 | 0.1 |
 | A4 move durations and rates | Hydrogen | `durations.rs`, `rates.rs` | §2 | — |
 | A5 admission, fitting, capacity facts | Hydrogen | `admission.rs`, `fitting.rs`, `capacity.rs` | §5.3 | A1, A3 |
-| A6 escalation + kill floors | Hydrogen | `escalation.rs` | §5.7 | A5 |
+| A6 escalation + kill samples (ADR-71; kill floors at the time) | Hydrogen | `escalation.rs`, `sketch.rs` | §5.7 | A5 |
 | A7 cordons, `retain_drains` (`Census`), stale-build replacement, hand_off drain set | Hydrogen | `cordons.rs`, `handoff.rs` | §5.2, §6.1 | A2 |
 | A8 attempts: ack, deadlines, worker loss, retries, `Executed`/`Completed` | Hydrogen | `attempts.rs`, `timers.rs` | §5.5 | A2, A6 |
 | A9 projections | Hydrogen | `snapshot.rs`, `listing.rs` | §5.9 | A1, A2, A4, A7, A8 |

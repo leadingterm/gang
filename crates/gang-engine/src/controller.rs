@@ -901,8 +901,8 @@ mod tests {
     use gang_reapi::leadingterm::gang::worker::v1 as proto;
     use gang_scheduler::{
         AdmissionRequest, AttemptUsage, CompletionStatus, Learned, OperationUpdate, Scheduler,
-        SchedulerPolicy, TerminalFailure, WorkerCompleted, WorkerEvent, WorkerExecuted,
-        WorkerRegistration,
+        SchedulerPolicy, TerminalFailure, Termination, WorkerCompleted, WorkerEvent,
+        WorkerExecuted, WorkerRegistration,
     };
     use gang_spi::{Observation, ObservationSink, Origin, SchedulerSnapshot};
     use gang_types::{
@@ -1290,9 +1290,8 @@ mod tests {
                         wall_time: Duration::from_secs(exec_secs),
                         oom_kills: 0,
                     },
-                    kill: None,
+                    termination: Termination::Exited,
                     side_channel_memory_failure: false,
-                    deadline_exceeded: false,
                 }),
             )
             .await
@@ -1379,9 +1378,8 @@ mod tests {
         let executed = WorkerExecuted {
             attempt_id: attempt_id.clone(),
             usage: measured,
-            kill: None,
+            termination: Termination::Exited,
             side_channel_memory_failure: false,
-            deadline_exceeded: false,
         };
         handle
             .worker_event(worker.key, WorkerEvent::Executed(executed))
@@ -2702,9 +2700,8 @@ mod tests {
                         wall_time: Duration::from_secs(3),
                         oom_kills: 0,
                     },
-                    kill: None,
+                    termination: Termination::Exited,
                     side_channel_memory_failure: false,
-                    deadline_exceeded: false,
                 }),
             )
             .await

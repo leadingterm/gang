@@ -1,12 +1,13 @@
 //! Behavioral persistence cases shared by all database backends.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_config::HistoryWindow;
 use gang_scheduler::{
-    ActionDurations, Budget, Histories, Observation, Policy, ResourceSketch, SketchKey, Snapshot,
+    ActionDurations, Budget, Histories, LiveUsage, Observation, OperationPeaks, Policy,
+    ResourceSketch, SketchKey, Snapshot,
 };
 use gang_server::LearnedHistoryStore;
 use gang_spi::{
@@ -34,15 +35,23 @@ impl HistoryFixture {
         };
         let mut histories = self.0.lock();
         if matches!(key, SketchKey::Command { .. }) {
-            assert!(!histories.resource_mut().observe(key.clone(), &observation));
+            assert!(!histories.resource_mut().observe(
+                key.clone(),
+                &observation,
+                &mut OperationPeaks::default()
+            ));
         }
-        assert!(histories.resource_mut().observe(key.clone(), &observation));
+        assert!(histories.resource_mut().observe(
+            key.clone(),
+            &observation,
+            &mut OperationPeaks::default()
+        ));
     }
 
     fn lookup_shape(&self, key: &SketchKey, now_s: u64) -> Option<gang_scheduler::Shaped> {
         let mut histories = self.0.lock();
         let entry = histories.resource_mut().lookup(key, now_s)?;
-        Some(histories.resource().shape(&entry))
+        Some(histories.resource().shape(&entry, LiveUsage::default()))
     }
 
     fn record(&self, target: &str, mnemonic: &str, millis: u64, now: Timestamp) {
@@ -79,6 +88,7 @@ fn default_policy() -> Policy {
         reserve_cpu: true,
         reserve_memory: true,
         reserve_disk: true,
+        min_cpu_millicores: NonZeroU64::MIN.saturating_add(24),
     }
 }
 
@@ -186,7 +196,11 @@ pub async fn history_restart<D: ExpiringRecordPort + LeaderLeasePort>(db: &D) ->
     let expected = first
         .lookup_shape(&key, START / 1000)
         .ok_or("restart resource was not learned")?;
-    assert!(expected.memory_kb > 0 && expected.cpu_count > 0 && expected.disk_kb > 0);
+    assert!(
+        expected.memory_kb > 0
+            && expected.cpu_count.is_some_and(|cpu| cpu > 0)
+            && expected.disk_kb > 0
+    );
     let mut writer = store();
     writer
         .flush(
@@ -335,7 +349,11 @@ pub async fn history_new_leader<D: ExpiringRecordPort + LeaderLeasePort>(db: &D)
     let expected = first
         .lookup_shape(&key, START / 1000)
         .ok_or("leader resource was not learned")?;
-    assert!(expected.memory_kb > 0 && expected.cpu_count > 0 && expected.disk_kb > 0);
+    assert!(
+        expected.memory_kb > 0
+            && expected.cpu_count.is_some_and(|cpu| cpu > 0)
+            && expected.disk_kb > 0
+    );
     first.record("", "leader", 800, at(START));
     store()
         .flush(
@@ -465,7 +483,11 @@ pub async fn history_resource_eviction<D: ExpiringRecordPort + LeaderLeasePort>(
     let expected = first
         .lookup_shape(&new, (START + 1000) / 1000)
         .ok_or("replacement resource was not learned")?;
-    assert!(expected.memory_kb > 0 && expected.cpu_count > 0 && expected.disk_kb > 0);
+    assert!(
+        expected.memory_kb > 0
+            && expected.cpu_count.is_some_and(|cpu| cpu > 0)
+            && expected.disk_kb > 0
+    );
     writer
         .flush(
             db,

@@ -34,7 +34,7 @@ use gang_scheduler::{
     AdmissionRequest, AttemptKey, AttemptPhase, AttemptUsage, Census, CompletionStatus,
     DeclineReason, Effect, Effects, ExecuteError, HeadroomEvents, KillCause, Learned, Now,
     OldestQueued, Operation, OperationKey, OperationStage, OperationUpdate, PriorityTier, QueueKey,
-    RegisterError, Scheduler, SchedulerPolicy, Worker, WorkerCompleted, WorkerEvent,
+    RegisterError, Scheduler, SchedulerPolicy, Termination, Worker, WorkerCompleted, WorkerEvent,
     WorkerExecuted, WorkerFailure, WorkerFailureCode, WorkerKey, WorkerRegistration,
     candidate_fleets, cmp_reserved_cpu_fraction, select_worker_for_operation,
     weight_for_reservation,
@@ -229,6 +229,7 @@ pub(crate) struct SimMetrics {
     pub(crate) declines_draining: usize,
     pub(crate) executed_ok: usize,
     pub(crate) executed_kills: usize,
+    pub(crate) executed_stops: usize,
     pub(crate) completed_ok: usize,
     pub(crate) completed_fail: usize,
     pub(crate) cancels: usize,
@@ -252,6 +253,7 @@ impl SimMetrics {
         self.declines_draining += other.declines_draining;
         self.executed_ok += other.executed_ok;
         self.executed_kills += other.executed_kills;
+        self.executed_stops += other.executed_stops;
         self.completed_ok += other.completed_ok;
         self.completed_fail += other.completed_fail;
         self.cancels += other.cancels;
@@ -933,19 +935,27 @@ impl Sim {
             return;
         }
         let (worker, attempt_id) = runnable[self.rng.range(runnable.len())].clone();
-        let (kill, oom_kills, side_mem, peak_mem_gib, peak_disk_gib) = match self.rng.range(12) {
-            0 => (Some(KillCause::Oom), 1, false, 6, 2),
-            1 => (Some(KillCause::MemoryPressure), 0, false, 10, 2),
-            2 => (None, 0, true, 14, 2),
-            3 => (Some(KillCause::Oom), 1, false, 40, 2),
-            4 => (Some(KillCause::DiskPressure), 0, false, 2, 16),
-            5 => (Some(KillCause::SoftDisk), 0, false, 2, 10),
-            _ => (None, 0, false, 1, 1),
-        };
-        if kill.is_some() || oom_kills > 0 || side_mem {
-            self.metrics.executed_kills += 1;
-        } else {
-            self.metrics.executed_ok += 1;
+        let killed = Termination::Killed;
+        let (termination, oom_kills, side_mem, peak_mem_gib, peak_disk_gib) =
+            match self.rng.range(14) {
+                0 => (killed(KillCause::Oom), 1, false, 6, 2),
+                1 => (killed(KillCause::MemoryPressure), 0, false, 10, 2),
+                2 => (Termination::Exited, 0, true, 14, 2),
+                3 => (killed(KillCause::Oom), 1, false, 40, 2),
+                4 => (killed(KillCause::DiskPressure), 0, false, 2, 16),
+                5 => (killed(KillCause::SoftDisk), 0, false, 2, 10),
+                6 => (Termination::Cancelled, 0, false, 3, 3),
+                7 => (Termination::DeadlineExceeded, 0, false, 3, 3),
+                _ => (Termination::Exited, 0, false, 1, 1),
+            };
+        match termination {
+            Termination::Cancelled | Termination::DeadlineExceeded => {
+                self.metrics.executed_stops += 1;
+            }
+            Termination::Exited if oom_kills == 0 && !side_mem => {
+                self.metrics.executed_ok += 1;
+            }
+            Termination::Exited | Termination::Killed(_) => self.metrics.executed_kills += 1,
         }
         let usage = AttemptUsage {
             window_quantile_cpu_millicores: None,
@@ -958,9 +968,8 @@ impl Sim {
         let event = WorkerEvent::Executed(WorkerExecuted {
             attempt_id,
             usage,
-            kill,
+            termination,
             side_channel_memory_failure: side_mem,
-            deadline_exceeded: false,
         });
         self.deliver_worker_event(worker, event, "executed", true);
     }
@@ -2311,9 +2320,8 @@ pub(crate) fn quiesce_event_for(
                 wall_time: Duration::from_secs(1),
                 oom_kills: 0,
             },
-            kill: None,
+            termination: Termination::Exited,
             side_channel_memory_failure: false,
-            deadline_exceeded: false,
         }),
         AttemptPhase::Executed => WorkerEvent::Completed(WorkerCompleted {
             attempt_id,
@@ -2527,9 +2535,8 @@ pub(crate) fn release_compute(sim: &mut Sim, worker: WorkerKey, attempt_id: Atte
         WorkerEvent::Executed(WorkerExecuted {
             attempt_id,
             usage: AttemptUsage::default(),
-            kill: None,
+            termination: Termination::Exited,
             side_channel_memory_failure: false,
-            deadline_exceeded: false,
         }),
         "headroom drain progress",
         true,
@@ -3051,9 +3058,8 @@ impl DrainFleet {
             let executed = WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: attempt_id.clone(),
                 usage: AttemptUsage::default(),
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             });
             self.sim
                 .deliver_worker_event(worker, executed, "drain executed", true);

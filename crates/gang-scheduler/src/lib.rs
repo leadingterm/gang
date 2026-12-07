@@ -23,6 +23,7 @@ mod history;
 mod learned;
 mod ledger;
 mod listing;
+mod live;
 mod operations;
 mod pending;
 mod placement;
@@ -45,8 +46,8 @@ pub use attempts::{
     AcceptOutcome, AckTimeoutOutcome, Attempt, AttemptDeadlineOutcome, AttemptKey, AttemptPhase,
     AttemptUsage, AttemptUsageUpdate, Attempts, CancelOutcome, CompletedOutcome, CompletedReport,
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport,
-    KillDirective, KillReason, PublishEvent, TerminalFailure, WorkerFailure, WorkerFailureCode,
-    WorkerFailureDetail, WorkerLossOutcome,
+    KillDirective, KillReason, PublishEvent, TerminalFailure, Termination, WorkerFailure,
+    WorkerFailureCode, WorkerFailureDetail, WorkerLossOutcome,
 };
 pub use backfill::{BackfillKind, BackfillLease, BackfillStop};
 pub use capacity::{CapacityCatalog, FleetCapacity};
@@ -97,9 +98,10 @@ pub use scheduler::{
 pub use servable::Servable;
 pub use sketch::{
     Budget, CPU_HIST_BUCKETS, CpuHist, DEFAULT_HEADROOM_PERCENT, DEFAULT_MEMORY_BUDGET_BYTES,
-    DEFAULT_WINDOW_DAYS, ENTRY_BYTES, Entry, Family, HIST_BUCKETS, Half, HintRow, Hist, Inflight,
-    MemoryDemand, Observation, PROBATION_ENTRY_BYTES, Policy, RESOURCE_GENERATION, ResourceSketch,
-    SHARDS, Shaped, SizeClass, SketchError, SketchKey, Snapshot, Stats,
+    DEFAULT_WINDOW_DAYS, ENTRY_BYTES, Ending, Entry, Family, HIST_BUCKETS, Half, HintRow, Hist,
+    LiveUsage, MemoryDemand, Observation, OperationPeaks, PROBATION_ENTRY_BYTES, Policy,
+    RESOURCE_GENERATION, ResourceSketch, SHARDS, Shaped, SizeClass, SketchError, SketchKey,
+    Snapshot, Stats,
 };
 pub use snapshot::{fill_snapshot, project_snapshot};
 pub use timers::{DueTimer, TimerEffects, TimerKind, TimerQueue, TimerSubject, on_timer};

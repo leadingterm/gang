@@ -8,7 +8,7 @@
 //!   `Executed` awaiting `Completed`).
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,12 +29,13 @@ use crate::escalation::{
     EscalationDecision, EscalationFailure, EscalationInput, KillCause, KillResource, classify_kill,
     evaluate_escalation,
 };
+use crate::live::LiveIndex;
 use crate::operations::{Now, OperationKey, OperationStage, Operations, Slab};
 use crate::placement::PlacedAssignment;
 use crate::qos::PriorityTier;
 use crate::queue::OperationQueue;
 use crate::rates::{SourceRates, execution_timing};
-use crate::sketch::{Observation, ResourceSketch, SketchKey};
+use crate::sketch::{Ending, LiveUsage, Observation, OperationPeaks, ResourceSketch, SketchKey};
 use crate::workers::{WorkerKey, WorkerRegistry};
 
 /// Generation-checked `u32` handle for an [`Attempt`] stored in [`Attempts`].
@@ -229,14 +230,37 @@ pub struct ExecutedReport<'a> {
     pub now: Now,
     /// Measured CPU, memory, disk, and OOM counters.
     pub usage: AttemptUsage,
-    /// Worker-classified resource kill, if any.
-    pub kill: Option<KillCause>,
+    /// How the worker reports the execution ended.
+    pub termination: Termination,
     /// Side-channel `failure: memory` signal (applied only if no kill was already classified).
     pub side_channel_memory_failure: bool,
-    /// The worker stopped execution because the action or attempt deadline elapsed.
-    pub deadline_exceeded: bool,
     /// Admission profile of the operation (`command_digest`, original `floors`).
     pub profile: &'a ActionProfile,
+}
+
+/// How a worker reports an attempt's execution ended. Only [`Termination::Exited`] measured the
+/// action's true memory and disk peaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Termination {
+    /// The process ended on its own, with any exit code.
+    Exited,
+    /// The worker stopped it for a client cancel or its own shutdown.
+    Cancelled,
+    /// The action timeout or the attempt deadline elapsed.
+    DeadlineExceeded,
+    /// The worker killed it for a resource.
+    Killed(KillCause),
+}
+
+impl Termination {
+    /// Returns the worker-classified resource kill, if any.
+    #[must_use]
+    pub const fn kill(self) -> Option<KillCause> {
+        match self {
+            Self::Killed(cause) => Some(cause),
+            Self::Exited | Self::Cancelled | Self::DeadlineExceeded => None,
+        }
+    }
 }
 
 /// The status classes the scheduler distinguishes for failed worker completions.
@@ -313,8 +337,12 @@ pub struct Attempt {
     pub operation: OperationKey,
     /// Worker holding this attempt's reservations.
     pub worker: WorkerKey,
-    /// Resource reservation held on `worker`'s ledger for this attempt.
+    /// Resource reservation held on `worker`'s ledger for this attempt, which grows with the
+    /// working set it reports.
     pub reservation: ActionResources,
+    /// The reservation this attempt was assigned at dispatch, which never changes: a kill
+    /// teaches only past it.
+    pub assigned: ActionResources,
     /// CPU priority tier at dispatch, unaffected by later operation promotion.
     pub tier: PriorityTier,
     cpu_reservation: AttemptCpuReservation,
@@ -340,6 +368,17 @@ pub struct Attempt {
     backfill_lease: Option<BackfillLease>,
     backfill_cleanup_deadline: Option<Tick>,
     cpu_time: Option<Duration>,
+    /// What this attempt reported measuring while running, and the history key it bounds, from
+    /// its first report until it leaves `Running`: at `Executed` or the loss of its worker, the
+    /// ends every path observes.
+    live: Option<LiveContribution>,
+}
+
+/// A running attempt's live measurement and the history key it bounds in [`LiveIndex`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveContribution {
+    key: SketchKey,
+    usage: LiveUsage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -655,6 +694,7 @@ pub struct Attempts {
     active_by_op: HashMap<OperationKey, AttemptKey>,
     by_worker: HashMap<WorkerKey, Vec<AttemptKey>>,
     completed_count: u64,
+    live: LiveIndex,
 }
 
 impl Attempts {
@@ -695,12 +735,20 @@ impl Attempts {
         })
     }
 
+    /// Grows the ledger reservation of one of `worker_key`'s unfinished attempts to its working
+    /// set and, once it runs, records the live measurement against `history`, returning the key
+    /// whose live bound the update changed.
+    ///
+    /// The working set is a lower bound and only grows. The CPU estimate replaces the last one,
+    /// up or down; an update without one keeps it. An attempt bounds the `history` of its first
+    /// report until it ends. `O(log n)` for the key's `n` running attempts.
     pub(crate) fn ratchet_inflight(
         &mut self,
         worker_key: WorkerKey,
         update: &AttemptUsageUpdate,
         workers: &mut WorkerRegistry,
-    ) -> Option<OperationKey> {
+        history: Option<&SketchKey>,
+    ) -> Option<SketchKey> {
         let key = self.lookup_id(&update.attempt_id)?;
         let attempt = self.slab.get_mut(key.index, key.generation)?;
         if attempt.worker != worker_key || attempt.phase == AttemptPhase::Executed {
@@ -716,8 +764,39 @@ impl Attempts {
             worker.ledger.ratchet_compute(0, memory_delta).ok()?;
             attempt.reservation.memory = memory;
         }
-        Some(attempt.operation)
+        if attempt.phase != AttemptPhase::Running {
+            return None;
+        }
+        if attempt.live.is_none() {
+            attempt.live = Some(LiveContribution {
+                key: history?.clone(),
+                usage: LiveUsage::default(),
+            });
+        }
+        let live = attempt.live.as_mut()?;
+        let old = live.usage;
+        if update.cpu_millicores > 0 {
+            live.usage.cpu_millicores = update.cpu_millicores;
+        }
+        live.usage.memory_kb = old.memory_kb.max(update.memory.get().div_ceil(1024));
+        let before = self.live.usage(&live.key);
+        self.live.replace(&live.key, key, old, live.usage);
+        (self.live.usage(&live.key) != before).then(|| live.key.clone())
     }
+
+    /// The live usage bounding history `key`: the largest of each dimension over its running
+    /// attempts' reports. `O(log n)` for the key's `n` running attempts.
+    #[must_use]
+    pub(crate) fn live_usage(&self, key: &SketchKey) -> LiveUsage {
+        self.live.usage(key)
+    }
+
+    /// The history key `attempt` bounds while it runs, once it reported.
+    #[must_use]
+    pub(crate) fn live_key(&self, attempt: AttemptKey) -> Option<&SketchKey> {
+        Some(&self.get(attempt)?.live.as_ref()?.key)
+    }
+
     /// Creates an empty attempt registry.
     #[must_use]
     pub fn new() -> Self {
@@ -809,6 +888,7 @@ impl Attempts {
             operation: assignment.operation,
             worker: assignment.worker,
             reservation: assignment.reservation,
+            assigned: assignment.reservation,
             tier: PriorityTier::from_priority(assignment.priority),
             cpu_reservation: AttemptCpuReservation {
                 guaranteed: assignment.guaranteed,
@@ -831,6 +911,7 @@ impl Attempts {
             },
             backfill_cleanup_deadline: None,
             cpu_time: None,
+            live: None,
         };
         let (index, generation) = self.slab.insert(attempt)?;
         let key = AttemptKey { index, generation };
@@ -967,7 +1048,12 @@ impl Attempts {
         let Some(key) = self.lookup_id(report.attempt_id) else {
             return ExecutedOutcome::Ignored;
         };
-        let preempted = self.get(key).is_some_and(Attempt::backfill_preempted);
+        let Some((preempted, assigned)) = self
+            .get(key)
+            .map(|attempt| (attempt.backfill_preempted(), attempt.assigned))
+        else {
+            return ExecutedOutcome::Ignored;
+        };
         let Some((worker, operation, reservation, tier, guaranteed, assign_seq, owns_operation)) =
             self.mark_phase_executed(key, report.usage.cpu_time)
         else {
@@ -981,7 +1067,7 @@ impl Attempts {
         } else {
             None
         };
-        let Some((sketch_key, action_name, retry_counts)) = snapshot else {
+        let Some((sketch_key, action_name, retry_counts, peaks)) = snapshot else {
             if !preempted {
                 self.detach_operation(key, operation);
             }
@@ -992,14 +1078,14 @@ impl Attempts {
             };
         };
 
-        let classified_kill = observe_execution(sketch, sketch_key, report, reservation);
+        let kill = observe_execution(sketch, sketch_key, report, assigned, peaks);
 
-        if report.deadline_exceeded {
+        if report.termination == Termination::DeadlineExceeded {
             self.detach_operation(key, operation);
             return finish_worker_deadline(key, operation, worker, operations, queue);
         }
 
-        let Some(cause) = classified_kill else {
+        let Some(cause) = kill else {
             return ExecutedOutcome::AwaitingCompletion {
                 attempt_key: key,
                 operation,
@@ -1052,6 +1138,7 @@ impl Attempts {
         if attempt.phase == AttemptPhase::Executed {
             return None;
         }
+        end_live(&mut self.live, key, attempt);
         attempt.phase = AttemptPhase::Executed;
         attempt.cpu_time = cpu_time;
         Some((
@@ -1365,9 +1452,10 @@ impl Attempts {
             return outcome;
         };
         for key in keys {
-            let Some(attempt) = self.slab.remove(key.index, key.generation) else {
+            let Some(mut attempt) = self.slab.remove(key.index, key.generation) else {
                 continue;
             };
+            end_live(&mut self.live, key, &mut attempt);
             self.by_id.remove(&attempt.id);
             if self.active_by_op.get(&attempt.operation) == Some(&key) {
                 self.active_by_op.remove(&attempt.operation);
@@ -1497,7 +1585,8 @@ impl Attempts {
     }
 
     fn remove_attempt(&mut self, key: AttemptKey) -> Option<Attempt> {
-        let attempt = self.slab.remove(key.index, key.generation)?;
+        let mut attempt = self.slab.remove(key.index, key.generation)?;
+        end_live(&mut self.live, key, &mut attempt);
         self.by_id.remove(&attempt.id);
         if self.active_by_op.get(&attempt.operation) == Some(&key) {
             self.active_by_op.remove(&attempt.operation);
@@ -1550,13 +1639,18 @@ fn usage_kib(bytes: Option<Bytes>) -> Option<u64> {
     bytes.map(|b| b.get().div_ceil(1024)).filter(|&kb| kb > 0)
 }
 
-fn operation_exec_snapshot(
-    operations: &Operations,
+fn operation_exec_snapshot<'a>(
+    operations: &'a mut Operations,
     operation: OperationKey,
     history_key: Option<&SketchKey>,
-) -> Option<(SketchKey, OperationName, crate::operations::RetryCounts)> {
+) -> Option<(
+    SketchKey,
+    OperationName,
+    crate::operations::RetryCounts,
+    &'a mut OperationPeaks,
+)> {
     let op = operations
-        .get(operation)
+        .get_mut(operation)
         .filter(|op| op.stage == OperationStage::Running)?;
     Some((
         history_key.cloned().unwrap_or_else(|| {
@@ -1568,6 +1662,7 @@ fn operation_exec_snapshot(
         }),
         op.name.clone(),
         op.retry_counts,
+        &mut op.history_peaks,
     ))
 }
 
@@ -1608,19 +1703,74 @@ fn finish_worker_deadline(
     }
 }
 
+/// Records `report` under `sketch_key` as an attempt of the operation contributing `peaks`, and
+/// returns the classified resource kill, if any.
+/// Ends `attempt`'s contribution to the live bound of its history key, however it ended.
+fn end_live(live: &mut LiveIndex, key: AttemptKey, attempt: &mut Attempt) {
+    if let Some(contribution) = attempt.live.take() {
+        live.replace(
+            &contribution.key,
+            key,
+            contribution.usage,
+            LiveUsage::default(),
+        );
+    }
+}
+
 fn observe_execution(
     sketch: &mut ResourceSketch,
     sketch_key: SketchKey,
     report: &ExecutedReport<'_>,
-    reservation: ActionResources,
+    assigned: ActionResources,
+    peaks: &mut OperationPeaks,
 ) -> Option<KillCause> {
-    let cause = classify_kill(
-        report.kill,
+    let kill = classify_kill(
+        report.termination.kill(),
         report.usage.oom_kills,
         report.side_channel_memory_failure,
     );
-    record_executed_observation(sketch, sketch_key, report, reservation, cause);
-    cause
+    let peak_memory_kb = usage_kib(report.usage.peak_memory);
+    let peak_disk_kb = usage_kib(report.usage.peak_disk);
+    // The one derivation of an ending, for memory and disk alike. The kill is judged against the
+    // reservation the attempt was assigned, not the ledger's, which grows with the working set
+    // the attempt reports. A kill past it proves the operation needed more than the peak it
+    // reached; without a measured peak, more than that reservation. A kill at or inside it says
+    // the pool ran short, not that this action needed more: like a stop it teaches nothing,
+    // since its truncated peak could only lower the estimate and its reservation would ratchet
+    // it. So does an unmeasured kill of an unreserved resource, which proves nothing.
+    let ending = match (kill, report.termination) {
+        (Some(cause), _) => {
+            let resource = cause.resource();
+            let (measured, reserved) = match resource {
+                KillResource::Memory => (peak_memory_kb, assigned.memory),
+                KillResource::Disk => (peak_disk_kb, assigned.disk),
+            };
+            let reserved_kb = reserved.get().div_ceil(1024);
+            let exceeded_kb = match measured {
+                None => NonZeroU64::new(reserved_kb),
+                Some(peak_kb) if peak_kb > reserved_kb => NonZeroU64::new(peak_kb),
+                Some(_) => None,
+            };
+            exceeded_kb.map_or(Ending::Stopped, |exceeded_kb| Ending::Killed {
+                resource,
+                exceeded_kb,
+            })
+        }
+        (None, Termination::Exited) => Ending::Exited,
+        (None, _) => Ending::Stopped,
+    };
+    sketch.observe(
+        sketch_key,
+        &Observation {
+            peak_memory_kb: peak_memory_kb.unwrap_or(0),
+            cpu_millicores: attempt_cpu_millicores(&report.usage),
+            peak_disk_kb: peak_disk_kb.unwrap_or(0),
+            ending,
+            now_s: report.now.wall.as_unix_millis() / 1000,
+        },
+        peaks,
+    );
+    kill
 }
 
 fn executed_escalation_outcome(
@@ -1659,38 +1809,6 @@ fn release_completed_reservation(attempt: &Attempt, workers: &mut WorkerRegistry
             attempt.cpu_reservation.assign_seq,
         );
     }
-}
-
-fn record_executed_observation(
-    sketch: &mut ResourceSketch,
-    sketch_key: SketchKey,
-    report: &ExecutedReport<'_>,
-    reservation: ActionResources,
-    classified_kill: Option<KillCause>,
-) {
-    let peak_memory_kb = usage_kib(report.usage.peak_memory);
-    let peak_disk_kb = usage_kib(report.usage.peak_disk);
-    let reserved_mem_kb = reservation.memory.get().div_ceil(1024);
-    let reserved_disk_kb = reservation.disk.get().div_ceil(1024);
-    let killed_peak_memory_kb = classified_kill
-        .filter(|k| k.resource() == KillResource::Memory)
-        .map(|_| peak_memory_kb.unwrap_or(reserved_mem_kb));
-    let killed_peak_disk_kb = classified_kill
-        .filter(|k| k.resource() == KillResource::Disk)
-        .map(|_| peak_disk_kb.unwrap_or(reserved_disk_kb));
-
-    sketch.observe(
-        sketch_key,
-        &Observation {
-            peak_memory_kb: peak_memory_kb.unwrap_or(0),
-            cpu_millicores: attempt_cpu_millicores(&report.usage),
-            peak_disk_kb: peak_disk_kb.unwrap_or(0),
-            killed_peak_memory_kb,
-            killed_peak_disk_kb,
-            killed: classified_kill.is_some(),
-            now_s: report.now.wall.as_unix_millis() / 1000,
-        },
-    );
 }
 
 fn apply_escalation(
@@ -1917,7 +2035,7 @@ mod tests {
     use crate::fitting::ClientFloors;
     use crate::operations::{AdmitOutcome, NewOperation, canonical_platform_key};
     use crate::placement::place_operation;
-    use crate::sketch::{Budget, Policy};
+    use crate::sketch::{Budget, Entry, Policy};
     use crate::workers::WorkerRegistration;
 
     fn now(secs: u64) -> Now {
@@ -2031,6 +2149,7 @@ mod tests {
                 reserve_cpu: true,
                 reserve_memory: true,
                 reserve_disk: true,
+                min_cpu_millicores: NonZeroU64::new(25).expect("nonzero"),
             },
             Budget {
                 target: 8,
@@ -2445,9 +2564,8 @@ mod tests {
                 attempt_id: &id,
                 now: now(4),
                 usage: normal_usage(),
-                kill: None,
+                termination: Termination::DeadlineExceeded,
                 side_channel_memory_failure: false,
-                deadline_exceeded: true,
                 profile: &profile,
             },
             &env.actions,
@@ -2727,9 +2845,8 @@ mod tests {
                     attempt_id: id,
                     now: now(10),
                     usage: normal_usage(),
-                    kill: None,
+                    termination: Termination::DeadlineExceeded,
                     side_channel_memory_failure: false,
-                    deadline_exceeded: true,
                     profile,
                 },
                 &env.actions,
@@ -2783,9 +2900,8 @@ mod tests {
                 attempt_id: &aid,
                 now: now(10),
                 usage: normal_usage(),
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
                 profile: &profile,
             },
             &env.actions,
@@ -2882,9 +2998,8 @@ mod tests {
                 attempt_id: &aid,
                 now: now(10),
                 usage,
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
                 profile: &profile,
             },
             &env.actions,
@@ -2900,7 +3015,10 @@ mod tests {
     fn learned_cpu(env: &mut TestEnv) -> u64 {
         let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
         let entry = env.sk.lookup(&key, 11).expect("learned entry");
-        env.sk.shape(&entry).cpu_count
+        env.sk
+            .shape(&entry, LiveUsage::default())
+            .cpu_count
+            .unwrap_or(0)
     }
 
     /// Learned CPU reservation after one executed attempt with the given CPU readings.
@@ -2953,6 +3071,422 @@ mod tests {
         assert_eq!(learned_cpu(&mut env), learned);
     }
 
+    const GIB_KB: u64 = 1024 * 1024;
+
+    fn sample_test_op(env: &mut TestEnv) -> (OperationKey, ActionProfile) {
+        let res = ActionResources {
+            cpu_millicores: 2_000,
+            memory: Bytes::gib(4),
+            disk: Bytes::gib(8),
+        };
+        admit_test_op(&mut env.ops, &mut env.queue, "operations/op1", 100, res)
+    }
+
+    /// Places, dispatches, accepts and executes one attempt of `op`, returning its outcome.
+    fn run_attempt(
+        env: &mut TestEnv,
+        (op, profile): (OperationKey, &ActionProfile),
+        (seed, at): (u8, u64),
+        usage: AttemptUsage,
+        termination: Termination,
+    ) -> ExecutedOutcome {
+        let aid = start_attempt(env, op, (seed, at));
+        execute_attempt(env, (&aid, profile), at + 2, usage, termination)
+    }
+
+    /// Places, dispatches and accepts one attempt of `op`, returning its identifier.
+    fn start_attempt(env: &mut TestEnv, op: OperationKey, (seed, at): (u8, u64)) -> AttemptId {
+        let assigned =
+            place_operation(op, &mut env.ops, &mut env.queue, &mut env.workers).expect("place");
+        let aid = AttemptId::from_random_bytes([seed; 16]);
+        env.attempts
+            .dispatch(
+                assigned,
+                aid.clone(),
+                now(at),
+                Duration::from_secs(10),
+                Duration::from_mins(10),
+            )
+            .expect("dispatch");
+        env.attempts.on_accept(&aid, now(at + 1), &env.ops);
+        aid
+    }
+
+    /// Reports the started attempt `aid` executed at `at`, returning its outcome.
+    fn execute_attempt(
+        env: &mut TestEnv,
+        (aid, profile): (&AttemptId, &ActionProfile),
+        at: u64,
+        usage: AttemptUsage,
+        termination: Termination,
+    ) -> ExecutedOutcome {
+        env.attempts.on_executed(
+            &ExecutedReport {
+                attempt_id: aid,
+                now: now(at),
+                usage,
+                termination,
+                side_channel_memory_failure: false,
+                profile,
+            },
+            &env.actions,
+            &env.cap,
+            &mut env.sk,
+            &mut env.ops,
+            &mut env.queue,
+            &mut env.workers,
+        )
+    }
+
+    fn history(env: &mut TestEnv) -> Entry {
+        let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
+        env.sk.lookup(&key, 21).expect("entry")
+    }
+
+    #[test]
+    fn a_retry_raises_its_operations_kill_sample() {
+        let mut env = setup_env();
+        let (op, profile) = sample_test_op(&mut env);
+        // The kill caught the attempt at 5 GiB, past its 4 GiB reservation.
+        let oom = AttemptUsage {
+            peak_memory: Some(Bytes::gib(5)),
+            oom_kills: 1,
+            ..normal_usage()
+        };
+        let killed = run_attempt(&mut env, (op, &profile), (1, 2), oom, Termination::Exited);
+        assert!(matches!(killed, ExecutedOutcome::EscalatedRequeue { .. }));
+        let entry = history(&mut env);
+        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(entry.max_memory_kb(), 5 * GIB_KB + 1, "a kill proves more");
+
+        // The retry ran under the escalated 8 GiB reservation and finished using 6 GiB.
+        let usage = AttemptUsage {
+            peak_memory: Some(Bytes::gib(6)),
+            ..normal_usage()
+        };
+        let exited = run_attempt(
+            &mut env,
+            (op, &profile),
+            (2, 10),
+            usage,
+            Termination::Exited,
+        );
+        assert!(matches!(exited, ExecutedOutcome::AwaitingCompletion { .. }));
+        let entry = history(&mut env);
+        assert_eq!(
+            entry.memory_samples(),
+            1,
+            "the operation still contributes one sample"
+        );
+        assert_eq!(entry.max_memory_kb(), 6 * GIB_KB);
+    }
+
+    #[test]
+    fn a_victim_killed_within_its_reservation_teaches_nothing() {
+        let mut env = setup_env();
+        // Another operation of the family exited at 3 GiB.
+        let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
+        env.sk.observe(
+            key,
+            &Observation {
+                peak_memory_kb: 3 * GIB_KB,
+                now_s: 1,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        );
+        let before = history(&mut env);
+        // Pressure chose this attempt at 2 GiB, inside its 4 GiB reservation.
+        let (op, profile) = sample_test_op(&mut env);
+        let usage = AttemptUsage {
+            peak_memory: Some(Bytes::gib(2)),
+            ..normal_usage()
+        };
+        let _ = run_attempt(
+            &mut env,
+            (op, &profile),
+            (1, 2),
+            usage,
+            Termination::Killed(KillCause::MemoryPressure),
+        );
+        let after = history(&mut env);
+        assert_eq!(
+            after.memory_samples(),
+            before.memory_samples(),
+            "a truncated peak inside the reservation is not demand: it could only lower the estimate"
+        );
+        assert_eq!(
+            after.max_memory_kb(),
+            3 * GIB_KB,
+            "nor is the 4 GiB reservation it was killed under"
+        );
+        assert_eq!(
+            env.sk.shape(&after, LiveUsage::default()).memory_kb,
+            env.sk.shape(&before, LiveUsage::default()).memory_kb
+        );
+    }
+
+    #[test]
+    fn a_kill_is_judged_against_the_reservation_its_attempt_was_assigned() {
+        let mut env = setup_env();
+        let (op, profile) = sample_test_op(&mut env);
+        let aid = start_attempt(&mut env, op, (1, 2));
+        // The working set plateaued at 6 GiB, past the 4 GiB assigned, and the ledger followed.
+        let plateau = AttemptUsageUpdate {
+            attempt_id: aid.clone(),
+            cpu_millicores: 0,
+            memory: Bytes::gib(6),
+        };
+        let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
+        assert_eq!(
+            env.attempts
+                .ratchet_inflight(env.worker, &plateau, &mut env.workers, Some(&key)),
+            Some(key.clone()),
+            "the plateau raises the key's live bound"
+        );
+        let attempt = env.attempts.lookup_id(&aid).expect("attempt");
+        assert_eq!(
+            env.attempts
+                .get(attempt)
+                .expect("attempt")
+                .reservation
+                .memory,
+            Bytes::gib(6),
+            "and the ledger reservation"
+        );
+        // Pressure then killed it at that same plateau.
+        let usage = AttemptUsage {
+            peak_memory: Some(Bytes::gib(6)),
+            ..normal_usage()
+        };
+        let _ = execute_attempt(
+            &mut env,
+            (&aid, &profile),
+            4,
+            usage,
+            Termination::Killed(KillCause::MemoryPressure),
+        );
+        let entry = env.sk.lookup(&key, 21).unwrap_or_default();
+        assert_eq!(
+            entry.memory_samples(),
+            1,
+            "a kill past the assigned 4 GiB proves demand, whatever the ledger grew to"
+        );
+        assert_eq!(entry.max_memory_kb(), 6 * GIB_KB + 1);
+    }
+
+    /// One running attempt as the oracle sees it: its worker, the key it reports against and
+    /// what it reported.
+    struct Reported {
+        aid: AttemptId,
+        profile: ActionProfile,
+        worker: WorkerKey,
+        key: usize,
+        usage: LiveUsage,
+    }
+
+    /// Drives a deterministic xorshift64 sequence of attempt events and keeps the oracle: the
+    /// running attempts and their reports, independent of the index under test.
+    struct LiveOracle {
+        env: TestEnv,
+        workers: [WorkerKey; 2],
+        keys: [SketchKey; 3],
+        state: u64,
+        running: Vec<Reported>,
+        /// Attempts ended by `Executed` and by the loss of their worker.
+        ended: [u32; 2],
+    }
+
+    impl LiveOracle {
+        fn new() -> Self {
+            let mut env = setup_env();
+            let workers = [env.worker, register_worker(&mut env.workers, "i-2", 3)];
+            Self {
+                env,
+                workers,
+                keys: ["//pkg:a", "//pkg:b", "//pkg:c"]
+                    .map(|target| SketchKey::for_attempt(Some(target), Some("Rustc"), "")),
+                state: 0x9e37_79b9_7f4a_7c15,
+                running: Vec::new(),
+                ended: [0; 2],
+            }
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.state ^= self.state << 13;
+            self.state ^= self.state >> 7;
+            self.state ^= self.state << 17;
+            self.state % bound
+        }
+
+        fn pick(&mut self, len: usize) -> usize {
+            let len = u64::try_from(len).expect("len");
+            usize::try_from(self.below(len)).expect("index")
+        }
+
+        fn start(&mut self, step: u64, at: u64) {
+            let name = format!("operations/oracle-{step}");
+            let reservation = ActionResources {
+                cpu_millicores: 100,
+                memory: Bytes::mib(256),
+                disk: Bytes::mib(1),
+            };
+            let env = &mut self.env;
+            let (op, profile) =
+                admit_test_op(&mut env.ops, &mut env.queue, &name, 100, reservation);
+            let Some(assigned) =
+                place_operation(op, &mut env.ops, &mut env.queue, &mut env.workers)
+            else {
+                return;
+            };
+            let worker = assigned.worker;
+            let mut id = [0_u8; 16];
+            id[..8].copy_from_slice(&step.to_le_bytes());
+            let aid = AttemptId::from_random_bytes(id);
+            env.attempts
+                .dispatch(
+                    assigned,
+                    aid.clone(),
+                    now(at),
+                    Duration::from_secs(10),
+                    Duration::from_mins(10),
+                )
+                .expect("dispatch");
+            env.attempts.on_accept(&aid, now(at + 1), &env.ops);
+            let key = self.pick(3);
+            self.running.push(Reported {
+                aid,
+                profile,
+                worker,
+                key,
+                usage: LiveUsage::default(),
+            });
+        }
+
+        fn report(&mut self) {
+            let index = self.pick(self.running.len());
+            // Few distinct values, so attempts often tie on a key.
+            let cpu_millicores = self.below(4) * 1_000;
+            let memory = Bytes::mib(self.below(5) * 64);
+            let reported = &mut self.running[index];
+            let update = AttemptUsageUpdate {
+                attempt_id: reported.aid.clone(),
+                cpu_millicores,
+                memory,
+            };
+            let _ = self.env.attempts.ratchet_inflight(
+                reported.worker,
+                &update,
+                &mut self.env.workers,
+                Some(&self.keys[reported.key]),
+            );
+            if cpu_millicores > 0 {
+                reported.usage.cpu_millicores = cpu_millicores;
+            }
+            reported.usage.memory_kb = reported.usage.memory_kb.max(memory.get().div_ceil(1024));
+        }
+
+        fn execute(&mut self, at: u64) {
+            let index = self.pick(self.running.len());
+            let reported = self.running.swap_remove(index);
+            let termination = if self.below(2) == 0 {
+                Termination::Exited
+            } else {
+                Termination::Killed(KillCause::MemoryPressure)
+            };
+            let _ = execute_attempt(
+                &mut self.env,
+                (&reported.aid, &reported.profile),
+                at,
+                normal_usage(),
+                termination,
+            );
+            self.ended[0] += 1;
+        }
+
+        fn lose_worker(&mut self, step: u64, at: u64) {
+            let slot = self.pick(2);
+            let worker = self.workers[slot];
+            let env = &mut self.env;
+            let _ = env.attempts.on_worker_lost(
+                worker,
+                NonZeroU32::new(1_000).expect("retries"),
+                now(at),
+                &mut env.ops,
+                &mut env.queue,
+            );
+            let before = self.running.len();
+            self.running.retain(|reported| reported.worker != worker);
+            self.ended[1] += u32::try_from(before - self.running.len()).expect("count");
+            // A replacement worker joins with an empty ledger, as after a real loss.
+            let _ = env.workers.disconnect(worker);
+            let seed = u8::try_from(step % 200).expect("seed") + 10;
+            self.workers[slot] = register_worker(&mut env.workers, &format!("i-{step}"), seed);
+        }
+
+        /// Asserts that the index holds, for every key, the brute-force maximum of each
+        /// dimension over the oracle's running attempts.
+        fn check(&self, step: u64) {
+            for (index, key) in self.keys.iter().enumerate() {
+                let mut expected = LiveUsage::default();
+                for reported in self.running.iter().filter(|reported| reported.key == index) {
+                    expected.cpu_millicores =
+                        expected.cpu_millicores.max(reported.usage.cpu_millicores);
+                    expected.memory_kb = expected.memory_kb.max(reported.usage.memory_kb);
+                }
+                assert_eq!(
+                    self.env.attempts.live_usage(key),
+                    expected,
+                    "{key:?} at step {step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_live_index_agrees_with_the_max_over_running_attempts() {
+        let mut oracle = LiveOracle::new();
+        for step in 0..2_000_u64 {
+            let at = 10 + step * 4;
+            match (oracle.below(10), oracle.running.is_empty()) {
+                (0..=2, _) => oracle.start(step, at),
+                (3..=6, false) => oracle.report(),
+                (7, false) => oracle.execute(at + 2),
+                (8, false) => oracle.lose_worker(step, at + 2),
+                _ => {}
+            }
+            oracle.check(step);
+        }
+        assert!(
+            oracle.ended.iter().all(|&count| count > 20),
+            "the sequence ends attempts both ways: {:?}",
+            oracle.ended
+        );
+    }
+
+    #[test]
+    fn stopped_attempts_teach_nothing() {
+        for termination in [Termination::Cancelled, Termination::DeadlineExceeded] {
+            let mut env = setup_env();
+            let (op, profile) = sample_test_op(&mut env);
+            let _ = run_attempt(
+                &mut env,
+                (op, &profile),
+                (1, 2),
+                normal_usage(),
+                termination,
+            );
+            let entry = history(&mut env);
+            assert_eq!(entry.memory_samples(), 0, "{termination:?}");
+            assert_eq!(entry.max_disk_kb(), 0, "{termination:?}");
+            assert_eq!(
+                entry.max_cpu_millicores(),
+                0,
+                "{termination:?} teaches no CPU"
+            );
+        }
+    }
+
     #[test]
     fn oom_escalation_requeues_while_old_attempt_holds_disk_until_completed() {
         let cat = catalog();
@@ -3001,9 +3535,8 @@ mod tests {
                     wall_time: Duration::from_secs(2),
                     oom_kills: 1,
                 },
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
                 profile: &profile,
             },
             &actions,

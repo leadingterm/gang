@@ -4120,9 +4120,10 @@ mod tests {
             event: WorkerEvent::Executed(gang_scheduler::WorkerExecuted {
                 attempt_id: first_id.clone(),
                 usage: gang_scheduler::AttemptUsage::default(),
-                kill: Some(gang_scheduler::KillCause::DiskPressure),
+                termination: gang_scheduler::Termination::Killed(
+                    gang_scheduler::KillCause::DiskPressure,
+                ),
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             completion: None,
         });

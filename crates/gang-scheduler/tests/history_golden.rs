@@ -1,14 +1,14 @@
 //! Golden-fixture tests pinning the learned-history wire format, `SHA-256` keys, and shaped
 //! resource/duration reservations.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_config::HistoryWindow;
 use gang_scheduler::{
-    ActionDurations, Budget, Histories, MemoryDemand, Observation, Policy, ResourceSketch, Shaped,
-    SketchKey, history_id,
+    ActionDurations, Budget, Ending, Histories, KillResource, LiveUsage, MemoryDemand, Observation,
+    OperationPeaks, Policy, ResourceSketch, Shaped, SketchKey, history_id,
 };
 use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind};
 use gang_types::Percent;
@@ -19,14 +19,13 @@ const TARGET_RESOURCE_ID: [u8; 32] = [
 ];
 
 const TARGET_RESOURCE_BODY: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 4, 4, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
+    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 5, 4, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
     0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 47, 47, 97, 112, 112, 58, 98, 105, 110, 1, 10, 0, 0, 0, 67, 112,
-    112, 67, 111, 109, 112, 105, 108, 101, 2, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 5, 1, 0, 0,
+    112, 67, 111, 109, 112, 105, 108, 101, 3, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 5, 1, 0, 0,
     0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 48, 117, 0, 0, 0, 0, 0, 0, 244, 1, 0, 0, 0, 0, 0,
-    0, 0, 8, 0, 0, 0, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1,
-    1, 0, 0, 0, 0, 0, 0, 0, 115, 87, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0,
-    0, 0, 64, 156, 0, 0, 0, 0, 0, 0, 128, 81, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 8, 0, 0, 0, 0, 0, 0, 2, 5, 1, 0, 0, 0, 0, 0, 0, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1,
+    0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 65, 156, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0,
+    0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 const COMMAND_RESOURCE_ID: [u8; 32] = [
@@ -35,11 +34,10 @@ const COMMAND_RESOURCE_ID: [u8; 32] = [
 ];
 
 const COMMAND_RESOURCE_BODY: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 4, 4, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
+    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 5, 4, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
     0, 0, 0, 0, 0, 2, 11, 0, 0, 0, 100, 101, 97, 100, 98, 101, 101, 102, 47, 54, 52, 1, 0, 0, 0, 1,
     5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 115,
     87, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0,
     0, 0, 0, 0, 0,
 ];
@@ -61,6 +59,7 @@ fn make_histories(percentile: u8) -> Histories {
             reserve_cpu: true,
             reserve_memory: true,
             reserve_disk: true,
+            min_cpu_millicores: NonZeroU64::MIN.saturating_add(24),
         },
         Budget {
             target: 8,
@@ -135,14 +134,11 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         .lookup(&target_key, now_s)
         .expect("target restored");
     assert_eq!(
-        median.resource().shape(&target_entry),
+        median.resource().shape(&target_entry, LiveUsage::default()),
         Shaped {
-            cpu_count: 653,
-            memory_kb: 48_000,
-            memory_demand: MemoryDemand {
-                kb: 40_000,
-                killed: true,
-            },
+            cpu_count: Some(653),
+            memory_kb: 48_002,
+            memory_demand: MemoryDemand { kb: 40_001 },
             disk_kb: 2_458,
             class: None,
         }
@@ -153,14 +149,11 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         .lookup(&cmd_key, now_s)
         .expect("command restored");
     assert_eq!(
-        median.resource().shape(&cmd_entry),
+        median.resource().shape(&cmd_entry, LiveUsage::default()),
         Shaped {
-            cpu_count: 1_800,
+            cpu_count: Some(1_800),
             memory_kb: 26_865,
-            memory_demand: MemoryDemand {
-                kb: 22_387,
-                killed: false,
-            },
+            memory_demand: MemoryDemand { kb: 22_387 },
             disk_kb: 1_844,
             class: None,
         }
@@ -204,14 +197,25 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
     fresh.resource_mut().observe(
         target_key.clone(),
         &Observation {
+            ending: Ending::Killed {
+                resource: KillResource::Memory,
+                exceeded_kb: NonZeroU64::new(40_000).expect("nonzero"),
+            },
+            now_s: 86_400,
+            ..Observation::default()
+        },
+        &mut OperationPeaks::default(),
+    );
+    fresh.resource_mut().observe(
+        target_key.clone(),
+        &Observation {
             peak_memory_kb: 22_387,
             cpu_millicores: Some(1_500),
             peak_disk_kb: 1_536,
-            killed_peak_memory_kb: Some(40_000),
-            killed_peak_disk_kb: None,
-            killed: true,
+            ending: Ending::Exited,
             now_s: 86_400,
         },
+        &mut OperationPeaks::default(),
     );
     fresh.resource_mut().observe(
         target_key.clone(),
@@ -219,23 +223,28 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
             peak_memory_kb: 30_000,
             cpu_millicores: Some(500),
             peak_disk_kb: 2_048,
-            killed_peak_memory_kb: None,
-            killed_peak_disk_kb: None,
-            killed: false,
+            ending: Ending::Exited,
             now_s: 172_800,
         },
+        &mut OperationPeaks::default(),
     );
     let cmd_obs = Observation {
         peak_memory_kb: 22_387,
         cpu_millicores: Some(1_500),
         peak_disk_kb: 1_536,
-        killed_peak_memory_kb: None,
-        killed_peak_disk_kb: None,
-        killed: false,
+        ending: Ending::Exited,
         now_s: 172_800,
     };
-    assert!(!fresh.resource_mut().observe(cmd_key.clone(), &cmd_obs));
-    assert!(fresh.resource_mut().observe(cmd_key, &cmd_obs));
+    assert!(!fresh.resource_mut().observe(
+        cmd_key.clone(),
+        &cmd_obs,
+        &mut OperationPeaks::default()
+    ));
+    assert!(
+        fresh
+            .resource_mut()
+            .observe(cmd_key, &cmd_obs, &mut OperationPeaks::default())
+    );
     fresh.durations_mut().record(
         "//app:bin",
         "CppCompile",
@@ -271,5 +280,10 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
         .resource_mut()
         .lookup(&target_key, now_s)
         .expect("p95 target restored");
-    assert_eq!(p95.resource().shape(&p95_entry).cpu_count, 1_800);
+    assert_eq!(
+        p95.resource()
+            .shape(&p95_entry, LiveUsage::default())
+            .cpu_count,
+        Some(1_800)
+    );
 }

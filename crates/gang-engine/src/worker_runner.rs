@@ -476,8 +476,8 @@ pub struct RunOutcome {
     pub stderr: CapturedOutput,
     /// Measured resource usage merged from live sampling and the final side-channel report.
     pub usage: AttemptUsage,
-    /// Final action scope measurement from the wrapper.
-    pub action_usage: Option<ActionUsage>,
+    /// Final action scope measurement from the wrapper, already merged into `usage`.
+    sandbox_usage: Option<ActionUsage>,
     /// Kill classification when terminated by timeout, deadline, cancellation, pressure, limit,
     /// or `OOM`.
     pub kill: Option<proto::KillReason>,
@@ -495,6 +495,17 @@ impl RunOutcome {
             started: self.started,
             finished: self.finished,
         }
+    }
+
+    /// The usage the action result reports when the sandbox reported its scope's usage. Its peak
+    /// is [`Self::usage`]'s, the one the `Executed` report carries, so the client and the
+    /// scheduler see a single measurement.
+    #[must_use]
+    pub fn action_usage(&self) -> Option<ActionUsage> {
+        self.sandbox_usage.map(|reported| ActionUsage {
+            peak_memory: self.usage.peak_memory_bytes.map(gang_types::Bytes::new),
+            ..reported
+        })
     }
 
     /// Builds the `worker.v1::Executed` protobuf frame for `attempt`.
@@ -734,8 +745,8 @@ async fn run_attempt_inner<K: Clock>(
     let finished = clock.wall();
     let output = finish_wrapper(wrapper, clock, sampler, spec, pipes).await?;
     let report = wrapper.side_channel.read_report();
-    let action_usage = report.as_ref().ok().and_then(|report| report.usage);
-    let (mut usage, kill) = collect_final_usage(output.cgroup, action_usage, tracked, kill_reason);
+    let sandbox_usage = report.as_ref().ok().and_then(|report| report.usage);
+    let (mut usage, kill) = collect_final_usage(output.cgroup, sandbox_usage, tracked, kill_reason);
     let exit_code = reported_exit_code(report, kill)?;
     if kill.is_none() {
         match output.cgroup_drain {
@@ -754,7 +765,7 @@ async fn run_attempt_inner<K: Clock>(
         stdout: output.stdout?,
         stderr: output.stderr?,
         usage,
-        action_usage,
+        sandbox_usage,
         kill,
         started,
         finished,
@@ -2192,6 +2203,92 @@ mod tests {
         fn read_disk_space(&self, _work_dir: &Path) -> Option<gang_scheduler::DiskSample> {
             None
         }
+    }
+
+    const KIB: u64 = 1024;
+
+    /// The outcome of a natural exit whose final scope reading is `sample` and whose sandbox
+    /// reported `report`, with no live sampling.
+    fn natural_exit(sample: AttemptCgroupSample, report: gang_spi::ActionUsage) -> RunOutcome {
+        let (usage, kill) = collect_final_usage(Some(sample), Some(report), None, None);
+        assert_eq!(kill, None, "a natural exit");
+        RunOutcome {
+            exit_code: 0,
+            stdout: CapturedOutput::default(),
+            stderr: CapturedOutput::default(),
+            usage,
+            sandbox_usage: Some(report),
+            kill,
+            started: Timestamp::from_unix_millis(1_000),
+            finished: Timestamp::from_unix_millis(2_000),
+        }
+    }
+
+    /// The peak the `Executed` report carries and the peak the action result reports.
+    fn reported_peaks(outcome: &RunOutcome) -> (Option<u64>, Option<u64>) {
+        let attempt = AttemptId::from_random_bytes([7; 16]);
+        let executed = outcome
+            .to_executed_proto(&attempt)
+            .usage
+            .and_then(|usage| usage.peak_memory_bytes);
+        let action_result = outcome
+            .action_usage()
+            .and_then(|usage| usage.peak_memory)
+            .map(gang_types::Bytes::get);
+        (executed, action_result)
+    }
+
+    #[test]
+    fn the_executed_report_and_the_action_result_carry_the_working_set() {
+        // Cache-heavy: the scope's high-water mark, which the sandbox also reports, counts page
+        // cache the working set excludes.
+        let working_set = 160_172 * KIB;
+        let kernel = 197_984 * KIB;
+        let outcome = natural_exit(
+            AttemptCgroupSample {
+                current_memory_bytes: Some(190_000 * KIB),
+                working_set_memory_bytes: Some(working_set),
+                peak_memory_bytes: Some(kernel),
+                cpu_time: Some(Duration::from_secs(1)),
+                cpu_psi_total_usec: None,
+                oom_kills: 0,
+            },
+            gang_spi::ActionUsage {
+                peak_memory: Some(gang_types::Bytes::new(kernel)),
+                cpu_time: Duration::from_secs(1),
+                oom_kills: Some(0),
+            },
+        );
+        assert_eq!(
+            reported_peaks(&outcome),
+            (Some(working_set), Some(working_set)),
+            "the scheduler and the client see one peak: the working set, not page cache"
+        );
+    }
+
+    #[test]
+    fn without_a_working_set_both_carry_the_kernel_peak() {
+        let kernel = 197_984 * KIB;
+        let outcome = natural_exit(
+            AttemptCgroupSample {
+                current_memory_bytes: None,
+                working_set_memory_bytes: None,
+                peak_memory_bytes: Some(kernel),
+                cpu_time: Some(Duration::from_secs(1)),
+                cpu_psi_total_usec: None,
+                oom_kills: 0,
+            },
+            gang_spi::ActionUsage {
+                peak_memory: Some(gang_types::Bytes::new(kernel)),
+                cpu_time: Duration::from_secs(1),
+                oom_kills: Some(0),
+            },
+        );
+        assert_eq!(
+            reported_peaks(&outcome),
+            (Some(kernel), Some(kernel)),
+            "with no sampled working set, both fall back to memory.peak"
+        );
     }
 
     #[ignore = "child test helper writing side-channel report"]

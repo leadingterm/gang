@@ -1642,6 +1642,7 @@ where
             rpc_status(rpc_proto::Code::Unavailable, "input mount unavailable"),
         );
     }
+    let action_usage = run_outcome.action_usage();
     let upload_input = UploadInput {
         action_digest,
         do_not_cache: assign.do_not_cache,
@@ -1651,7 +1652,7 @@ where
         working_dir: staged.working_dir(),
         stdout: Some(captured_for_upload(run_outcome.stdout)),
         stderr: Some(captured_for_upload(run_outcome.stderr)),
-        action_usage: run_outcome.action_usage,
+        action_usage,
         timing: ExecutionTiming {
             worker: worker_id.as_str().to_owned(),
             queued: None,

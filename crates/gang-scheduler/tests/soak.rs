@@ -167,6 +167,11 @@ fn randomized_multi_fleet_soak_preserves_all_invariants_and_quiesces() {
     assert!(totals.declines_draining > 10);
     assert!(totals.executed_ok > 150);
     assert!(totals.executed_kills > 80);
+    assert!(
+        totals.executed_stops > 20,
+        "stops={}",
+        totals.executed_stops
+    );
     assert!(totals.completed_ok > 100);
     assert!(totals.completed_fail > 15);
     assert!(totals.cancels > 40);

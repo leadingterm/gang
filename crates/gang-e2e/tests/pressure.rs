@@ -4,7 +4,16 @@ use gang_e2e::pressure::{self, Evidence};
 use gang_e2e::{AttemptRecord, ResourcePolicy};
 
 const KIB: u64 = 1024;
+/// The victim's peak when the pressure kill truncated it.
 const PEAK: u64 = 193 * KIB;
+/// The peak the executor reported for the victim's retry, which exited on its own below `PEAK`.
+const RETRY_PEAK: u64 = 184 * KIB;
+/// A retry peak above `PEAK`.
+const HIGH_RETRY_PEAK: u64 = 200 * KIB;
+
+fn headroom(peak: u64) -> u64 {
+    (peak * 125).div_ceil(100)
+}
 
 #[derive(Clone, Copy)]
 enum Behaviour {
@@ -15,6 +24,12 @@ enum Behaviour {
     NoLearning,
     WrongRetryReservation,
     EarlyRetry,
+    /// The retry's lower natural exit erased what the kill proved.
+    ErasedKill,
+    /// The next action learned the kill but not the retry's larger natural exit.
+    IgnoredRetryPeak,
+    /// The executor reported no peak for the retry.
+    UnreportedRetryPeak,
 }
 
 struct Simulation {
@@ -42,8 +57,14 @@ impl Simulation {
     fn run(&mut self) -> Vec<gang_e2e::Check> {
         let victim = 64 * KIB;
         let neighbour = 320 * KIB;
-        let learned = (PEAK * 125).div_ceil(100);
-        let retry = learned.max((victim * 700).div_ceil(100)).max(victim + 1);
+        let retry = headroom(PEAK)
+            .max((victim * 700).div_ceil(100))
+            .max(victim + 1);
+        let retry_peak = match self.behaviour {
+            Behaviour::UnreportedRetryPeak => None,
+            Behaviour::IgnoredRetryPeak => Some(HIGH_RETRY_PEAK),
+            _ => Some(RETRY_PEAK),
+        };
         Self::record(&mut self.attempts, "pressure_victim", victim);
         Self::record(&mut self.attempts, "pressure_neighbour", neighbour);
         let wrong_victim = matches!(self.behaviour, Behaviour::WrongVictim);
@@ -58,15 +79,13 @@ impl Simulation {
             };
             Self::record(&mut self.attempts, "pressure_victim", reserve);
         }
-        Self::record(
-            &mut self.next,
-            "pressure_victim",
-            if matches!(self.behaviour, Behaviour::NoLearning) {
-                victim
-            } else {
-                learned
-            },
-        );
+        let next = match self.behaviour {
+            Behaviour::NoLearning => victim,
+            Behaviour::ErasedKill => headroom(RETRY_PEAK),
+            Behaviour::IgnoredRetryPeak => headroom(PEAK + 1),
+            _ => headroom((PEAK + 1).max(retry_peak.unwrap_or(0))),
+        };
+        Self::record(&mut self.next, "pressure_victim", next);
         pressure::verdicts(&Evidence {
             build_succeeded: !consumed,
             observation: Some(gang_e2e::PressureObservation {
@@ -79,6 +98,7 @@ impl Simulation {
                 && !consumed
                 && !matches!(self.behaviour, Behaviour::EarlyRetry),
             attempts: &self.attempts,
+            retry_peak_kb: retry_peak,
             next_succeeded: true,
             next_attempts: &self.next,
         })
@@ -164,6 +184,24 @@ fn measured_retry_floor_is_enforced() {
 fn missing_learning_fails() {
     let checks = Simulation::new(Behaviour::NoLearning).run();
     assert!(fails(&checks, pressure::LEARNING));
+}
+
+#[test]
+fn a_kill_erased_by_a_lower_natural_exit_fails() {
+    let checks = Simulation::new(Behaviour::ErasedKill).run();
+    assert!(fails(&checks, pressure::LEARNING), "{checks:?}");
+}
+
+#[test]
+fn a_larger_natural_exit_ignored_after_a_kill_fails() {
+    let checks = Simulation::new(Behaviour::IgnoredRetryPeak).run();
+    assert!(fails(&checks, pressure::LEARNING), "{checks:?}");
+}
+
+#[test]
+fn learning_without_a_reported_retry_peak_fails() {
+    let checks = Simulation::new(Behaviour::UnreportedRetryPeak).run();
+    assert!(fails(&checks, pressure::LEARNING), "{checks:?}");
 }
 
 #[test]

@@ -29,7 +29,7 @@ use crate::operations::{
 use crate::qos::{self, GateAudit};
 use crate::queue::OperationQueue;
 use crate::servable::Servable;
-use crate::sketch::{MemoryDemand, ResourceSketch};
+use crate::sketch::{LiveUsage, MemoryDemand, ResourceSketch, SketchKey};
 use crate::workers::WorkerRegistry;
 
 /// Input parameters for admitting one `Execute` request into the scheduler.
@@ -188,8 +188,9 @@ pub enum AdmissionError {
 }
 
 /// Admits one `Execute` request: validates client properties against `capacity.current()`,
-/// computes `QoS` weight and gate audit, looks up learned/cold-start reservations, fits to the
-/// admitted fleets and observed capacity facts, and deduplicates or enqueues the operation (`§5.3`).
+/// computes `QoS` weight and gate audit, looks up learned/cold-start reservations bounded by the
+/// `live` usage of the running attempts sharing a history key, fits to the admitted fleets and
+/// observed capacity facts, and deduplicates or enqueues the operation (`§5.3`).
 ///
 /// # Errors
 ///
@@ -199,6 +200,7 @@ pub fn admit_action(
     request: AdmissionRequest,
     now: Now,
     context: &AdmissionContext<'_>,
+    live: impl Fn(&SketchKey) -> LiveUsage,
     sketch: &mut ResourceSketch,
     operations: &mut Operations,
     queue: &mut OperationQueue,
@@ -221,6 +223,7 @@ pub fn admit_action(
     let learned = lookup_history_keys(
         sketch,
         &history,
+        history.key().map_or_else(LiveUsage::default, live),
         now.wall.as_unix_millis() / 1000,
         &actions.cold_start,
         LearnedBounds::for_candidates(catalog, &validated),
@@ -247,8 +250,6 @@ pub fn admit_action(
     )
     .map_err(AdmissionError::Refused)?;
 
-    let platform_key = operation_platform_key(&request.platform_properties);
-
     let profile = ActionProfile {
         history,
         floors: validated.floors,
@@ -263,7 +264,7 @@ pub fn admit_action(
         NewOperation {
             name: request.name,
             action_digest: request.action_digest,
-            platform_key,
+            platform_key: operation_platform_key(&request.platform_properties),
             skip_cache_lookup: request.skip_cache_lookup,
             do_not_cache: request.do_not_cache,
             source: request.source,
@@ -387,8 +388,15 @@ mod tests {
         Resources, property,
     };
 
+    use std::num::NonZeroU64;
+
     use super::*;
     use crate::sketch::{Budget, Policy};
+
+    /// No attempt is running.
+    fn idle(_: &SketchKey) -> LiveUsage {
+        LiveUsage::default()
+    }
 
     fn now(secs: u64) -> Now {
         Now {
@@ -435,6 +443,7 @@ mod tests {
                 reserve_cpu: true,
                 reserve_memory: true,
                 reserve_disk: true,
+                min_cpu_millicores: NonZeroU64::new(25).expect("nonzero"),
             },
             Budget {
                 target: 8,
@@ -474,8 +483,8 @@ mod tests {
 
         let workers = WorkerRegistry::default();
         let context = context(&actions, &cap, &workers);
-        let out1 =
-            admit_action(req1, now(1), &context, &mut sk, &mut ops, &mut queue).expect("admit 1");
+        let out1 = admit_action(req1, now(1), &context, idle, &mut sk, &mut ops, &mut queue)
+            .expect("admit 1");
         let AdmissionOutcome::Inserted {
             key,
             cpu_weight,
@@ -519,8 +528,8 @@ mod tests {
             initial_watchers: 1,
         };
 
-        let out2 =
-            admit_action(req2, now(2), &context, &mut sk, &mut ops, &mut queue).expect("admit 2");
+        let out2 = admit_action(req2, now(2), &context, idle, &mut sk, &mut ops, &mut queue)
+            .expect("admit 2");
         let AdmissionOutcome::Deduplicated {
             key: dedup_key,
             joiner: _,
@@ -575,6 +584,7 @@ mod tests {
                     request,
                     now(1),
                     &context(&actions, &cap, &workers),
+                    idle,
                     &mut sketch(),
                     &mut ops,
                     &mut queue,
@@ -633,6 +643,7 @@ mod tests {
             pinned("operations/pinned", pin),
             now(1),
             &context(&actions, &cap, &workers),
+            idle,
             &mut sketch(),
             &mut ops,
             &mut queue,
@@ -690,7 +701,7 @@ mod tests {
 
         let workers = WorkerRegistry::default();
         let context = context(&actions, &cap, &workers);
-        let err = admit_action(req, now(1), &context, &mut sk, &mut ops, &mut queue)
+        let err = admit_action(req, now(1), &context, idle, &mut sk, &mut ops, &mut queue)
             .expect_err("refused");
         assert!(matches!(
             err,

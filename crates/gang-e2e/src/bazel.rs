@@ -66,8 +66,18 @@ impl Bazel {
         driver.settings.bazel_flags.extend([
             format!("--build_event_json_file={}", bep.display()),
             "--build_event_publish_all_actions".to_owned(),
-            format!("--remote_grpc_log={}", rpc.display()),
         ]);
+        driver.with_rpc_log(rpc)
+    }
+
+    /// Records remote RPCs, and the responses they received, at `rpc`.
+    #[must_use]
+    pub(crate) fn with_rpc_log(&self, rpc: &Path) -> Self {
+        let mut driver = self.clone();
+        driver
+            .settings
+            .bazel_flags
+            .push(format!("--remote_grpc_log={}", rpc.display()));
         driver
     }
 

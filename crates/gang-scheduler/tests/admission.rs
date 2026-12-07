@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use gang_scheduler::{
     AttemptUsage, CompletionStatus, DeclineReason, Effect, KillCause, OperationKey, OperationStage,
-    RetryCounts, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey, weight_for_reservation,
+    RetryCounts, Termination, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey,
+    weight_for_reservation,
 };
 use gang_types::{AttemptId, Bytes, InstanceId, Mnemonic, TargetLabel};
 use support::{
@@ -408,7 +409,7 @@ fn exercise_disk_shortage_decline(
 }
 
 #[test]
-fn adversarial_escalation_kill_floor_and_disk_shortage_cycles() {
+fn adversarial_escalation_kill_sample_and_disk_shortage_cycles() {
     let mut sim = Sim::new(77, multi_fleet_catalog(), sim_policy(77));
     let w_small = sim
         .register_new_worker(
@@ -443,7 +444,7 @@ fn adversarial_escalation_kill_floor_and_disk_shortage_cycles() {
         .expect("execute");
     let att2_id = exercise_disk_shortage_decline(&mut sim, w_small, w_large, op);
 
-    // OOM kill with peak 18 GiB escalates reservation and records kill floor in ResourceSketch.
+    // OOM kill with peak 18 GiB escalates reservation and records a kill sample in the sketch.
     sim.deliver_worker_event(
         w_large,
         WorkerEvent::Executed(WorkerExecuted {
@@ -456,9 +457,8 @@ fn adversarial_escalation_kill_floor_and_disk_shortage_cycles() {
                 wall_time: Duration::from_secs(2),
                 oom_kills: 1,
             },
-            kill: Some(KillCause::Oom),
+            termination: Termination::Killed(KillCause::Oom),
             side_channel_memory_failure: false,
-            deadline_exceeded: false,
         }),
         "oom_escalate",
         true,

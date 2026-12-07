@@ -1988,6 +1988,11 @@ impl gang_e2e::Limits for Simulation {
             .collect())
     }
 
+    fn reported_peaks_kb(&self, _run: &Run, _probe: Probe) -> Result<Vec<u64>> {
+        // The simulation runs no remote executor, so nothing reports usage.
+        Ok(Vec::new())
+    }
+
     fn induce_pressure(
         &self,
         _victim_pid: u32,

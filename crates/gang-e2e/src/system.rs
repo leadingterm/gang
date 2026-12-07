@@ -952,6 +952,15 @@ pub trait Limits: System {
     /// When the records cannot be read or contain an invalid reservation.
     fn attempt_records(&self) -> Result<Vec<AttemptRecord>>;
 
+    /// The peak memory, in KiB, that the remote executor reported for each completed execution
+    /// of `probe` in `run`: the `ActionUsage` of every action result Bazel received for it, in
+    /// order. These are the executor's own measurements, the values the scheduler learns from.
+    ///
+    /// # Errors
+    ///
+    /// When the run's remote RPC log cannot be read or decoded.
+    fn reported_peaks_kb(&self, run: &Run, probe: Probe) -> Result<Vec<u64>>;
+
     /// Induces genuine pool PSI and observes the victim and its neighbour.
     ///
     /// # Errors

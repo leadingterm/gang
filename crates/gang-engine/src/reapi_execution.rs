@@ -1122,8 +1122,8 @@ mod tests {
     use gang_reapi::leadingterm::gang::worker::v1 as proto;
     use gang_reapi::to_proto;
     use gang_scheduler::{
-        AttemptUsage, CompletionStatus, Learned, Scheduler, SchedulerPolicy, WorkerCompleted,
-        WorkerEvent, WorkerExecuted, WorkerRegistration,
+        AttemptUsage, CompletionStatus, Learned, Scheduler, SchedulerPolicy, Termination,
+        WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerRegistration,
     };
     use gang_spi::{Authenticated, BlobStream, Observation, ObservationSink, SchedulerSnapshot};
     use gang_testkit::{MemoryActionStore, MemoryContentStore};
@@ -1356,9 +1356,8 @@ mod tests {
                 WorkerEvent::Executed(WorkerExecuted {
                     attempt_id: attempt_id.clone(),
                     usage: AttemptUsage::default(),
-                    kill: None,
+                    termination: Termination::Exited,
                     side_channel_memory_failure: false,
-                    deadline_exceeded: false,
                 }),
             )
             .await
@@ -1472,9 +1471,8 @@ mod tests {
                     WorkerEvent::Executed(WorkerExecuted {
                         attempt_id: attempt_id.clone(),
                         usage: AttemptUsage::default(),
-                        kill: None,
+                        termination: Termination::Exited,
                         side_channel_memory_failure: false,
-                        deadline_exceeded: false,
                     }),
                 )
                 .await
@@ -2528,20 +2526,19 @@ mod tests {
         drained.expect("the stream must end after its terminal operation")
     }
 
-    fn executed(attempt_id: &AttemptId, deadline_exceeded: bool) -> WorkerEvent {
+    fn executed(attempt_id: &AttemptId, termination: Termination) -> WorkerEvent {
         WorkerEvent::Executed(WorkerExecuted {
             attempt_id: attempt_id.clone(),
             usage: AttemptUsage::default(),
-            kill: None,
+            termination,
             side_channel_memory_failure: false,
-            deadline_exceeded,
         })
     }
 
     /// Reports an accepted attempt executed and completed successfully.
     async fn complete_ok(h: &TestHarness, worker: gang_scheduler::WorkerKey, attempt: &AttemptId) {
         h.controller
-            .worker_event(worker, executed(attempt, false))
+            .worker_event(worker, executed(attempt, Termination::Exited))
             .await
             .expect("executed");
         h.controller
@@ -2628,7 +2625,10 @@ mod tests {
                 .expect("cancel"),
             Ending::DeadlineExceeded => h
                 .controller
-                .worker_event(worker.key, executed(&attempt_id, true))
+                .worker_event(
+                    worker.key,
+                    executed(&attempt_id, Termination::DeadlineExceeded),
+                )
                 .await
                 .expect("executed past its deadline"),
         }

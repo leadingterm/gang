@@ -1246,6 +1246,11 @@ impl Limits for ExecSim {
             .collect())
     }
 
+    fn reported_peaks_kb(&self, _run: &Run, _probe: Probe) -> Result<Vec<u64>> {
+        // The simulation runs no remote executor, so nothing reports usage.
+        Ok(Vec::new())
+    }
+
     fn induce_pressure(&self, victim_pid: u32, neighbour_pid: u32) -> Result<PressureObservation> {
         self.inner.induce_pressure(victim_pid, neighbour_pid)
     }

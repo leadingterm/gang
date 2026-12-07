@@ -130,6 +130,15 @@ pub struct CpuTuning {
         controller = "read only by the scheduler's reclamation ceiling (gang-scheduler/src/workers.rs:480)"
     )]
     pub max_reclaimed_cpu_ratio: NonZeroU32,
+    /// Smallest CPU reservation, in millicores, that history teaches, so an action whose
+    /// natural exits measured almost no CPU still reserves a little and never an unstated zero.
+    /// Default: 25, the Kubernetes vertical pod autoscaler's default minimum CPU recommendation
+    /// (`--pod-recommendation-min-cpu-millicores`); an action that has not yet been measured
+    /// takes the larger `[actions.cold_start] cpu_millicores`.
+    #[worker_reads(
+        controller = "read only when the scheduler shapes a learned CPU reservation (gang-scheduler/src/sketch.rs)"
+    )]
+    pub min_reservation_millicores: NonZeroU32,
 }
 
 impl CpuTuning {
@@ -164,6 +173,7 @@ impl Default for CpuTuning {
             window_quantile: Percent::from_percent(95),
             inflight_report_delta_percent: Percent::from_percent(25),
             max_reclaimed_cpu_ratio: NonZeroU32::MIN.saturating_add(3),
+            min_reservation_millicores: NonZeroU32::MIN.saturating_add(24),
         }
     }
 }
