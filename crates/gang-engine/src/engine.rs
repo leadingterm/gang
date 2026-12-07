@@ -567,6 +567,8 @@ impl Engine {
             handoff: Some(handoff.clone()),
             control_acquire_timeout: Some(spec.control_acquire_timeout),
             retirement_fence: spec.retirement_fence.clone(),
+            meter: opentelemetry::global::meter("gang.scheduler"),
+            metrics_interval: self.config.metrics_interval,
             invalidate_existence: Some(Arc::new(move |digests| {
                 content.invalidate_existence(digests);
             })),
@@ -2360,6 +2362,7 @@ mod tests {
             Engine::try_new(EngineConfig::for_controller(
                 worker_endpoint.clone(),
                 &server_cfg,
+                &gang_config::MetricsConfig::default(),
             ))?
             .with_data_plane(data_plane),
         );

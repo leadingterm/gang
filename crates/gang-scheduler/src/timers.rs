@@ -15,7 +15,7 @@ use crate::attempts::{
     PublishEvent, WorkerLossOutcome,
 };
 use crate::backfill::BackfillStop;
-use crate::operations::{ClientLessExpiry, Now, OperationKey, OperationStage, Operations};
+use crate::operations::{ClientLessExpiry, DroppedOperation, Now, OperationKey, Operations};
 use crate::queue::OperationQueue;
 use crate::workers::{WorkerKey, WorkerRegistry};
 
@@ -216,7 +216,7 @@ pub struct TimerEffects {
     /// Operations requeued due to ack timeout or worker timeout.
     pub requeued_operations: Vec<OperationKey>,
     /// Queued operations dropped due to `client_action_timeout`.
-    pub dropped_operations: Vec<OperationKey>,
+    pub dropped_operations: Vec<DroppedOperation>,
     /// Terminal or stage-transition events to publish to operation watchers.
     pub publish: Vec<PublishEvent>,
 }
@@ -230,12 +230,13 @@ impl TimerEffects {
         workers: &WorkerRegistry,
         now: Now,
     ) {
-        match expired.previous_stage {
-            OperationStage::Queued => self.dropped_operations.push(expired.key),
-            OperationStage::Running => {
-                if expired.needs_kill
-                    && let Some(kill) = attempts.mark_cancelled_kill(expired.key)
-                {
+        let key = match expired {
+            ClientLessExpiry::Dropped(dropped) => {
+                self.dropped_operations.push(dropped.clone());
+                dropped.key
+            }
+            ClientLessExpiry::Cancelled { key, needs_kill } => {
+                if *needs_kill && let Some(kill) = attempts.mark_cancelled_kill(*key) {
                     self.record_kill(
                         timers,
                         attempts,
@@ -245,12 +246,11 @@ impl TimerEffects {
                         Some(gang_spi::AttemptOutcome::Cancelled),
                     );
                 }
+                *key
             }
-            OperationStage::Completed | OperationStage::Cancelled => return,
-        }
-        self.publish.push(PublishEvent::Cancelled {
-            operation: expired.key,
-        });
+        };
+        self.publish
+            .push(PublishEvent::Cancelled { operation: key });
     }
 
     fn record_kill(
@@ -526,6 +526,7 @@ mod tests {
 
     use super::*;
     use crate::attempts::{KillReason, TerminalFailure};
+    use crate::operations::OperationStage;
     use crate::operations::{AdmitOutcome, NewOperation, canonical_platform_key};
     use crate::placement::place_operation;
     use crate::workers::WorkerRegistration;
@@ -786,7 +787,13 @@ mod tests {
             &mut queue,
             &mut workers,
         );
-        assert_eq!(e124.dropped_operations, vec![op_cl]);
+        assert_eq!(
+            e124.dropped_operations
+                .iter()
+                .map(|dropped| dropped.key)
+                .collect::<Vec<_>>(),
+            vec![op_cl]
+        );
         assert!(ops.get(op_cl).is_none());
         assert_eq!(timers.next_deadline(), None);
     }

@@ -4,8 +4,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use gang_config::{
-    CacheAdmissionConfig, DEFAULT_WORKER_TIMEOUT, Http2BudgetError, Http2Config, OpenFileLimit,
-    ServerConfig, WholeSeconds, WorkerConfig,
+    CacheAdmissionConfig, DEFAULT_WORKER_TIMEOUT, Http2BudgetError, Http2Config, MetricsConfig,
+    MetricsInterval, OpenFileLimit, ServerConfig, WholeSeconds, WorkerConfig,
 };
 use gang_types::{Bytes, NonZeroBytes, NonZeroDuration, Url};
 
@@ -129,6 +129,9 @@ pub struct EngineConfig {
     pub worker: WorkerConfig,
     /// Worker threads started by the host outside the engine's runtime and helper pools.
     pub worker_dedicated_tasks: usize,
+    /// How often metrics are collected (`[metrics] interval`), which also bounds how often the
+    /// controller walks its queue to find the oldest queued action.
+    pub metrics_interval: MetricsInterval,
 }
 
 impl Default for EngineConfig {
@@ -152,6 +155,7 @@ impl Default for EngineConfig {
             request_timeout: None,
             worker: WorkerConfig::default(),
             worker_dedicated_tasks: 0,
+            metrics_interval: MetricsConfig::default().interval,
         }
     }
 }
@@ -164,18 +168,24 @@ impl EngineConfig {
         self
     }
 
-    /// Constructs controller settings from the resolved `worker_endpoint` and `[server]` config.
+    /// Constructs controller settings from the resolved `worker_endpoint` and the `[server]` and
+    /// `[metrics]` config.
     #[must_use]
-    pub fn for_controller(worker_endpoint: Url, server: &ServerConfig) -> Self {
+    pub fn for_controller(
+        worker_endpoint: Url,
+        server: &ServerConfig,
+        metrics: &MetricsConfig,
+    ) -> Self {
         Self {
             worker_endpoint: Some(worker_endpoint),
-            ..Self::for_server(server)
+            ..Self::for_server(server, metrics)
         }
     }
 
-    /// Constructs listener and cache settings from `[server]`, without a worker endpoint.
+    /// Constructs listener and cache settings from `[server]` and `[metrics]`, without a worker
+    /// endpoint.
     #[must_use]
-    pub fn for_server(server: &ServerConfig) -> Self {
+    pub fn for_server(server: &ServerConfig, metrics: &MetricsConfig) -> Self {
         Self {
             role: server.role,
             cache_admission: server.cache_admission,
@@ -195,6 +205,7 @@ impl EngineConfig {
             request_timeout: Some(server.request_timeout),
             worker: WorkerConfig::default(),
             worker_dedicated_tasks: 0,
+            metrics_interval: metrics.interval,
         }
     }
 
@@ -371,7 +382,8 @@ mod tests {
         server.http2.max_message_size = NonZeroBytes::mib(8);
 
         let endpoint: Url = "grpc://localhost:9002".parse()?;
-        let config = EngineConfig::for_controller(endpoint.clone(), &server);
+        let config =
+            EngineConfig::for_controller(endpoint.clone(), &server, &MetricsConfig::default());
         assert_eq!(config.worker_endpoint, Some(endpoint));
         assert_eq!(config.max_open_files, server.max_open_files);
         assert_eq!(config.worker_timeout, server.worker_timeout);

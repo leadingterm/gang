@@ -908,7 +908,7 @@ mod tests {
 
     use bytes::Bytes as RawBytes;
     use gang_clock::{TestClock, Timestamp};
-    use gang_config::{ActionsConfig, WholeKib};
+    use gang_config::{ActionsConfig, MetricsConfig, WholeKib};
     use gang_reapi::build::bazel::remote::execution::v2::ActionResult;
     use gang_reapi::leadingterm::gang::worker::v1 as proto;
     use gang_scheduler::{
@@ -1102,7 +1102,7 @@ mod tests {
             Arc::clone(&clock),
             config,
             LearnedSlot::empty(),
-            ControllerRuntime::new(),
+            crate::actor::test_runtime(),
         );
 
         // Register a worker and dispatch one initial action so we have a live attempt to Accept.
@@ -1195,7 +1195,7 @@ mod tests {
             Arc::clone(&clock),
             config,
             LearnedSlot::empty(),
-            ControllerRuntime::new(),
+            crate::actor::test_runtime(),
         );
 
         let mut stalled = handle
@@ -1336,7 +1336,7 @@ mod tests {
             Arc::clone(&clock),
             ActorConfig::default(),
             LearnedSlot::empty(),
-            ControllerRuntime::new(),
+            crate::actor::test_runtime(),
         );
         let mut worker = handle
             .register_worker(worker_reg("i-bursty", 3))
@@ -1463,7 +1463,7 @@ mod tests {
             Arc::clone(&clock),
             ActorConfig::default(),
             slot.clone(),
-            ControllerRuntime::new(),
+            crate::actor::test_runtime(),
         );
 
         let mut worker = handle
@@ -1539,7 +1539,7 @@ mod tests {
             Arc::clone(&clock),
             ActorConfig::default(),
             LearnedSlot::empty(),
-            ControllerRuntime::new(),
+            crate::actor::test_runtime(),
         );
 
         let mut worker = handle
@@ -1642,6 +1642,18 @@ mod tests {
         task.await.expect("actor joined");
     }
 
+    async fn assert_dispatch_wait_observed(observations: &mut gang_spi::Observations) {
+        let Some(Observation::Queued(wait)) = observations
+            .next()
+            .await
+            .expect("queue wait")
+            .into_observation()
+        else {
+            panic!("expected the queue wait before the execution");
+        };
+        assert_eq!(wait.end, gang_spi::QueueEnd::Dispatched);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn gate_tier_end_to_end_assign_accept_executed_completed_delivers_stream_and_observation()
     {
@@ -1650,10 +1662,7 @@ mod tests {
             ObservationSink::channel(NonZeroUsize::new(8).expect("8"), NonZeroUsize::MIN);
         let runtime = ControllerRuntime {
             observations: Some(sink),
-            handoff: None,
-            control_acquire_timeout: None,
-            retirement_fence: None,
-            invalidate_existence: None,
+            ..crate::actor::test_runtime()
         };
         let (handle, task) = spawn_controller(
             make_scheduler(test_policy()),
@@ -1730,6 +1739,7 @@ mod tests {
         assert_eq!(completed.result, Some(action_result));
         assert!(completed.is_terminal());
 
+        assert_dispatch_wait_observed(&mut observations).await;
         let delivery = observations.next().await.expect("recorded observation");
         let Some(Observation::Executed(obs)) = delivery.into_observation() else {
             panic!("expected Executed observation");
@@ -1742,6 +1752,756 @@ mod tests {
             Some(Duration::from_secs(3))
         );
 
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_while_queued_reports_how_long_it_waited() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let (sink, mut observations) =
+            ObservationSink::channel(NonZeroUsize::new(8).expect("8"), NonZeroUsize::MIN);
+        let runtime = ControllerRuntime {
+            observations: Some(sink),
+            ..crate::actor::test_runtime()
+        };
+        let (handle, task) = spawn_controller(
+            make_scheduler(test_policy()),
+            Arc::clone(&clock),
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            runtime,
+        );
+        let caller = test_identity();
+        let watch = handle
+            .execute(ExecuteSpec {
+                request: exec_req("operations/never-ran", b"never-ran", 100),
+                caller: Some(Arc::clone(&caller)),
+                origin: Some(test_origin(caller)),
+                inline: None,
+                timeout: None,
+            })
+            .await
+            .expect("execute");
+        assert_eq!(watch.current().update, OperationUpdate::Queued);
+
+        clock.advance(Duration::from_mins(40));
+        handle.cancel(watch.key()).await.expect("cancel");
+
+        let delivery = tokio::time::timeout(Duration::from_secs(5), observations.next())
+            .await
+            .expect("an action cancelled in the queue must still be observed")
+            .expect("observation");
+        let Some(Observation::Queued(wait)) = delivery.into_observation() else {
+            panic!("expected a queue wait");
+        };
+        assert_eq!(wait.end, gang_spi::QueueEnd::Cancelled);
+        assert_eq!(wait.wait.duration(), Duration::from_mins(40));
+        assert_eq!(wait.origin.build.invocation.as_str(), "inv-1");
+        sync(&handle).await;
+        assert!(
+            next_observation_is_pending(&mut observations),
+            "a wait is reported once"
+        );
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    fn next_observation_is_pending(observations: &mut gang_spi::Observations) -> bool {
+        use std::future::Future as _;
+
+        let mut next = std::pin::pin!(observations.next());
+        next.as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_wait_a_scan_ends_is_reported_even_if_the_worker_is_evicted_in_the_same_batch() {
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let (sink, mut observations) =
+            ObservationSink::channel(NonZeroUsize::new(8).expect("8"), NonZeroUsize::MIN);
+        let (handle, task) = spawn_controller(
+            make_scheduler(test_policy()),
+            Arc::clone(&clock),
+            ActorConfig {
+                worker_outbound_depth: NonZeroUsize::MIN,
+                ..ActorConfig::default()
+            },
+            LearnedSlot::empty(),
+            ControllerRuntime {
+                observations: Some(sink),
+                ..crate::actor::test_runtime()
+            },
+        );
+        let caller = test_identity();
+        let mut waiting = Vec::new();
+        for name in ["first", "second"] {
+            waiting.push(
+                handle
+                    .execute(ExecuteSpec {
+                        request: sized_request(&format!("operations/{name}"), 3),
+                        caller: Some(Arc::clone(&caller)),
+                        origin: Some(test_origin(Arc::clone(&caller))),
+                        inline: None,
+                        timeout: None,
+                    })
+                    .await
+                    .expect("execute"),
+            );
+        }
+        clock.advance(Duration::from_secs(30));
+
+        // One scan assigns both to the worker, whose outbound channel holds one message: the
+        // second assignment evicts the worker and removes both attempts.
+        let _worker = handle
+            .register_worker(worker_reg("i-evicted", 1))
+            .await
+            .expect("register");
+        sync(&handle).await;
+
+        for _ in 0..2 {
+            let delivery = tokio::time::timeout(Duration::from_secs(5), observations.next())
+                .await
+                .expect("both waits are reported")
+                .expect("observation");
+            let Some(Observation::Queued(wait)) = delivery.into_observation() else {
+                panic!("expected a queue wait");
+            };
+            assert_eq!(wait.end, gang_spi::QueueEnd::Dispatched);
+            assert_eq!(wait.wait.duration(), Duration::from_secs(30));
+        }
+        assert!(next_observation_is_pending(&mut observations));
+
+        drop(waiting);
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    /// Every data point of every export, one `Vec` per export.
+    #[derive(Clone, Default)]
+    struct Exports(Arc<parking_lot::Mutex<Vec<Vec<Point>>>>);
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Point {
+        name: String,
+        attributes: BTreeMap<String, String>,
+        value: Reading,
+    }
+
+    /// A gauge reading: a count, or a duration in seconds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reading {
+        Count(u64),
+        Seconds(Duration),
+    }
+
+    impl Reading {
+        fn is_zero(self) -> bool {
+            self == Self::Count(0) || self == Self::Seconds(Duration::ZERO)
+        }
+    }
+
+    impl Exports {
+        fn provider(&self) -> opentelemetry_sdk::metrics::SdkMeterProvider {
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+                .with_reader(
+                    opentelemetry_sdk::metrics::PeriodicReader::builder(self.clone())
+                        .with_interval(Duration::from_hours(1))
+                        .build(),
+                )
+                .build()
+        }
+
+        /// The data points of the most recent export of `name`.
+        fn latest(&self, name: &str) -> Vec<Point> {
+            self.0
+                .lock()
+                .last()
+                .map(|export| {
+                    export
+                        .iter()
+                        .filter(|point| point.name == name)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    impl opentelemetry_sdk::metrics::exporter::PushMetricExporter for Exports {
+        fn export(
+            &self,
+            metrics: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+        ) -> impl std::future::Future<Output = opentelemetry_sdk::error::OTelSdkResult> + Send
+        {
+            use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+
+            let attributes = |attributes: &mut dyn Iterator<Item = &opentelemetry::KeyValue>| {
+                attributes
+                    .map(|pair| (pair.key.to_string(), pair.value.to_string()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let mut points = Vec::new();
+            for metric in metrics
+                .scope_metrics()
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            {
+                let name = metric.name().to_owned();
+                match metric.data() {
+                    AggregatedMetrics::U64(MetricData::Gauge(gauge)) => {
+                        for point in gauge.data_points() {
+                            points.push(Point {
+                                name: name.clone(),
+                                attributes: attributes(&mut point.attributes()),
+                                value: Reading::Count(point.value()),
+                            });
+                        }
+                    }
+                    AggregatedMetrics::F64(MetricData::Gauge(gauge)) => {
+                        for point in gauge.data_points() {
+                            points.push(Point {
+                                name: name.clone(),
+                                attributes: attributes(&mut point.attributes()),
+                                value: Reading::Seconds(Duration::from_secs_f64(point.value())),
+                            });
+                        }
+                    }
+                    AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                        for point in sum.data_points() {
+                            points.push(Point {
+                                name: name.clone(),
+                                attributes: attributes(&mut point.attributes()),
+                                value: Reading::Count(point.value()),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.0.lock().push(points);
+            std::future::ready(Ok(()))
+        }
+
+        fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, _: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+            Ok(())
+        }
+
+        fn temporality(&self) -> opentelemetry_sdk::metrics::Temporality {
+            opentelemetry_sdk::metrics::Temporality::Delta
+        }
+    }
+
+    /// A controller with one 8 GiB worker that runs one 6 GiB action while a second waits,
+    /// measured through a delta exporter. Nothing times out for hours.
+    struct Waiting {
+        exports: Exports,
+        provider: opentelemetry_sdk::metrics::SdkMeterProvider,
+        clock: Arc<TestClock>,
+        handle: ControllerHandle,
+        task: tokio::task::JoinHandle<()>,
+        queued: OperationWatch,
+        running: OperationWatch,
+        running_attempt: AttemptId,
+        worker: crate::actor::RegisteredWorker,
+    }
+
+    async fn controller_with_a_waiting_action() -> Waiting {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exports = Exports::default();
+        let provider = exports.provider();
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let runtime = ControllerRuntime {
+            meter: provider.meter("gang.scheduler"),
+            ..crate::actor::test_runtime()
+        };
+        let hours = Duration::from_hours(3);
+        let (handle, task) = spawn_controller(
+            make_scheduler(SchedulerPolicy {
+                worker_timeout: hours,
+                dispatch_ack_timeout: hours,
+                attempt_budget: hours,
+                client_action_timeout: hours,
+                ..test_policy()
+            }),
+            Arc::clone(&clock),
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            runtime,
+        );
+        let mut worker = handle
+            .register_worker(worker_reg("i-small", 1))
+            .await
+            .expect("register");
+        let running = handle
+            .execute(ExecuteSpec::new(sized_request("operations/running", 6)))
+            .await
+            .expect("execute");
+        let running_attempt = next_assign(&mut worker).await.attempt.parse().expect("id");
+        // The 8 GiB worker has no room left for a second 6 GiB action, so this one waits.
+        let queued = handle
+            .execute(ExecuteSpec::new(sized_request("operations/waiting", 6)))
+            .await
+            .expect("execute");
+        Waiting {
+            exports,
+            provider,
+            clock,
+            handle,
+            task,
+            queued,
+            running,
+            running_attempt,
+            worker,
+        }
+    }
+
+    /// The `[metrics] interval` of [`crate::actor::test_runtime`].
+    fn metrics_interval() -> Duration {
+        MetricsConfig::default().interval.into()
+    }
+
+    /// Returns once the actor has handled everything sent before, timers that are due included.
+    async fn sync(handle: &ControllerHandle) {
+        handle
+            .snapshot(&mut SchedulerSnapshot::default())
+            .await
+            .expect("sync");
+    }
+
+    fn only_point(exports: &Exports, name: &str) -> Point {
+        let mut points = exports.latest(name);
+        points.retain(|point| !point.value.is_zero());
+        assert_eq!(points.len(), 1, "{name}: {points:?}");
+        points.remove(0)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pending_gauges_age_at_collection_and_vanish_when_dispatch_freezes() {
+        let Waiting {
+            exports,
+            provider,
+            clock,
+            handle,
+            task,
+            ..
+        } = controller_with_a_waiting_action().await;
+
+        clock.advance(Duration::from_mins(40));
+        provider.force_flush().expect("flush");
+        let count = only_point(&exports, "gang.scheduler.pending.actions");
+        assert_eq!(count.value, Reading::Count(1));
+        assert_eq!(count.attributes["tier"], "interactive");
+        let age = only_point(&exports, "gang.scheduler.pending.oldest_age");
+        assert_eq!(age.attributes, count.attributes);
+        assert_eq!(
+            age.value,
+            Reading::Seconds(Duration::from_mins(40)),
+            "the age is computed when metrics are collected, not when the queue last changed"
+        );
+
+        clock.advance(Duration::from_mins(5));
+        provider.force_flush().expect("flush");
+        assert_eq!(
+            only_point(&exports, "gang.scheduler.pending.oldest_age").value,
+            Reading::Seconds(Duration::from_mins(45))
+        );
+
+        // Dispatch freezes: the queue now belongs to the next controller.
+        handle
+            .hand_off(true, &mut gang_spi::ControllerDrain::default())
+            .await
+            .expect("hand off");
+        provider.force_flush().expect("flush");
+        assert!(
+            exports.latest("gang.scheduler.pending.actions").is_empty()
+                && exports
+                    .latest("gang.scheduler.pending.oldest_age")
+                    .is_empty(),
+            "a controller that no longer dispatches must stop reporting a queue it does not own"
+        );
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pending_gauges_vanish_when_the_controller_stops() {
+        let Waiting {
+            exports,
+            provider,
+            clock,
+            handle,
+            task,
+            ..
+        } = controller_with_a_waiting_action().await;
+        clock.advance(Duration::from_mins(1));
+        provider.force_flush().expect("flush");
+        assert_eq!(
+            only_point(&exports, "gang.scheduler.pending.oldest_age").value,
+            Reading::Seconds(Duration::from_mins(1))
+        );
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+
+        provider.force_flush().expect("flush");
+        assert!(
+            exports
+                .latest("gang.scheduler.pending.oldest_age")
+                .is_empty()
+        );
+        assert!(exports.latest("gang.scheduler.pending.actions").is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dispatches_are_counted_by_the_scan_segment_that_found_them() {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exports = Exports::default();
+        let provider = exports.provider();
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let (handle, task) = spawn_controller(
+            make_scheduler(test_policy()),
+            Arc::clone(&clock),
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            ControllerRuntime {
+                meter: provider.meter("gang.scheduler"),
+                ..crate::actor::test_runtime()
+            },
+        );
+        let mut worker = handle
+            .register_worker(worker_reg("i-seg", 2))
+            .await
+            .expect("register");
+        let _watch = handle
+            .execute(ExecuteSpec::new(exec_req("operations/fits", b"fits", 100)))
+            .await
+            .expect("execute");
+        let Some(WorkerOutbound::Assign(_)) = worker.outbound.recv().await else {
+            panic!("expected the action to be dispatched");
+        };
+
+        provider.force_flush().expect("flush");
+        let dispatched = exports.latest("gang.scheduler.dispatch.segment");
+        assert_eq!(dispatched.len(), 1, "{dispatched:?}");
+        assert_eq!(dispatched[0].attributes["segment"], "head");
+        assert_eq!(dispatched[0].value, Reading::Count(1));
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    /// The fields of every `gang::scheduler::operation` event logged by any test in this process.
+    static LOGGED: parking_lot::Mutex<Vec<BTreeMap<String, String>>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    /// Records operation events. It is the process-wide subscriber because a scoped one would
+    /// race with the other tests for tracing's per-callsite interest cache.
+    struct Capture;
+
+    struct Fields(BTreeMap<String, String>);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+    }
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "gang::scheduler::operation"
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(BTreeMap::new());
+            event.record(&mut fields);
+            LOGGED.lock().push(fields.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn capture_operation_logs() {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            tracing::subscriber::set_global_default(Capture)
+                .expect("no other test installs a subscriber");
+        });
+    }
+
+    fn sized_request(name: &str, gib: u64) -> AdmissionRequest {
+        let mut request = exec_req(name, name.as_bytes(), 100);
+        request.platform_properties.insert(
+            property::MEMORY_KB.to_owned(),
+            (gib * 1024 * 1024).to_string(),
+        );
+        request
+    }
+
+    async fn next_assign(worker: &mut crate::actor::RegisteredWorker) -> proto::Assign {
+        let Some(WorkerOutbound::Assign(assign)) = worker.outbound.recv().await else {
+            panic!("expected an Assign");
+        };
+        *assign
+    }
+
+    /// Registers a worker that runs two 3 GiB actions, leaving 2 GiB. Returns the first of them,
+    /// to be completed later, with its attempt.
+    async fn worker_running_two_actions(
+        handle: &ControllerHandle,
+        name: &str,
+        seed: u8,
+    ) -> (crate::actor::RegisteredWorker, OperationWatch, AttemptId) {
+        let mut worker = handle
+            .register_worker(worker_reg(name, seed))
+            .await
+            .expect("register");
+        let first = handle
+            .execute(ExecuteSpec::new(sized_request(
+                &format!("operations/{name}-first"),
+                3,
+            )))
+            .await
+            .expect("execute");
+        let attempt = next_assign(&mut worker).await.attempt.parse().expect("id");
+        let _second = handle
+            .execute(ExecuteSpec::new(sized_request(
+                &format!("operations/{name}-second"),
+                3,
+            )))
+            .await
+            .expect("execute");
+        next_assign(&mut worker).await;
+        (worker, first, attempt)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dispatch_found_by_the_resume_segment_is_logged_and_counted_as_one() {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        capture_operation_logs();
+        let exports = Exports::default();
+        let provider = exports.provider();
+        let clock = Arc::new(TestClock::new(Timestamp::from_unix_millis(5_000)));
+        let (handle, task) = spawn_controller(
+            make_scheduler(SchedulerPolicy {
+                dispatch_scan_limit: 2,
+                ..test_policy()
+            }),
+            Arc::clone(&clock),
+            ActorConfig::default(),
+            LearnedSlot::empty(),
+            ControllerRuntime {
+                meter: provider.meter("gang.scheduler"),
+                ..crate::actor::test_runtime()
+            },
+        );
+        let (mut first, mut released_first, first_attempt) =
+            worker_running_two_actions(&handle, "i-first", 1).await;
+        let (mut second, mut released_second, second_attempt) =
+            worker_running_two_actions(&handle, "i-second", 2).await;
+        // Three actions that need a whole worker are queued ahead of one that needs 3 GiB. The
+        // first of them holds a worker, and with a scan limit of two only the resume segment
+        // reaches the fourth.
+        for index in 0..3 {
+            let _whole = handle
+                .execute(ExecuteSpec::new(sized_request(
+                    &format!("operations/whole-{index}"),
+                    8,
+                )))
+                .await
+                .expect("execute");
+        }
+        let fits = handle
+            .execute(ExecuteSpec::new(sized_request("operations/resume-fits", 3)))
+            .await
+            .expect("execute");
+        assert_eq!(fits.current().update, OperationUpdate::Queued);
+
+        for (worker, attempt, watch) in [
+            (first.key, first_attempt, &mut released_first),
+            (second.key, second_attempt, &mut released_second),
+        ] {
+            complete_attempt_ok(&handle, &clock, worker, attempt, watch, 1, None).await;
+        }
+
+        let assign = tokio::select! {
+            assign = next_assign(&mut first) => assign,
+            assign = next_assign(&mut second) => assign,
+        };
+        assert_eq!(assign.operation, fits.name().as_str());
+        provider.force_flush().expect("flush");
+        let resumed = exports
+            .latest("gang.scheduler.dispatch.segment")
+            .into_iter()
+            .find(|point| point.attributes["segment"] == "resume")
+            .expect("a resume dispatch is counted");
+        assert_eq!(resumed.value, Reading::Count(1));
+        let events = LOGGED.lock().clone();
+        let dispatch = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("event")
+                    .is_some_and(|event| event == "dispatched")
+                    && event
+                        .get("operation")
+                        .is_some_and(|name| *name == assign.operation)
+            })
+            .unwrap_or_else(|| panic!("the dispatch is logged: {events:?}"));
+        assert_eq!(dispatch["segment"], "resume");
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    fn ages(exports: &Exports) -> Vec<Point> {
+        let mut points = exports.latest("gang.scheduler.pending.oldest_age");
+        points.retain(|point| !point.value.is_zero());
+        points
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_two_hour_wait_that_dispatches_stops_being_exported_at_once() {
+        let Waiting {
+            exports,
+            provider,
+            clock,
+            handle,
+            task,
+            mut running,
+            running_attempt,
+            worker,
+            ..
+        } = controller_with_a_waiting_action().await;
+        clock.advance(Duration::from_hours(2));
+        provider.force_flush().expect("flush");
+        assert_eq!(
+            only_point(&exports, "gang.scheduler.pending.oldest_age").value,
+            Reading::Seconds(Duration::from_hours(2))
+        );
+
+        // The running action completes and the waiting one takes its place.
+        complete_attempt_ok(
+            &handle,
+            &clock,
+            worker.key,
+            running_attempt,
+            &mut running,
+            1,
+            None,
+        )
+        .await;
+        sync(&handle).await;
+        provider.force_flush().expect("flush");
+
+        assert!(
+            ages(&exports).is_empty(),
+            "the action that was the oldest is running, so no age may be reported: {:?}",
+            ages(&exports)
+        );
+        assert!(
+            exports
+                .latest("gang.scheduler.pending.actions")
+                .iter()
+                .all(|point| point.value.is_zero())
+        );
+
+        handle.shutdown().await.expect("shutdown");
+        task.await.expect("actor joined");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_age_that_stopped_being_true_is_absent_until_the_queue_is_walked_again() {
+        let Waiting {
+            exports,
+            provider,
+            clock,
+            handle,
+            task,
+            queued: first,
+            ..
+        } = controller_with_a_waiting_action().await;
+        let mut waiting = Vec::new();
+        for name in ["second", "third"] {
+            clock.advance(Duration::from_secs(1));
+            waiting.push(
+                handle
+                    .execute(ExecuteSpec::new(sized_request(
+                        &format!("operations/{name}"),
+                        6,
+                    )))
+                    .await
+                    .expect("execute"),
+            );
+        }
+        let [second, third] = <[_; 2]>::try_from(waiting).expect("two");
+        provider.force_flush().expect("flush");
+        assert_eq!(
+            only_point(&exports, "gang.scheduler.pending.oldest_age").value,
+            Reading::Seconds(Duration::from_secs(2)),
+            "the first waiting action, queued at the start, defines the oldest"
+        );
+
+        // The first leaves. Nothing was walked before, so the queue is walked at once.
+        handle.cancel(first.key()).await.expect("cancel");
+        sync(&handle).await;
+        provider.force_flush().expect("flush");
+        assert_eq!(
+            only_point(&exports, "gang.scheduler.pending.oldest_age").value,
+            Reading::Seconds(Duration::from_secs(1)),
+            "the second, queued a second in, is now the oldest"
+        );
+
+        // The second leaves a moment after the walk, within the interval. Until the next walk
+        // there is no age: not the second's, which is two seconds by now.
+        clock.advance(Duration::from_secs(1));
+        handle.cancel(second.key()).await.expect("cancel");
+        sync(&handle).await;
+        provider.force_flush().expect("flush");
+        assert_eq!(
+            only_point(&exports, "gang.scheduler.pending.actions").value,
+            Reading::Count(1),
+            "the count is exact at once"
+        );
+        assert!(
+            ages(&exports).is_empty(),
+            "an age that has stopped being true must be absent: {:?}",
+            ages(&exports)
+        );
+
+        clock.advance(metrics_interval());
+        sync(&handle).await;
+        provider.force_flush().expect("flush");
+        assert_eq!(
+            only_point(&exports, "gang.scheduler.pending.oldest_age").value,
+            Reading::Seconds(metrics_interval() + Duration::from_secs(1)),
+            "the next walk finds the third, queued eleven seconds ago"
+        );
+
+        drop(third);
         handle.shutdown().await.expect("shutdown");
         task.await.expect("actor joined");
     }

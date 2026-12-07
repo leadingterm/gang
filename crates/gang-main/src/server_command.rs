@@ -205,8 +205,8 @@ async fn serve_prepared(
         data_plane.clone(),
     )?;
     let signer = Signer::build(config.signer, &context)?;
-    let engine =
-        EngineConfig::for_controller(worker_endpoint, &server).with_public_endpoint(&endpoint);
+    let engine = EngineConfig::for_controller(worker_endpoint, &server, &config.metrics)
+        .with_public_endpoint(&endpoint);
     let scheduler = Engine::try_new(engine)
         .map_err(MainError::Scheduler)?
         .with_data_plane(data_plane.clone());
@@ -315,7 +315,7 @@ async fn serve_proxy(
                 }
             })?),
         };
-    let engine_config = EngineConfig::for_server(&config.server);
+    let engine_config = EngineConfig::for_server(&config.server, &config.metrics);
     let proxy = gang_server::CacheProxy::prepare(
         listener,
         endpoint.clone(),

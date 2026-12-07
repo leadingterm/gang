@@ -405,6 +405,17 @@ pub enum AdmitError {
     SlabFull,
 }
 
+/// Why [`Operations::complete`] refused to complete an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CompleteError {
+    /// No operation has this key.
+    #[error("unknown operation")]
+    Unknown,
+    /// The operation is not running, so no worker attempt can have finished it.
+    #[error("operation is {0:?}, not running")]
+    NotRunning(OperationStage),
+}
+
 /// Result of calling [`Operations::unwatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnwatchResult {
@@ -414,17 +425,31 @@ pub struct UnwatchResult {
     pub became_client_less: bool,
 }
 
-/// Outcome of expiring a client-less operation after `client_action_timeout`.
+/// A queued operation dropped from the registry after `client_action_timeout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClientLessExpiry {
-    /// Key of the expired operation.
+pub struct DroppedOperation {
+    /// Key of the dropped operation.
     pub key: OperationKey,
     /// `REAPI` operation name.
     pub name: OperationName,
-    /// Stage before expiry (`Queued` was dropped; `Running` was marked `Cancelled`).
-    pub previous_stage: OperationStage,
-    /// `true` when an active worker attempt must be sent `Kill(Cancelled)`.
-    pub needs_kill: bool,
+    /// Priority it was queued at.
+    pub priority: i32,
+    /// Its latest queue entry.
+    pub queued_at: Now,
+}
+
+/// Outcome of expiring a client-less operation after `client_action_timeout`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientLessExpiry {
+    /// It was queued, so it was dequeued and dropped from the registry.
+    Dropped(DroppedOperation),
+    /// It was running, so it was marked [`OperationStage::Cancelled`].
+    Cancelled {
+        /// Key of the expired operation.
+        key: OperationKey,
+        /// `true` when an active worker attempt must be sent `Kill(Cancelled)`.
+        needs_kill: bool,
+    },
 }
 
 /// Slab-indexed registry of operations and their deduplication map.
@@ -720,8 +745,7 @@ impl Operations {
     /// Expires `key` if its client-less timeout has elapsed.
     ///
     /// Queued operations are dequeued and dropped from the registry; running operations are marked
-    /// [`OperationStage::Cancelled`] and removed from the deduplication table, returning
-    /// `needs_kill = true`.
+    /// [`OperationStage::Cancelled`] and removed from the deduplication table, needing a kill.
     pub fn try_expire_client_less(
         &mut self,
         key: OperationKey,
@@ -732,24 +756,20 @@ impl Operations {
         if !self.is_client_less_expired(key, now, timeout) {
             return None;
         }
-        let previous_stage = self.get(key)?.stage;
-        match previous_stage {
+        match self.get(key)?.stage {
             OperationStage::Queued => {
                 let op = self.remove(key, queue)?;
-                Some(ClientLessExpiry {
+                Some(ClientLessExpiry::Dropped(DroppedOperation {
                     key,
                     name: op.name,
-                    previous_stage,
-                    needs_kill: false,
-                })
+                    priority: op.priority,
+                    queued_at: op.queued_at,
+                }))
             }
             OperationStage::Running => {
-                let name = self.get(key)?.name.clone();
                 self.cancel(key, queue)?;
-                Some(ClientLessExpiry {
+                Some(ClientLessExpiry::Cancelled {
                     key,
-                    name,
-                    previous_stage,
                     needs_kill: true,
                 })
             }
@@ -815,24 +835,50 @@ impl Operations {
         true
     }
 
-    /// Transitions a non-terminal operation to [`OperationStage::Completed`], dequeuing if needed
-    /// and removing its deduplication entry.
-    pub fn complete(&mut self, key: OperationKey, queue: &mut OperationQueue) -> bool {
-        let Some(op) = self.get_mut(key) else {
-            return false;
-        };
-        if op.stage.is_terminal() {
-            return false;
+    /// Transitions a [`OperationStage::Running`] operation to [`OperationStage::Completed`] and
+    /// removes its deduplication entry. An operation completes, or fails, only through an attempt
+    /// a worker has taken, so a queued operation is refused: it leaves the queue by dispatch or
+    /// cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompleteError`] when `key` is unknown or the operation is not running.
+    pub fn complete(
+        &mut self,
+        key: OperationKey,
+        queue: &mut OperationQueue,
+    ) -> Result<(), CompleteError> {
+        let op = self.get_mut(key).ok_or(CompleteError::Unknown)?;
+        if op.stage != OperationStage::Running {
+            return Err(CompleteError::NotRunning(op.stage));
         }
-        if op.stage == OperationStage::Queued {
-            queue.dequeue(key, op.candidates, op.priority, op.seq);
+        self.finish(key, queue);
+        Ok(())
+    }
+
+    /// Transitions a [`OperationStage::Queued`] operation that can never be placed to
+    /// [`OperationStage::Completed`], dequeuing it, and returns its latest queue entry so the
+    /// caller can end its wait. Returns `None`, changing nothing, unless the operation is queued.
+    pub fn fail_queued(&mut self, key: OperationKey, queue: &mut OperationQueue) -> Option<Now> {
+        let op = self.get_mut(key)?;
+        if op.stage != OperationStage::Queued {
+            return None;
         }
-        queue.clear_block(op);
-        op.stage = OperationStage::Completed;
-        op.client_less_since = None;
+        let queued_at = op.queued_at;
+        queue.dequeue(key, op.candidates, op.priority, op.seq);
+        self.finish(key, queue);
+        Some(queued_at)
+    }
+
+    /// Completes the live operation `key`, which must already have left the queue.
+    fn finish(&mut self, key: OperationKey, queue: &mut OperationQueue) {
+        if let Some(op) = self.get_mut(key) {
+            queue.clear_block(op);
+            op.stage = OperationStage::Completed;
+            op.client_less_since = None;
+        }
         self.unindex_pin(key);
         self.remove_dedup_for(key);
-        true
     }
 
     /// Transitions a non-terminal operation to [`OperationStage::Cancelled`], returning its
@@ -941,7 +987,8 @@ mod tests {
                 panic!("insert terminal")
             };
             if index % 2 == 0 {
-                assert!(ops.complete(key, &mut queue));
+                assert!(ops.mark_running(key, &mut queue));
+                assert_eq!(ops.complete(key, &mut queue), Ok(()));
             } else {
                 assert!(ops.cancel(key, &mut queue).is_some());
             }
@@ -979,10 +1026,20 @@ mod tests {
             };
             keys.push(key);
         }
-        assert!(ops.complete(keys[1], &mut queue));
-        assert!(ops.complete(keys[0], &mut queue));
-        assert!(!ops.complete(keys[1], &mut queue));
-        assert!(ops.complete(keys[2], &mut queue));
+        for key in &keys {
+            assert!(ops.mark_running(*key, &mut queue));
+        }
+        assert_eq!(ops.complete(keys[1], &mut queue), Ok(()));
+        assert_eq!(ops.complete(keys[0], &mut queue), Ok(()));
+        assert_eq!(
+            ops.complete(keys[1], &mut queue),
+            Err(CompleteError::NotRunning(OperationStage::Completed))
+        );
+        assert_eq!(ops.complete(keys[2], &mut queue), Ok(()));
+        assert_eq!(
+            ops.complete(keys[2], &mut queue),
+            Err(CompleteError::NotRunning(OperationStage::Completed))
+        );
         ops.forget_terminal(keys[1], &mut queue);
         assert!(ops.get(keys[1]).is_none());
         assert!(ops.get(keys[0]).is_some());
@@ -1074,7 +1131,8 @@ mod tests {
             ]
         );
         let counts: Vec<_> = queue
-            .pending_counts()
+            .pending_cells()
+            .map(|(tier, reason, count, _)| (tier, reason, count))
             .filter(|(_, _, count)| *count > 0)
             .collect();
         assert_eq!(
@@ -1089,7 +1147,7 @@ mod tests {
             assert!(ops.mark_running(entry.key, &mut queue));
             assert_eq!(queue.pending_block(ops.get(entry.key).unwrap()), None);
         }
-        assert!(queue.pending_counts().all(|(_, _, count)| count == 0));
+        assert!(queue.pending_cells().all(|(_, _, count, _)| count == 0));
     }
 
     #[test]
@@ -1280,16 +1338,23 @@ mod tests {
         let q_expired = ops
             .try_expire_client_less(queued_k, now(160).tick, timeout, &mut queue)
             .expect("queued expires");
-        assert_eq!(q_expired.previous_stage, OperationStage::Queued);
-        assert!(!q_expired.needs_kill);
+        assert!(matches!(
+            q_expired,
+            ClientLessExpiry::Dropped(DroppedOperation { key, .. }) if key == queued_k
+        ));
         assert!(ops.get(queued_k).is_none());
         assert!(queue.is_empty());
 
         let r_expired = ops
             .try_expire_client_less(running_k, now(80).tick, timeout, &mut queue)
             .expect("running expires");
-        assert_eq!(r_expired.previous_stage, OperationStage::Running);
-        assert!(r_expired.needs_kill);
+        assert_eq!(
+            r_expired,
+            ClientLessExpiry::Cancelled {
+                key: running_k,
+                needs_kill: true
+            }
+        );
         assert_eq!(
             ops.get(running_k).expect("retained cancelled op").stage,
             OperationStage::Cancelled

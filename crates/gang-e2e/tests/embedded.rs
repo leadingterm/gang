@@ -475,6 +475,7 @@ fn config(worker_port: u16) -> Result<EngineConfig, Box<dyn Error>> {
     Ok(EngineConfig::for_controller(
         format!("grpc://127.0.0.1:{worker_port}").parse()?,
         &server,
+        &gang_config::MetricsConfig::default(),
     ))
 }
 

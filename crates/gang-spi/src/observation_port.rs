@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use gang_clock::Timestamp;
-use gang_types::{BuildKey, InvocationId, Mnemonic, TargetLabel, ToolDetails, WorkerId};
+use gang_types::{BuildKey, Digest, InvocationId, Mnemonic, TargetLabel, ToolDetails, WorkerId};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc};
 
@@ -114,7 +114,8 @@ impl Phase {
 /// Execution phases, when the worker reported both endpoints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExecutionTimes {
-    /// From queuing until the worker started.
+    /// From queuing until the worker started. Shown on slow actions; the build's queued time
+    /// comes from [`Queued`].
     pub queued: Option<Phase>,
     /// Input fetching.
     pub input_fetch: Option<Phase>,
@@ -129,8 +130,8 @@ pub struct ExecutionTimes {
 /// An action a worker completed, attributed to the operation's first submitter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Executed {
-    /// The first submitter's origin.
-    pub origin: Origin,
+    /// The first submitter's origin, shared with the other observations of the operation.
+    pub origin: Arc<Origin>,
     /// The action digest, `<hash>/<size>`.
     pub digest: String,
     /// The worker, when its id names a Gang worker.
@@ -143,6 +144,50 @@ pub struct Executed {
     pub times: ExecutionTimes,
 }
 
+/// How a wait in the queue ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueEnd {
+    /// A worker took the action.
+    Dispatched,
+    /// The client cancelled it.
+    Cancelled,
+    /// Every client stopped waiting for it and `client_action_timeout` passed, so it was dropped.
+    Dropped,
+    /// It failed while queued because it can never be placed, as when the rootfs it is pinned to
+    /// is retired.
+    Failed,
+}
+
+impl QueueEnd {
+    /// The outcome as a log label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dispatched => "dispatched",
+            Self::Cancelled => "cancelled",
+            Self::Dropped => "dropped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// An action's wait in the queue, reported when the wait ends.
+///
+/// An action that is cancelled before any worker takes it has no [`Executed`] record, so this is
+/// the only place its queue time can come from. An action queued again after a lost worker reports
+/// each wait separately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    /// The first submitter's origin, shared by every observation of the action.
+    pub origin: Arc<Origin>,
+    /// The action digest.
+    pub digest: Digest,
+    /// From entering the queue until the wait ended.
+    pub wait: Phase,
+    /// How the wait ended.
+    pub end: QueueEnd,
+}
+
 /// One thing a build did that the controller saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
@@ -150,6 +195,8 @@ pub enum Observation {
     Call(Call),
     /// A completed worker action.
     Executed(Executed),
+    /// An action's wait in the queue.
+    Queued(Queued),
 }
 
 impl Observation {
@@ -159,6 +206,7 @@ impl Observation {
         match self {
             Self::Call(call) => &call.origin,
             Self::Executed(executed) => &executed.origin,
+            Self::Queued(queued) => &queued.origin,
         }
     }
 }

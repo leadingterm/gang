@@ -13,7 +13,7 @@ use gang_config::HeadroomTuning;
 use gang_types::{FleetCountError, FleetSet, MAX_FLEETS};
 
 use crate::operations::{Operation, OperationKey, Operations};
-use crate::pending::{Block, Pending};
+use crate::pending::{Block, OldestQueued, Pending};
 use crate::qos::PriorityTier;
 use crate::workers::WorkerKey;
 
@@ -39,7 +39,17 @@ struct FleetQueue {
     /// Holds this scan's re-plan displaced with nowhere to go, sorted by head. They return if
     /// the head that took their worker starts before the tier scan, and are released otherwise.
     parked: Vec<HeadroomHold>,
+    // Last entry the resume segment of a fleet scan inspected per tier. The next resume segment
+    // continues after it, so entries behind a long run of blocked heads are still inspected. It
+    // is cleared when a resume segment reaches the end of the queue. Arrivals ahead of it do not
+    // move it: the head segment inspects the front, and the wrap brings the rest around.
+    resume: ScanCursor,
 }
+
+/// Where a placement scan of one fleet stopped, per priority tier.
+pub(crate) type ScanCursor = [Option<QueueKey>; PriorityTier::DISPATCH_ORDER.len()];
+
+pub(crate) const NO_CURSOR: ScanCursor = [None; PriorityTier::DISPATCH_ORDER.len()];
 
 impl Default for FleetQueue {
     fn default() -> Self {
@@ -53,6 +63,7 @@ impl Default for FleetQueue {
             age_check_at: [None; PriorityTier::DISPATCH_ORDER.len()],
             replan: false,
             parked: Vec::new(),
+            resume: NO_CURSOR,
         }
     }
 }
@@ -76,6 +87,7 @@ impl FleetQueue {
             self.next_tier = 0;
             self.remaining = PriorityTier::DISPATCH_ORDER.map(PriorityTier::dispatch_weight);
             self.scan_offset = 0;
+            self.resume = NO_CURSOR;
         } else if tier == self.next_tier && self.tiers[tier].is_empty() {
             self.advance();
         }
@@ -501,12 +513,40 @@ impl OperationQueue {
         self.pending.get(op)
     }
 
-    /// Counts queued operations by the tier and reason from their last placement pass.
-    pub fn pending_counts(&self) -> impl Iterator<Item = (PriorityTier, &'static str, u64)> + '_ {
-        self.pending.counts()
+    /// The label of the last placement reason of `op`, as it counts in
+    /// [`pending_cells`](Self::pending_cells), or `None` while it has none.
+    #[must_use]
+    pub fn pending_reason(&self, op: &Operation) -> Option<&'static str> {
+        self.pending
+            .get(op)
+            .map(|block| Block::LABELS[block.index()])
     }
 
-    /// Changes whenever a queued-action count by pending reason or tier changes.
+    /// Every tier and last placement reason with how many operations are queued and when the
+    /// oldest of them was.
+    pub fn pending_cells(
+        &self,
+    ) -> impl Iterator<Item = (PriorityTier, &'static str, u64, OldestQueued)> + '_ {
+        self.pending.cells()
+    }
+
+    /// Whether some cell of [`pending_cells`](Self::pending_cells) lacks its oldest tick.
+    #[must_use]
+    pub fn pending_oldest_unknown(&self) -> bool {
+        self.pending.has_unknown()
+    }
+
+    /// Makes the unknown oldest ticks exact again. It walks the queue: callers do it rarely.
+    pub fn repair_pending_oldest(&mut self, operations: &Operations) {
+        self.pending.repair(
+            self.global
+                .iter()
+                .filter_map(|entry| operations.get(entry.key)),
+        );
+    }
+
+    /// Changes whenever a queued-action count by pending reason or tier changes, and with it the
+    /// cells of [`pending_cells`](Self::pending_cells), repairs aside.
     #[must_use]
     pub fn pending_count_revision(&self) -> u64 {
         self.pending.revision
@@ -1041,6 +1081,20 @@ impl OperationQueue {
     pub(crate) fn set_headroom_drain(&mut self, fleet: usize, head: QueueKey, drain: Option<Tick>) {
         if let Some(hold) = self.hold_mut(fleet, head) {
             hold.drain = drain;
+        }
+    }
+
+    /// Where the resume segment of the next scan of `fleet` continues, per tier.
+    pub(crate) fn scan_cursor(&self, fleet: usize) -> ScanCursor {
+        self.by_fleet
+            .get(fleet)
+            .map_or(NO_CURSOR, |index| index.resume)
+    }
+
+    /// Records where the resume segment of a scan of `fleet` stopped, or clears the cursor.
+    pub(crate) fn set_scan_cursor(&mut self, fleet: usize, cursor: ScanCursor) {
+        if let Some(index) = self.by_fleet.get_mut(fleet) {
+            index.resume = cursor;
         }
     }
 
