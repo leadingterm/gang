@@ -45,10 +45,11 @@ work="$TEST_TMPDIR/opentofu"
 mkdir -p "$work"
 tar -xf "$root/opentofu-regression-source.tar" -C "$work"
 cd "$work/internal/tofu"
-"$root/opentofu-regression.bin" -test.v -test.run '^(TestNodeForgetResourceInstanceReferences|TestSkipDestroy_.*|TestContext2Plan_closesProvidersOfAFailedWalk)$' > "$TEST_TMPDIR/results" 2>&1 || { cat "$TEST_TMPDIR/results"; exit 1; }
+"$root/opentofu-regression.bin" -test.v -test.run '^(TestNodeForgetResourceInstanceReferences|TestSkipDestroy_.*|TestContext2Plan_closesProvidersOfAFailedWalk|TestTransformForTestResetsFileOverrides)$' > "$TEST_TMPDIR/results" 2>&1 || { cat "$TEST_TMPDIR/results"; exit 1; }
 cat "$TEST_TMPDIR/results"
 grep -q '^--- PASS: TestNodeForgetResourceInstanceReferences ' "$TEST_TMPDIR/results" || { echo 'forget regression did not pass' >&2; exit 1; }
 grep -q '^--- PASS: TestSkipDestroy_' "$TEST_TMPDIR/results" || { echo 'skip-destroy regressions did not pass' >&2; exit 1; }
+grep -q '^--- PASS: TestTransformForTestResetsFileOverrides ' "$TEST_TMPDIR/results" || { echo 'override reset regression did not pass' >&2; exit 1; }
 if grep -q '^--- SKIP: TestSkipDestroy_' "$TEST_TMPDIR/results"; then echo 'skip-destroy regression skipped' >&2; exit 1; fi
 grep -q '^--- PASS: TestContext2Plan_closesProvidersOfAFailedWalk ' "$TEST_TMPDIR/results" || { echo 'provider-close regression did not pass' >&2; exit 1; }
 """,

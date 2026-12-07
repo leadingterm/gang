@@ -1,0 +1,97 @@
+Reset file-level test overrides after every run.
+
+`tofu test` applies `override_resource`, `override_data` and `override_module` blocks of a test
+file to the one configuration tree that all files of an invocation share, but the reset function
+only undoes the run-level blocks. A file-level override therefore survives its file and changes
+the plans of every later file. Reset what the transform applied instead.
+
+diff --git a/internal/configs/config.go b/internal/configs/config.go
+--- a/internal/configs/config.go
++++ b/internal/configs/config.go
+@@ -1106,8 +1106,9 @@
+ 	}
+ 
+ 	return func() {
+-		// Reset all the overridden resources.
+-		for _, o := range run.OverrideResources {
++		// Reset every override this transform applied, file-level ones included: the
++		// config tree is shared by all test files of one invocation.
++		for _, o := range resources {
+ 			m := c.Root.Descendent(o.TargetParsed.Module.Module())
+ 			if m == nil {
+ 				continue
+@@ -1163,7 +1164,7 @@
+ 	}
+ 
+ 	return func() {
+-		for _, overrideMod := range run.OverrideModules {
++		for _, overrideMod := range modules {
+ 			targetConfig := c.Root.Descendent(overrideMod.TargetParsed)
+ 			if targetConfig == nil {
+ 				continue
+diff --git a/internal/tofu/config_override_reset_test.go b/internal/tofu/config_override_reset_test.go
+--- /dev/null
++++ b/internal/tofu/config_override_reset_test.go
+@@ -0,0 +1,62 @@
++// Copyright (c) The OpenTofu Authors
++// SPDX-License-Identifier: MPL-2.0
++
++package tofu
++
++import (
++	"testing"
++
++	"github.com/hashicorp/hcl/v2"
++	"github.com/zclconf/go-cty/cty"
++
++	"github.com/opentofu/opentofu/internal/addrs"
++	"github.com/opentofu/opentofu/internal/configs"
++)
++
++// All test files of one `tofu test` invocation share one configuration tree, and a file-level
++// override block applies to every run of its file, so resetting a run must undo it as well.
++func TestTransformForTestResetsFileOverrides(t *testing.T) {
++	target := addrs.Resource{Mode: addrs.ManagedResourceMode, Type: "aws_instance", Name: "target"}
++	resource := &configs.Resource{Mode: target.Mode, Type: target.Type, Name: target.Name}
++	output := &configs.Output{Name: "id"}
++	child := &configs.Config{Module: &configs.Module{Outputs: map[string]*configs.Output{"id": output}}}
++	root := &configs.Config{
++		Module:   &configs.Module{ManagedResources: map[string]*configs.Resource{target.String(): resource}},
++		Children: map[string]*configs.Config{"child": child},
++	}
++	root.Root = root
++	child.Root = root
++
++	instance := target.Instance(addrs.NoKey).Absolute(addrs.RootModuleInstance)
++	file := &configs.TestFile{
++		OverrideResources: []*configs.OverrideResource{{
++			TargetParsed: &instance,
++			Mode:         target.Mode,
++			Values:       map[string]cty.Value{"id": cty.StringVal("i-123")},
++		}},
++		OverrideModules: []*configs.OverrideModule{{
++			TargetParsed: addrs.Module{"child"},
++			Outputs:      map[string]cty.Value{"id": cty.StringVal("m-123")},
++		}},
++	}
++	evalCtx := &hcl.EvalContext{Variables: map[string]cty.Value{
++		"run": cty.ObjectVal(map[string]cty.Value{}),
++		"var": cty.ObjectVal(map[string]cty.Value{}),
++	}}
++
++	reset, diags := root.TransformForTest(&configs.TestRun{}, file, evalCtx)
++	if diags.HasErrors() {
++		t.Fatal(diags.Error())
++	}
++	if !resource.IsOverridden || !child.Module.IsOverridden || !output.IsOverridden || output.OverrideValue == nil {
++		t.Fatalf("file overrides were not applied: resource=%v module=%v output=%v", resource.IsOverridden, child.Module.IsOverridden, output.IsOverridden)
++	}
++
++	reset()
++	if resource.IsOverridden {
++		t.Error("file-level override_resource leaked past reset")
++	}
++	if child.Module.IsOverridden || output.IsOverridden || output.OverrideValue != nil {
++		t.Error("file-level override_module leaked past reset")
++	}
++}
