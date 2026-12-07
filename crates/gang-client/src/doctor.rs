@@ -20,6 +20,8 @@ use crate::doctor_checks::{
 };
 use crate::doctor_report::{Check, Finding, Report, Status};
 use crate::errors::ClientError;
+#[cfg(test)]
+use crate::refresh::RecordedFailure;
 use crate::refresh::RefreshFailure;
 use crate::server_probe::ServerProbe;
 
@@ -419,7 +421,7 @@ mod tests {
         let failure = RefreshFailure {
             generation: crate::session::LoginGeneration::generate().expect("entropy"),
             at: now(),
-            error: "the proof cannot be read".to_owned(),
+            failure: RecordedFailure::new("the proof cannot be read", "run gang login again"),
         };
 
         let report = Doctor::new(

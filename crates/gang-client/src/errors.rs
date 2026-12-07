@@ -12,6 +12,7 @@ use gang_types::{Fix, NonZeroBytes, ProviderName};
 use url::Url;
 
 use crate::bazelrc::display_url;
+use crate::refresh::RecordedFailure;
 
 /// The fix of a server that cannot be reached.
 pub(crate) const REACH_FIX: &str = "check --server; for a farm on this machine, run gang local up";
@@ -241,12 +242,10 @@ pub enum ClientError {
         /// The time allowed.
         deadline: Duration,
     },
-    /// The replacement of a bearer token that is about to expire failed.
-    #[error("the bearer token could not be renewed: {reason}")]
-    TokenRefreshFailed {
-        /// The failure the refresh recorded.
-        reason: String,
-    },
+    /// The replacement of a bearer token that is about to expire failed. This is the failure
+    /// of the refresh process, reported as it reported it: the same message, causes and fix.
+    #[error(transparent)]
+    TokenRefreshFailed(RecordedFailure),
     /// The client options file holds values that cannot work together.
     #[error("client options file {} is invalid: {reason}", path.display())]
     OptionsInvalid {
@@ -319,9 +318,9 @@ impl Fix for ClientError {
             Self::TokenRefreshTimedOut { .. } => Some(Cow::Borrowed(
                 "run the build again: the renewal continues in the background; gang doctor shows how it ends",
             )),
-            Self::TokenRefreshFailed { .. } => Some(Cow::Borrowed(
-                "run gang doctor; run gang login again if it keeps failing",
-            )),
+            Self::TokenRefreshFailed(failure) => {
+                failure.fix().map(|fix| Cow::Owned(fix.to_owned()))
+            }
             Self::TokenCommand { .. } => Some(Cow::Borrowed(
                 "check that the proof command exists and is executable",
             )),
@@ -525,9 +524,12 @@ mod tests {
             ClientError::TokenRefreshTimedOut {
                 deadline: Duration::from_secs(5),
             },
-            ClientError::TokenRefreshFailed {
-                reason: "cannot read the proof".to_owned(),
-            },
+            ClientError::TokenRefreshFailed(RecordedFailure::capture(
+                &ClientError::TokenCommandFailed {
+                    command: "./ci/job-token".to_owned(),
+                    status: "exit status: 1".to_owned(),
+                },
+            )),
             ClientError::OptionsInvalid {
                 path: PathBuf::from("/home/ci/client.toml"),
                 reason: "token_refresh_margin must exceed token_expiry_margin",

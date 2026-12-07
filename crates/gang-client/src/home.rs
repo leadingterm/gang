@@ -163,14 +163,22 @@ impl ClientHome {
     ///
     /// A storage error, or [`ClientError::Session`] when the record is not valid JSON.
     pub fn refresh_failure(&self) -> Result<Option<RefreshFailure>, ClientError> {
+        let Some(failure) = self.read_refresh_failure()? else {
+            return Ok(None);
+        };
+        let current = Session::load(self)?.and_then(|session| session.generation);
+        Ok((current == Some(failure.generation)).then_some(failure))
+    }
+
+    /// The failure record as stored, whichever login it belongs to.
+    pub(crate) fn read_refresh_failure(&self) -> Result<Option<RefreshFailure>, ClientError> {
         let path = self.refresh_failure_file();
         let Some(bytes) = self.read(&path)? else {
             return Ok(None);
         };
-        let failure: RefreshFailure = serde_json::from_slice(&bytes)
-            .map_err(|source| ClientError::Session { path, source })?;
-        let current = Session::load(self)?.and_then(|session| session.generation);
-        Ok((current == Some(failure.generation)).then_some(failure))
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|source| ClientError::Session { path, source })
     }
 
     pub(crate) fn write_refresh_failure(

@@ -128,7 +128,7 @@ impl Default for ClientOptions {
             callback_read_timeout: NonZeroDuration::from_secs(5),
             token_refresh_margin: Duration::from_mins(2),
             token_expiry_margin: Duration::from_secs(30),
-            token_refresh_deadline: NonZeroDuration::from_secs(5),
+            token_refresh_deadline: NonZeroDuration::from_secs(8),
             token_refresh_cap: Percent::from_percent(20),
             id_token_refresh_margin: Duration::from_mins(1),
             browser_command: None,
@@ -172,7 +172,7 @@ mod tests {
         assert_eq!(options.token_expiry_margin, Duration::from_secs(30));
         assert_eq!(
             options.token_refresh_deadline,
-            NonZeroDuration::from_secs(5)
+            NonZeroDuration::from_secs(8)
         );
         assert_eq!(options.token_refresh_cap, Percent::from_percent(20));
         assert_eq!(options.id_token_refresh_margin, Duration::from_mins(1));
@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(options.token_expiry_margin, Duration::from_secs(30));
         assert_eq!(
             options.token_refresh_deadline,
-            NonZeroDuration::from_secs(5)
+            NonZeroDuration::from_secs(8)
         );
         assert_eq!(options.token_refresh_cap, Percent::from_percent(20));
         assert_eq!(options.id_token_refresh_margin, Duration::from_mins(1));

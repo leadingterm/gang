@@ -32,7 +32,7 @@ use crate::loopback::LoopbackListener;
 use crate::options::ClientOptions;
 use crate::proof_source::ProofSource;
 use crate::providers::LoginProviders;
-use crate::refresh::{Freshness, Refresh, RefreshFailure, RefreshStarter, Zone};
+use crate::refresh::{Freshness, RecordedFailure, Refresh, RefreshFailure, RefreshStarter, Zone};
 use crate::session::{LoginGeneration, Session, SessionKind};
 use crate::stored::{StoredToken, jwt_expiry};
 
@@ -589,6 +589,7 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
     /// The errors of [`Client::token`].
     pub async fn refresh(&self) -> Result<Refresh, ClientError> {
         let lock = self.home.lock().await?;
+        let before = Session::load(&self.home)?.and_then(|session| session.generation);
         match self.token_under_lock(&lock).await {
             Ok((_, minted)) => Ok(if minted {
                 Refresh::Minted
@@ -599,29 +600,27 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
                 // Best effort, under the lock so that no later mint or login is overwritten: a
                 // directory that cannot be written for this record is the same one the failed
                 // refresh could not use, and the error returned is the better report.
-                let _ = self.record_refresh_failure(&error);
+                let _ = self.record_refresh_failure(&error, before);
                 Err(error)
             }
         }
     }
 
-    /// Keeps `error` as the failure of the login that is stored now. The caller holds the lock.
-    fn record_refresh_failure(&self, error: &ClientError) -> Result<(), ClientError> {
-        let Some(generation) = Session::load(&self.home)?.and_then(|session| session.generation)
-        else {
+    /// Keeps `error` as the failure of the login that is stored now, or else of the one that was
+    /// stored when the refresh began and has been forgotten since. The caller holds the lock.
+    fn record_refresh_failure(
+        &self,
+        error: &ClientError,
+        before: Option<LoginGeneration>,
+    ) -> Result<(), ClientError> {
+        let stored = Session::load(&self.home)?.and_then(|session| session.generation);
+        let Some(generation) = stored.or(before) else {
             return Ok(());
         };
-        let mut message = error.to_string();
-        let mut source = std::error::Error::source(error);
-        while let Some(cause) = source {
-            message.push_str(": ");
-            message.push_str(&cause.to_string());
-            source = cause.source();
-        }
         self.home.write_refresh_failure(&RefreshFailure {
             generation,
             at: self.clock.wall(),
-            error: message,
+            failure: RecordedFailure::capture(error),
         })
     }
 
@@ -691,17 +690,21 @@ impl<P: LoginProviders, C: Console, K: Clock + 'static> Client<P, C, K> {
         request: &CredentialRequest,
     ) -> Result<Lease, ClientError> {
         let deadline = self.options.token_refresh_deadline.get();
+        let started_at = self.clock.wall();
         Clock::timeout(&self.clock, deadline, starter.start())
             .await
             .map_err(|_| ClientError::TokenRefreshTimedOut { deadline })?;
         if let Some(lease) = self.usable_lease(request)? {
             return Ok(lease);
         }
-        let reason = self.home.refresh_failure()?.map_or_else(
-            || "the refresh ended without storing a token".to_owned(),
-            |failure| failure.error,
-        );
-        Err(ClientError::TokenRefreshFailed { reason })
+        let failure = match self.home.read_refresh_failure()? {
+            Some(record) if record.at >= started_at => record.failure,
+            _ => RecordedFailure::new(
+                "the bearer token refresh ended without storing a token",
+                "run gang doctor; run gang login again if it keeps failing",
+            ),
+        };
+        Err(ClientError::TokenRefreshFailed(failure))
     }
 
     /// Renders the Bazel settings of a server, without touching the client's state.

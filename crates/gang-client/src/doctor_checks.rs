@@ -660,7 +660,7 @@ pub(crate) fn token_refresh(failure: Result<&Option<RefreshFailure>, &String>) -
             ),
             "run gang login again if gang get keeps failing",
         )
-        .with_cause(failure.error.as_str()),
+        .with_cause(error_chain(&failure.failure).to_string()),
         Err(reason) => Finding::warn(
             Check::TokenRefresh,
             "cannot read the token refresh record",
@@ -2359,7 +2359,10 @@ mod tests {
         let failure = Some(RefreshFailure {
             generation: crate::session::LoginGeneration::generate().expect("entropy"),
             at: at(1_700_000_000_000),
-            error: "the server answered 503".to_owned(),
+            failure: crate::refresh::RecordedFailure::new(
+                "the server answered 503",
+                "run gang login again",
+            ),
         });
 
         let finding = token_refresh(Ok(&failure));

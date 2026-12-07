@@ -244,23 +244,93 @@ async fn slow_replacement_of_an_expiring_token_stops_the_wait_and_not_the_exchan
     );
 }
 
-#[tokio::test]
-async fn replacement_that_fails_ends_the_wait_with_its_reason() {
-    let harness = logged_in_with(EXPIRING).await;
-    let client = harness.client();
-    let request = request_for(&harness, "/cache/blob");
-    let starter = InProcessRefresh::through(&client);
-    harness.server.force_response(500, b"down".to_vec());
-
-    let error = client
-        .get(&request, &starter)
+/// What `gang get` reports for an expiring token whose exchange fails with `status`, and what the
+/// exchange reports when a caller runs it itself.
+async fn refusal_reports(
+    status: u16,
+    body: &[u8],
+) -> ((String, Vec<String>, Option<String>), ClientError) {
+    let exchange = logged_in_with(EXPIRING).await;
+    exchange.server.force_response(status, body.to_vec());
+    let expected = exchange
+        .client()
+        .token()
         .await
-        .expect_err("the exchange fails");
+        .expect_err("the exchange is refused");
+
+    let helper = logged_in_with(EXPIRING).await;
+    helper.server.force_response(status, body.to_vec());
+    let client = helper.client();
+    let error = client
+        .get(
+            &credential_request(&helper),
+            &InProcessRefresh::through(&client),
+        )
+        .await
+        .expect_err("the refresh is refused");
+    (report_of(&expected), error)
+}
+
+#[tokio::test]
+async fn a_refused_exchange_is_reported_with_the_servers_status_and_the_same_fix() {
+    let (expected, error) = refusal_reports(403, br#"{"message":"principal revoked"}"#).await;
 
     assert!(
-        matches!(&error, ClientError::TokenRefreshFailed { reason } if reason.contains("500")),
+        matches!(error, ClientError::TokenRefreshFailed(_)),
         "got {error:?}"
     );
+    assert_eq!(report_of(&error), expected);
+    assert!(
+        expected.0.starts_with("the server answered 403"),
+        "{}",
+        expected.0
+    );
+    assert_eq!(
+        expected.2.as_deref(),
+        Some("ask an operator for a role that grants the permission the action needs")
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_exchange_is_reported_as_rate_limited() {
+    let (expected, error) = refusal_reports(429, b"slow down").await;
+
+    assert_eq!(report_of(&error), expected);
+    assert_eq!(expected.0, "the server is rate limiting this client");
+}
+
+/// An expiring login whose server nobody answers for, and the credential request for it.
+async fn with_dead_server(port: u16) -> (Harness, String) {
+    let harness = logged_in_with(EXPIRING).await;
+    let server = format!("http://127.0.0.1:{port}/");
+    let session = std::fs::read_to_string(harness.home.session_file()).expect("read session");
+    let moved = session.replace(harness.server.url().as_str(), &server);
+    std::fs::write(harness.home.session_file(), moved).expect("write session");
+    (harness, format!(r#"{{"uri":"{server}cache/blob"}}"#))
+}
+
+#[tokio::test]
+async fn an_unreachable_server_is_reported_with_the_reach_fix() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a port");
+        listener.local_addr().expect("the bound address").port()
+    };
+    let (exchange, _) = with_dead_server(port).await;
+    let expected = exchange
+        .client()
+        .token()
+        .await
+        .expect_err("nothing answers");
+    let (helper, request) = with_dead_server(port).await;
+    let client = helper.client();
+
+    let error = client
+        .get(&request, &InProcessRefresh::through(&client))
+        .await
+        .expect_err("nothing answers");
+
+    assert_eq!(report_of(&error), report_of(&expected));
+    assert!(report_of(&error).2.is_some(), "the failure names a fix");
 }
 
 #[tokio::test]
@@ -358,10 +428,10 @@ async fn failed_refresh_keeps_the_session_usable_and_records_the_failure() {
         .expect("read the record")
         .expect("the failure is recorded");
     assert_eq!(recorded.at, harness.clock.wall());
-    assert!(
-        recorded.error.starts_with(&failure.to_string()),
-        "the record names the failure: {}",
-        recorded.error
+    assert_eq!(
+        report_of(&ClientError::TokenRefreshFailed(recorded.failure)),
+        report_of(&failure),
+        "the record reports the failure as the refresh did"
     );
     let starts = Starts::default();
     let reply = client

@@ -7,9 +7,15 @@
 //! a *stale* token is served while a single-flight refresh replaces it, and only an *expiring*
 //! one makes the caller wait, and the caller's deadline never cancels the shared refresh.
 
+use std::borrow::Cow;
+use std::error::Error;
+use std::fmt;
+
 use gang_clock::Timestamp;
+use gang_types::{Fix, error_chain};
 use serde::{Deserialize, Serialize};
 
+use crate::errors::ClientError;
 use crate::options::ClientOptions;
 use crate::session::LoginGeneration;
 use crate::stored::StoredToken;
@@ -88,8 +94,89 @@ pub struct RefreshFailure {
     pub(crate) generation: LoginGeneration,
     /// When the refresh failed.
     pub at: Timestamp,
-    /// The failure and its causes, outermost first.
-    pub error: String,
+    /// The failure, as the process that met it reports it.
+    pub failure: RecordedFailure,
+}
+
+/// A [`ClientError`] captured where it happened: its message, the remedy it names, and its
+/// causes, so that another process reports it exactly as the process that met it would have.
+///
+/// The sources of a client error (an I/O error, an HTTP error, a provider's refusal) cannot be
+/// stored, and nothing acts on them but the report, so the report is what is kept: taken from the
+/// error itself ([`Fix`] and the source chain), never from text printed earlier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedFailure {
+    summary: String,
+    fix: Option<String>,
+    cause: Option<Box<RecordedCause>>,
+}
+
+/// One cause of a [`RecordedFailure`], and the cause behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RecordedCause {
+    text: String,
+    cause: Option<Box<RecordedCause>>,
+}
+
+impl RecordedFailure {
+    /// Captures `error`: its message, its fix and the causes of its source chain.
+    pub(crate) fn capture(error: &ClientError) -> Self {
+        let chain = error_chain(error);
+        let cause = chain.causes().iter().rev().fold(None, |next, text| {
+            Some(Box::new(RecordedCause {
+                text: text.clone(),
+                cause: next,
+            }))
+        });
+        Self {
+            summary: chain.summary().to_owned(),
+            fix: error.fix().map(Cow::into_owned),
+            cause,
+        }
+    }
+
+    /// A failure with `summary` and the remedy `fix`, and no causes.
+    pub(crate) fn new(summary: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            fix: Some(fix.into()),
+            cause: None,
+        }
+    }
+
+    /// The remedy the original error named.
+    #[must_use]
+    pub fn fix(&self) -> Option<&str> {
+        self.fix.as_deref()
+    }
+}
+
+impl fmt::Display for RecordedFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.summary)
+    }
+}
+
+impl Error for RecordedFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.cause
+            .as_deref()
+            .map(|cause| cause as &(dyn Error + 'static))
+    }
+}
+
+impl fmt::Display for RecordedCause {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
+impl Error for RecordedCause {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.cause
+            .as_deref()
+            .map(|cause| cause as &(dyn Error + 'static))
+    }
 }
 
 #[cfg(test)]

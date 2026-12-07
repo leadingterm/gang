@@ -120,6 +120,28 @@ impl<K: Clock + 'static> RefreshStarter for InProcessRefresh<'_, K> {
     }
 }
 
+/// What `error` reports to a person: its message, the causes beneath it and the remedy it names.
+#[must_use]
+pub fn report_of(error: &gang_client::ClientError) -> (String, Vec<String>, Option<String>) {
+    let chain = gang_types::error_chain(error);
+    (
+        chain.summary().to_owned(),
+        chain.causes().to_vec(),
+        gang_types::Fix::fix(error).map(std::borrow::Cow::into_owned),
+    )
+}
+
+/// The Bazel credential request for the server of `harness`.
+#[must_use]
+pub fn credential_request(harness: &Harness) -> String {
+    let uri = harness
+        .server
+        .url()
+        .join("/cache/blob")
+        .expect("the path joins onto the server url");
+    serde_json::json!({ "uri": uri }).to_string()
+}
+
 /// A future being polled by [`join_all`], and its output once it has one.
 type Slot<F> = (std::pin::Pin<Box<F>>, Option<<F as Future>::Output>);
 

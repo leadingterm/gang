@@ -415,3 +415,52 @@ async fn token_counts_as_issued_when_its_request_was_sent() {
         "the three seconds the server took are not part of the token's life"
     );
 }
+
+/// An interactive login whose provider no longer accepts its refresh token, a day on.
+async fn rejected_renewal() -> Harness {
+    let harness = Harness::start_plain(ConsoleMode::Browser, google()).await;
+    harness
+        .server
+        .accept_proof("google", &minted_proof(1, START + Duration::from_hours(1)));
+    let _logged_in = login_interactive(&harness)
+        .await
+        .expect("interactive login");
+    harness.providers.revoke_refresh_tokens();
+    harness
+        .clock
+        .advance(Duration::from_hours(1) + Duration::from_secs(1));
+    harness
+}
+
+#[tokio::test]
+async fn get_reports_a_rejected_renewal_as_the_exchange_does() {
+    let exchange = rejected_renewal().await;
+    let expected = exchange
+        .client()
+        .token()
+        .await
+        .expect_err("a revoked refresh token cannot renew");
+    let helper = rejected_renewal().await;
+    let client = helper.client();
+
+    let error = client
+        .get(
+            &credential_request(&helper),
+            &InProcessRefresh::through(&client),
+        )
+        .await
+        .expect_err("a revoked refresh token cannot renew");
+
+    assert!(
+        matches!(error, ClientError::TokenRefreshFailed(_)),
+        "{error:?}"
+    );
+    let report = report_of(&error);
+    assert_eq!(report, report_of(&expected));
+    assert_eq!(
+        report.0,
+        "the identity provider no longer accepts the stored login"
+    );
+    assert!(!report.1.is_empty(), "the provider's refusal is a cause");
+    assert_eq!(report.2.as_deref(), Some("run gang login again"));
+}

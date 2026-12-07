@@ -190,3 +190,104 @@ fn expiring_token_fails_within_the_deadline_while_the_refresh_goes_on() -> TestR
     server.hang_up()?;
     wait_for_failure_record(dir.path())
 }
+
+/// A server that answers every request as a successful `POST /v1/session:authenticate`, with a
+/// token of ten minutes, and counts the requests.
+struct IssuingServer {
+    url: String,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl IssuingServer {
+    fn start() -> Result<Self, Box<dyn Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let listener = runtime.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        let app = axum::Router::new().fallback(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"token":"issued-token","lifetime":"600s"}"#,
+                )
+            }
+        });
+        runtime.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(
+                        hyper_util::rt::TokioIo::new(stream),
+                        hyper_util::service::TowerToHyperService::new(app),
+                    )
+                    .await;
+                });
+            }
+        });
+        Ok(Self {
+            url,
+            requests,
+            _runtime: runtime,
+        })
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A cold or expired token is replaced by the detached refresh, and the helper answers with the
+/// token it stored: one exchange, no credential from the old token.
+#[test]
+fn expiring_token_is_replaced_by_the_detached_refresh_and_answered() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let server = IssuingServer::start()?;
+    store_login(dir.path(), &server.url, Duration::from_secs(10), "")?;
+
+    let output = gang_get(dir.path(), &server.url, HELPER_LIMIT)?;
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["headers"]["authorization"][0], "Bearer issued-token");
+    assert_eq!(server.requests(), 1, "one exchange served the helper");
+    Ok(())
+}
+
+/// A home with a session and no token at all, as a cold helper finds it.
+#[test]
+fn cold_home_is_answered_by_the_detached_refresh() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let server = IssuingServer::start()?;
+    store_login(dir.path(), &server.url, Duration::from_mins(5), "")?;
+    fs::remove_file(client_dir(dir.path()).join("token"))?;
+
+    let output = gang_get(dir.path(), &server.url, HELPER_LIMIT)?;
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["headers"]["authorization"][0], "Bearer issued-token");
+    assert_eq!(server.requests(), 1);
+    Ok(())
+}

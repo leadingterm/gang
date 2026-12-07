@@ -60,7 +60,7 @@ pub use home::ClientHome;
 pub use options::{ClientOptions, DEFAULT_BROWSER_COMMAND};
 pub use proof_source::ProofSource;
 pub use providers::LoginProviders;
-pub use refresh::{Refresh, RefreshFailure, RefreshStarter};
+pub use refresh::{RecordedFailure, Refresh, RefreshFailure, RefreshStarter};
 pub use server_probe::{
     ClientProbe, CredentialFault, ServerFault, ServerProbe, ServerReading, StoredLogin, pin_for,
     same_server, stored_login,
