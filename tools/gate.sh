@@ -4,7 +4,7 @@
 # all CI Gate 1 and Gate 2 addition shards through the same tools/e2e-gate.sh launcher as CI.
 # Run these harnesses sequentially: coverage matches CI, without launching sixteen
 # independent harness jobs together on one bounded host.
-# ARM, cross and advisory macOS validation run separately in the merge queue.
+# ARM, cross and macOS validation run separately in the merge queue.
 # Usage: GANG_CONTROLLER_BINARY=<qualified-same-commit-ARM64-static-gang> nix develop -c tools/gate.sh
 # The binary must be a readable file; --list-e2e does not require it.
 # BAZEL names the Bazel command (default: the devShell's `bazel`).

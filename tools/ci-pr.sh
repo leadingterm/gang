@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if (( $# != 3 )); then
-  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|binary|checks-{1,2,3,4,5,fixtures}' >&2
+  echo 'Usage: tools/ci-pr.sh BASE HEAD portable|darwin|binary|checks-{1,2,3,4,5,fixtures}' >&2
   exit 2
 fi
 phase=$3
@@ -11,6 +11,10 @@ case $phase in
   portable)
     tools/lint.sh --portable
     exec bash tools/check-ci-cache.sh
+    ;;
+  darwin)
+    # Compiles the macOS-only cfg code that no Linux build reaches, as the queue's darwin-check job does.
+    exec nix run .#darwin-check
     ;;
   binary | checks-[1-5] | checks-fixtures) ;;
   *) echo "Invalid PR preflight phase: $phase" >&2; exit 2 ;;

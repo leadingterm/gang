@@ -15,14 +15,14 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 CHECKS = frozenset(("release-validation", "lint", "cross", "linux-x86_64", "linux-arm64", "e2e-gate-1", "e2e-gate-2"))
 LINUX = ("gang-x86_64-unknown-linux-musl", "gang-aarch64-unknown-linux-musl")
 DARWIN = "gang-aarch64-apple-darwin"
-MACOS_JOB = "macos"
+MACOS_RELEASE_JOB = "macos-release"
 RELEASE_ASSETS = {
     LINUX[0]: "linux-x86_64-bundle",
     LINUX[1]: "linux-arm64-bundle",
-    DARWIN: MACOS_JOB,
+    DARWIN: MACOS_RELEASE_JOB,
     "gang-upgrade-fixture": "linux-x86_64-bundle",
 }
-MACOS_WAIT_SECONDS = 80 * 60
+MACOS_WAIT_SECONDS = 70 * 60
 MACOS_POLL_SECONDS = 30
 X86_WORKING = tuple(f"bazel-working-set-x86-{n}" for n in (1, 2, 3, 4, "lint"))
 ARM_WORKING = tuple(f"bazel-working-set-arm64-{name}" for name in ("checks", "cross"))
@@ -100,23 +100,23 @@ def unsuccessful_checks(jobs: list) -> tuple[str, ...]:
 def wait_for_macos(api: GitHubApi, route: str, run_id: int, jobs: list) -> None:
     deadline = time.monotonic() + MACOS_WAIT_SECONDS
     while True:
-        matches = [job for job in map(mapping, jobs) if job.get("name") == MACOS_JOB]
+        matches = [job for job in map(mapping, jobs) if job.get("name") == MACOS_RELEASE_JOB]
         if len(matches) != 1:
-            raise ReleaseQualificationError(run_id, MACOS_JOB, "expected exactly one job")
+            raise ReleaseQualificationError(run_id, MACOS_RELEASE_JOB, "expected exactly one job")
         job = matches[0]
         status, conclusion = job.get("status"), job.get("conclusion")
         if status == "completed" and conclusion == "success":
             if failed := unsuccessful_checks(jobs):
-                raise ReleaseQualificationError(run_id, failed[0], "required checks changed while waiting for macos")
+                raise ReleaseQualificationError(run_id, failed[0], "required checks changed while waiting for macos-release")
             return
         if status not in ("queued", "in_progress", "waiting", "requested", "pending") or conclusion is not None:
-            raise ReleaseQualificationError(run_id, MACOS_JOB, f"did not succeed (status={status!r}, conclusion={conclusion!r})")
+            raise ReleaseQualificationError(run_id, MACOS_RELEASE_JOB, f"did not succeed (status={status!r}, conclusion={conclusion!r})")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise ReleaseQualificationError(run_id, MACOS_JOB, "timed out waiting for success")
+            raise ReleaseQualificationError(run_id, MACOS_RELEASE_JOB, "timed out waiting for success")
         time.sleep(min(MACOS_POLL_SECONDS, remaining))
         if time.monotonic() >= deadline:
-            raise ReleaseQualificationError(run_id, MACOS_JOB, "timed out waiting for success")
+            raise ReleaseQualificationError(run_id, MACOS_RELEASE_JOB, "timed out waiting for success")
         jobs = page_items(api, route, "jobs")
 
 

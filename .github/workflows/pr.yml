@@ -173,9 +173,24 @@ jobs:
           timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh "$BASE" "$HEAD" "$PHASE"
           printf 'PR preflight %s passed. Full platform and E2E coverage runs in the merge queue.\n' "$PHASE" >> "$GITHUB_STEP_SUMMARY"
 
+  # Cross-checks the macOS-only cfg code on Linux. It needs neither the gang binary nor a Bazel seed, so it starts with the first jobs.
+  darwin:
+    if: github.event_name == 'pull_request'
+    runs-on: *preflight-runner
+    timeout-minutes: 30
+    steps:
+      - *preflight-checkout
+      - uses: ./.github/actions/setup-nix
+      - name: Run Darwin preflight
+        timeout-minutes: 24
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.sha }}
+        run: timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh "$BASE" "$HEAD" darwin
+
   readiness:
     name: ${{ matrix.check }}
-    needs: [preflight]
+    needs: [preflight, darwin]
     if: always() && github.event_name == 'pull_request'
     strategy:
       fail-fast: false
@@ -187,5 +202,5 @@ jobs:
       - name: Require PR preflight
         shell: bash
         env:
-          RESULT: ${{ needs.preflight.result }}
-        run: test "$RESULT" = success
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: test "$RESULTS" = "success success"

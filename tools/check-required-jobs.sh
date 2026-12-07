@@ -55,15 +55,15 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
     | require([.steps[] | select(.name == "Build cold dependency seed" and .if == "env.BAZEL_BASELINE_KEY == '\'''\''" and ."timeout-minutes" == 24 and .run == "tools/ci-seeds.sh build \"$SEED\"")] | length == 1; "run bounded dependency builds on cache miss")
     | require([.steps[] | select((.uses // "") | startswith("actions/upload-artifact@")) | select(.if == "env.BAZEL_BASELINE_KEY == '\'''\''" and .with.name == "preflight-dependencies-${{ matrix.seed }}-${{ github.run_attempt }}" and .with."if-no-files-found" == "error")] | length == 1; "cold seeds must publish only for this attempt");
   "e2e-published-upgrades" as $upgrades
-  | ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "linux-arm64-bundle", "linux-arm64-checks", "cross-build", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades] as $critical
+  | ["nix-vm", "vfs-linux-vm", "lint-checks", "linux-x86_64-shards", "linux-x86_64-bundle", "linux-arm64-bundle", "linux-arm64-checks", "cross-build", "darwin-check", "macos", "e2e-gate-1-shards", "e2e-gate-2-shards", $upgrades] as $critical
   | $ci[0] as $c | $pr[0] as $p
   | $c | require((.on | keys) == ["merge_group"] and .on.merge_group.types == ["checks_requested"]; "CI must trigger only for requested merge groups")
   | require(.permissions == {"contents":"read","actions":"read"}; "CI permissions must be read-only")
-  | require((.jobs | keys | sort) == (($critical + ["linux-workspace-seeds", "macos", "readiness", "release-validation"]) | sort); "unexpected or missing full CI job")
+  | require((.jobs | keys | sort) == (($critical + ["linux-workspace-seeds", "macos-release", "readiness", "release-validation"]) | sort); "unexpected or missing full CI job")
   | .jobs as $jobs
   | reduce $critical[] as $id (.;
       $jobs[$id] | require(type == "object"; "missing critical job " + $id)
-      | require(scope == "github.event_name == '\''merge_group'\''"; "unsafe event scope for " + $id)
+      | require(scope == (if $id == "macos" then "github.event_name == '\''merge_group'\'' && !github.event.repository.private" else "github.event_name == '\''merge_group'\''" end); "unsafe event scope for " + $id)
       | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "critical job must check out the queue SHA")
       | require(all(.steps[]?; .if == null or (.uses == "./.github/actions/save-bazel-cache" and .if == "always() && job.status == '\''success'\''") or (.with.name == "bazel-metrics-x86-bundle" and .if == "always()") or (($id == "linux-x86_64-shards" or $id == "linux-arm64-checks") and cold and (((.uses // "") | startswith("actions/download-artifact@")) or .run == "tools/ci-seeds.sh install-workspace"))); "critical steps must not skip")
       | no_continue)
@@ -104,7 +104,13 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | no_continue
   | require((.steps | length) == 1 and .steps[0].if == null and .steps[0].shell == "bash" and (.steps[0].run | type) == "string"; "release validation must have one unconditional Bash result-checking step")
   | $jobs.readiness | readiness("release-validation"; "always() && github.event_name == '\''merge_group'\''") | no_continue
-  | $jobs.macos | require(scope == "github.event_name == '\''merge_group'\'' && !github.event.repository.private"; "macOS must remain advisory and queue-only")
+  | $jobs.macos | require(.["runs-on"] == "macos-15" and ([.steps[]? | select((.run // "") | contains("bazel test"))] | length) == 1 and ([.steps[]? | select(.uses == "./.github/actions/upload-gang")] | length) == 0; "macOS must test the Darwin crates on a hosted macOS runner and leave the release binary to macos-release")
+  | $jobs["darwin-check"] | require((.["runs-on"] | contains("macos") | not) and ([.steps[]? | select(.run == "nix run .#darwin-check")] | length) == 1; "darwin-check must cross-check all Darwin Cargo targets on Linux")
+  | $jobs["macos-release"]
+  | require(.["runs-on"] == "macos-15" and scope == "github.event_name == '\''merge_group'\'' && !github.event.repository.private"; "macos-release must run on a hosted macOS runner of the public queue only")
+  | require(([.steps[]? | select((.run // "") | contains("bazel build --config=release") and contains("//:gang"))] | length) == 1 and ([.steps[]? | select(.uses == "./.github/actions/upload-gang" and .with.target == "aarch64-apple-darwin" and .with."release-config" == "true")] | length) == 1; "macos-release must build and upload the release Darwin binary")
+  | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "macos-release must check out the queue SHA")
+  | require(deps == []; "macos-release must not wait for another job") | no_continue
   | [$jobs[].steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | . as $checkouts
   | require(($checkouts | length) >= 10; "full jobs require checkouts")
   | reduce ["e2e-gate-1-shards", "e2e-gate-2-shards"][] as $id (.;
@@ -146,7 +152,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require(([$steps[] | select(.value.name == "Build gang and e2e harness") | .key] | first) < ([$steps[] | select(.value.uses == "./.github/actions/upload-gang") | .key] | first); "bundle must be built before upload")
   | $p | require((.on | keys) == ["pull_request"]; "PR workflow must trigger only on pull_request")
   | require(.permissions == {"contents":"read","actions":"read"}; "PR permissions must be read-only")
-  | require((.jobs | keys | sort) == ["binary", "dependencies", "foundations", "preflight", "readiness"]; "unexpected or missing PR job")
+  | require((.jobs | keys | sort) == ["binary", "darwin", "dependencies", "foundations", "preflight", "readiness"]; "unexpected or missing PR job")
   | require(all(.jobs[].steps[]?; ((.uses // "") | (startswith("actions/cache/save@") or . == "./.github/actions/save-bazel-cache") | not)); "PR preflight cannot publish persistent cache state")
   | $p.jobs.foundations | seed_job([]; ["aws-common","tofu"])
   | require(artifact_downloads == []; "foundation seeds must not restore run artifacts")
@@ -167,27 +173,49 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" '
   | require([.steps[]? | select(.name == "Run PR preflight" and .env.PHASE == "${{ matrix.phase }}")] | length == 1; "preflight must receive the selected phase")
   | require(artifact_downloads == [["preflight-workspace-${{ github.run_attempt }}",null,null,null,null],["preflight-dependencies-tofu-${{ github.run_attempt }}",null,null,null,null]]; "preflight may consume only workspace and OpenTofu seeds from the current attempt")
   | require([.steps[] | select(cold and (.run // "" | contains("tools/ci-seeds.sh install-workspace")))] | length == 1; "preflight must install the shared workspace seed")
-  | $p.jobs.readiness | readiness("preflight"; "always() && github.event_name == '\''pull_request'\''") | no_continue
+  | $p.jobs.darwin
+  | no_continue
+  | require(deps == [] and ."timeout-minutes" == 30 and scope == "github.event_name == '\''pull_request'\''"; "the Darwin check must start at once and be bounded")
+  | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "the Darwin check must check out the synthetic merge")
+  | require(([.steps[]? | select(.uses == "./.github/actions/setup-nix" and .with."cache-save" == null)] | length) == 1 and ([.steps[]? | select((.uses // "") | test("setup-bazel|download-artifact|upload-artifact"))] | length) == 0; "the Darwin check needs no Bazel setup and restores no seed")
+  | pr_phase("Run Darwin preflight"; "timeout --signal=INT --kill-after=30s 23m tools/ci-pr.sh \"$BASE\" \"$HEAD\" darwin")
+  | $p.jobs.readiness
+  | require(deps == ["darwin", "preflight"]; "readiness must wait for the Darwin check and the preflight")
+  | require(scope == "always() && github.event_name == '\''pull_request'\''"; "readiness condition is unsafe")
+  | require(.name == "${{ matrix.check }}" and .strategy.matrix == {"check": ["lint", "cross", "linux-x86_64", "linux-arm64", "e2e-gate-1", "e2e-gate-2"]}; "readiness must expose exactly the six required checks")
+  | require((.steps | length) == 1 and .steps[0].uses == null and .steps[0].if == null and .steps[0].shell == "bash" and .steps[0].env.RESULTS == "${{ join(needs.*.result, '\'' '\'') }}" and (.steps[0].run | gsub("\\s+$"; "")) == "test \"$RESULTS\" = \"success success\""; "readiness must require both the Darwin check and the preflight to succeed")
+  | no_continue
   | true
 ' >/dev/null
 # Exercise the workflow's actual release result check, not a copy of its logic.
 jq -r '.jobs["release-validation"].steps[0].run' "$scratch/ci.json" >"$scratch/release.sh"
-good="success success success success success success success success success success success"
-if ! NEEDS_RESULTS="$good" bash --noprofile --norc -e -u -o pipefail "$scratch/release.sh"; then
+release() { MACOS_RESULT=$1 PRIVATE=$2 NEEDS_RESULTS=$3 bash --noprofile --norc -e -u -o pipefail "$scratch/release.sh"; }
+good="success success success success success success success success success success success success success"
+if ! release success false "$good"; then
   echo "release validation rejects successful jobs" >&2
   exit 1
 fi
-for ((i = 0; i < 11; i++)); do
+for ((i = 0; i < 13; i++)); do
   for bad in failure cancelled skipped missing; do
-    results=(success success success success success success success success success success success)
+    read -r -a results <<<"$good"
     if [[ $bad == missing ]]; then
       unset 'results[i]'
     else
       results[i]=$bad
     fi
-    if NEEDS_RESULTS="${results[*]}" bash --noprofile --norc -e -u -o pipefail "$scratch/release.sh"; then
+    if release success false "${results[*]}"; then
       echo "release validation accepted $bad at dependency $i" >&2
       exit 1
     fi
   done
 done
+# A private mirror has no macOS runner: exactly the macOS job may be skipped there, and nothing else.
+mirror="skipped success success success success success success success success success success success success"
+if ! release skipped true "$mirror"; then
+  echo "release validation rejects a private mirror's skipped macOS job" >&2
+  exit 1
+fi
+if release skipped false "$good" || release success true "$good"; then
+  echo "release validation accepted a macOS result that does not match the repository's visibility" >&2
+  exit 1
+fi

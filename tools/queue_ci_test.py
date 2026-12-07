@@ -26,7 +26,7 @@ class FakeApi:
     def __init__(self):
         self.status = "ahead"
         self.runs = [run()]
-        self.jobs = {1: [{"name": name, "status": "completed", "conclusion": "success"} for name in (*sorted(queue_ci.CHECKS), queue_ci.MACOS_JOB)]}
+        self.jobs = {1: [{"name": name, "status": "completed", "conclusion": "success"} for name in (*sorted(queue_ci.CHECKS), queue_ci.MACOS_RELEASE_JOB)]}
         self.artifacts = {1: [{"name": name, "id": index, "expired": False}
                               for index, name in enumerate(queue_ci.LINUX + queue_ci.WORKING + (queue_ci.DARWIN, "gang-upgrade-fixture"), 1)]}
         self.fail_pages = None
@@ -138,7 +138,7 @@ class QueueCiTest(unittest.TestCase):
             self.api.jobs[1] = copy.deepcopy(original)
             next(job for job in self.api.jobs[1] if job["name"] == name)["status"] = "in_progress"
             self.rejected()
-        self.api.jobs[1] = [job for job in original if job["name"] != "macos"]
+        self.api.jobs[1] = [job for job in original if job["name"] != "macos-release"]
         with self.assertRaisesRegex(queue_ci.ReleaseQualificationError, "macos.*exactly one job"):
             self.select_release()
         self.assertEqual(self.select_cache().run_id, 1)
@@ -155,14 +155,14 @@ class QueueCiTest(unittest.TestCase):
             self.select_release()
 
     def test_release_waits_for_macos_even_if_artifact_exists(self):
-        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
+        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos-release")
         macos.update(status="in_progress", conclusion=None)
         with patch.object(queue_ci.time, "sleep", side_effect=lambda _: macos.update(status="completed", conclusion="success")) as wait:
             self.assertEqual(self.select_release().artifact_ids, (1, 2, 12, 13))
             wait.assert_called_once_with(queue_ci.MACOS_POLL_SECONDS)
 
     def test_changed_required_check_is_named_after_macos_wait(self):
-        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
+        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos-release")
         cross = next(job for job in self.api.jobs[1] if job["name"] == "cross")
         macos.update(status="in_progress", conclusion=None)
 
@@ -176,7 +176,7 @@ class QueueCiTest(unittest.TestCase):
             self.assertEqual(error.exception.job, "cross")
 
     def test_release_rejects_failed_macos_even_if_artifact_exists(self):
-        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
+        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos-release")
         for conclusion in ("failure", "cancelled", "skipped", "timed_out"):
             with self.subTest(conclusion=conclusion):
                 macos["conclusion"] = conclusion
@@ -184,7 +184,7 @@ class QueueCiTest(unittest.TestCase):
                     self.select_release()
 
     def test_release_wait_is_bounded(self):
-        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos")
+        macos = next(job for job in self.api.jobs[1] if job["name"] == "macos-release")
         macos.update(status="queued", conclusion=None)
         with (patch.object(queue_ci.time, "monotonic", side_effect=[0, 0, 10]),
               patch.object(queue_ci, "MACOS_WAIT_SECONDS", 10),
