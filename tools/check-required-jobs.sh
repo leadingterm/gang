@@ -69,7 +69,7 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
       | no_continue;
   $c | require((.on | keys) == ["merge_group"] and .on.merge_group.types == ["checks_requested"]; "CI must trigger only for requested merge groups")
   | require(.permissions == {"contents":"read","actions":"read"}; "CI permissions must be read-only")
-  | require((.jobs | keys | sort) == (($critical + ["linux-workspace-seeds", "macos-release", "readiness", "release-validation"]) | sort); "unexpected or missing full CI job")
+  | require((.jobs | keys | sort) == (($critical + ["linux-workspace-seeds", "readiness", "release-validation"]) | sort); "unexpected or missing full CI job")
   | .jobs as $jobs
   | reduce $critical[] as $id (.;
       $jobs[$id] | require(type == "object"; "missing critical job " + $id)
@@ -115,13 +115,8 @@ jq -en --slurpfile ci "$scratch/ci.json" --slurpfile pr "$scratch/pr.json" --slu
   | no_continue
   | require((.steps | length) == 1 and .steps[0].if == null and .steps[0].shell == "bash" and (.steps[0].run | type) == "string"; "release validation must have one unconditional Bash result-checking step")
   | $jobs.readiness | readiness("release-validation"; "always() && github.event_name == '\''merge_group'\''") | no_continue
-  | $jobs.macos | require(.["runs-on"] == "macos-15" and ([.steps[]? | select((.run // "") | contains("bazel test"))] | length) == 1 and ([.steps[]? | select(.uses == "./.github/actions/upload-gang")] | length) == 0; "macOS must test the Darwin crates on a hosted macOS runner and leave the release binary to macos-release")
+  | $jobs.macos | require(.["runs-on"] == "macos-15" and ([.steps[]? | select((.run // "") | contains("bazel test"))] | length) == 1 and ([.steps[]? | select(.uses == "./.github/actions/upload-gang")] | length) == 0; "macOS must test the Darwin crates on a hosted macOS runner and leave the release binary to release.yml")
   | $jobs["darwin-check"] | require((.["runs-on"] | contains("macos") | not) and ([.steps[]? | select(.run == "nix run .#darwin-check")] | length) == 1; "darwin-check must cross-check all Darwin Cargo targets on Linux")
-  | $jobs["macos-release"]
-  | require(.["runs-on"] == "macos-15" and scope == "github.event_name == '\''merge_group'\'' && !github.event.repository.private"; "macos-release must run on a hosted macOS runner of the public queue only")
-  | require(([.steps[]? | select((.run // "") | contains("bazel build --config=release") and contains("//:gang"))] | length) == 1 and ([.steps[]? | select(.uses == "./.github/actions/upload-gang" and .with.target == "aarch64-apple-darwin" and .with."release-config" == "true")] | length) == 1; "macos-release must build and upload the release Darwin binary")
-  | require([.steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | length == 1; "macos-release must check out the queue SHA")
-  | require(deps == []; "macos-release must not wait for another job") | no_continue
   | [$jobs[].steps[]? | select((.uses // "") | startswith("actions/checkout@")) | checkout] | . as $checkouts
   | require(($checkouts | length) >= 10; "full jobs require checkouts")
   | $e

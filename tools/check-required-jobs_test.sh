@@ -147,28 +147,13 @@ yq -i '.jobs.macos.runs-on = "ubuntu-24.04"' "$fixture"
 expect failure 'macOS must run on a macOS runner' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
 yq -i '.jobs.macos.steps += [{"uses":"./.github/actions/upload-gang","with":{"target":"aarch64-apple-darwin"}}]' "$fixture"
-expect failure 'macOS leaves the release binary to macos-release' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
+expect failure 'macOS leaves the release binary to release.yml' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
 yq -i '.jobs.macos.if = "github.event_name == \"merge_group\""' "$fixture"
 expect failure 'macOS may be skipped only on private mirrors' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
-yq -i 'del(.jobs.macos-release.steps[] | select(.uses == "./.github/actions/upload-gang"))' "$fixture"
-expect failure 'macos-release must upload the Darwin binary' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
-reset_fixtures
-yq -i '(.jobs.macos-release.steps[] | select(.name == "Build the release binary") | .run) = "true"' "$fixture"
-expect failure 'macos-release must build the release binary' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
-reset_fixtures
-yq -i '.jobs.macos-release.runs-on = "ubuntu-24.04"' "$fixture"
-expect failure 'macos-release must run on a macOS runner' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
-reset_fixtures
-yq -i '.jobs.macos-release.if = "github.event_name == \"merge_group\""' "$fixture"
-expect failure 'macos-release is public-only' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
-reset_fixtures
-yq -i '.jobs.release-validation.needs += ["macos-release"]' "$fixture"
-expect failure 'macos-release must not gate the queue' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
-reset_fixtures
-yq -i '.jobs.macos-release.needs = ["linux-x86_64-bundle"]' "$fixture"
-expect failure 'macos-release must not wait for another job' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
+yq -i '.jobs.macos-release = .jobs.macos' "$fixture"
+expect failure 'the queue must not build the release Darwin binary again' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
 reset_fixtures
 yq -i 'del(.jobs.darwin)' "$pr_fixture"
 expect failure 'PR checks must compile Darwin code' "$guard" "$fixture" "$pr_fixture" "$e2e_fixture"
