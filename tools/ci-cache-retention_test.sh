@@ -48,8 +48,8 @@ if retention replace; then exit 1; fi
 [[ ! -s $DELETIONS ]]
 publish 900000000
 retention replace
-[[ $(<"$DELETIONS") == $'1\n2' ]]
-jq -e 'map(.id) == [3,4,5]' "$INVENTORY" >/dev/null
+[[ $(<"$DELETIONS") == 1 ]]
+jq -e 'map(.id) == [2,3,4,5]' "$INVENTORY" >/dev/null
 
 reset_inventory
 retention reject
@@ -80,4 +80,31 @@ if GITHUB_REF=refs/heads/build/config-gang GITHUB_EVENT_NAME=push GITHUB_RUN_ID=
   exit 1
 fi
 [[ ! -s $DELETIONS ]]
-printf 'Cache retention: admission, verified replacement, exact-ID isolation and failure preservation passed\n'
+# A repository filled by generations whose keys no job can restore must not stop the first current generation.
+# These are the entries that blocked every promotion after the compilation mode joined the key.
+jq -n --arg ref "$ref" --arg prefix "$prefix" '[
+  {id:21, ref:$ref, key:"bazel-v3-linux-x86_64-Linux-X64-default-37cd", size_in_bytes:1900000000},
+  {id:22, ref:$ref, key:"bazel-v3-linux-x86_64-Linux-X64-default-38ce", size_in_bytes:1900000000},
+  {id:23, ref:$ref, key:"bazel-v3-linux-x86_64-Linux-X64-default-39df", size_in_bytes:1900000000},
+  {id:24, ref:$ref, key:"bazel-v3-linux-arm64-Linux-ARM64-default-37cd", size_in_bytes:1800000000},
+  {id:25, ref:$ref, key:"bazel-v3-linux-arm64-Linux-ARM64-default-38ce", size_in_bytes:1800000000},
+  {id:26, ref:"refs/pull/178/merge", key:"bazel-v3-linux-x86_64-Linux-X64-pr178-37cd", size_in_bytes:170000000},
+  {id:27, ref:$ref, key:"nix-v3-Linux-X64-abc", size_in_bytes:930000000},
+  {id:28, ref:$ref, key:($prefix+"hash-current"), size_in_bytes:600000000},
+  {id:29, ref:$ref, key:"bazel-v3-linux-x86_64-Linux-X64-fastbuild-default-hash-current", size_in_bytes:1000000000}
+]' > "$INVENTORY"
+: > "$DELETIONS"
+if retention admit; then echo 'a repository full of unrestorable caches must refuse admission before the purge' >&2; exit 1; fi
+retention purge
+[[ $(<"$DELETIONS") == $'21\n22\n23\n24\n25' ]]
+jq -e 'map(.id) == [26,27,28,29]' "$INVENTORY" >/dev/null
+retention admit
+: > "$DELETIONS"
+retention purge
+[[ ! -s $DELETIONS ]]
+if bash tools/ci-cache-retention.sh purge refs/heads/build/config-gang gang-cache-proof-123- gang-cache-proof-123-new 1000000; then
+  echo 'Cache purge must reject a non-main publisher' >&2
+  exit 1
+fi
+
+printf 'Cache retention: purge of unrestorable generations, admission, verified replacement, exact-ID isolation and failure preservation passed\n'
