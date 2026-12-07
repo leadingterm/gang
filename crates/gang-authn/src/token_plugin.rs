@@ -159,6 +159,37 @@ impl Token {
         self.key.get_or_try_init(|| fetch_key(host)).await
     }
 
+    /// Refuses an identity whose provider is no longer one of this plugin's providers. A token is
+    /// good only while the provider that vouched for it is trusted, so removing a provider
+    /// revokes the tokens it minted at once, as a verifier checks its current trusted issuers.
+    fn trusted(&self, identity: &Identity) -> Result<(), PortError> {
+        self.config
+            .providers
+            .binary_search(&identity.provider)
+            .map(drop)
+            .map_err(|_| PortError::from(TokenError::Provider))
+    }
+
+    /// The identity a token was verified as, if it is memoized for `expected` and its provider is
+    /// still trusted. The memo keeps only what a verification proved about the token itself, so
+    /// the provider is judged again on every lookup, whatever the configuration was when the
+    /// token was memoized.
+    fn memoized(
+        &self,
+        digest: &[u8; 32],
+        now: Timestamp,
+        expected: TokenUse,
+    ) -> Result<Option<Authenticated>, PortError> {
+        let Some(cached) = self.memo.get(digest, now) else {
+            return Ok(None);
+        };
+        if cached.usage != expected {
+            return Err(PortError::from(TokenError::Usage));
+        }
+        self.trusted(&cached.authenticated.identity)?;
+        Ok(Some(cached.authenticated))
+    }
+
     /// Mints a token of `usage` for the identity that `request.proof` proves, if the provider is
     /// one of ours.
     async fn issue<H: AuthenticationHost>(
@@ -256,12 +287,8 @@ impl AuthenticationPort for Token {
         };
         let now = host.now();
         let token_digest = digest(token);
-        let cached = self.memo.get(&token_digest, now);
-        if let Some(cached) = cached {
-            if cached.usage != expected {
-                return Err(PortError::from(TokenError::Usage));
-            }
-            return Ok(Some(cached.authenticated));
+        if let Some(authenticated) = self.memoized(&token_digest, now, expected)? {
+            return Ok(Some(authenticated));
         }
         let key = self.key(host).await?;
         let verified = verify(
@@ -272,6 +299,7 @@ impl AuthenticationPort for Token {
             self.config.clock_skew,
             expected,
         )?;
+        self.trusted(&verified.identity)?;
         // Retain the token only until its verified deadline.
         let authenticated = Authenticated {
             identity: Arc::new(verified.identity),
@@ -314,6 +342,8 @@ impl CredentialLifecyclePort for Token {
 mod tests {
     use std::path::Path;
 
+    use gang_spi::Rejection;
+
     use super::*;
 
     fn parse(json: &str) -> Result<TokenConfig, serde_json::Error> {
@@ -326,6 +356,50 @@ mod tests {
             config_path: Path::new("gang.toml"),
         };
         Token::build(config, &context)
+    }
+
+    fn memoized_identity(provider: &str) -> Cached {
+        Cached {
+            usage: TokenUse::Client,
+            authenticated: Authenticated {
+                identity: Arc::new(Identity::new(
+                    provider.parse().expect("the provider name is valid"),
+                    "alice".parse().expect("the principal is valid"),
+                )),
+                valid_until: None,
+            },
+        }
+    }
+
+    /// What the memo remembers is that a token verified, not that its provider is still trusted.
+    /// A lookup judges the provider against the configuration it finds now.
+    #[test]
+    fn a_memoized_token_is_refused_once_its_provider_is_not_trusted() {
+        let token = build(r#"{"providers": ["kept"]}"#).expect("the plugin builds");
+        let now = Timestamp::from_unix_millis(1_000);
+        let later = Timestamp::from_unix_millis(2_000);
+        let key = digest("token");
+        for (provider, trusted) in [("kept", true), ("removed", false)] {
+            token
+                .memo
+                .insert(key, memoized_identity(provider), later, now);
+
+            let found = token.memoized(&key, now, TokenUse::Client);
+
+            match (found, trusted) {
+                (Ok(Some(authenticated)), true) => {
+                    assert_eq!(authenticated.identity.provider.as_str(), provider);
+                }
+                (
+                    Err(PortError::Rejected {
+                        reason: Rejection::InvalidProof,
+                        ..
+                    }),
+                    false,
+                ) => {}
+                (found, _) => panic!("{provider}: {found:?}"),
+            }
+        }
     }
 
     #[test]

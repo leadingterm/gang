@@ -41,6 +41,10 @@ pub enum TokenError {
     #[error("token is not valid for this use")]
     #[failure(rejected(InvalidProof))]
     Usage,
+    /// The provider that vouched for the token is no longer one of the plugin's providers.
+    #[error("token provider is not trusted")]
+    #[failure(rejected(InvalidProof))]
+    Provider,
     /// The verifying key could not be loaded.
     #[error("invalid token key: {0}")]
     Key(String),
@@ -64,6 +68,7 @@ mod tests {
             TokenError::NotYetValid,
             TokenError::Subject,
             TokenError::Usage,
+            TokenError::Provider,
             TokenError::Key("invalid key".to_owned()),
         ];
 
