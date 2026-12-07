@@ -796,8 +796,8 @@ pub enum Ending {
     /// The process ended on its own, with any exit code: its CPU and peaks are measurements.
     #[default]
     Exited,
-    /// The attempt was cancelled or hit its deadline: its CPU and peaks are truncated and teach
-    /// nothing.
+    /// The attempt was cancelled, hit its deadline, or was killed at a peak within its
+    /// reservation: its CPU and peaks are truncated and teach nothing.
     Stopped,
     /// A resource kill (bypasses command probation). It teaches only the killed `resource`, and
     /// only as a lower bound: the operation needed more than `peak_kb`. Its CPU and other peaks
@@ -805,8 +805,8 @@ pub enum Ending {
     Killed {
         /// The resource the attempt was killed for.
         resource: KillResource,
-        /// The peak of `resource` the attempt reached, or its reservation when unmeasured, in
-        /// `KiB`.
+        /// The peak of `resource` the attempt reached past its reservation, or the reservation
+        /// when unmeasured, in `KiB`.
         peak_kb: u64,
     },
 }

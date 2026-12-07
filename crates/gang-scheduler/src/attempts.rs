@@ -1653,11 +1653,11 @@ fn observe_execution(
     );
     let peak_memory_kb = usage_kib(report.usage.peak_memory);
     let peak_disk_kb = usage_kib(report.usage.peak_disk);
-    // The one derivation of an ending, for memory and disk alike. A kill proves the attempt
-    // needed more than the peak it reached; the reservation stands in only when the worker
-    // measured no peak. A victim chosen inside its reservation teaches what it reached, as VPA
-    // records an eviction at the evicted container's usage: teaching the reservation would
-    // ratchet, each victim's sample becoming the next reservation before headroom.
+    // The one derivation of an ending, for memory and disk alike. A kill past the reservation
+    // proves the operation needed more than the peak it reached; without a measured peak, more
+    // than its reservation. A kill at or inside the reservation says the pool ran short, not
+    // that this action needed more: like a stop it teaches nothing, since its truncated peak
+    // could only lower the estimate and its reservation would ratchet it.
     let ending = match (kill, report.termination) {
         (Some(cause), _) => {
             let resource = cause.resource();
@@ -1665,9 +1665,14 @@ fn observe_execution(
                 KillResource::Memory => (peak_memory_kb, reservation.memory),
                 KillResource::Disk => (peak_disk_kb, reservation.disk),
             };
-            Ending::Killed {
-                resource,
-                peak_kb: measured.unwrap_or_else(|| reserved.get().div_ceil(1024)),
+            let reserved_kb = reserved.get().div_ceil(1024);
+            match measured {
+                None => Ending::Killed {
+                    resource,
+                    peak_kb: reserved_kb,
+                },
+                Some(peak_kb) if peak_kb > reserved_kb => Ending::Killed { resource, peak_kb },
+                Some(_) => Ending::Stopped,
             }
         }
         (None, Termination::Exited) => Ending::Exited,
@@ -3041,8 +3046,9 @@ mod tests {
     fn a_retry_raises_its_operations_kill_sample() {
         let mut env = setup_env();
         let (op, profile) = sample_test_op(&mut env);
+        // The kill caught the attempt at 5 GiB, past its 4 GiB reservation.
         let oom = AttemptUsage {
-            peak_memory: Some(Bytes::gib(4)),
+            peak_memory: Some(Bytes::gib(5)),
             oom_kills: 1,
             ..normal_usage()
         };
@@ -3050,7 +3056,7 @@ mod tests {
         assert!(matches!(killed, ExecutedOutcome::EscalatedRequeue { .. }));
         let entry = history(&mut env);
         assert_eq!(entry.memory_samples(), 1);
-        assert_eq!(entry.max_memory_kb(), 4 * GIB_KB + 1, "a kill proves more");
+        assert_eq!(entry.max_memory_kb(), 5 * GIB_KB + 1, "a kill proves more");
 
         // The retry ran under the escalated 8 GiB reservation and finished using 6 GiB.
         let usage = AttemptUsage {
@@ -3075,12 +3081,24 @@ mod tests {
     }
 
     #[test]
-    fn a_victim_killed_within_its_reservation_teaches_the_peak_it_reached() {
+    fn a_victim_killed_within_its_reservation_teaches_nothing() {
         let mut env = setup_env();
+        // Another operation of the family exited at 3 GiB.
+        let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
+        env.sk.observe(
+            key,
+            &Observation {
+                peak_memory_kb: 3 * GIB_KB,
+                now_s: 1,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        );
+        let before = history(&mut env);
+        // Pressure chose this attempt at 2 GiB, inside its 4 GiB reservation.
         let (op, profile) = sample_test_op(&mut env);
-        // Pressure chose this attempt at 1 GiB, inside its 4 GiB reservation.
         let usage = AttemptUsage {
-            peak_memory: Some(Bytes::gib(1)),
+            peak_memory: Some(Bytes::gib(2)),
             ..normal_usage()
         };
         let _ = run_attempt(
@@ -3090,12 +3108,20 @@ mod tests {
             usage,
             Termination::Killed(KillCause::MemoryPressure),
         );
-        let entry = history(&mut env);
-        assert_eq!(entry.memory_samples(), 1);
+        let after = history(&mut env);
         assert_eq!(
-            entry.max_memory_kb(),
-            GIB_KB + 1,
-            "not its 4 GiB reservation, which would ratchet the next one"
+            after.memory_samples(),
+            before.memory_samples(),
+            "a truncated peak inside the reservation is not demand: it could only lower the estimate"
+        );
+        assert_eq!(
+            after.max_memory_kb(),
+            3 * GIB_KB,
+            "nor is the 4 GiB reservation it was killed under"
+        );
+        assert_eq!(
+            env.sk.shape(&after).memory_kb,
+            env.sk.shape(&before).memory_kb
         );
     }
 
