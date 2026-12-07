@@ -25,6 +25,7 @@ disk_per_instance = "200GiB"
 idle_timeout = "10m"
 max_drain_wait = "25m"
 boot_grace = "10m"
+instance_types = ["m8id.4xlarge"]
 
 [fleets.options]
 capacity = "spot"
@@ -43,6 +44,7 @@ disk_per_instance = "200GiB"
 idle_timeout = "10m"
 max_drain_wait = "25m"
 boot_grace = "10m"
+instance_types = ["m7gd.4xlarge"]
 
 [fleets.options]
 capacity = "spot"

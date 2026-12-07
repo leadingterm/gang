@@ -166,6 +166,21 @@ define_name! {
     WorkerId, "worker id", is_identifier_char
 }
 
+/// Longest allowed instance type, in characters.
+const INSTANCE_TYPE_MAX_LENGTH: usize = 64;
+
+define_name! {
+    /// Provider machine type of a worker instance, such as `r8id.4xlarge`.
+    ///
+    /// Allowed characters: `A-Z`, `a-z`, `0-9`, `-`, `_` and `.`. At most 64 characters.
+    InstanceType, "instance type", is_identifier_char, Some(INSTANCE_TYPE_MAX_LENGTH)
+}
+
+impl InstanceType {
+    /// The instance type of every local-provisioner worker.
+    pub const LOCAL: Self = Self(Cow::Borrowed("local"));
+}
+
 /// Longest allowed fleet name, in characters.
 const FLEET_NAME_MAX_LENGTH: usize = 40;
 

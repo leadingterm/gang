@@ -517,6 +517,7 @@ mod tests {
                 WorkerRegistration {
                     effective_max_inflight: None,
                     instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+                    instance_type: None,
                     fleet: FleetName::try_new(fleet).expect("fleet"),
                     gang_version: CURRENT_VERSION.to_owned(),
                     properties: BTreeMap::new(),

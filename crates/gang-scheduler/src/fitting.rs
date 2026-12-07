@@ -8,7 +8,7 @@ use gang_types::{
     ActionResources, Bytes, FleetCatalog, FleetSet, NetworkRequest, Refusal, property,
 };
 
-use crate::sketch::{ResourceSketch, SketchKey};
+use crate::sketch::{MemoryDemand, ResourceSketch, SketchKey};
 
 /// Immutable original client resource floors extracted at admission time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -81,6 +81,80 @@ pub struct FittedPlan {
     pub cpu_before_memory_fit: u64,
     /// Pre-fit learned reservation exposed when `desired` CPU or memory exceeded `reservation`.
     pub learned_reservation: Option<ActionResources>,
+}
+
+/// A learned or cold-start reservation with the measured memory demand it was shaped from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LearnedReservation {
+    /// Reservation before fitting: measured demand plus headroom, or cold-start defaults.
+    pub(crate) resources: ActionResources,
+    /// Measured memory demand before headroom; zero when unmeasured.
+    pub(crate) memory_demand: MemoryDemand,
+}
+
+/// Narrows an action's `admitted` fleets to those that may hold its learned memory `demand`
+/// (ADR-70): those whose usable memory per instance holds it, and those whose size is not yet
+/// `observed`, whose configured estimate may be low. When none may, every admitted fleet stays.
+/// Learned demand never refuses an action: fitting then clamps it at the largest candidate's
+/// usable ceiling, and only a kill at that ceiling ends the operation.
+#[must_use]
+pub fn fleets_holding(
+    catalog: &FleetCatalog,
+    admitted: FleetSet,
+    demand: MemoryDemand,
+    observed: FleetSet,
+) -> FleetSet {
+    let mut holding = FleetSet::EMPTY;
+    for fleet in admitted {
+        let usable_kb = catalog
+            .fleets()
+            .get(fleet)
+            .and_then(|properties| properties.capacity(property::MEMORY_KB))
+            .unwrap_or(0);
+        if !observed.contains(fleet) || demand.fits(usable_kb) {
+            holding.insert(fleet);
+        }
+    }
+    if holding.is_empty() {
+        admitted
+    } else {
+        holding
+    }
+}
+
+/// The candidates of a live operation among its `admitted` fleets (ADR-70): those whose action
+/// ceilings hold the memory and disk its own escalation reached, when any does, then of those the
+/// fleets that may hold its learned memory `demand` ([`fleets_holding`]). An escalated operation
+/// so keeps its escalation wherever a fleet can hold it.
+#[must_use]
+pub fn candidate_fleets(
+    catalog: &FleetCatalog,
+    admitted: FleetSet,
+    demand: MemoryDemand,
+    observed: FleetSet,
+    escalated: (Bytes, Bytes),
+) -> FleetSet {
+    let (memory, disk) = escalated;
+    let mut holding_escalation = FleetSet::EMPTY;
+    for fleet in admitted {
+        let Some(properties) = catalog.fleets().get(fleet) else {
+            continue;
+        };
+        let holds = |key, bytes: Bytes| {
+            properties
+                .limit(key)
+                .is_some_and(|limit_kb| bytes.get().div_ceil(1024) <= limit_kb)
+        };
+        if holds(property::MEMORY_KB, memory) && holds(property::DISK_KB, disk) {
+            holding_escalation.insert(fleet);
+        }
+    }
+    let base = if holding_escalation.is_empty() {
+        admitted
+    } else {
+        holding_escalation
+    };
+    fleets_holding(catalog, base, demand, observed)
 }
 
 /// Computes the millicore reservation implied by an explicit `cpu_count` and optional
@@ -214,15 +288,20 @@ impl LearnedBounds {
     /// Derives lookup bounds from the current catalog and validated request.
     #[must_use]
     pub(crate) fn for_candidates(catalog: &FleetCatalog, validated: &ValidatedProperties) -> Self {
+        Self::for_admitted(catalog, validated.candidates, validated.floors)
+    }
+
+    /// Derives lookup bounds for an action admitted to `admitted` with `floors`.
+    #[must_use]
+    pub(crate) fn for_admitted(
+        catalog: &FleetCatalog,
+        admitted: FleetSet,
+        floors: ClientFloors,
+    ) -> Self {
         Self {
-            floors: validated.floors,
-            memory_ceiling_kb: largest_eligible_memory_kb(
-                catalog,
-                validated.candidates,
-                validated.floors,
-            ),
-            cpu_ceiling_millicores: validated
-                .candidates
+            floors,
+            memory_ceiling_kb: largest_eligible_memory_kb(catalog, admitted, floors),
+            cpu_ceiling_millicores: admitted
                 .iter()
                 .filter_map(|fleet| catalog.fleets().get(fleet))
                 .filter_map(|fleet| fleet.limit(property::CPU_MILLICORES))
@@ -256,6 +335,7 @@ pub fn lookup_learned_or_cold_start(
             cpu_ceiling_millicores: None,
         },
     )
+    .resources
 }
 
 /// Resolves history using the current eligible ceiling without changing shared measurements.
@@ -268,31 +348,89 @@ pub(crate) fn lookup_bounded_history(
     now_s: u64,
     cold_start: &ColdStartTuning,
     bounds: LearnedBounds,
-) -> ActionResources {
-    let target = target.filter(|s| !s.is_empty());
-    let mnemonic = mnemonic.filter(|s| !s.is_empty());
-    let command = (!command_digest.is_empty()).then_some(command_digest);
+) -> LearnedReservation {
+    lookup_history_keys(
+        sketch,
+        &HistoryKeys::for_request(target, mnemonic, command_digest),
+        now_s,
+        cold_start,
+        bounds,
+    )
+}
 
-    let exact_keys = if let Some(target) = target {
-        [
-            mnemonic.map(|mnemonic| SketchKey::for_attempt(Some(target), Some(mnemonic), "")),
-            Some(SketchKey::for_attempt(Some(target), None, "")),
-        ]
-    } else {
-        [
-            mnemonic.map(|mnemonic| SketchKey::for_attempt(None, Some(mnemonic), "")),
-            command.map(|command| SketchKey::for_attempt(None, None, command)),
-        ]
+/// The exact history keys an action's reservation is learned from, most specific first: the
+/// target with its mnemonic, then the target alone; or, without a target, the mnemonic, then
+/// the command digest. Admission and every refit resolve the same keys, so a refit fits what a
+/// fresh admission would.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryKeys {
+    exact: [Option<SketchKey>; 2],
+}
+
+impl HistoryKeys {
+    /// The keys of a request with these optional `target` and `mnemonic` and `command_digest`.
+    /// Empty strings count as absent.
+    #[must_use]
+    pub fn for_request(target: Option<&str>, mnemonic: Option<&str>, command_digest: &str) -> Self {
+        let target = target.filter(|s| !s.is_empty());
+        let mnemonic = mnemonic.filter(|s| !s.is_empty());
+        let command = (!command_digest.is_empty()).then_some(command_digest);
+        let exact = if let Some(target) = target {
+            [
+                mnemonic.map(|mnemonic| SketchKey::for_attempt(Some(target), Some(mnemonic), "")),
+                Some(SketchKey::for_attempt(Some(target), None, "")),
+            ]
+        } else {
+            [
+                mnemonic.map(|mnemonic| SketchKey::for_attempt(None, Some(mnemonic), "")),
+                command.map(|command| SketchKey::for_attempt(None, None, command)),
+            ]
+        };
+        Self { exact }
+    }
+
+    /// No history: what a profile carries when its keys are unknown.
+    pub const NONE: Self = Self {
+        exact: [None, None],
     };
+
+    /// The most specific key, which identifies the action's own resource history.
+    #[must_use]
+    pub fn key(&self) -> Option<&SketchKey> {
+        self.exact.iter().flatten().next()
+    }
+
+    /// The target and mnemonic whose siblings may lend CPU history, when both are present.
+    fn sibling(&self) -> Option<(&str, &str)> {
+        match &self.exact[0] {
+            Some(SketchKey::Target {
+                target,
+                mnemonic: Some(mnemonic),
+            }) => Some((target, mnemonic)),
+            _ => None,
+        }
+    }
+}
+
+/// Resolves `keys`' history using the current eligible ceiling without changing shared
+/// measurements.
+#[must_use]
+pub(crate) fn lookup_history_keys(
+    sketch: &mut ResourceSketch,
+    keys: &HistoryKeys,
+    now_s: u64,
+    cold_start: &ColdStartTuning,
+    bounds: LearnedBounds,
+) -> LearnedReservation {
     let mut cpu = 0;
     let mut memory_kb = 0;
+    let mut memory_demand = MemoryDemand::default();
     let mut disk_kb = 0;
     let mut has_exact_history = false;
-    for key in exact_keys.into_iter().flatten() {
-        let Some(mut entry) = sketch.lookup(&key, now_s) else {
+    for key in keys.exact.iter().flatten() {
+        let Some(entry) = sketch.lookup(key, now_s) else {
             continue;
         };
-        entry.clamp_memory_ceiling(bounds.memory_ceiling_kb);
         let shaped = sketch.shape(&entry);
         has_exact_history |= !shaped.is_empty();
         if cpu == 0 {
@@ -302,6 +440,7 @@ pub(crate) fn lookup_bounded_history(
             memory_kb = shaped
                 .memory_kb
                 .min(bounds.memory_ceiling_kb.unwrap_or(u64::MAX));
+            memory_demand = shaped.memory_demand;
         }
         if disk_kb == 0 {
             disk_kb = shaped.disk_kb;
@@ -310,7 +449,7 @@ pub(crate) fn lookup_bounded_history(
             break;
         }
     }
-    if !has_exact_history && let (Some(target), Some(mnemonic)) = (target, mnemonic) {
+    if !has_exact_history && let Some((target, mnemonic)) = keys.sibling() {
         cpu = sketch
             .sibling_cpu(target, mnemonic, now_s)
             .unwrap_or(0)
@@ -324,22 +463,25 @@ pub(crate) fn lookup_bounded_history(
         }
     };
     let floors = bounds.floors;
-    ActionResources {
-        cpu_millicores: with_cold_default(
-            cpu,
-            floors.cpu_millicores,
-            u64::from(cold_start.cpu_millicores.get()),
-        ),
-        memory: Bytes::kib(with_cold_default(
-            memory_kb,
-            floors.memory_kb,
-            cold_start.memory.as_units(),
-        )),
-        disk: Bytes::kib(with_cold_default(
-            disk_kb,
-            floors.disk_kb,
-            cold_start.disk.as_units(),
-        )),
+    LearnedReservation {
+        resources: ActionResources {
+            cpu_millicores: with_cold_default(
+                cpu,
+                floors.cpu_millicores,
+                u64::from(cold_start.cpu_millicores.get()),
+            ),
+            memory: Bytes::kib(with_cold_default(
+                memory_kb,
+                floors.memory_kb,
+                cold_start.memory.as_units(),
+            )),
+            disk: Bytes::kib(with_cold_default(
+                disk_kb,
+                floors.disk_kb,
+                cold_start.disk.as_units(),
+            )),
+        },
+        memory_demand,
     }
 }
 
@@ -366,18 +508,22 @@ pub fn fit_reservation(
     let fit_disk_kb =
         clamp_disk_to_largest(catalog, eligible, fit_mem_kb, desired.disk.get() / 1024);
 
-    let cpu_str = (desired.cpu_millicores > 0 || floors.cpu_millicores.is_some())
-        .then(|| desired.cpu_millicores.to_string());
-    let mem_str = (fit_mem_kb > 0 || floors.memory_kb.is_some()).then(|| fit_mem_kb.to_string());
-    let disk_str = (fit_disk_kb > 0 || floors.disk_kb.is_some()).then(|| fit_disk_kb.to_string());
+    let cpu = (desired.cpu_millicores > 0 || floors.cpu_millicores.is_some())
+        .then_some(desired.cpu_millicores);
+    let memory_kb = (fit_mem_kb > 0 || floors.memory_kb.is_some()).then_some(fit_mem_kb);
+    let disk_kb = (fit_disk_kb > 0 || floors.disk_kb.is_some()).then_some(fit_disk_kb);
 
     let fit = catalog
-        .fit(eligible, |key| match key {
-            property::CPU_MILLICORES => cpu_str.as_deref(),
-            property::MEMORY_KB => mem_str.as_deref(),
-            property::DISK_KB => disk_str.as_deref(),
-            _ => selectors.get(key).map(String::as_str),
-        })
+        .fit(
+            eligible,
+            |key| selectors.get(key).map(String::as_str),
+            |key| match key {
+                property::CPU_MILLICORES => cpu,
+                property::MEMORY_KB => memory_kb,
+                property::DISK_KB => disk_kb,
+                _ => None,
+            },
+        )
         .ok_or(Refusal::Combination)?;
 
     let (mut fitted_cpu, mut fitted_mem_kb, mut fitted_disk_kb) = apply_lowered(
@@ -477,7 +623,7 @@ fn clamp_memory_to_largest(catalog: &FleetCatalog, eligible: FleetSet, mem_kb: u
 }
 
 /// Largest effective memory ceiling among candidate fleets satisfying the original floors.
-pub(crate) fn largest_eligible_memory_kb(
+fn largest_eligible_memory_kb(
     catalog: &FleetCatalog,
     candidates: FleetSet,
     floors: ClientFloors,
@@ -738,7 +884,15 @@ mod tests {
                 cpu_ceiling_millicores: None,
             },
         );
-        assert_eq!(learned.memory, Bytes::gib(4));
+        assert_eq!(learned.resources.memory, Bytes::gib(4));
+        assert_eq!(
+            learned.memory_demand,
+            MemoryDemand {
+                kb: 64 * 1024 * 1024,
+                killed: true,
+            },
+            "the measured demand is not bounded by the ceiling"
+        );
         let retained = sketch.lookup(&key, second_half).expect("retained history");
         assert_eq!(retained.current.max_memory_kb, 64 * 1024 * 1024);
         assert_eq!(retained.previous.max_memory_kb, 64 * 1024 * 1024);
@@ -947,7 +1101,7 @@ mod tests {
                 &cold,
                 bounds,
             );
-            assert_eq!(capped.cpu_millicores, 8_000);
+            assert_eq!(capped.resources.cpu_millicores, 8_000);
         }
     }
 
@@ -1109,8 +1263,9 @@ mod tests {
         .expect("catalog");
         let admitted = cat.admit(std::iter::empty()).expect("admitted");
 
-        // Learned memory (40 GiB) exceeds large (32 GiB): clamps to large's physical 32 GiB and
-        // promotes CPU to large's whole 16_000 millicores, preserving cpu_before_memory_fit.
+        // A desired 40 GiB, the headroom overshoot of a measured demand that admission found to
+        // fit, exceeds large (32 GiB): clamps to large's physical 32 GiB and promotes CPU to
+        // large's whole 16_000 millicores, preserving cpu_before_memory_fit.
         let plan = fit_reservation(
             &cat,
             admitted,

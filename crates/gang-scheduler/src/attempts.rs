@@ -28,7 +28,6 @@ use crate::escalation::{
     EscalationDecision, EscalationFailure, EscalationInput, KillCause, KillResource, classify_kill,
     evaluate_escalation,
 };
-use crate::fitting;
 use crate::operations::{Now, OperationKey, OperationStage, Operations, Slab};
 use crate::placement::PlacedAssignment;
 use crate::qos::PriorityTier;
@@ -953,11 +952,11 @@ impl Attempts {
         let _ = workers.on_attempt_executed(worker, reservation, tier, guaranteed, assign_seq);
 
         let snapshot = if !preempted && owns_operation {
-            operation_exec_snapshot(operations, operation, report.profile.history_key.as_ref())
+            operation_exec_snapshot(operations, operation, report.profile.history.key())
         } else {
             None
         };
-        let Some((sketch_key, action_name, candidates, retry_counts)) = snapshot else {
+        let Some((sketch_key, action_name, retry_counts)) = snapshot else {
             if !preempted {
                 self.detach_operation(key, operation);
             }
@@ -968,14 +967,7 @@ impl Attempts {
             };
         };
 
-        let classified_kill = observe_execution(
-            sketch,
-            sketch_key,
-            report,
-            reservation,
-            capacity,
-            candidates,
-        );
+        let classified_kill = observe_execution(sketch, sketch_key, report, reservation);
 
         if report.deadline_exceeded {
             self.detach_operation(key, operation);
@@ -995,6 +987,9 @@ impl Attempts {
             KillResource::Memory => usage_kib(report.usage.peak_memory),
             KillResource::Disk => usage_kib(report.usage.peak_disk),
         };
+        let pin = operations
+            .get(operation)
+            .and_then(|op| op.environment.as_ref());
         let input = EscalationInput {
             action: &action_name,
             cause,
@@ -1002,7 +997,7 @@ impl Attempts {
             current_reservation: reservation,
             cpu_before_memory_fit: report.profile.cpu_before_memory_fit,
             floors: report.profile.floors,
-            candidates,
+            candidates: report.profile.admitted(capacity.current(), pin, workers),
             retry_counts,
         };
         let escalation = apply_escalation(
@@ -1137,7 +1132,7 @@ impl Attempts {
                 &attempt,
                 required,
                 report.profile,
-                (actions, capacity, report.now),
+                (actions, capacity, workers, report.now),
                 operations,
                 queue,
             ),
@@ -1530,12 +1525,7 @@ fn operation_exec_snapshot(
     operations: &Operations,
     operation: OperationKey,
     history_key: Option<&SketchKey>,
-) -> Option<(
-    SketchKey,
-    OperationName,
-    gang_types::FleetSet,
-    crate::operations::RetryCounts,
-)> {
+) -> Option<(SketchKey, OperationName, crate::operations::RetryCounts)> {
     let op = operations
         .get(operation)
         .filter(|op| op.stage == OperationStage::Running)?;
@@ -1548,7 +1538,6 @@ fn operation_exec_snapshot(
             )
         }),
         op.name.clone(),
-        op.candidates,
         op.retry_counts,
     ))
 }
@@ -1584,25 +1573,13 @@ fn observe_execution(
     sketch_key: SketchKey,
     report: &ExecutedReport<'_>,
     reservation: ActionResources,
-    capacity: &CapacityCatalog,
-    candidates: gang_types::FleetSet,
 ) -> Option<KillCause> {
     let cause = classify_kill(
         report.kill,
         report.usage.oom_kills,
         report.side_channel_memory_failure,
     );
-    let memory_ceiling_kb =
-        fitting::largest_eligible_memory_kb(capacity.current(), candidates, report.profile.floors)
-            .unwrap_or(0);
-    record_executed_observation(
-        sketch,
-        sketch_key,
-        report,
-        reservation,
-        cause,
-        memory_ceiling_kb,
-    );
+    record_executed_observation(sketch, sketch_key, report, reservation, cause);
     cause
 }
 
@@ -1650,16 +1627,10 @@ fn record_executed_observation(
     report: &ExecutedReport<'_>,
     reservation: ActionResources,
     classified_kill: Option<KillCause>,
-    memory_ceiling_kb: u64,
 ) {
-    let peak_memory_kb =
-        usage_kib(report.usage.peak_memory).map(|peak| peak.min(memory_ceiling_kb));
+    let peak_memory_kb = usage_kib(report.usage.peak_memory);
     let peak_disk_kb = usage_kib(report.usage.peak_disk);
-    let reserved_mem_kb = reservation
-        .memory
-        .get()
-        .div_ceil(1024)
-        .min(memory_ceiling_kb);
+    let reserved_mem_kb = reservation.memory.get().div_ceil(1024);
     let reserved_disk_kb = reservation.disk.get().div_ceil(1024);
     let killed_peak_memory_kb = classified_kill
         .filter(|k| k.resource() == KillResource::Memory)
@@ -1668,7 +1639,7 @@ fn record_executed_observation(
         .filter(|k| k.resource() == KillResource::Disk)
         .map(|_| peak_disk_kb.unwrap_or(reserved_disk_kb));
 
-    sketch.observe_with_memory_ceiling(
+    sketch.observe(
         sketch_key,
         &Observation {
             peak_memory_kb: peak_memory_kb.unwrap_or(0),
@@ -1679,7 +1650,6 @@ fn record_executed_observation(
             killed: classified_kill.is_some(),
             now_s: report.now.wall.as_unix_millis() / 1000,
         },
-        memory_ceiling_kb,
     );
 }
 
@@ -1704,9 +1674,11 @@ fn apply_escalation(
                     KillResource::Memory => {
                         op.retry_counts.memory_steps =
                             op.retry_counts.memory_steps.saturating_add(1);
+                        op.escalated_memory = next_reservation.memory;
                     }
                     KillResource::Disk => {
                         op.retry_counts.disk_steps = op.retry_counts.disk_steps.saturating_add(1);
+                        op.escalated_disk = next_reservation.disk;
                     }
                 }
             }
@@ -1728,7 +1700,7 @@ fn scratch_completion(
     attempt: &Attempt,
     required: NonZeroBytes,
     profile: &ActionProfile,
-    (actions, capacity, now): (&ActionsConfig, &CapacityCatalog, Now),
+    (actions, capacity, workers, now): (&ActionsConfig, &CapacityCatalog, &WorkerRegistry, Now),
     operations: &mut Operations,
     queue: &mut OperationQueue,
 ) -> CompletedOutcome {
@@ -1742,7 +1714,7 @@ fn scratch_completion(
         current_reservation: attempt.reservation,
         cpu_before_memory_fit: profile.cpu_before_memory_fit,
         floors: profile.floors,
-        candidates: op.candidates,
+        candidates: profile.admitted(capacity.current(), op.environment.as_ref(), workers),
         retry_counts: op.retry_counts,
     };
     apply_scratch_escalation(
@@ -1940,6 +1912,7 @@ mod tests {
             WorkerRegistration {
                 effective_max_inflight: None,
                 instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+                instance_type: None,
                 fleet: FleetName::try_new("build-x86").expect("fleet"),
                 gang_version: "0.3.9".to_owned(),
                 properties: BTreeMap::new(),
@@ -1994,16 +1967,17 @@ mod tests {
             panic!("insert");
         };
         let profile = ActionProfile {
-            history_key: Some(SketchKey::for_attempt(
+            history: crate::fitting::HistoryKeys::for_request(
                 Some("//pkg:target"),
                 Some("Rustc"),
                 "cmd",
-            )),
+            ),
             floors: ClientFloors::default(),
-            desired_reservation: reservation,
+            requested: reservation,
             cpu_before_memory_fit: reservation.cpu_millicores,
             fitted_fleet: 0,
-            capacity_revision: 0,
+            matching: gang_types::FleetSet::try_from_indices([0]).expect("matching"),
+            memory_demand: crate::sketch::MemoryDemand::default(),
         };
         (key, profile)
     }
@@ -2124,7 +2098,7 @@ mod tests {
 
     fn setup_env() -> TestEnv {
         let cat = catalog();
-        let cap = CapacityCatalog::new(cat.clone());
+        let cap = CapacityCatalog::new(cat.clone(), Percent::from_percent(90));
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
         let worker = register_worker(&mut workers, "i-1", 2);
         let (durations, rates) = estimators();
@@ -2942,7 +2916,7 @@ mod tests {
     #[test]
     fn oom_escalation_requeues_while_old_attempt_holds_disk_until_completed() {
         let cat = catalog();
-        let cap = CapacityCatalog::new(cat.clone());
+        let cap = CapacityCatalog::new(cat.clone(), Percent::from_percent(90));
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("registry");
         let w1 = register_worker(&mut workers, "i-1", 1);
         let w2 = register_worker(&mut workers, "i-2", 2);

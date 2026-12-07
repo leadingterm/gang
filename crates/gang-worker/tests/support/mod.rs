@@ -91,6 +91,7 @@ pub fn fleet_member(
         name: FleetName::try_new(name).expect("test fleet name is valid"),
         isa: Isa::X86_64,
         action_environment: "host:test".parse().expect("test identity is valid"),
+        instance_types: [].into(),
         actions: FleetActionPolicy::default(),
         instances: InstanceBounds::up_to(NonZeroU32::MIN.saturating_add(3)),
         vcpus_per_instance: NonZeroU32::new(vcpus).expect("test fleets have vCPUs"),
@@ -456,6 +457,7 @@ impl Harness {
         });
         let identity = InstanceIdentity {
             instance: InstanceId::try_new("i-0abc123").expect("instance id is valid"),
+            instance_type: gang_types::InstanceType::LOCAL,
             fleet: FleetName::try_new("example-fleet").expect("test fleet name is valid"),
             isa,
         };

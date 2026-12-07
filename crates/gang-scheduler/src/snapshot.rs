@@ -50,7 +50,7 @@ pub fn fill_snapshot(
     into.source_rates_at = now.tick;
     rates.snapshot_into(&mut into.source_rates);
     cordons.snapshot_into(&mut into.cordons);
-    capacity.fleet_capacity(&mut into.fleet_capacity);
+    capacity.observed_capacity(&mut into.observed_capacity);
 
     fill_workers(workers, queue, operations, now.tick, &mut into.workers);
 
@@ -245,8 +245,8 @@ mod tests {
     use gang_spi::WorkerCacheStats;
     use gang_types::{
         ActionResources, AttemptId, Bytes, Digest, FleetActionPolicy, FleetCatalog, FleetName,
-        FleetProperties, FleetSet, InstanceId, Isa, Mnemonic, OperationName, Resources, SourceId,
-        TargetLabel,
+        FleetProperties, FleetSet, InstanceId, Isa, Mnemonic, OperationName, Percent, Resources,
+        SourceId, TargetLabel,
     };
 
     use super::*;
@@ -295,6 +295,7 @@ mod tests {
                 WorkerRegistration {
                     effective_max_inflight: None,
                     instance: Arc::new(InstanceId::try_new(instance).expect("instance")),
+                    instance_type: None,
                     fleet: FleetName::try_new(fleet).expect("fleet"),
                     gang_version: "0.3.9".to_owned(),
                     properties: BTreeMap::new(),
@@ -376,7 +377,7 @@ mod tests {
         let cat = catalog();
         let mut workers = WorkerRegistry::from_catalog(&cat).expect("workers");
         let mut cordons = CordonRegistry::from_catalog(&cat).expect("cordons");
-        let mut capacity = CapacityCatalog::new(cat.clone());
+        let mut capacity = CapacityCatalog::new(cat.clone(), Percent::from_percent(90));
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(cat.len()).expect("queue");
         let mut attempts = Attempts::new();
@@ -441,7 +442,9 @@ mod tests {
         assert_eq!(snap.source_rates.len(), 1);
         assert_eq!(snap.cordons.len(), 1);
         assert_eq!(snap.cordons[0].instance.as_ref(), &inst_z);
-        assert_eq!(snap.fleet_capacity[0].capacity.memory, Bytes::gib(30));
+        assert_eq!(snap.observed_capacity.len(), 1);
+        assert_eq!(snap.observed_capacity[0].fleet, 0);
+        assert_eq!(snap.observed_capacity[0].capacity.memory, Bytes::gib(30));
         assert_eq!(snap.workers.len(), 2);
         assert!(snap.workers[0].id < snap.workers[1].id);
         assert_eq!(snap.workers[0].running_actions, 1);

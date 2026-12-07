@@ -795,6 +795,17 @@ pub struct Observation {
     pub now_s: u64,
 }
 
+/// What an in-flight observation did to its history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inflight {
+    /// The history could not keep the key.
+    Dropped,
+    /// Recorded without raising the live peaks the shape is built from.
+    Unchanged,
+    /// Recorded and raised a live peak, so the shape may have changed.
+    Raised,
+}
+
 /// A reservation shaped from an [`Entry`]. Zero indicates an unstated dimension.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shaped {
@@ -802,6 +813,8 @@ pub struct Shaped {
     pub cpu_count: u64,
     /// Memory reservation in `KiB`.
     pub memory_kb: u64,
+    /// Measured memory demand before reservation headroom.
+    pub memory_demand: MemoryDemand,
     /// Disk reservation in `KiB`.
     pub disk_kb: u64,
     /// Optional matched size class name.
@@ -813,6 +826,28 @@ impl Shaped {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.cpu_count == 0 && self.memory_kb == 0 && self.disk_kb == 0
+    }
+}
+
+/// Measured memory demand of an action family before reservation headroom.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryDemand {
+    /// The largest of the capped p95 peak, the kill floor peak and the live peak, in `KiB`.
+    pub kb: u64,
+    /// Whether the kill floor sets [`Self::kb`]: the family was killed there, so it needs more.
+    pub killed: bool,
+}
+
+impl MemoryDemand {
+    /// Whether `usable_kb` of memory per instance holds this demand. A kill peak is a lower
+    /// bound, so it fits only strictly below the usable memory.
+    #[must_use]
+    pub const fn fits(self, usable_kb: u64) -> bool {
+        if self.killed {
+            self.kb < usable_kb
+        } else {
+            self.kb <= usable_kb
+        }
     }
 }
 
@@ -993,7 +1028,6 @@ pub struct ResourceSketch {
     policy: Policy,
     window: Duration,
     budget: Budget,
-    memory_ceiling_kb: Option<u64>,
 }
 
 impl std::fmt::Debug for ResourceSketch {
@@ -1082,26 +1116,6 @@ impl ResourceSketch {
             policy,
             window,
             budget,
-            memory_ceiling_kb: None,
-        }
-    }
-
-    /// Applies the current catalog ceiling to retained history and all future insertions.
-    pub(crate) fn set_memory_ceiling(&mut self, ceiling_kb: Option<u64>) {
-        let previous = self.memory_ceiling_kb;
-        self.memory_ceiling_kb = ceiling_kb;
-        let Some(ceiling) = ceiling_kb else {
-            return;
-        };
-        if previous.is_some_and(|previous| previous <= ceiling) {
-            return;
-        }
-        for inner in &mut self.shards {
-            for family in &mut inner.families {
-                for slot in family.slots.iter_mut().flatten() {
-                    slot.value.clamp_memory_ceiling(Some(ceiling));
-                }
-            }
         }
     }
 
@@ -1157,35 +1171,46 @@ impl ResourceSketch {
     /// is recorded on its second sighting or on a kill. Target observations remain scoped to
     /// their target, including resource-kill floors. Returns whether a sample was recorded.
     pub fn observe(&mut self, key: SketchKey, observation: &Observation) -> bool {
-        self.record(key, observation, None)
+        let candidate = observation
+            .cpu_millicores
+            .is_some_and(|cpu| cpu > 0)
+            .then(|| key.clone());
+        let recorded = self.record_key(key, observation);
+        if recorded && let Some(candidate) = candidate {
+            self.index_sibling(&candidate);
+        }
+        recorded
     }
 
-    /// Records a transient lower bound without counting a completed sample.
+    /// Records a transient lower bound without counting a completed sample, reporting whether it
+    /// raised the live peaks the history's shape is built from.
     pub fn observe_inflight(
         &mut self,
         key: SketchKey,
         cpu_millicores: Option<u64>,
         memory_kb: Option<u64>,
         now_s: u64,
-    ) -> bool {
+    ) -> Inflight {
         let cpu_millicores = cpu_millicores.unwrap_or(0);
         let memory_kb = memory_kb.unwrap_or(0);
-        let memory_kb = self
-            .memory_ceiling_kb
-            .map_or(memory_kb, |ceiling| memory_kb.min(ceiling));
         let window_s = self.window_s();
         let family = key.family();
         let inner = self.shard_mut(&key);
         let map = &mut inner.families[family.index()];
         if let Some(entry) = map.get_mut(&key) {
             entry.settle(now_s, window_s);
+            let before = (entry.live_cpu_millicores, entry.live_memory_kb);
             if entry.current.cpu.total() == 0 && entry.previous.cpu.total() == 0 {
                 entry.live_cpu_millicores = entry.live_cpu_millicores.max(cpu_millicores);
             }
             entry.live_memory_kb = entry.live_memory_kb.max(memory_kb);
             entry.live_seen_s = entry.live_seen_s.max(now_s);
             entry.last_seen_s = entry.last_seen_s.max(now_s);
-            return true;
+            return if before == (entry.live_cpu_millicores, entry.live_memory_kb) {
+                Inflight::Unchanged
+            } else {
+                Inflight::Raised
+            };
         }
         let entry = Entry {
             live_cpu_millicores: cpu_millicores,
@@ -1194,33 +1219,11 @@ impl ResourceSketch {
             last_seen_s: now_s,
             ..Entry::default()
         };
-        inner.insert(key, entry)
-    }
-
-    pub(crate) fn observe_with_memory_ceiling(
-        &mut self,
-        key: SketchKey,
-        observation: &Observation,
-        memory_ceiling_kb: u64,
-    ) -> bool {
-        self.record(key, observation, Some(memory_ceiling_kb))
-    }
-
-    fn record(
-        &mut self,
-        key: SketchKey,
-        observation: &Observation,
-        memory_ceiling_kb: Option<u64>,
-    ) -> bool {
-        let candidate = observation
-            .cpu_millicores
-            .is_some_and(|cpu| cpu > 0)
-            .then(|| key.clone());
-        let recorded = self.record_key(key, observation, memory_ceiling_kb);
-        if recorded && let Some(candidate) = candidate {
-            self.index_sibling(&candidate);
+        if inner.insert(key, entry) {
+            Inflight::Raised
+        } else {
+            Inflight::Dropped
         }
-        recorded
     }
 
     fn index_sibling(&mut self, key: &SketchKey) {
@@ -1287,16 +1290,7 @@ impl ResourceSketch {
         None
     }
 
-    fn record_key(
-        &mut self,
-        key: SketchKey,
-        observation: &Observation,
-        memory_ceiling_kb: Option<u64>,
-    ) -> bool {
-        let memory_ceiling_kb = match (memory_ceiling_kb, self.memory_ceiling_kb) {
-            (Some(observed), Some(catalog)) => Some(observed.min(catalog)),
-            (observed, catalog) => observed.or(catalog),
-        };
+    fn record_key(&mut self, key: SketchKey, observation: &Observation) -> bool {
         let family = key.family();
         let window_s = self.window_s();
         let inner = self.shard_mut(&key);
@@ -1314,17 +1308,16 @@ impl ResourceSketch {
         inner.samples[family.index()] += 1;
         let map = &mut inner.families[family.index()];
         if let Some(entry) = map.get_mut(&key) {
-            entry.record_with_memory_ceiling(observation, window_s, memory_ceiling_kb);
+            entry.record(observation, window_s);
             return true;
         }
         let mut entry = Entry::default();
-        entry.record_with_memory_ceiling(observation, window_s, memory_ceiling_kb);
+        entry.record(observation, window_s);
         inner.insert(key, entry)
     }
 
     /// Inserts a seeded entry when `key` has no existing entry.
-    pub fn seed(&mut self, key: SketchKey, mut entry: Entry) -> bool {
-        entry.clamp_memory_ceiling(self.memory_ceiling_kb);
+    pub fn seed(&mut self, key: SketchKey, entry: Entry) -> bool {
         let family = key.family();
         let inner = self.shard_mut(&key);
         if inner.families[family.index()].contains(&key) {
@@ -1367,11 +1360,7 @@ impl ResourceSketch {
     /// Shapes a reservation from `entry` using this sketch's [`Policy`].
     #[must_use]
     pub fn shape(&self, entry: &Entry) -> Shaped {
-        let mut shaped = shape(&self.policy, entry);
-        if let Some(ceiling) = self.memory_ceiling_kb {
-            shaped.memory_kb = shaped.memory_kb.min(ceiling);
-        }
-        shaped
+        shape(&self.policy, entry)
     }
 
     /// Returns aggregate occupancy, capacity, sample, and eviction counters.
@@ -1514,8 +1503,7 @@ impl ResourceSketch {
         }
         let cutoff = now_s.saturating_sub(self.window_s());
         let mut loaded = 0_usize;
-        for (key, mut entry) in snapshot.entries {
-            entry.clamp_memory_ceiling(self.memory_ceiling_kb);
+        for (key, entry) in snapshot.entries {
             if !entry.seeded && entry.last_seen_s < cutoff {
                 continue;
             }
@@ -1588,27 +1576,6 @@ impl Entry {
                 .percentile_midpoint_with(previous, percentile),
             max,
         )
-    }
-
-    fn record_with_memory_ceiling(
-        &mut self,
-        observation: &Observation,
-        window_s: u64,
-        memory_ceiling_kb: Option<u64>,
-    ) {
-        self.record(observation, window_s);
-        self.clamp_memory_ceiling(memory_ceiling_kb);
-    }
-
-    /// Bounds both half-window maxima and the memory kill floor without altering raw histograms.
-    pub(crate) fn clamp_memory_ceiling(&mut self, memory_ceiling_kb: Option<u64>) {
-        if let Some(ceiling) = memory_ceiling_kb {
-            self.live_memory_kb = self.live_memory_kb.min(ceiling);
-            // Histogram percentiles are bounded by these exact maxima.
-            self.current.max_memory_kb = self.current.max_memory_kb.min(ceiling);
-            self.previous.max_memory_kb = self.previous.max_memory_kb.min(ceiling);
-            self.killed_peak_memory_kb = self.killed_peak_memory_kb.min(ceiling);
-        }
     }
 
     /// Maximum peak memory in `KiB` across both half-windows.
@@ -1796,13 +1763,13 @@ fn smallest_dominating_class(
 
 fn shape(policy: &Policy, entry: &Entry) -> Shaped {
     let headroom = policy.headroom_percent;
-    let mut memory_kb = with_headroom(
-        percentile_capped(entry.memory_p95_upper(), entry.max_memory_kb()),
-        headroom,
-    );
-    memory_kb = memory_kb
-        .max(with_headroom(entry.killed_peak_memory_kb, headroom))
-        .max(with_headroom(entry.live_memory_kb, headroom));
+    let measured_kb = percentile_capped(entry.memory_p95_upper(), entry.max_memory_kb())
+        .max(entry.live_memory_kb);
+    let measured_demand = MemoryDemand {
+        kb: measured_kb.max(entry.killed_peak_memory_kb),
+        killed: entry.killed_peak_memory_kb > 0 && entry.killed_peak_memory_kb >= measured_kb,
+    };
+    let mut memory_kb = with_headroom(measured_demand.kb, headroom);
     let mut cpu = with_headroom(
         entry.completed_cpu_at(entry.period, policy.cpu_reservation_percentile),
         headroom,
@@ -1861,6 +1828,11 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
     Shaped {
         cpu_count: if policy.reserve_cpu { cpu } else { 0 },
         memory_kb: if policy.reserve_memory { memory_kb } else { 0 },
+        memory_demand: if policy.reserve_memory {
+            measured_demand
+        } else {
+            MemoryDemand::default()
+        },
         disk_kb: if policy.reserve_disk { disk_kb } else { 0 },
         class,
     }
@@ -2137,6 +2109,25 @@ fn encode_entry(out: &mut Vec<u8>, key: &SketchKey, entry: &Entry) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_kill_peak_fits_only_strictly_below_the_usable_memory() {
+        let measured = MemoryDemand {
+            kb: 60,
+            killed: false,
+        };
+        assert!(
+            measured.fits(60),
+            "a measured peak equal to the capacity ran there"
+        );
+        assert!(!measured.fits(59));
+        let killed = MemoryDemand {
+            kb: 60,
+            killed: true,
+        };
+        assert!(!killed.fits(60), "killed at the capacity: it needs more");
+        assert!(killed.fits(61));
+    }
+
     fn policy(headroom_percent: u64, percentile: u8, classes: Vec<SizeClass>) -> Policy {
         Policy {
             headroom_percent,
@@ -2166,7 +2157,10 @@ mod tests {
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:heavy"), Some("Rustc"), "");
-        assert!(sketch.observe_inflight(key.clone(), Some(4_000), Some(2_000), 10));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(4_000), Some(2_000), 10),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 10).expect("live entry");
         assert_eq!(entry.samples, 0);
         assert_eq!(entry.memory_samples(), 0);
@@ -2190,7 +2184,10 @@ mod tests {
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:burst"), Some("Rustc"), "");
-        assert!(sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 10));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 10),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 10).expect("cold entry");
         let cold = sketch.shape(&entry);
         assert_eq!(cold.cpu_count, 18_000);
@@ -2208,7 +2205,10 @@ mod tests {
         let completed = sketch.shape(&entry);
         assert_eq!(completed.cpu_count, 3_000);
         assert_eq!(completed.memory_kb, 6_000);
-        assert!(sketch.observe_inflight(key.clone(), Some(15_000), Some(7_000), 12));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(15_000), Some(7_000), 12),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 12).expect("running entry");
         let running = sketch.shape(&entry);
         assert_eq!(running.cpu_count, 3_000);
@@ -2242,7 +2242,10 @@ mod tests {
                 ..Observation::default()
             }
         ));
-        assert!(sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 55));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 55),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 55).expect("rotated");
         assert_eq!(sketch.shape(&entry).cpu_count, 3_000);
         let bytes = sketch.encode_snapshot(55);
@@ -2254,7 +2257,10 @@ mod tests {
             1,
         );
         assert_eq!(restored.load(decoded, 55), Ok(1));
-        assert!(restored.observe_inflight(key.clone(), Some(15_000), Some(4_000), 56));
+        assert_ne!(
+            restored.observe_inflight(key.clone(), Some(15_000), Some(4_000), 56),
+            Inflight::Dropped
+        );
         let entry = restored.lookup(&key, 56).expect("restored");
         assert_eq!(restored.shape(&entry).cpu_count, 3_000);
         assert_eq!(restored.shape(&entry).memory_kb, 4_800);
@@ -2276,8 +2282,14 @@ mod tests {
                 ..Entry::default()
             }
         ));
-        assert!(sketch.observe_inflight(key.clone(), Some(4_000), None, 10));
-        assert!(sketch.observe_inflight(key.clone(), Some(1_000), None, 111));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(4_000), None, 10),
+            Inflight::Dropped
+        );
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(1_000), None, 111),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 111).expect("seeded entry");
         assert_eq!(entry.live_cpu_millicores, 1_000);
     }
@@ -2297,7 +2309,10 @@ mod tests {
             1,
         );
         let key = SketchKey::for_attempt(Some("//pkg:heavy"), Some("Rustc"), "");
-        assert!(sketch.observe_inflight(key.clone(), Some(4_000), Some(2_000), 10));
+        assert_ne!(
+            sketch.observe_inflight(key.clone(), Some(4_000), Some(2_000), 10),
+            Inflight::Dropped
+        );
         let entry = sketch.lookup(&key, 10).expect("entry");
         let shaped = sketch.shape(&entry);
         assert!(shaped.cpu_count >= 4_000);
@@ -2708,40 +2723,6 @@ mod tests {
     }
 
     #[test]
-    fn recording_bounds_history_retained_from_a_larger_fleet() {
-        let mut sketch = ResourceSketch::with_shards(
-            policy(20, 50, vec![]),
-            small_budget(),
-            Duration::from_hours(24),
-            1,
-        );
-        let key = SketchKey::for_attempt(Some("//a:huge_test"), Some("TestRunner"), "");
-        sketch.observe(
-            key.clone(),
-            &Observation {
-                peak_memory_kb: 122 * 1024 * 1024,
-                killed_peak_memory_kb: Some(122 * 1024 * 1024),
-                killed: true,
-                now_s: 43_201,
-                ..Observation::default()
-            },
-        );
-        sketch.observe_with_memory_ceiling(
-            key.clone(),
-            &Observation {
-                peak_memory_kb: 60 * 1024 * 1024,
-                now_s: 86_401,
-                ..Observation::default()
-            },
-            60 * 1024 * 1024,
-        );
-        let entry = sketch.lookup(&key, 86_401).expect("entry");
-        assert_eq!(entry.max_memory_kb(), 60 * 1024 * 1024);
-        assert_eq!(entry.previous.max_memory_kb, 60 * 1024 * 1024);
-        assert_eq!(entry.killed_peak_memory_kb, 60 * 1024 * 1024);
-    }
-
-    #[test]
     fn snapshot_encode_decode_preserves_bytes_and_lru_order() {
         let mut sketch = ResourceSketch::with_shards(
             policy(20, 50, vec![]),
@@ -2768,12 +2749,15 @@ mod tests {
                 .is_some()
         );
 
-        assert!(sketch.observe_inflight(
-            SketchKey::for_attempt(Some("a"), Some("cc"), ""),
-            Some(4_000),
-            Some(2_000),
-            105,
-        ));
+        assert_ne!(
+            sketch.observe_inflight(
+                SketchKey::for_attempt(Some("a"), Some("cc"), ""),
+                Some(4_000),
+                Some(2_000),
+                105,
+            ),
+            Inflight::Dropped
+        );
         let snapshot = sketch.snapshot(105);
         let bytes = sketch.encode_snapshot(105);
         assert_eq!(Snapshot::decode(&bytes, usize::MAX), Ok(snapshot));

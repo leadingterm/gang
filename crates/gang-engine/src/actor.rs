@@ -26,16 +26,16 @@ use gang_reapi::google::rpc::Code as RpcCode;
 use gang_reapi::leadingterm::gang::worker::v1 as proto;
 use gang_reapi::leadingterm::gang::worker::v1::controller_message::Kind as ControllerKind;
 use gang_scheduler::{
-    AdmissionError, AdmissionRequest, AdmitError, AttemptKey, CapacityError, Census,
-    CompletedObservation, CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit,
-    HandOffError, KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason,
-    Scheduler, SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
+    AdmissionError, AdmissionRequest, AdmitError, AttemptKey, Census, CompletedObservation,
+    CompletionStatus, CordonError, Effect, Effects, ExecuteError, GateAudit, HandOffError,
+    KillReason, Now, OperationKey, OperationUpdate, RegisterError, RehomeReason, Scheduler,
+    SketchError, WorkerCompleted, WorkerEvent, WorkerKey, WorkerRegistration,
 };
 use gang_spi::{
     ActionsView, AttemptAttribution, AttemptOutcome, ControllerDrain, Executed as ObservedExecuted,
-    ExecutionTimes, Fence, FleetResourceCapacity, InputHydration, LearnedHistory, LeaseEpoch,
-    ListingLimits, Observation, ObservationSink, OperationAttribution, Origin, Phase, PortError,
-    RecordVersion, Rejection, SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval,
+    ExecutionTimes, Fence, InputHydration, LearnedHistory, LeaseEpoch, ListingLimits, Observation,
+    ObservationSink, OperationAttribution, Origin, Phase, PortError, RecordVersion, Rejection,
+    SchedulerSnapshot, WorkerEvacuation, WorkerRetirementApproval,
 };
 use gang_types::{
     ActionResources, AttemptId, Bytes, CpuWeight, Digest, Ec2InstanceArn, FleetProperties,
@@ -45,6 +45,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::capacity_mismatch::CapacityMismatchGauge;
 use crate::controller::LearnedSlot;
 use crate::handoff::HandOff;
 use crate::queue_metrics::{QueueMetrics, SAMPLE_INTERVAL};
@@ -476,18 +477,6 @@ pub enum ControlMsg {
         /// Reply channel reporting success or [`SketchError`].
         reply: oneshot::Sender<Result<(), SketchError>>,
     },
-    /// Replace peer-local physical capacity observations.
-    SetPeerCapacity {
-        /// Peer observations by fleet index.
-        observations: Vec<FleetResourceCapacity>,
-        /// Reply channel reporting whether effective capacity changed or [`CapacityError`].
-        reply: oneshot::Sender<Result<bool, CapacityError>>,
-    },
-    /// Recompute local observed fleet physical capacities from connected workers.
-    RefreshLocalCapacity {
-        /// Reply channel reporting whether effective capacity changed.
-        reply: oneshot::Sender<bool>,
-    },
     /// Cooperatively stop the actor and retain [`gang_scheduler::Learned`] in [`LearnedSlot`].
     Shutdown {
         /// Reply channel signalled after learned state is retained and channels are closed.
@@ -747,6 +736,7 @@ struct ControllerActor<C> {
     headroom_age: Gauge<f64>,
     pending_actions: Gauge<u64>,
     pending_count_revision: Option<u64>,
+    capacity_mismatch: CapacityMismatchGauge,
     backfill_assignments: Counter<u64>,
     backfill_preemptions: Counter<u64>,
     backfill_fence_refused: Counter<u64>,
@@ -813,6 +803,7 @@ impl<C: Clock> ControllerActor<C> {
                 .iter()
                 .map(FleetProperties::name),
         );
+        let capacity_mismatch = CapacityMismatchGauge::register(&meter, scheduler.capacity());
         let actions = &scheduler.policy().actions;
         let terminal_operations = RetainedOperations::new(
             actions.retained_operations_memory_budget.get().as_usize(),
@@ -856,6 +847,7 @@ impl<C: Clock> ControllerActor<C> {
                 .with_description("Queued actions by last placement reason and priority tier")
                 .build(),
             pending_count_revision: None,
+            capacity_mismatch,
             backfill_assignments: meter
                 .u64_counter("gang.scheduler.backfill.assignments")
                 .build(),
@@ -1096,17 +1088,6 @@ impl<C: Clock> ControllerActor<C> {
             } => {
                 let res = self.scheduler.restore_learned_history(wall, &records);
                 let _ = reply.send(res);
-            }
-            ControlMsg::SetPeerCapacity {
-                observations,
-                reply,
-            } => {
-                let res = self.scheduler.set_peer_capacity_observations(observations);
-                let _ = reply.send(res);
-            }
-            ControlMsg::RefreshLocalCapacity { reply } => {
-                let changed = self.scheduler.refresh_local_capacity_observations();
-                let _ = reply.send(changed);
             }
             ControlMsg::Shutdown { reply } => {
                 self.shutdown_reply = Some(reply);
@@ -1848,6 +1829,7 @@ impl<C: Clock> ControllerActor<C> {
                 );
             }
         }
+        self.capacity_mismatch.publish(self.scheduler.capacity());
         let mut changed = false;
         for (tier, events) in self.scheduler.take_headroom_events() {
             for (result, count) in events.counts() {
@@ -2644,6 +2626,7 @@ mod tests {
         WorkerRegistration {
             effective_max_inflight: None,
             instance: Arc::new(instance),
+            instance_type: None,
             fleet: FleetName::try_new("small").expect("fleet"),
             gang_version: actor.scheduler.policy().expected_gang_version.clone(),
             properties: BTreeMap::new(),

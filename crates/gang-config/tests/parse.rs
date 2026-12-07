@@ -3847,6 +3847,7 @@ fn hand_member(
         idle_timeout: Duration::from_secs(15),
         max_drain_wait: Duration::from_mins(1),
         boot_grace: Duration::from_secs(30),
+        instance_types: [].into(),
         actions: FleetActionPolicy::default(),
     };
     Ok(FleetMember {
@@ -4782,6 +4783,7 @@ fn omitted_scaling_uses_all_defaults() -> Result<(), Box<dyn Error>> {
     assert_eq!(scaling.scale_in_waterline_percent.get(), 70);
     assert_eq!(scaling.scale_in_dwell.get(), Duration::from_mins(5));
     assert_eq!(scaling.max_cordons, 1);
+    assert_eq!(scaling.capacity_mismatch_percent.get(), 90);
     assert_eq!(scaling, gang_config::ScalingConfig::default());
     Ok(())
 }
@@ -4792,7 +4794,7 @@ fn scaling_values_survive_resolution_and_round_trip() -> Result<(), Box<dyn Erro
         "{}\n[scaling]\npayback_percent = 125\nload_half_life = \"1500ms\"\n\
          source_idle = \"2500ms\"\nmax_sources = 73\nunknown_action_duration = \"1750ms\"\n\
          readiness_prior = \"15m\"\nscale_in_waterline_percent = 65\n\
-         scale_in_dwell = \"3500ms\"\nmax_cordons = 7\n",
+         scale_in_dwell = \"3500ms\"\nmax_cordons = 7\ncapacity_mismatch_percent = 85\n",
         Sections::VALID.text()
     );
     let document = Document::<Plugins>::parse(&text)?;
@@ -4809,6 +4811,7 @@ fn scaling_values_survive_resolution_and_round_trip() -> Result<(), Box<dyn Erro
     assert_eq!(expected.scale_in_waterline_percent.get(), 65);
     assert_eq!(expected.scale_in_dwell.get(), Duration::from_millis(3500));
     assert_eq!(expected.max_cordons, 7);
+    assert_eq!(expected.capacity_mismatch_percent.get(), 85);
     let rendered = document.to_toml()?;
     let resolved = document.resolve()?;
     assert_eq!(resolved.scaling, expected);
@@ -4846,6 +4849,7 @@ fn scaling_integer_bounds_are_enforced() -> Result<(), Box<dyn Error>> {
     for (key, rejected, accepted) in [
         ("payback_percent", [0, 1001], [1, 1000]),
         ("scale_in_waterline_percent", [0, 100], [1, 99]),
+        ("capacity_mismatch_percent", [0, 101], [1, 100]),
         ("max_sources", [0, 65_537], [1, 65_536]),
     ] {
         for value in rejected {
@@ -4866,6 +4870,9 @@ fn scaling_integer_bounds_are_enforced() -> Result<(), Box<dyn Error>> {
                 "payback_percent" => usize::from(config.scaling.payback_percent.get()),
                 "scale_in_waterline_percent" => {
                     usize::from(config.scaling.scale_in_waterline_percent.get())
+                }
+                "capacity_mismatch_percent" => {
+                    usize::from(config.scaling.capacity_mismatch_percent.get())
                 }
                 _ => config.scaling.max_sources.get(),
             };

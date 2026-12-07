@@ -87,6 +87,10 @@ pub struct Register {
     /// Current worker-owned admission state.
     #[prost(message, optional, tag = "11")]
     pub admission: ::core::option::Option<AdmissionState>,
+    /// Provider machine type of `instance`, such as `r8id.4xlarge`; empty from workers that
+    /// predate it. It keys the controller's capacity observations and is ignored by action matching.
+    #[prost(string, tag = "12")]
+    pub instance_type: ::prost::alloc::string::String,
 }
 impl ::prost::Name for Register {
     const NAME: &'static str = "Register";

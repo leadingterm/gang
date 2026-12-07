@@ -5,7 +5,8 @@
 //! 1. Validate original client properties against the current capacity catalog.
 //! 2. Compute `QoS` CPU weight and optional gate-tier audit marker.
 //! 3. Look up learned resource reservations from [`ResourceSketch`] (or cold-start defaults).
-//! 4. Fit reservations to admitted fleets and current physical capacity facts.
+//! 4. Narrow the admitted fleets to those that may hold the learned memory demand, keeping them
+//!    all when none may (ADR-70), and fit reservations to them.
 //! 5. Deduplicate (with priority promotion) or insert into [`Operations`] and [`OperationQueue`].
 
 use std::collections::BTreeMap;
@@ -13,14 +14,14 @@ use std::collections::BTreeMap;
 use gang_config::ActionsConfig;
 use gang_types::{
     ActionEnvironment, ActionPin, ActionResources, BuildId, CpuWeight, Digest, FleetCatalog,
-    Mnemonic, OperationName, Refusal, SourceId, TargetLabel, property,
+    FleetSet, Mnemonic, OperationName, Refusal, SourceId, TargetLabel, property,
 };
 use thiserror::Error;
 
 use crate::capacity::CapacityCatalog;
 use crate::fitting::{
-    ClientFloors, LearnedBounds, ValidatedProperties, fit_reservation, lookup_bounded_history,
-    validate_properties,
+    ClientFloors, HistoryKeys, LearnedBounds, ValidatedProperties, fit_reservation, fleets_holding,
+    lookup_history_keys, validate_properties,
 };
 use crate::operations::{
     AdmitError, AdmitOutcome, NewOperation, Now, OperationKey, Operations, canonical_platform_key,
@@ -28,7 +29,7 @@ use crate::operations::{
 use crate::qos::{self, GateAudit};
 use crate::queue::OperationQueue;
 use crate::servable::Servable;
-use crate::sketch::ResourceSketch;
+use crate::sketch::{MemoryDemand, ResourceSketch};
 use crate::workers::WorkerRegistry;
 
 /// Input parameters for admitting one `Execute` request into the scheduler.
@@ -64,18 +65,69 @@ pub struct AdmissionRequest {
 /// for retries, escalation, and sketch observation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionProfile {
-    /// Identity of this action's resource history.
-    pub history_key: Option<crate::sketch::SketchKey>,
+    /// The history keys this action's reservation is learned from.
+    pub history: HistoryKeys,
     /// Immutable original client resource floors.
     pub floors: ClientFloors,
-    /// Pre-fit desired reservation (after configured minima raising).
-    pub desired_reservation: ActionResources,
+    /// Reservation the last fit was asked for: learned from history or cold-start defaults, and
+    /// floored by the operation's own escalation. Fitting bounds it by the capacity of the time.
+    pub requested: ActionResources,
     /// CPU reservation in millicores before whole-worker physical-memory promotion.
     pub cpu_before_memory_fit: u64,
-    /// Fleet chosen during initial fitting.
+    /// Fleet chosen during the last fit.
     pub fitted_fleet: usize,
-    /// [`CapacityCatalog::revision`] observed during admission.
-    pub capacity_revision: u64,
+    /// Fleets whose declared properties match the client's exact and capability properties,
+    /// whatever their capacity or the rootfs identities they serve.
+    pub matching: FleetSet,
+    /// Learned memory demand the candidates were last narrowed by.
+    pub memory_demand: MemoryDemand,
+}
+
+impl ActionProfile {
+    /// Fleets that accept the client's declared properties, serve its rootfs `pin` now and hold
+    /// its floors at `catalog`'s capacity, before learned demand narrows them (ADR-70). Derived
+    /// again at every refit, so a fleet that starts serving the pin or grows to hold a floor
+    /// becomes admitted, and one that stops serving it no longer is.
+    #[must_use]
+    pub fn admitted(
+        &self,
+        catalog: &FleetCatalog,
+        pin: Option<&ActionEnvironment>,
+        workers: &WorkerRegistry,
+    ) -> FleetSet {
+        admitted_fleets(catalog, self.matching, self.floors, pin, workers)
+    }
+
+    /// Fleets that accept the client's declared properties and hold its floors at `catalog`'s
+    /// capacity, whichever rootfs identities they serve: where the action could run once its pin
+    /// is served again.
+    #[must_use]
+    pub fn eligible(&self, catalog: &FleetCatalog) -> FleetSet {
+        eligible_fleets(catalog, self.matching, self.floors)
+    }
+}
+
+fn admitted_fleets(
+    catalog: &FleetCatalog,
+    matching: FleetSet,
+    floors: ClientFloors,
+    pin: Option<&ActionEnvironment>,
+    workers: &WorkerRegistry,
+) -> FleetSet {
+    let eligible = eligible_fleets(catalog, matching, floors);
+    pin.map_or(eligible, |pin| {
+        Servable::new(workers).fleets_serving(pin, eligible)
+    })
+}
+
+fn eligible_fleets(catalog: &FleetCatalog, matching: FleetSet, floors: ClientFloors) -> FleetSet {
+    let mut eligible = FleetSet::EMPTY;
+    for fleet in matching {
+        if floors.fits_fleet(catalog, fleet) {
+            eligible.insert(fleet);
+        }
+    }
+    eligible
 }
 
 /// Successful outcome of [`admit_action`].
@@ -159,22 +211,35 @@ pub fn admit_action(
         .map_err(AdmissionError::Refused)?;
 
     let gate_audit = qos::gate_audit(request.source, request.priority);
-    let learned = lookup_bounded_history(
-        sketch,
+    let history = HistoryKeys::for_request(
         request.target.as_ref().map(TargetLabel::as_str),
         request.mnemonic.as_ref().map(Mnemonic::as_str),
         &request.command_digest,
+    );
+    let learned = lookup_history_keys(
+        sketch,
+        &history,
         now.wall.as_unix_millis() / 1000,
         &actions.cold_start,
         LearnedBounds::for_candidates(catalog, &validated),
     );
 
+    let matching = catalog.accepting(|key| validated.selectors.get(key).map(String::as_str));
+    let pin = environment.as_ref();
+    let admitted = admitted_fleets(catalog, matching, validated.floors, pin, workers);
+    let candidates = fleets_holding(
+        catalog,
+        admitted,
+        learned.memory_demand,
+        capacity.memory_observed(),
+    );
+
     let fit = fit_reservation(
         catalog,
-        validated.candidates,
+        candidates,
         &validated.selectors,
         validated.floors,
-        learned,
+        learned.resources,
         actions.memory.min_reservation,
         actions.disk.min_reservation,
     )
@@ -183,16 +248,13 @@ pub fn admit_action(
     let platform_key = operation_platform_key(&request.platform_properties);
 
     let profile = ActionProfile {
-        history_key: Some(crate::sketch::SketchKey::for_attempt(
-            request.target.as_ref().map(TargetLabel::as_str),
-            request.mnemonic.as_ref().map(Mnemonic::as_str),
-            &request.command_digest,
-        )),
+        history,
         floors: validated.floors,
-        desired_reservation: fit.desired,
+        requested: learned.resources,
         cpu_before_memory_fit: fit.cpu_before_memory_fit,
         fitted_fleet: fit.fleet,
-        capacity_revision: capacity.revision(),
+        matching,
+        memory_demand: learned.memory_demand,
     };
 
     let outcome = operations.admit(
@@ -206,7 +268,7 @@ pub fn admit_action(
             build: request.build,
             target: request.target,
             mnemonic: request.mnemonic,
-            candidates: validated.candidates,
+            candidates,
             environment,
             priority: request.priority,
             has_explicit_cpu_floor: validated.floors.cpu_millicores.is_some(),
@@ -383,7 +445,7 @@ mod tests {
 
     #[test]
     fn admit_action_inserts_with_gate_audit_and_deduplicates_with_promotion() {
-        let cap = CapacityCatalog::new(catalog());
+        let cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let mut sk = sketch();
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(1).expect("queue");
@@ -474,7 +536,7 @@ mod tests {
 
     #[test]
     fn explicit_cpu_properties_set_the_initial_reservation_in_every_tier() {
-        let cap = CapacityCatalog::new(catalog());
+        let cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let actions = ActionsConfig::default();
         for priority in [0, 100, 200] {
             for (floor, reserved_cpu) in [
@@ -557,7 +619,7 @@ mod tests {
     }
 
     fn admit_pin(pin: &str) -> Result<AdmissionOutcome, AdmissionError> {
-        let cap = CapacityCatalog::new(catalog());
+        let cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let workers = WorkerRegistry::from_catalog(cap.current()).expect("workers");
         let actions = ActionsConfig::default();
         let mut ops = Operations::new();
@@ -598,7 +660,7 @@ mod tests {
 
     #[test]
     fn admit_action_refuses_unknown_property() {
-        let cap = CapacityCatalog::new(catalog());
+        let cap = CapacityCatalog::new(catalog(), Percent::from_percent(90));
         let mut sk = sketch();
         let mut ops = Operations::new();
         let mut queue = OperationQueue::new(1).expect("queue");

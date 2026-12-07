@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gang_clock::{Tick, Timestamp};
 use gang_types::{
-    ActionEnvironment, ActionResources, BuildId, CpuWeight, Digest, FleetSet, Mnemonic,
+    ActionEnvironment, ActionResources, BuildId, Bytes, CpuWeight, Digest, FleetSet, Mnemonic,
     OperationName, SourceId, TargetLabel,
 };
 
@@ -357,6 +357,11 @@ pub struct Operation {
     pub queued_at: Now,
     /// Consumed retry and escalation step counters.
     pub retry_counts: RetryCounts,
+    /// Memory the operation's last memory escalation step reserved; zero until one does. A
+    /// refit never fits the operation below its own escalation.
+    pub escalated_memory: Bytes,
+    /// Disk the operation's last disk escalation step reserved; zero until one does.
+    pub escalated_disk: Bytes,
     /// Speculative backfills interrupted before this operation completed.
     pub(crate) backfill_preemptions: u32,
     pub(crate) pending_block: Option<crate::pending::PendingBlock>,
@@ -599,6 +604,8 @@ impl Operations {
             queued_since: now,
             queued_at: now,
             retry_counts: RetryCounts::default(),
+            escalated_memory: Bytes::new(0),
+            escalated_disk: Bytes::new(0),
             backfill_preemptions: 0,
             pending_block: None,
         };
@@ -764,6 +771,28 @@ impl Operations {
         op.stage = OperationStage::Running;
         self.unindex_pin(key);
         true
+    }
+
+    /// Sets a live operation's candidate fleets, reindexing it in `queue` while it is
+    /// [`OperationStage::Queued`]; a running one requeues into them. The queue keeps its
+    /// headroom holds in the fleets it keeps.
+    pub(crate) fn set_candidates(
+        &mut self,
+        key: OperationKey,
+        candidates: FleetSet,
+        queue: &mut OperationQueue,
+    ) {
+        let Some(op) = self.get_mut(key) else {
+            return;
+        };
+        if op.stage.is_terminal() || candidates == op.candidates {
+            return;
+        }
+        if op.stage == OperationStage::Queued {
+            queue.update_candidates(key, op.candidates, candidates, op.priority, op.seq);
+            queue.clear_block(op);
+        }
+        op.candidates = candidates;
     }
 
     /// Requeues a [`OperationStage::Running`] operation at its current `priority` (including any

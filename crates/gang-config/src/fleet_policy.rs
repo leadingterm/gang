@@ -2,11 +2,13 @@
 
 use std::fmt::Display;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gang_clock::Timestamp;
 use gang_types::{
-    ActionEnvironment, FleetActionPolicy, FleetName, FleetProperties, Isa, NonZeroBytes, Resources,
+    ActionEnvironment, FleetActionPolicy, FleetName, FleetProperties, InstanceType, Isa,
+    NonZeroBytes, Resources,
 };
 
 use crate::ScheduledMinimum;
@@ -109,7 +111,8 @@ pub struct FleetPolicy {
     pub instances: InstanceBounds,
     /// CPU cores of one worker.
     pub vcpus_per_instance: NonZeroU32,
-    /// Estimated action memory available per worker after the configured reserve. Non-zero.
+    /// Estimated action memory available per worker after the configured reserve, valid for
+    /// every instance type the fleet may launch. Non-zero.
     pub memory_per_instance: NonZeroBytes,
     /// A lower bound of the disk the actions of one worker may hold in total, valid for every
     /// instance type the fleet may launch: scratch capacity less the fast content store's budget
@@ -127,6 +130,10 @@ pub struct FleetPolicy {
     pub boot_grace: Duration,
     /// Capabilities and per-action resource ceilings for this fleet.
     pub actions: FleetActionPolicy,
+    /// The distinct instance types the fleet may launch, as its workers report them; empty when
+    /// unknown. Observed capacity sizes the fleet above its estimates only once every one of them
+    /// has been observed.
+    pub instance_types: Arc<[InstanceType]>,
 }
 
 impl FleetPolicy {
@@ -147,7 +154,7 @@ impl FleetPolicy {
         sandbox: &impl Display,
         options: impl IntoIterator<Item = (&'static str, String)>,
     ) -> FleetProperties {
-        FleetProperties::new(
+        let mut properties = FleetProperties::new(
             &self.name,
             self.isa,
             sandbox,
@@ -155,7 +162,9 @@ impl FleetPolicy {
             self.instance(),
             &self.actions,
             options,
-        )
+        );
+        properties.set_instance_types(Arc::clone(&self.instance_types));
+        properties
     }
 }
 

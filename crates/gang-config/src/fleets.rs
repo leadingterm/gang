@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gang_types::{
     ActionEnvironment, Bytes, Fleet, FleetActionPolicy, FleetCatalog, FleetCountError, FleetName,
-    FleetProperties, Isa, MAX_FLEETS, NonZeroBytes,
+    FleetProperties, InstanceType, Isa, MAX_FLEETS, NonZeroBytes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,10 @@ pub struct RawFleet<K> {
     pub memory_per_instance: NonZeroBytes,
     /// Disk space per instance.
     pub disk_per_instance: NonZeroBytes,
+    /// The distinct instance types the provisioner may launch for this fleet, as its workers
+    /// report them. Empty when unknown: the fleet is then never sized above its estimates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instance_types: Vec<InstanceType>,
     /// Idle time before an instance can be removed.
     #[serde(with = "gang_types::duration")]
     pub idle_timeout: Duration,
@@ -74,6 +78,7 @@ impl<K> RawFleet<K> {
             vcpus_per_instance,
             memory_per_instance,
             disk_per_instance,
+            instance_types,
             idle_timeout,
             max_drain_wait,
             boot_grace,
@@ -82,6 +87,14 @@ impl<K> RawFleet<K> {
             options,
             scheduled_minimum,
         } = self;
+        for (index, instance_type) in instance_types.iter().enumerate() {
+            if instance_types[..index].contains(instance_type) {
+                return Err(ConfigError::DuplicateInstanceType {
+                    fleet: name,
+                    instance_type: instance_type.clone(),
+                });
+            }
+        }
         let Some(usable_memory) =
             NonZeroBytes::new(memory_per_instance.get().saturating_sub(reserve))
         else {
@@ -118,6 +131,7 @@ impl<K> RawFleet<K> {
             max_drain_wait,
             boot_grace,
             actions,
+            instance_types: instance_types.into(),
         };
         Ok((policy, sandbox, options))
     }
@@ -461,6 +475,32 @@ sandbox = "bwrap"
             .ok_or("accepted")?;
 
         assert!(error.to_string().contains("sandbox"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn instance_types_are_distinct_and_reach_the_properties() -> Result<(), Box<dyn Error>> {
+        let raw: RawFleet<String> = toml::from_str(FLEET)?;
+        let (policy, _, _) = raw.into_parts(NonZeroBytes::gib(1).get())?;
+        assert!(policy.instance_types.is_empty(), "undeclared by default");
+
+        let declared = format!("{FLEET}instance_types = [\"r8id.4xlarge\", \"m8id.4xlarge\"]\n");
+        let raw: RawFleet<String> = toml::from_str(&declared)?;
+        let (policy, _, _) = raw.into_parts(NonZeroBytes::gib(1).get())?;
+        let expected = [
+            InstanceType::try_new("r8id.4xlarge")?,
+            InstanceType::try_new("m8id.4xlarge")?,
+        ];
+        assert_eq!(*policy.instance_types, expected);
+        assert_eq!(**policy.properties(&"bwrap", []).instance_types(), expected);
+
+        let repeated = format!("{FLEET}instance_types = [\"r8id.4xlarge\", \"r8id.4xlarge\"]\n");
+        let raw: RawFleet<String> = toml::from_str(&repeated)?;
+        assert!(matches!(
+            raw.into_parts(NonZeroBytes::gib(1).get()),
+            Err(ConfigError::DuplicateInstanceType { instance_type, .. })
+                if instance_type.as_str() == "r8id.4xlarge"
+        ));
         Ok(())
     }
 

@@ -54,6 +54,22 @@ resource "terraform_data" "input_checks" {
       condition     = !local.extra_defines_fleets
       error_message = "extra_config_toml cannot define [fleets] tables: fleets come from var.fleets."
     }
+    precondition {
+      condition     = length(local.heterogeneous_fleets) == 0
+      error_message = "Every instance type of a fleet must have the same vCPU count and memory (ADR-69); ${join("; ", [for name, types in local.heterogeneous_fleets : "fleet ${name} mixes ${join(", ", types)}"])}."
+    }
+  }
+}
+
+locals {
+  # Fleets are homogeneous like GKE node pools: one size per fleet, so a fitted action fits any
+  # worker the fleet launches.
+  worker_type_sizes = {
+    for type, info in data.aws_ec2_instance_type.worker : type => "${info.default_vcpus} vCPU/${info.memory_size} MiB"
+  }
+  heterogeneous_fleets = {
+    for fleet in var.fleets : fleet.name => [for type in fleet.instance_types : "${type} (${local.worker_type_sizes[type]})"]
+    if length(distinct([for type in fleet.instance_types : local.worker_type_sizes[type]])) > 1
   }
 }
 
