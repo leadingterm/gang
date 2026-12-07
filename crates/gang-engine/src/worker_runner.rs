@@ -1194,7 +1194,7 @@ fn collect_final_usage(
             .or(sample.current_memory_bytes)
             .filter(|value| *value > 0)
         {
-            usage.record_memory(current);
+            usage.record_working_set(current);
         }
         if let Some(peak) = sample.peak_memory_bytes {
             usage.record_memory(peak);
@@ -2239,14 +2239,40 @@ mod tests {
     }
 
     #[test]
-    fn the_executed_report_and_the_action_result_carry_the_kernel_peak() {
-        // The pressure retry: the working set sampled at exit is below the scope's high-water
-        // mark, which the sandbox also reports.
+    fn the_executed_report_and_the_action_result_carry_the_working_set() {
+        // Cache-heavy: the scope's high-water mark, which the sandbox also reports, counts page
+        // cache the working set excludes.
+        let working_set = 160_172 * KIB;
         let kernel = 197_984 * KIB;
         let outcome = natural_exit(
             AttemptCgroupSample {
-                current_memory_bytes: Some(170_000 * KIB),
-                working_set_memory_bytes: Some(160_172 * KIB),
+                current_memory_bytes: Some(190_000 * KIB),
+                working_set_memory_bytes: Some(working_set),
+                peak_memory_bytes: Some(kernel),
+                cpu_time: Some(Duration::from_secs(1)),
+                cpu_psi_total_usec: None,
+                oom_kills: 0,
+            },
+            gang_spi::ActionUsage {
+                peak_memory: Some(gang_types::Bytes::new(kernel)),
+                cpu_time: Duration::from_secs(1),
+                oom_kills: Some(0),
+            },
+        );
+        assert_eq!(
+            reported_peaks(&outcome),
+            (Some(working_set), Some(working_set)),
+            "the scheduler and the client see one peak: the working set, not page cache"
+        );
+    }
+
+    #[test]
+    fn without_a_working_set_both_carry_the_kernel_peak() {
+        let kernel = 197_984 * KIB;
+        let outcome = natural_exit(
+            AttemptCgroupSample {
+                current_memory_bytes: None,
+                working_set_memory_bytes: None,
                 peak_memory_bytes: Some(kernel),
                 cpu_time: Some(Duration::from_secs(1)),
                 cpu_psi_total_usec: None,
@@ -2261,32 +2287,7 @@ mod tests {
         assert_eq!(
             reported_peaks(&outcome),
             (Some(kernel), Some(kernel)),
-            "the scheduler and the client must see one peak: the kernel high-water mark"
-        );
-    }
-
-    #[test]
-    fn without_a_kernel_peak_both_carry_the_sampled_working_set() {
-        let working_set = 160_172 * KIB;
-        let outcome = natural_exit(
-            AttemptCgroupSample {
-                current_memory_bytes: Some(170_000 * KIB),
-                working_set_memory_bytes: Some(working_set),
-                peak_memory_bytes: None,
-                cpu_time: Some(Duration::from_secs(1)),
-                cpu_psi_total_usec: None,
-                oom_kills: 0,
-            },
-            gang_spi::ActionUsage {
-                peak_memory: None,
-                cpu_time: Duration::from_secs(1),
-                oom_kills: None,
-            },
-        );
-        assert_eq!(
-            reported_peaks(&outcome),
-            (Some(working_set), Some(working_set)),
-            "with no kernel high-water mark, both fall back to the sampled working set"
+            "with no sampled working set, both fall back to memory.peak"
         );
     }
 
@@ -3082,11 +3083,7 @@ mod tests {
             let outcome = handle.await??;
             assert_eq!(outcome.kill, Some(KillReason::Memory));
             assert!(outcome.usage.sampled);
-            assert_eq!(
-                outcome.usage.peak_memory_bytes,
-                Some(300 * 1024 * 1024),
-                "the probe's memory.peak, above its 256 MiB working set"
-            );
+            assert_eq!(outcome.usage.peak_memory_bytes, Some(256 * 1024 * 1024));
             assert_eq!(outcome.usage.cpu_time, Some(Duration::from_millis(45)));
             assert!(registry.is_quiescence_settled());
 

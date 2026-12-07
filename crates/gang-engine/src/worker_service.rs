@@ -1782,12 +1782,12 @@ mod tests {
     }
 
     #[test]
-    fn the_kernel_peak_reaches_the_scheduler_executed_report() {
+    fn the_working_set_reaches_the_scheduler_executed_report() {
         // The pressure retry: a working set sampled below the scope's high-water mark.
-        let kernel = 197_984 * 1024;
+        let working_set = 160_172 * 1024;
         let mut usage = crate::worker_sampling::AttemptUsage::default();
-        usage.record_memory(160_172 * 1024);
-        usage.record_memory(kernel);
+        usage.record_working_set(working_set);
+        usage.record_memory(197_984 * 1024);
         let id = AttemptId::from_random_bytes([25; 16]);
         let (executed, _) = parse_executed_frame(proto::Executed {
             attempt: id.as_str().to_owned(),
@@ -1797,17 +1797,15 @@ mod tests {
         .expect("executed");
         assert_eq!(
             executed.usage.peak_memory,
-            Some(Bytes::new(kernel)),
-            "the scheduler learns the kernel high-water mark"
+            Some(Bytes::new(working_set)),
+            "the scheduler learns the working set, not page cache"
         );
     }
 
     #[test]
     fn window_quantile_cpu_reaches_scheduler_executed_report() {
-        let usage = crate::worker_sampling::AttemptUsage {
-            window_quantile_cpu_millicores: Some(1_500),
-            ..crate::worker_sampling::AttemptUsage::default()
-        };
+        let mut usage = crate::worker_sampling::AttemptUsage::default();
+        usage.window_quantile_cpu_millicores = Some(1_500);
         let id = AttemptId::from_random_bytes([24; 16]);
         let (executed, _) = parse_executed_frame(proto::Executed {
             attempt: id.as_str().to_owned(),
