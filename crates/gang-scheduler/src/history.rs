@@ -205,7 +205,7 @@ mod tests {
     use gang_types::Percent;
 
     use super::*;
-    use crate::sketch::{Budget, Observation, Policy};
+    use crate::sketch::{Budget, Observation, OperationPeaks, Policy};
 
     fn histories(window_s: u64, capacity: usize) -> Histories {
         let resource = ResourceSketch::with_shards(
@@ -250,6 +250,7 @@ mod tests {
                 peak_memory_kb: 100,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         );
         source.durations_mut().record("", "compile", 123, time(10));
         let mut records = Vec::new();
@@ -296,6 +297,7 @@ mod tests {
                     now_s: 10,
                     ..Observation::default()
                 },
+                &mut OperationPeaks::default(),
             );
         }
         let mut records = Vec::new();
@@ -336,6 +338,7 @@ mod tests {
                 peak_memory_kb: 100,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         );
         let mut records = Vec::new();
         source.snapshot(time(11), &mut records);

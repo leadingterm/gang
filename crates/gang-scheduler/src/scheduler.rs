@@ -30,14 +30,13 @@ use crate::admission::{
 use crate::attempts::{
     AcceptOutcome, AttemptKey, AttemptUsage, Attempts, CompletedOutcome, CompletedReport,
     CompletionStatus, DeclineOutcome, DeclineReason, ExecutedOutcome, ExecutedReport, PublishEvent,
-    TerminalFailure,
+    TerminalFailure, Termination,
 };
 use crate::backfill::{
     Backfill, BackfillKind, BackfillLease, BackfillStop, ProjectedFit, ReleaseSchedules,
 };
 use crate::capacity::CapacityCatalog;
 use crate::cordons::{Census, CordonError, CordonRegistry};
-use crate::escalation::KillCause;
 use crate::fitting::{ClientFloors, HistoryKeys, LearnedReservation};
 use crate::graces::RootfsGraces;
 use crate::handoff::{ControllerHandOff, HandOffEffects, HandOffError};
@@ -153,12 +152,10 @@ pub struct WorkerExecuted {
     pub attempt_id: AttemptId,
     /// Measured CPU, memory, disk, and OOM counters.
     pub usage: AttemptUsage,
-    /// Worker-classified resource kill, if any.
-    pub kill: Option<KillCause>,
+    /// How the worker reports the execution ended.
+    pub termination: Termination,
     /// Side-channel `failure: memory` signal (applied only if no kill was already classified).
     pub side_channel_memory_failure: bool,
-    /// Whether the worker terminated execution at the action or attempt deadline.
-    pub deadline_exceeded: bool,
 }
 
 /// Worker `Completed` event payload passed to [`Scheduler::on_worker`].
@@ -1775,9 +1772,8 @@ impl Scheduler {
             attempt_id: &executed.attempt_id,
             now,
             usage: executed.usage,
-            kill: executed.kill,
+            termination: executed.termination,
             side_channel_memory_failure: executed.side_channel_memory_failure,
-            deadline_exceeded: executed.deadline_exceeded,
             profile,
         };
 
@@ -1814,7 +1810,7 @@ impl Scheduler {
             ExecutedOutcome::Failed {
                 operation, publish, ..
             } => {
-                let outcome = if executed.deadline_exceeded {
+                let outcome = if executed.termination == Termination::DeadlineExceeded {
                     gang_spi::AttemptOutcome::Deadline
                 } else {
                     gang_spi::AttemptOutcome::ResourceLimit
@@ -2463,10 +2459,7 @@ const fn fallback_profile() -> ActionProfile {
         cpu_before_memory_fit: 0,
         fitted_fleet: 0,
         matching: FleetSet::EMPTY,
-        memory_demand: MemoryDemand {
-            kb: 0,
-            killed: false,
-        },
+        memory_demand: MemoryDemand { kb: 0 },
     }
 }
 
@@ -2484,7 +2477,7 @@ mod tests {
 
     use super::*;
     use crate::attempts::{KillReason, TerminalFailure, WorkerFailure, WorkerFailureCode};
-    use crate::escalation::{EscalationFailureReason, KillResource};
+    use crate::escalation::{EscalationFailureReason, KillCause, KillResource};
     use crate::handoff::RehomeReason;
     use crate::operations::OperationStage;
     use crate::workers::DrainSources;
@@ -3568,9 +3561,8 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: attempt_id.clone(),
                 usage: AttemptUsage::default(),
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -3784,14 +3776,15 @@ mod tests {
             worker,
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id,
+                // A measured memory peak: memory no natural exit measured takes its cold default.
                 usage: AttemptUsage {
                     cpu_time: Some(Duration::from_secs(40)),
+                    peak_memory: Some(Bytes::gib(1)),
                     wall_time: Duration::from_secs(3),
                     ..AttemptUsage::default()
                 },
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -3850,9 +3843,8 @@ mod tests {
                         wall_time: Duration::from_secs(10),
                         ..AttemptUsage::default()
                     },
-                    kill: None,
+                    termination: Termination::Exited,
                     side_channel_memory_failure: false,
-                    deadline_exceeded: false,
                 }),
                 &mut out,
             );
@@ -4046,9 +4038,8 @@ mod tests {
                     wall_time: Duration::from_secs(1),
                     ..AttemptUsage::default()
                 },
-                kill: Some(KillCause::Oom),
+                termination: Termination::Killed(KillCause::Oom),
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -4065,8 +4056,8 @@ mod tests {
     }
 
     /// Places a 64 GiB cold-start `//app:history` action on a 128 GiB worker and kills it there
-    /// without a measured peak: escalation doubles it to 128 GiB, while its history's kill floor
-    /// is only 76.8 GiB. Returns the scheduler, the worker and the operation.
+    /// without a measured peak: escalation doubles it to 128 GiB, while its history's kill sample
+    /// asks only 76.8 GiB. Returns the scheduler, the worker and the operation.
     fn escalated_to_128_gib() -> (Scheduler, WorkerKey, OperationKey) {
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
         let mut policy = default_policy();
@@ -4121,7 +4112,7 @@ mod tests {
         assert_eq!(
             restored.memory,
             Bytes::gib(128),
-            "capacity recovered, so the escalation returns, not the 76.8 GiB kill floor"
+            "capacity recovered, so the escalation returns, not the 76.8 GiB its history asks"
         );
     }
 
@@ -4136,6 +4127,7 @@ mod tests {
                 now_s: 4,
                 ..crate::sketch::Observation::default()
             },
+            &mut crate::sketch::OperationPeaks::default(),
         ));
         let _opened = sched.refit_siblings_of(&key, now(4), None);
         assert_eq!(
@@ -4198,6 +4190,7 @@ mod tests {
                 now_s: second,
                 ..crate::sketch::Observation::default()
             },
+            &mut crate::sketch::OperationPeaks::default(),
         ));
         let opened = sched.refit_siblings_of(key, now(second), None);
         sched.dispatch_fleets(opened, now(second), &mut Effects::new());
@@ -4395,8 +4388,8 @@ mod tests {
 
     #[test]
     fn a_lowered_history_lowers_a_queued_sibling_on_its_next_refit() {
-        // Emulates a kill floor release: the history is replaced by a smaller one, and the
-        // release calls `refit_siblings_of`, as #217's release must.
+        // The history is replaced by a smaller one, as when its larger samples age out, and the
+        // family is refitted.
         let cat = FleetCatalog::try_new(vec![fleet_props("small", 128, None)]).expect("catalog");
         let mut sched = make_scheduler(&cat, default_policy());
         let (key, second) = seed_memory_history(&mut sched, 100);
@@ -4411,6 +4404,7 @@ mod tests {
                 now_s: second,
                 ..crate::sketch::Observation::default()
             },
+            &mut crate::sketch::OperationPeaks::default(),
         ));
         let _opened = sched.refit_siblings_of(&key, now(second), None);
         let (_, op) = sched
@@ -4643,11 +4637,7 @@ mod tests {
         let mut sched = make_scheduler(&cat, default_policy());
         let mut out = Effects::new();
         let idle = sched
-            .register(
-                now(1),
-                worker_reg("y", "i-y", 1, 16_000, 100, 100),
-                &mut out,
-            )
+            .register(now(1), worker_reg("y", "i-y", 1, 16_000, 99, 100), &mut out)
             .expect("y worker");
         let (_, second) = seed_memory_history(&mut sched, 100);
         let mut request = exec_req("operations/lowered", b"lowered", 100);
@@ -4667,7 +4657,7 @@ mod tests {
             )
             .expect("x worker");
         let op = sched.operations().get(operation).expect("op");
-        assert_eq!(op.reservation.memory, Bytes::gib(100));
+        assert_eq!(op.reservation.memory, Bytes::gib(99));
         assert_eq!(
             op.stage,
             OperationStage::Running,
@@ -4836,9 +4826,8 @@ mod tests {
                     peak_memory: Some(Bytes::gib(6)),
                     ..AttemptUsage::default()
                 },
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -4922,9 +4911,8 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: attempt_id.clone(),
                 usage: AttemptUsage::default(),
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -5285,9 +5273,8 @@ mod tests {
                     peak_memory: Some(Bytes::gib(122)),
                     ..AttemptUsage::default()
                 },
-                kill: Some(KillCause::Oom),
+                termination: Termination::Killed(KillCause::Oom),
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -5307,16 +5294,16 @@ mod tests {
         );
     }
 
-    /// Records `peak_gib` measured peaks and memory kill floors in both half-windows of the
-    /// `//app:history` history, returning its key and a second at which both are live.
+    /// Records `peak_gib` measured peaks in both half-windows of the `//app:history` history,
+    /// returning its key and a second at which both are live.
     fn seed_memory_history(
         sched: &mut Scheduler,
         peak_gib: u64,
     ) -> (crate::sketch::SketchKey, u64) {
-        record_memory_history(sched, peak_gib, Some(peak_gib * 1024 * 1024))
+        record_memory_history(sched, peak_gib, None)
     }
 
-    /// Records `peak_gib` measured peaks, with the optional kill floor, in both half-windows of
+    /// Records `peak_gib` measured peaks, with an optional kill, in both half-windows of
     /// the `//app:history` history, returning its key and a second at which both are live.
     fn record_memory_history(
         sched: &mut Scheduler,
@@ -5327,16 +5314,28 @@ mod tests {
         let half = sched.policy().actions.history_window.get().as_secs() / 2;
         let second_half = half * 2 + 10;
         for second in [half + 10, second_half] {
-            assert!(sched.learned.histories_mut().resource_mut().observe(
+            let resource = sched.learned.histories_mut().resource_mut();
+            assert!(resource.observe(
                 key.clone(),
                 &crate::sketch::Observation {
                     peak_memory_kb: peak_gib * 1024 * 1024,
-                    killed_peak_memory_kb,
-                    killed: killed_peak_memory_kb.is_some(),
                     now_s: second,
                     ..crate::sketch::Observation::default()
                 },
+                &mut crate::sketch::OperationPeaks::default(),
             ));
+            if let Some(killed_peak_memory_kb) = killed_peak_memory_kb {
+                assert!(resource.observe(
+                    key.clone(),
+                    &crate::sketch::Observation {
+                        killed_peak_memory_kb: Some(killed_peak_memory_kb),
+                        ending: crate::sketch::Ending::Killed,
+                        now_s: second,
+                        ..crate::sketch::Observation::default()
+                    },
+                    &mut crate::sketch::OperationPeaks::default(),
+                ));
+            }
         }
         (key, second_half + 1)
     }
@@ -5376,8 +5375,7 @@ mod tests {
             .expect("worker");
     }
 
-    /// Asserts that both the resident and the exported history keep `peak_gib` measured peaks
-    /// and kill floors.
+    /// Asserts that both the resident and the exported history keep `peak_gib` measured peaks.
     fn assert_history_keeps_peak(
         sched: &mut Scheduler,
         key: &crate::sketch::SketchKey,
@@ -5389,7 +5387,6 @@ mod tests {
         let entry = sketch.lookup(key, second).expect("history lookup");
         assert_eq!(entry.current.max_memory_kb, peak_kb);
         assert_eq!(entry.previous.max_memory_kb, peak_kb);
-        assert_eq!(entry.killed_peak_memory_kb, peak_kb);
         let mut records = Vec::new();
         sched.learned_history(now(second).wall, &mut records);
         let record = records
@@ -5401,7 +5398,6 @@ mod tests {
         let exported = &snapshot.entries[0].1;
         assert_eq!(exported.current.max_memory_kb, peak_kb);
         assert_eq!(exported.previous.max_memory_kb, peak_kb);
-        assert_eq!(exported.killed_peak_memory_kb, peak_kb);
     }
 
     const R7GD: &str = "r7gd.4xlarge";
@@ -5437,34 +5433,136 @@ mod tests {
         assert_history_keeps_peak(&mut sched, &key, second, 64);
     }
 
+    /// A `TestRunner` request with no target, keyed by its mnemonic alone.
+    fn test_runner_request(name: &str) -> AdmissionRequest {
+        let mut request = exec_req(name, name.as_bytes(), 100);
+        request.target = None;
+        request.mnemonic = Some(Mnemonic::try_new("TestRunner").expect("mnemonic"));
+        request
+    }
+
+    /// Measured peaks of a natural exit.
+    fn exit_usage(memory: Bytes, disk: Bytes) -> AttemptUsage {
+        AttemptUsage {
+            peak_memory: Some(memory),
+            peak_disk: Some(disk),
+            wall_time: Duration::from_secs(1),
+            ..AttemptUsage::default()
+        }
+    }
+
+    /// Admits `request` at `second`, then reports its attempt `Executed` with `usage` and
+    /// `termination`. Returns the fitted reservation, its worker and its attempt.
+    fn admit_and_execute(
+        sched: &mut Scheduler,
+        second: u64,
+        request: AdmissionRequest,
+        (usage, termination): (AttemptUsage, Termination),
+    ) -> (ActionResources, WorkerKey, AttemptId) {
+        let mut out = Effects::new();
+        let operation = sched
+            .execute(now(second), request, &mut out)
+            .expect("admitted");
+        let reservation = sched.operations().get(operation).expect("op").reservation;
+        let (worker, _, attempt_id, _) = extract_assign(&out).expect("assigned");
+        sched.on_worker(
+            now(second + 1),
+            worker,
+            WorkerEvent::Executed(WorkerExecuted {
+                attempt_id: attempt_id.clone(),
+                usage,
+                termination,
+                side_channel_memory_failure: false,
+            }),
+            &mut Effects::new(),
+        );
+        (reservation, worker, attempt_id)
+    }
+
+    /// Admits `request` and reports its attempt killed by `cause` with `usage`, then completed,
+    /// which returns the disk the killed attempt held.
+    fn kill(
+        sched: &mut Scheduler,
+        second: u64,
+        request: AdmissionRequest,
+        (usage, cause): (AttemptUsage, KillCause),
+    ) {
+        let (_, worker, attempt_id) =
+            admit_and_execute(sched, second, request, (usage, Termination::Killed(cause)));
+        complete_ok(sched, second + 1, worker, attempt_id);
+    }
+
+    /// Admits `request` and reports a natural exit with `usage`, then a successful upload.
+    fn admit_exit_and_upload(
+        sched: &mut Scheduler,
+        second: u64,
+        request: AdmissionRequest,
+        usage: AttemptUsage,
+    ) -> ActionResources {
+        let (reservation, worker, attempt_id) =
+            admit_and_execute(sched, second, request, (usage, Termination::Exited));
+        complete_ok(sched, second + 2, worker, attempt_id);
+        reservation
+    }
+
+    /// Reports `attempt_id` completed with status `OK`, returning the effects.
+    fn complete_ok(
+        sched: &mut Scheduler,
+        second: u64,
+        worker: WorkerKey,
+        attempt_id: AttemptId,
+    ) -> Effects {
+        let mut out = Effects::new();
+        sched.on_worker(
+            now(second),
+            worker,
+            WorkerEvent::Completed(WorkerCompleted {
+                attempt_id,
+                status: CompletionStatus::Ok,
+                execution_timestamps: None,
+            }),
+            &mut out,
+        );
+        out
+    }
+
+    /// Admits `request` at `second` and returns its fitted reservation.
+    fn fitted(sched: &mut Scheduler, second: u64, request: AdmissionRequest) -> ActionResources {
+        let operation = sched
+            .execute(now(second), request, &mut Effects::new())
+            .expect("admitted");
+        sched.operations().get(operation).expect("op").reservation
+    }
+
     #[test]
-    fn a_mnemonic_kill_floor_above_every_fleet_admits_at_the_ceiling() {
-        // A 127 GiB kill floor on a target-less, mnemonic-level key must not refuse every
-        // TestRunner action for the history window: learned demand never refuses (ADR-70). The
-        // floor's release after a success at the ceiling is asserted where it lands (#217).
+    fn a_mnemonic_kill_above_every_fleet_admits_at_the_ceiling_until_it_ages_out() {
+        // A 127 GiB kill on a target-less, mnemonic-level key must not refuse every TestRunner
+        // action for the history window: learned demand never refuses (ADR-70). On a key this
+        // rarely run the kill's sample is its p95, and no success erases it: it ages out with
+        // its half-windows.
         let mut sched = make_scheduler(&arm_catalog(63), default_policy());
         sched
             .register(now(1), large_worker("i-large", 1), &mut Effects::new())
             .expect("large worker");
-        let key = crate::sketch::SketchKey::for_attempt(None, Some("TestRunner"), "");
-        let second = sched.policy().actions.history_window.get().as_secs() + 10;
-        assert!(sched.learned.histories_mut().resource_mut().observe(
-            key,
-            &crate::sketch::Observation {
-                peak_memory_kb: 127 * 1024 * 1024,
-                killed_peak_memory_kb: Some(127 * 1024 * 1024),
-                killed: true,
-                now_s: second,
-                ..crate::sketch::Observation::default()
-            },
-        ));
-        let mut request = exec_req("operations/test-runner", b"test-runner", 100);
-        request.target = None;
-        request.mnemonic = Some(Mnemonic::try_new("TestRunner").expect("mnemonic"));
-        let operation = sched
-            .execute(now(second), request, &mut Effects::new())
-            .expect("admitted, not refused");
-        let reservation = sched.operations().get(operation).expect("op").reservation;
+        let window = sched.policy().actions.history_window.get().as_secs();
+        let second = window + 10;
+        let oom = AttemptUsage {
+            peak_memory: Some(Bytes::gib(127)),
+            ..AttemptUsage::default()
+        };
+        kill(
+            &mut sched,
+            second,
+            test_runner_request("operations/oom"),
+            (oom, KillCause::Oom),
+        );
+        let usage = exit_usage(Bytes::gib(2), Bytes::gib(1));
+        let reservation = admit_exit_and_upload(
+            &mut sched,
+            second + 2,
+            test_runner_request("operations/test-runner"),
+            usage,
+        );
         assert_eq!(
             reservation.memory,
             Bytes::mib(125_460),
@@ -5473,6 +5571,32 @@ mod tests {
         assert_eq!(
             reservation.cpu_millicores, 8_000,
             "physical capacity reserves the whole worker's CPU"
+        );
+        let next = admit_exit_and_upload(
+            &mut sched,
+            second + 5,
+            test_runner_request("operations/next"),
+            usage,
+        );
+        assert_eq!(
+            next.memory,
+            Bytes::mib(125_460),
+            "a success does not erase what the kill proved"
+        );
+        let _ = admit_exit_and_upload(
+            &mut sched,
+            second + window,
+            test_runner_request("operations/later"),
+            usage,
+        );
+        let aged = fitted(
+            &mut sched,
+            second + window + 3,
+            test_runner_request("operations/aged"),
+        );
+        assert!(
+            aged.memory < Bytes::gib(3),
+            "the kill aged out with its half-windows: {aged:?}"
         );
     }
 
@@ -5656,9 +5780,8 @@ mod tests {
                             peak_memory: Some(Bytes::gib(122)),
                             ..AttemptUsage::default()
                         },
-                        kill: Some(cause),
+                        termination: Termination::Killed(cause),
                         side_channel_memory_failure: false,
-                        deadline_exceeded: false,
                     }),
                     &mut out,
                 );
@@ -5666,8 +5789,8 @@ mod tests {
                 let key = crate::SketchKey::for_attempt(Some("//app:bin"), Some("Rustc"), "");
                 let entry = sketch.lookup(&key, 2 + index).expect("learned");
                 assert_eq!(
-                    entry.killed_peak_memory_kb,
-                    Bytes::gib(122).get() / 1024,
+                    entry.max_memory_kb(),
+                    Bytes::gib(122).get() / 1024 + 1,
                     "history keeps the measured kill peak; only the fit is bounded"
                 );
                 sched.on_worker(
@@ -5752,9 +5875,8 @@ mod tests {
                         WorkerEvent::Executed(WorkerExecuted {
                             attempt_id: other_attempt.clone(),
                             usage: AttemptUsage::default(),
-                            kill: None,
+                            termination: Termination::Exited,
                             side_channel_memory_failure: false,
-                            deadline_exceeded: false,
                         }),
                         &mut out,
                     );
@@ -5765,9 +5887,8 @@ mod tests {
                     WorkerEvent::Executed(WorkerExecuted {
                         attempt_id,
                         usage: AttemptUsage::default(),
-                        kill: None,
+                        termination: Termination::Exited,
                         side_channel_memory_failure: false,
-                        deadline_exceeded: false,
                     }),
                     &mut out,
                 );
@@ -5853,9 +5974,8 @@ mod tests {
                 WorkerEvent::Executed(WorkerExecuted {
                     attempt_id,
                     usage: AttemptUsage::default(),
-                    kill: Some(kill),
+                    termination: Termination::Killed(kill),
                     side_channel_memory_failure: false,
-                    deadline_exceeded: false,
                 }),
                 &mut out,
             );
@@ -6324,9 +6444,8 @@ mod tests {
                     WorkerEvent::Executed(WorkerExecuted {
                         attempt_id: attempt_id.clone(),
                         usage: ok_usage(),
-                        kill: None,
+                        termination: Termination::Exited,
                         side_channel_memory_failure: false,
-                        deadline_exceeded: false,
                     }),
                     out,
                 );
@@ -6374,9 +6493,8 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: attempt_id.clone(),
                 usage: ok_usage(),
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -6492,9 +6610,12 @@ mod tests {
                 WorkerEvent::Executed(WorkerExecuted {
                     attempt_id: old_id.clone(),
                     usage: AttemptUsage::default(),
-                    kill: (!cancelled).then_some(KillCause::Oom),
+                    termination: if cancelled {
+                        Termination::Exited
+                    } else {
+                        Termination::Killed(KillCause::Oom)
+                    },
                     side_channel_memory_failure: false,
-                    deadline_exceeded: false,
                 }),
                 &mut out,
             );
@@ -6589,9 +6710,8 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: attempt_id.clone(),
                 usage: AttemptUsage::default(),
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             out,
         );
@@ -6725,9 +6845,8 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: id,
                 usage: ok_usage(),
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -6798,9 +6917,8 @@ mod tests {
         let executed = WorkerEvent::Executed(WorkerExecuted {
             attempt_id: att1.clone(),
             usage: ok_usage(),
-            kill: None,
+            termination: Termination::Exited,
             side_channel_memory_failure: false,
-            deadline_exceeded: false,
         });
         sched.on_worker(now(6), w, executed, &mut out);
         let reserved = sched.workers().get(w).expect("worker").ledger.reserved();
@@ -7058,9 +7176,8 @@ mod tests {
                     oom_kills: 1,
                     ..AttemptUsage::default()
                 },
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -7081,9 +7198,8 @@ mod tests {
                     oom_kills: 1,
                     ..AttemptUsage::default()
                 },
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -7242,9 +7358,8 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: att.clone(),
                 usage: AttemptUsage::default(),
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );
@@ -7410,9 +7525,8 @@ mod tests {
             WorkerEvent::Executed(WorkerExecuted {
                 attempt_id: attempt_id.clone(),
                 usage,
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
             }),
             &mut out,
         );

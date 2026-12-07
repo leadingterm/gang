@@ -6,7 +6,8 @@ use std::time::Duration;
 use gang_clock::Timestamp;
 use gang_config::HistoryWindow;
 use gang_scheduler::{
-    ActionDurations, Budget, Histories, Observation, Policy, ResourceSketch, SketchKey, Snapshot,
+    ActionDurations, Budget, Histories, Observation, OperationPeaks, Policy, ResourceSketch,
+    SketchKey, Snapshot,
 };
 use gang_server::LearnedHistoryStore;
 use gang_spi::{
@@ -34,9 +35,17 @@ impl HistoryFixture {
         };
         let mut histories = self.0.lock();
         if matches!(key, SketchKey::Command { .. }) {
-            assert!(!histories.resource_mut().observe(key.clone(), &observation));
+            assert!(!histories.resource_mut().observe(
+                key.clone(),
+                &observation,
+                &mut OperationPeaks::default()
+            ));
         }
-        assert!(histories.resource_mut().observe(key.clone(), &observation));
+        assert!(histories.resource_mut().observe(
+            key.clone(),
+            &observation,
+            &mut OperationPeaks::default()
+        ));
     }
 
     fn lookup_shape(&self, key: &SketchKey, now_s: u64) -> Option<gang_scheduler::Shaped> {

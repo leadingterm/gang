@@ -151,6 +151,13 @@ pub fn attempts_path(signal: &Path) -> PathBuf {
     signal.with_file_name("attempts")
 }
 
+/// The remote gRPC log Bazel records for `run`: the action results the remote executor returned
+/// to it, beside the signal like the attempts counter.
+#[must_use]
+pub fn rpc_log_path(signal: &Path, run: &Run) -> PathBuf {
+    signal.with_file_name(format!("{run}.rpc"))
+}
+
 /// The arguments of `bazel clean`.
 #[must_use]
 pub fn clean_args() -> Vec<String> {

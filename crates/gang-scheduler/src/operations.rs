@@ -12,6 +12,7 @@ use gang_types::{
 
 use crate::qos;
 use crate::queue::OperationQueue;
+use crate::sketch::OperationPeaks;
 
 /// Monotonic and wall-clock reading passed explicitly into deterministic scheduler methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,6 +365,8 @@ pub struct Operation {
     pub escalated_memory: Bytes,
     /// Disk the operation's last disk escalation step reserved; zero until one does.
     pub escalated_disk: Bytes,
+    /// The memory and disk samples this operation's attempts contributed to its history key.
+    pub(crate) history_peaks: OperationPeaks,
     /// Speculative backfills interrupted before this operation completed.
     pub(crate) backfill_preemptions: u32,
     pub(crate) pending_block: Option<crate::pending::PendingBlock>,
@@ -637,6 +640,7 @@ impl Operations {
             retry_counts: RetryCounts::default(),
             escalated_memory: Bytes::new(0),
             escalated_disk: Bytes::new(0),
+            history_peaks: OperationPeaks::default(),
             backfill_preemptions: 0,
             pending_block: None,
         };

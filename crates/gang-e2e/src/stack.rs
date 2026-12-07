@@ -968,7 +968,19 @@ impl<'a> Stack<'a> {
                     cancel.fire(&describe_early_exit(event));
                 }
             });
-            let result = self.bazel.build_until(remote, probes, run, stop);
+            // A run's build records its remote RPCs, so the results its actions received can be
+            // read back ([`Limits::reported_peaks_kb`]).
+            let logged;
+            let bazel = match run {
+                Some(run) => {
+                    logged = self
+                        .bazel
+                        .with_rpc_log(&crate::flags::rpc_log_path(&self.signal_path, run));
+                    &logged
+                }
+                None => &self.bazel,
+            };
+            let result = bazel.build_until(remote, probes, run, stop);
             watcher_stop.notify_one();
             // The follower is an accelerator, not a verdict, even if its thread fails.
             let _ = watcher.join();
@@ -1503,6 +1515,11 @@ impl Limits for Stack<'_> {
 
     fn scope_exists(&self, scope: &ScopeFacts) -> Result<bool> {
         Ok(scope.directory.exists())
+    }
+
+    fn reported_peaks_kb(&self, run: &Run, probe: Probe) -> Result<Vec<u64>> {
+        let entries = crate::grpc_log::read(&crate::flags::rpc_log_path(&self.signal_path, run))?;
+        crate::grpc_log::reported_peaks_kb(&entries, &probe.label())
     }
 
     fn attempt_records(&self) -> Result<Vec<AttemptRecord>> {

@@ -2,7 +2,7 @@
 
 use crate::check::Check;
 use crate::errors::{E2eError, Result};
-use crate::execution::{Execution, held_build};
+use crate::execution::{Execution, Run, held_build, held_build_run};
 use crate::system::{AttemptRecord, Limits, PressureObservation, Probe};
 
 /// The first victim attempt is killed while its neighbour remains alive.
@@ -11,7 +11,8 @@ pub const VICTIM: &str = "pressure kills only the furthest-over action";
 pub const REQUEUE: &str = "pressure requeue succeeds without consuming generic retries";
 /// The retry reservation includes the measured peak and configured escalation.
 pub const RETRY_RESERVATION: &str = "pressure retry reserves the measured escalation";
-/// The next uncached action starts once with the learned peak and headroom.
+/// The next uncached action starts once, reserving headroom over the operation's one sample: the
+/// larger of the kill's lower bound and the retry's natural-exit peak.
 pub const LEARNING: &str = "pressure peak is learned by the next action";
 
 const VICTIM_ACTION: &str = "pressure_victim";
@@ -31,6 +32,9 @@ pub struct Evidence<'a> {
     pub retry_after_neighbour: bool,
     /// Records from the first build, in start order.
     pub attempts: &'a [AttemptRecord],
+    /// The peak, in KiB, the remote executor reported for the victim's last completed execution
+    /// in the first build: its successful retry's natural exit, the value the scheduler learns.
+    pub retry_peak_kb: Option<u64>,
     /// Next fresh build's outcome.
     pub next_succeeded: bool,
     /// Records added by the next fresh build.
@@ -83,13 +87,14 @@ pub fn verdicts(evidence: &Evidence<'_>) -> Vec<Check> {
         && neighbour == Some(NEIGHBOUR_KB)
         && evidence.retry_after_neighbour;
     let retry_ok = peak_kb > 0 && retry.is_some_and(|r| u128::from(r) >= required);
-    let learned = evidence.next_succeeded
-        && peak_kb > 0
-        && next.len() == 1
-        && evidence.next_attempts.len() == 1
-        && next
-            .first()
-            .is_some_and(|r| u128::from(r.memory_kb) >= headroom(peak_kb));
+    let retry_peak_kb = evidence.retry_peak_kb.unwrap_or(0);
+    let next_kb = (evidence.next_succeeded && next.len() == 1 && evidence.next_attempts.len() == 1)
+        .then(|| next.first().map(|r| u128::from(r.memory_kb)))
+        .flatten();
+    // The kill proved more than the peak it reached; the retry raises that sample, never lowers it.
+    let sample_kb = (peak_kb + 1).max(retry_peak_kb);
+    let learned =
+        peak_kb > 0 && retry_peak_kb > 0 && next_kb.is_some_and(|kb| kb >= headroom(sample_kb));
     vec![
         Check::expect(VICTIM, victim_ok, || {
             format!("pressure observation: {:?}", evidence.observation)
@@ -107,10 +112,11 @@ pub fn verdicts(evidence: &Evidence<'_>) -> Vec<Check> {
         }),
         Check::expect(LEARNING, learned, || {
             format!(
-                "next build succeeded={}, attempts={:?}, learned floor={} KiB",
+                "next build succeeded={}, attempts={:?}, required {} KiB from the kill peak \
+                 {peak_kb} KiB and the retry's reported peak {retry_peak_kb} KiB",
                 evidence.next_succeeded,
                 evidence.next_attempts,
-                headroom(peak_kb)
+                headroom(sample_kb)
             )
         }),
     ]
@@ -123,9 +129,11 @@ pub fn verdicts(evidence: &Evidence<'_>) -> Vec<Check> {
 pub fn pressure<S: Limits, E: Execution>(system: &S, exec: &E) -> Result<Vec<Check>> {
     system.start_server()?;
     exec.set_go(false)?;
-    let (build, (observation, retry_after_neighbour)) = held_build(
+    let run = Run::fresh()?;
+    let (build, (observation, retry_after_neighbour)) = held_build_run(
         system,
         exec,
+        &run,
         &[Probe::PressureVictim, Probe::PressureNeighbour],
         |lines| {
             let mut victim = None;
@@ -174,6 +182,10 @@ pub fn pressure<S: Limits, E: Execution>(system: &S, exec: &E) -> Result<Vec<Che
         },
     )?;
     let attempts = system.attempt_records()?;
+    let retry_peak_kb = system
+        .reported_peaks_kb(&run, Probe::PressureVictim)?
+        .last()
+        .copied();
     let (next_build, ()) = held_build(system, exec, &[Probe::PressureVictim], |_| Ok(()))?;
     let all_attempts = system.attempt_records()?;
     let next_attempts = all_attempts
@@ -184,6 +196,7 @@ pub fn pressure<S: Limits, E: Execution>(system: &S, exec: &E) -> Result<Vec<Che
         observation,
         retry_after_neighbour,
         attempts: &attempts,
+        retry_peak_kb,
         next_succeeded: next_build.succeeded(),
         next_attempts,
     }))

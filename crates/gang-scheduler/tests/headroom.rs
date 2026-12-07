@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gang_config::WholeKib;
-use gang_scheduler::{AttemptUsage, OperationStage, PriorityTier, WorkerEvent, WorkerExecuted};
+use gang_scheduler::{
+    AttemptUsage, OperationStage, PriorityTier, Termination, WorkerEvent, WorkerExecuted,
+};
 use gang_types::{
     Bytes, FleetActionPolicy, FleetCatalog, FleetName, FleetProperties, InstanceId, Isa, Resources,
     property,
@@ -83,9 +85,8 @@ fn whole_worker_action_survives_a_stream_of_small_actions() {
                 WorkerEvent::Executed(WorkerExecuted {
                     attempt_id,
                     usage: AttemptUsage::default(),
-                    kill: None,
+                    termination: Termination::Exited,
                     side_channel_memory_failure: false,
-                    deadline_exceeded: false,
                 }),
                 "small finished",
                 true,
@@ -171,9 +172,8 @@ fn aged_interactive_head_drains_while_a_gate_waits_and_other_workers_backfill() 
         WorkerEvent::Executed(WorkerExecuted {
             attempt_id,
             usage: AttemptUsage::default(),
-            kill: None,
+            termination: Termination::Exited,
             side_channel_memory_failure: false,
-            deadline_exceeded: false,
         }),
         "interactive worker released",
         true,
@@ -243,9 +243,8 @@ fn long_running_backfill_cannot_reset_the_gate_workers_drain() {
         WorkerEvent::Executed(WorkerExecuted {
             attempt_id,
             usage: AttemptUsage::default(),
-            kill: None,
+            termination: Termination::Exited,
             side_channel_memory_failure: false,
-            deadline_exceeded: false,
         }),
         "last gate blocker released at 121s",
         true,

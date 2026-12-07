@@ -10,8 +10,8 @@ Learned memory history above a fleet's usable capacity used to be clamped onto a
 
 ## Decision
 
-- Learned memory demand, whether from the histogram or a kill floor, never refuses admission and never fails a queued action.
-- An action is admitted to the fleets whose declared properties match its own, that serve its rootfs pin now and whose current ceilings hold its client floors. Its candidates are the admitted fleets that may hold the demand: fleets whose observed usable memory per instance holds it, plus fleets still sized by an estimate, which may be low. A demand set by a kill peak is a lower bound and fits only strictly below the usable memory.
+- Learned memory demand, kill samples included (ADR-71), never refuses admission and never fails a queued action.
+- An action is admitted to the fleets whose declared properties match its own, that serve its rootfs pin now and whose current ceilings hold its client floors. Its candidates are the admitted fleets that may hold the demand: fleets whose observed usable memory per instance holds it, plus fleets still sized by an estimate, which may be low. A kill's sample sits 1 KiB above the peak it reached, so usable memory equal to that peak does not hold it.
 - When no admitted fleet may hold the demand, every admitted fleet stays a candidate and the reservation is fitted at the largest candidate's usable ceiling, with whole-worker CPU at physical capacity.
 - A refit fits what the history asks for, as admission does, so a reservation rises and falls with history and capacity. Only the operation's own escalation floors it, never an earlier fit, and an escalated operation prefers the admitted fleets that hold its escalation. Escalation weighs every admitted fleet, never the candidates learned demand narrowed.
 - Every change to a family's history refits its live operations, and a fleet starting or stopping to serve a rootfs refits the queued actions pinned to it. A pinned action waits or fails only while no admitted fleet serves its rootfs, never because learned demand narrowed it to fleets that do not. A capacity change refits every live operation matching a changed fleet, deriving its admitted fleets again. Each refit starts from the admitted fleets, so it widens the candidates as well as narrowing them, and the fleets it changes are rescanned at once.
@@ -19,7 +19,7 @@ Learned memory history above a fleet's usable capacity used to be clamped onto a
 
 ## Consequences
 
-An action family that outgrew every fleet runs at the largest ceiling, so it either succeeds there or ends on its own kill. A success at the ceiling then releases the kill floor (#217). Narrowing still keeps such actions off fleets that are too small to hold them. Operators see oversized families through kills and escalation failures, not admission errors.
+An action family that outgrew every fleet runs at the largest ceiling, so it either succeeds there or ends on its own kill. Its kill is one sample of its operation, which ages out with the history window (ADR-71). Narrowing still keeps such actions off fleets that are too small to hold them. Operators see oversized families through kills and escalation failures, not admission errors.
 
 ## Rejected alternatives
 

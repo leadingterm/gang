@@ -7,8 +7,8 @@ use std::time::Duration;
 use gang_clock::Timestamp;
 use gang_config::HistoryWindow;
 use gang_scheduler::{
-    ActionDurations, Budget, Histories, MemoryDemand, Observation, Policy, ResourceSketch, Shaped,
-    SketchKey, history_id,
+    ActionDurations, Budget, Ending, Histories, MemoryDemand, Observation, OperationPeaks, Policy,
+    ResourceSketch, Shaped, SketchKey, history_id,
 };
 use gang_spi::{LearnedHistory, RecordId, RecordKey, RecordKind};
 use gang_types::Percent;
@@ -19,14 +19,13 @@ const TARGET_RESOURCE_ID: [u8; 32] = [
 ];
 
 const TARGET_RESOURCE_BODY: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 4, 4, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
+    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 5, 4, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
     0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 47, 47, 97, 112, 112, 58, 98, 105, 110, 1, 10, 0, 0, 0, 67, 112,
     112, 67, 111, 109, 112, 105, 108, 101, 2, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 5, 1, 0, 0,
     0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 48, 117, 0, 0, 0, 0, 0, 0, 244, 1, 0, 0, 0, 0, 0,
-    0, 0, 8, 0, 0, 0, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1,
-    1, 0, 0, 0, 0, 0, 0, 0, 115, 87, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0,
-    0, 0, 64, 156, 0, 0, 0, 0, 0, 0, 128, 81, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 8, 0, 0, 0, 0, 0, 0, 1, 6, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 0, 0, 0, 0, 0, 0, 0, 0, 65,
+    156, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0,
+    0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 const COMMAND_RESOURCE_ID: [u8; 32] = [
@@ -35,11 +34,10 @@ const COMMAND_RESOURCE_ID: [u8; 32] = [
 ];
 
 const COMMAND_RESOURCE_BODY: &[u8] = &[
-    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 4, 4, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
+    1, 0, 0, 0, 0, 0, 2, 163, 0, 78, 76, 72, 83, 5, 4, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 1, 0, 0,
     0, 0, 0, 0, 0, 2, 11, 0, 0, 0, 100, 101, 97, 100, 98, 101, 101, 102, 47, 54, 52, 1, 0, 0, 0, 1,
     5, 1, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 115,
     87, 0, 0, 0, 0, 0, 0, 220, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 163, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0,
     0, 0, 0, 0, 0,
 ];
@@ -138,11 +136,8 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         median.resource().shape(&target_entry),
         Shaped {
             cpu_count: 653,
-            memory_kb: 48_000,
-            memory_demand: MemoryDemand {
-                kb: 40_000,
-                killed: true,
-            },
+            memory_kb: 48_002,
+            memory_demand: MemoryDemand { kb: 40_001 },
             disk_kb: 2_458,
             class: None,
         }
@@ -157,10 +152,7 @@ fn golden_v1_records_decode_reencode_byte_for_byte() {
         Shaped {
             cpu_count: 1_800,
             memory_kb: 26_865,
-            memory_demand: MemoryDemand {
-                kb: 22_387,
-                killed: false,
-            },
+            memory_demand: MemoryDemand { kb: 22_387 },
             disk_kb: 1_844,
             class: None,
         }
@@ -209,9 +201,10 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
             peak_disk_kb: 1_536,
             killed_peak_memory_kb: Some(40_000),
             killed_peak_disk_kb: None,
-            killed: true,
+            ending: Ending::Killed,
             now_s: 86_400,
         },
+        &mut OperationPeaks::default(),
     );
     fresh.resource_mut().observe(
         target_key.clone(),
@@ -221,9 +214,10 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
             peak_disk_kb: 2_048,
             killed_peak_memory_kb: None,
             killed_peak_disk_kb: None,
-            killed: false,
+            ending: Ending::Exited,
             now_s: 172_800,
         },
+        &mut OperationPeaks::default(),
     );
     let cmd_obs = Observation {
         peak_memory_kb: 22_387,
@@ -231,11 +225,19 @@ fn golden_v1_replay_from_observations_and_percentile_override() {
         peak_disk_kb: 1_536,
         killed_peak_memory_kb: None,
         killed_peak_disk_kb: None,
-        killed: false,
+        ending: Ending::Exited,
         now_s: 172_800,
     };
-    assert!(!fresh.resource_mut().observe(cmd_key.clone(), &cmd_obs));
-    assert!(fresh.resource_mut().observe(cmd_key, &cmd_obs));
+    assert!(!fresh.resource_mut().observe(
+        cmd_key.clone(),
+        &cmd_obs,
+        &mut OperationPeaks::default()
+    ));
+    assert!(
+        fresh
+            .resource_mut()
+            .observe(cmd_key, &cmd_obs, &mut OperationPeaks::default())
+    );
     fresh.durations_mut().record(
         "//app:bin",
         "CppCompile",

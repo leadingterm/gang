@@ -597,10 +597,24 @@ pub fn held_build<S: System, E: Execution, T>(
     probes: &[Probe],
     during: impl FnOnce(&mut Lines<'_, E>) -> Result<T>,
 ) -> Result<(BuildOutcome, T)> {
-    let run = Run::fresh()?;
+    held_build_run(system, exec, &Run::fresh()?, probes, during)
+}
+
+/// [`held_build`] as `run`, for a scenario that reads what the run recorded after it ends.
+///
+/// # Errors
+///
+/// As [`held_build`], except that the run is the caller's.
+pub fn held_build_run<S: System, E: Execution, T>(
+    system: &S,
+    exec: &E,
+    run: &Run,
+    probes: &[Probe],
+    during: impl FnOnce(&mut Lines<'_, E>) -> Result<T>,
+) -> Result<(BuildOutcome, T)> {
     std::thread::scope(|scope| {
         let build = scope.spawn(|| {
-            let outcome = system.build_run(probes, &run);
+            let outcome = system.build_run(probes, run);
             exec.end_lines()?;
             outcome
         });
@@ -608,7 +622,7 @@ pub fn held_build<S: System, E: Execution, T>(
             system,
             lines: Lines {
                 exec,
-                run: &run,
+                run,
                 ended: false,
             },
         };

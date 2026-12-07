@@ -73,7 +73,10 @@ pub struct AttemptUsage {
     /// most of its time at rather than its peak; `None` until the attempt has run for at least
     /// one window.
     pub window_quantile_cpu_millicores: Option<u64>,
-    /// Peak memory observed in the attempt's `cgroup` or side-channel report, in bytes.
+    /// Peak memory of the attempt, in bytes: the largest of every reading, so the kernel's
+    /// high-water mark (`memory.peak`) wherever the kernel exposes it, and otherwise the largest
+    /// sampled working set or sandbox report. The scheduler learns from this value and the
+    /// action result reports the same one.
     pub peak_memory_bytes: Option<u64>,
     /// Peak action work-directory disk usage observed for the attempt, in bytes.
     pub peak_disk_bytes: Option<u64>,
@@ -81,27 +84,14 @@ pub struct AttemptUsage {
     pub oom_kills: u64,
     /// Whether periodic resource sampling observed the running attempt.
     pub sampled: bool,
-    working_set_observed: bool,
 }
 
 impl AttemptUsage {
-    /// Records a memory observation in bytes, retaining the maximum peak.
+    /// Records a memory reading in bytes (a sampled working set, the kernel's `memory.peak` or a
+    /// sandbox report), retaining the maximum. The kernel's high-water mark bounds every working
+    /// set the scope held, so where it is read it is the peak.
     pub fn record_memory(&mut self, bytes: u64) {
-        if self.working_set_observed {
-            return;
-        }
         self.peak_memory_bytes = Some(self.peak_memory_bytes.map_or(bytes, |prev| prev.max(bytes)));
-    }
-
-    /// Records a sampled working set, replacing any earlier kernel peak fallback.
-    pub fn record_working_set(&mut self, bytes: u64) {
-        if self.working_set_observed {
-            self.peak_memory_bytes =
-                Some(self.peak_memory_bytes.map_or(bytes, |prev| prev.max(bytes)));
-        } else {
-            self.peak_memory_bytes = Some(bytes);
-            self.working_set_observed = true;
-        }
     }
 
     /// Records a disk usage observation in bytes, retaining the maximum peak.
@@ -1485,7 +1475,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
                 .filter(|value| *value > 0)
             {
                 entry.last_working_set_bytes = memory;
-                entry.usage.record_working_set(memory);
+                entry.usage.record_memory(memory);
             }
             let Some(cpu) = sample.cpu_time else { continue };
             entry.usage.record_cpu_time(cpu);
@@ -1747,7 +1737,7 @@ impl<P: SampleProbe> WorkerSampler<P> {
                 .or(sample.current_memory_bytes)
                 .filter(|value| *value > 0)
             {
-                entry.usage.record_working_set(current);
+                entry.usage.record_memory(current);
                 entry.last_working_set_bytes = current;
             }
             if let Some(peak) = sample.peak_memory_bytes {
@@ -2746,7 +2736,11 @@ mod tests {
         // Once a2 finishes, usage is captured and quiescence settles.
         let usage = g2.finish();
         assert!(usage.sampled);
-        assert_eq!(usage.peak_memory_bytes, Some(250_000));
+        assert_eq!(
+            usage.peak_memory_bytes,
+            Some(260_000),
+            "the kernel high-water mark, above the 250k working set"
+        );
         assert_eq!(usage.cpu_time, Some(Duration::from_millis(80)));
         assert!(registry.is_quiescence_settled());
         Ok(())
@@ -3150,7 +3144,11 @@ mod tests {
             kill,
         });
         assert!(sampler.sample_memory_attempts().is_empty());
-        assert_eq!(guard.finish().peak_memory_bytes, Some(768));
+        assert_eq!(
+            guard.finish().peak_memory_bytes,
+            Some(8192),
+            "memory.peak, above the 768-byte working set"
+        );
 
         std::fs::write(cgroup.join("memory.stat"), "inactive_file 1024\n")?;
         assert_eq!(
@@ -3271,7 +3269,11 @@ mod tests {
 
         let usage = guard.finish();
         assert!(usage.sampled);
-        assert_eq!(usage.peak_memory_bytes, Some(777));
+        assert_eq!(
+            usage.peak_memory_bytes,
+            Some(888),
+            "memory.peak, above the 777-byte working set"
+        );
         assert_eq!(usage.peak_disk_bytes, Some(333));
         assert_eq!(usage.cpu_time, Some(Duration::from_millis(12)));
         Ok(())

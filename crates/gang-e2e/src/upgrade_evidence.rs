@@ -5,10 +5,12 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use gang_reapi::build::bazel::remote::execution::v2::WaitExecutionRequest;
 use prost::Message;
 use serde_json::Value;
 
 use crate::errors::{E2eError, Result};
+use crate::grpc_log::{self, CallDetail, details};
 
 /// Observed actions and transport calls. RPC failures and retries are diagnostics, not verdicts.
 ///
@@ -28,68 +30,6 @@ pub(crate) struct BuildEvidence {
     pub(crate) execute_wait_correlations: usize,
 }
 
-// These projections use Bazel 8.7's remote execution log wire numbers. Unknown fields are skipped.
-#[derive(Clone, PartialEq, Message)]
-struct LogEntry {
-    #[prost(message, optional, tag = "2")]
-    status: Option<Status>,
-    #[prost(string, tag = "3")]
-    method_name: String,
-    #[prost(message, optional, tag = "4")]
-    details: Option<Details>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct Status {
-    #[prost(int32, tag = "1")]
-    code: i32,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct Details {
-    #[prost(
-        oneof = "details::Call",
-        tags = "5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16"
-    )]
-    call: Option<details::Call>,
-}
-
-mod details {
-    #[derive(Clone, PartialEq, prost::Oneof)]
-    pub(super) enum Call {
-        #[prost(bytes, tag = "5")]
-        Read(Vec<u8>),
-        #[prost(bytes, tag = "6")]
-        Write(Vec<u8>),
-        #[prost(bytes, tag = "7")]
-        Execute(Vec<u8>),
-        #[prost(bytes, tag = "8")]
-        GetActionResult(Vec<u8>),
-        #[prost(bytes, tag = "9")]
-        WaitExecution(Vec<u8>),
-        #[prost(bytes, tag = "10")]
-        FindMissingBlobs(Vec<u8>),
-        #[prost(bytes, tag = "12")]
-        GetCapabilities(Vec<u8>),
-        #[prost(bytes, tag = "13")]
-        UpdateActionResult(Vec<u8>),
-        #[prost(bytes, tag = "14")]
-        QueryWriteStatus(Vec<u8>),
-        #[prost(bytes, tag = "15")]
-        Split(Vec<u8>),
-        #[prost(bytes, tag = "16")]
-        Splice(Vec<u8>),
-    }
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct CallDetail {
-    #[prost(bytes, optional, tag = "1")]
-    request: Option<Vec<u8>>,
-    #[prost(message, repeated, tag = "2")]
-    responses: Vec<Operation>,
-}
-
 #[derive(Clone, PartialEq, Message)]
 struct RequestDetail {
     #[prost(bytes, optional, tag = "1")]
@@ -104,12 +44,6 @@ struct WriteDetail {
     offsets: Vec<i64>,
     #[prost(int64, repeated, tag = "6")]
     finish_writes: Vec<i64>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct Operation {
-    #[prost(string, tag = "1")]
-    name: String,
 }
 
 impl BuildEvidence {
@@ -166,13 +100,9 @@ impl BuildEvidence {
     }
 
     fn read_rpc(&mut self, path: &Path) -> Result<()> {
-        let bytes = fs::read(path).map_err(E2eError::io(format!("reading {}", path.display())))?;
-        let mut remaining = bytes.as_slice();
         let mut failed = HashSet::<(String, Vec<u8>)>::new();
         let mut operations = HashSet::<String>::new();
-        while !remaining.is_empty() {
-            let entry = LogEntry::decode_length_delimited(&mut remaining)
-                .map_err(E2eError::system_from("decoding Bazel gRPC log"))?;
+        for entry in grpc_log::read(path)? {
             self.rpc_calls += 1;
             let failure = entry.status.as_ref().is_some_and(|status| status.code != 0);
             self.rpc_failures += usize::from(failure);
@@ -221,7 +151,7 @@ impl BuildEvidence {
                     }
                 }
             } else if wait {
-                let operation = Operation::decode(request.as_slice())
+                let operation = WaitExecutionRequest::decode(request.as_slice())
                     .map_err(E2eError::system_from("decoding WaitExecution request"))?;
                 if operations.contains(&operation.name) {
                     self.execute_wait_correlations += 1;
@@ -243,7 +173,10 @@ impl BuildEvidence {
 
 #[cfg(test)]
 mod tests {
+    use gang_reapi::google::longrunning::Operation;
+
     use super::*;
+    use crate::grpc_log::{Details, LogEntry, Status};
 
     const ACTION: &str = r#"{"id":{"actionCompleted":{}},"action":{"success":true}}"#;
     const FINISHED: &str =
@@ -260,6 +193,7 @@ mod tests {
 
     fn record(method: &str, status: i32, call: details::Call, output: &mut Vec<u8>) {
         LogEntry {
+            metadata: None,
             status: Some(Status { code: status }),
             method_name: method.to_owned(),
             details: Some(Details { call: Some(call) }),
@@ -338,13 +272,14 @@ mod tests {
             request: Some(vec![8, 3]),
             responses: vec![Operation {
                 name: "operation/1".to_owned(),
+                ..Operation::default()
             }],
         }
         .encode_to_vec();
         record("execute", 0, details::Call::Execute(execute), &mut rpc);
         let wait = CallDetail {
             request: Some(
-                Operation {
+                WaitExecutionRequest {
                     name: "operation/1".to_owned(),
                 }
                 .encode_to_vec(),

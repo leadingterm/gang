@@ -11,8 +11,8 @@ use std::time::Duration;
 use gang_clock::Tick;
 use gang_scheduler::{
     AttemptUsage, CompletionStatus, DeclineReason, Effect, OperationKey, OperationUpdate,
-    PriorityTier, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
-    WorkerKey,
+    PriorityTier, Termination, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure,
+    WorkerFailureCode, WorkerKey,
 };
 use gang_spi::ListingLimits;
 use gang_types::{AttemptId, InstanceId, Mnemonic};
@@ -430,9 +430,8 @@ fn release_overrun_compute(
                 cpu_time: Some(wasted),
                 ..AttemptUsage::default()
             },
-            kill: None,
+            termination: Termination::Exited,
             side_channel_memory_failure: false,
-            deadline_exceeded: false,
         }),
         "speculative cleanup",
         true,

@@ -1,0 +1,3 @@
+### Fixed
+
+- A memory or disk kill no longer pins its key's reservation. An operation now contributes one memory and one disk sample to its history: a kill records the peak it reached plus 1 KiB, a later attempt of the same operation raises that sample and never lowers it, and the sample ages out with the history window like any other. An escalation chain therefore counts once, one kill cannot outweigh a busy key's p95, and kill floors, their releases and learning ceilings are gone (ADR-71). Cancelled and deadline-stopped attempts teach no memory or disk. A key whose memory or disk nothing has measured reserves that dimension's cold-start default instead of nothing.

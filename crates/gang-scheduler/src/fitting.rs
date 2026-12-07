@@ -455,33 +455,63 @@ pub(crate) fn lookup_history_keys(
             .unwrap_or(0)
             .min(bounds.cpu_ceiling_millicores.unwrap_or(u64::MAX));
     }
-    let with_cold_default = |learned, floor: Option<u64>, default| {
-        if !has_exact_history && learned == 0 && cold_start.enabled && floor.is_none() {
+    LearnedReservation {
+        resources: with_cold_defaults(
+            ActionResources {
+                cpu_millicores: cpu,
+                memory: Bytes::kib(memory_kb),
+                disk: Bytes::kib(disk_kb),
+            },
+            has_exact_history,
+            cold_start,
+            bounds.floors,
+        ),
+        memory_demand,
+    }
+}
+
+/// Completes a `learned` reservation with cold-start defaults (`§5.3` step 4), the one rule
+/// shared by admission and every refit. A dimension with a client floor never takes a default.
+///
+/// Memory and disk are learned only from natural exits and from kills of that resource, so other
+/// history says nothing about them: each takes its own cold default whenever it learned nothing.
+/// This deploy discards history anyway (resource generation 4), so no history recorded before
+/// disk was measured survives it. CPU stays at zero once `has_exact_history`.
+#[must_use]
+pub(crate) fn with_cold_defaults(
+    learned: ActionResources,
+    has_exact_history: bool,
+    cold_start: &ColdStartTuning,
+    floors: ClientFloors,
+) -> ActionResources {
+    let cold = |learned: u64, floor: Option<u64>, default: u64| {
+        if learned == 0 && cold_start.enabled && floor.is_none() {
             default
         } else {
             learned
         }
     };
-    let floors = bounds.floors;
-    LearnedReservation {
-        resources: ActionResources {
-            cpu_millicores: with_cold_default(
-                cpu,
-                floors.cpu_millicores,
-                u64::from(cold_start.cpu_millicores.get()),
-            ),
-            memory: Bytes::kib(with_cold_default(
-                memory_kb,
-                floors.memory_kb,
-                cold_start.memory.as_units(),
-            )),
-            disk: Bytes::kib(with_cold_default(
-                disk_kb,
-                floors.disk_kb,
-                cold_start.disk.as_units(),
-            )),
-        },
-        memory_demand,
+    let cpu_millicores = if has_exact_history {
+        learned.cpu_millicores
+    } else {
+        cold(
+            learned.cpu_millicores,
+            floors.cpu_millicores,
+            u64::from(cold_start.cpu_millicores.get()),
+        )
+    };
+    ActionResources {
+        cpu_millicores,
+        memory: Bytes::kib(cold(
+            learned.memory.get().div_ceil(1024),
+            floors.memory_kb,
+            cold_start.memory.as_units(),
+        )),
+        disk: Bytes::kib(cold(
+            learned.disk.get().div_ceil(1024),
+            floors.disk_kb,
+            cold_start.disk.as_units(),
+        )),
     }
 }
 
@@ -745,7 +775,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::sketch::{Budget, Observation, Policy};
+    use crate::sketch::{Budget, Ending, Observation, OperationPeaks, Policy};
 
     fn fleet(
         name: &str,
@@ -863,11 +893,20 @@ mod tests {
                 key.clone(),
                 &Observation {
                     peak_memory_kb: 64 * 1024 * 1024,
-                    killed_peak_memory_kb: Some(64 * 1024 * 1024),
-                    killed: true,
                     now_s: second,
                     ..Observation::default()
                 },
+                &mut OperationPeaks::default(),
+            ));
+            assert!(sketch.observe(
+                key.clone(),
+                &Observation {
+                    killed_peak_memory_kb: Some(64 * 1024 * 1024),
+                    ending: Ending::Killed,
+                    now_s: second,
+                    ..Observation::default()
+                },
+                &mut OperationPeaks::default(),
             ));
         }
         let memory_ceiling_kb = 4 * 1024 * 1024;
@@ -888,15 +927,13 @@ mod tests {
         assert_eq!(
             learned.memory_demand,
             MemoryDemand {
-                kb: 64 * 1024 * 1024,
-                killed: true,
+                kb: 64 * 1024 * 1024 + 1,
             },
             "the measured demand is not bounded by the ceiling"
         );
         let retained = sketch.lookup(&key, second_half).expect("retained history");
-        assert_eq!(retained.current.max_memory_kb, 64 * 1024 * 1024);
-        assert_eq!(retained.previous.max_memory_kb, 64 * 1024 * 1024);
-        assert_eq!(retained.killed_peak_memory_kb, 64 * 1024 * 1024);
+        assert_eq!(retained.current.max_memory_kb, 64 * 1024 * 1024 + 1);
+        assert_eq!(retained.previous.max_memory_kb, 64 * 1024 * 1024 + 1);
     }
 
     #[test]
@@ -923,10 +960,11 @@ mod tests {
             SketchKey::for_attempt(None, None, "cmd1"),
             &Observation {
                 now_s: 10,
-                peak_memory_kb: 100_000,
-                killed: true,
+                killed_peak_memory_kb: Some(100_000),
+                ending: Ending::Killed,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         );
         sketch.observe(
             SketchKey::for_attempt(None, Some("CppLink"), ""),
@@ -935,6 +973,7 @@ mod tests {
                 peak_memory_kb: 200_000,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         );
         sketch.observe(
             SketchKey::for_attempt(Some("//pkg:a"), None, ""),
@@ -943,6 +982,7 @@ mod tests {
                 peak_memory_kb: 300_000,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         );
         sketch.observe(
             SketchKey::for_attempt(Some("//pkg:a"), Some("CppCompile"), ""),
@@ -951,6 +991,7 @@ mod tests {
                 peak_memory_kb: 400_000,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         );
 
         let by_target_mnemonic = lookup_learned_or_cold_start(
@@ -995,7 +1036,70 @@ mod tests {
             &cold,
             ClientFloors::default(),
         );
-        assert_eq!(by_command_only.memory, Bytes::kib(120_000));
+        assert_eq!(by_command_only.memory, Bytes::kib(120_002)); // (100_000 + 1) * 1.2
+    }
+
+    #[test]
+    fn a_kill_reaches_no_sibling_target_and_no_mnemonic() {
+        let mut sketch = test_sketch();
+        let cold = ColdStartTuning::default();
+        // Five sibling targets with CPU history, so a sibling lookup takes the fallback path.
+        for index in 0..5 {
+            assert!(sketch.observe(
+                SketchKey::for_attempt(
+                    Some(&format!("//pkg:cell_{index}")),
+                    Some("TestRunner"),
+                    ""
+                ),
+                &Observation {
+                    cpu_millicores: Some(2_000),
+                    peak_memory_kb: 2 * 1024 * 1024,
+                    now_s: 10,
+                    ..Observation::default()
+                },
+                &mut OperationPeaks::default(),
+            ));
+        }
+        assert!(sketch.observe(
+            SketchKey::for_attempt(Some("//pkg:cell_0"), Some("TestRunner"), ""),
+            &Observation {
+                cpu_millicores: Some(2_000),
+                killed_peak_memory_kb: Some(127 * 1024 * 1024),
+                ending: Ending::Killed,
+                now_s: 10,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        ));
+        let lookup = |sketch: &mut ResourceSketch, target| {
+            lookup_learned_or_cold_start(
+                sketch,
+                target,
+                Some("TestRunner"),
+                "cmd",
+                11,
+                &cold,
+                ClientFloors::default(),
+            )
+        };
+        let killed = lookup(&mut sketch, Some("//pkg:cell_0"));
+        assert!(killed.memory > Bytes::gib(127), "{killed:?}");
+        let sibling = lookup(&mut sketch, Some("//pkg:new"));
+        assert!(
+            sibling.cpu_millicores > 250,
+            "CPU from siblings: {sibling:?}"
+        );
+        assert_eq!(
+            sibling.memory,
+            Bytes::gib(4),
+            "the cold default, no sibling memory"
+        );
+        let mnemonic = lookup(&mut sketch, None);
+        assert_eq!(
+            mnemonic.memory,
+            Bytes::gib(4),
+            "the cold default, no mnemonic memory"
+        );
     }
 
     #[test]
@@ -1016,6 +1120,7 @@ mod tests {
                         now_s: 10,
                         ..Observation::default()
                     },
+                    &mut OperationPeaks::default(),
                 );
             }
         }
@@ -1052,6 +1157,7 @@ mod tests {
                     now_s: second,
                     ..Observation::default()
                 },
+                &mut OperationPeaks::default(),
             ));
         }
         for target in ["//pkg:new", "//other:new"] {
@@ -1079,6 +1185,7 @@ mod tests {
                     now_s: 10,
                     ..Observation::default()
                 },
+                &mut OperationPeaks::default(),
             ));
         }
         let cold = ColdStartTuning::default();
@@ -1114,6 +1221,7 @@ mod tests {
                 now_s: 10,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         ));
         let estimate = lookup_learned_or_cold_start(
             &mut sketch,
@@ -1135,6 +1243,55 @@ mod tests {
     }
 
     #[test]
+    fn memory_learned_only_from_a_stop_and_a_disk_kill_takes_its_cold_default() {
+        let mut sketch = test_sketch();
+        let key = SketchKey::for_attempt(Some("//pkg:cell"), Some("Tlc"), "");
+        assert!(sketch.observe(
+            key.clone(),
+            &Observation {
+                cpu_millicores: Some(2_000),
+                peak_memory_kb: 2 * 1024 * 1024,
+                ending: Ending::Stopped,
+                now_s: 10,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        ));
+        assert!(sketch.observe(
+            key,
+            &Observation {
+                killed_peak_disk_kb: Some(5 * 1024 * 1024),
+                ending: Ending::Killed,
+                now_s: 10,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        ));
+        let estimate = lookup_learned_or_cold_start(
+            &mut sketch,
+            Some("//pkg:cell"),
+            Some("Tlc"),
+            "",
+            11,
+            &ColdStartTuning::default(),
+            ClientFloors::default(),
+        );
+        assert_eq!(
+            estimate.memory,
+            Bytes::gib(4),
+            "nothing measured memory: the cold default, never zero"
+        );
+        assert!(
+            estimate.cpu_millicores > 1_000,
+            "CPU is learned from the stop: {estimate:?}"
+        );
+        assert!(
+            estimate.disk >= Bytes::gib(5),
+            "disk learns from its kill: {estimate:?}"
+        );
+    }
+
+    #[test]
     fn targetless_actions_preserve_legacy_exact_history_and_cold_misses() {
         let mut sketch = test_sketch();
         let cold = ColdStartTuning::default();
@@ -1145,8 +1302,12 @@ mod tests {
             now_s: 10,
             ..Observation::default()
         };
-        assert!(!sketch.observe(command.clone(), &command_sample));
-        assert!(sketch.observe(command, &command_sample));
+        assert!(!sketch.observe(
+            command.clone(),
+            &command_sample,
+            &mut OperationPeaks::default()
+        ));
+        assert!(sketch.observe(command, &command_sample, &mut OperationPeaks::default()));
         for index in 0..5 {
             assert!(sketch.observe(
                 SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
@@ -1155,6 +1316,7 @@ mod tests {
                     now_s: 10,
                     ..Observation::default()
                 },
+                &mut OperationPeaks::default(),
             ));
         }
         let mut estimate = |command| {
@@ -1173,8 +1335,8 @@ mod tests {
         assert_eq!(known.memory, Bytes::kib(120_000));
         assert_eq!(
             known.disk,
-            Bytes::new(0),
-            "legacy exact history had no disk measurement"
+            Bytes::gib(4),
+            "exact history without a disk measurement takes the disk cold default"
         );
         let catalog =
             FleetCatalog::try_new(vec![fleet("worker", Isa::X86_64, 8, 16, 100, None, false)])
@@ -1190,7 +1352,7 @@ mod tests {
             DiskMinReservation::from_units(1024 * 1024),
         )
         .expect("legacy action fits");
-        assert_eq!(fit.reservation.disk, Bytes::new(0));
+        assert_eq!(fit.reservation.disk, Bytes::gib(4));
         let unknown = estimate("cmd2");
         assert_eq!(unknown.cpu_millicores, 250);
         assert_eq!(unknown.memory, Bytes::gib(4));
@@ -1203,6 +1365,7 @@ mod tests {
                 now_s: 11,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         ));
         let combined = lookup_learned_or_cold_start(
             &mut sketch,
@@ -1230,10 +1393,11 @@ mod tests {
                 key,
                 &Observation {
                     peak_memory_kb: 122 * 1024 * 1024,
-                    killed: true,
+                    ending: Ending::Killed,
                     now_s: 10,
                     ..Observation::default()
                 },
+                &mut OperationPeaks::default(),
             );
         }
         for mnemonic in [Some("CppLink"), None] {

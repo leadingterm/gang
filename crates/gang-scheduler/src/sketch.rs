@@ -1,10 +1,12 @@
 //! Bounded resource histograms (log2 for memory and disk, `2^(1/4)` for `CPU`), per-key `LRU`
-//! families, and v4 snapshot codec.
+//! families, and the snapshot codec.
 //!
 //! A pure, single-owner state machine for resource sampling.
 //! A sample counts for between half a window and a whole one (two half-window histograms per
-//! entry). Kill floors expire with the window. Command keys stay on probation until their second
-//! sighting or a kill.
+//! entry). An operation contributes one memory and one disk sample to its key: the peak a kill
+//! reached as a lower bound, raised by any larger peak its later attempts measure (see
+//! [`OperationPeaks`]). Cancelled and deadline-stopped attempts teach CPU only. Command keys stay
+//! on probation until their second sighting or a kill.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -60,7 +62,7 @@ pub const DEFAULT_WINDOW_DAYS: u64 = 7;
 pub const DEFAULT_HEADROOM_PERCENT: u64 = 20;
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"NLHS";
-const SNAPSHOT_VERSION: u8 = 4;
+const SNAPSHOT_VERSION: u8 = 5;
 
 /// An `O(1)` bounded `LRU` map backed by an index-linked list and a `HashMap`.
 #[derive(Debug, Clone)]
@@ -701,6 +703,12 @@ impl Hist {
         *bucket = bucket.saturating_add(1);
     }
 
+    /// Removes one observation of `value` from its log2 bucket.
+    fn remove(&mut self, value: u64) {
+        let bucket = &mut self.0[Self::bucket(value)];
+        *bucket = bucket.saturating_sub(1);
+    }
+
     /// Returns the total sample count across all buckets.
     #[must_use]
     pub fn total(&self) -> u64 {
@@ -744,7 +752,7 @@ pub struct Half {
     pub max_disk_kb: u64,
 }
 
-/// Learned measurements and kill floors for one key across two half-windows.
+/// Learned measurements for one key across two half-windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     /// Cumulative number of samples recorded for this entry.
@@ -753,14 +761,6 @@ pub struct Entry {
     pub current: Half,
     /// Previous half-window samples.
     pub previous: Half,
-    /// Largest measured memory kill peak (or reservation when unavailable) in `KiB`.
-    pub killed_peak_memory_kb: u64,
-    /// Unix seconds when `killed_peak_memory_kb` was recorded.
-    pub killed_memory_s: u64,
-    /// Largest measured disk kill peak (or reservation when unavailable) in `KiB`.
-    pub killed_peak_disk_kb: u64,
-    /// Unix seconds when `killed_peak_disk_kb` was recorded.
-    pub killed_disk_s: u64,
     /// Unix seconds of the most recent sample.
     pub last_seen_s: u64,
     /// Half-window period index `now_s / (window_s / 2)` for `current`.
@@ -776,14 +776,27 @@ pub struct Entry {
     pub live_seen_s: u64,
 }
 
+/// How an observed attempt ended, which decides what its memory and disk peaks teach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ending {
+    /// The process ended on its own, with any exit code: its peaks are measurements.
+    #[default]
+    Exited,
+    /// The attempt was cancelled or hit its deadline: its peaks are truncated and teach nothing.
+    Stopped,
+    /// A resource kill: the killed resource's peak is a lower bound of its operation's demand
+    /// (bypasses command probation). Its other peaks are truncated and teach nothing.
+    Killed,
+}
+
 /// One attempt's resource measurements passed to [`ResourceSketch::observe`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Observation {
     /// Peak memory observed in `KiB`.
     pub peak_memory_kb: u64,
     /// Learned CPU millicores: the larger of the attempt's window quantile and its lifetime
-    /// average, or `None` when the worker did not measure CPU. An unmeasured
-    /// attempt contributes no CPU sample.
+    /// average, or `None` when the worker did not measure CPU. An unmeasured attempt contributes
+    /// no CPU sample, however it ended.
     pub cpu_millicores: Option<u64>,
     /// Peak disk observed in `KiB`.
     pub peak_disk_kb: u64,
@@ -791,10 +804,31 @@ pub struct Observation {
     pub killed_peak_memory_kb: Option<u64>,
     /// Measured peak (or reservation) if the attempt suffered a disk kill.
     pub killed_peak_disk_kb: Option<u64>,
-    /// Whether the attempt ended in any resource kill (bypasses command probation).
-    pub killed: bool,
+    /// How the attempt ended, which decides what its peaks teach (see [`Ending`]).
+    pub ending: Ending,
     /// Observation timestamp in seconds since the Unix epoch.
     pub now_s: u64,
+}
+
+/// The one memory sample and one disk sample an operation contributes to its key's history.
+///
+/// A killed attempt contributes the peak it reached as a lower bound; a later attempt of the same
+/// operation raises that sample rather than adding another, and never lowers it. An escalation
+/// chain therefore counts once, and no success erases what a kill proved: the sample ages out
+/// with its half-window like any other. This is the Kubernetes VPA recommender's treatment of an
+/// OOM, an extra peak sample that a larger peak in the same aggregation interval replaces, with
+/// the operation as the interval. The caller keeps one per operation, starting from `default()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OperationPeaks {
+    memory: Contribution,
+    disk: Contribution,
+}
+
+/// One sample an operation contributed: its value and the half-window period holding it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Contribution {
+    kb: u64,
+    period: u64,
 }
 
 /// What an in-flight observation did to its history.
@@ -834,22 +868,16 @@ impl Shaped {
 /// Measured memory demand of an action family before reservation headroom.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryDemand {
-    /// The largest of the capped p95 peak, the kill floor peak and the live peak, in `KiB`.
+    /// The larger of the capped p95 peak and the live peak, in `KiB`.
     pub kb: u64,
-    /// Whether the kill floor sets [`Self::kb`]: the family was killed there, so it needs more.
-    pub killed: bool,
 }
 
 impl MemoryDemand {
-    /// Whether `usable_kb` of memory per instance holds this demand. A kill peak is a lower
-    /// bound, so it fits only strictly below the usable memory.
+    /// Whether `usable_kb` of memory per instance holds this demand. A kill's sample sits one
+    /// `KiB` above the peak it reached, so memory equal to that peak never holds it.
     #[must_use]
     pub const fn fits(self, usable_kb: u64) -> bool {
-        if self.killed {
-            self.kb < usable_kb
-        } else {
-            self.kb <= usable_kb
-        }
+        self.kb <= usable_kb
     }
 }
 
@@ -869,7 +897,7 @@ pub struct SizeClass {
 /// Policy parameters governing how [`ResourceSketch::shape`] computes reservations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
-    /// Percentage headroom added on top of learned statistics and kill floors.
+    /// Percentage headroom added on top of learned statistics.
     pub headroom_percent: u64,
     /// Percentile of learned CPU millicores used for CPU reservations.
     pub cpu_reservation_percentile: Percent,
@@ -1167,17 +1195,22 @@ impl ResourceSketch {
         }
     }
 
-    /// Records one attempt observation.
+    /// Records one attempt observation of the operation whose contribution is `peaks`.
     ///
     /// A `Command` key with no entry yet goes on probation on its first non-killed sighting and
-    /// is recorded on its second sighting or on a kill. Target observations remain scoped to
-    /// their target, including resource-kill floors. Returns whether a sample was recorded.
-    pub fn observe(&mut self, key: SketchKey, observation: &Observation) -> bool {
+    /// is recorded on its second sighting or on a kill. Observations, kills included, stay
+    /// scoped to `key`. Returns whether a sample was recorded.
+    pub fn observe(
+        &mut self,
+        key: SketchKey,
+        observation: &Observation,
+        peaks: &mut OperationPeaks,
+    ) -> bool {
         let candidate = observation
             .cpu_millicores
             .is_some_and(|cpu| cpu > 0)
             .then(|| key.clone());
-        let recorded = self.record_key(key, observation);
+        let recorded = self.record_key(key, observation, peaks);
         if recorded && let Some(candidate) = candidate {
             self.index_sibling(&candidate);
         }
@@ -1298,13 +1331,18 @@ impl ResourceSketch {
         None
     }
 
-    fn record_key(&mut self, key: SketchKey, observation: &Observation) -> bool {
+    fn record_key(
+        &mut self,
+        key: SketchKey,
+        observation: &Observation,
+        peaks: &mut OperationPeaks,
+    ) -> bool {
         let family = key.family();
         let window_s = self.window_s();
         let inner = self.shard_mut(&key);
         if let SketchKey::Command { digest } = &key
             && !inner.families[family.index()].contains(&key)
-            && !observation.killed
+            && observation.ending != Ending::Killed
         {
             if inner.probation.pop(digest).is_some() {
                 inner.probation_bytes -= probation_charge(digest);
@@ -1316,11 +1354,11 @@ impl ResourceSketch {
         inner.samples[family.index()] += 1;
         let map = &mut inner.families[family.index()];
         if let Some(entry) = map.get_mut(&key) {
-            entry.record(observation, window_s);
+            entry.record(observation, window_s, peaks);
             return true;
         }
         let mut entry = Entry::default();
-        entry.record(observation, window_s);
+        entry.record(observation, window_s, peaks);
         inner.insert(key, entry)
     }
 
@@ -1336,7 +1374,7 @@ impl ResourceSketch {
 
     /// Looks up `key`, promoting it to most recently used if present and unexpired.
     ///
-    /// Expired entries are dropped and expired kill floors are cleared on the returned copy.
+    /// Expired entries are dropped.
     pub fn lookup(&mut self, key: &SketchKey, now_s: u64) -> Option<Entry> {
         let window_s = self.window_s();
         let cutoff = now_s.saturating_sub(window_s);
@@ -1353,14 +1391,6 @@ impl ResourceSketch {
             entry.live_cpu_millicores = 0;
             entry.live_memory_kb = 0;
             entry.live_seen_s = 0;
-        }
-        if now_s.saturating_sub(entry.killed_memory_s) > window_s {
-            entry.killed_peak_memory_kb = 0;
-            entry.killed_memory_s = 0;
-        }
-        if now_s.saturating_sub(entry.killed_disk_s) > window_s {
-            entry.killed_peak_disk_kb = 0;
-            entry.killed_disk_s = 0;
         }
         Some(entry)
     }
@@ -1453,7 +1483,7 @@ impl ResourceSketch {
         25 + (self.budget.target + self.budget.mnemonic + self.budget.command) as u64 * ENTRY_BYTES
     }
 
-    /// Encodes all live entries directly into the v3 `NLHS` binary format.
+    /// Encodes all live entries directly into the `NLHS` binary format.
     #[must_use]
     pub fn encode_snapshot(&self, now_s: u64) -> Vec<u8> {
         let limit = self.snapshot_byte_limit();
@@ -1631,8 +1661,8 @@ impl Entry {
         (window_s / 2).max(1)
     }
 
-    /// Rotates half-windows to `now_s` and expires stale kill floors. Seeded entries are left
-    /// intact until their first real observation.
+    /// Rotates half-windows to `now_s`. Seeded entries are left intact until their first real
+    /// observation.
     pub fn settle(&mut self, now_s: u64, window_s: u64) {
         if now_s.saturating_sub(self.live_seen_s) > window_s {
             self.live_cpu_millicores = 0;
@@ -1652,17 +1682,9 @@ impl Entry {
             }
             self.period = period;
         }
-        if self.killed_peak_memory_kb > 0 && now_s.saturating_sub(self.killed_memory_s) > window_s {
-            self.killed_peak_memory_kb = 0;
-            self.killed_memory_s = 0;
-        }
-        if self.killed_peak_disk_kb > 0 && now_s.saturating_sub(self.killed_disk_s) > window_s {
-            self.killed_peak_disk_kb = 0;
-            self.killed_disk_s = 0;
-        }
     }
 
-    fn record(&mut self, observation: &Observation, window_s: u64) {
+    fn record(&mut self, observation: &Observation, window_s: u64, peaks: &mut OperationPeaks) {
         if self.seeded {
             *self = Self::default();
         }
@@ -1673,34 +1695,61 @@ impl Entry {
         self.samples = self.samples.saturating_add(1);
         self.last_seen_s = self.last_seen_s.max(observation.now_s);
         let half = &mut self.current;
-        if observation.peak_memory_kb > 0 {
-            half.memory.add(observation.peak_memory_kb);
-            half.max_memory_kb = half.max_memory_kb.max(observation.peak_memory_kb);
-        }
         if let Some(millicores) = observation.cpu_millicores {
             self.live_cpu_millicores = 0;
             half.cpu.add(millicores);
             half.max_cpu_millicores = half.max_cpu_millicores.max(millicores);
         }
-        if observation.peak_disk_kb > 0 {
-            half.disk.add(observation.peak_disk_kb);
-            half.max_disk_kb = half.max_disk_kb.max(observation.peak_disk_kb);
+        let exited = observation.ending == Ending::Exited;
+        let memory_kb = exited
+            .then_some(observation.peak_memory_kb)
+            .max(observation.killed_peak_memory_kb.map(beyond));
+        if let Some(kb) = memory_kb.filter(|&kb| kb > 0) {
+            self.raise(&mut peaks.memory, kb, |half| {
+                (&mut half.memory, &mut half.max_memory_kb)
+            });
         }
-        if let Some(peak) = observation.killed_peak_memory_kb
-            && peak > 0
-            && peak >= self.killed_peak_memory_kb
-        {
-            self.killed_peak_memory_kb = peak;
-            self.killed_memory_s = observation.now_s;
-        }
-        if let Some(peak) = observation.killed_peak_disk_kb
-            && peak > 0
-            && peak >= self.killed_peak_disk_kb
-        {
-            self.killed_peak_disk_kb = peak;
-            self.killed_disk_s = observation.now_s;
+        let disk_kb = exited
+            .then_some(observation.peak_disk_kb)
+            .max(observation.killed_peak_disk_kb.map(beyond));
+        if let Some(kb) = disk_kb.filter(|&kb| kb > 0) {
+            self.raise(&mut peaks.disk, kb, |half| {
+                (&mut half.disk, &mut half.max_disk_kb)
+            });
         }
         self.seeded = false;
+    }
+
+    /// Raises an operation's `contribution` to the dimension `field` selects to `kb`, moving its
+    /// one sample into the current half-window. A sample already at least `kb` stays.
+    fn raise(
+        &mut self,
+        contribution: &mut Contribution,
+        kb: u64,
+        field: fn(&mut Half) -> (&mut Hist, &mut u64),
+    ) {
+        let holder = if contribution.kb == 0 {
+            None
+        } else if contribution.period == self.period {
+            Some(&mut self.current)
+        } else if contribution.period + 1 == self.period {
+            Some(&mut self.previous)
+        } else {
+            None
+        };
+        if let Some(holder) = holder {
+            if kb <= contribution.kb {
+                return;
+            }
+            field(holder).0.remove(contribution.kb);
+        }
+        let (hist, max_kb) = field(&mut self.current);
+        hist.add(kb);
+        *max_kb = (*max_kb).max(kb);
+        *contribution = Contribution {
+            kb,
+            period: self.period,
+        };
     }
 
     /// Constructs a seeded entry standing in for a hints-file entry until its first real sample.
@@ -1769,13 +1818,16 @@ fn smallest_dominating_class(
     None
 }
 
+/// The lower bound a kill at `peak_kb` proves: the attempt needed more than it reached.
+const fn beyond(peak_kb: u64) -> u64 {
+    peak_kb.saturating_add(1)
+}
+
 fn shape(policy: &Policy, entry: &Entry) -> Shaped {
     let headroom = policy.headroom_percent;
-    let measured_kb = percentile_capped(entry.memory_p95_upper(), entry.max_memory_kb())
-        .max(entry.live_memory_kb);
     let measured_demand = MemoryDemand {
-        kb: measured_kb.max(entry.killed_peak_memory_kb),
-        killed: entry.killed_peak_memory_kb > 0 && entry.killed_peak_memory_kb >= measured_kb,
+        kb: percentile_capped(entry.memory_p95_upper(), entry.max_memory_kb())
+            .max(entry.live_memory_kb),
     };
     let mut memory_kb = with_headroom(measured_demand.kb, headroom);
     let mut cpu = with_headroom(
@@ -1792,7 +1844,6 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
         0
     };
     cpu = cpu.max(with_headroom(live_cpu, headroom));
-    disk_kb = disk_kb.max(with_headroom(entry.killed_peak_disk_kb, headroom));
     if !policy.reserve_cpu {
         cpu = 0;
     }
@@ -1809,16 +1860,10 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
     let found = smallest_dominating_class(&policy.classes, memory_kb, cpu, disk_kb).or_else(|| {
         policy.classes.last().filter(|top| {
             (!policy.reserve_memory
-                || top.memory_kb
-                    >= with_headroom(
-                        entry.killed_peak_memory_kb.max(entry.live_memory_kb),
-                        headroom,
-                    ))
+                || top.memory_kb >= with_headroom(entry.live_memory_kb, headroom))
                 && (!policy.reserve_cpu
                     || top.cpu_count == 0
                     || top.cpu_count >= with_headroom(live_cpu, headroom))
-                && (!policy.reserve_disk
-                    || top.disk_kb >= with_headroom(entry.killed_peak_disk_kb, headroom))
         })
     });
     if let Some(found) = found {
@@ -1846,7 +1891,7 @@ fn shape(policy: &Policy, entry: &Entry) -> Shaped {
     }
 }
 
-/// Binary snapshot of resource sketch entries (`NLHS` v3).
+/// Binary snapshot of resource sketch entries (`NLHS`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     /// Sampler generation that produced this snapshot.
@@ -1862,7 +1907,7 @@ impl Snapshot {
     /// Header bytes needed to inspect generation and write time without decoding entries.
     pub const HEADER_BYTES: u64 = 17;
 
-    /// Encodes the snapshot into its compact `NLHS` v3 binary form.
+    /// Encodes the snapshot into its compact `NLHS` binary form.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + self.entries.len() * 160);
@@ -1915,7 +1960,7 @@ impl Snapshot {
     /// Returns [`SketchError`] if the header, entry count, UTF-8 strings, histograms, or framing
     /// are invalid.
     pub fn decode(bytes: &[u8], max_entries: usize) -> Result<Self, SketchError> {
-        const MIN_ENTRY_BYTES: usize = 96;
+        const MIN_ENTRY_BYTES: usize = 80;
         let mut r = Reader { bytes, at: 0 };
         let (sampler_generation, written_at_s) = Self::read_header(&mut r)?;
         let count = usize::try_from(r.u64()?).map_err(|_| SketchError::InvalidEntryCount)?;
@@ -1937,10 +1982,6 @@ impl Snapshot {
             let samples = r.u32()?;
             let current = r.half()?;
             let previous = r.half()?;
-            let killed_peak_memory_kb = r.u64()?;
-            let killed_memory_s = r.u64()?;
-            let killed_peak_disk_kb = r.u64()?;
-            let killed_disk_s = r.u64()?;
             let last_seen_s = r.u64()?;
             let period = r.u64()?;
             let seeded = r.u8()? == 1;
@@ -1950,10 +1991,6 @@ impl Snapshot {
                     samples,
                     current,
                     previous,
-                    killed_peak_memory_kb,
-                    killed_memory_s,
-                    killed_peak_disk_kb,
-                    killed_disk_s,
                     last_seen_s,
                     period,
                     seeded,
@@ -2100,14 +2137,7 @@ fn encode_entry(out: &mut Vec<u8>, key: &SketchKey, entry: &Entry) {
             out.extend_from_slice(&value.to_le_bytes());
         }
     }
-    for value in [
-        entry.killed_peak_memory_kb,
-        entry.killed_memory_s,
-        entry.killed_peak_disk_kb,
-        entry.killed_disk_s,
-        entry.last_seen_s,
-        entry.period,
-    ] {
+    for value in [entry.last_seen_s, entry.period] {
         out.extend_from_slice(&value.to_le_bytes());
     }
     out.push(u8::from(entry.seeded));
@@ -2118,22 +2148,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_kill_peak_fits_only_strictly_below_the_usable_memory() {
-        let measured = MemoryDemand {
-            kb: 60,
-            killed: false,
-        };
+    fn a_measured_peak_fits_at_the_usable_memory() {
+        let measured = MemoryDemand { kb: 60 };
         assert!(
             measured.fits(60),
             "a measured peak equal to the capacity ran there"
         );
         assert!(!measured.fits(59));
-        let killed = MemoryDemand {
-            kb: 60,
-            killed: true,
-        };
-        assert!(!killed.fits(60), "killed at the capacity: it needs more");
-        assert!(killed.fits(61));
     }
 
     fn policy(headroom_percent: u64, percentile: u8, classes: Vec<SizeClass>) -> Policy {
@@ -2238,11 +2259,11 @@ mod tests {
             key.clone(),
             &Observation {
                 cpu_millicores: Some(2_500),
-                peak_memory_kb: 1_000,
-                killed_peak_memory_kb: Some(5_000),
+                peak_memory_kb: 5_000,
                 now_s: 11,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         ));
         let entry = sketch.lookup(&key, 11).expect("completed entry");
         let completed = sketch.shape(&entry);
@@ -2263,6 +2284,7 @@ mod tests {
                 now_s: 13,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         ));
         let entry = sketch.lookup(&key, 13).expect("next completion");
         assert_eq!(sketch.shape(&entry).cpu_count, 3_000);
@@ -2283,7 +2305,8 @@ mod tests {
                 cpu_millicores: Some(2_500),
                 now_s: 10,
                 ..Observation::default()
-            }
+            },
+            &mut OperationPeaks::default(),
         ));
         assert_ne!(
             sketch.observe_inflight(key.clone(), Some(15_000), Some(4_000), 55),
@@ -2385,6 +2408,265 @@ mod tests {
         assert_eq!(h.p95_upper(), 16_000);
     }
 
+    const GIB_KB: u64 = 1024 * 1024;
+    const HALF_DAY_S: u64 = 12 * 60 * 60;
+
+    /// A one-shard sketch with 20% headroom over a 24 h window (12 h half-windows).
+    fn kill_sketch() -> ResourceSketch {
+        ResourceSketch::with_shards(
+            policy(20, 50, Vec::new()),
+            small_budget(),
+            Duration::from_hours(24),
+            1,
+        )
+    }
+
+    fn oom_key() -> SketchKey {
+        SketchKey::for_attempt(Some("//pkg:oom"), Some("Rustc"), "")
+    }
+
+    fn kill_memory(
+        sketch: &mut ResourceSketch,
+        operation: &mut OperationPeaks,
+        peak_kb: u64,
+        now_s: u64,
+    ) {
+        sketch.observe(
+            oom_key(),
+            &Observation {
+                ending: Ending::Killed,
+                killed_peak_memory_kb: Some(peak_kb),
+                peak_memory_kb: peak_kb,
+                now_s,
+                ..Observation::default()
+            },
+            operation,
+        );
+    }
+
+    fn exit_with(
+        sketch: &mut ResourceSketch,
+        key: &SketchKey,
+        operation: &mut OperationPeaks,
+        peak_kb: u64,
+        now_s: u64,
+    ) {
+        sketch.observe(
+            key.clone(),
+            &Observation {
+                peak_memory_kb: peak_kb,
+                now_s,
+                ..Observation::default()
+            },
+            operation,
+        );
+    }
+
+    fn oom_entry(sketch: &mut ResourceSketch, now_s: u64) -> Entry {
+        sketch.lookup(&oom_key(), now_s).expect("entry")
+    }
+
+    #[test]
+    fn a_kill_is_one_sample_a_kib_above_the_peak_it_reached() {
+        let mut sketch = kill_sketch();
+        kill_memory(&mut sketch, &mut OperationPeaks::default(), 40_000, 10);
+        let entry = oom_entry(&mut sketch, 11);
+        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(entry.max_memory_kb(), 40_001);
+        let shaped = sketch.shape(&entry);
+        assert_eq!(
+            shaped.memory_kb, 48_002,
+            "headroom over the kill's lower bound"
+        );
+        assert!(
+            !shaped.memory_demand.fits(40_000),
+            "memory equal to the kill peak cannot hold what it killed"
+        );
+        assert!(shaped.memory_demand.fits(40_001));
+    }
+
+    #[test]
+    fn an_escalation_chain_raises_its_operations_one_sample() {
+        let mut sketch = kill_sketch();
+        let mut operation = OperationPeaks::default();
+        kill_memory(&mut sketch, &mut operation, 40_000, 10);
+        kill_memory(&mut sketch, &mut operation, 80_000, 20);
+        exit_with(&mut sketch, &oom_key(), &mut operation, 100_000, 30);
+        let entry = oom_entry(&mut sketch, 31);
+        assert_eq!(entry.memory_samples(), 1, "one operation, one sample");
+        assert_eq!(entry.max_memory_kb(), 100_000);
+        assert_eq!(sketch.shape(&entry).memory_kb, 120_000);
+    }
+
+    #[test]
+    fn a_lower_natural_peak_never_lowers_what_the_kill_proved() {
+        let mut sketch = kill_sketch();
+        let mut operation = OperationPeaks::default();
+        kill_memory(&mut sketch, &mut operation, 40_000, 10);
+        exit_with(&mut sketch, &oom_key(), &mut operation, 1_000, 20);
+        let entry = oom_entry(&mut sketch, 21);
+        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(
+            sketch.shape(&entry).memory_kb,
+            48_002,
+            "the kill's sample stays until it ages out"
+        );
+    }
+
+    #[test]
+    fn separate_operations_each_contribute_a_sample() {
+        let mut sketch = kill_sketch();
+        kill_memory(&mut sketch, &mut OperationPeaks::default(), 40_000, 10);
+        exit_with(
+            &mut sketch,
+            &oom_key(),
+            &mut OperationPeaks::default(),
+            1_000,
+            20,
+        );
+        assert_eq!(oom_entry(&mut sketch, 21).memory_samples(), 2);
+    }
+
+    #[test]
+    fn a_raise_moves_the_sample_out_of_the_previous_half_window() {
+        let mut sketch = kill_sketch();
+        let mut operation = OperationPeaks::default();
+        kill_memory(&mut sketch, &mut operation, 40_000, HALF_DAY_S);
+        exit_with(
+            &mut sketch,
+            &oom_key(),
+            &mut operation,
+            100_000,
+            2 * HALF_DAY_S,
+        );
+        let entry = oom_entry(&mut sketch, 2 * HALF_DAY_S + 1);
+        assert_eq!(entry.previous.memory.total(), 0, "the kill's sample moved");
+        assert_eq!(entry.current.memory.total(), 1);
+        assert_eq!(entry.current.max_memory_kb, 100_000);
+    }
+
+    #[test]
+    fn an_aged_out_sample_is_contributed_afresh() {
+        let mut sketch = kill_sketch();
+        let mut operation = OperationPeaks::default();
+        kill_memory(&mut sketch, &mut operation, 40_000, HALF_DAY_S);
+        exit_with(
+            &mut sketch,
+            &oom_key(),
+            &mut operation,
+            1_000,
+            4 * HALF_DAY_S,
+        );
+        let entry = oom_entry(&mut sketch, 4 * HALF_DAY_S + 1);
+        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(
+            entry.max_memory_kb(),
+            1_000,
+            "the kill aged out with its window, so the exit is the only sample"
+        );
+    }
+
+    #[test]
+    fn a_disk_kill_teaches_disk_and_no_memory() {
+        let mut sketch = kill_sketch();
+        sketch.observe(
+            oom_key(),
+            &Observation {
+                ending: Ending::Killed,
+                killed_peak_disk_kb: Some(5_000_000),
+                peak_disk_kb: 5_000_000,
+                peak_memory_kb: 600 * 1024,
+                now_s: 10,
+                ..Observation::default()
+            },
+            &mut OperationPeaks::default(),
+        );
+        let entry = oom_entry(&mut sketch, 11);
+        assert_eq!(entry.max_disk_kb(), 5_000_001);
+        assert_eq!(
+            entry.memory_samples(),
+            0,
+            "the killed attempt's memory is truncated"
+        );
+    }
+
+    #[test]
+    fn a_stopped_attempt_teaches_cpu_but_no_memory_or_disk() {
+        let mut sketch = kill_sketch();
+        let mut operation = OperationPeaks::default();
+        kill_memory(&mut sketch, &mut operation, 40 * GIB_KB, 10);
+        sketch.observe(
+            oom_key(),
+            &Observation {
+                ending: Ending::Stopped,
+                peak_memory_kb: 60 * GIB_KB,
+                peak_disk_kb: 1024,
+                cpu_millicores: Some(2_000),
+                now_s: 15,
+                ..Observation::default()
+            },
+            &mut operation,
+        );
+        let entry = oom_entry(&mut sketch, 16);
+        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(
+            entry.max_memory_kb(),
+            40 * GIB_KB + 1,
+            "a stop raises nothing"
+        );
+        assert_eq!(entry.max_disk_kb(), 0);
+        assert_eq!(entry.max_cpu_millicores(), 2_000, "CPU is still learned");
+    }
+
+    #[test]
+    fn one_huge_kill_does_not_pin_a_busy_mnemonic() {
+        let mut sketch = kill_sketch();
+        let mnemonic = SketchKey::for_attempt(None, Some("TestRunner"), "");
+        for second in 0..20 {
+            exit_with(
+                &mut sketch,
+                &mnemonic,
+                &mut OperationPeaks::default(),
+                2 * GIB_KB,
+                second,
+            );
+        }
+        let mut huge = OperationPeaks::default();
+        for (second, peak_kb) in [(20, 3 * GIB_KB), (21, 64 * GIB_KB), (22, 127 * GIB_KB)] {
+            sketch.observe(
+                mnemonic.clone(),
+                &Observation {
+                    ending: Ending::Killed,
+                    killed_peak_memory_kb: Some(peak_kb),
+                    now_s: second,
+                    ..Observation::default()
+                },
+                &mut huge,
+            );
+        }
+        let entry = sketch.lookup(&mnemonic, 23).expect("entry");
+        assert_eq!(
+            entry.memory_samples(),
+            21,
+            "the escalation chain counts once"
+        );
+        assert_eq!(
+            sketch.shape(&entry).memory_kb,
+            4_915_200,
+            "the p95 bucket (4,096,000 KiB) plus headroom, not the 127 GiB kill"
+        );
+    }
+
+    #[test]
+    fn a_kill_sample_snapshot_round_trips() {
+        let mut sketch = kill_sketch();
+        kill_memory(&mut sketch, &mut OperationPeaks::default(), 40_000, 10);
+        let bytes = sketch.encode_snapshot(10);
+        let decoded = Snapshot::decode(&bytes, usize::MAX).expect("snapshot");
+        assert_eq!(decoded.entries[0].1.max_memory_kb(), 40_001);
+        assert_eq!(decoded.encode(), bytes);
+    }
+
     #[test]
     fn cpu_bucket_midpoint_is_within_9_5_percent_of_every_sample() {
         for millicores in 250..=256_000_u64 {
@@ -2449,7 +2731,8 @@ mod tests {
                     cpu_millicores: Some(millicores),
                     now_s,
                     ..Observation::default()
-                }
+                },
+                &mut OperationPeaks::default(),
             ));
         }
         let entry = sketch.lookup(&key, 13).expect("entry");
@@ -2484,6 +2767,7 @@ mod tests {
                     now_s: 10,
                     ..Observation::default()
                 },
+                &mut OperationPeaks::default(),
             );
         }
         let bytes = sketch.encode_snapshot(10);
@@ -2510,6 +2794,7 @@ mod tests {
                 now_s: 10,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         );
         let current = sketch.encode_snapshot(10);
         let mut old_format = current.clone();
@@ -2550,9 +2835,9 @@ mod tests {
             now_s: 100,
             ..Observation::default()
         };
-        assert!(!sketch.observe(cmd.clone(), &obs));
+        assert!(!sketch.observe(cmd.clone(), &obs, &mut OperationPeaks::default()));
         assert!(sketch.lookup(&cmd, 100).is_none());
-        assert!(sketch.observe(cmd.clone(), &obs));
+        assert!(sketch.observe(cmd.clone(), &obs, &mut OperationPeaks::default()));
         let entry = sketch
             .lookup(&cmd, 100)
             .expect("recorded on second sighting");
@@ -2563,41 +2848,40 @@ mod tests {
         assert!(sketch.observe(
             killed_cmd.clone(),
             &Observation {
-                killed: true,
+                ending: Ending::Killed,
                 killed_peak_memory_kb: Some(40_000),
                 now_s: 100,
                 ..Observation::default()
-            }
+            },
+            &mut OperationPeaks::default(),
         ));
         let killed_entry = sketch
             .lookup(&killed_cmd, 100)
             .expect("killed bypasses probation");
-        assert_eq!(sketch.shape(&killed_entry).memory_kb, 48_000);
+        assert_eq!(sketch.shape(&killed_entry).memory_kb, 48_002);
 
         let target = SketchKey::for_attempt(Some("//pkg:tgt"), Some("Rustc"), "");
-        assert!(sketch.observe(target.clone(), &obs));
+        assert!(sketch.observe(target.clone(), &obs, &mut OperationPeaks::default()));
         assert!(sketch.lookup(&target, 100).is_some());
         let mnemonic = SketchKey::for_attempt(None, Some("Rustc"), "");
         assert!(sketch.lookup(&mnemonic, 100).is_none());
         assert!(sketch.observe(
             target.clone(),
             &Observation {
-                killed: true,
+                ending: Ending::Killed,
                 killed_peak_memory_kb: Some(122 * 1024 * 1024),
                 now_s: 101,
                 ..Observation::default()
-            }
+            },
+            &mut OperationPeaks::default(),
         ));
         assert!(
             sketch.lookup(&mnemonic, 101).is_none(),
-            "target kills must not create a mnemonic kill floor"
+            "a target's kill must not reach its mnemonic"
         );
         assert_eq!(
-            sketch
-                .lookup(&target, 101)
-                .expect("target")
-                .killed_peak_memory_kb,
-            122 * 1024 * 1024
+            sketch.lookup(&target, 101).expect("target").max_memory_kb(),
+            122 * 1024 * 1024 + 1
         );
     }
 
@@ -2620,6 +2904,7 @@ mod tests {
                     now_s: 10,
                     ..Observation::default()
                 },
+                &mut OperationPeaks::default(),
             ));
         }
         let charged = sketch.charged_bytes();
@@ -2666,7 +2951,7 @@ mod tests {
             ..Observation::default()
         };
         let oldest = SketchKey::for_attempt(Some("//pkg:first"), Some("Tlc"), "");
-        assert!(sketch.observe(oldest.clone(), &sample));
+        assert!(sketch.observe(oldest.clone(), &sample, &mut OperationPeaks::default()));
         assert_eq!(
             sketch.sibling_cpu("//pkg:new", "Tlc", 11),
             None,
@@ -2676,7 +2961,8 @@ mod tests {
             sample.cpu_millicores = Some(cpu);
             assert!(sketch.observe(
                 SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
-                &sample
+                &sample,
+                &mut OperationPeaks::default()
             ));
         }
         assert_eq!(
@@ -2686,7 +2972,8 @@ mod tests {
         );
         assert!(sketch.observe(
             SketchKey::for_attempt(Some("//pkg:rust"), Some("Rustc"), ""),
-            &sample
+            &sample,
+            &mut OperationPeaks::default()
         ));
         assert_eq!(
             sketch.sibling_cpu("//pkg:new", "Tlc", 11),
@@ -2721,12 +3008,13 @@ mod tests {
             ..Observation::default()
         };
         for key in &exact {
-            assert!(sketch.observe(key.clone(), &sample));
+            assert!(sketch.observe(key.clone(), &sample, &mut OperationPeaks::default()));
         }
         for index in 0..5 {
             assert!(sketch.observe(
                 SketchKey::for_attempt(Some(&format!("//pkg:cell_{index}")), Some("Tlc"), ""),
                 &sample,
+                &mut OperationPeaks::default(),
             ));
         }
         assert_eq!(sketch.sibling_cpu("//pkg:new", "Tlc", 11), Some(1_000));
@@ -2757,6 +3045,7 @@ mod tests {
                     now_s: 10,
                     ..Observation::default()
                 },
+                &mut OperationPeaks::default(),
             ));
         }
         let exact = SketchKey::for_attempt(None, Some("Tlc"), "");
@@ -2783,6 +3072,7 @@ mod tests {
                     now_s: 100 + idx as u64,
                     ..Observation::default()
                 },
+                &mut OperationPeaks::default(),
             );
         }
         // Promote "a" so "b" becomes LRU.
@@ -2824,6 +3114,7 @@ mod tests {
                 now_s: 106,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         );
         assert!(
             restored
@@ -2852,6 +3143,7 @@ mod tests {
                 now_s: 10,
                 ..Observation::default()
             },
+            &mut OperationPeaks::default(),
         );
         let bytes = sketch.encode_snapshot(10);
         assert_eq!(

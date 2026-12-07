@@ -124,7 +124,7 @@ mod tests {
     use gang_types::{ActionResources, Bytes, SourceId};
 
     use super::*;
-    use crate::sketch::{Observation, SketchKey};
+    use crate::sketch::{Observation, OperationPeaks, SketchKey};
 
     fn ts(secs: u64) -> Timestamp {
         Timestamp::from_unix_millis(secs * 1_000)
@@ -146,7 +146,8 @@ mod tests {
                 peak_disk_kb: 64_000,
                 now_s: 10,
                 ..Observation::default()
-            }
+            },
+            &mut OperationPeaks::default(),
         ));
         learned
             .histories_mut()

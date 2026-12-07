@@ -57,6 +57,7 @@ mod fleets;
 mod follower_builds;
 mod gang_cli;
 mod glibc_toolchain;
+mod grpc_log;
 mod h2_frames;
 mod held_build;
 mod hold;

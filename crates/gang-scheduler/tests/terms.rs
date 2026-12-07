@@ -11,7 +11,7 @@ use std::time::Duration;
 use gang_config::ScalingConfig;
 use gang_scheduler::{
     AttemptUsage, CancelCause, Census, CompletionStatus, Learned, OperationUpdate, SketchKey,
-    WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey,
+    Termination, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerKey,
 };
 use gang_spi::{LearnedHistory, SchedulerSnapshot};
 use gang_types::{Bytes, FleetActionPolicy, InstanceId, Isa, Mnemonic, NonZeroBytes, TargetLabel};
@@ -324,9 +324,8 @@ fn record_term1_sample(sim: &mut Sim, worker: WorkerKey, target: TargetLabel, mn
                 wall_time: Duration::from_millis(3_500),
                 oom_kills: 0,
             },
-            kill: None,
+            termination: Termination::Exited,
             side_channel_memory_failure: false,
-            deadline_exceeded: false,
         }),
         "term1_executed",
         true,

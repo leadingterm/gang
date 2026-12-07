@@ -34,7 +34,7 @@ use crate::placement::PlacedAssignment;
 use crate::qos::PriorityTier;
 use crate::queue::OperationQueue;
 use crate::rates::{SourceRates, execution_timing};
-use crate::sketch::{Observation, ResourceSketch, SketchKey};
+use crate::sketch::{Ending, Observation, OperationPeaks, ResourceSketch, SketchKey};
 use crate::workers::{WorkerKey, WorkerRegistry};
 
 /// Generation-checked `u32` handle for an [`Attempt`] stored in [`Attempts`].
@@ -229,14 +229,37 @@ pub struct ExecutedReport<'a> {
     pub now: Now,
     /// Measured CPU, memory, disk, and OOM counters.
     pub usage: AttemptUsage,
-    /// Worker-classified resource kill, if any.
-    pub kill: Option<KillCause>,
+    /// How the worker reports the execution ended.
+    pub termination: Termination,
     /// Side-channel `failure: memory` signal (applied only if no kill was already classified).
     pub side_channel_memory_failure: bool,
-    /// The worker stopped execution because the action or attempt deadline elapsed.
-    pub deadline_exceeded: bool,
     /// Admission profile of the operation (`command_digest`, original `floors`).
     pub profile: &'a ActionProfile,
+}
+
+/// How a worker reports an attempt's execution ended. Only [`Termination::Exited`] measured the
+/// action's true memory and disk peaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Termination {
+    /// The process ended on its own, with any exit code.
+    Exited,
+    /// The worker stopped it for a client cancel or its own shutdown.
+    Cancelled,
+    /// The action timeout or the attempt deadline elapsed.
+    DeadlineExceeded,
+    /// The worker killed it for a resource.
+    Killed(KillCause),
+}
+
+impl Termination {
+    /// Returns the worker-classified resource kill, if any.
+    #[must_use]
+    pub const fn kill(self) -> Option<KillCause> {
+        match self {
+            Self::Killed(cause) => Some(cause),
+            Self::Exited | Self::Cancelled | Self::DeadlineExceeded => None,
+        }
+    }
 }
 
 /// The status classes the scheduler distinguishes for failed worker completions.
@@ -981,7 +1004,7 @@ impl Attempts {
         } else {
             None
         };
-        let Some((sketch_key, action_name, retry_counts)) = snapshot else {
+        let Some((sketch_key, action_name, retry_counts, peaks)) = snapshot else {
             if !preempted {
                 self.detach_operation(key, operation);
             }
@@ -992,14 +1015,14 @@ impl Attempts {
             };
         };
 
-        let classified_kill = observe_execution(sketch, sketch_key, report, reservation);
+        let kill = observe_execution(sketch, sketch_key, report, reservation, peaks);
 
-        if report.deadline_exceeded {
+        if report.termination == Termination::DeadlineExceeded {
             self.detach_operation(key, operation);
             return finish_worker_deadline(key, operation, worker, operations, queue);
         }
 
-        let Some(cause) = classified_kill else {
+        let Some(cause) = kill else {
             return ExecutedOutcome::AwaitingCompletion {
                 attempt_key: key,
                 operation,
@@ -1550,13 +1573,18 @@ fn usage_kib(bytes: Option<Bytes>) -> Option<u64> {
     bytes.map(|b| b.get().div_ceil(1024)).filter(|&kb| kb > 0)
 }
 
-fn operation_exec_snapshot(
-    operations: &Operations,
+fn operation_exec_snapshot<'a>(
+    operations: &'a mut Operations,
     operation: OperationKey,
     history_key: Option<&SketchKey>,
-) -> Option<(SketchKey, OperationName, crate::operations::RetryCounts)> {
+) -> Option<(
+    SketchKey,
+    OperationName,
+    crate::operations::RetryCounts,
+    &'a mut OperationPeaks,
+)> {
     let op = operations
-        .get(operation)
+        .get_mut(operation)
         .filter(|op| op.stage == OperationStage::Running)?;
     Some((
         history_key.cloned().unwrap_or_else(|| {
@@ -1568,6 +1596,7 @@ fn operation_exec_snapshot(
         }),
         op.name.clone(),
         op.retry_counts,
+        &mut op.history_peaks,
     ))
 }
 
@@ -1608,19 +1637,48 @@ fn finish_worker_deadline(
     }
 }
 
+/// Records `report` under `sketch_key` as an attempt of the operation contributing `peaks`, and
+/// returns the classified resource kill, if any.
 fn observe_execution(
     sketch: &mut ResourceSketch,
     sketch_key: SketchKey,
     report: &ExecutedReport<'_>,
     reservation: ActionResources,
+    peaks: &mut OperationPeaks,
 ) -> Option<KillCause> {
-    let cause = classify_kill(
-        report.kill,
+    let kill = classify_kill(
+        report.termination.kill(),
         report.usage.oom_kills,
         report.side_channel_memory_failure,
     );
-    record_executed_observation(sketch, sketch_key, report, reservation, cause);
-    cause
+    // The one derivation of a natural exit, for memory and disk alike.
+    let ending = match (kill, report.termination) {
+        (Some(_), _) => Ending::Killed,
+        (None, Termination::Exited) => Ending::Exited,
+        (None, _) => Ending::Stopped,
+    };
+    let peak_memory_kb = usage_kib(report.usage.peak_memory);
+    let peak_disk_kb = usage_kib(report.usage.peak_disk);
+    let killed_peak_memory_kb = kill
+        .filter(|k| k.resource() == KillResource::Memory)
+        .map(|_| peak_memory_kb.unwrap_or(reservation.memory.get().div_ceil(1024)));
+    let killed_peak_disk_kb = kill
+        .filter(|k| k.resource() == KillResource::Disk)
+        .map(|_| peak_disk_kb.unwrap_or(reservation.disk.get().div_ceil(1024)));
+    sketch.observe(
+        sketch_key,
+        &Observation {
+            peak_memory_kb: peak_memory_kb.unwrap_or(0),
+            cpu_millicores: attempt_cpu_millicores(&report.usage),
+            peak_disk_kb: peak_disk_kb.unwrap_or(0),
+            killed_peak_memory_kb,
+            killed_peak_disk_kb,
+            ending,
+            now_s: report.now.wall.as_unix_millis() / 1000,
+        },
+        peaks,
+    );
+    kill
 }
 
 fn executed_escalation_outcome(
@@ -1659,38 +1717,6 @@ fn release_completed_reservation(attempt: &Attempt, workers: &mut WorkerRegistry
             attempt.cpu_reservation.assign_seq,
         );
     }
-}
-
-fn record_executed_observation(
-    sketch: &mut ResourceSketch,
-    sketch_key: SketchKey,
-    report: &ExecutedReport<'_>,
-    reservation: ActionResources,
-    classified_kill: Option<KillCause>,
-) {
-    let peak_memory_kb = usage_kib(report.usage.peak_memory);
-    let peak_disk_kb = usage_kib(report.usage.peak_disk);
-    let reserved_mem_kb = reservation.memory.get().div_ceil(1024);
-    let reserved_disk_kb = reservation.disk.get().div_ceil(1024);
-    let killed_peak_memory_kb = classified_kill
-        .filter(|k| k.resource() == KillResource::Memory)
-        .map(|_| peak_memory_kb.unwrap_or(reserved_mem_kb));
-    let killed_peak_disk_kb = classified_kill
-        .filter(|k| k.resource() == KillResource::Disk)
-        .map(|_| peak_disk_kb.unwrap_or(reserved_disk_kb));
-
-    sketch.observe(
-        sketch_key,
-        &Observation {
-            peak_memory_kb: peak_memory_kb.unwrap_or(0),
-            cpu_millicores: attempt_cpu_millicores(&report.usage),
-            peak_disk_kb: peak_disk_kb.unwrap_or(0),
-            killed_peak_memory_kb,
-            killed_peak_disk_kb,
-            killed: classified_kill.is_some(),
-            now_s: report.now.wall.as_unix_millis() / 1000,
-        },
-    );
 }
 
 fn apply_escalation(
@@ -1917,7 +1943,7 @@ mod tests {
     use crate::fitting::ClientFloors;
     use crate::operations::{AdmitOutcome, NewOperation, canonical_platform_key};
     use crate::placement::place_operation;
-    use crate::sketch::{Budget, Policy};
+    use crate::sketch::{Budget, Entry, Policy};
     use crate::workers::WorkerRegistration;
 
     fn now(secs: u64) -> Now {
@@ -2445,9 +2471,8 @@ mod tests {
                 attempt_id: &id,
                 now: now(4),
                 usage: normal_usage(),
-                kill: None,
+                termination: Termination::DeadlineExceeded,
                 side_channel_memory_failure: false,
-                deadline_exceeded: true,
                 profile: &profile,
             },
             &env.actions,
@@ -2727,9 +2752,8 @@ mod tests {
                     attempt_id: id,
                     now: now(10),
                     usage: normal_usage(),
-                    kill: None,
+                    termination: Termination::DeadlineExceeded,
                     side_channel_memory_failure: false,
-                    deadline_exceeded: true,
                     profile,
                 },
                 &env.actions,
@@ -2783,9 +2807,8 @@ mod tests {
                 attempt_id: &aid,
                 now: now(10),
                 usage: normal_usage(),
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
                 profile: &profile,
             },
             &env.actions,
@@ -2882,9 +2905,8 @@ mod tests {
                 attempt_id: &aid,
                 now: now(10),
                 usage,
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
                 profile: &profile,
             },
             &env.actions,
@@ -2953,6 +2975,120 @@ mod tests {
         assert_eq!(learned_cpu(&mut env), learned);
     }
 
+    const GIB_KB: u64 = 1024 * 1024;
+
+    fn sample_test_op(env: &mut TestEnv) -> (OperationKey, ActionProfile) {
+        let res = ActionResources {
+            cpu_millicores: 2_000,
+            memory: Bytes::gib(4),
+            disk: Bytes::gib(8),
+        };
+        admit_test_op(&mut env.ops, &mut env.queue, "operations/op1", 100, res)
+    }
+
+    /// Places, dispatches, accepts and executes one attempt of `op`, returning its outcome.
+    fn run_attempt(
+        env: &mut TestEnv,
+        (op, profile): (OperationKey, &ActionProfile),
+        (seed, at): (u8, u64),
+        usage: AttemptUsage,
+        termination: Termination,
+    ) -> ExecutedOutcome {
+        let assigned =
+            place_operation(op, &mut env.ops, &mut env.queue, &mut env.workers).expect("place");
+        let aid = AttemptId::from_random_bytes([seed; 16]);
+        env.attempts
+            .dispatch(
+                assigned,
+                aid.clone(),
+                now(at),
+                Duration::from_secs(10),
+                Duration::from_mins(10),
+            )
+            .expect("dispatch");
+        env.attempts.on_accept(&aid, now(at + 1), &env.ops);
+        env.attempts.on_executed(
+            &ExecutedReport {
+                attempt_id: &aid,
+                now: now(at + 2),
+                usage,
+                termination,
+                side_channel_memory_failure: false,
+                profile,
+            },
+            &env.actions,
+            &env.cap,
+            &mut env.sk,
+            &mut env.ops,
+            &mut env.queue,
+            &mut env.workers,
+        )
+    }
+
+    fn history(env: &mut TestEnv) -> Entry {
+        let key = SketchKey::for_attempt(Some("//pkg:target"), Some("Rustc"), "cmd");
+        env.sk.lookup(&key, 21).expect("entry")
+    }
+
+    #[test]
+    fn a_retry_raises_its_operations_kill_sample() {
+        let mut env = setup_env();
+        let (op, profile) = sample_test_op(&mut env);
+        let oom = AttemptUsage {
+            peak_memory: Some(Bytes::gib(4)),
+            oom_kills: 1,
+            ..normal_usage()
+        };
+        let killed = run_attempt(&mut env, (op, &profile), (1, 2), oom, Termination::Exited);
+        assert!(matches!(killed, ExecutedOutcome::EscalatedRequeue { .. }));
+        let entry = history(&mut env);
+        assert_eq!(entry.memory_samples(), 1);
+        assert_eq!(entry.max_memory_kb(), 4 * GIB_KB + 1, "a kill proves more");
+
+        // The retry ran under the escalated 8 GiB reservation and finished using 6 GiB.
+        let usage = AttemptUsage {
+            peak_memory: Some(Bytes::gib(6)),
+            ..normal_usage()
+        };
+        let exited = run_attempt(
+            &mut env,
+            (op, &profile),
+            (2, 10),
+            usage,
+            Termination::Exited,
+        );
+        assert!(matches!(exited, ExecutedOutcome::AwaitingCompletion { .. }));
+        let entry = history(&mut env);
+        assert_eq!(
+            entry.memory_samples(),
+            1,
+            "the operation still contributes one sample"
+        );
+        assert_eq!(entry.max_memory_kb(), 6 * GIB_KB);
+    }
+
+    #[test]
+    fn stopped_attempts_teach_cpu_but_no_memory_or_disk() {
+        for termination in [Termination::Cancelled, Termination::DeadlineExceeded] {
+            let mut env = setup_env();
+            let (op, profile) = sample_test_op(&mut env);
+            let _ = run_attempt(
+                &mut env,
+                (op, &profile),
+                (1, 2),
+                normal_usage(),
+                termination,
+            );
+            let entry = history(&mut env);
+            assert_eq!(entry.memory_samples(), 0, "{termination:?}");
+            assert_eq!(entry.max_disk_kb(), 0, "{termination:?}");
+            assert!(
+                entry.max_cpu_millicores() > 0,
+                "{termination:?} still teaches CPU"
+            );
+        }
+    }
+
     #[test]
     fn oom_escalation_requeues_while_old_attempt_holds_disk_until_completed() {
         let cat = catalog();
@@ -3001,9 +3137,8 @@ mod tests {
                     wall_time: Duration::from_secs(2),
                     oom_kills: 1,
                 },
-                kill: None,
+                termination: Termination::Exited,
                 side_channel_memory_failure: false,
-                deadline_exceeded: false,
                 profile: &profile,
             },
             &actions,

@@ -36,7 +36,7 @@ use gang_reapi::leadingterm::gang::worker::v1::worker_service_server::{
 };
 use gang_scheduler::{
     AttemptUsage, CompletionStatus, DeclineReason, KillCause, RegisterError, RegistrationError,
-    WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
+    Termination, WorkerCompleted, WorkerEvent, WorkerExecuted, WorkerFailure, WorkerFailureCode,
     WorkerFailureDetail, WorkerKey, WorkerRegistration,
 };
 use gang_spi::{
@@ -910,7 +910,7 @@ fn parse_executed_frame(
             None => (None, None, None, None, 0),
         };
 
-    let kill = parse_executed_kill(executed.kill.as_ref(), &attempt_id, oom_kills)?;
+    let termination = parse_termination(executed.kill.as_ref(), &attempt_id, oom_kills)?;
     let execution_error_code = executed
         .status
         .as_ref()
@@ -927,14 +927,8 @@ fn parse_executed_frame(
             wall_time,
             oom_kills,
         },
-        kill,
+        termination,
         side_channel_memory_failure: false,
-        deadline_exceeded: executed.kill.as_ref().is_some_and(|kill| {
-            matches!(
-                proto::KillReason::try_from(kill.reason),
-                Ok(proto::KillReason::Timeout | proto::KillReason::DeadlineExceeded)
-            )
-        }),
     };
     let meta = ExecutedMeta {
         timestamps,
@@ -944,13 +938,13 @@ fn parse_executed_frame(
     Ok((worker_executed, meta))
 }
 
-fn parse_executed_kill(
+fn parse_termination(
     kill: Option<&proto::Kill>,
     attempt_id: &AttemptId,
     oom_kills: u64,
-) -> Result<Option<KillCause>, InboundError> {
+) -> Result<Termination, InboundError> {
     let Some(kill) = kill else {
-        return Ok(None);
+        return Ok(Termination::Exited);
     };
     if !kill.attempt.is_empty() && kill.attempt != attempt_id.as_str() {
         return Err(InboundError::Protocol(Status::invalid_argument(
@@ -969,16 +963,17 @@ fn parse_executed_kill(
         ))),
         proto::KillReason::Memory => {
             if oom_kills > 0 {
-                Ok(Some(KillCause::Oom))
+                Ok(Termination::Killed(KillCause::Oom))
             } else {
-                Ok(Some(KillCause::MemoryPressure))
+                Ok(Termination::Killed(KillCause::MemoryPressure))
             }
         }
-        proto::KillReason::DiskPressure => Ok(Some(KillCause::DiskPressure)),
-        proto::KillReason::DiskLimit => Ok(Some(KillCause::SoftDisk)),
-        proto::KillReason::Cancelled
-        | proto::KillReason::DeadlineExceeded
-        | proto::KillReason::Timeout => Ok(None),
+        proto::KillReason::DiskPressure => Ok(Termination::Killed(KillCause::DiskPressure)),
+        proto::KillReason::DiskLimit => Ok(Termination::Killed(KillCause::SoftDisk)),
+        proto::KillReason::Cancelled => Ok(Termination::Cancelled),
+        proto::KillReason::DeadlineExceeded | proto::KillReason::Timeout => {
+            Ok(Termination::DeadlineExceeded)
+        }
     }
 }
 
@@ -1787,9 +1782,32 @@ mod tests {
     }
 
     #[test]
-    fn window_quantile_cpu_reaches_scheduler_executed_report() {
+    fn the_kernel_peak_reaches_the_scheduler_executed_report() {
+        // The pressure retry: a working set sampled below the scope's high-water mark.
+        let kernel = 197_984 * 1024;
         let mut usage = crate::worker_sampling::AttemptUsage::default();
-        usage.window_quantile_cpu_millicores = Some(1_500);
+        usage.record_memory(160_172 * 1024);
+        usage.record_memory(kernel);
+        let id = AttemptId::from_random_bytes([25; 16]);
+        let (executed, _) = parse_executed_frame(proto::Executed {
+            attempt: id.as_str().to_owned(),
+            usage: Some(usage.to_proto()),
+            ..Default::default()
+        })
+        .expect("executed");
+        assert_eq!(
+            executed.usage.peak_memory,
+            Some(Bytes::new(kernel)),
+            "the scheduler learns the kernel high-water mark"
+        );
+    }
+
+    #[test]
+    fn window_quantile_cpu_reaches_scheduler_executed_report() {
+        let usage = crate::worker_sampling::AttemptUsage {
+            window_quantile_cpu_millicores: Some(1_500),
+            ..crate::worker_sampling::AttemptUsage::default()
+        };
         let id = AttemptId::from_random_bytes([24; 16]);
         let (executed, _) = parse_executed_frame(proto::Executed {
             attempt: id.as_str().to_owned(),
@@ -1865,8 +1883,40 @@ mod tests {
                 ..Default::default()
             })
             .expect("executed");
-            assert!(executed.deadline_exceeded);
+            assert_eq!(executed.termination, Termination::DeadlineExceeded);
         }
+    }
+
+    #[test]
+    fn executed_frames_keep_their_termination() {
+        let id = AttemptId::from_random_bytes([24; 16]);
+        let parse = |kill: Option<proto::KillReason>| {
+            parse_executed_frame(proto::Executed {
+                attempt: id.as_str().to_owned(),
+                kill: kill.map(|reason| proto::Kill {
+                    attempt: id.as_str().to_owned(),
+                    reason: reason as i32,
+                }),
+                ..Default::default()
+            })
+            .expect("executed")
+            .0
+            .termination
+        };
+        assert_eq!(parse(None), Termination::Exited);
+        assert_eq!(
+            parse(Some(proto::KillReason::Cancelled)),
+            Termination::Cancelled,
+            "a worker stop truncates the attempt; it is not a natural exit"
+        );
+        assert_eq!(
+            parse(Some(proto::KillReason::Memory)),
+            Termination::Killed(KillCause::MemoryPressure)
+        );
+        assert_eq!(
+            parse(Some(proto::KillReason::DiskLimit)),
+            Termination::Killed(KillCause::SoftDisk)
+        );
     }
 
     fn fleet_props(name: &str, mem_gib: u64) -> FleetProperties {
